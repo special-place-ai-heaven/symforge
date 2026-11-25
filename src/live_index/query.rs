@@ -422,12 +422,13 @@ fn find_reexporters<'a>(
         }
         for reference in &file.references {
             if matches_target_import(
-                &file.language,
+                files,
+                file,
                 target_language,
-                file_path.as_str(),
                 reference,
                 target_stem,
                 target_module_path,
+                target_path,
             ) && is_pub_use_import(file, reference)
             {
                 reexporters.push(file_path.as_str());
@@ -1158,13 +1159,16 @@ pub(crate) fn import_languages_compatible(
 }
 
 fn matches_target_import(
-    importer_language: &LanguageId,
+    files: &HashMap<String, Arc<IndexedFile>>,
+    importer: &IndexedFile,
     target_language: &LanguageId,
-    importer_path: &str,
     reference: &ReferenceRecord,
     stem: &str,
     module_path: Option<&str>,
+    target_path: &str,
 ) -> bool {
+    let importer_language = &importer.language;
+    let importer_path = importer.relative_path.as_str();
     if reference.kind != ReferenceKind::Import {
         return false;
     }
@@ -1195,7 +1199,7 @@ fn matches_target_import(
         };
     }
 
-    matches_target_stem(&reference.name, stem)
+    let matches = matches_target_stem(&reference.name, stem)
         || reference
             .qualified_name
             .as_deref()
@@ -1204,7 +1208,90 @@ fn matches_target_import(
                     || matches_target_module(target_language, text, module_path)
             })
             .unwrap_or(false)
-        || matches_target_module(target_language, &reference.name, module_path)
+        || matches_target_module(target_language, &reference.name, module_path);
+    matches
+        && !(importer.language == LanguageId::Rust
+            && module_path.is_none()
+            && rust_root_import_conflicts(files, importer, reference, stem, target_path))
+}
+
+fn rust_root_import_conflicts(
+    files: &HashMap<String, Arc<IndexedFile>>,
+    importer: &IndexedFile,
+    reference: &ReferenceRecord,
+    stem: &str,
+    target_path: &str,
+) -> bool {
+    let path = std::path::Path::new(&importer.relative_path);
+    if !matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some("lib.rs" | "main.rs")
+    ) || reference.enclosing_symbol_index.is_some()
+        || !matches!(importer.parse_status, super::store::ParseStatus::Parsed)
+    {
+        return false;
+    }
+    let text = reference
+        .qualified_name
+        .as_deref()
+        .unwrap_or(&reference.name);
+    let text = text
+        .strip_prefix("crate::")
+        .or_else(|| text.strip_prefix("self::"))
+        .unwrap_or(text);
+    let mut segments = text.split("::");
+    if segments.next() != Some(stem) {
+        return false;
+    }
+    let Some(leaf) = segments.next() else {
+        return false;
+    };
+    if segments.next().is_some() {
+        return false;
+    }
+    if let Some(target) = files.get(target_path)
+        && (target.symbols.is_empty()
+            || target.symbols.iter().any(|symbol| symbol.name == leaf)
+            || target
+                .references
+                .iter()
+                .any(|reference| is_pub_use_import(target, reference)))
+    {
+        return false;
+    }
+    let mut declarations = importer.symbols.iter().filter(|symbol| {
+        symbol.kind == SymbolKind::Module && symbol.depth == 0 && symbol.name == stem
+    });
+    let Some(declaration) = declarations.next() else {
+        return false;
+    };
+    if declarations.next().is_some() || importer.content.windows(4).any(|bytes| bytes == b"path") {
+        return false;
+    }
+    let Some((start, end)) = declaration.item_byte_range else {
+        return false;
+    };
+    let Some(item) = importer.content.get(start as usize..end as usize) else {
+        return false;
+    };
+    if item.contains(&b'{') || !item.ends_with(b";") {
+        return false;
+    }
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new(""));
+    let flat = parent
+        .join(format!("{stem}.rs"))
+        .to_string_lossy()
+        .replace('\\', "/");
+    let nested = parent
+        .join(stem)
+        .join("mod.rs")
+        .to_string_lossy()
+        .replace('\\', "/");
+    match (files.contains_key(&flat), files.contains_key(&nested)) {
+        (true, false) => flat != target_path,
+        (false, true) => nested != target_path,
+        _ => false,
+    }
 }
 
 /// Resolve a Python relative from-import (e.g. `.b`, `..pkg.mod`) to an absolute
@@ -4356,12 +4443,13 @@ impl LiveIndex {
                 .iter()
                 .filter(|reference| {
                     matches_target_import(
-                        &file.language,
+                        &self.files,
+                        file,
                         &target_language,
-                        file_path.as_str(),
                         reference,
                         stem,
                         module_path.as_deref(),
+                        target_path,
                     )
                 })
                 .collect();
@@ -4517,12 +4605,13 @@ impl LiveIndex {
                         .iter()
                         .filter(|reference| {
                             matches_target_import(
-                                &file.language,
+                                &self.files,
+                                file,
                                 &target_language,
-                                file_path.as_str(),
                                 reference,
                                 re_stem,
                                 re_module_path.as_deref(),
+                                reexporter_path,
                             )
                         })
                         .collect();
@@ -8261,6 +8350,144 @@ impl Actor for MyActor {
     }
 
     // --- find_dependents_for_file ---
+
+    fn make_parsed_rust_file(path: &str, source: &str) -> IndexedFile {
+        let (symbols, has_error, _, references, alias_map) =
+            crate::parsing::parse_source(source, &LanguageId::Rust, false).unwrap();
+        assert!(!has_error, "{path}");
+        let mut file =
+            make_file_with_refs_and_content(path, LanguageId::Rust, source, references, symbols);
+        file.alias_map = alias_map;
+        file
+    }
+
+    #[test]
+    fn test_find_dependents_rust_root_module_identity() {
+        for root in ["vendor/rmcp/src/lib.rs", "vendor/rmcp/src/main.rs"] {
+            for module in [
+                "vendor/rmcp/src/service.rs",
+                "vendor/rmcp/src/service/mod.rs",
+            ] {
+                for visibility in ["pub ", ""] {
+                    let fixture = "tests/fixtures/rust/service.rs";
+                    let root_source = format!(
+                        "#[cfg(any(feature = \"client\", feature = \"server\"))]\npub mod service;\n{visibility}use service::Svc;\n"
+                    );
+                    let index = make_index(
+                        vec![
+                            (root, make_parsed_rust_file(root, &root_source)),
+                            (module, make_parsed_rust_file(module, "pub struct Svc;")),
+                            (
+                                fixture,
+                                make_parsed_rust_file(fixture, "pub struct OrderSnapshot;"),
+                            ),
+                            (
+                                "src/lib.rs",
+                                make_parsed_rust_file(
+                                    "src/lib.rs",
+                                    "pub mod watcher; pub mod consumer;",
+                                ),
+                            ),
+                            (
+                                "src/watcher.rs",
+                                make_parsed_rust_file("src/watcher.rs", "pub struct WatcherInfo;"),
+                            ),
+                            (
+                                "src/consumer.rs",
+                                make_parsed_rust_file(
+                                    "src/consumer.rs",
+                                    "use crate::watcher::WatcherInfo; fn peek(_: WatcherInfo) {}",
+                                ),
+                            ),
+                        ],
+                        false,
+                    );
+                    assert!(
+                        index.find_dependents_for_file(fixture).is_empty(),
+                        "{root} {module} {visibility}"
+                    );
+                    assert!(
+                        index
+                            .find_dependents_for_file(module)
+                            .iter()
+                            .any(|(path, _)| *path == root)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_find_dependents_rust_root_module_preserves_uncertain_bindings() {
+        let fixture = "tests/fixtures/rust/service.rs";
+        for declaration in [
+            "#[path = \"../tests/fixtures/rust/service.rs\"] mod service;",
+            "# [ path = \"../tests/fixtures/rust/service.rs\"] mod service;",
+            "#[cfg_attr(feature = \"fixture\", path = \"../tests/fixtures/rust/service.rs\")] mod service;",
+            "mod service { pub struct OrderSnapshot; }",
+            "",
+        ] {
+            let source = format!(
+                "{declaration}\nuse service::OrderSnapshot; fn read(_: OrderSnapshot) {{}}"
+            );
+            let index = make_index(
+                vec![
+                    ("src/lib.rs", make_parsed_rust_file("src/lib.rs", &source)),
+                    (
+                        "src/service.rs",
+                        make_parsed_rust_file("src/service.rs", "pub struct Other;"),
+                    ),
+                    (
+                        fixture,
+                        make_parsed_rust_file(fixture, "pub struct OrderSnapshot;"),
+                    ),
+                ],
+                false,
+            );
+            assert!(
+                index
+                    .find_dependents_for_file(fixture)
+                    .iter()
+                    .any(|(path, _)| *path == "src/lib.rs"),
+                "{declaration}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_find_dependents_rust_root_module_preserves_exported_names() {
+        let fixture = "tests/fixtures/rust/service.rs";
+        for target_source in [
+            "pub struct Svc;",
+            "pub struct Other;\npub use other::Svc;",
+            "",
+        ] {
+            let index = make_index(
+                vec![
+                    (
+                        "vendor/rmcp/src/lib.rs",
+                        make_parsed_rust_file(
+                            "vendor/rmcp/src/lib.rs",
+                            "pub mod service; pub use service::Svc;",
+                        ),
+                    ),
+                    (
+                        "vendor/rmcp/src/service.rs",
+                        make_parsed_rust_file("vendor/rmcp/src/service.rs", "pub struct Svc;"),
+                    ),
+                    (fixture, make_parsed_rust_file(fixture, target_source)),
+                ],
+                false,
+            );
+            assert!(
+                index
+                    .find_dependents_for_file(fixture)
+                    .iter()
+                    .any(|(path, _)| *path == "vendor/rmcp/src/lib.rs"),
+                "{target_source}"
+            );
+        }
+    }
 
     #[test]
     fn test_find_dependents_for_file_returns_importer() {
