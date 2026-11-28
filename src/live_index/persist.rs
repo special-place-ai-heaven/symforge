@@ -4124,6 +4124,25 @@ pub(crate) fn path_ignored_from_source_anchor(
     relative: &str,
     authority: &crate::index_lifecycle::activation::ProjectSourceAuthority,
 ) -> Result<bool, String> {
+    path_ignored_from_source_anchor_with_kind(root, relative, authority, false)
+}
+
+#[cfg(any(feature = "server", feature = "embed"))]
+pub(crate) fn path_directory_ignored_from_source_anchor(
+    root: &Path,
+    relative: &str,
+    authority: &crate::index_lifecycle::activation::ProjectSourceAuthority,
+) -> Result<bool, String> {
+    path_ignored_from_source_anchor_with_kind(root, relative, authority, true)
+}
+
+#[cfg(any(feature = "server", feature = "embed"))]
+fn path_ignored_from_source_anchor_with_kind(
+    root: &Path,
+    relative: &str,
+    authority: &crate::index_lifecycle::activation::ProjectSourceAuthority,
+    is_dir: bool,
+) -> Result<bool, String> {
     let path = Path::new(relative);
     if path
         .components()
@@ -4177,7 +4196,7 @@ pub(crate) fn path_ignored_from_source_anchor(
     authority
         .verify_physical_root_anchor()
         .map_err(|_| "the admitted exclusion root changed".to_string())?;
-    Ok(context.is_ignored(&root.join(path), false))
+    Ok(context.is_ignored(&root.join(path), is_dir))
 }
 
 #[cfg(any(feature = "server", feature = "embed"))]
