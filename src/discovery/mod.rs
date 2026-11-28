@@ -857,7 +857,7 @@ fn repository_walk(
                         if let Some(error) = error {
                             record_ignore_issue(&mut filter_errors.lock(), error);
                         }
-                        matched.is_ignore()
+                        matched
                     })
             })
     });
@@ -907,74 +907,188 @@ pub(crate) struct RepositoryIgnore {
 }
 
 struct RepositoryMatcher {
-    rules: ignore::IncrementalIgnore,
+    root: PathBuf,
+    ancestors: std::sync::Arc<IgnoreContext>,
+    directories: std::collections::HashMap<PathBuf, std::sync::Arc<IgnoreContext>>,
+    parents: std::collections::HashMap<PathBuf, bool>,
+    global_source: Option<PathBuf>,
     errors: Vec<ignore::Error>,
 }
 
 impl RepositoryMatcher {
     fn new(root: &Path) -> Option<Self> {
-        let mut builder = ignore::WalkBuilder::new(root);
-        builder.hidden(false).git_global(false).git_exclude(false);
-        let mut errors = Vec::new();
-        let owner = root.ancestors().find(|directory| {
-            !matches!(std::fs::symlink_metadata(directory.join(".git")), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-        });
-        if let Some(owner) = owner {
-            builder.current_dir(owner);
-            let exclude = match repository_common_dir(owner) {
-                Some(common) => Some(common.join("info/exclude")),
-                None => {
-                    errors.push(ignore::Error::WithPath {
-                        path: owner.join(".git"),
-                        err: Box::new(ignore::Error::Io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "repository ignore metadata could not be read",
-                        ))),
-                    });
-                    None
-                }
-            };
-            // Explicit files are below .gitignore and .ignore; info/exclude
-            // overrides global rules. Both use their owning repository's base.
-            let global = match global_excludes_path() {
-                Ok(path) => path,
-                Err(error) => {
-                    errors.push(ignore::Error::Io(std::io::Error::new(
+        let ancestors = IgnoreContext::ancestors(root).ok()?;
+        let global_source = ancestors
+            .global_source
+            .as_ref()
+            .as_ref()
+            .map(|(path, _)| path.clone());
+        let mut matcher = Self {
+            root: root.to_path_buf(),
+            ancestors,
+            directories: Default::default(),
+            parents: Default::default(),
+            global_source,
+            errors: Vec::new(),
+        };
+        let mut context = matcher.context(Path::new(""));
+        let mut saw_git = false;
+        for directory in root.ancestors() {
+            let Some(current) = context else { break };
+            matcher.record_context_issues(directory, &current, !saw_git);
+            saw_git |= current.has_git;
+            context = current.parent.clone();
+        }
+        Some(matcher)
+    }
+
+    fn record_issue(&mut self, path: PathBuf) {
+        record_ignore_issue(
+            &mut self.errors,
+            ignore::Error::WithPath {
+                path,
+                err: Box::new(ignore::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "ignore-rule input could not be fully loaded",
+                ))),
+            },
+        );
+    }
+
+    fn record_context_issues(
+        &mut self,
+        directory: &Path,
+        context: &IgnoreContext,
+        git_applicable: bool,
+    ) {
+        let git_applicable = git_applicable
+            && std::iter::successors(Some(context), |context| context.parent.as_deref())
+                .any(|context| context.has_git);
+        if !context.ignore_complete {
+            self.record_issue(directory.join(".ignore"));
+        }
+        if git_applicable && !context.gitignore_complete {
+            self.record_issue(directory.join(".gitignore"));
+        }
+        if git_applicable && !context.exclude_complete {
+            self.record_issue(repository_common_dir(directory).map_or_else(
+                || directory.join(".git"),
+                |common| common.join("info/exclude"),
+            ));
+        }
+        if git_applicable && context.has_git && !context.global_complete {
+            if let Some(path) = self.global_source.clone() {
+                self.record_issue(path);
+            } else {
+                record_ignore_issue(
+                    &mut self.errors,
+                    ignore::Error::Io(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
-                        error,
-                    )));
-                    None
-                }
-            };
-            for path in global.into_iter().chain(exclude) {
-                match read_optional_git_metadata(&path, REPOSITORY_EXCLUDE_MAX_BYTES) {
-                    Ok(Some(_)) => errors.extend(builder.add_ignore(&path)),
-                    Ok(None) => {}
-                    Err(error) => errors.push(ignore::Error::WithPath {
-                        path,
-                        err: Box::new(ignore::Error::Io(error)),
-                    }),
+                        "global ignore configuration could not be loaded",
+                    )),
+                );
+            }
+        }
+    }
+
+    fn context(&mut self, relative: &Path) -> Option<std::sync::Arc<IgnoreContext>> {
+        if let Some(context) = self.directories.get(relative) {
+            return Some(context.clone());
+        }
+        let parent = if relative.as_os_str().is_empty() {
+            self.ancestors.clone()
+        } else {
+            self.context(relative.parent().unwrap_or_else(|| Path::new("")))?
+        };
+        let directory = if relative.as_os_str().is_empty() {
+            self.root.clone()
+        } else {
+            self.root.join(relative)
+        };
+        let dotignore =
+            read_optional_git_metadata(&directory.join(".ignore"), REPOSITORY_EXCLUDE_MAX_BYTES);
+        let gitignore =
+            read_optional_git_metadata(&directory.join(".gitignore"), REPOSITORY_EXCLUDE_MAX_BYTES);
+        let has_git = !matches!(
+            std::fs::symlink_metadata(directory.join(".git")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        );
+        let child = match IgnoreContext::child(
+            parent,
+            &directory,
+            dotignore.as_ref().ok().and_then(|text| text.as_deref()),
+            gitignore.as_ref().ok().and_then(|text| text.as_deref()),
+            has_git,
+        ) {
+            Ok(child) => IgnoreContext::with_local_rule_completeness(
+                child,
+                dotignore.is_ok(),
+                gitignore.is_ok(),
+            ),
+            Err(_) => {
+                self.record_issue(directory);
+                return None;
+            }
+        };
+        self.record_context_issues(&directory, &child, true);
+        self.directories
+            .insert(relative.to_path_buf(), child.clone());
+        Some(child)
+    }
+
+    fn matched(&mut self, relative: &Path, is_dir: bool) -> (bool, Option<ignore::Error>) {
+        let mut errors = std::mem::take(&mut self.errors);
+        if relative.as_os_str().is_empty() {
+            return (
+                false,
+                (!errors.is_empty()).then_some(ignore::Error::Partial(errors)),
+            );
+        }
+        let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+        if self.parents.get(parent) == Some(&true) {
+            return (
+                true,
+                (!errors.is_empty()).then_some(ignore::Error::Partial(errors)),
+            );
+        }
+        if !parent.as_os_str().is_empty() && !self.parents.contains_key(parent) {
+            let directories: Vec<_> = parent
+                .ancestors()
+                .filter(|path| !path.as_os_str().is_empty())
+                .collect();
+            for directory in directories.into_iter().rev() {
+                let ignored = match self.parents.get(directory) {
+                    Some(ignored) => *ignored,
+                    None => self.match_path(directory, true, &mut errors),
+                };
+                self.parents.insert(directory.to_path_buf(), ignored);
+                if ignored {
+                    return (
+                        true,
+                        (!errors.is_empty()).then_some(ignore::Error::Partial(errors)),
+                    );
                 }
             }
         }
-        Some(Self {
-            rules: builder.build_matchers().pop()?,
-            errors,
-        })
-    }
-
-    fn matched(
-        &mut self,
-        relative: &Path,
-        is_dir: bool,
-    ) -> (ignore::IncrementalMatch, Option<ignore::Error>) {
-        let (matched, error) = self.rules.matched_with_errors(relative, is_dir);
-        let mut errors = std::mem::take(&mut self.errors);
-        errors.extend(error);
+        let matched = self.match_path(relative, is_dir, &mut errors);
+        if is_dir {
+            self.parents.insert(relative.to_path_buf(), matched);
+        }
         (
             matched,
             (!errors.is_empty()).then_some(ignore::Error::Partial(errors)),
         )
+    }
+
+    fn match_path(
+        &mut self,
+        relative: &Path,
+        is_dir: bool,
+        errors: &mut Vec<ignore::Error>,
+    ) -> bool {
+        let context = self.context(relative.parent().unwrap_or_else(|| Path::new("")));
+        errors.append(&mut self.errors);
+        context.is_some_and(|context| context.is_ignored(&self.root.join(relative), is_dir))
     }
 }
 
@@ -997,14 +1111,10 @@ impl RepositoryIgnore {
         if let Some(error) = error {
             tracing::debug!("failed to load ignore rules: {error}");
         }
-        matched.is_ignore()
+        matched
     }
 
-    fn matched(
-        &mut self,
-        relative: &Path,
-        is_dir: bool,
-    ) -> (ignore::IncrementalMatch, Option<ignore::Error>) {
+    fn matched(&mut self, relative: &Path, is_dir: bool) -> (bool, Option<ignore::Error>) {
         let parent = relative.parent().unwrap_or_else(|| Path::new(""));
         let boundaries =
             std::sync::Arc::clone(self.nested.entry(parent.to_path_buf()).or_insert_with(|| {
@@ -1012,7 +1122,7 @@ impl RepositoryIgnore {
                     .ancestors()
                     .filter(|ancestor| {
                         !ancestor.as_os_str().is_empty()
-                            && self.root.rules.root().join(ancestor).join(".git").exists()
+                            && self.root.root.join(ancestor).join(".git").exists()
                     })
                     .map(Path::to_path_buf)
                     .collect::<Vec<_>>();
@@ -1024,7 +1134,7 @@ impl RepositoryIgnore {
         for boundary in boundaries.iter() {
             let (matched, error) = self.matched_in_repository(owner, boundary, true);
             errors.extend(error);
-            if matched.is_ignore() {
+            if matched {
                 return (
                     matched,
                     (!errors.is_empty()).then_some(ignore::Error::Partial(errors)),
@@ -1045,12 +1155,12 @@ impl RepositoryIgnore {
         boundary: Option<&Path>,
         relative: &Path,
         is_dir: bool,
-    ) -> (ignore::IncrementalMatch, Option<ignore::Error>) {
+    ) -> (bool, Option<ignore::Error>) {
         if let Some(boundary) = boundary {
             let matcher = self
                 .nested_matchers
                 .entry(boundary.to_path_buf())
-                .or_insert_with(|| RepositoryMatcher::new(&self.root.rules.root().join(boundary)));
+                .or_insert_with(|| RepositoryMatcher::new(&self.root.root.join(boundary)));
             if let Some(matcher) = matcher {
                 return matcher
                     .matched(relative.strip_prefix(boundary).unwrap_or(relative), is_dir);
@@ -1070,7 +1180,7 @@ pub(crate) fn load_ignore_matcher(root: &Path) -> Option<std::sync::Arc<IndexIgn
 impl IndexIgnore {
     pub(crate) fn refresh(&self, root: &Path) {
         let mut admission = self.admission.lock();
-        if admission.root.rules.root() == root
+        if admission.root.root == root
             && let Some(current) = RepositoryIgnore::new(root)
         {
             *admission = current;
@@ -1079,7 +1189,6 @@ impl IndexIgnore {
 }
 
 /// One directory's rules retain their original base and their ignore-file class.
-#[cfg(any(feature = "server", feature = "embed", test))]
 #[derive(Clone)]
 pub(crate) struct IgnoreContext {
     parent: Option<std::sync::Arc<IgnoreContext>>,
@@ -1087,7 +1196,7 @@ pub(crate) struct IgnoreContext {
     gitignore: ignore::gitignore::Gitignore,
     exclude: ignore::gitignore::Gitignore,
     global: std::sync::Arc<ignore::gitignore::Gitignore>,
-    global_source: std::sync::Arc<Option<(PathBuf, String)>>,
+    global_source: std::sync::Arc<Option<(PathBuf, Option<String>)>>,
     ignore_complete: bool,
     gitignore_complete: bool,
     exclude_complete: bool,
@@ -1096,14 +1205,15 @@ pub(crate) struct IgnoreContext {
     has_git: bool,
 }
 
-#[cfg(any(feature = "server", feature = "embed", test))]
 impl IgnoreContext {
     pub(crate) fn ancestors(root: &Path) -> Result<std::sync::Arc<Self>> {
         let (global_source, global_source_complete) = match global_excludes_path() {
-            Ok(Some(path)) => match Self::read_ancestor_rule(&path) {
-                Ok(contents) => (contents.map(|contents| (path, contents)), true),
-                Err(_) => (None, false),
-            },
+            Ok(Some(path)) => {
+                match read_authorized_git_metadata(&path, REPOSITORY_EXCLUDE_MAX_BYTES) {
+                    Ok(contents) => (Some((path, contents)), true),
+                    Err(_) => (Some((path, None)), false),
+                }
+            }
             Ok(None) => (None, true),
             Err(_) => (None, false),
         };
@@ -1151,9 +1261,13 @@ impl IgnoreContext {
         has_git: bool,
     ) -> Result<std::sync::Arc<Self>> {
         let (exclude, exclude_read_complete) = if has_git {
-            match repository_common_dir(directory)
-                .and_then(|common| Self::read_ancestor_rule(&common.join("info/exclude")).ok())
-            {
+            match repository_common_dir(directory).and_then(|common| {
+                read_authorized_git_metadata(
+                    &common.join("info/exclude"),
+                    REPOSITORY_EXCLUDE_MAX_BYTES,
+                )
+                .ok()
+            }) {
                 Some(contents) => (contents, true),
                 None => (None, false),
             }
@@ -1167,7 +1281,7 @@ impl IgnoreContext {
                     .global_source
                     .as_ref()
                     .as_ref()
-                    .map(|(_, contents)| contents.as_str()),
+                    .and_then(|(_, contents)| contents.as_deref()),
             )?;
             (
                 std::sync::Arc::new(rules),
@@ -2338,12 +2452,7 @@ pub(crate) fn global_excludes_path() -> Result<Option<PathBuf>, String> {
         for (path, level) in paths {
             // Git documents these exact device names as empty configurations.
             // Never open other non-regular inputs as configuration files.
-            if (cfg!(unix) && path == Path::new("/dev/null"))
-                || (cfg!(windows)
-                    && path
-                        .to_str()
-                        .is_some_and(|path| path.eq_ignore_ascii_case("NUL")))
-            {
+            if is_null_git_path(&path) {
                 continue;
             }
             match std::fs::metadata(&path) {
@@ -2378,6 +2487,14 @@ fn global_excludes_from_config(config: &git2::Config) -> Result<Option<PathBuf>,
     }
 }
 
+fn is_null_git_path(path: &Path) -> bool {
+    (cfg!(unix) && path == Path::new("/dev/null"))
+        || (cfg!(windows)
+            && path
+                .to_str()
+                .is_some_and(|path| path.eq_ignore_ascii_case("NUL")))
+}
+
 const REPOSITORY_EXCLUDE_MAX_BYTES: u64 = 256 * 1024;
 
 pub(crate) fn add_repository_excludes(
@@ -2396,12 +2513,19 @@ pub(crate) fn add_repository_excludes(
 const GIT_POINTER_MAX_BYTES: u64 = 4 * 1024;
 
 fn read_git_metadata(path: &Path, max_bytes: u64) -> Option<String> {
-    read_optional_git_metadata(path, max_bytes).ok().flatten()
+    read_authorized_git_metadata(path, max_bytes).ok().flatten()
 }
 
 fn read_optional_git_metadata(path: &Path, max_bytes: u64) -> std::io::Result<Option<String>> {
-    use std::io::Read;
+    open_regular_metadata_file(path, max_bytes)?
+        .map(|file| read_metadata_text(&file, max_bytes))
+        .transpose()
+}
 
+fn open_regular_metadata_file(
+    path: &Path,
+    max_bytes: u64,
+) -> std::io::Result<Option<std::fs::File>> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -2413,7 +2537,6 @@ fn read_optional_git_metadata(path: &Path, max_bytes: u64) -> std::io::Result<Op
             "ignore metadata is not a bounded regular file",
         ));
     }
-    let mut bytes = Vec::new();
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -2444,6 +2567,12 @@ fn read_optional_git_metadata(path: &Path, max_bytes: u64) -> std::io::Result<Op
             ));
         }
     }
+    Ok(Some(file))
+}
+
+fn read_metadata_text(file: &std::fs::File, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
     file.take(max_bytes + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max_bytes {
         return Err(std::io::Error::new(
@@ -2451,7 +2580,7 @@ fn read_optional_git_metadata(path: &Path, max_bytes: u64) -> std::io::Result<Op
             "ignore metadata exceeds its byte limit",
         ));
     }
-    String::from_utf8(bytes).map(Some).map_err(|_| {
+    String::from_utf8(bytes).map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "ignore metadata is not UTF-8",
@@ -2459,12 +2588,59 @@ fn read_optional_git_metadata(path: &Path, max_bytes: u64) -> std::io::Result<Op
     })
 }
 
+// Git explicitly authorizes these administrative paths, including links. Source
+// and workspace ignore files continue to use the strict no-follow reader above.
+fn read_authorized_git_metadata(path: &Path, max_bytes: u64) -> std::io::Result<Option<String>> {
+    read_authorized_git_metadata_with(path, max_bytes, || {})
+}
+
+fn read_authorized_git_metadata_with(
+    path: &Path,
+    max_bytes: u64,
+    after_read: impl FnOnce(),
+) -> std::io::Result<Option<String>> {
+    use crate::index_lifecycle::physical_root::PhysicalRootAnchor;
+    let changed = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "authorized Git metadata changed or is not a regular file",
+        )
+    };
+    if is_null_git_path(path) {
+        return Ok(Some(String::new()));
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+        Ok(_) => {}
+    }
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(changed());
+    }
+    let resolved = std::fs::canonicalize(path)?;
+    let file = open_regular_metadata_file(&resolved, max_bytes)?.ok_or_else(changed)?;
+    let identity = PhysicalRootAnchor::observe_file(&file).ok_or_else(changed)?;
+    let before = file.metadata()?;
+    let text = read_metadata_text(&file, max_bytes)?;
+    after_read();
+    if std::fs::canonicalize(path)? != resolved {
+        return Err(changed());
+    }
+    let current = open_regular_metadata_file(&resolved, max_bytes)?.ok_or_else(changed)?;
+    let after = current.metadata()?;
+    if PhysicalRootAnchor::observe_file(&current) != Some(identity)
+        || before.len() != after.len()
+        || before.modified()? != after.modified()?
+        || std::fs::canonicalize(path)? != resolved
+    {
+        return Err(changed());
+    }
+    Ok(Some(text))
+}
+
 fn repository_common_dir(root: &Path) -> Option<PathBuf> {
     let marker = root.join(".git");
-    let metadata = std::fs::symlink_metadata(&marker).ok()?;
-    if metadata.file_type().is_symlink() {
-        return None;
-    }
+    let metadata = std::fs::metadata(&marker).ok()?;
     let git_dir = if metadata.is_dir() {
         marker
     } else {
@@ -2510,10 +2686,12 @@ pub(crate) fn add_git_excludes(
     if !root.join(".git").exists() {
         return;
     }
-    if let Some(global) = global_excludes.filter(|path| path.is_file())
-        && let Some(err) = builder.add(global)
-    {
-        tracing::debug!("failed to load {:?}: {}", global, err);
+    if let Some(global) = global_excludes {
+        match read_authorized_git_metadata(global, REPOSITORY_EXCLUDE_MAX_BYTES) {
+            Ok(Some(contents)) => add_gitignore_contents(builder, Path::new(""), global, &contents),
+            Ok(None) => {}
+            Err(error) => tracing::debug!("failed to load {:?}: {}", global, error),
+        }
     }
     if let Some(contents) = info_exclude {
         add_gitignore_contents(
@@ -2538,14 +2716,9 @@ fn add_gitignore_file(
     let Ok(relative) = dir.strip_prefix(root) else {
         return;
     };
-    if relative.as_os_str().is_empty() {
-        if let Some(err) = builder.add(file) {
-            tracing::debug!("failed to load {:?}: {}", file, err);
-        }
-        return;
-    }
-    let contents = match std::fs::read_to_string(file) {
-        Ok(contents) => contents,
+    let contents = match read_optional_git_metadata(file, REPOSITORY_EXCLUDE_MAX_BYTES) {
+        Ok(Some(contents)) => contents,
+        Ok(None) => return,
         Err(err) => {
             tracing::debug!("failed to load {:?}: {}", file, err);
             return;
@@ -4176,6 +4349,50 @@ mod tests {
                     .matched("blocked.rs", false)
                     .is_ignore()
             );
+            #[cfg(any(unix, windows))]
+            {
+                let target = expected.with_extension("owned");
+                std::fs::rename(&expected, &target).unwrap();
+                metadata_link(&target, &expected, false);
+                assert!(
+                    crate::process_util::hidden_command("git")
+                        .args(["check-ignore", "-q", "blocked.rs"])
+                        .current_dir(&root)
+                        .output()
+                        .unwrap()
+                        .status
+                        .success()
+                );
+                let plan = scout_repository(&root).unwrap();
+                assert_eq!(plan.coverage, CoverageStatus::Complete);
+                assert!(
+                    !plan
+                        .entries
+                        .iter()
+                        .any(|entry| entry.path.normalized_utf8.as_deref() == Some("blocked.rs"))
+                );
+                assert!(
+                    plan.entries
+                        .iter()
+                        .any(|entry| entry.path.normalized_utf8.as_deref() == Some("healthy.rs"))
+                );
+                let context = IgnoreContext::child(
+                    IgnoreContext::ancestors(&root).unwrap(),
+                    &root,
+                    None,
+                    None,
+                    true,
+                )
+                .unwrap();
+                assert!(context.is_complete());
+                assert!(context.is_ignored(&root.join("blocked.rs"), false));
+                assert!(
+                    load_gitignore(&root)
+                        .unwrap()
+                        .matched("blocked.rs", false)
+                        .is_ignore()
+                );
+            }
             std::fs::write(
                 directory.join("included.config"),
                 format!(
@@ -4276,8 +4493,10 @@ mod tests {
         let mut ancestors = IgnoreContext::ancestors(root).unwrap();
         std::sync::Arc::get_mut(&mut ancestors)
             .unwrap()
-            .global_source =
-            std::sync::Arc::new(Some((root.join("global-ignore"), "src/*\n".to_string())));
+            .global_source = std::sync::Arc::new(Some((
+            root.join("global-ignore"),
+            Some("src/*\n".to_string()),
+        )));
         let context = IgnoreContext::child(
             ancestors,
             root,
@@ -4824,6 +5043,241 @@ mod tests {
         );
         std::fs::write(&commondir_path, &commondir).unwrap();
         assert!(read_repository_exclude(&worktree).is_some());
+    }
+
+    #[cfg(any(unix, windows))]
+    fn metadata_link(target: &Path, link: &Path, directory: bool) {
+        #[cfg(unix)]
+        {
+            let _ = directory;
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        #[cfg(windows)]
+        if directory {
+            std::os::windows::fs::symlink_dir(target, link).unwrap();
+        } else {
+            std::os::windows::fs::symlink_file(target, link).unwrap();
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn authorized_git_metadata_links_match_git_and_keep_local_rules_nofollow() {
+        for mode in ["exclude", "directory", "gitfile"] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path().join("work");
+            std::fs::create_dir(&root).unwrap();
+            assert!(
+                crate::process_util::hidden_command("git")
+                    .args(["init", "-q"])
+                    .current_dir(&root)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            let admin = tmp.path().join("admin");
+            if mode != "exclude" {
+                std::fs::rename(root.join(".git"), &admin).unwrap();
+                if mode == "directory" {
+                    metadata_link(&admin, &root.join(".git"), true);
+                } else {
+                    let pointer = tmp.path().join("metadata/deep/pointer");
+                    std::fs::create_dir_all(pointer.parent().unwrap()).unwrap();
+                    std::fs::write(&pointer, "gitdir: ../admin\n").unwrap();
+                    metadata_link(&pointer, &root.join(".git"), false);
+                }
+            }
+            let exclude = if mode == "exclude" {
+                root.join(".git/info/exclude")
+            } else {
+                admin.join("info/exclude")
+            };
+            std::fs::remove_file(&exclude).unwrap();
+            let contents = tmp.path().join("owned-exclude");
+            std::fs::write(&contents, "/blocked.rs\n").unwrap();
+            metadata_link(&contents, &exclude, false);
+            create_file(&root, "blocked.rs", "fn blocked() {}\n");
+            create_file(&root, "healthy.rs", "fn healthy() {}\n");
+            for (path, code) in [("blocked.rs", 0), ("healthy.rs", 1)] {
+                let oracle = crate::process_util::hidden_command("git")
+                    .args(["check-ignore", "-q", path])
+                    .current_dir(&root)
+                    .output()
+                    .unwrap();
+                assert_eq!(oracle.status.code(), Some(code), "{mode}: {path}");
+            }
+            let plan = scout_repository(&root).unwrap();
+            assert_eq!(
+                plan.coverage,
+                CoverageStatus::Complete,
+                "{mode}: {:?}",
+                plan.issues
+            );
+            for (path, ignored) in [("blocked.rs", true), ("healthy.rs", false)] {
+                assert_eq!(
+                    plan.entries
+                        .iter()
+                        .any(|entry| entry.path.normalized_utf8.as_deref() == Some(path)),
+                    !ignored,
+                    "{mode}: {path}"
+                );
+                assert_eq!(
+                    load_gitignore(&root)
+                        .unwrap()
+                        .matched(path, false)
+                        .is_ignore(),
+                    ignored
+                );
+            }
+            let context = IgnoreContext::child(
+                IgnoreContext::ancestors(&root).unwrap(),
+                &root,
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+            assert!(context.is_complete(), "{mode}");
+            assert!(context.is_ignored(&root.join("blocked.rs"), false));
+            assert!(!context.is_ignored(&root.join("healthy.rs"), false));
+            let local = root.join(".gitignore");
+            metadata_link(&contents, &local, false);
+            assert!(read_optional_git_metadata(&local, REPOSITORY_EXCLUDE_MAX_BYTES).is_err());
+            assert_eq!(
+                read_authorized_git_metadata(&exclude, REPOSITORY_EXCLUDE_MAX_BYTES).unwrap(),
+                Some("/blocked.rs\n".to_string())
+            );
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn authorized_git_metadata_refuses_retargeting_and_nonregular_targets() {
+        let tmp = TempDir::new().unwrap();
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        let link = tmp.path().join("linked");
+        std::fs::write(&first, "/first.rs\n").unwrap();
+        std::fs::write(&second, "/other.rs\n").unwrap();
+        metadata_link(&first, &link, false);
+        assert!(
+            read_authorized_git_metadata_with(&link, 1024, || {
+                std::fs::remove_file(&link).unwrap();
+                metadata_link(&second, &link, false);
+            })
+            .is_err()
+        );
+        assert!(read_authorized_git_metadata(&link, 2).is_err());
+        assert!(
+            read_authorized_git_metadata_with(&second, 1024, || {
+                std::fs::rename(&second, tmp.path().join("retired")).unwrap();
+                std::fs::write(&second, "/newer.rs\n").unwrap();
+            })
+            .is_err()
+        );
+        assert!(read_authorized_git_metadata(tmp.path(), 1024).is_err());
+        assert_eq!(
+            read_authorized_git_metadata(&tmp.path().join("missing"), 1024).unwrap(),
+            None
+        );
+        #[cfg(unix)]
+        {
+            let fifo = tmp.path().join("fifo");
+            assert!(
+                crate::process_util::hidden_command("mkfifo")
+                    .arg(&fifo)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            assert!(read_authorized_git_metadata(&fifo, 1024).is_err());
+            let linked_fifo = tmp.path().join("linked-fifo");
+            metadata_link(&fifo, &linked_fifo, false);
+            assert!(read_authorized_git_metadata(&linked_fifo, 1024).is_err());
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn linked_workspace_ignore_rules_are_partial_without_following_the_target() {
+        for name in [".gitignore", ".ignore"] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path().join("work");
+            std::fs::create_dir(&root).unwrap();
+            assert!(
+                crate::process_util::hidden_command("git")
+                    .args(["init", "-q"])
+                    .current_dir(&root)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            let target = tmp.path().join("owned-rules");
+            std::fs::write(&target, "/blocked.rs\n").unwrap();
+            metadata_link(&target, &root.join(name), false);
+            create_file(&root, "blocked.rs", "fn blocked() {}\n");
+            create_file(&root, "healthy.rs", "fn healthy() {}\n");
+            let oracle = crate::process_util::hidden_command("git")
+                .args(["check-ignore", "-q", "blocked.rs"])
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert_eq!(oracle.status.code(), Some(1));
+            let plan = scout_repository(&root).unwrap();
+            assert_eq!(plan.coverage, CoverageStatus::Degraded, "{name}");
+            for path in ["blocked.rs", "healthy.rs"] {
+                assert!(
+                    plan.entries
+                        .iter()
+                        .any(|entry| entry.path.normalized_utf8.as_deref() == Some(path)),
+                    "{name}: {path}"
+                );
+            }
+            assert!(
+                !load_gitignore(&root)
+                    .is_some_and(|rules| rules.matched("blocked.rs", false).is_ignore())
+            );
+        }
+    }
+
+    #[test]
+    fn nested_repository_cutoff_scopes_rule_loading_diagnostics() {
+        let tmp = TempDir::new().unwrap();
+        let outer = tmp.path().join("outer");
+        let nested = outer.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        for root in [&outer, &nested] {
+            assert!(
+                crate::process_util::hidden_command("git")
+                    .args(["init", "-q"])
+                    .current_dir(root)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        std::fs::write(outer.join(".gitignore"), "{unclosed\n").unwrap();
+        std::fs::remove_file(outer.join(".git/info/exclude")).unwrap();
+        std::fs::create_dir(outer.join(".git/info/exclude")).unwrap();
+        create_file(&nested, "healthy.rs", "fn healthy() {}\n");
+        let oracle = crate::process_util::hidden_command("git")
+            .args(["check-ignore", "-q", "healthy.rs"])
+            .current_dir(&nested)
+            .output()
+            .unwrap();
+        assert_eq!(oracle.status.code(), Some(1));
+        assert_eq!(
+            scout_repository(&nested).unwrap().coverage,
+            CoverageStatus::Complete
+        );
+        std::fs::write(outer.join(".ignore"), "{unclosed\n").unwrap();
+        let plan = scout_repository(&nested).unwrap();
+        assert_eq!(plan.coverage, CoverageStatus::Degraded);
+        assert_eq!(plan.issues.len(), 1);
     }
 
     #[test]

@@ -4169,14 +4169,24 @@ fn anchored_ignore_child(
     let (dotignore, gitignore, has_git) = authority
         .with_source_anchor_read(|lease| {
             use crate::index_lifecycle::physical_root::{
-                entry_metadata_beneath, read_regular_beneath,
+                RootRefusal, entry_metadata_beneath, read_regular_beneath,
             };
             let (dotignore, gitignore, has_git) = match listed {
                 Some(listed) => listed,
                 None => (
                     true,
                     true,
-                    entry_metadata_beneath(lease, &directory.join(".git"))?.is_some(),
+                    match entry_metadata_beneath(lease, &directory.join(".git")) {
+                        Ok(metadata) => metadata.is_some(),
+                        // A Git marker may itself be linked. Only the leaf marker
+                        // is authorized; links in source directory components remain refused.
+                        Err(RootRefusal::LinkComponent { component })
+                            if component == lease.root().join(directory).join(".git") =>
+                        {
+                            true
+                        }
+                        Err(error) => return Err(error),
+                    },
                 ),
             };
             Ok((
@@ -7398,6 +7408,121 @@ mod tests {
         )
         .unwrap();
         assert!(!restored.read().files.contains_key("saved.rs"));
+    }
+
+    #[cfg(all(any(unix, windows), any(feature = "server", feature = "embed")))]
+    #[test]
+    fn linked_git_metadata_remains_authoritative_for_restore_and_fresh_publication() {
+        let link = |target: &Path, path: &Path, directory: bool| {
+            #[cfg(unix)]
+            {
+                let _ = directory;
+                std::os::unix::fs::symlink(target, path).unwrap();
+            }
+            #[cfg(windows)]
+            if directory {
+                std::os::windows::fs::symlink_dir(target, path).unwrap();
+            } else {
+                std::os::windows::fs::symlink_file(target, path).unwrap();
+            }
+        };
+        for mode in ["exclude", "directory", "gitfile"] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path().join("work");
+            std::fs::create_dir(&root).unwrap();
+            assert!(
+                crate::process_util::hidden_command("git")
+                    .args(["init", "-q"])
+                    .current_dir(&root)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            let admin = tmp.path().join("admin");
+            if mode != "exclude" {
+                std::fs::rename(root.join(".git"), &admin).unwrap();
+                if mode == "directory" {
+                    link(&admin, &root.join(".git"), true);
+                } else {
+                    let pointer = tmp.path().join("pointer");
+                    std::fs::write(&pointer, "gitdir: ../admin\n").unwrap();
+                    link(&pointer, &root.join(".git"), false);
+                }
+            }
+            let exclude = if mode == "exclude" {
+                root.join(".git/info/exclude")
+            } else {
+                admin.join("info/exclude")
+            };
+            std::fs::remove_file(&exclude).unwrap();
+            let target = tmp.path().join("owned-exclude");
+            std::fs::write(&target, "").unwrap();
+            link(&target, &exclude, false);
+            std::fs::write(root.join("blocked.rs"), "fn old_blocked() {}\n").unwrap();
+            std::fs::write(root.join("healthy.rs"), "fn old_healthy() {}\n").unwrap();
+            let cold = LiveIndex::load(&root).unwrap();
+            assert!(cold.read().files.contains_key("blocked.rs"), "{mode}");
+            let (restored, _) = restore_for_verify(&cold.read(), &root);
+            let authority = crate::index_lifecycle::activation::project_source_authority(&root);
+            std::fs::write(&target, "/blocked.rs\n").unwrap();
+            assert!(
+                crate::process_util::hidden_command("git")
+                    .args(["check-ignore", "-q", "blocked.rs"])
+                    .current_dir(&root)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            assert!(
+                !LiveIndex::load(&root)
+                    .unwrap()
+                    .read()
+                    .files
+                    .contains_key("blocked.rs"),
+                "{mode}"
+            );
+            let discovered =
+                discover_files_from_source_anchor(&root, &restored, &authority, &|| false).unwrap();
+            assert!(
+                discovered.discovery_error.is_none(),
+                "{mode}: {:?}",
+                discovered.discovery_error
+            );
+            assert!(!discovered.files.iter().any(|path| path == "blocked.rs"));
+            assert!(discovered.files.iter().any(|path| path == "healthy.rs"));
+            assert_eq!(
+                path_ignored_from_source_anchor(&root, "blocked.rs", &authority),
+                Ok(true),
+                "{mode}"
+            );
+            let generation = restored.current_project_generation();
+            reverify_through_canonical_seam(
+                &restored,
+                &root,
+                "blocked.rs",
+                generation,
+                &authority,
+                authority.active_observer(),
+                &|| false,
+            )
+            .unwrap();
+            assert!(!restored.read().files.contains_key("blocked.rs"));
+            let updated = b"fn updated_healthy() {}\n";
+            std::fs::write(root.join("healthy.rs"), updated).unwrap();
+            reverify_through_canonical_seam(
+                &restored,
+                &root,
+                "healthy.rs",
+                generation,
+                &authority,
+                authority.active_observer(),
+                &|| false,
+            )
+            .unwrap();
+            assert_eq!(restored.read().files["healthy.rs"].content, updated);
+        }
     }
 
     #[cfg(any(feature = "server", feature = "embed"))]
