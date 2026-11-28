@@ -16,7 +16,7 @@ Keep all four targets. Measure request to first correct hit, first complete answ
 
 **25 November follow-up.** A two-crate control reproduced the watcher attribution by changing one private import into a public re-export. The first resolver correction removes the disconnected fixture from the top 15 of the pinned SymForge map. Its scoped arrow falls from 487 to 56; the independent source audit still gives zero. The clean three-call depth-one map medians were 35.663 s before and 36.055 s after. Keep #12 on hold until the direct imports and named re-export chains are correct. [Visible importer audit](LEDGER.md#visible-importer-audit-for-2)
 
-Eight paired code-mode controls also exposed a missed genuine importer. Both revisions resolve the crate root’s import when the target is `service.rs` and miss it when the same module lives in `service/mod.rs`. The candidate removes the unrelated fixture from every case. Recover the directory-module edge before promoting #2. On 5,127-file Moldwright the visible map still took 9.110 s through code mode and 7.812 s on the first embedded call. The two surfaces returned identical map bodies. On cetis.ceregister, which contains no Rust, the candidate's three-call median was 2.8–4.5% slower in both run orders. [Correctness controls, timings and parity](LEDGER.md#visible-importer-audit-for-2)
+Eight paired code-mode controls also exposed a missed genuine importer. Both revisions resolve the crate root’s import when the target is `service.rs` and miss it when the same module lives in `service/mod.rs`. The candidate removes the unrelated fixture from every case. Recover the directory-module edge before promoting #2. On 5,127-file Moldwright the visible map still took 9.110 s through code mode and 7.812 s on the first embedded call. The two surfaces returned identical map bodies. On private corpus A, which contains no Rust, the candidate's three-call median was 2.8–4.5% slower in both run orders. [Correctness controls, timings and parity](LEDGER.md#visible-importer-audit-for-2)
 
 On a separate 5,127-file Moldwright restore, verifying each snapshot file against its source took 32.458 s and post-restore verification took another 15.991 s. The successful stdio response arrived 50.233 s after launch and included a function confirmed in the pinned TypeScript source. All work before the first proof, including reading and decoding the snapshot, took at most 0.94 s. Five standalone replays on the same snapshot later measured a median 14.1 ms to read it and 127.1 ms to verify its checksum and decode it, with a likely warm file cache. Prioritize the two source checks and retain detection of edits made between them. [Snapshot restore measurements](LEDGER.md#snapshot-restore-to-first-hit-for-7)
 
@@ -39,7 +39,7 @@ Numbers are stable proposal IDs. Start with #1. Bring #6 and #4 forward for clie
 | Rank | One change | Expected gain and cost | Main risk and proof required |
 |---|---|---|---|
 | 1 | Skip dependency ranking when the existing directory rows already push **every key-type line** beyond the compact-map byte budget. Count eligible types only as far as needed to reproduce the omitted-line count. Use the existing budget and formatting routines. | Removes all candidate-by-reference scans for maps shaped like the observed SymForge root. Small formatter change. Visible-key and boundary cases keep the current path. | An off-by-one could alter the footer or hide a type. Compare the entire old/new rendered bytes, counts and ordering just below, at, and above the boundary, including zero/fewer than 15/exactly 15 types. Preserve the last directory row’s newline charge when types follow, first-overlong-row behavior and both truncation notices. Run first and repeated queries on SymForge and AAP. |
-| 2 | Establish the correct distinct importing files for the top 15 visible rows. Correct the demonstrated false edge once a failing fixture isolates the resolver path. | Corrects the context an agent receives. Preparing match strings once remains a separate performance candidate after correctness. | The arrow counts importers of the containing file. Verify actual file-level edges, aliases, same-stem modules, qualified calls and valid re-exports using an independent oracle. Text search assists the audit but can miss indirect imports. Check each intentional count/order change, then remeasure cetis.ceregister and SymForge depth 1. |
+| 2 | Establish the correct distinct importing files for the top 15 visible rows. Correct the demonstrated false edge once a failing fixture isolates the resolver path. | Corrects the context an agent receives. Preparing match strings once remains a separate performance candidate after correctness. | The arrow counts importers of the containing file. Verify actual file-level edges, aliases, same-stem modules, qualified calls and valid re-exports using an independent oracle. Text search assists the audit but can miss indirect imports. Check each intentional count/order change, then remeasure private corpus A and SymForge depth 1. |
 | 3 | Queue the watcher’s mandatory first reconciliation behind the active initial reload on an empty project. Register the watcher and retain its change/overflow events immediately. Keep the existing post-registration reconciliation and run it as soon as the base load settles. | May reduce competition during later portions of the measured 8–13 s cold path. In both traced five-second handoffs the scout finished before watcher activation. Medium. Both traces showed a full sweep finding zero current paths. The saved time is unknown until A/B; this alone cannot promise 3 s. | Preserve the mandatory sweep, startup failure recovery, and Starting state until event handling is actually available. During a real cold load, create, rename, edit and delete files before and after registration, force overflow, then compare first and settled answers to disk. Time each mid-load edit until the changed symbol becomes queryable or the obsolete path disappears. Reject if visibility or recovery materially slows, edits are lost, or end-to-hit latency fails to improve. |
 | 4 | Expose cold-load progress in `status` and the loading refusal. Reuse `ReloadProgressSink`'s discovered/parsed counters, register it for the daemon cold job, and report phase and observed counts from the same project and attempt. Publish bridge/authority state separately. Report an unknown total until scouting finishes. | A bot can tell whether to wait, query code, or query docs. Small/medium. No claim of shorter indexing time. | Discovered, skipped and parsed have different denominators. Never promise 100% before the corresponding view is queryable. Sample status through two live cold sessions, an empty repo, cancellation and a failed load. Give retry guidance while an ETA is uncalibrated. |
 | 5 | Add a narrow **bind** control for unbound local code-mode stdio. Take an explicit approved repository path outside the Python sandbox. Route through validated root admission and the existing session open/attach path. A replay of the same root returns the same project and current progress. | Removes the restart/configuration round trip for a roots-less client. Medium. Existing configured clients retain their startup flow. | Preserve operator allowlists, raw/canonical sensitive-root checks, physical-root identity, state placement, idempotency and session isolation. No protected override or arbitrary-path lookup in a read call. Prove the actual home-launched session can bind, find a repo-specific symbol and doc, and returns the same project ID on replay. A disallowed root must leave it unbound. Keep HTTP single-/multi-project restrictions. |
@@ -98,7 +98,7 @@ Windows installed `symforge.exe q <op> --root <repo>`. These are the owner's obs
 | Warm, already indexed | Git files | `q search_symbols` | `q search_knowledge` |
 |---|---:|---:|---:|
 | Agent_Army_Professionals (AAP) | 5,082 | 78–118 ms | 797 ms |
-| cetis.ceregister | 794 | 31–38 ms | 32 ms |
+| private corpus A | 794 | 31–38 ms | 32 ms |
 | moldwright | 5,536 | 160–205 ms | 156 ms |
 
 | First use, previously unindexed | Markdown files | Code query | Doc query | Warm symbol query |
@@ -113,8 +113,8 @@ Windows installed `symforge.exe q <op> --root <repo>`. These are the owner's obs
 | SymForge | 1,847 | 59.5 s | 35.5 s |
 | AAP | 5,082 | 73 s to daemon error | 60.0 s, success unverified |
 | moldwright | 5,536 | still loading at 120 s, 33 attempts | 26 ms |
-| cetis.ceregister | 794 | 14.3 s | 9.1 s |
-| ce-registry-pro | 2,051 | 12.6 s | 4.5 s |
+| private corpus A | 794 | 14.3 s | 9.1 s |
+| private corpus B | 2,051 | 12.6 s | 4.5 s |
 | terminal-commander | 1,085 | 8.7 s | 3.7 s |
 | fathom | 629 | 6.5 s | 1.0 s |
 | rtk | 287 | 2.4 s | 225 ms |
@@ -125,12 +125,12 @@ The first column of times includes attempts spaced by 0.5 s and has a 120 s stop
 
 ### Which slow roots actually show key types?
 
-The Gemini review identified three candidates for measuring PR 2. A replay on 24 November showed that only **cetis.ceregister** displayed a ranked type row at the root. The other two are additional PR 1 cases. Each pair below came from one warmed, local code-mode stdio session on a clean clone of the stated commit. Both calls returned the same rendered SHA-256 within each pair.
+The Gemini review identified three candidates for measuring PR 2. A replay on 24 November showed that only **private corpus A** displayed a ranked type row at the root. The other two are additional PR 1 cases. Each pair below came from one warmed, local code-mode stdio session on a clean clone of the stated commit. Both calls returned the same rendered SHA-256 within each pair.
 
 | Root and revision | Indexed files | Two compact-map RPC wall times | Returned key-type section |
 |---|---:|---:|---|
-| cetis.ceregister `d2cd33ea` | 766 | 8.647 / 8.428 s | Visible type rows |
-| ce-registry-pro `a50fe3fc` | 1,732 | 4.432 / 4.265 s | All 18 lines omitted |
+| private corpus A (private revision) | 766 | 8.647 / 8.428 s | Visible type rows |
+| private corpus B (private revision) | 1,732 | 4.432 / 4.265 s | All 18 lines omitted |
 | terminal-commander `a95e6843` | 1,039 | 3.219 / 3.170 s | All 18 lines omitted |
 
 Replay with `uv run --no-project python visible-roots-review.py` in the private evidence directory, TC job `01a20d584d5870388712d528373d62ff`, exit 0. The driver used the installed release with `SYMFORGE_NO_DAEMON=1`, verified a nonempty tree and the bound root, then issued `repo_map(detail="compact")` twice. It checked the returned type rows and omission footer. These two calls establish workload shape and baseline latency; use the full alternating series for a speedup claim.
@@ -175,7 +175,7 @@ The production AAP error is consistent with the query HTTP deadline. `DaemonSess
 | Clean checkout | Wall / CLI clock | Indexed files | Omitted directory / key-type lines | SHA-256 of returned UTF-8 map |
 |---|---:|---:|---:|---|
 | SymForge `3a4fb63d` | 39.757 / 39.670 s | 1,765 | 50 / 18 | `fa1b89ca21b29a431c502cdaa67faee93bb2bfbbd0a07d2abfcbca720c0530be` |
-| AAP `ab63525a` | 111.054 / 110.981 s | 4,345 | 15 / 18 | `edbe8b018b05dbb89503a7dc568f306f2fff21fd8d966115db0080804abfef56` |
+| AAP (private revision) | 111.054 / 110.981 s | 4,345 | 15 / 18 | `edbe8b018b05dbb89503a7dc568f306f2fff21fd8d966115db0080804abfef56` |
 
 ### Windows sampling and replay
 
@@ -209,13 +209,13 @@ A later instrumented run measured complete ranking intervals on a single publish
 | Fresh clone | First loading reply | Base / bridge event after first dispatch | Verified code hit | Verified doc hit |
 |---|---:|---:|---:|---:|
 | moldwright | 5.114 s | 7.497 / 7.497 s | **7.814 s** · `apps/engine/src/cli/bin.ts#main` | **7.814 s** · `.claude/skills/i18n-strings/SKILL.md` |
-| AAP | 5.289 s | 7.876 / 11.496 s | **8.035 s** · `00_brief/design/topics/tools/build-tokens.py#main` | **11.946 s** · `.agent/execplans/HANDOFF-2026-08-12-MC20-D041.md` |
+| AAP | 5.289 s | 7.876 / 11.496 s | **8.035 s** · the private code result | **11.946 s** · the private documentation result |
 
 The AAP code answer arrived 3.46 s before its bridge event. This directly demonstrates the early-code behavior. Both code and doc deadlines were missed on both roots. Replay from the private evidence directory with `uv run --no-project python first-hit.py moldwright Agent_Army_Professionals`. It issues `q search_symbols -a query=main -a limit=50` and `q search_knowledge -a query=<Moldwright or architecture> -a max_tokens=3000`, each with the explicit clone root. Full paired run, TC job `01a20cfdf2d472cd97d3167c0fe2989f`.
 
 These are elapsed spans emitted by the running Windows daemon. Both checkouts were clean local clones with an empty project state directory at first use. Each used its own control directory and foreground daemon. Their logs identify the exact clone in both the build-start and completion events. The timed client calls ran through Terminal Commander's `run_and_watch`. A release build for symbolization overlapped part of this investigation, so use the samples to locate work and repeat under controlled load before evaluating an optimization.
 
-| From `LiveIndex::build_reload_data starting`, unless marked duration | moldwright, `3d172845` | AAP, `ab63525a` |
+| From `LiveIndex::build_reload_data starting`, unless marked duration | moldwright, `3d172845` | AAP, (private revision) |
 |---|---:|---:|
 | Tracked files / tracked Markdown, `git ls-files` | 5,535 / 137 | 5,081 / 1,736 |
 | Scout complete, elapsed | 4.733 s | 3.621 s |
@@ -233,11 +233,12 @@ These are elapsed spans emitted by the running Windows daemon. Both checkouts we
 
 Rows overlap. In particular, the watcher was already running its first reconciliation during the initial build. Its first sweep reported 5,535 and 5,071 admitted respectively, with zero already current. That establishes concurrent work but does not measure its CPU share or prove it blocked publication. The AAP snapshot finished before bridge publication. Git temporal work ran in the background. Neither trace isolates parser CPU from read/admission time. The five-second session-open allowance returned a loading placeholder on both roots; preparing reload data continued independently. Time between starting the daemon and issuing the first query includes an operator gap and is excluded.
 
-**Reproduction.** Use a fresh local clone per cold run outside any source tree. With `$exe` defined above, set `$source` to the named original checkout, `$copy` to a new clone path, `$control` to a new private directory. For the recorded samples the clones were `C:/Target/symforge/index-speed/moldwright-daemon` and `aap-daemon` under the same parent. Both trace and client processes inherited these environment settings. Run the daemon in a separate foreground Terminal Commander job and retain the phase lines from stderr.
+**Reproduction.** Use a fresh local clone per cold run outside any source tree. For the private benchmark, set `SYMFORGE_PRIVATE_BENCHMARK_REVISION` to the commit in the private replay records. With `$exe` defined above, set `$source` to the named original checkout, `$copy` to a new clone path, `$control` to a new private directory. For the recorded samples the clones were `C:/Target/symforge/index-speed/moldwright-daemon` and `aap-daemon` under the same parent. Both trace and client processes inherited these environment settings. Run the daemon in a separate foreground Terminal Commander job and retain the phase lines from stderr.
 
 ```powershell
 git clone --local --no-hardlinks --quiet $source $copy
-$revision = if ((Split-Path -Leaf $source) -eq 'moldwright') { '3d172845ab17f6077db19061d22973462522c91a' } else { 'ab63525a45656f4232f7cc49886e7a63347c9694' }
+$revision = if ((Split-Path -Leaf $source) -eq 'moldwright') { '3d172845ab17f6077db19061d22973462522c91a' } else { $env:SYMFORGE_PRIVATE_BENCHMARK_REVISION }
+if ($revision -notmatch '^[0-9a-fA-F]{40}$') { throw 'Set the benchmark commit to a full Git SHA before replay.' }
 git -C $copy checkout --quiet --detach $revision
 if ((git -C $copy rev-parse HEAD) -ne $revision) { throw 'wrong revision' }
 if (Test-Path -LiteralPath (Join-Path $copy '.symforge')) { throw 'expected a fresh clone' }
@@ -249,7 +250,7 @@ Set-Location -LiteralPath $copy
 & $exe daemon
 ```
 
-In a second process with the same environment, run `& $exe q search_symbols --root $copy -a query=main -a limit=5` immediately, then again after the base load completes. Run `& $exe q search_knowledge --root $copy -a query=architecture` for AAP or `-a query=Moldwright` for moldwright after bridge publication. The first calls returned `index_loading` at 5,209 and 5,070 ms respectively in the CLI envelope. The repeated code queries returned five real AAP hits including `00_brief/design/topics/tools/build-tokens.py#main` (256 ms), and moldwright results under `apps/desktop-app/` (46 ms). AAP's 554 ms doc query returned ten hits including the tracked `.agent/execplans/HANDOFF-2026-08-12-MC20-D041.md`. Moldwright returned the tracked `.claude/skills/i18n-strings/SKILL.md`. The repeated requests in this series were issued manually; their service durations are not time-to-first-hit from cold open. A preliminary shared-daemon run lacked sufficient root evidence and is excluded.
+In a second process with the same environment, run `& $exe q search_symbols --root $copy -a query=main -a limit=5` immediately, then again after the base load completes. Run `& $exe q search_knowledge --root $copy -a query=architecture` for AAP or `-a query=Moldwright` for moldwright after bridge publication. The first calls returned `index_loading` at 5,209 and 5,070 ms respectively in the CLI envelope. The repeated code queries returned five real AAP hits including the private code result (256 ms), and moldwright results under `apps/desktop-app/` (46 ms). AAP's 554 ms doc query returned ten hits including the tracked the private documentation result. Moldwright returned the tracked `.claude/skills/i18n-strings/SKILL.md`. The repeated requests in this series were issued manually; their service durations are not time-to-first-hit from cold open. A preliminary shared-daemon run lacked sufficient root evidence and is excluded.
 
 **Native cold CPU samples.** On two additional fresh, pinned clones, attach Very Sleepy to the diagnostic daemon 70 ms after its indexing pool initialization event. Record all existing threads for six seconds with `sleepy.exe /q /a:<daemon-pid> /t:6 /o:<path>`. After publication, require the same independently known code hit as the first-hit driver. Both passed. Replay `uv run --no-project python cold-stacks.py` and inspect each printed per-run archive path with `uv run --no-project python profile-summary.py <capture>`. Terminal Commander job `01a20d10f817743ab296eb89fdf0b6dd`, exit 0.
 
@@ -323,7 +324,7 @@ The initial pilot used `o200k_base`, observed code-mode request and reply bytes,
 | SymForge `src/embed/parity/read_context.rs` | 2,141 | 663 | 409 | 527 |
 | SymForge `src/parsing/languages/elixir.rs` | 6,301 | 1,676 | 333 | 532 |
 | SymForge `src/index_lifecycle/embed_remediation.rs` | 37,780 | 9,132 | 344 | 2,074 |
-| AAP `07_app/crates/aap-core/src/identity.rs` | 16,423 | 5,148 | 339 | 1,712 |
+| AAP private source module | 16,423 | 5,148 | 339 | 1,712 |
 
 For the 2,141-byte file, a known name saved 254 tokens at the wire. Discovering the name first cost 273 tokens more than a direct read. The 37,780-byte case saved 6,714 tokens even with discovery. The four-tool schema was another 894 visible tokens when charged to a new session. On the 422,500-byte `src/live_index/persist.rs`, the broad discovery call returned a truncated preview costing 7,445 tokens. Searching for `snapshot_path_and_lock` within its directory cost 302 tokens, and retrieving the declaration at lines 71–109 cost 711. Together those calls cost 1,013 tokens against 90,478 for the raw file contents alone. Job `01a20dcfaac177cbb96043736110bb64`. Raw pilot receipts are in `direct-vs-symbol-20261124-144138` in the private replay directory, with `direct-vs-symbol-cost.py` as the driver. These observations establish route costs for named tasks. Default-map utility also depends on whether the hint changes the next action.
 
@@ -360,7 +361,7 @@ The implemented opt-in view is on `feat/map-read-cost` at `799b8007`. The final 
 
 Freeze source revisions and input trees, binary and flags, accepted query scopes and independent expected hits. Compare a baseline and **one** candidate in alternation. Keep the same host, power policy, worker limits and source placement. For cold passes, clone tracked bytes into distinct normal roots with no snapshot; record OS cache state as uncontrolled unless explicitly measured. For restore, restart the process on the *same* root with the snapshot present. For resident tests, check canonical root, generation, load source, trust and corpus counts before and after. Record peak bytes, timeout/error count and result evidence alongside elapsed time. Never subtract a nominal CLI startup constant.
 
-- **Map.** Run a first map per publication and repeated warm maps on AAP and moldwright, plus SymForge. For #2 audit real visible rows against proven file-level dependencies. Include a visibly ranked scope on each large workload and a controlled correctness fixture. Use cetis.ceregister for #2 and retain ce-registry-pro and terminal-commander as hidden-section controls for #1. [Pinned visibility replay](#which-slow-roots-actually-show-key-types) Use persistent MCP and CLI. Require the first and repeated maps on a ready publication under 2 s on the 5,000-file workloads, with zero timeouts. #1 requires identical bytes; #2 must justify each changed arrow and rank against the independent oracle. Include a real edit/rename and a temporal ranking change to catch stale reuse.
+- **Map.** Run a first map per publication and repeated warm maps on AAP and moldwright, plus SymForge. For #2 audit real visible rows against proven file-level dependencies. Include a visibly ranked scope on each large workload and a controlled correctness fixture. Use private corpus A for #2 and retain private corpus B and terminal-commander as hidden-section controls for #1. [Pinned visibility replay](#which-slow-roots-actually-show-key-types) Use persistent MCP and CLI. Require the first and repeated maps on a ready publication under 2 s on the 5,000-file workloads, with zero timeouts. #1 requires identical bytes; #2 must justify each changed arrow and rank against the independent oracle. Include a real edit/rename and a temporal ranking change to catch stale reuse.
 - **First code and docs.** Start before opening the project over code-mode stdio and capture status while reads wait. Report CLI timings separately. Independently confirm a distinctive source symbol and a distinctive doc path/heading from Git. Stop each clock only on that intended hit with appropriate trust and coverage. Report first partial, first complete, refusal windows and any gaps between probes. Require code under 3 s and doc success under 5 s, or demonstrate on a recorded client trace exactly what useful partial evidence the agent received by each deadline.
 - **Proof per PR.** Save the raw timing/count receipts or their sanitized projections, canonical roots, query input and result fingerprints for each run. Use at least five fresh starts for cold timing and twenty warm calls per shape for p50, p95 and maximum, including failures in the denominator. Repeat on a held-out repository before rollout. A benchmark shortcut that changes ranking, omits eligible docs, weakens source checks or regresses another supported surface fails regardless of speed.
 - **Deferred work.** A compiler flag, new allocator, snapshot format or service replacement has no measured justification here. Release already enables LTO. Keep the existing latest-stable toolchain and run proposed variants against the same release profile.
