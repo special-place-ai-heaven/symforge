@@ -237,9 +237,10 @@ fn path_exclusion_proof(
 ) -> Result<bool, String> {
     if crate::discovery::path_is_root_build_output(repo_root, relative_path) {
         let candidate = repo_root.join(relative_path);
-        return crate::git::GitRepo::open(repo_root)?
-            .is_tracked(&candidate)
-            .map(|tracked| !tracked);
+        let tracked = crate::git::GitRepo::open(repo_root)?.is_tracked(&candidate)?;
+        if !tracked {
+            return Ok(true);
+        }
     }
     crate::live_index::persist::path_ignored_from_source_anchor(repo_root, relative_path, authority)
 }
@@ -1900,6 +1901,11 @@ mod tests {
         index.add_path(Path::new(relative)).unwrap();
         index.write().unwrap();
         assert!(!path_exclusion_proof(root.path(), relative, &authority).unwrap());
+
+        // Tracked rescue only overrides the build-directory heuristic. A
+        // current source-anchored ignore rule still excludes the file.
+        std::fs::write(root.path().join(".ignore"), "target-review/source.rs\n").unwrap();
+        assert!(path_exclusion_proof(root.path(), relative, &authority).unwrap());
     }
 
     static GENERATED_OUTPUT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

@@ -4913,7 +4913,7 @@ impl SharedIndexHandle {
         path: &str,
         expected_gen: u64,
     ) -> FencedRemoval {
-        self.remove_file_with_fences(path, expected_gen, None, None, None, false, None)
+        self.remove_file_with_fences(path, expected_gen, None, None, None, None)
     }
 
     pub fn remove_file_at_publication_fence(&self, path: &str, expected: PublicationFence) -> bool {
@@ -4934,7 +4934,6 @@ impl SharedIndexHandle {
             None,
             Some(expected),
             None,
-            false,
             None,
         )
     }
@@ -4956,7 +4955,6 @@ impl SharedIndexHandle {
             None,
             None,
             Some(absolute_path),
-            false,
             None,
         )
     }
@@ -4982,7 +4980,6 @@ impl SharedIndexHandle {
                 Some(expected_entry),
                 None,
                 expected_entry.absolute_path.as_deref(),
-                true,
                 Some(&prove),
             )
         };
@@ -5004,7 +5001,6 @@ impl SharedIndexHandle {
         expected_scout_entry: Option<&crate::domain::ScoutedEntry>,
         expected_publication: Option<PublicationFence>,
         expected_absent_path: Option<&Path>,
-        non_regular_is_absent: bool,
         is_excluded: Option<&dyn Fn() -> Result<bool, String>>,
     ) -> FencedRemoval {
         let _wg = self.write_mutex.lock();
@@ -5050,7 +5046,10 @@ impl SharedIndexHandle {
         let needs_exclusion = if let Some(absolute_path) = expected_absent_path {
             match std::fs::symlink_metadata(absolute_path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                Ok(metadata) => !non_regular_is_absent || metadata.file_type().is_file(),
+                Ok(metadata) => {
+                    !(expected_scout_entry.is_some() && is_excluded.is_some())
+                        || metadata.file_type().is_file()
+                }
                 Err(error) => {
                     tracing::trace!(
                         path,
