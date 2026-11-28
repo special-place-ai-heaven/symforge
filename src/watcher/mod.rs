@@ -181,7 +181,7 @@ fn event_changes_ignore_rules(event: &notify::Event, root: &Path) -> bool {
                 && (event.paths.len() > 1 || std::fs::metadata(event_path).is_err());
         }
         let rule_file =
-            name == ".gitignore" || name == ".ignore" || relative == ".git/info/exclude";
+            name == ".gitignore" || name == ".ignore" || git_info_exclude_scope(path).is_some();
         if !rule_file {
             return false;
         }
@@ -199,6 +199,38 @@ fn event_changes_ignore_rules(event: &notify::Event, root: &Path) -> bool {
     })
 }
 
+fn git_info_exclude_scope(path: &Path) -> Option<&Path> {
+    let info = path.parent()?;
+    let git_dir = info.parent()?;
+    (path.file_name()? == "exclude"
+        && info.file_name()? == "info"
+        && git_dir.file_name()? == ".git")
+        .then(|| git_dir.parent())
+        .flatten()
+}
+
+fn ignore_rule_scope_is_active(repo_root: &Path, shared: &SharedIndex, scope: &Path) -> bool {
+    if scope
+        .components()
+        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return true;
+    }
+    let Ok(metadata) = std::fs::symlink_metadata(repo_root.join(scope)) else {
+        return true;
+    };
+    if !metadata.file_type().is_dir() {
+        return true;
+    }
+    if crate::discovery::path_is_hard_scope_excluded(scope) || shared.is_source_excluded(scope) {
+        return false;
+    }
+    let Some(relative) = scope.to_str() else {
+        return true;
+    };
+    !shared.read().is_path_gitignored(relative)
+}
+
 fn reconcile_for_ignore_rule_events<'a>(
     events: impl IntoIterator<Item = &'a notify::Event>,
     root: &Path,
@@ -211,8 +243,8 @@ fn reconcile_for_ignore_rule_events<'a>(
             && event.paths.iter().any(|event_path| {
                 normalize_event_path(event_path, root).is_some_and(|relative| {
                     let path = Path::new(&relative);
-                    let scope = if relative == ".git/info/exclude" {
-                        path.parent().and_then(Path::parent).and_then(Path::parent)
+                    let scope = if let Some(scope) = git_info_exclude_scope(path) {
+                        Some(scope)
                     } else if matches!(path.file_name(), Some(name) if name == ".git") {
                         path.parent()
                     } else if matches!(path.file_name(), Some(name) if name == ".gitignore" || name == ".ignore") {
@@ -1504,8 +1536,11 @@ pub async fn run_watcher_with_stop(
                                     events.iter().map(|event| &event.event),
                                     &root_clone,
                                     |scope| {
-                                        !crate::discovery::path_is_hard_scope_excluded(scope)
-                                            && !shared_clone.is_source_excluded(scope)
+                                        ignore_rule_scope_is_active(
+                                            &root_clone,
+                                            &shared_clone,
+                                            scope,
+                                        )
                                     },
                                     || {
                                         if shared_clone.current_project_generation()
@@ -1880,6 +1915,67 @@ mod tests {
             || calls.set(calls.get() + 1),
         ));
         assert_eq!(calls.get(), 1, "renaming a .git pointer reconciles once");
+    }
+
+    #[test]
+    fn nested_git_info_exclude_reconciles_for_its_repository_root() {
+        use notify::event::ModifyKind;
+        use std::cell::Cell;
+
+        let root = TempDir::new().unwrap();
+        let exclude = root.path().join("nested/.git/info/exclude");
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&exclude, b"rule\n").unwrap();
+        let event = [notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(exclude)];
+        let saw_nested_scope = Cell::new(false);
+        let calls = Cell::new(0);
+
+        assert!(reconcile_for_ignore_rule_events(
+            event.iter(),
+            root.path(),
+            |scope| {
+                saw_nested_scope.set(scope == Path::new("nested"));
+                true
+            },
+            || calls.set(calls.get() + 1),
+        ));
+        assert!(saw_nested_scope.get());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn ignore_rule_events_in_ignored_scopes_are_skipped_but_uncertain_scopes_are_active() {
+        use notify::event::ModifyKind;
+        use std::cell::Cell;
+
+        let root = TempDir::new().unwrap();
+        git2::Repository::init(root.path()).unwrap();
+        std::fs::write(root.path().join(".gitignore"), "vendor/\n").unwrap();
+        let rule = root.path().join("vendor/.gitignore");
+        std::fs::create_dir_all(rule.parent().unwrap()).unwrap();
+        std::fs::write(&rule, "nested-rule\n").unwrap();
+        let shared = crate::live_index::LiveIndex::load(root.path()).unwrap();
+        assert!(shared.read().is_path_gitignored("vendor"));
+
+        let event = [notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(rule)];
+        let calls = Cell::new(0);
+        assert!(!reconcile_for_ignore_rule_events(
+            event.iter(),
+            root.path(),
+            |scope| ignore_rule_scope_is_active(root.path(), &shared, scope),
+            || calls.set(calls.get() + 1),
+        ));
+        assert_eq!(calls.get(), 0);
+        assert!(ignore_rule_scope_is_active(
+            root.path(),
+            &shared,
+            Path::new("missing")
+        ));
+        assert!(ignore_rule_scope_is_active(
+            root.path(),
+            &shared,
+            Path::new("")
+        ));
     }
 
     #[test]
