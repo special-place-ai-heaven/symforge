@@ -518,7 +518,13 @@ impl LiveIndex {
                     // labels are honest best-effort, NOT soundness proofs — the
                     // rendered reasons say "heuristic". A genuine repo-owned `src/`
                     // partial matches none of these and stays Unexpected (loud).
-                    match classify_heuristic_partial_bucket(path, file, self.gitignore.as_ref()) {
+                    match classify_heuristic_partial_bucket(
+                        path,
+                        file,
+                        self.gitignore
+                            .as_ref()
+                            .and_then(|rules| rules.noise.as_ref()),
+                    ) {
                         HeuristicPartialBucket::Vendor => {
                             expected_vendor_partial_parse_files.push(path.clone());
                         }

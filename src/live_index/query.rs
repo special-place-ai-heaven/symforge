@@ -3865,7 +3865,10 @@ impl LiveIndex {
     /// Capture the data needed to render `repo_outline` without holding the read lock.
     pub fn capture_repo_outline_view(&self) -> RepoOutlineView {
         use crate::live_index::search::NoisePolicy;
-        let gi_ref = self.gitignore.as_ref();
+        let gi_ref = self
+            .gitignore
+            .as_ref()
+            .and_then(|rules| rules.noise.as_ref());
         // US3 / SC-004: when the index knows its canonical root, drop any stored
         // path that resolves outside it (absolute-escape or `..`-escape). No root
         // recorded (empty/bootstrap index) => no filtering.

@@ -750,7 +750,7 @@ fn root_below_the_repository_top() -> (TempDir, std::path::PathBuf) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_linked_worktree_restore_honours_the_common_info_exclude() {
+async fn a_linked_worktree_with_a_relative_gitdir_restore_honours_common_excludes() {
     let tmp = tempfile::tempdir().unwrap();
     let main = tmp.path().join("main");
     fs::create_dir_all(&main).unwrap();
@@ -759,18 +759,52 @@ async fn a_linked_worktree_restore_honours_the_common_info_exclude() {
     git(&main, &["add", "-A"]);
     git(&main, &["commit", "-qm", "init"]);
     let worktree = tmp.path().join("linked");
-    git(
-        &main,
-        &["worktree", "add", "-q", worktree.to_str().unwrap()],
-    );
+    let relative_worktree = symforge::process_util::hidden_command("git")
+        .args(["worktree", "add", "--relative-paths", "-q"])
+        .arg(&worktree)
+        .current_dir(&main)
+        .output()
+        .unwrap();
+    if !relative_worktree.status.success() {
+        let error = String::from_utf8_lossy(&relative_worktree.stderr);
+        assert!(
+            error.contains("unknown option") && error.contains("relative-paths"),
+            "{error}"
+        );
+        git(
+            &main,
+            &["worktree", "add", "-q", worktree.to_str().unwrap()],
+        );
+        // Git <2.48 needs equivalent pointers; open the existing hidden Windows file.
+        let mut marker = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(worktree.join(".git"))
+            .unwrap();
+        std::io::Write::write_all(&mut marker, b"gitdir: ../main/.git/worktrees/linked\n").unwrap();
+    }
     assert!(
         worktree.join(".git").is_file(),
         "a linked worktree has a .git file"
     );
-    fs::write(main.join(".git/info/exclude"), "hidden/\n").unwrap();
+    let pointer = fs::read_to_string(worktree.join(".git")).unwrap();
+    assert!(pointer.starts_with("gitdir: ../"), "{pointer}");
+    fs::write(main.join(".git/info/exclude"), "hidden/\npayload/*\n").unwrap();
+    fs::write(
+        worktree.join(".gitignore"),
+        "!/payload/kept.ts\n!hidden/keep.ts\n",
+    )
+    .unwrap();
+    fs::write(worktree.join(".ignore"), "!/payload/dot.ts\n").unwrap();
     write_fixture(
         &worktree,
-        &[("hidden/b.ts", "export function hidden() {}\n")],
+        &[
+            ("hidden/b.ts", "export function hidden() {}\n"),
+            ("hidden/keep.ts", "export function pruned() {}\n"),
+            ("payload/kept.ts", "export function kept() {}\n"),
+            ("payload/dot.ts", "export function dot() {}\n"),
+            ("payload/drop.ts", "export function drop() {}\n"),
+        ],
     );
 
     let cold = file_set(&LiveIndex::load(&worktree).unwrap());
@@ -778,6 +812,9 @@ async fn a_linked_worktree_restore_honours_the_common_info_exclude() {
         !cold.iter().any(|path| path.starts_with("hidden/")),
         "{cold:?}"
     );
+    assert!(cold.contains(&"payload/kept.ts".to_string()), "{cold:?}");
+    assert!(cold.contains(&"payload/dot.ts".to_string()), "{cold:?}");
+    assert!(!cold.contains(&"payload/drop.ts".to_string()), "{cold:?}");
     let placement = placement_for(&worktree);
     let first_restore = checkpoint_and_restore(&worktree, &placement).await;
     assert_eq!(file_set(&first_restore), cold);
@@ -787,7 +824,6 @@ async fn a_linked_worktree_restore_honours_the_common_info_exclude() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "documents a gap: restore does not apply parent-directory .gitignore rules or the enclosing repository's info/exclude to a root below the repository top"]
 async fn a_root_below_the_repository_top_restores_the_cold_file_set() {
     let (_tmp, root) = root_below_the_repository_top();
     let cold = file_set(&LiveIndex::load(&root).unwrap());
@@ -977,6 +1013,33 @@ async fn a_separate_git_dir_restore_honours_its_own_info_exclude() {
     assert_eq!(file_set(&restored), cold);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bare_relative_commondir_resolves_from_the_administrative_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let admin = tmp.path().join("admin");
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    git(
+        tmp.path(),
+        &[
+            "init",
+            "--bare",
+            "-q",
+            admin.join("common").to_str().unwrap(),
+        ],
+    );
+    git(&admin.join("common"), &["config", "core.bare", "false"]);
+    fs::copy(admin.join("common/HEAD"), admin.join("HEAD")).unwrap();
+    fs::write(admin.join("commondir"), "common\n").unwrap();
+    fs::write(root.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+    fs::write(admin.join("common/info/exclude"), "omitted.ts\n").unwrap();
+    write_fixture(&root, &[("omitted.ts", "export function omitted() {}\n")]);
+    let cold = file_set(&LiveIndex::load(&root).unwrap());
+    assert!(!cold.contains(&"omitted.ts".to_string()), "{cold:?}");
+    let restored = checkpoint_and_restore(&root, &placement_for(&root)).await;
+    assert_eq!(file_set(&restored), cold);
+}
+
 const NESTED_GEN: &str = "libs/foo/build/gen.ts";
 
 fn nested_repository_fixture() -> (TempDir, std::path::PathBuf, StatePlacement) {
@@ -1001,17 +1064,20 @@ fn nested_content(shared: &SharedIndex) -> Option<Vec<u8>> {
 const NESTED_EDIT: &str = "export function gen() {}\nexport function edited() {}\n";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "documents a gap: the watcher applies outer .gitignore rules inside a nested repository, so an edit to a file the cold walk indexes is never re-read"]
 async fn the_watcher_updates_a_file_inside_a_nested_repository_that_outer_rules_name() {
     let (_tmp, root, _placement) = nested_repository_fixture();
-    let shared = LiveIndex::load(&root).unwrap();
+    assert_watcher_refreshes_reincluded_file(&root).await;
+}
+
+async fn assert_watcher_refreshes_reincluded_file(root: &Path) {
+    let shared = LiveIndex::load(root).unwrap();
     assert!(
         nested_content(&shared).is_some(),
         "the cold load indexes the nested repository's file"
     );
     let info = Arc::new(Mutex::new(WatcherInfo::default()));
     let watcher = tokio::spawn(run_watcher(
-        root.clone(),
+        root.to_path_buf(),
         Arc::clone(&shared),
         Arc::clone(&info),
     ));
@@ -1037,16 +1103,176 @@ async fn the_watcher_updates_a_file_inside_a_nested_repository_that_outer_rules_
     );
 }
 
+fn dotignore_fixture() -> (TempDir, std::path::PathBuf, StatePlacement) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q"]);
+    fs::write(root.join(".gitignore"), "build/\n").unwrap();
+    fs::write(root.join(".ignore"), "!libs/foo/build/\n").unwrap();
+    write_fixture(&root, &[(NESTED_GEN, "export function gen() {}\n")]);
+    let placement = placement_for(&root);
+    (tmp, root, placement)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "documents a gap: the restore verify applies outer .gitignore rules inside a nested repository, so a file the cold walk indexes is dropped when it changed while the server was down"]
-async fn a_restore_refreshes_a_file_inside_a_nested_repository_edited_while_down() {
+async fn the_watcher_refreshes_a_dotignore_reincluded_file() {
+    let (_tmp, root, _placement) = dotignore_fixture();
+    assert_watcher_refreshes_reincluded_file(&root).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nested_repository_keeps_files_the_outer_rules_would_ignore_after_a_restore() {
     let (_tmp, root, placement) = nested_repository_fixture();
-    let fresh = LiveIndex::load(&root).unwrap();
-    assert!(nested_content(&fresh).is_some());
-    persist::checkpoint_shared_index(&fresh, &root, &placement).expect("checkpoint");
-    drop(fresh);
+    let cold = file_set(&LiveIndex::load(&root).unwrap());
+    assert!(cold.contains(&NESTED_GEN.to_string()));
+    let restored = checkpoint_and_restore(&root, &placement).await;
+    assert_eq!(file_set(&restored), cold);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dotignore_reinclude_survives_a_restore() {
+    let (_tmp, root, placement) = dotignore_fixture();
+    let cold = file_set(&LiveIndex::load(&root).unwrap());
+    assert!(cold.contains(&NESTED_GEN.to_string()));
+    let restored = checkpoint_and_restore(&root, &placement).await;
+    assert_eq!(file_set(&restored), cold);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rule_only_changes_reconcile_untouched_files_and_refresh_the_watcher_cache() {
+    let (_tmp, root, _placement) = dotignore_fixture();
+    let shared = LiveIndex::load(&root).unwrap();
+    assert!(nested_content(&shared).is_some());
+    let info = Arc::new(Mutex::new(WatcherInfo::default()));
+    let watcher = tokio::spawn(run_watcher(root.clone(), shared.clone(), info.clone()));
+    wait_for(|| info.lock().state == WatcherState::Active).await;
+    fs::write(root.join(".ignore"), "").unwrap();
+    wait_for_removal(&shared, &info).await;
+    git(&root.join("libs/foo"), &["init", "-q"]);
+    wait_for(|| nested_content(&shared).is_some()).await;
+    fs::remove_dir_all(root.join("libs/foo/.git")).unwrap();
+    wait_for(|| nested_content(&shared).is_none()).await;
+    fs::write(root.join(".ignore"), "!libs/foo/build/\n").unwrap();
+    wait_for(|| nested_content(&shared).is_some()).await;
     fs::write(root.join(NESTED_GEN), NESTED_EDIT).unwrap();
-    let snapshot = persist::load_snapshot(&root, &placement).expect("snapshot restores");
+    wait_for(|| nested_content(&shared).as_deref() == Some(NESTED_EDIT.as_bytes())).await;
+    watcher.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn info_exclude_changes_reconcile_untouched_files_and_later_edits() {
+    let (_tmp, root, _placement) = dotignore_fixture();
+    fs::write(root.join(".ignore"), "").unwrap();
+    fs::write(root.join(".gitignore"), "").unwrap();
+    let shared = LiveIndex::load(&root).unwrap();
+    assert!(nested_content(&shared).is_some());
+    let info = Arc::new(Mutex::new(WatcherInfo::default()));
+    let watcher = tokio::spawn(run_watcher(root.clone(), shared.clone(), info.clone()));
+    wait_for(|| info.lock().state == WatcherState::Active).await;
+    fs::write(root.join(".git/info/exclude"), "build/\n").unwrap();
+    wait_for_removal(&shared, &info).await;
+    fs::write(root.join(".git/info/exclude"), "").unwrap();
+    wait_for(|| nested_content(&shared).is_some()).await;
+    fs::write(root.join(NESTED_GEN), NESTED_EDIT).unwrap();
+    wait_for(|| nested_content(&shared).as_deref() == Some(NESTED_EDIT.as_bytes())).await;
+    fs::write(root.join(".git/info/exclude"), "build/\n").unwrap();
+    wait_for(|| nested_content(&shared).is_none()).await;
+    fs::write(root.join(NESTED_GEN), "export function blocked() {}\n").unwrap();
+    fs::write(root.join("control.ts"), NESTED_EDIT).unwrap();
+    wait_for(|| shared.read().get_file("control.ts").is_some()).await;
+    assert!(nested_content(&shared).is_none());
+    watcher.abort();
+}
+
+#[track_caller]
+fn wait_for(predicate: impl Fn() -> bool) -> impl std::future::Future<Output = ()> {
+    let caller = std::panic::Location::caller();
+    async move {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !predicate() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("watcher reconciles the current rules at {caller}"));
+    }
+}
+
+async fn wait_for_removal(shared: &SharedIndex, info: &Arc<Mutex<WatcherInfo>>) {
+    let removed = tokio::time::timeout(Duration::from_secs(10), async {
+        while nested_content(shared).is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        removed.is_ok(),
+        "watcher {:?}, plan {:?}",
+        info.lock().state,
+        shared.scout_plan().map(|plan| (
+            plan.coverage,
+            plan.entries
+                .iter()
+                .map(|entry| entry.path.normalized_utf8.clone())
+                .collect::<Vec<_>>(),
+            plan.issues.clone()
+        ))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incomplete_higher_priority_rules_do_not_evict_a_saved_row() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q"]);
+    write_fixture(
+        &root,
+        &[("payload/saved.ts", "export function saved() {}\n")],
+    );
+    let placement = placement_for(&root);
+    let fresh = LiveIndex::load(&root).unwrap();
+    persist::checkpoint_shared_index(&fresh, &root, &placement).unwrap();
+    drop(fresh);
+    fs::write(root.join(".gitignore"), "payload/\n").unwrap();
+    fs::write(root.join(".ignore"), [0xff, 0xfe]).unwrap();
+    let snapshot = persist::load_snapshot(&root, &placement).unwrap();
+    let mtimes = snapshot
+        .files
+        .iter()
+        .map(|(path, file)| (path.clone(), file.mtime_secs))
+        .collect();
+    let restored = SharedIndexHandle::shared(persist::snapshot_to_live_index(snapshot, &root));
+    persist::background_verify(
+        restored.clone(),
+        root.clone(),
+        mtimes,
+        project_source_authority(&root).active_observer(),
+    )
+    .await;
+    assert!(file_set(&restored).contains(&"payload/saved.ts".to_string()));
+    assert_ne!(
+        restored.read().snapshot_verify_state(),
+        SnapshotVerifyState::completed_without_mismatches()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_drops_an_unchanged_file_excluded_by_new_ancestor_rules() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let root = repo.join("project");
+    fs::create_dir_all(&root).unwrap();
+    git(&repo, &["init", "-q"]);
+    write_fixture(&root, &[("payload/old.ts", "export function old() {}\n")]);
+    let placement = placement_for(&root);
+    let fresh = LiveIndex::load(&root).unwrap();
+    assert!(file_set(&fresh).contains(&"payload/old.ts".to_string()));
+    persist::checkpoint_shared_index(&fresh, &root, &placement).unwrap();
+    drop(fresh);
+    fs::write(repo.join(".gitignore"), "/project/payload/\n").unwrap();
+    let snapshot = persist::load_snapshot(&root, &placement).unwrap();
     let mtimes = snapshot
         .files
         .iter()
@@ -1058,6 +1284,43 @@ async fn a_restore_refreshes_a_file_inside_a_nested_repository_edited_while_down
         root.clone(),
         mtimes,
         project_source_authority(&root).active_observer(),
+    )
+    .await;
+    let cold = file_set(&LiveIndex::load(&root).unwrap());
+    assert!(!cold.contains(&"payload/old.ts".to_string()));
+    assert_eq!(file_set(&restored), cold);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_refreshes_a_file_inside_a_nested_repository_edited_while_down() {
+    let (_tmp, root, placement) = nested_repository_fixture();
+    assert_restore_refreshes_reincluded_file(&root, &placement).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_refreshes_a_dotignore_reincluded_file_edited_while_down() {
+    let (_tmp, root, placement) = dotignore_fixture();
+    assert_restore_refreshes_reincluded_file(&root, &placement).await;
+}
+
+async fn assert_restore_refreshes_reincluded_file(root: &Path, placement: &StatePlacement) {
+    let fresh = LiveIndex::load(root).unwrap();
+    assert!(nested_content(&fresh).is_some());
+    persist::checkpoint_shared_index(&fresh, root, placement).expect("checkpoint");
+    drop(fresh);
+    fs::write(root.join(NESTED_GEN), NESTED_EDIT).unwrap();
+    let snapshot = persist::load_snapshot(root, placement).expect("snapshot restores");
+    let mtimes = snapshot
+        .files
+        .iter()
+        .map(|(path, file)| (path.clone(), file.mtime_secs))
+        .collect();
+    let restored = SharedIndexHandle::shared(persist::snapshot_to_live_index(snapshot, root));
+    persist::background_verify(
+        Arc::clone(&restored),
+        root.to_path_buf(),
+        mtimes,
+        project_source_authority(root).active_observer(),
     )
     .await;
     assert_eq!(
