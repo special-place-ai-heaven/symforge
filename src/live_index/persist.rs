@@ -3040,7 +3040,7 @@ fn stat_check_files_from_view(
                 .map(|files| DiscoveredSource {
                     files: files.into_iter().map(|file| file.relative_path).collect(),
                     observed: HashMap::new(),
-                    visibility_complete: false,
+                    discovery_error: None,
                 })
                 .map_err(|error| AnchoredDiscoveryError::Failed(error.to_string()))
         },
@@ -3051,9 +3051,10 @@ fn stat_check_files_from_view(
 struct DiscoveredSource {
     files: Vec<String>,
     observed: HashMap<String, (u64, u64)>,
-    visibility_complete: bool,
+    discovery_error: Option<String>,
 }
 
+#[derive(Debug)]
 enum AnchoredDiscoveryError {
     #[cfg(any(feature = "server", feature = "embed"))]
     Cancelled,
@@ -3091,22 +3092,19 @@ fn stat_check_files_from_view_with(
         "snapshot verify: new-file discovery finished in {:?}",
         phase.elapsed()
     );
-    let (discovered_files, walk_observed, visibility_complete, discovery_failure) = match discovered
-    {
+    let (discovered_files, walk_observed, discovery_failure) = match discovered {
         Ok(DiscoveredSource {
             files,
             observed,
-            visibility_complete,
-        }) => (files, observed, visibility_complete, None),
+            discovery_error,
+        }) => (files, observed, discovery_error),
         #[cfg(any(feature = "server", feature = "embed"))]
         Err(AnchoredDiscoveryError::Cancelled) => return None,
         Err(AnchoredDiscoveryError::Failed(e)) => {
             warn!("stat_check_files: discover_files failed: {e}");
-            (Vec::new(), HashMap::new(), false, Some(e))
+            (Vec::new(), HashMap::new(), Some(e))
         }
     };
-    let visible: std::collections::HashSet<&str> =
-        discovered_files.iter().map(String::as_str).collect();
 
     let mut changed = Vec::new();
     let mut deleted = Vec::new();
@@ -3125,10 +3123,7 @@ fn stat_check_files_from_view_with(
         let pending: Vec<&str> = chunk
             .iter()
             .zip(&from_walk)
-            .filter(|(file, walked)| {
-                walked.is_none()
-                    && (!visibility_complete || visible.contains(file.relative_path.as_str()))
-            })
+            .filter(|(_, walked)| walked.is_none())
             .map(|(file, _)| file.relative_path.as_str())
             .collect();
         observed_individually += pending.len();
@@ -3139,10 +3134,6 @@ fn stat_check_files_from_view_with(
         }
         .into_iter();
         for (file, walked) in chunk.iter().zip(from_walk) {
-            if visibility_complete && !visible.contains(file.relative_path.as_str()) {
-                deleted.push(file.relative_path.clone());
-                continue;
-            }
             let Some(observed) = walked
                 .map(|metadata| Ok(Some(metadata)))
                 .or_else(|| fetched.next())
@@ -3230,6 +3221,7 @@ fn discover_files_from_source_anchor_within(
     let mut level = vec![(PathBuf::from("."), ancestors)];
     let mut files = Vec::new();
     let mut observed = HashMap::new();
+    let mut discovery_error = None;
     let mut visited = 0usize;
     while !level.is_empty() {
         let mut next_level = Vec::new();
@@ -3272,6 +3264,12 @@ fn discover_files_from_source_anchor_within(
                 };
                 let entries =
                     listing?.ok_or_else(|| "an admitted source directory vanished".to_string())?;
+                visited = visited.saturating_add(entries.len());
+                if visited > max_entries {
+                    return Err("admitted source discovery exceeds its file bound"
+                        .to_string()
+                        .into());
+                }
                 let listed_rule = |name: &str| {
                     entries
                         .iter()
@@ -3279,75 +3277,31 @@ fn discover_files_from_source_anchor_within(
                 };
                 let has_dotignore = listed_rule(".ignore");
                 let has_gitignore = listed_rule(".gitignore");
-                let (dotignore, gitignore) = authority
-                    .with_source_anchor_read(|lease| {
-                        Ok((
-                            if has_dotignore {
-                                crate::index_lifecycle::physical_root::read_regular_beneath(
-                                    lease,
-                                    &directory.0.join(".ignore"),
-                                    256 * 1024,
-                                )?
-                            } else {
-                                None
-                            },
-                            if has_gitignore {
-                                crate::index_lifecycle::physical_root::read_regular_beneath(
-                                    lease,
-                                    &directory.0.join(".gitignore"),
-                                    256 * 1024,
-                                )?
-                            } else {
-                                None
-                            },
-                        ))
-                    })
-                    .map_err(|_| "an admitted ignore file could not be read".to_string())?;
-                if (has_dotignore && dotignore.is_none()) || (has_gitignore && gitignore.is_none())
-                {
-                    return Err("an admitted ignore file vanished".to_string().into());
-                }
-                let decode = |bytes: Option<Vec<u8>>| {
-                    bytes
-                        .map(String::from_utf8)
-                        .transpose()
-                        .map_err(|_| "an admitted ignore file is not UTF-8".to_string())
-                };
-                let dotignore = decode(dotignore)?;
-                let gitignore = decode(gitignore)?;
                 let has_git = entries.iter().any(|entry| {
                     entry
                         .relative
                         .file_name()
                         .is_some_and(|name| name == ".git")
                 });
-                if entries.iter().any(|entry| {
-                    entry
-                        .relative
-                        .file_name()
-                        .is_some_and(|name| name == ".git")
-                        && matches!(
-                            entry.kind,
-                            AnchoredEntryKind::Link | AnchoredEntryKind::Other
-                        )
-                }) {
-                    return Err("an admitted repository marker is not readable metadata"
-                        .to_string()
-                        .into());
-                }
-                let context = crate::discovery::IgnoreContext::child(
-                    directory.1.clone(),
-                    &root.join(&directory.0),
-                    dotignore.as_deref(),
-                    gitignore.as_deref(),
-                    has_git,
-                )
-                .map_err(|_| "admitted ignore rules could not be compiled".to_string())?;
-                visited = visited.saturating_add(entries.len());
-                if visited > max_entries {
-                    return Err("admitted source discovery exceeds its file bound"
-                        .to_string()
-                        .into());
+                let context = match anchored_ignore_child(
+                    root,
+                    &directory.0,
+                    Arc::clone(&directory.1),
+                    authority,
+                    Some((has_dotignore, has_gitignore, has_git)),
+                ) {
+                    Ok(context) => context,
+                    Err(_) => {
+                        discovery_error.get_or_insert_with(|| {
+                            "an admitted ignore directory could not be observed".to_string()
+                        });
+                        continue;
+                    }
+                };
+                if !context.is_complete() {
+                    discovery_error.get_or_insert_with(|| {
+                        "some applicable ignore rules are incomplete".to_string()
+                    });
                 }
                 for entry in entries {
                     if crate::discovery::path_is_hard_scope_excluded(&entry.relative)
@@ -3374,12 +3328,10 @@ fn discover_files_from_source_anchor_within(
                             next_level.push((entry.relative, context.clone()))
                         }
                         AnchoredEntryKind::Regular => {
-                            if crate::domain::LanguageId::from_path(&relative).is_some() {
-                                if let Some(modified_secs) = entry.modified_secs {
-                                    observed.insert(relative.clone(), (entry.len, modified_secs));
-                                }
-                                files.push(relative);
+                            if let Some(modified_secs) = entry.modified_secs {
+                                observed.insert(relative.clone(), (entry.len, modified_secs));
                             }
+                            files.push(relative);
                         }
                         AnchoredEntryKind::Link | AnchoredEntryKind::Other => {}
                     }
@@ -3393,7 +3345,7 @@ fn discover_files_from_source_anchor_within(
     Ok(DiscoveredSource {
         files,
         observed,
-        visibility_complete: true,
+        discovery_error,
     })
 }
 
@@ -3534,6 +3486,14 @@ fn publish_snapshot_verify_from_source_anchor(
             absent || path_ignored_from_source_anchor(root, relative, authority).unwrap_or(false)
         },
         |relative, scouted| {
+            if verify_path_excluded(index, relative)
+                || !matches!(
+                    path_ignored_from_source_anchor(root, relative, authority),
+                    Ok(false)
+                )
+            {
+                return false;
+            }
             authority
                 .with_source_anchor_read(|lease| {
                     if !crate::index_lifecycle::physical_root::exact_spelling_beneath(
@@ -4124,60 +4084,148 @@ pub(crate) fn path_ignored_from_source_anchor(
     relative: &str,
     authority: &crate::index_lifecycle::activation::ProjectSourceAuthority,
 ) -> Result<bool, String> {
-    let path = Path::new(relative);
-    if path
-        .components()
-        .any(|part| !matches!(part, std::path::Component::Normal(_)))
-    {
-        return Err("the exclusion path is not root-relative".to_string());
+    AnchoredIgnoreRules::new(root, authority)?.is_ignored(relative)
+}
+
+#[cfg(any(feature = "server", feature = "embed"))]
+struct AnchoredIgnoreRules<'a> {
+    root: &'a Path,
+    authority: &'a crate::index_lifecycle::activation::ProjectSourceAuthority,
+    ancestors: Arc<crate::discovery::IgnoreContext>,
+    directories: HashMap<PathBuf, Arc<crate::discovery::IgnoreContext>>,
+}
+
+#[cfg(any(feature = "server", feature = "embed"))]
+impl<'a> AnchoredIgnoreRules<'a> {
+    fn new(
+        root: &'a Path,
+        authority: &'a crate::index_lifecycle::activation::ProjectSourceAuthority,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            root,
+            authority,
+            ancestors: crate::discovery::IgnoreContext::ancestors(root)
+                .map_err(|_| "ancestor ignore rules could not be compiled".to_string())?,
+            directories: HashMap::new(),
+        })
     }
-    let mut context = crate::discovery::IgnoreContext::ancestors(root)
-        .map_err(|_| "ancestor ignore rules could not be read".to_string())?;
-    let parents: Vec<_> = path
-        .parent()
-        .unwrap_or_else(|| Path::new(""))
-        .ancestors()
-        .collect();
-    for directory in parents.into_iter().rev() {
-        if !directory.as_os_str().is_empty() && context.is_ignored(&root.join(directory), true) {
-            authority
-                .verify_physical_root_anchor()
-                .map_err(|_| "the admitted exclusion root changed".to_string())?;
-            return Ok(true);
+
+    // Reuse only for off-lock candidate classification. Publication constructs
+    // a fresh proof per path so cached policy never authorizes a later write.
+    fn is_ignored(&mut self, relative: &str) -> Result<bool, String> {
+        let path = Path::new(relative);
+        if path
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err("the exclusion path is not root-relative".to_string());
         }
-        let (dotignore, gitignore, has_git) = authority
-            .with_source_anchor_read(|lease| {
-                use crate::index_lifecycle::physical_root::{
-                    entry_metadata_beneath, read_regular_beneath,
-                };
-                Ok((
-                    read_regular_beneath(lease, &directory.join(".ignore"), 256 * 1024)?,
-                    read_regular_beneath(lease, &directory.join(".gitignore"), 256 * 1024)?,
+        let mut context = Arc::clone(&self.ancestors);
+        let parents: Vec<_> = path
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .ancestors()
+            .collect();
+        for directory in parents.into_iter().rev() {
+            if !directory.as_os_str().is_empty() && !context.is_complete() {
+                return Err("the containing directory's ignore rules are incomplete".to_string());
+            }
+            if !directory.as_os_str().is_empty()
+                && context.is_ignored(&self.root.join(directory), true)
+            {
+                self.authority
+                    .verify_physical_root_anchor()
+                    .map_err(|_| "the admitted exclusion root changed".to_string())?;
+                return Ok(true);
+            }
+            context = if let Some(cached) = self.directories.get(directory) {
+                Arc::clone(cached)
+            } else {
+                let child =
+                    anchored_ignore_child(self.root, directory, context, self.authority, None)?;
+                self.directories
+                    .insert(directory.to_path_buf(), Arc::clone(&child));
+                child
+            };
+        }
+        self.authority
+            .verify_physical_root_anchor()
+            .map_err(|_| "the admitted exclusion root changed".to_string())?;
+        if !context.is_complete() {
+            return Err("the applicable ignore rules are incomplete".to_string());
+        }
+        Ok(context.is_ignored(&self.root.join(path), false))
+    }
+}
+
+#[cfg(any(feature = "server", feature = "embed"))]
+fn anchored_ignore_child(
+    root: &Path,
+    directory: &Path,
+    parent: Arc<crate::discovery::IgnoreContext>,
+    authority: &crate::index_lifecycle::activation::ProjectSourceAuthority,
+    listed: Option<(bool, bool, bool)>,
+) -> Result<Arc<crate::discovery::IgnoreContext>, String> {
+    let (dotignore, gitignore, has_git) = authority
+        .with_source_anchor_read(|lease| {
+            use crate::index_lifecycle::physical_root::{
+                entry_metadata_beneath, read_regular_beneath,
+            };
+            let (dotignore, gitignore, has_git) = match listed {
+                Some(listed) => listed,
+                None => (
+                    true,
+                    true,
                     entry_metadata_beneath(lease, &directory.join(".git"))?.is_some(),
-                ))
-            })
-            .map_err(|_| "admitted exclusion rules could not be read".to_string())?;
-        let decode = |bytes: Option<Vec<u8>>| {
+                ),
+            };
+            Ok((
+                if dotignore {
+                    read_regular_beneath(lease, &directory.join(".ignore"), 256 * 1024)
+                        .map_err(|_| "ignore rules could not be read".to_string())
+                } else {
+                    Ok(None)
+                },
+                if gitignore {
+                    read_regular_beneath(lease, &directory.join(".gitignore"), 256 * 1024)
+                        .map_err(|_| "ignore rules could not be read".to_string())
+                } else {
+                    Ok(None)
+                },
+                has_git,
+            ))
+        })
+        .map_err(|_| "the admitted ignore directory could not be observed".to_string())?;
+    let decode = |bytes: Result<Option<Vec<u8>>, String>| {
+        bytes.and_then(|bytes| {
             bytes
                 .map(String::from_utf8)
                 .transpose()
-                .map_err(|_| "admitted exclusion rules are not UTF-8".to_string())
-        };
-        let dotignore = decode(dotignore)?;
-        let gitignore = decode(gitignore)?;
-        context = crate::discovery::IgnoreContext::child(
-            context,
-            &root.join(directory),
-            dotignore.as_deref(),
-            gitignore.as_deref(),
-            has_git,
-        )
-        .map_err(|_| "admitted exclusion rules could not be compiled".to_string())?;
-    }
-    authority
-        .verify_physical_root_anchor()
-        .map_err(|_| "the admitted exclusion root changed".to_string())?;
-    Ok(context.is_ignored(&root.join(path), false))
+                .map_err(|_| "ignore rules are not UTF-8".to_string())
+        })
+    };
+    let dotignore = decode(dotignore);
+    let gitignore = decode(gitignore);
+    let absolute_directory = if directory == Path::new(".") {
+        root.to_path_buf()
+    } else {
+        root.join(directory)
+    };
+    let child = crate::discovery::IgnoreContext::child(
+        parent,
+        &absolute_directory,
+        dotignore.as_ref().ok().and_then(|text| text.as_deref()),
+        gitignore.as_ref().ok().and_then(|text| text.as_deref()),
+        has_git,
+    )
+    .map_err(|_| "admitted ignore rules could not be compiled".to_string())?;
+    Ok(
+        crate::discovery::IgnoreContext::with_local_rule_completeness(
+            child,
+            dotignore.is_ok(),
+            gitignore.is_ok(),
+        ),
+    )
 }
 
 #[cfg(any(feature = "server", feature = "embed"))]
@@ -4204,7 +4252,12 @@ fn reverify_through_canonical_seam(
         if stop() {
             return Err("the admitted re-read was cancelled".to_string());
         }
-        if verify_path_excluded(index, rel_path) {
+        let excluded = if verify_path_excluded(index, rel_path) {
+            true
+        } else {
+            path_ignored_from_source_anchor(root, rel_path, authority)?
+        };
+        if excluded {
             let removals = vec![(rel_path.to_string(), absolute.clone())];
             let receipt = publish_snapshot_verify_from_source_anchor(
                 index,
@@ -4391,25 +4444,46 @@ fn run_background_verify<F, C>(
     let base = index.read();
     let verify_view = capture_verify_view(&base);
     #[cfg(any(feature = "server", feature = "embed"))]
+    let mut ignore_rules = AnchoredIgnoreRules::new(root, authority);
+    #[cfg(any(feature = "server", feature = "embed"))]
     let stat_result = stat_check_files_from_view_with(
         &verify_view,
         snapshot_mtimes,
         &|| stopped("the stat pass"),
         |paths| {
             let unobserved = || "the admitted source could not be observed".to_string();
+            let paths: Vec<_> = paths
+                .iter()
+                .map(|relative| {
+                    let excluded = match &mut ignore_rules {
+                        Ok(rules) => rules.is_ignored(relative),
+                        Err(error) => Err(error.clone()),
+                    };
+                    (*relative, excluded)
+                })
+                .collect();
             authority
                 .with_source_anchor_read(|lease| {
                     Ok(crate::live_index::store::ordered_parallel_map(
-                        paths,
-                        |relative| {
-                            crate::index_lifecycle::physical_root::entry_metadata_beneath(
-                                lease,
-                                Path::new(relative),
-                            )
-                            .map_err(|_| unobserved())
-                            .map(|observed| {
-                                observed.map(|metadata| (metadata.len, metadata.modified_secs))
-                            })
+                        &paths,
+                        |(relative, excluded)| {
+                            let observed =
+                                crate::index_lifecycle::physical_root::entry_metadata_beneath(
+                                    lease,
+                                    Path::new(relative),
+                                )
+                                .map_err(|_| unobserved())
+                                .map(|observed| {
+                                    observed.map(|metadata| (metadata.len, metadata.modified_secs))
+                                })?;
+                            // Uncertain policy cannot prove exclusion. Keep an
+                            // unchanged row; fresh read/publication gates refuse
+                            // changed content until its rules are established.
+                            if matches!(excluded, Ok(true)) {
+                                Ok(None)
+                            } else {
+                                Ok(observed)
+                            }
                         },
                     ))
                 })
@@ -4656,7 +4730,20 @@ fn run_background_verify<F, C>(
                 return;
             }
             for path in chunk {
-                if verify_path_excluded(index, path) {
+                let excluded = if verify_path_excluded(index, path) {
+                    Ok(true)
+                } else {
+                    path_ignored_from_source_anchor(root, path, authority)
+                };
+                let excluded = match excluded {
+                    Ok(excluded) => excluded,
+                    Err(reason) => {
+                        unreconciled.insert(path.clone(), reason);
+                        progress.add_processed(1);
+                        continue;
+                    }
+                };
+                if excluded {
                     removals.push((path.clone(), root.join(path)));
                     progress.add_processed(1);
                     continue;
@@ -7134,7 +7221,7 @@ mod tests {
     }
 
     #[test]
-    fn stat_pass_requires_complete_visibility_before_exclusion_is_deletion() {
+    fn stat_pass_never_infers_deletion_from_a_discovery_omission() {
         let index = make_live_index_with_files(vec![("saved.rs", b"fn saved() {}\n".as_slice())]);
         let view = capture_verify_view(&index);
         let mtimes = HashMap::from([("saved.rs".to_string(), 100)]);
@@ -7151,21 +7238,292 @@ mod tests {
                 },
                 || {
                     Ok(DiscoveredSource {
-                        visibility_complete: complete,
+                        discovery_error: (!complete).then(|| "incomplete rules".to_string()),
                         ..Default::default()
                     })
                 },
             )
             .unwrap();
-            assert_eq!(
-                result.deleted,
-                if complete {
-                    vec!["saved.rs".to_string()]
-                } else {
-                    vec![]
-                }
+            assert!(result.deleted.is_empty());
+            assert!(result.changed.is_empty());
+        }
+    }
+
+    #[cfg(any(feature = "server", feature = "embed"))]
+    #[test]
+    fn text_and_tracked_build_rows_are_not_false_restore_removals() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("target-specs")).unwrap();
+        std::fs::write(
+            root.join("notes.unknown"),
+            "Project context for local development.\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("target-specs/x.rs"), "fn tracked_source() {}\n").unwrap();
+        for args in [vec!["init", "-q"], vec!["add", "target-specs/x.rs"]] {
+            assert!(
+                crate::process_util::hidden_command("git")
+                    .args(args)
+                    .current_dir(root)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
             );
         }
+        let cold = LiveIndex::load(root).unwrap();
+        assert_eq!(
+            cold.read().files["notes.unknown"].language,
+            crate::domain::LanguageId::Text
+        );
+        assert!(cold.read().files.contains_key("target-specs/x.rs"));
+        let (restored, mtimes) = restore_for_verify(&cold.read(), root);
+        let authority = crate::index_lifecycle::activation::ProjectSourceAuthority::for_root(root);
+        let view = capture_verify_view(&restored.read());
+        let mut rules = AnchoredIgnoreRules::new(root, &authority).unwrap();
+        let mut individually_observed = Vec::new();
+        let result = stat_check_files_from_view_with(
+            &view,
+            &mtimes,
+            &|| false,
+            |paths| {
+                individually_observed.extend(paths.iter().map(|path| path.to_string()));
+                paths
+                    .iter()
+                    .map(|relative| {
+                        if rules.is_ignored(relative)? {
+                            return Ok(None);
+                        }
+                        authority
+                            .with_source_anchor_read(|lease| {
+                                crate::index_lifecycle::physical_root::entry_metadata_beneath(
+                                    lease,
+                                    Path::new(relative),
+                                )
+                            })
+                            .map(|entry| entry.map(|entry| (entry.len, entry.modified_secs)))
+                            .map_err(|_| "unreadable source".to_string())
+                    })
+                    .collect()
+            },
+            || discover_files_from_source_anchor(root, &restored, &authority, &|| false),
+        )
+        .unwrap();
+        assert!(result.deleted.is_empty(), "{:?}", result.deleted);
+        assert!(result.changed.is_empty(), "{:?}", result.changed);
+        assert!(
+            !individually_observed
+                .iter()
+                .any(|path| path == "notes.unknown")
+        );
+        assert!(
+            individually_observed
+                .iter()
+                .any(|path| path == "target-specs/x.rs")
+        );
+        let removals: Vec<_> = result
+            .deleted
+            .into_iter()
+            .map(|path| (path.clone(), root.join(path)))
+            .collect();
+        let receipt = publish_snapshot_verify_from_source_anchor(
+            &restored,
+            root,
+            restored.current_project_generation(),
+            &removals,
+            Vec::new(),
+            None,
+            &authority,
+        )
+        .unwrap();
+        assert!(receipt.removed.is_empty());
+        assert!(receipt.refused.is_empty());
+    }
+
+    #[cfg(any(feature = "server", feature = "embed"))]
+    #[test]
+    fn newly_ignored_prepared_content_is_refused_and_retry_evicts_it() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let old = b"fn saved_old() {}\n";
+        std::fs::write(root.join("saved.rs"), old).unwrap();
+        let cold = LiveIndex::load(root).unwrap();
+        let (restored, _) = restore_for_verify(&cold.read(), root);
+        let authority = crate::index_lifecycle::activation::project_source_authority(root);
+        std::fs::write(root.join("saved.rs"), "fn newly_ignored_content() {}\n").unwrap();
+        let base = restored.read().files["saved.rs"].clone();
+        let prepared = prepare_snapshot_verify_from_source_anchor(
+            "saved.rs",
+            root,
+            &authority,
+            Some(&base),
+            &[],
+        )
+        .unwrap();
+        std::fs::write(root.join(".gitignore"), "saved.rs\n").unwrap();
+        let generation = restored.current_project_generation();
+        let receipt = publish_snapshot_verify_from_source_anchor(
+            &restored,
+            root,
+            generation,
+            &[],
+            vec![prepared],
+            None,
+            &authority,
+        )
+        .unwrap();
+        assert_eq!(receipt.refused, ["saved.rs"]);
+        assert!(receipt.indexed.is_empty());
+        assert_eq!(restored.read().files["saved.rs"].content, old);
+        reverify_through_canonical_seam(
+            &restored,
+            root,
+            "saved.rs",
+            generation,
+            &authority,
+            authority.active_observer(),
+            &|| false,
+        )
+        .unwrap();
+        assert!(!restored.read().files.contains_key("saved.rs"));
+    }
+
+    #[cfg(any(feature = "server", feature = "embed"))]
+    #[test]
+    fn partial_local_rules_keep_unaffected_discovery_and_reject_uncertain_eviction() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::create_dir(root.join("uncertain")).unwrap();
+        std::fs::create_dir_all(root.join("uncertain/nested/.git")).unwrap();
+        std::fs::create_dir(root.join("healthy")).unwrap();
+        std::fs::write(root.join("uncertain/.gitignore"), "saved.rs\n{unclosed\n").unwrap();
+        std::fs::write(root.join("uncertain/saved.rs"), "fn saved() {}\n").unwrap();
+        std::fs::write(root.join("healthy/new.rs"), "fn healthy() {}\n").unwrap();
+        let index =
+            crate::live_index::SharedIndexHandle::shared(make_live_index_with_files(Vec::new()));
+        let authority = crate::index_lifecycle::activation::ProjectSourceAuthority::for_root(root);
+        let discovered =
+            discover_files_from_source_anchor(root, &index, &authority, &|| false).unwrap();
+        assert!(discovered.discovery_error.is_some());
+        assert!(discovered.files.iter().any(|path| path == "healthy/new.rs"));
+        assert!(path_ignored_from_source_anchor(root, "uncertain/saved.rs", &authority).is_err());
+        assert!(
+            path_ignored_from_source_anchor(root, "uncertain/nested/new.rs", &authority).is_err()
+        );
+        assert_eq!(
+            path_ignored_from_source_anchor(root, "healthy/new.rs", &authority),
+            Ok(false)
+        );
+        let mut rules = AnchoredIgnoreRules::new(root, &authority).unwrap();
+        assert_eq!(rules.is_ignored("healthy/new.rs"), Ok(false));
+        let contexts = rules.directories.len();
+        assert_eq!(rules.is_ignored("healthy/another.rs"), Ok(false));
+        assert_eq!(rules.directories.len(), contexts);
+    }
+
+    #[cfg(any(feature = "server", feature = "embed"))]
+    #[test]
+    fn a_nonregular_rule_does_not_abort_other_discovery() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("bad")).unwrap();
+        std::fs::create_dir(root.join("bad/.ignore")).unwrap();
+        std::fs::write(root.join("healthy.rs"), "fn healthy() {}\n").unwrap();
+        let index =
+            crate::live_index::SharedIndexHandle::shared(make_live_index_with_files(Vec::new()));
+        let authority = crate::index_lifecycle::activation::ProjectSourceAuthority::for_root(root);
+        let discovered =
+            discover_files_from_source_anchor(root, &index, &authority, &|| false).unwrap();
+        assert!(discovered.discovery_error.is_some());
+        assert!(discovered.files.iter().any(|path| path == "healthy.rs"));
+        assert!(path_ignored_from_source_anchor(root, "bad/saved.rs", &authority).is_err());
+    }
+
+    #[cfg(all(unix, any(feature = "server", feature = "embed")))]
+    #[test]
+    fn linked_rule_content_is_not_followed_during_restore_discovery() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join("bad")).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let target = tmp.path().join("outside-ignore");
+        std::fs::write(&target, "../healthy.rs\n").unwrap();
+        std::os::unix::fs::symlink(&target, root.join("bad/.gitignore")).unwrap();
+        std::fs::write(root.join("healthy.rs"), "fn healthy() {}\n").unwrap();
+        let index =
+            crate::live_index::SharedIndexHandle::shared(make_live_index_with_files(Vec::new()));
+        let authority = crate::index_lifecycle::activation::ProjectSourceAuthority::for_root(&root);
+        let discovered =
+            discover_files_from_source_anchor(&root, &index, &authority, &|| false).unwrap();
+        assert!(discovered.discovery_error.is_some());
+        assert!(discovered.files.iter().any(|path| path == "healthy.rs"));
+        assert!(path_ignored_from_source_anchor(&root, "bad/saved.rs", &authority).is_err());
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn malformed_global_rules_preserve_old_content_and_partial_discovery() {
+        const CHILD: &str = "SYMFORGE_TEST_PARTIAL_GLOBAL_RESTORE";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let global = root.parent().unwrap().join("global-ignore");
+            let cold = LiveIndex::load(&root).unwrap();
+            let (restored, mtimes) = restore_for_verify(&cold.read(), &root);
+            std::fs::write(&global, "saved.rs\n{unclosed\n").unwrap();
+            std::fs::write(root.join("saved.rs"), "fn newly_ignored_content() {}\n").unwrap();
+            std::fs::write(root.join("new.rs"), "fn discovered_new() {}\n").unwrap();
+            let authority = crate::index_lifecycle::activation::project_source_authority(&root);
+            let discovered =
+                discover_files_from_source_anchor(&root, &restored, &authority, &|| false).unwrap();
+            assert!(discovered.discovery_error.is_some());
+            assert!(discovered.files.iter().any(|path| path == "new.rs"));
+            assert!(path_ignored_from_source_anchor(&root, "saved.rs", &authority).is_err());
+            block_on_background_verify_for_test(restored.clone(), &root, mtimes);
+            let live = restored.read();
+            assert!(
+                live.files
+                    .get("saved.rs")
+                    .is_none_or(|file| file.content.as_slice() == b"fn saved_old() {}\n")
+            );
+            assert!(
+                !live.files.contains_key("new.rs"),
+                "uncertain global policy must not publish fresh content"
+            );
+            let SnapshotVerifyState::Completed(report) = &live.snapshot_verify_state else {
+                panic!("{:?}", live.snapshot_verify_state);
+            };
+            assert!(report.discovery_error.is_some());
+            assert!(report.has_mismatches());
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join("saved.rs"), "fn saved_old() {}\n").unwrap();
+        let global = tmp.path().join("global-ignore");
+        std::fs::write(&global, "").unwrap();
+        let config = tmp.path().join("gitconfig");
+        std::fs::write(
+            &config,
+            format!(
+                "[core]\n excludesFile = \"{}\"\n",
+                global.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        let output = crate::process_util::hidden_command(std::env::current_exe().unwrap())
+            .args(["live_index::persist::tests::malformed_global_rules_preserve_old_content_and_partial_discovery", "--nocapture"])
+            .env(CHILD, &root).env("GIT_CONFIG_GLOBAL", &config).current_dir(tmp.path()).output().unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
@@ -7227,7 +7585,7 @@ mod tests {
                 Ok(DiscoveredSource {
                     files: walked_files.clone(),
                     observed: HashMap::new(),
-                    visibility_complete: false,
+                    discovery_error: None,
                 })
             },
         )
@@ -7248,7 +7606,7 @@ mod tests {
                 Ok(DiscoveredSource {
                     files: walked_files.clone(),
                     observed: walked_metadata.clone(),
-                    visibility_complete: false,
+                    discovery_error: None,
                 })
             },
         )
