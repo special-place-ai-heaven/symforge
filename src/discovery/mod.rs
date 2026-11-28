@@ -836,8 +836,8 @@ fn repository_walk(root: &Path, exclusions: &SourceExclusions) -> ignore::Walk {
     let fallback = relative_worktree_matcher(root);
     let mut builder = ignore::WalkBuilder::new(root);
     if fallback.is_some() {
-        // The fallback evaluates global rules below the linked worktree's excludes.
-        builder.git_global(false);
+        // The fallback owns Git excludes when the native metadata resolver misses.
+        builder.git_global(false).git_exclude(false);
     }
     let fallback = fallback.map(|matcher| parking_lot::Mutex::new(matcher));
     builder.hidden(false).filter_entry(move |entry| {
@@ -2112,39 +2112,50 @@ fn read_git_metadata(path: &Path, max_bytes: u64) -> Option<String> {
 
 fn repository_common_dir(root: &Path) -> Option<(PathBuf, bool)> {
     let marker = root.join(".git");
-    if std::fs::metadata(&marker).ok()?.is_dir() {
-        return Some((marker, true));
-    }
-    let pointer = read_git_metadata(&marker, GIT_POINTER_MAX_BYTES)?;
-    let git_dir = PathBuf::from(pointer.lines().next()?.strip_prefix("gitdir: ")?.trim_end());
-    let walker_resolves_pointer =
-        walker_resolves_git_pointer(&git_dir, root, std::env::current_dir().ok().as_deref());
-    let git_dir = if git_dir.is_absolute() {
-        git_dir
+    let directory_marker = std::fs::metadata(&marker).ok()?.is_dir();
+    let (git_dir, walker_resolves_pointer) = if directory_marker {
+        (marker, true)
     } else {
-        root.join(git_dir)
+        let pointer = read_git_metadata(&marker, GIT_POINTER_MAX_BYTES)?;
+        let git_dir = PathBuf::from(pointer.lines().next()?.strip_prefix("gitdir: ")?.trim_end());
+        let walker_resolves_pointer =
+            walker_resolves_git_pointer(&git_dir, root, std::env::current_dir().ok().as_deref());
+        let git_dir = if git_dir.is_absolute() {
+            git_dir
+        } else {
+            root.join(git_dir)
+        };
+        (git_dir, walker_resolves_pointer)
     };
     let commondir_path = git_dir.join("commondir");
     match std::fs::symlink_metadata(&commondir_path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Some((git_dir, false));
+            return Some((git_dir, directory_marker));
         }
         _ => {}
     }
     let commondir = read_git_metadata(&commondir_path, GIT_POINTER_MAX_BYTES)?;
     let commondir = commondir.lines().next()?.trim_end();
-    let common_path = PathBuf::from(commondir);
-    let walker_reads_common = walker_resolves_pointer
-        && (commondir.starts_with('.')
-            || walker_resolves_git_pointer(
-                &common_path,
-                &git_dir,
-                std::env::current_dir().ok().as_deref(),
-            ));
+    let common_path = Path::new(commondir);
     let common = if common_path.is_absolute() {
-        common_path
+        common_path.to_path_buf()
     } else {
         git_dir.join(common_path)
+    };
+    let walker_reads_common = if directory_marker {
+        // Native directory markers use .git itself without consulting commondir.
+        std::fs::canonicalize(&git_dir)
+            .ok()
+            .zip(std::fs::canonicalize(&common).ok())
+            .is_some_and(|(native, actual)| native == actual)
+    } else {
+        walker_resolves_pointer
+            && (commondir.starts_with('.')
+                || walker_resolves_git_pointer(
+                    common_path,
+                    &git_dir,
+                    std::env::current_dir().ok().as_deref(),
+                ))
     };
     Some((common, walker_reads_common))
 }
@@ -2179,17 +2190,20 @@ fn relative_worktree_matcher(root: &Path) -> Option<RepositoryIgnore> {
         return None;
     }
     let exclude = common.join("info").join("exclude");
-    read_git_metadata(&exclude, REPOSITORY_EXCLUDE_MAX_BYTES)?;
+    let has_exclude = read_git_metadata(&exclude, REPOSITORY_EXCLUDE_MAX_BYTES).is_some();
     let mut builder = ignore::WalkBuilder::new(root);
     builder.hidden(false);
     let native = builder.build_matchers().pop()?;
-    builder.git_global(false);
+    builder.git_global(false).git_exclude(false);
     if let Some(global) = global_excludes_path() {
         builder.add_ignore(global);
     }
     // Explicit files have lower precedence than .gitignore and .ignore; later
     // explicit files override earlier ones, just as info/exclude overrides global.
-    builder.current_dir(root).add_ignore(exclude);
+    builder.current_dir(root);
+    if has_exclude {
+        builder.add_ignore(exclude);
+    }
     Some(RepositoryIgnore {
         native,
         linked: builder.build_matchers().pop(),
