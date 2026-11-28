@@ -322,6 +322,10 @@ where
         })
         .map(|(path, _)| path.clone())
         .collect();
+    let rules = shared.read().gitignore.clone();
+    if let Some(rules) = rules {
+        rules.refresh(repo_root);
+    }
     let fresh_plan = match scout() {
         Ok(plan) => Some(plan),
         Err(error) => {
@@ -338,7 +342,7 @@ where
     };
 
     let mut stale_count = 0usize;
-    if let Some(fresh_plan) = fresh_plan {
+    if let Some(mut fresh_plan) = fresh_plan {
         let fresh_paths: HashSet<String> = fresh_plan
             .entries
             .iter()
@@ -358,16 +362,12 @@ where
                 Some((relative_path, entry.absolute_path.clone()?, entry))
             })
             .collect();
-        let removed_paths: Vec<(String, crate::domain::ScoutedEntry)> =
-            if fresh_plan.coverage == crate::domain::CoverageStatus::Complete {
-                previous_entries
-                    .iter()
-                    .filter(|(path, _)| !fresh_paths.contains(path.as_str()))
-                    .map(|(path, entry)| (path.clone(), entry.clone()))
-                    .collect()
-            } else {
-                Vec::new()
-            };
+        let complete = fresh_plan.coverage == crate::domain::CoverageStatus::Complete;
+        let removed_paths: Vec<(String, crate::domain::ScoutedEntry)> = previous_entries
+            .iter()
+            .filter(|(path, _)| !fresh_paths.contains(path.as_str()))
+            .map(|(path, entry)| (path.clone(), entry.clone()))
+            .collect();
 
         let mut repairs_applied = 0usize;
         let (mut admitted, mut already_current) = (0usize, 0usize);
@@ -414,19 +414,44 @@ where
             }
         }
         info!("reconciliation sweep: {admitted} admitted, {already_current} already current");
+        let mut retained_removal = false;
         for (relative_path, expected_entry) in removed_paths {
             if should_stop() {
                 return stale_count.into();
             }
-            if shared.remove_file_if_scout_entry_at_generation(
-                &relative_path,
-                &expected_entry,
-                fence_gen,
-            ) {
+            let removed = complete
+                && shared.remove_file_if_absent_or_excluded_at_generation(
+                    &relative_path,
+                    &expected_entry,
+                    fence_gen,
+                    || {
+                        crate::live_index::persist::path_ignored_from_source_anchor(
+                            repo_root,
+                            &relative_path,
+                            &authority,
+                        )
+                    },
+                );
+            if removed {
                 repairs_applied += 1;
                 if authority.observe_removal(observer, &relative_path).is_err() {
                     debug!("reconciliation: stale incarnation's removal observation refused");
                 }
+            } else if shared.read().get_file(&relative_path).is_some() {
+                // Keep its CAS base so an incomplete policy proof can heal later.
+                if !retained_removal {
+                    fresh_plan.issues.push(crate::domain::ScoutIssue {
+                        path_id: Some(expected_entry.path.public_id.clone()),
+                        safe_path: expected_entry.path.normalized_utf8.clone(),
+                        kind: crate::domain::ScoutIssueKind::DirectoryEntryUnreadable {
+                            kind: crate::domain::AccessErrorKind::Other,
+                        },
+                        safe_message: "current exclusion could not be confirmed; retained rows will be retried".to_string(),
+                    });
+                }
+                fresh_plan.entries.push(expected_entry);
+                fresh_plan.coverage = crate::domain::CoverageStatus::Degraded;
+                retained_removal = true;
             }
         }
 
@@ -459,6 +484,11 @@ where
 
         if should_stop() {
             return stale_count.into();
+        }
+        if retained_removal {
+            fresh_plan.entries.sort_by_cached_key(|entry| {
+                entry.path.normalized_utf8.as_deref().map(str::to_lowercase)
+            });
         }
         if shared.publish_reconciled_scout_plan_at_generation(
             previous_plan.as_deref(),
@@ -609,6 +639,7 @@ enum ReconciliationCause {
     FreshInstance,
     Periodic,
     Overflow,
+    IgnoreRules,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1353,6 +1384,30 @@ pub async fn run_watcher_with_stop(
                                     &root_clone,
                                     spawn_gen_for_events,
                                 );
+                                if events.iter().filter(|event| is_relevant_event(event)).any(|event| {
+                                    event.paths.iter().any(|path| {
+                                        normalize_event_path(path, &root_clone).is_some_and(|relative| {
+                                            let path = Path::new(&relative);
+                                            let scope = if path.ends_with(".git/info/exclude") {
+                                                path.parent().and_then(Path::parent).and_then(Path::parent)
+                                            } else { match path.file_name() {
+                                                Some(name) if name == ".git" => path.parent(),
+                                                Some(name) if name == ".gitignore" || name == ".ignore" => Some(path),
+                                                _ => None,
+                                            }};
+                                            scope.is_some_and(|scope| {
+                                                !crate::discovery::path_is_hard_scope_excluded(scope)
+                                                    && !shared_clone.is_source_excluded(scope)
+                                            })
+                                        })
+                                    })
+                                }) && shared_clone.current_project_generation() == expected_gen_for_events {
+                                    reconcile_for_cause(
+                                        &root_clone, &shared_clone, &watcher_info_clone,
+                                        &stop_for_events, expected_gen_for_events,
+                                        ReconciliationCause::IgnoreRules, observer,
+                                    );
+                                }
                                 process_events(
                                     events,
                                     &root_clone,
@@ -4024,17 +4079,101 @@ mod tests {
     }
 
     #[test]
+    fn periodic_reconciliation_reloads_rules_outside_the_watched_root() {
+        use crate::live_index::LiveIndex;
+        let tmp = tempfile::tempdir().unwrap();
+        let repository = tmp.path().join("repo");
+        let root = repository.join("project");
+        std::fs::create_dir_all(repository.join(".git/info")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/saved.rs"), "fn saved() {}\n").unwrap();
+        let shared = LiveIndex::load(&root).unwrap();
+        assert!(shared.read().get_file("src/saved.rs").is_some());
+        for (rules, present) in [("/project/src/\n", false), ("", true)] {
+            std::fs::write(repository.join(".gitignore"), rules).unwrap();
+            reconcile_stale_files_with_stop(
+                &root,
+                &shared,
+                || false,
+                shared.current_project_generation(),
+                crate::live_index::index_lifecycle::activation::project_source_authority(&root)
+                    .active_observer(),
+            );
+            assert_eq!(shared.read().get_file("src/saved.rs").is_some(), present);
+        }
+    }
+
+    #[test]
+    fn an_incomplete_exclusion_proof_keeps_its_scout_base_for_the_next_reconciliation() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(root.join("saved.rs"), "fn saved() {}\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "saved.rs\n").unwrap();
+        std::fs::write(root.join(".ignore"), "!saved.rs\n").unwrap();
+        let shared = crate::live_index::LiveIndex::load(root).unwrap();
+        std::fs::remove_file(root.join(".ignore")).unwrap();
+        let generation = shared.current_project_generation();
+        let observer =
+            crate::live_index::index_lifecycle::activation::project_source_authority(root)
+                .active_observer();
+        reconcile_stale_files_with_stop_and_hook(
+            root,
+            &shared,
+            || false,
+            generation,
+            observer,
+            || crate::discovery::scout_repository(root),
+            || std::fs::write(root.join(".ignore"), [0xff, 0xfe]).unwrap(),
+        );
+        assert!(shared.read().get_file("saved.rs").is_some());
+        assert_eq!(
+            shared.scout_plan().unwrap().coverage,
+            crate::domain::CoverageStatus::Degraded
+        );
+        std::fs::remove_file(root.join(".ignore")).unwrap();
+        reconcile_stale_files_with_stop(root, &shared, || false, generation, observer);
+        assert!(shared.read().get_file("saved.rs").is_none());
+    }
+
+    #[test]
+    fn an_initially_degraded_scout_retains_unobserved_rows_until_a_complete_sweep() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(root.join("saved.rs"), "fn saved() {}\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "saved.rs\n").unwrap();
+        std::fs::write(root.join(".ignore"), "!saved.rs\n").unwrap();
+        let shared = crate::live_index::LiveIndex::load(root).unwrap();
+        let generation = shared.current_project_generation();
+        let observer =
+            crate::live_index::index_lifecycle::activation::project_source_authority(root)
+                .active_observer();
+        std::fs::write(root.join(".ignore"), "{unclosed\n").unwrap();
+        reconcile_stale_files_with_stop(root, &shared, || false, generation, observer);
+        assert!(shared.read().get_file("saved.rs").is_some());
+        let plan = shared.scout_plan().unwrap();
+        assert_eq!(plan.coverage, crate::domain::CoverageStatus::Degraded);
+        assert!(
+            plan.entries
+                .iter()
+                .any(|entry| entry.path.normalized_utf8.as_deref() == Some("saved.rs"))
+        );
+        std::fs::write(root.join(".ignore"), "").unwrap();
+        reconcile_stale_files_with_stop(root, &shared, || false, generation, observer);
+        assert!(shared.read().get_file("saved.rs").is_none());
+    }
+
+    #[test]
     fn process_events_predicate_skips_gitignored_state_dir() {
         use crate::live_index::store::LiveIndex;
-        use ignore::gitignore::GitignoreBuilder;
 
         // Reproduce SymForge's own root ignore rules: ignore every root-level dot
         // directory but explicitly re-include `.github` (as the repo's .gitignore
         // does via `/.*/` + `!/.github/`).
-        let mut builder = GitignoreBuilder::new("/repo");
-        builder.add_line(None, "/.*/").unwrap();
-        builder.add_line(None, "!/.github/").unwrap();
-        let gitignore = builder.build().unwrap();
+        let repository = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(repository.path().join(".git")).unwrap();
+        std::fs::write(repository.path().join(".gitignore"), "/.*/\n!/.github/\n").unwrap();
 
         let index = LiveIndex {
             files: std::collections::HashMap::new(),
@@ -4050,7 +4189,7 @@ mod tests {
             files_by_basename: std::collections::HashMap::new(),
             files_by_dir_component: std::collections::HashMap::new(),
             trigram_index: crate::live_index::trigram::TrigramIndex::new(),
-            gitignore: Some(gitignore),
+            gitignore: crate::discovery::load_ignore_matcher(repository.path()),
             manifest_entries: Vec::new(),
             coupling_store: None,
             local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),

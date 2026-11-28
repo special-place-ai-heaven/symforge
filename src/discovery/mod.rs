@@ -833,8 +833,13 @@ fn refuse_windows_alias_components(requested: &Path) -> std::result::Result<(), 
 fn repository_walk(root: &Path, exclusions: &SourceExclusions) -> ignore::Walk {
     let filter_root = root.to_path_buf();
     let exclusions = exclusions.clone();
-    let git_dir_exclude = exclude_the_walk_misses(root);
+    let fallback = relative_worktree_matcher(root);
     let mut builder = ignore::WalkBuilder::new(root);
+    if fallback.is_some() {
+        // The fallback evaluates global rules below the linked worktree's excludes.
+        builder.git_global(false);
+    }
+    let fallback = fallback.map(|matcher| parking_lot::Mutex::new(matcher));
     builder.hidden(false).filter_entry(move |entry| {
         entry
             .path()
@@ -842,17 +847,219 @@ fn repository_walk(root: &Path, exclusions: &SourceExclusions) -> ignore::Walk {
             .is_ok_and(|relative| {
                 !path_is_hard_scope_excluded(relative)
                     && !exclusions.excludes_relative(relative)
-                    && !git_dir_exclude.as_ref().is_some_and(|rules| {
-                        rules
-                            .matched_path_or_any_parents(
-                                relative,
-                                entry.file_type().is_some_and(|kind| kind.is_dir()),
-                            )
-                            .is_ignore()
+                    && !fallback.as_ref().is_some_and(|rules| {
+                        rules.lock().is_ignored(
+                            relative,
+                            entry.file_type().is_some_and(|kind| kind.is_dir()),
+                        )
                     })
             })
     });
     builder.build()
+}
+
+/// The native hierarchy preserves `.ignore` precedence and nested Git boundaries.
+pub(crate) struct RepositoryIgnore {
+    native: ignore::IncrementalIgnore,
+    linked: Option<ignore::IncrementalIgnore>,
+    nested: std::collections::HashMap<PathBuf, bool>,
+}
+
+pub(crate) struct IndexIgnore {
+    pub(crate) noise: Option<ignore::gitignore::Gitignore>,
+    pub(crate) admission: parking_lot::Mutex<RepositoryIgnore>,
+}
+
+impl RepositoryIgnore {
+    fn new(root: &Path) -> Option<Self> {
+        let mut builder = ignore::WalkBuilder::new(root);
+        builder.hidden(false);
+        Some(Self {
+            native: builder.build_matchers().pop()?,
+            linked: relative_worktree_matcher(root).and_then(|matcher| matcher.linked),
+            nested: Default::default(),
+        })
+    }
+
+    pub(crate) fn is_ignored(&mut self, relative: &Path, is_dir: bool) -> bool {
+        let Some(linked) = self.linked.as_mut() else {
+            return self.native.matched(relative, is_dir).is_ignore();
+        };
+        let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+        let nested = *self.nested.entry(parent.to_path_buf()).or_insert_with(|| {
+            parent.ancestors().any(|ancestor| {
+                !ancestor.as_os_str().is_empty()
+                    && self.native.root().join(ancestor).join(".git").exists()
+            })
+        });
+        if nested {
+            self.native.matched(relative, is_dir).is_ignore()
+        } else {
+            linked.matched(relative, is_dir).is_ignore()
+        }
+    }
+}
+
+pub(crate) fn load_ignore_matcher(root: &Path) -> Option<std::sync::Arc<IndexIgnore>> {
+    Some(std::sync::Arc::new(IndexIgnore {
+        noise: load_gitignore(root),
+        admission: parking_lot::Mutex::new(RepositoryIgnore::new(root)?),
+    }))
+}
+
+impl IndexIgnore {
+    pub(crate) fn refresh(&self, root: &Path) {
+        let mut admission = self.admission.lock();
+        if admission.native.root() == root
+            && let Some(current) = RepositoryIgnore::new(root)
+        {
+            *admission = current;
+        }
+    }
+}
+
+/// One directory's rules retain their original base and their ignore-file class.
+#[cfg(any(feature = "server", feature = "embed", test))]
+pub(crate) struct IgnoreContext {
+    parent: Option<std::sync::Arc<IgnoreContext>>,
+    ignore: ignore::gitignore::Gitignore,
+    gitignore: ignore::gitignore::Gitignore,
+    exclude: ignore::gitignore::Gitignore,
+    global: std::sync::Arc<ignore::gitignore::Gitignore>,
+    has_git: bool,
+}
+
+#[cfg(any(feature = "server", feature = "embed", test))]
+impl IgnoreContext {
+    pub(crate) fn ancestors(root: &Path) -> Result<std::sync::Arc<Self>> {
+        let mut global = ignore::gitignore::GitignoreBuilder::new(std::env::current_dir()?);
+        if let Some(path) = global_excludes_path()
+            && let Some(contents) = Self::read_ancestor_rule(&path)?
+        {
+            for line in contents
+                .strip_prefix('\u{feff}')
+                .unwrap_or(&contents)
+                .lines()
+            {
+                global.add_line(Some(path.clone()), line)?;
+            }
+        }
+        let global = std::sync::Arc::new(global.build()?);
+        let empty = Self::compile(root, None)?;
+        let mut context = std::sync::Arc::new(Self {
+            parent: None,
+            ignore: empty.clone(),
+            gitignore: empty.clone(),
+            exclude: empty,
+            global,
+            has_git: false,
+        });
+        let ancestors: Vec<_> = root.ancestors().skip(1).collect();
+        for directory in ancestors.into_iter().rev() {
+            let has_git = match std::fs::symlink_metadata(directory.join(".git")) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error.into()),
+                Ok(metadata) if metadata.is_symlink() => {
+                    anyhow::bail!("ancestor repository marker is a link");
+                }
+                Ok(_) => true,
+            };
+            context = Self::child(
+                context,
+                directory,
+                Self::read_ancestor_rule(&directory.join(".ignore"))?.as_deref(),
+                Self::read_ancestor_rule(&directory.join(".gitignore"))?.as_deref(),
+                has_git,
+            )?;
+        }
+        Ok(context)
+    }
+
+    pub(crate) fn child(
+        parent: std::sync::Arc<Self>,
+        directory: &Path,
+        ignore: Option<&str>,
+        gitignore: Option<&str>,
+        has_git: bool,
+    ) -> Result<std::sync::Arc<Self>> {
+        let exclude = if has_git {
+            let (common, _) = repository_common_dir(directory)
+                .ok_or_else(|| anyhow::anyhow!("repository ignore metadata could not be read"))?;
+            Self::read_ancestor_rule(&common.join("info/exclude"))?
+        } else {
+            None
+        };
+        Ok(std::sync::Arc::new(Self {
+            ignore: Self::compile(directory, ignore)?,
+            gitignore: Self::compile(directory, gitignore)?,
+            exclude: Self::compile(directory, exclude.as_deref())?,
+            global: parent.global.clone(),
+            parent: Some(parent),
+            has_git,
+        }))
+    }
+
+    fn compile(directory: &Path, contents: Option<&str>) -> Result<ignore::gitignore::Gitignore> {
+        let Some(contents) = contents else {
+            return Ok(ignore::gitignore::Gitignore::empty());
+        };
+        let mut builder = ignore::gitignore::GitignoreBuilder::new(directory);
+        for line in contents
+            .strip_prefix('\u{feff}')
+            .unwrap_or(contents)
+            .lines()
+        {
+            if let Err(error) = builder.add_line(None, line) {
+                tracing::debug!("failed to load ignore pattern: {error}");
+            }
+        }
+        Ok(builder.build()?)
+    }
+
+    fn read_ancestor_rule(path: &Path) -> Result<Option<String>> {
+        match std::fs::metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+            Ok(_) => read_git_metadata(path, REPOSITORY_EXCLUDE_MAX_BYTES)
+                .map(Some)
+                .ok_or_else(|| anyhow::anyhow!("ancestor ignore file could not be read")),
+        }
+    }
+
+    pub(crate) fn is_ignored(&self, absolute: &Path, is_dir: bool) -> bool {
+        let mut context = Some(self);
+        let mut ignore = ignore::Match::None;
+        let mut gitignore = ignore::Match::None;
+        let mut exclude = ignore::Match::None;
+        let mut saw_git = false;
+        let mut any_git = false;
+        while let Some(directory) = context {
+            if ignore.is_none() {
+                ignore = directory.ignore.matched(absolute, is_dir);
+            }
+            if !saw_git {
+                if gitignore.is_none() {
+                    gitignore = directory.gitignore.matched(absolute, is_dir);
+                }
+                if exclude.is_none() {
+                    exclude = directory.exclude.matched(absolute, is_dir);
+                }
+            }
+            saw_git |= directory.has_git;
+            any_git |= directory.has_git;
+            context = directory.parent.as_deref();
+        }
+        if !ignore.is_none() {
+            ignore.is_ignore()
+        } else if any_git {
+            gitignore
+                .or(exclude)
+                .or(self.global.matched(absolute, is_dir))
+                .is_ignore()
+        } else {
+            false
+        }
+    }
 }
 
 /// Build the graceful, explicit over-cap error. Surfaced to the caller (and
@@ -1050,6 +1257,13 @@ fn discover_all_files_with_exclusions_and_issues_cancellable(
                 continue;
             }
         };
+        if let Some(error) = entry.error() {
+            issues.push(walk_issue_for_error(
+                &root,
+                Some(entry.path()),
+                error.io_error(),
+            ));
+        }
         let Ok(path) = std::fs::canonicalize(entry.path()) else {
             continue;
         };
@@ -1919,12 +2133,20 @@ fn repository_common_dir(root: &Path) -> Option<(PathBuf, bool)> {
     }
     let commondir = read_git_metadata(&commondir_path, GIT_POINTER_MAX_BYTES)?;
     let commondir = commondir.lines().next()?.trim_end();
-    let common = if commondir.starts_with('.') {
-        git_dir.join(commondir)
+    let common_path = PathBuf::from(commondir);
+    let walker_reads_common = walker_resolves_pointer
+        && (commondir.starts_with('.')
+            || walker_resolves_git_pointer(
+                &common_path,
+                &git_dir,
+                std::env::current_dir().ok().as_deref(),
+            ));
+    let common = if common_path.is_absolute() {
+        common_path
     } else {
-        PathBuf::from(commondir)
+        git_dir.join(common_path)
     };
-    Some((common, walker_resolves_pointer))
+    Some((common, walker_reads_common))
 }
 
 fn walker_resolves_git_pointer(pointer: &Path, root: &Path, working_dir: Option<&Path>) -> bool {
@@ -1951,23 +2173,28 @@ fn read_repository_exclude(root: &Path) -> Option<String> {
     )
 }
 
-fn exclude_the_walk_misses(root: &Path) -> Option<ignore::gitignore::Gitignore> {
+fn relative_worktree_matcher(root: &Path) -> Option<RepositoryIgnore> {
     let (common, walker_reads_it) = repository_common_dir(root)?;
     if walker_reads_it {
         return None;
     }
-    let contents = read_git_metadata(
-        &common.join("info").join("exclude"),
-        REPOSITORY_EXCLUDE_MAX_BYTES,
-    )?;
-    let mut builder = ignore::gitignore::GitignoreBuilder::new(root);
-    add_gitignore_contents(
-        &mut builder,
-        Path::new(""),
-        &common.join("info").join("exclude"),
-        &contents,
-    );
-    builder.build().ok().filter(|rules| !rules.is_empty())
+    let exclude = common.join("info").join("exclude");
+    read_git_metadata(&exclude, REPOSITORY_EXCLUDE_MAX_BYTES)?;
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder.hidden(false);
+    let native = builder.build_matchers().pop()?;
+    builder.git_global(false);
+    if let Some(global) = global_excludes_path() {
+        builder.add_ignore(global);
+    }
+    // Explicit files have lower precedence than .gitignore and .ignore; later
+    // explicit files override earlier ones, just as info/exclude overrides global.
+    builder.current_dir(root).add_ignore(exclude);
+    Some(RepositoryIgnore {
+        native,
+        linked: builder.build_matchers().pop(),
+        nested: Default::default(),
+    })
 }
 
 pub(crate) fn add_git_excludes(
@@ -3459,6 +3686,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn partial_ignore_file_errors_make_rescout_coverage_degraded() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(".git")).unwrap();
+        std::fs::write(tmp.path().join("saved.rs"), "fn saved() {}\n").unwrap();
+        std::fs::write(tmp.path().join(".ignore"), "{unclosed\n").unwrap();
+        let plan = scout_repository(tmp.path()).unwrap();
+        assert_eq!(plan.coverage, crate::domain::CoverageStatus::Degraded);
+    }
+
+    #[test]
+    fn scoped_rules_preserve_priority_parent_pruning_and_repository_boundaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::write(root.join(".git/info/exclude"), "!src/common.rs\nnested/*\n").unwrap();
+        let mut ancestors = IgnoreContext::ancestors(root).unwrap();
+        std::sync::Arc::get_mut(&mut ancestors).unwrap().global =
+            std::sync::Arc::new(IgnoreContext::compile(root, Some("src/*\n")).unwrap());
+        let context = IgnoreContext::child(
+            ancestors,
+            root,
+            Some("!src/dot.rs\n!blocked/keep.rs\nnested/*.drop\n"),
+            Some("!src/root.rs\nblocked/\n"),
+            true,
+        )
+        .unwrap();
+        for (path, ignored) in [
+            ("src/common.rs", false),
+            ("src/root.rs", false),
+            ("src/dot.rs", false),
+            ("src/other.rs", true),
+        ] {
+            assert_eq!(
+                context.is_ignored(&root.join(path), false),
+                ignored,
+                "{path}"
+            );
+        }
+        assert!(context.is_ignored(&root.join("blocked"), true));
+        assert!(!context.is_ignored(&root.join("nested"), true));
+        std::fs::create_dir_all(root.join("nested/.git")).unwrap();
+        let nested = IgnoreContext::child(context, &root.join("nested"), None, None, true).unwrap();
+        assert!(!nested.is_ignored(&root.join("nested/kept.rs"), false));
+        assert!(nested.is_ignored(&root.join("nested/outer.drop"), false));
+    }
+
+    #[test]
     fn the_walker_resolves_a_git_pointer_only_where_it_lands_on_the_same_directory() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("linked");
@@ -3489,7 +3763,11 @@ mod tests {
             Some(tmp.path())
         ));
         assert!(!walker_resolves_git_pointer(&relative, &root, None));
-        assert!(!walker_resolves_git_pointer(&decoy, &root, Some(&elsewhere)));
+        assert!(!walker_resolves_git_pointer(
+            &decoy,
+            &root,
+            Some(&elsewhere)
+        ));
         assert!(!walker_resolves_git_pointer(
             Path::new("../missing/.git/worktrees/linked"),
             &root,
