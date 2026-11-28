@@ -855,7 +855,7 @@ fn repository_walk(
                             entry.file_type().is_some_and(|kind| kind.is_dir()),
                         );
                         if let Some(error) = error {
-                            filter_errors.lock().push(error);
+                            record_ignore_issue(&mut filter_errors.lock(), error);
                         }
                         matched.is_ignore()
                     })
@@ -866,12 +866,77 @@ fn repository_walk(
         .chain(std::iter::from_fn(move || errors.lock().pop().map(Err)))
 }
 
+fn record_ignore_issue(errors: &mut Vec<ignore::Error>, error: ignore::Error) {
+    const MAX_IGNORE_ISSUES: usize = 32;
+    if errors.len() >= MAX_IGNORE_ISSUES {
+        return;
+    }
+    if let ignore::Error::Partial(parts) = error {
+        for part in parts {
+            record_ignore_issue(errors, part);
+        }
+        return;
+    }
+    let path = ignore_error_path(&error);
+    if errors
+        .iter()
+        .any(|existing| ignore_error_path(existing) == path)
+    {
+        return;
+    }
+    let bounded = ignore::Error::Io(std::io::Error::new(
+        error
+            .io_error()
+            .map_or(std::io::ErrorKind::InvalidData, std::io::Error::kind),
+        "ignore-rule input could not be fully loaded",
+    ));
+    errors.push(match path {
+        Some(path) => ignore::Error::WithPath {
+            path: path.to_path_buf(),
+            err: Box::new(bounded),
+        },
+        None => bounded,
+    });
+}
+
 /// The native hierarchy preserves `.ignore` precedence and nested Git boundaries.
 pub(crate) struct RepositoryIgnore {
-    native: ignore::IncrementalIgnore,
-    linked: Option<ignore::IncrementalIgnore>,
-    nested: std::collections::HashMap<PathBuf, Option<PathBuf>>,
-    nested_linked: std::collections::HashMap<PathBuf, Option<ignore::IncrementalIgnore>>,
+    root: RepositoryMatcher,
+    nested: std::collections::HashMap<PathBuf, std::sync::Arc<[PathBuf]>>,
+    nested_matchers: std::collections::HashMap<PathBuf, Option<RepositoryMatcher>>,
+}
+
+struct RepositoryMatcher {
+    rules: ignore::IncrementalIgnore,
+    errors: Vec<ignore::Error>,
+}
+
+impl RepositoryMatcher {
+    fn new(root: &Path) -> Option<Self> {
+        if let Some(corrected) = relative_worktree_matcher(root) {
+            return Some(corrected);
+        }
+        let mut builder = ignore::WalkBuilder::new(root);
+        builder.hidden(false);
+        Some(Self {
+            rules: builder.build_matchers().pop()?,
+            errors: Vec::new(),
+        })
+    }
+
+    fn matched(
+        &mut self,
+        relative: &Path,
+        is_dir: bool,
+    ) -> (ignore::IncrementalMatch, Option<ignore::Error>) {
+        let (matched, error) = self.rules.matched_with_errors(relative, is_dir);
+        let mut errors = std::mem::take(&mut self.errors);
+        errors.extend(error);
+        (
+            matched,
+            (!errors.is_empty()).then(|| ignore::Error::Partial(errors)),
+        )
+    }
 }
 
 pub(crate) struct IndexIgnore {
@@ -881,13 +946,10 @@ pub(crate) struct IndexIgnore {
 
 impl RepositoryIgnore {
     fn new(root: &Path) -> Option<Self> {
-        let mut builder = ignore::WalkBuilder::new(root);
-        builder.hidden(false);
         Some(Self {
-            native: builder.build_matchers().pop()?,
-            linked: relative_worktree_matcher(root).and_then(|matcher| matcher.linked),
+            root: RepositoryMatcher::new(root)?,
             nested: Default::default(),
-            nested_linked: Default::default(),
+            nested_matchers: Default::default(),
         })
     }
 
@@ -905,35 +967,57 @@ impl RepositoryIgnore {
         is_dir: bool,
     ) -> (ignore::IncrementalMatch, Option<ignore::Error>) {
         let parent = relative.parent().unwrap_or_else(|| Path::new(""));
-        let boundary = self.nested.entry(parent.to_path_buf()).or_insert_with(|| {
-            parent
-                .ancestors()
-                .find(|ancestor| {
-                    !ancestor.as_os_str().is_empty()
-                        && self.native.root().join(ancestor).join(".git").exists()
-                })
-                .map(Path::to_path_buf)
-        });
-        if let Some(boundary) = boundary {
-            let linked = self
-                .nested_linked
-                .entry(boundary.clone())
-                .or_insert_with(|| {
-                    relative_worktree_matcher(&self.native.root().join(&*boundary))
-                        .and_then(|matcher| matcher.linked)
-                });
-            if let Some(linked) = linked {
-                return linked.matched_with_errors(
-                    relative.strip_prefix(&*boundary).unwrap_or(relative),
-                    is_dir,
+        let boundaries =
+            std::sync::Arc::clone(self.nested.entry(parent.to_path_buf()).or_insert_with(|| {
+                let mut boundaries = parent
+                    .ancestors()
+                    .filter(|ancestor| {
+                        !ancestor.as_os_str().is_empty()
+                            && self.root.rules.root().join(ancestor).join(".git").exists()
+                    })
+                    .map(Path::to_path_buf)
+                    .collect::<Vec<_>>();
+                boundaries.reverse();
+                boundaries.into()
+            }));
+        let mut owner = None;
+        let mut errors = Vec::new();
+        for boundary in boundaries.iter() {
+            let (matched, error) = self.matched_in_repository(owner, boundary, true);
+            errors.extend(error);
+            if matched.is_ignore() {
+                return (
+                    matched,
+                    (!errors.is_empty()).then(|| ignore::Error::Partial(errors)),
                 );
             }
-            return self.native.matched_with_errors(relative, is_dir);
+            owner = Some(boundary.as_path());
         }
-        self.linked
-            .as_mut()
-            .unwrap_or(&mut self.native)
-            .matched_with_errors(relative, is_dir)
+        let (matched, error) = self.matched_in_repository(owner, relative, is_dir);
+        errors.extend(error);
+        (
+            matched,
+            (!errors.is_empty()).then(|| ignore::Error::Partial(errors)),
+        )
+    }
+
+    fn matched_in_repository(
+        &mut self,
+        boundary: Option<&Path>,
+        relative: &Path,
+        is_dir: bool,
+    ) -> (ignore::IncrementalMatch, Option<ignore::Error>) {
+        if let Some(boundary) = boundary {
+            let matcher = self
+                .nested_matchers
+                .entry(boundary.to_path_buf())
+                .or_insert_with(|| RepositoryMatcher::new(&self.root.rules.root().join(boundary)));
+            if let Some(matcher) = matcher {
+                return matcher
+                    .matched(relative.strip_prefix(boundary).unwrap_or(relative), is_dir);
+            }
+        }
+        self.root.matched(relative, is_dir)
     }
 }
 
@@ -2130,21 +2214,39 @@ pub(crate) fn add_repository_excludes(
 const GIT_POINTER_MAX_BYTES: u64 = 4 * 1024;
 
 fn read_git_metadata(path: &Path, max_bytes: u64) -> Option<String> {
+    read_optional_git_metadata(path, max_bytes).ok().flatten()
+}
+
+fn read_optional_git_metadata(path: &Path, max_bytes: u64) -> std::io::Result<Option<String>> {
     use std::io::Read;
 
-    if !std::fs::metadata(path).ok()?.is_file() {
-        return None;
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() || metadata.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "ignore metadata is not a bounded regular file",
+        ));
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
+    std::fs::File::open(path)?
         .take(max_bytes + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
+        .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max_bytes {
-        return None;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "ignore metadata exceeds its byte limit",
+        ));
     }
-    String::from_utf8(bytes).ok()
+    String::from_utf8(bytes).map(Some).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "ignore metadata is not UTF-8",
+        )
+    })
 }
 
 fn repository_common_dir(root: &Path) -> Option<(PathBuf, bool)> {
@@ -2221,31 +2323,32 @@ fn read_repository_exclude(root: &Path) -> Option<String> {
     )
 }
 
-fn relative_worktree_matcher(root: &Path) -> Option<RepositoryIgnore> {
+fn relative_worktree_matcher(root: &Path) -> Option<RepositoryMatcher> {
     let (common, walker_reads_it) = repository_common_dir(root)?;
     if walker_reads_it {
         return None;
     }
     let exclude = common.join("info").join("exclude");
-    let has_exclude = read_git_metadata(&exclude, REPOSITORY_EXCLUDE_MAX_BYTES).is_some();
     let mut builder = ignore::WalkBuilder::new(root);
     builder.hidden(false);
-    let native = builder.build_matchers().pop()?;
     builder.git_global(false).git_exclude(false);
-    if let Some(global) = global_excludes_path() {
-        builder.add_ignore(global);
-    }
+    let mut errors = Vec::new();
     // Explicit files have lower precedence than .gitignore and .ignore; later
     // explicit files override earlier ones, just as info/exclude overrides global.
     builder.current_dir(root);
-    if has_exclude {
-        builder.add_ignore(exclude);
+    for path in global_excludes_path().into_iter().chain(Some(exclude)) {
+        match read_optional_git_metadata(&path, REPOSITORY_EXCLUDE_MAX_BYTES) {
+            Ok(Some(_)) => errors.extend(builder.add_ignore(&path)),
+            Ok(None) => {}
+            Err(error) => errors.push(ignore::Error::WithPath {
+                path,
+                err: Box::new(ignore::Error::Io(error)),
+            }),
+        }
     }
-    Some(RepositoryIgnore {
-        native,
-        linked: builder.build_matchers().pop(),
-        nested: Default::default(),
-        nested_linked: Default::default(),
+    Some(RepositoryMatcher {
+        rules: builder.build_matchers().pop()?,
+        errors,
     })
 }
 
@@ -3748,6 +3851,92 @@ mod tests {
     }
 
     #[test]
+    fn fallback_rule_errors_degrade_the_scout_once_per_source() {
+        const CHILD_ROOT: &str = "SYMFORGE_TEST_FALLBACK_RULE_ERROR_ROOT";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let root = PathBuf::from(root);
+            let global = root.parent().unwrap().join("global-ignore");
+            let common = root.join(".git/common/info/exclude");
+            assert_eq!(
+                scout_repository(&root).unwrap().coverage,
+                CoverageStatus::Complete
+            );
+            for bytes in [
+                b"{unclosed\n".to_vec(),
+                vec![0xff],
+                vec![b'x'; REPOSITORY_EXCLUDE_MAX_BYTES as usize + 1],
+            ] {
+                std::fs::write(&global, &bytes).unwrap();
+                std::fs::write(&common, &bytes).unwrap();
+                let plan = scout_repository(&root).unwrap();
+                assert_eq!(plan.coverage, CoverageStatus::Degraded);
+                assert_eq!(plan.issues.len(), 2, "{:#?}", plan.issues);
+            }
+            std::fs::write(&global, "{unclosed\n").unwrap();
+            std::fs::write(&common, "{unclosed\n").unwrap();
+            std::fs::write(root.join(".ignore"), "{unclosed\n").unwrap();
+            assert_eq!(scout_repository(&root).unwrap().issues.len(), 3);
+            std::fs::remove_file(root.join(".ignore")).unwrap();
+            for path in [&global, &common] {
+                std::fs::remove_file(path).unwrap();
+                std::fs::create_dir(path).unwrap();
+            }
+            let plan = scout_repository(&root).unwrap();
+            assert_eq!(plan.coverage, CoverageStatus::Degraded);
+            assert_eq!(plan.issues.len(), 2);
+            for path in [&global, &common] {
+                std::fs::remove_dir(path).unwrap();
+            }
+            assert_eq!(
+                scout_repository(&root).unwrap().coverage,
+                CoverageStatus::Complete
+            );
+            for index in 0..40 {
+                create_file(&root, &format!("dir-{index}/.ignore"), "{unclosed\n");
+            }
+            let plan = scout_repository(&root).unwrap();
+            assert_eq!(plan.coverage, CoverageStatus::Degraded);
+            assert_eq!(plan.issues.len(), 32);
+            return;
+        }
+
+        // Keep global configuration local to a hidden child test process.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join(".git/common/info")).unwrap();
+        std::fs::write(root.join(".git/commondir"), "common\n").unwrap();
+        for index in 0..40 {
+            create_file(&root, &format!("dir-{index}/saved.rs"), "fn saved() {}\n");
+        }
+        let config = tmp.path().join("gitconfig");
+        let global = tmp.path().join("global-ignore");
+        std::fs::write(
+            &config,
+            format!(
+                "[core]\n excludesFile = \"{}\"\n",
+                global.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        let output = crate::process_util::hidden_command(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "discovery::tests::fallback_rule_errors_degrade_the_scout_once_per_source",
+                "--nocapture",
+            ])
+            .env(CHILD_ROOT, &root)
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
     fn scoped_rules_preserve_priority_parent_pruning_and_repository_boundaries() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -3803,23 +3992,19 @@ mod tests {
             Some(&elsewhere)
         ));
         assert!(walker_resolves_git_pointer(&git_dir, &root, None));
-        assert!(walker_resolves_git_pointer(&relative, &root, Some(&root)));
+        assert!(walker_resolves_git_pointer(relative, &root, Some(&root)));
         assert!(!walker_resolves_git_pointer(
-            &relative,
+            relative,
             &root,
             Some(&elsewhere)
         ));
         assert!(!walker_resolves_git_pointer(
-            &relative,
+            relative,
             &root,
             Some(tmp.path())
         ));
-        assert!(!walker_resolves_git_pointer(&relative, &root, None));
-        assert!(!walker_resolves_git_pointer(
-            &decoy,
-            &root,
-            Some(&elsewhere)
-        ));
+        assert!(!walker_resolves_git_pointer(relative, &root, None));
+        assert!(!walker_resolves_git_pointer(decoy, &root, Some(&elsewhere)));
         assert!(!walker_resolves_git_pointer(
             Path::new("../missing/.git/worktrees/linked"),
             &root,

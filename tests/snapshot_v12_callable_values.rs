@@ -779,22 +779,7 @@ async fn a_bare_relative_commondir_resolves_from_the_administrative_directory() 
         } else {
             tmp.path().join("admin")
         };
-        fs::create_dir_all(&root).unwrap();
-        git(
-            tmp.path(),
-            &[
-                "init",
-                "--bare",
-                "-q",
-                admin.join("common").to_str().unwrap(),
-            ],
-        );
-        git(&admin.join("common"), &["config", "core.bare", "false"]);
-        fs::copy(admin.join("common/HEAD"), admin.join("HEAD")).unwrap();
-        fs::write(admin.join("commondir"), "common\n").unwrap();
-        if !directory_marker {
-            fs::write(root.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
-        }
+        init_common_directory_repository(&root, &admin, directory_marker);
         fs::create_dir_all(admin.join("info")).unwrap();
         fs::write(admin.join("info/exclude"), "healthy/\n").unwrap();
         fs::write(admin.join("common/info/exclude"), "omitted.ts\n").unwrap();
@@ -842,6 +827,105 @@ async fn a_bare_relative_commondir_resolves_from_the_administrative_directory() 
             b"export function control() {}\nexport function edited() {}\n",
         )
         .await;
+    }
+}
+
+fn init_common_directory_repository(root: &Path, admin: &Path, directory_marker: bool) {
+    fs::create_dir_all(root).unwrap();
+    git(
+        root,
+        &[
+            "init",
+            "--bare",
+            "-q",
+            admin.join("common").to_str().unwrap(),
+        ],
+    );
+    git(&admin.join("common"), &["config", "core.bare", "false"]);
+    fs::copy(admin.join("common/HEAD"), admin.join("HEAD")).unwrap();
+    fs::write(admin.join("commondir"), "common\n").unwrap();
+    if !directory_marker {
+        fs::write(root.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outer_ignored_ancestors_block_watcher_admission_at_every_repository_boundary() {
+    for (directory_marker, nested_owner) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspace");
+        fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        let owner = if nested_owner {
+            let owner = root.join("middle");
+            let admin = owner.join(".git");
+            init_common_directory_repository(&owner, &admin, true);
+            owner
+        } else {
+            root.clone()
+        };
+        fs::write(owner.join(".ignore"), "hidden/\n").unwrap();
+        let nested = owner.join("hidden/repo");
+        let admin = if directory_marker {
+            nested.join(".git")
+        } else {
+            tmp.path().join("admin")
+        };
+        init_common_directory_repository(&nested, &admin, directory_marker);
+        write_fixture(
+            &nested,
+            &[("saved.ts", "export function hidden_old() {}\n")],
+        );
+        write_fixture(
+            &root,
+            &[("visible.ts", "export function visible_old() {}\n")],
+        );
+        let hidden = nested
+            .join("saved.ts")
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let cold = file_set(&LiveIndex::load(&root).unwrap());
+        assert!(!cold.contains(&hidden));
+        assert!(cold.contains(&"visible.ts".to_string()));
+        let restored = checkpoint_and_restore(&root, &placement_for(&root)).await;
+        assert_eq!(file_set(&restored), cold);
+
+        let shared = LiveIndex::load(&root).unwrap();
+        let info = Arc::new(Mutex::new(WatcherInfo::default()));
+        let watcher = tokio::spawn(run_watcher(
+            root.clone(),
+            Arc::clone(&shared),
+            Arc::clone(&info),
+        ));
+        wait_for(|| info.lock().state == WatcherState::Active).await;
+        fs::write(nested.join("saved.ts"), "export function hidden_new() {}\n").unwrap();
+        const VISIBLE_EDIT: &str = "export function visible_new() {}\n";
+        fs::write(root.join("visible.ts"), VISIBLE_EDIT).unwrap();
+        wait_for(|| {
+            shared
+                .read()
+                .get_file("visible.ts")
+                .is_some_and(|file| file.content.as_slice() == VISIBLE_EDIT.as_bytes())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        watcher.abort();
+        assert!(
+            shared.read().get_file(&hidden).is_none(),
+            "directory_marker={directory_marker}, nested_owner={nested_owner}"
+        );
+        assert!(
+            !shared
+                .scout_plan()
+                .unwrap()
+                .entries
+                .iter()
+                .any(|entry| entry.path.normalized_utf8.as_deref() == Some(hidden.as_str()))
+        );
     }
 }
 
