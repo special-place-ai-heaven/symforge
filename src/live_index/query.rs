@@ -3987,7 +3987,9 @@ impl LiveIndex {
                 .flat_map(|file| {
                     file.alias_map
                         .iter()
-                        .filter(|(_alias, original)| original.as_str() == name)
+                        .filter(|(alias, original)| {
+                            alias.as_str() != name && original.as_str() == name
+                        })
                         .map(|(alias, _)| alias.as_str())
                 })
                 .filter(|&alias| seen_aliases.insert(alias));
