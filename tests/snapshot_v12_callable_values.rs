@@ -169,6 +169,23 @@ fn fixture() -> (TempDir, StatePlacement) {
 async fn checkpoint_and_restore(root: &Path, placement: &StatePlacement) -> SharedIndex {
     let fresh = LiveIndex::load(root).unwrap();
     persist::checkpoint_shared_index(&fresh, root, placement).expect("checkpoint");
+    restore_checkpoint(root, placement).await
+}
+
+async fn checkpoint_restored_and_restore(
+    root: &Path,
+    placement: &StatePlacement,
+    shared: &SharedIndex,
+) -> SharedIndex {
+    {
+        let index = shared.read();
+        persist::checkpoint_shared_index(&index, root, placement)
+            .expect("checkpoint restored index");
+    }
+    restore_checkpoint(root, placement).await
+}
+
+async fn restore_checkpoint(root: &Path, placement: &StatePlacement) -> SharedIndex {
     let snapshot = persist::load_snapshot(root, placement).expect("current snapshot restores");
     let mtimes = snapshot
         .files
@@ -490,10 +507,17 @@ async fn a_restore_indexes_the_same_files_as_a_cold_load_under_git_info_exclude(
         .expect("git init");
     assert!(init.status.success(), "git init failed");
     fs::write(dir.path().join(".git/info/exclude"), "hidden/\n").unwrap();
+    fs::write(dir.path().join(".gitignore"), "built/\n").unwrap();
     fs::create_dir_all(dir.path().join("hidden")).unwrap();
+    fs::create_dir_all(dir.path().join("built")).unwrap();
     fs::write(
         dir.path().join("hidden/b.ts"),
         "export function hidden() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("built/b.ts"),
+        "export function built() {}\n",
     )
     .unwrap();
     let paths = |shared: &SharedIndex| {
@@ -510,8 +534,15 @@ async fn a_restore_indexes_the_same_files_as_a_cold_load_under_git_info_exclude(
         !cold.iter().any(|path| path.starts_with("hidden/")),
         "{cold:?}"
     );
-    let restored = checkpoint_and_restore(dir.path(), &placement).await;
-    assert_eq!(paths(&restored), cold);
+    assert!(
+        !cold.iter().any(|path| path.starts_with("built/")),
+        "{cold:?}"
+    );
+    let first_restore = checkpoint_and_restore(dir.path(), &placement).await;
+    assert_eq!(paths(&first_restore), cold);
+    let second_restore =
+        checkpoint_restored_and_restore(dir.path(), &placement, &first_restore).await;
+    assert_eq!(paths(&second_restore), cold);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -694,6 +725,30 @@ fn file_set(shared: &SharedIndex) -> Vec<String> {
     paths
 }
 
+fn root_below_the_repository_top() -> (TempDir, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let root = repo.join("project");
+    fs::create_dir_all(&root).unwrap();
+    git(&repo, &["init", "-q"]);
+    fs::write(
+        repo.join(".gitignore"),
+        "parentrule/\n/project/anchored/\n/elsewhere/\n",
+    )
+    .unwrap();
+    fs::write(repo.join(".git/info/exclude"), "excluded/\n").unwrap();
+    write_fixture(
+        &root,
+        &[
+            ("parentrule/b.ts", "export function parent() {}\n"),
+            ("excluded/c.ts", "export function excluded() {}\n"),
+            ("anchored/d.ts", "export function anchored() {}\n"),
+            ("elsewhere/e.ts", "export function elsewhere() {}\n"),
+        ],
+    );
+    (tmp, root)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_linked_worktree_restore_honours_the_common_info_exclude() {
     let tmp = tempfile::tempdir().unwrap();
@@ -723,30 +778,133 @@ async fn a_linked_worktree_restore_honours_the_common_info_exclude() {
         !cold.iter().any(|path| path.starts_with("hidden/")),
         "{cold:?}"
     );
-    let restored = checkpoint_and_restore(&worktree, &placement_for(&worktree)).await;
-    assert_eq!(file_set(&restored), cold);
+    let placement = placement_for(&worktree);
+    let first_restore = checkpoint_and_restore(&worktree, &placement).await;
+    assert_eq!(file_set(&first_restore), cold);
+    let second_restore =
+        checkpoint_restored_and_restore(&worktree, &placement, &first_restore).await;
+    assert_eq!(file_set(&second_restore), cold);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "documents a gap: restore does not apply parent-directory .gitignore rules or the enclosing repository's info/exclude to a root below the repository top"]
 async fn a_root_below_the_repository_top_restores_the_cold_file_set() {
+    let (_tmp, root) = root_below_the_repository_top();
+    let cold = file_set(&LiveIndex::load(&root).unwrap());
+    for ignored in ["parentrule/", "excluded/", "anchored/"] {
+        assert!(
+            !cold.iter().any(|path| path.starts_with(ignored)),
+            "{ignored} {cold:?}"
+        );
+    }
+    assert!(cold.iter().any(|path| path == "elsewhere/e.ts"), "{cold:?}");
+    let placement = placement_for(&root);
+    let first_restore = checkpoint_and_restore(&root, &placement).await;
+    assert_eq!(file_set(&first_restore), cold);
+    let second_restore = checkpoint_restored_and_restore(&root, &placement, &first_restore).await;
+    assert_eq!(file_set(&second_restore), cold);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_watcher_on_a_restored_root_below_the_repository_top_skips_enclosing_rules() {
+    let (_tmp, root) = root_below_the_repository_top();
+    let placement = placement_for(&root);
+    let first_restore = checkpoint_and_restore(&root, &placement).await;
+    let shared = checkpoint_restored_and_restore(&root, &placement, &first_restore).await;
+    let info = Arc::new(Mutex::new(WatcherInfo::default()));
+    let watcher = tokio::spawn(run_watcher(
+        root.clone(),
+        Arc::clone(&shared),
+        Arc::clone(&info),
+    ));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while info.lock().state != WatcherState::Active {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("watcher becomes active");
+    for dir in ["parentrule", "excluded", "anchored"] {
+        fs::write(
+            root.join(dir).join("late.ts"),
+            "export function late() {}\n",
+        )
+        .unwrap();
+    }
+    fs::write(root.join("src/late.ts"), "export function visible() {}\n").unwrap();
+    let indexed = tokio::time::timeout(Duration::from_secs(10), async {
+        while shared
+            .read()
+            .all_files()
+            .all(|(path, _)| path != "src/late.ts")
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        indexed.is_ok(),
+        "the tracked control file was never indexed"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let leaked: Vec<String> = shared
+        .read()
+        .all_files()
+        .map(|(path, _)| path.clone())
+        .filter(|path| path.ends_with("/late.ts") && !path.starts_with("src/"))
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "ignored files were indexed after a restore: {leaked:?}"
+    );
+    watcher.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subroot_ignore_reinclude_restores_the_cold_file_set_twice() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     let root = repo.join("project");
     fs::create_dir_all(&root).unwrap();
     git(&repo, &["init", "-q"]);
-    fs::write(repo.join(".gitignore"), "parentrule/\n").unwrap();
-    fs::write(repo.join(".git/info/exclude"), "excluded/\n").unwrap();
+    fs::write(repo.join(".gitignore"), "built/\nhidden/\n").unwrap();
+    fs::write(root.join(".gitignore"), "!built/\n").unwrap();
     write_fixture(
         &root,
         &[
-            ("parentrule/b.ts", "export function parent() {}\n"),
-            ("excluded/c.ts", "export function excluded() {}\n"),
+            ("built/x.ts", "export function built() {}\n"),
+            ("hidden/x.ts", "export function hidden() {}\n"),
         ],
     );
+
     let cold = file_set(&LiveIndex::load(&root).unwrap());
-    let restored = checkpoint_and_restore(&root, &placement_for(&root)).await;
-    assert_eq!(file_set(&restored), cold);
+    assert!(cold.iter().any(|path| path == "built/x.ts"), "{cold:?}");
+    assert!(
+        !cold.iter().any(|path| path.starts_with("hidden/")),
+        "{cold:?}"
+    );
+    let first_restore = checkpoint_and_restore(&root, &placement_for(&root)).await;
+    assert_eq!(file_set(&first_restore), cold);
+    let second_restore =
+        checkpoint_restored_and_restore(&root, &placement_for(&root), &first_restore).await;
+    assert_eq!(file_set(&second_restore), cold);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_non_git_root_keeps_dot_gitignore_files_after_two_restores() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join(".gitignore"), "built/\n").unwrap();
+    write_fixture(&root, &[("built/x.ts", "export function built() {}\n")]);
+
+    let cold = file_set(&LiveIndex::load(&root).unwrap());
+    assert!(cold.iter().any(|path| path == "built/x.ts"), "{cold:?}");
+    let first_restore = checkpoint_and_restore(&root, &placement_for(&root)).await;
+    assert_eq!(file_set(&first_restore), cold);
+    let second_restore =
+        checkpoint_restored_and_restore(&root, &placement_for(&root), &first_restore).await;
+    assert_eq!(file_set(&second_restore), cold);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -767,19 +925,28 @@ async fn parent_rules_restore_exactly_the_cold_file_set() {
             }
         }
         let cold = file_set(&LiveIndex::load(&root).unwrap());
-        let restored = file_set(&checkpoint_and_restore(&root, &placement_for(&root)).await);
-        if restored != cold {
-            let missing: Vec<_> = cold
-                .iter()
-                .filter(|path| !restored.contains(path))
-                .collect();
-            let extra: Vec<_> = restored
-                .iter()
-                .filter(|path| !cold.contains(path))
-                .collect();
-            failures.push(format!(
-                "{rule:?}: restored misses {missing:?}, restored adds {extra:?}"
-            ));
+        let placement = placement_for(&root);
+        let first_restore = checkpoint_and_restore(&root, &placement).await;
+        for (cycle, restored) in [
+            ("first", file_set(&first_restore)),
+            (
+                "second",
+                file_set(&checkpoint_restored_and_restore(&root, &placement, &first_restore).await),
+            ),
+        ] {
+            if restored != cold {
+                let missing: Vec<_> = cold
+                    .iter()
+                    .filter(|path| !restored.contains(path))
+                    .collect();
+                let extra: Vec<_> = restored
+                    .iter()
+                    .filter(|path| !cold.contains(path))
+                    .collect();
+                failures.push(format!(
+                    "{rule:?} ({cycle} restore): misses {missing:?}, adds {extra:?}"
+                ));
+            }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
