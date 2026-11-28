@@ -4088,6 +4088,15 @@ pub(crate) fn path_ignored_from_source_anchor(
 }
 
 #[cfg(any(feature = "server", feature = "embed"))]
+pub(crate) fn path_directory_ignored_from_source_anchor(
+    root: &Path,
+    relative: &str,
+    authority: &crate::index_lifecycle::activation::ProjectSourceAuthority,
+) -> Result<bool, String> {
+    AnchoredIgnoreRules::new(root, authority)?.is_ignored_with_kind(relative, true)
+}
+
+#[cfg(any(feature = "server", feature = "embed"))]
 struct AnchoredIgnoreRules<'a> {
     root: &'a Path,
     authority: &'a crate::index_lifecycle::activation::ProjectSourceAuthority,
@@ -4113,6 +4122,10 @@ impl<'a> AnchoredIgnoreRules<'a> {
     // Reuse only for off-lock candidate classification. Publication constructs
     // a fresh proof per path so cached policy never authorizes a later write.
     fn is_ignored(&mut self, relative: &str) -> Result<bool, String> {
+        self.is_ignored_with_kind(relative, false)
+    }
+
+    fn is_ignored_with_kind(&mut self, relative: &str, is_dir: bool) -> Result<bool, String> {
         let path = Path::new(relative);
         if path
             .components()
@@ -4154,7 +4167,7 @@ impl<'a> AnchoredIgnoreRules<'a> {
         if !context.is_complete() {
             return Err("the applicable ignore rules are incomplete".to_string());
         }
-        Ok(context.is_ignored(&self.root.join(path), false))
+        Ok(context.is_ignored(&self.root.join(path), is_dir))
     }
 }
 

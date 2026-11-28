@@ -228,7 +228,14 @@ fn ignore_rule_scope_is_active(repo_root: &Path, shared: &SharedIndex, scope: &P
     let Some(relative) = scope.to_str() else {
         return true;
     };
-    !shared.read().is_path_gitignored(relative)
+    let authority =
+        crate::live_index::index_lifecycle::activation::project_source_authority(repo_root);
+    match crate::live_index::persist::path_directory_ignored_from_source_anchor(
+        repo_root, relative, &authority,
+    ) {
+        Ok(ignored) => !ignored,
+        Err(_) => true,
+    }
 }
 
 fn reconcile_for_ignore_rule_events<'a>(
@@ -1950,13 +1957,11 @@ mod tests {
 
         let root = TempDir::new().unwrap();
         git2::Repository::init(root.path()).unwrap();
-        std::fs::write(root.path().join(".gitignore"), "vendor/\n").unwrap();
+        std::fs::write(root.path().join(".ignore"), "vendor/\n").unwrap();
         let rule = root.path().join("vendor/.gitignore");
         std::fs::create_dir_all(rule.parent().unwrap()).unwrap();
         std::fs::write(&rule, "nested-rule\n").unwrap();
         let shared = crate::live_index::LiveIndex::load(root.path()).unwrap();
-        assert!(shared.read().is_path_gitignored("vendor"));
-
         let event = [notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(rule)];
         let calls = Cell::new(0);
         assert!(!reconcile_for_ignore_rule_events(
