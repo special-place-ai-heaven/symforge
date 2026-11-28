@@ -415,6 +415,7 @@ where
         }
         info!("reconciliation sweep: {admitted} admitted, {already_current} already current");
         let mut retained_removal = false;
+        let mut held_paths = None;
         for (relative_path, expected_entry) in removed_paths {
             if should_stop() {
                 return stale_count.into();
@@ -437,7 +438,23 @@ where
                 if authority.observe_removal(observer, &relative_path).is_err() {
                     debug!("reconciliation: stale incarnation's removal observation refused");
                 }
-            } else if shared.read().get_file(&relative_path).is_some() {
+            } else if held_paths
+                .get_or_insert_with(|| {
+                    let index = shared.read();
+                    index
+                        .all_files()
+                        .map(|(path, _)| path.clone())
+                        .chain(
+                            index
+                                .manifest_entries
+                                .iter()
+                                .filter_map(|entry| entry.path.normalized_utf8.clone()),
+                        )
+                        .chain(index.withheld_since_restore().keys().cloned())
+                        .collect::<HashSet<String>>()
+                })
+                .contains(&relative_path)
+            {
                 // Keep its CAS base so an incomplete policy proof can heal later.
                 if !retained_removal {
                     fresh_plan.issues.push(crate::domain::ScoutIssue {
@@ -4142,9 +4159,21 @@ mod tests {
         let root = directory.path();
         std::fs::create_dir(root.join(".git")).unwrap();
         std::fs::write(root.join("saved.rs"), "fn saved() {}\n").unwrap();
-        std::fs::write(root.join(".gitignore"), "saved.rs\n").unwrap();
-        std::fs::write(root.join(".ignore"), "!saved.rs\n").unwrap();
+        std::fs::File::create(root.join("model.gguf"))
+            .unwrap()
+            .set_len(64 * 1024 * 1024)
+            .unwrap();
+        std::fs::write(root.join(".gitignore"), "saved.rs\nmodel.gguf\n").unwrap();
+        std::fs::write(root.join(".ignore"), "!saved.rs\n!model.gguf\n").unwrap();
         let shared = crate::live_index::LiveIndex::load(root).unwrap();
+        assert!(shared.read().get_file("model.gguf").is_none());
+        assert!(
+            shared.read().manifest_entries.iter().any(|entry| entry
+                .path
+                .normalized_utf8
+                .as_deref()
+                == Some("model.gguf"))
+        );
         let generation = shared.current_project_generation();
         let observer =
             crate::live_index::index_lifecycle::activation::project_source_authority(root)
@@ -4159,9 +4188,21 @@ mod tests {
                 .iter()
                 .any(|entry| entry.path.normalized_utf8.as_deref() == Some("saved.rs"))
         );
+        assert!(
+            plan.entries
+                .iter()
+                .any(|entry| entry.path.normalized_utf8.as_deref() == Some("model.gguf"))
+        );
         std::fs::write(root.join(".ignore"), "").unwrap();
         reconcile_stale_files_with_stop(root, &shared, || false, generation, observer);
         assert!(shared.read().get_file("saved.rs").is_none());
+        assert!(
+            !shared.read().manifest_entries.iter().any(|entry| entry
+                .path
+                .normalized_utf8
+                .as_deref()
+                == Some("model.gguf"))
+        );
     }
 
     #[test]
