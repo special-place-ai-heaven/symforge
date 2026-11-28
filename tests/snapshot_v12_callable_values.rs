@@ -1011,29 +1011,67 @@ async fn a_separate_git_dir_restore_honours_its_own_info_exclude() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bare_relative_commondir_resolves_from_the_administrative_directory() {
-    let tmp = tempfile::tempdir().unwrap();
-    let admin = tmp.path().join("admin");
-    let root = tmp.path().join("workspace");
-    fs::create_dir_all(&root).unwrap();
-    git(
-        tmp.path(),
-        &[
-            "init",
-            "--bare",
-            "-q",
-            admin.join("common").to_str().unwrap(),
-        ],
-    );
-    git(&admin.join("common"), &["config", "core.bare", "false"]);
-    fs::copy(admin.join("common/HEAD"), admin.join("HEAD")).unwrap();
-    fs::write(admin.join("commondir"), "common\n").unwrap();
-    fs::write(root.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
-    fs::write(admin.join("common/info/exclude"), "omitted.ts\n").unwrap();
-    write_fixture(&root, &[("omitted.ts", "export function omitted() {}\n")]);
-    let cold = file_set(&LiveIndex::load(&root).unwrap());
-    assert!(!cold.contains(&"omitted.ts".to_string()), "{cold:?}");
-    let restored = checkpoint_and_restore(&root, &placement_for(&root)).await;
-    assert_eq!(file_set(&restored), cold);
+    for (directory_marker, common_exclude) in
+        [(false, true), (true, true), (false, false), (true, false)]
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspace");
+        let admin = if directory_marker {
+            root.join(".git")
+        } else {
+            tmp.path().join("admin")
+        };
+        fs::create_dir_all(&root).unwrap();
+        git(
+            tmp.path(),
+            &[
+                "init",
+                "--bare",
+                "-q",
+                admin.join("common").to_str().unwrap(),
+            ],
+        );
+        git(&admin.join("common"), &["config", "core.bare", "false"]);
+        fs::copy(admin.join("common/HEAD"), admin.join("HEAD")).unwrap();
+        fs::write(admin.join("commondir"), "common\n").unwrap();
+        if !directory_marker {
+            fs::write(root.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        }
+        fs::create_dir_all(admin.join("info")).unwrap();
+        fs::write(admin.join("info/exclude"), "control.ts\n").unwrap();
+        fs::write(admin.join("common/info/exclude"), "omitted.ts\n").unwrap();
+        if !common_exclude {
+            fs::remove_file(admin.join("common/info/exclude")).unwrap();
+        }
+        write_fixture(
+            &root,
+            &[
+                ("omitted.ts", "export function omitted() {}\n"),
+                ("control.ts", "export function control() {}\n"),
+            ],
+        );
+        let cold = file_set(&LiveIndex::load(&root).unwrap());
+        assert_eq!(
+            cold.contains(&"omitted.ts".to_string()),
+            !common_exclude,
+            "directory_marker={directory_marker}, common_exclude={common_exclude}: {cold:?}"
+        );
+        assert!(
+            cold.contains(&"control.ts".to_string()),
+            "directory_marker={directory_marker}, common_exclude={common_exclude}: {cold:?}"
+        );
+        let restored = checkpoint_and_restore(&root, &placement_for(&root)).await;
+        let restored = file_set(&restored);
+        assert_eq!(
+            restored, cold,
+            "directory_marker={directory_marker}, common_exclude={common_exclude}"
+        );
+        assert_eq!(
+            restored.contains(&"omitted.ts".to_string()),
+            !common_exclude
+        );
+        assert!(restored.contains(&"control.ts".to_string()));
+    }
 }
 
 const NESTED_GEN: &str = "libs/foo/build/gen.ts";
