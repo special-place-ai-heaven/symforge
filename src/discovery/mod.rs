@@ -2599,7 +2599,6 @@ fn read_authorized_git_metadata_with(
     max_bytes: u64,
     after_read: impl FnOnce(),
 ) -> std::io::Result<Option<String>> {
-    use crate::index_lifecycle::physical_root::PhysicalRootAnchor;
     let changed = || {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -2619,7 +2618,7 @@ fn read_authorized_git_metadata_with(
     }
     let resolved = std::fs::canonicalize(path)?;
     let file = open_regular_metadata_file(&resolved, max_bytes)?.ok_or_else(changed)?;
-    let identity = PhysicalRootAnchor::observe_file(&file).ok_or_else(changed)?;
+    let identity = same_file::Handle::from_file(file.try_clone()?)?;
     let before = file.metadata()?;
     let text = read_metadata_text(&file, max_bytes)?;
     after_read();
@@ -2628,7 +2627,7 @@ fn read_authorized_git_metadata_with(
     }
     let current = open_regular_metadata_file(&resolved, max_bytes)?.ok_or_else(changed)?;
     let after = current.metadata()?;
-    if PhysicalRootAnchor::observe_file(&current) != Some(identity)
+    if same_file::Handle::from_file(current)? != identity
         || before.len() != after.len()
         || before.modified()? != after.modified()?
         || std::fs::canonicalize(path)? != resolved

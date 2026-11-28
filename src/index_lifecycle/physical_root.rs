@@ -101,29 +101,6 @@ impl PhysicalRootAnchor {
     fn observe_opened(dir: &Dir) -> Option<Self> {
         observe_opened_physical_root_anchor(dir)
     }
-
-    /// Identity of an already opened regular metadata file, without another
-    /// lookup through its mutable path spelling.
-    pub(crate) fn observe_file(file: &std::fs::File) -> Option<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let metadata = file.metadata().ok()?;
-            Some(Self {
-                dev: metadata.dev(),
-                ino: metadata.ino(),
-            })
-        }
-        #[cfg(windows)]
-        {
-            observe_opened_physical_root_anchor(file)
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = file;
-            None
-        }
-    }
 }
 
 #[cfg(unix)]
@@ -139,18 +116,17 @@ fn observe_opened_physical_root_anchor(dir: &Dir) -> Option<PhysicalRootAnchor> 
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn observe_opened_physical_root_anchor(
-    opened: &impl std::os::windows::io::AsRawHandle,
-) -> Option<PhysicalRootAnchor> {
+fn observe_opened_physical_root_anchor(dir: &Dir) -> Option<PhysicalRootAnchor> {
+    use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
 
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: callers pass a Dir or File owning this live handle, and `info`
-    // is the API's correctly sized output buffer. The owner outlives the call.
-    unsafe { GetFileInformationByHandle(HANDLE(opened.as_raw_handle()), &mut info) }.ok()?;
+    // SAFETY: the Dir owns this live handle, and `info` is the API's correctly
+    // sized output buffer. The Dir remains alive through the call.
+    unsafe { GetFileInformationByHandle(HANDLE(dir.as_raw_handle()), &mut info) }.ok()?;
     Some(PhysicalRootAnchor {
         dev: u64::from(info.dwVolumeSerialNumber),
         ino: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
