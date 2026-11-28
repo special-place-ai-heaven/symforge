@@ -912,12 +912,14 @@ mod lane_parity {
     // so the race is one refresh long, not the block's whole span, but it is
     // still a race: the parity tests keep the hold.
 
-    /// Waits for the observer's next full reload after `reloads`, then for
-    /// the source to leave it: Current at a version past `version`, or Blocked.
+    /// Waits for a reload after `reloads` to publish the expected terminal phase.
+    /// The counter records a reload's start, so the preceding Blocked phase
+    /// cannot establish recovery. Current must advance past `version`.
     fn settle(
         handle: &EmbeddedSourceHandle,
         reloads: u64,
         version: u64,
+        expected: SourceRuntimePhase,
     ) -> symforge::embed::SourceRuntimeView {
         let until = Instant::now() + Duration::from_secs(30);
         while handle.observer_counts_for_test().1 <= reloads {
@@ -927,8 +929,8 @@ mod lane_parity {
         loop {
             let since = handle.change_version();
             let view = handle.runtime_view();
-            if (view.phase == SourceRuntimePhase::Current && view.source_version > version)
-                || view.phase == SourceRuntimePhase::Blocked
+            if view.phase == expected
+                && (expected != SourceRuntimePhase::Current || view.source_version > version)
             {
                 return view;
             }
@@ -1042,7 +1044,7 @@ mod lane_parity {
         let version = handle.runtime_view().source_version;
         let held = block(&dir.path().join(FILE));
 
-        let blocked = settle(&handle, reloads, version);
+        let blocked = settle(&handle, reloads, version, SourceRuntimePhase::Current);
         assert_eq!(
             blocked.phase,
             SourceRuntimePhase::Current,
@@ -1072,7 +1074,12 @@ mod lane_parity {
 
         let (_, reloads) = handle.observer_counts_for_test();
         drop(held);
-        let readable = settle(&handle, reloads, blocked.source_version);
+        let readable = settle(
+            &handle,
+            reloads,
+            blocked.source_version,
+            SourceRuntimePhase::Current,
+        );
         assert_eq!(readable.phase, SourceRuntimePhase::Current);
         assert_eq!(reloads_over_polls(&handle, 3), 0, "one reload, then quiet");
         assert_eq!(handle.observer_counts_for_test().1, reloads + 1);
@@ -1146,7 +1153,7 @@ mod lane_parity {
         let (_, reloads) = handle.observer_counts_for_test();
         let version = handle.runtime_view().source_version;
         let held = block(&dir.path().join("src/other"));
-        let view = settle(&handle, reloads, version);
+        let view = settle(&handle, reloads, version, SourceRuntimePhase::Blocked);
         assert_eq!(view.phase, SourceRuntimePhase::Blocked);
         let refusal = text_search(&handle, &json!({ "query": "target_fn" }))
             .expect_err("a strict query while observations are lost");
@@ -1161,7 +1168,7 @@ mod lane_parity {
         let (_, reloads) = handle.observer_counts_for_test();
         let version = handle.runtime_view().source_version;
         drop(held);
-        let readable = settle(&handle, reloads, version);
+        let readable = settle(&handle, reloads, version, SourceRuntimePhase::Current);
         assert_eq!(
             readable.phase,
             SourceRuntimePhase::Current,
@@ -1189,7 +1196,7 @@ mod lane_parity {
         drop(parked);
 
         // Reload one sees the block and ends Blocked; reload two is the retry.
-        let view = settle(&handle, reloads + 1, version);
+        let view = settle(&handle, reloads + 1, version, SourceRuntimePhase::Current);
         assert_eq!(
             view.phase,
             SourceRuntimePhase::Current,
@@ -1224,7 +1231,7 @@ mod lane_parity {
         let mut text = std::fs::read_to_string(&path).unwrap();
         text.push_str("\npub fn reread_marker_036() {}\n");
         std::fs::write(&path, text).unwrap();
-        let view = settle(&handle, reloads, version);
+        let view = settle(&handle, reloads, version, SourceRuntimePhase::Current);
         assert_eq!(view.phase, SourceRuntimePhase::Current);
         // One re-read per poll; the window's edges may each split one poll.
         let polls = 4;
@@ -1281,21 +1288,31 @@ mod lane_parity {
                 std::fs::remove_file(&path).unwrap();
             }
         }
-        let emptied = settle(&handle, reloads, version);
+        let emptied = settle(&handle, reloads, version, SourceRuntimePhase::Current);
         assert_eq!(emptied.phase, SourceRuntimePhase::Current);
         let found = text_search(&handle, &json!({ "query": "target_fn" })).unwrap();
         assert_eq!(found["total_matches"], 0, "{found}");
 
         let (_, reloads) = handle.observer_counts_for_test();
         std::fs::write(dir.path().join(ADDED), ADDED_TEXT).unwrap();
-        let refilled = settle(&handle, reloads, emptied.source_version);
+        let refilled = settle(
+            &handle,
+            reloads,
+            emptied.source_version,
+            SourceRuntimePhase::Current,
+        );
         assert_eq!(refilled.phase, SourceRuntimePhase::Current);
         let found = text_search(&handle, &json!({ "query": "target_fn" })).unwrap();
         assert!(found["rows"].to_string().contains(ADDED), "{found}");
 
         let (_, reloads) = handle.observer_counts_for_test();
         let held = Unreadable::os_or_forced(&dir.path().join(ADDED));
-        let blocked = settle(&handle, reloads, refilled.source_version);
+        let blocked = settle(
+            &handle,
+            reloads,
+            refilled.source_version,
+            SourceRuntimePhase::Current,
+        );
         assert_eq!(blocked.phase, SourceRuntimePhase::Current);
         let found = text_search(&handle, &json!({ "query": "target_fn" })).unwrap();
         drop(held);
