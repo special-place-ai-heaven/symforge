@@ -2351,6 +2351,10 @@ pub(crate) fn global_excludes_path() -> Result<Option<PathBuf>, String> {
                 Ok(metadata) if metadata.is_file() => {}
                 _ => return Err(failure()),
             }
+            // libgit2 stores this spelling for relative include resolution;
+            // its dirname parser recognizes forward slashes on Windows too.
+            #[cfg(windows)]
+            let path = PathBuf::from(path.to_str().ok_or_else(failure)?.replace('\\', "/"));
             config
                 .add_file(&path, level, false)
                 .map_err(|_| failure())?;
