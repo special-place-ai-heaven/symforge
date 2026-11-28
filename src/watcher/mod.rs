@@ -210,6 +210,12 @@ fn git_info_exclude_scope(path: &Path) -> Option<&Path> {
 }
 
 fn ignore_rule_scope_is_active(repo_root: &Path, shared: &SharedIndex, scope: &Path) -> bool {
+    // The root is the authority boundary for these rules. An allowlist such as
+    // `/*` may match the root itself in the directory matcher, but that must
+    // not suppress re-evaluation when the root rule file changes.
+    if scope.as_os_str().is_empty() {
+        return true;
+    }
     if scope
         .components()
         .any(|part| !matches!(part, std::path::Component::Normal(_)))
@@ -1981,6 +1987,30 @@ mod tests {
             &shared,
             Path::new("")
         ));
+    }
+
+    #[test]
+    fn root_ignore_rule_event_is_active_under_root_allowlist_patterns() {
+        use notify::event::ModifyKind;
+        use std::cell::Cell;
+
+        let root = TempDir::new().unwrap();
+        git2::Repository::init(root.path()).unwrap();
+        std::fs::write(root.path().join(".ignore"), "/*\n!/visible.rs\n!/src/\n").unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("visible.rs"), "fn visible() {}\n").unwrap();
+        let shared = crate::live_index::LiveIndex::load(root.path()).unwrap();
+        let event = [notify::Event::new(EventKind::Modify(ModifyKind::Any))
+            .add_path(root.path().join(".ignore"))];
+        let calls = Cell::new(0);
+
+        assert!(reconcile_for_ignore_rule_events(
+            event.iter(),
+            root.path(),
+            |scope| ignore_rule_scope_is_active(root.path(), &shared, scope),
+            || calls.set(calls.get() + 1),
+        ));
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
