@@ -755,11 +755,25 @@ async fn a_separate_git_dir_restore_honours_its_own_info_exclude() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bare_relative_commondir_resolves_from_the_administrative_directory() {
-    for (directory_marker, common_exclude) in
-        [(false, true), (true, true), (false, false), (true, false)]
-    {
+    for (directory_marker, common_exclude, nested) in [
+        (false, true, false),
+        (true, true, false),
+        (false, false, false),
+        (true, false, false),
+        (false, true, true),
+        (true, true, true),
+        (false, false, true),
+        (true, false, true),
+    ] {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("workspace");
+        let outer = tmp.path().join("workspace");
+        fs::create_dir_all(&outer).unwrap();
+        let root = if nested {
+            git(&outer, &["init", "-q"]);
+            outer.join("libs/repo")
+        } else {
+            outer.clone()
+        };
         let admin = if directory_marker {
             root.join(".git")
         } else {
@@ -782,7 +796,7 @@ async fn a_bare_relative_commondir_resolves_from_the_administrative_directory() 
             fs::write(root.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
         }
         fs::create_dir_all(admin.join("info")).unwrap();
-        fs::write(admin.join("info/exclude"), "control.ts\n").unwrap();
+        fs::write(admin.join("info/exclude"), "healthy/\n").unwrap();
         fs::write(admin.join("common/info/exclude"), "omitted.ts\n").unwrap();
         if !common_exclude {
             fs::remove_file(admin.join("common/info/exclude")).unwrap();
@@ -791,30 +805,43 @@ async fn a_bare_relative_commondir_resolves_from_the_administrative_directory() 
             &root,
             &[
                 ("omitted.ts", "export function omitted() {}\n"),
-                ("control.ts", "export function control() {}\n"),
+                ("healthy/control.ts", "export function control() {}\n"),
             ],
         );
-        let cold = file_set(&LiveIndex::load(&root).unwrap());
+        let omitted = if nested {
+            "libs/repo/omitted.ts"
+        } else {
+            "omitted.ts"
+        };
+        let control = if nested {
+            "libs/repo/healthy/control.ts"
+        } else {
+            "healthy/control.ts"
+        };
+        let cold = file_set(&LiveIndex::load(&outer).unwrap());
         assert_eq!(
-            cold.contains(&"omitted.ts".to_string()),
+            cold.contains(&omitted.to_string()),
             !common_exclude,
-            "directory_marker={directory_marker}, common_exclude={common_exclude}: {cold:?}"
+            "directory_marker={directory_marker}, common_exclude={common_exclude}, nested={nested}: {cold:?}"
         );
         assert!(
-            cold.contains(&"control.ts".to_string()),
-            "directory_marker={directory_marker}, common_exclude={common_exclude}: {cold:?}"
+            cold.contains(&control.to_string()),
+            "directory_marker={directory_marker}, common_exclude={common_exclude}, nested={nested}: {cold:?}"
         );
-        let restored = checkpoint_and_restore(&root, &placement_for(&root)).await;
+        let restored = checkpoint_and_restore(&outer, &placement_for(&outer)).await;
         let restored = file_set(&restored);
         assert_eq!(
             restored, cold,
-            "directory_marker={directory_marker}, common_exclude={common_exclude}"
+            "directory_marker={directory_marker}, common_exclude={common_exclude}, nested={nested}"
         );
-        assert_eq!(
-            restored.contains(&"omitted.ts".to_string()),
-            !common_exclude
-        );
-        assert!(restored.contains(&"control.ts".to_string()));
+        assert_eq!(restored.contains(&omitted.to_string()), !common_exclude);
+        assert!(restored.contains(&control.to_string()));
+        assert_watcher_refreshes_file(
+            &outer,
+            control,
+            b"export function control() {}\nexport function edited() {}\n",
+        )
+        .await;
     }
 }
 
@@ -848,11 +875,18 @@ async fn the_watcher_updates_a_file_inside_a_nested_repository_that_outer_rules_
 }
 
 async fn assert_watcher_refreshes_reincluded_file(root: &Path) {
+    assert_watcher_refreshes_file(root, NESTED_GEN, NESTED_EDIT.as_bytes()).await;
+}
+
+async fn assert_watcher_refreshes_file(root: &Path, relative: &str, edited: &[u8]) {
     let shared = LiveIndex::load(root).unwrap();
-    assert!(
-        nested_content(&shared).is_some(),
-        "the cold load indexes the nested repository's file"
-    );
+    let content = || {
+        shared
+            .read()
+            .get_file(relative)
+            .map(|file| file.content.clone())
+    };
+    assert!(content().is_some(), "the cold load indexes {relative}");
     let info = Arc::new(Mutex::new(WatcherInfo::default()));
     let watcher = tokio::spawn(run_watcher(
         root.to_path_buf(),
@@ -866,9 +900,9 @@ async fn assert_watcher_refreshes_reincluded_file(root: &Path) {
     })
     .await
     .expect("watcher becomes active");
-    fs::write(root.join(NESTED_GEN), NESTED_EDIT).unwrap();
+    fs::write(root.join(relative), edited).unwrap();
     let updated = tokio::time::timeout(Duration::from_secs(10), async {
-        while nested_content(&shared).as_deref() != Some(NESTED_EDIT.as_bytes()) {
+        while content().as_deref() != Some(edited) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -877,7 +911,7 @@ async fn assert_watcher_refreshes_reincluded_file(root: &Path) {
     assert!(
         updated.is_ok(),
         "the index still serves {:?}",
-        nested_content(&shared).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        content().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
     );
 }
 

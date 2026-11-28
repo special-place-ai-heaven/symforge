@@ -830,39 +830,48 @@ fn refuse_windows_alias_components(requested: &Path) -> std::result::Result<(), 
     Err(PathRefusal::WindowsAlias)
 }
 
-fn repository_walk(root: &Path, exclusions: &SourceExclusions) -> ignore::Walk {
+fn repository_walk(
+    root: &Path,
+    exclusions: &SourceExclusions,
+) -> impl Iterator<Item = Result<ignore::DirEntry, ignore::Error>> {
     let filter_root = root.to_path_buf();
     let exclusions = exclusions.clone();
-    let fallback = relative_worktree_matcher(root);
+    let rules = RepositoryIgnore::new(root).map(parking_lot::Mutex::new);
+    let errors = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let filter_errors = std::sync::Arc::clone(&errors);
     let mut builder = ignore::WalkBuilder::new(root);
-    if fallback.is_some() {
-        // The fallback owns Git excludes when the native metadata resolver misses.
-        builder.git_global(false).git_exclude(false);
-    }
-    let fallback = fallback.map(|matcher| parking_lot::Mutex::new(matcher));
-    builder.hidden(false).filter_entry(move |entry| {
+    // One hierarchy owns membership and its loading errors. The walk must not
+    // prune a directory using uncorrected nested administrative excludes first.
+    builder.standard_filters(false).filter_entry(move |entry| {
         entry
             .path()
             .strip_prefix(&filter_root)
             .is_ok_and(|relative| {
                 !path_is_hard_scope_excluded(relative)
                     && !exclusions.excludes_relative(relative)
-                    && !fallback.as_ref().is_some_and(|rules| {
-                        rules.lock().is_ignored(
+                    && !rules.as_ref().is_some_and(|rules| {
+                        let (matched, error) = rules.lock().matched(
                             relative,
                             entry.file_type().is_some_and(|kind| kind.is_dir()),
-                        )
+                        );
+                        if let Some(error) = error {
+                            filter_errors.lock().push(error);
+                        }
+                        matched.is_ignore()
                     })
             })
     });
-    builder.build()
+    builder
+        .build()
+        .chain(std::iter::from_fn(move || errors.lock().pop().map(Err)))
 }
 
 /// The native hierarchy preserves `.ignore` precedence and nested Git boundaries.
 pub(crate) struct RepositoryIgnore {
     native: ignore::IncrementalIgnore,
     linked: Option<ignore::IncrementalIgnore>,
-    nested: std::collections::HashMap<PathBuf, bool>,
+    nested: std::collections::HashMap<PathBuf, Option<PathBuf>>,
+    nested_linked: std::collections::HashMap<PathBuf, Option<ignore::IncrementalIgnore>>,
 }
 
 pub(crate) struct IndexIgnore {
@@ -878,25 +887,53 @@ impl RepositoryIgnore {
             native: builder.build_matchers().pop()?,
             linked: relative_worktree_matcher(root).and_then(|matcher| matcher.linked),
             nested: Default::default(),
+            nested_linked: Default::default(),
         })
     }
 
     pub(crate) fn is_ignored(&mut self, relative: &Path, is_dir: bool) -> bool {
-        let Some(linked) = self.linked.as_mut() else {
-            return self.native.matched(relative, is_dir).is_ignore();
-        };
-        let parent = relative.parent().unwrap_or_else(|| Path::new(""));
-        let nested = *self.nested.entry(parent.to_path_buf()).or_insert_with(|| {
-            parent.ancestors().any(|ancestor| {
-                !ancestor.as_os_str().is_empty()
-                    && self.native.root().join(ancestor).join(".git").exists()
-            })
-        });
-        if nested {
-            self.native.matched(relative, is_dir).is_ignore()
-        } else {
-            linked.matched(relative, is_dir).is_ignore()
+        let (matched, error) = self.matched(relative, is_dir);
+        if let Some(error) = error {
+            tracing::debug!("failed to load ignore rules: {error}");
         }
+        matched.is_ignore()
+    }
+
+    fn matched(
+        &mut self,
+        relative: &Path,
+        is_dir: bool,
+    ) -> (ignore::IncrementalMatch, Option<ignore::Error>) {
+        let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+        let boundary = self.nested.entry(parent.to_path_buf()).or_insert_with(|| {
+            parent
+                .ancestors()
+                .find(|ancestor| {
+                    !ancestor.as_os_str().is_empty()
+                        && self.native.root().join(ancestor).join(".git").exists()
+                })
+                .map(Path::to_path_buf)
+        });
+        if let Some(boundary) = boundary {
+            let linked = self
+                .nested_linked
+                .entry(boundary.clone())
+                .or_insert_with(|| {
+                    relative_worktree_matcher(&self.native.root().join(&*boundary))
+                        .and_then(|matcher| matcher.linked)
+                });
+            if let Some(linked) = linked {
+                return linked.matched_with_errors(
+                    relative.strip_prefix(&*boundary).unwrap_or(relative),
+                    is_dir,
+                );
+            }
+            return self.native.matched_with_errors(relative, is_dir);
+        }
+        self.linked
+            .as_mut()
+            .unwrap_or(&mut self.native)
+            .matched_with_errors(relative, is_dir)
     }
 }
 
@@ -2208,6 +2245,7 @@ fn relative_worktree_matcher(root: &Path) -> Option<RepositoryIgnore> {
         native,
         linked: builder.build_matchers().pop(),
         nested: Default::default(),
+        nested_linked: Default::default(),
     })
 }
 
