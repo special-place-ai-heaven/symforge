@@ -936,7 +936,17 @@ impl RepositoryMatcher {
             };
             // Explicit files are below .gitignore and .ignore; info/exclude
             // overrides global rules. Both use their owning repository's base.
-            for path in global_excludes_path().into_iter().chain(exclude) {
+            let global = match global_excludes_path() {
+                Ok(path) => path,
+                Err(error) => {
+                    errors.push(ignore::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        error,
+                    )));
+                    None
+                }
+            };
+            for path in global.into_iter().chain(exclude) {
                 match read_optional_git_metadata(&path, REPOSITORY_EXCLUDE_MAX_BYTES) {
                     Ok(Some(_)) => errors.extend(builder.add_ignore(&path)),
                     Ok(None) => {}
@@ -1089,13 +1099,13 @@ pub(crate) struct IgnoreContext {
 #[cfg(any(feature = "server", feature = "embed", test))]
 impl IgnoreContext {
     pub(crate) fn ancestors(root: &Path) -> Result<std::sync::Arc<Self>> {
-        let (global_source, global_source_complete) = if let Some(path) = global_excludes_path() {
-            match Self::read_ancestor_rule(&path) {
+        let (global_source, global_source_complete) = match global_excludes_path() {
+            Ok(Some(path)) => match Self::read_ancestor_rule(&path) {
                 Ok(contents) => (contents.map(|contents| (path, contents)), true),
                 Err(_) => (None, false),
-            }
-        } else {
-            (None, true)
+            },
+            Ok(None) => (None, true),
+            Err(_) => (None, false),
         };
         let (empty, _) = Self::compile(root, None)?;
         let mut context = std::sync::Arc::new(Self {
@@ -2287,8 +2297,81 @@ pub fn load_gitignore(root: &Path) -> Option<ignore::gitignore::Gitignore> {
     }
 }
 
-pub(crate) fn global_excludes_path() -> Option<PathBuf> {
-    ignore::gitignore::gitconfig_excludes_path()
+pub(crate) fn global_excludes_path() -> Result<Option<PathBuf>, String> {
+    let failure = || "global Git configuration could not be read or parsed".to_string();
+    let global = std::env::var_os("GIT_CONFIG_GLOBAL");
+    let system = std::env::var_os("GIT_CONFIG_SYSTEM");
+    let no_system = std::env::var("GIT_CONFIG_NOSYSTEM")
+        .ok()
+        .map(|value| git2::Config::parse_bool(&value).map_err(|_| failure()))
+        .transpose()?
+        .unwrap_or(false);
+    let config = if global.is_none() && system.is_none() && !no_system {
+        git2::Config::open_default().map_err(|_| failure())?
+    } else {
+        let optional = |path: Result<PathBuf, git2::Error>| match path {
+            Ok(path) => Ok(Some(path)),
+            Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(None),
+            Err(_) => Err(failure()),
+        };
+        let mut paths = Vec::new();
+        if !no_system {
+            let path = match system {
+                Some(path) => Some(PathBuf::from(path)),
+                None => optional(git2::Config::find_system())?,
+            };
+            paths.extend(path.map(|path| (path, git2::ConfigLevel::System)));
+        }
+        match global {
+            Some(path) => paths.push((PathBuf::from(path), git2::ConfigLevel::Global)),
+            None => {
+                paths.extend(
+                    optional(git2::Config::find_xdg())?.map(|path| (path, git2::ConfigLevel::XDG)),
+                );
+                paths.extend(
+                    optional(git2::Config::find_global())?
+                        .map(|path| (path, git2::ConfigLevel::Global)),
+                );
+            }
+        }
+        let mut config = git2::Config::new().map_err(|_| failure())?;
+        for (path, level) in paths {
+            // Git documents these exact device names as empty configurations.
+            // Never open other non-regular inputs as configuration files.
+            if (cfg!(unix) && path == Path::new("/dev/null"))
+                || (cfg!(windows)
+                    && path
+                        .to_str()
+                        .is_some_and(|path| path.eq_ignore_ascii_case("NUL")))
+            {
+                continue;
+            }
+            match std::fs::metadata(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Ok(metadata) if metadata.is_file() => {}
+                _ => return Err(failure()),
+            }
+            config
+                .add_file(&path, level, false)
+                .map_err(|_| failure())?;
+        }
+        config
+    };
+    global_excludes_from_config(&config)
+}
+
+fn global_excludes_from_config(config: &git2::Config) -> Result<Option<PathBuf>, String> {
+    match config.get_path("core.excludesFile") {
+        Ok(path) => Ok(Some(path)),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => {
+            Ok(std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
+                .map(|directory| directory.join("git/ignore")))
+        }
+        Err(_) => Err("the global Git exclude path could not be parsed".to_string()),
+    }
 }
 
 const REPOSITORY_EXCLUDE_MAX_BYTES: u64 = 256 * 1024;
@@ -2302,7 +2385,7 @@ pub(crate) fn add_repository_excludes(
         builder,
         root,
         info_exclude.as_deref(),
-        global_excludes_path().as_deref(),
+        global_excludes_path().ok().flatten().as_deref(),
     );
 }
 
@@ -3989,6 +4072,188 @@ mod tests {
             .env("GIT_CONFIG_GLOBAL", &config)
             .output()
             .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn literal_tilde_global_config_paths_match_git_in_all_consumers() {
+        const CHILD: &str = "SYMFORGE_TEST_LITERAL_TILDE_CONFIG";
+        const NULL_CONFIG: &str = "SYMFORGE_TEST_NULL_GIT_CONFIG";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let directory = root.parent().unwrap();
+            if std::env::var(NULL_CONFIG).as_deref() == Ok("1") {
+                let expected =
+                    PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap()).join("git/ignore");
+                assert_eq!(global_excludes_path().unwrap(), Some(expected));
+                for (path, status) in [("healthy.rs", 0), ("blocked.rs", 1)] {
+                    let oracle = crate::process_util::hidden_command("git")
+                        .args(["check-ignore", "-q", path])
+                        .current_dir(&root)
+                        .output()
+                        .unwrap();
+                    assert_eq!(oracle.status.code(), Some(status));
+                }
+                let plan = scout_repository(&root).unwrap();
+                assert_eq!(plan.coverage, CoverageStatus::Complete);
+                assert!(
+                    plan.entries
+                        .iter()
+                        .any(|entry| entry.path.normalized_utf8.as_deref() == Some("blocked.rs"))
+                );
+                assert!(
+                    !plan
+                        .entries
+                        .iter()
+                        .any(|entry| entry.path.normalized_utf8.as_deref() == Some("healthy.rs"))
+                );
+                let context = IgnoreContext::child(
+                    IgnoreContext::ancestors(&root).unwrap(),
+                    &root,
+                    None,
+                    None,
+                    true,
+                )
+                .unwrap();
+                assert!(context.is_complete());
+                assert!(context.is_ignored(&root.join("healthy.rs"), false));
+                return;
+            }
+            let expected = directory.join("global-ignore");
+            let actual = global_excludes_path().unwrap().unwrap();
+            assert_eq!(actual, expected);
+            assert!(actual.to_string_lossy().contains("RUNNER~1"));
+            let oracle = crate::process_util::hidden_command("git")
+                .args(["config", "--path", "--get", "core.excludesFile"])
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(oracle.status.success());
+            assert_eq!(
+                String::from_utf8(oracle.stdout)
+                    .unwrap()
+                    .trim()
+                    .replace('\\', "/"),
+                actual.to_string_lossy().replace('\\', "/")
+            );
+            let plan = scout_repository(&root).unwrap();
+            assert_eq!(plan.coverage, CoverageStatus::Complete);
+            assert!(
+                !plan
+                    .entries
+                    .iter()
+                    .any(|entry| entry.path.normalized_utf8.as_deref() == Some("blocked.rs"))
+            );
+            assert!(
+                plan.entries
+                    .iter()
+                    .any(|entry| entry.path.normalized_utf8.as_deref() == Some("healthy.rs"))
+            );
+            let context = IgnoreContext::child(
+                IgnoreContext::ancestors(&root).unwrap(),
+                &root,
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+            assert!(context.is_complete());
+            assert!(context.is_ignored(&root.join("blocked.rs"), false));
+            assert!(!context.is_ignored(&root.join("healthy.rs"), false));
+            assert!(
+                load_gitignore(&root)
+                    .unwrap()
+                    .matched("blocked.rs", false)
+                    .is_ignore()
+            );
+            std::fs::write(
+                directory.join("included.config"),
+                format!(
+                    "[core]\n excludesFile = \"{}\"\n",
+                    expected.to_string_lossy().replace('\\', "/")
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                directory.join("gitconfig"),
+                "[include]\n path = included.config\n",
+            )
+            .unwrap();
+            assert_eq!(global_excludes_path().unwrap(), Some(expected));
+            std::fs::write(directory.join("gitconfig"), "[core\n").unwrap();
+            assert!(global_excludes_path().is_err());
+            assert_eq!(
+                scout_repository(&root).unwrap().coverage,
+                CoverageStatus::Degraded
+            );
+            std::fs::remove_file(directory.join("gitconfig")).unwrap();
+            assert!(global_excludes_path().is_ok());
+            assert_eq!(
+                scout_repository(&root).unwrap().coverage,
+                CoverageStatus::Complete
+            );
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let directory = tmp.path().join("RUNNER~1");
+        let root = directory.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(
+            crate::process_util::hidden_command("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        create_file(&root, "blocked.rs", "fn blocked() {}\n");
+        create_file(&root, "healthy.rs", "fn healthy() {}\n");
+        let global = directory.join("global-ignore");
+        std::fs::write(&global, "/blocked.rs\n").unwrap();
+        let config = directory.join("gitconfig");
+        std::fs::write(
+            &config,
+            format!(
+                "[core]\n excludesFile = \"{}\"\n",
+                global.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        let xdg = directory.join("xdg");
+        std::fs::create_dir_all(xdg.join("git")).unwrap();
+        std::fs::write(xdg.join("git/ignore"), "/healthy.rs\n").unwrap();
+        let run = |config: &std::ffi::OsStr, null: bool| {
+            crate::process_util::hidden_command(std::env::current_exe().unwrap())
+            .args([
+                "discovery::tests::literal_tilde_global_config_paths_match_git_in_all_consumers",
+                "--nocapture",
+            ])
+            .env(CHILD, &root)
+            .env("GIT_CONFIG_GLOBAL", config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(NULL_CONFIG, if null { "1" } else { "0" })
+            .env("XDG_CONFIG_HOME", &xdg)
+            .current_dir(tmp.path())
+            .output()
+            .unwrap()
+        };
+        let output = run(config.as_os_str(), false);
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let null = std::ffi::OsStr::new(if cfg!(windows) { "NUL" } else { "/dev/null" });
+        let output = run(null, true);
         assert!(
             output.status.success()
                 && String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
