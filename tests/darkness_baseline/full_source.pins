@@ -62,7 +62,7 @@ b7b9b4ea16da0fdd49b62e73b38bb6f2e0e01249884ab6d4a34349a9d1b62820  codemode/value
 
 12d4104d03ba96e69ce5c3bb5f3e12c0ddc91faf0a5314c874fb1966ca2b63e1  daemon.rs
 
-0612e8ef24316ef9de9e64f527ebba110ad3b7eda21e2df6daf9db717f8a7cd1  discovery/mod.rs
+5175fe6cc5b6efae7ad7b6719b1830775b073d76da10b51115a61c1b998f07a1  discovery/mod.rs
 
 20281b9543c2297f9b22ab4a1440d9ac264321cf08c3a9bf4fd8965344d3a133  discovery/os_response.rs
 
