@@ -46,6 +46,47 @@ Embedders keep their own response bytes and check them with `ReplayOutcome::resp
 
 AAP S14-S16 add opt-in refresh-safe snapshot reads for Graph, File, SymbolSearch, and References via `EmbeddedSourceHandle::query_allowing_refresh`; the claim keeps the prior publication identity and reports `Refreshing`. Strict `query` remains Current-only, and mutating/mixed-disk variants are refused before freshening. `change_version` plus blocking `wait_for_change` provide lossless phase/publication event waits. `begin_graph_publication_lease` pins one Graph snapshot across pages for at most 30 seconds; no more than eight leases are live per source, and expired leases return `GraphPublicationLeaseExpired`.
 
+## [12.3.3](https://github.com/special-place-ai-heaven/symforge/compare/v12.3.2...v12.3.3) (2026-11-28)
+
+
+### Bug Fixes
+
+* avoid duplicate self-alias references ([f1976a3](https://github.com/special-place-ai-heaven/symforge/commit/f1976a381af27f95096c4196b67bda6bc4b8facd))
+* **deps:** require the incremental ignore matcher API ([b7b64ea](https://github.com/special-place-ai-heaven/symforge/commit/b7b64ea74c9d32b443034d79a3d6d1dd3d6bd3c4))
+* **discovery:** anchor global policy at the owning repository ([52fcc37](https://github.com/special-place-ai-heaven/symforge/commit/52fcc376e6097779d54266c3b7f586ef72f00934))
+* **discovery:** apply Git metadata policy at every repository boundary ([2eacde9](https://github.com/special-place-ai-heaven/symforge/commit/2eacde9dd4b3641444dcbdb3c7dc6e24963233e8))
+* **discovery:** detach metadata identity from lifecycle ([920a01b](https://github.com/special-place-ai-heaven/symforge/commit/920a01ba0ab2c988027e99f8f87dea779dc48447))
+* **discovery:** normalize Windows config paths for relative includes ([0b609bb](https://github.com/special-place-ai-heaven/symforge/commit/0b609bb6c283718e901c8b665710503152794ee1))
+* **discovery:** preserve literal tildes in global Git config paths ([b18ef0f](https://github.com/special-place-ai-heaven/symforge/commit/b18ef0f9977864d3436671c1f7901c8e3ab8f7d7))
+* **discovery:** preserve parent pruning and report rule input failures ([9eb622f](https://github.com/special-place-ai-heaven/symforge/commit/9eb622fece571a8e7a02c4e621c48227ecdabdc0))
+* **discovery:** resolve common policy for directory Git markers ([3f67422](https://github.com/special-place-ai-heaven/symforge/commit/3f674221644a2e87583a46df8ee3bb749fb6d93c))
+* **discovery:** resolve relative linked worktree excludes ([76e6c8a](https://github.com/special-place-ai-heaven/symforge/commit/76e6c8a7ba98adf7c2570981ca1dbe4244beafd5))
+* **discovery:** share validated ignore policy across index lanes ([832bb2c](https://github.com/special-place-ai-heaven/symforge/commit/832bb2c54beee31fe25921dcf34f9eafbb9785e1))
+* **index:** preserve hierarchical ignore policy across recovery ([722b1fa](https://github.com/special-place-ai-heaven/symforge/commit/722b1fa7ce8db09df3ef8ac5bf8b2e181438824f))
+* integrate Git administrative directory resolution ([0bb1a47](https://github.com/special-place-ai-heaven/symforge/commit/0bb1a4759c7c3362b8b056ae4609cbb9efd11fc3))
+* integrate ignore recovery and preserve cold and warm parity checks ([9beaa15](https://github.com/special-place-ai-heaven/symforge/commit/9beaa15110278597949c3da20546ffb282f5b940))
+* integrate Python reference lookup correction ([6a9bc0c](https://github.com/special-place-ai-heaven/symforge/commit/6a9bc0cdb0732a790ae820129db8061cfbc32182))
+* integrate repository-relative global ignore rules ([2229008](https://github.com/special-place-ai-heaven/symforge/commit/222900834ef10718039a7ba7ce5fd313b4251010))
+* integrate shared Git policy for nested repositories ([bed0198](https://github.com/special-place-ai-heaven/symforge/commit/bed01989d01adfb96610887b2eddb6d97d2d685d))
+* keep ignore rules consistent across indexing and recovery ([2e290bc](https://github.com/special-place-ai-heaven/symforge/commit/2e290bce4b971e662abbbb2ab75a5c7f619bf0d1))
+* keep ignore rules consistent across indexing and recovery ([#970](https://github.com/special-place-ai-heaven/symforge/issues/970)) ([2e290bc](https://github.com/special-place-ai-heaven/symforge/commit/2e290bce4b971e662abbbb2ab75a5c7f619bf0d1))
+* preserve enclosing ignore rules and report incomplete scans ([38c905a](https://github.com/special-place-ai-heaven/symforge/commit/38c905aec7bf666e8cbad50a900cc98c240dd183))
+* refresh the active repository matcher after rule changes ([302c1ef](https://github.com/special-place-ai-heaven/symforge/commit/302c1ef8a6a62b7f059fda944ce39c7ad3c57a7b))
+* **restore:** prove exclusions and preserve partial rule visibility ([2e83664](https://github.com/special-place-ai-heaven/symforge/commit/2e83664390298bbafa7dfa16fc0545f3ed02baac))
+* retain all catalog states during incomplete reconciliation ([bbb4bcd](https://github.com/special-place-ai-heaven/symforge/commit/bbb4bcdd08240b521377159511be46746ad03323))
+* **watcher:** avoid Git metadata rescouts ([6258c84](https://github.com/special-place-ai-heaven/symforge/commit/6258c849f1d83a02892465c2032eb3b80e9cbedd))
+* **watcher:** evaluate directory exclusions with the shared anchored matcher ([8d05753](https://github.com/special-place-ai-heaven/symforge/commit/8d05753a7d193dd909b7a48c423c0e486a9fab85))
+* **watcher:** honor tracked-file ignore rules ([6f3ebcb](https://github.com/special-place-ai-heaven/symforge/commit/6f3ebcb8231956cde4d45294d2db519633ab93f5))
+* **watcher:** keep root ignore rule events active ([29a9a60](https://github.com/special-place-ai-heaven/symforge/commit/29a9a60b9400b393b1fd9f5a86ef8d3781cf2c16))
+* **watcher:** prove ignored directory scopes ([b332cbb](https://github.com/special-place-ai-heaven/symforge/commit/b332cbb8d90c3c916d037fc6b75632c23177719d))
+* **watcher:** reconcile nested ignore rule changes ([b7e0a7a](https://github.com/special-place-ai-heaven/symforge/commit/b7e0a7a05dcca9a4be58424394250211165a75ed))
+* **watcher:** retain catalog rows after incomplete sweeps ([bf2cd82](https://github.com/special-place-ai-heaven/symforge/commit/bf2cd8240cf3f56c056214b5fd2bf6a9048bd037))
+
+
+### Performance Improvements
+
+* **restore:** reuse off-lock ignore rules per preparation chunk ([07d90ec](https://github.com/special-place-ai-heaven/symforge/commit/07d90ecf5aec7b9ec2eaf24a7070ec4c1618800b))
+
 ## [12.3.2](https://github.com/special-place-ai-heaven/symforge/compare/v12.3.1...v12.3.2) (2026-11-28)
 
 
