@@ -4729,11 +4729,15 @@ fn run_background_verify<F, C>(
             if stopped("an admitted re-read batch") {
                 return;
             }
+            let mut ignore_rules = AnchoredIgnoreRules::new(root, authority);
             for path in chunk {
                 let excluded = if verify_path_excluded(index, path) {
                     Ok(true)
                 } else {
-                    path_ignored_from_source_anchor(root, path, authority)
+                    match &mut ignore_rules {
+                        Ok(rules) => rules.is_ignored(path),
+                        Err(error) => Err(error.clone()),
+                    }
                 };
                 let excluded = match excluded {
                     Ok(excluded) => excluded,
@@ -7343,7 +7347,7 @@ mod tests {
 
     #[cfg(any(feature = "server", feature = "embed"))]
     #[test]
-    fn newly_ignored_prepared_content_is_refused_and_retry_evicts_it() {
+    fn preparation_reuses_sibling_rules_but_publication_refuses_new_exclusion() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
         std::fs::create_dir(root.join(".git")).unwrap();
@@ -7353,6 +7357,11 @@ mod tests {
         let (restored, _) = restore_for_verify(&cold.read(), root);
         let authority = crate::index_lifecycle::activation::project_source_authority(root);
         std::fs::write(root.join("saved.rs"), "fn newly_ignored_content() {}\n").unwrap();
+        let mut rules = AnchoredIgnoreRules::new(root, &authority).unwrap();
+        assert_eq!(rules.is_ignored("saved.rs"), Ok(false));
+        let root_rules = Arc::clone(&rules.directories[Path::new("")]);
+        assert_eq!(rules.is_ignored("sibling.rs"), Ok(false));
+        assert!(Arc::ptr_eq(&root_rules, &rules.directories[Path::new("")]));
         let base = restored.read().files["saved.rs"].clone();
         let prepared = prepare_snapshot_verify_from_source_anchor(
             "saved.rs",
@@ -7363,6 +7372,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.join(".gitignore"), "saved.rs\n").unwrap();
+        assert_eq!(rules.is_ignored("saved.rs"), Ok(false));
         let generation = restored.current_project_generation();
         let receipt = publish_snapshot_verify_from_source_anchor(
             &restored,
