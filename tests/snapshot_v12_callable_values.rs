@@ -850,6 +850,173 @@ fn init_common_directory_repository(root: &Path, admin: &Path, directory_marker:
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn global_rules_are_anchored_to_each_owning_repository_across_lanes() {
+    const CHILD: &str = "SYMFORGE_TEST_GLOBAL_RULE_ANCHORS";
+    if std::env::var_os(CHILD).is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let global = tmp.path().join("global-ignore");
+        fs::write(&global, "/payload.ts\n/src/blocked.ts\nglobal.ts\n/src/info_keep.ts\n/src/gitignore_keep.ts\n/src/ignore_keep.ts\n").unwrap();
+        let config = tmp.path().join("gitconfig");
+        fs::write(
+            &config,
+            format!(
+                "[core]\n excludesFile = \"{}\"\n",
+                global.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        let cwd = tmp.path().join("unrelated-cwd");
+        fs::create_dir(&cwd).unwrap();
+        let output = symforge::process_util::hidden_command(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "global_rules_are_anchored_to_each_owning_repository_across_lanes",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    for layout in 0..3 {
+        for scope in 0..3 {
+            let tmp = tempfile::tempdir().unwrap();
+            let outer = tmp.path().join("workspace");
+            fs::create_dir(&outer).unwrap();
+            let owner = if scope == 2 {
+                git(&outer, &["init", "-q"]);
+                outer.join("nested")
+            } else {
+                outer.clone()
+            };
+            let exclude = if layout == 0 {
+                fs::create_dir_all(&owner).unwrap();
+                git(&owner, &["init", "-q"]);
+                owner.join(".git/info/exclude")
+            } else {
+                let admin = if layout == 1 {
+                    owner.join(".git")
+                } else {
+                    tmp.path().join("admin")
+                };
+                init_common_directory_repository(&owner, &admin, layout == 1);
+                admin.join("common/info/exclude")
+            };
+            fs::write(exclude, "!/src/info_keep.ts\n").unwrap();
+            fs::write(owner.join(".gitignore"), "!/src/gitignore_keep.ts\n").unwrap();
+            fs::write(owner.join(".ignore"), "!/src/ignore_keep.ts\n").unwrap();
+            const OMITTED: &[&str] = &["payload.ts", "src/blocked.ts", "src/deep/global.ts"];
+            const INCLUDED: &[&str] = &[
+                "src/payload.ts",
+                "src/deeper/blocked.ts",
+                "src/info_keep.ts",
+                "src/gitignore_keep.ts",
+                "src/ignore_keep.ts",
+                "src/visible.ts",
+            ];
+            for relative in OMITTED.iter().chain(INCLUDED) {
+                let path = owner.join(relative);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, "export function old() {}\n").unwrap();
+            }
+            for (paths, expected) in [(OMITTED, 0), (INCLUDED, 1)] {
+                for path in paths {
+                    // Git does not read .ignore; its override is asserted below.
+                    let expected = if *path == "src/ignore_keep.ts" {
+                        0
+                    } else {
+                        expected
+                    };
+                    let output = symforge::process_util::hidden_command("git")
+                        .args(["check-ignore", "-q", path])
+                        .current_dir(&owner)
+                        .output()
+                        .unwrap();
+                    assert_eq!(
+                        output.status.code(),
+                        Some(expected),
+                        "Git oracle: layout={layout}, scope={scope}, path={path}"
+                    );
+                }
+            }
+            let index_root = if scope == 1 {
+                owner.join("src")
+            } else {
+                outer.clone()
+            };
+            let relative = |path: &str| {
+                owner
+                    .join(path)
+                    .strip_prefix(&index_root)
+                    .ok()
+                    .map(|path| path.to_string_lossy().replace('\\', "/"))
+            };
+            let cold = file_set(&LiveIndex::load(&index_root).unwrap());
+            for path in OMITTED.iter().filter_map(|path| relative(path)) {
+                assert!(
+                    !cold.contains(&path),
+                    "layout={layout}, scope={scope}, omitted={path}: {cold:?}"
+                );
+            }
+            for path in INCLUDED.iter().filter_map(|path| relative(path)) {
+                assert!(
+                    cold.contains(&path),
+                    "layout={layout}, scope={scope}, included={path}: {cold:?}"
+                );
+            }
+            let restored = checkpoint_and_restore(&index_root, &placement_for(&index_root)).await;
+            assert_eq!(file_set(&restored), cold, "layout={layout}, scope={scope}");
+
+            let shared = LiveIndex::load(&index_root).unwrap();
+            let info = Arc::new(Mutex::new(WatcherInfo::default()));
+            let watcher = tokio::spawn(run_watcher(
+                index_root.clone(),
+                Arc::clone(&shared),
+                Arc::clone(&info),
+            ));
+            wait_for(|| info.lock().state == WatcherState::Active).await;
+            for path in OMITTED {
+                fs::write(owner.join(path), "export function hidden_new() {}\n").unwrap();
+            }
+            const VISIBLE_EDIT: &str = "export function visible_new() {}\n";
+            for path in INCLUDED {
+                fs::write(owner.join(path), VISIBLE_EDIT).unwrap();
+            }
+            wait_for(|| {
+                INCLUDED
+                    .iter()
+                    .filter_map(|path| relative(path))
+                    .all(|path| {
+                        shared
+                            .read()
+                            .get_file(&path)
+                            .is_some_and(|file| file.content.as_slice() == VISIBLE_EDIT.as_bytes())
+                    })
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            watcher.abort();
+            for path in OMITTED.iter().filter_map(|path| relative(path)) {
+                assert!(
+                    shared.read().get_file(&path).is_none(),
+                    "layout={layout}, scope={scope}, watcher admitted={path}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn outer_ignored_ancestors_block_watcher_admission_at_every_repository_boundary() {
     for (directory_marker, nested_owner) in
         [(false, false), (true, false), (false, true), (true, true)]
