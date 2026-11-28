@@ -1863,6 +1863,14 @@ pub(crate) enum FencedRemoval {
     Rejected,
 }
 
+pub(crate) enum ScopedRemovalResult {
+    Removed,
+    NothingHeld,
+    Rejected,
+    NotExcluded,
+    ProofFailed(String),
+}
+
 /// One path the snapshot verify re-read off-lock, ready for a batch publish.
 pub(crate) struct SnapshotVerifiedFile {
     pub path: String,
@@ -4905,7 +4913,7 @@ impl SharedIndexHandle {
         path: &str,
         expected_gen: u64,
     ) -> FencedRemoval {
-        self.remove_file_with_fences(path, expected_gen, None, None, None, None)
+        self.remove_file_with_fences(path, expected_gen, None, None, None, false, None)
     }
 
     pub fn remove_file_at_publication_fence(&self, path: &str, expected: PublicationFence) -> bool {
@@ -4926,6 +4934,7 @@ impl SharedIndexHandle {
             None,
             Some(expected),
             None,
+            false,
             None,
         )
     }
@@ -4947,6 +4956,7 @@ impl SharedIndexHandle {
             None,
             None,
             Some(absolute_path),
+            false,
             None,
         )
     }
@@ -4958,18 +4968,33 @@ impl SharedIndexHandle {
         expected_entry: &crate::domain::ScoutedEntry,
         expected_gen: u64,
         is_excluded: impl Fn() -> Result<bool, String>,
-    ) -> bool {
-        matches!(
+    ) -> ScopedRemovalResult {
+        let proof = std::cell::RefCell::new(None);
+        let removal = {
+            let prove = || {
+                let result = is_excluded();
+                *proof.borrow_mut() = Some(result.clone());
+                result
+            };
             self.remove_file_with_fences(
                 path,
                 expected_gen,
                 Some(expected_entry),
                 None,
                 expected_entry.absolute_path.as_deref(),
-                Some(&is_excluded)
-            ),
-            FencedRemoval::Removed(_)
-        )
+                true,
+                Some(&prove),
+            )
+        };
+        match removal {
+            FencedRemoval::Removed(_) => ScopedRemovalResult::Removed,
+            FencedRemoval::NothingHeld => ScopedRemovalResult::NothingHeld,
+            FencedRemoval::Rejected => match proof.into_inner() {
+                Some(Ok(false)) => ScopedRemovalResult::NotExcluded,
+                Some(Err(error)) => ScopedRemovalResult::ProofFailed(error),
+                _ => ScopedRemovalResult::Rejected,
+            },
+        }
     }
 
     fn remove_file_with_fences(
@@ -4979,6 +5004,7 @@ impl SharedIndexHandle {
         expected_scout_entry: Option<&crate::domain::ScoutedEntry>,
         expected_publication: Option<PublicationFence>,
         expected_absent_path: Option<&Path>,
+        non_regular_is_absent: bool,
         is_excluded: Option<&dyn Fn() -> Result<bool, String>>,
     ) -> FencedRemoval {
         let _wg = self.write_mutex.lock();
@@ -5024,7 +5050,7 @@ impl SharedIndexHandle {
         let needs_exclusion = if let Some(absolute_path) = expected_absent_path {
             match std::fs::symlink_metadata(absolute_path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                Ok(_) => true,
+                Ok(metadata) => !non_regular_is_absent || metadata.file_type().is_file(),
                 Err(error) => {
                     tracing::trace!(
                         path,
@@ -5037,8 +5063,19 @@ impl SharedIndexHandle {
         } else {
             is_excluded.is_some()
         };
-        if needs_exclusion && !is_excluded.is_some_and(|prove| matches!(prove(), Ok(true))) {
-            return FencedRemoval::Rejected;
+        if needs_exclusion {
+            match is_excluded.map(|prove| prove()) {
+                Some(Ok(true)) => {}
+                Some(Ok(false)) => {
+                    tracing::trace!(path, "file exclusion was not proven");
+                    return FencedRemoval::Rejected;
+                }
+                Some(Err(error)) => {
+                    tracing::trace!(path, %error, "file exclusion proof failed");
+                    return FencedRemoval::Rejected;
+                }
+                None => return FencedRemoval::Rejected,
+            }
         }
         let mut live = (*self.live.load_full()).clone();
         let path_owned = path.to_string();
@@ -10156,11 +10193,14 @@ mod tests {
         fs::write(&path, "pub fn recreated() {}\n").expect("recreate before removal");
 
         assert!(
-            !shared.remove_file_if_absent_or_excluded_at_generation(
-                "lib.rs",
-                &expected_entry,
-                shared.current_project_generation(),
-                || Ok(false),
+            matches!(
+                shared.remove_file_if_absent_or_excluded_at_generation(
+                    "lib.rs",
+                    &expected_entry,
+                    shared.current_project_generation(),
+                    || Ok(false),
+                ),
+                ScopedRemovalResult::NotExcluded
             ),
             "a complete-scout deletion must re-confirm absence at publication"
         );
@@ -10213,21 +10253,32 @@ mod tests {
         queued.recv().unwrap();
         fs::write(root.join(".ignore"), "!lib.rs\n").unwrap();
         drop(writer);
-        assert!(!worker.join().unwrap());
+        assert!(matches!(
+            worker.join().unwrap(),
+            ScopedRemovalResult::NotExcluded
+        ));
         assert!(shared.read().get_file("lib.rs").is_some());
-        assert!(!shared.remove_file_if_absent_or_excluded_at_generation(
+        let proof_result = shared.remove_file_if_absent_or_excluded_at_generation(
             "lib.rs",
             &expected,
             generation,
             || Err("incomplete rules".to_string()),
-        ));
+        );
+        match proof_result {
+            ScopedRemovalResult::ProofFailed(error) => assert_eq!(error, "incomplete rules"),
+            _ => panic!("the exclusion proof error must be preserved"),
+        }
         assert!(shared.read().get_file("lib.rs").is_some());
         fs::remove_file(root.join("lib.rs")).unwrap();
-        assert!(shared.remove_file_if_absent_or_excluded_at_generation(
-            "lib.rs",
-            &expected,
-            generation,
-            || panic!("confirmed absence must not read ignore files"),
+        fs::create_dir(root.join("lib.rs")).unwrap();
+        assert!(matches!(
+            shared.remove_file_if_absent_or_excluded_at_generation(
+                "lib.rs",
+                &expected,
+                generation,
+                || panic!("a non-regular path must not read ignore files"),
+            ),
+            ScopedRemovalResult::Removed
         ));
     }
 

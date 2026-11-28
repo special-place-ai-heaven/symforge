@@ -122,6 +122,47 @@ impl GitRepo {
         Ok(paths)
     }
 
+    /// Check one worktree path against the current index without materializing
+    /// and sorting the full tracked-path list. Absolute paths are anchored to
+    /// this repository's worktree; relative paths are interpreted from it.
+    pub fn is_tracked(&self, path: &Path) -> Result<bool, String> {
+        let workdir = self
+            .repo
+            .workdir()
+            .ok_or_else(|| "repository has no worktree".to_string())?;
+        let relative = if path.is_absolute() {
+            let absolute = std::fs::canonicalize(path)
+                .map_err(|error| format!("cannot resolve tracked-path candidate: {error}"))?;
+            let workdir = std::fs::canonicalize(workdir)
+                .map_err(|error| format!("cannot resolve repository worktree: {error}"))?;
+            absolute
+                .strip_prefix(&workdir)
+                .map_err(|_| {
+                    "tracked-path candidate is outside the repository worktree".to_string()
+                })?
+                .to_path_buf()
+        } else {
+            path.to_path_buf()
+        };
+        if relative.as_os_str().is_empty()
+            || relative
+                .components()
+                .any(|component| !matches!(component, std::path::Component::Normal(_)))
+        {
+            return Err("tracked-path candidate is not a normalized relative path".to_string());
+        }
+        let relative = relative
+            .to_str()
+            .ok_or_else(|| "tracked-path candidate is not UTF-8".to_string())?
+            .replace('\\', "/");
+        let index = self
+            .repo
+            .index()
+            .map_err(|error| format!("cannot read git index: {error}"))?;
+        let relative = Path::new(&relative);
+        Ok((0..=3).any(|stage| index.get_path(relative, stage).is_some()))
+    }
+
     /// Return paths with uncommitted changes (staged + unstaged + untracked).
     ///
     /// Replaces: `git status --porcelain --untracked-files=all`
@@ -925,6 +966,16 @@ mod tests {
             !tracked.contains(&"scratch.rs".to_string()),
             "an untracked working-tree file must not be reported as tracked"
         );
+    }
+
+    #[test]
+    fn is_tracked_normalizes_absolute_worktree_paths_and_checks_untracked_paths() {
+        let (dir, repo) = make_test_repo();
+        fs::write(dir.path().join("scratch.rs"), "fn scratch() {}\n").unwrap();
+
+        assert!(repo.is_tracked(&dir.path().join("file1.rs")).unwrap());
+        assert!(!repo.is_tracked(Path::new("scratch.rs")).unwrap());
+        assert!(repo.is_tracked(Path::new("../outside.rs")).is_err());
     }
 
     #[test]

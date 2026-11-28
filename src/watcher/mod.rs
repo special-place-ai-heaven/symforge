@@ -157,6 +157,93 @@ pub(crate) fn is_relevant_event(event: &DebouncedEvent) -> bool {
     )
 }
 
+fn event_changes_ignore_rules(event: &notify::Event, root: &Path) -> bool {
+    use notify::event::{CreateKind, ModifyKind, RemoveKind};
+
+    let marker_boundary_change = matches!(event.kind, EventKind::Create(_) | EventKind::Remove(_));
+    event.paths.iter().any(|event_path| {
+        let Some(relative) = normalize_event_path(event_path, root) else {
+            return false;
+        };
+        let path = Path::new(&relative);
+        let Some(name) = path.file_name() else {
+            return false;
+        };
+        if name == ".git" {
+            if marker_boundary_change {
+                return true;
+            }
+            let is_file = std::fs::metadata(event_path).is_ok_and(|metadata| metadata.is_file());
+            if is_file {
+                return true;
+            }
+            return matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)))
+                && (event.paths.len() > 1 || std::fs::metadata(event_path).is_err());
+        }
+        let rule_file =
+            name == ".gitignore" || name == ".ignore" || relative == ".git/info/exclude";
+        if !rule_file {
+            return false;
+        }
+        let metadata = std::fs::metadata(event_path).ok();
+        let is_file = metadata.as_ref().is_some_and(|metadata| metadata.is_file());
+        match event.kind {
+            EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder) => false,
+            EventKind::Create(_) | EventKind::Remove(_) => true,
+            EventKind::Modify(ModifyKind::Name(_)) => {
+                is_file || metadata.is_none() || event.paths.len() > 1
+            }
+            EventKind::Modify(_) => is_file,
+            _ => false,
+        }
+    })
+}
+
+fn reconcile_for_ignore_rule_events<'a>(
+    events: impl IntoIterator<Item = &'a notify::Event>,
+    root: &Path,
+    mut scope_is_active: impl FnMut(&Path) -> bool,
+    reconcile: impl FnOnce(),
+) -> bool {
+    let should_reconcile = events.into_iter().any(|event| {
+        matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_))
+            && event_changes_ignore_rules(event, root)
+            && event.paths.iter().any(|event_path| {
+                normalize_event_path(event_path, root).is_some_and(|relative| {
+                    let path = Path::new(&relative);
+                    let scope = if relative == ".git/info/exclude" {
+                        path.parent().and_then(Path::parent).and_then(Path::parent)
+                    } else if matches!(path.file_name(), Some(name) if name == ".git") {
+                        path.parent()
+                    } else if matches!(path.file_name(), Some(name) if name == ".gitignore" || name == ".ignore") {
+                        Some(path.parent().unwrap_or(path))
+                    } else {
+                        None
+                    };
+                    scope.is_some_and(&mut scope_is_active)
+                })
+            })
+    });
+    if should_reconcile {
+        reconcile();
+    }
+    should_reconcile
+}
+
+fn path_exclusion_proof(
+    repo_root: &Path,
+    relative_path: &str,
+    authority: &crate::index_lifecycle::activation::ProjectSourceAuthority,
+) -> Result<bool, String> {
+    if crate::discovery::path_is_root_build_output(repo_root, relative_path) {
+        let candidate = repo_root.join(relative_path);
+        return crate::git::GitRepo::open(repo_root)?
+            .is_tracked(&candidate)
+            .map(|tracked| !tracked);
+    }
+    crate::live_index::persist::path_ignored_from_source_anchor(repo_root, relative_path, authority)
+}
+
 /// Resolve the generation the watcher should fence its mutations against for
 /// the commit boundary about to run.
 ///
@@ -420,20 +507,18 @@ where
             if should_stop() {
                 return stale_count.into();
             }
-            let removed = complete
-                && shared.remove_file_if_absent_or_excluded_at_generation(
+            let removal = complete.then(|| {
+                shared.remove_file_if_absent_or_excluded_at_generation(
                     &relative_path,
                     &expected_entry,
                     fence_gen,
-                    || {
-                        crate::live_index::persist::path_ignored_from_source_anchor(
-                            repo_root,
-                            &relative_path,
-                            &authority,
-                        )
-                    },
-                );
-            if removed {
+                    || path_exclusion_proof(repo_root, &relative_path, &authority),
+                )
+            });
+            if matches!(
+                &removal,
+                Some(crate::live_index::store::ScopedRemovalResult::Removed)
+            ) {
                 repairs_applied += 1;
                 if authority.observe_removal(observer, &relative_path).is_err() {
                     debug!("reconciliation: stale incarnation's removal observation refused");
@@ -457,13 +542,26 @@ where
             {
                 // Keep its CAS base so an incomplete policy proof can heal later.
                 if !retained_removal {
+                    let safe_message = match removal {
+                        Some(crate::live_index::store::ScopedRemovalResult::NotExcluded) => {
+                            "path is still in the current admission scope; retained rows will be retried"
+                        }
+                        Some(crate::live_index::store::ScopedRemovalResult::ProofFailed(error)) => {
+                            trace!(path = %relative_path, %error, "reconciliation exclusion proof failed");
+                            "scope exclusion proof failed; retained rows will be retried"
+                        }
+                        Some(crate::live_index::store::ScopedRemovalResult::Rejected) => {
+                            "removal was not confirmed by the current state; retained rows will be retried"
+                        }
+                        _ => "removal was not confirmed; retained rows will be retried",
+                    };
                     fresh_plan.issues.push(crate::domain::ScoutIssue {
                         path_id: Some(expected_entry.path.public_id.clone()),
                         safe_path: expected_entry.path.normalized_utf8.clone(),
                         kind: crate::domain::ScoutIssueKind::DirectoryEntryUnreadable {
                             kind: crate::domain::AccessErrorKind::Other,
                         },
-                        safe_message: "current exclusion could not be confirmed; retained rows will be retried".to_string(),
+                        safe_message: safe_message.to_string(),
                     });
                 }
                 fresh_plan.entries.push(expected_entry);
@@ -1401,30 +1499,29 @@ pub async fn run_watcher_with_stop(
                                     &root_clone,
                                     spawn_gen_for_events,
                                 );
-                                if events.iter().filter(|event| is_relevant_event(event)).any(|event| {
-                                    event.paths.iter().any(|path| {
-                                        normalize_event_path(path, &root_clone).is_some_and(|relative| {
-                                            let path = Path::new(&relative);
-                                            let scope = if path.ends_with(".git/info/exclude") {
-                                                path.parent().and_then(Path::parent).and_then(Path::parent)
-                                            } else { match path.file_name() {
-                                                Some(name) if name == ".git" => path.parent(),
-                                                Some(name) if name == ".gitignore" || name == ".ignore" => Some(path),
-                                                _ => None,
-                                            }};
-                                            scope.is_some_and(|scope| {
-                                                !crate::discovery::path_is_hard_scope_excluded(scope)
-                                                    && !shared_clone.is_source_excluded(scope)
-                                            })
-                                        })
-                                    })
-                                }) && shared_clone.current_project_generation() == expected_gen_for_events {
-                                    reconcile_for_cause(
-                                        &root_clone, &shared_clone, &watcher_info_clone,
-                                        &stop_for_events, expected_gen_for_events,
-                                        ReconciliationCause::IgnoreRules, observer,
-                                    );
-                                }
+                                reconcile_for_ignore_rule_events(
+                                    events.iter().map(|event| &event.event),
+                                    &root_clone,
+                                    |scope| {
+                                        !crate::discovery::path_is_hard_scope_excluded(scope)
+                                            && !shared_clone.is_source_excluded(scope)
+                                    },
+                                    || {
+                                        if shared_clone.current_project_generation()
+                                            == expected_gen_for_events
+                                        {
+                                            reconcile_for_cause(
+                                                &root_clone,
+                                                &shared_clone,
+                                                &watcher_info_clone,
+                                                &stop_for_events,
+                                                expected_gen_for_events,
+                                                ReconciliationCause::IgnoreRules,
+                                                observer,
+                                            );
+                                        }
+                                    },
+                                );
                                 process_events(
                                     events,
                                     &root_clone,
@@ -1666,6 +1763,144 @@ mod tests {
     use crate::domain::{MetadataOnlyReason, ScoutDecision};
     use std::time::Duration;
     use tempfile::TempDir;
+
+    #[test]
+    fn git_metadata_churn_does_not_reconcile_but_rule_changes_do() {
+        use notify::event::ModifyKind;
+        use std::cell::Cell;
+
+        let root = TempDir::new().unwrap();
+        let git_dir = root.path().join(".git");
+        std::fs::create_dir(&git_dir).unwrap();
+        let index_lock = git_dir.join("index.lock");
+        std::fs::write(&index_lock, b"lock").unwrap();
+        let churn = [
+            notify::Event::new(EventKind::Create(notify::event::CreateKind::File))
+                .add_path(index_lock),
+            notify::Event::new(EventKind::Modify(ModifyKind::Name(
+                notify::event::RenameMode::Both,
+            )))
+            .add_path(git_dir.join("index.lock")),
+            notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(git_dir.clone()),
+            notify::Event::new(EventKind::Modify(ModifyKind::Name(
+                notify::event::RenameMode::Both,
+            )))
+            .add_path(git_dir.clone()),
+        ];
+        let calls = Cell::new(0);
+        assert!(!reconcile_for_ignore_rule_events(
+            churn.iter(),
+            root.path(),
+            |_| true,
+            || calls.set(calls.get() + 1),
+        ));
+        assert_eq!(calls.get(), 0);
+
+        let folder_rule =
+            [
+                notify::Event::new(EventKind::Create(notify::event::CreateKind::Folder))
+                    .add_path(root.path().join(".gitignore")),
+            ];
+        let calls = Cell::new(0);
+        assert!(!reconcile_for_ignore_rule_events(
+            folder_rule.iter(),
+            root.path(),
+            |_| true,
+            || calls.set(calls.get() + 1),
+        ));
+        assert_eq!(
+            calls.get(),
+            0,
+            "creating an ignore-named directory is not a rule edit"
+        );
+
+        let boundary_rename = [notify::Event::new(EventKind::Modify(ModifyKind::Name(
+            notify::event::RenameMode::Both,
+        )))
+        .add_path(git_dir.clone())
+        .add_path(root.path().join(".git-moved"))];
+        let calls = Cell::new(0);
+        assert!(reconcile_for_ignore_rule_events(
+            boundary_rename.iter(),
+            root.path(),
+            |_| true,
+            || calls.set(calls.get() + 1),
+        ));
+        assert_eq!(calls.get(), 1, "renaming the .git boundary reconciles once");
+
+        for relative in [".gitignore", ".ignore", ".git/info/exclude"] {
+            let path = root.path().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"rule\n").unwrap();
+            let rule_change =
+                [
+                    notify::Event::new(EventKind::Create(notify::event::CreateKind::File))
+                        .add_path(path),
+                ];
+            let calls = Cell::new(0);
+            assert!(reconcile_for_ignore_rule_events(
+                rule_change.iter(),
+                root.path(),
+                |_| true,
+                || calls.set(calls.get() + 1),
+            ));
+            assert_eq!(calls.get(), 1, "{relative} changes reconcile once");
+        }
+    }
+
+    #[test]
+    fn git_pointer_file_content_change_reconciles() {
+        use notify::event::ModifyKind;
+        use std::cell::Cell;
+
+        let root = TempDir::new().unwrap();
+        let git_file = root.path().join(".git");
+        std::fs::write(&git_file, b"gitdir: .git/worktrees/other\n").unwrap();
+        let events = [notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(git_file)];
+        let calls = Cell::new(0);
+        assert!(reconcile_for_ignore_rule_events(
+            events.iter(),
+            root.path(),
+            |_| true,
+            || calls.set(calls.get() + 1),
+        ));
+        assert_eq!(calls.get(), 1);
+
+        let rename = [notify::Event::new(EventKind::Modify(ModifyKind::Name(
+            notify::event::RenameMode::Both,
+        )))
+        .add_path(root.path().join(".git"))
+        .add_path(root.path().join(".git-moved"))];
+        let calls = Cell::new(0);
+        assert!(reconcile_for_ignore_rule_events(
+            rename.iter(),
+            root.path(),
+            |_| true,
+            || calls.set(calls.get() + 1),
+        ));
+        assert_eq!(calls.get(), 1, "renaming a .git pointer reconciles once");
+    }
+
+    #[test]
+    fn root_build_output_removal_rechecks_tracked_rescue_eligibility() {
+        let root = TempDir::new().unwrap();
+        let relative = "target-review/source.rs";
+        let file = root.path().join(relative);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "pub fn source() {}\n").unwrap();
+        let repo = git2::Repository::init(root.path()).unwrap();
+        let authority = crate::index_lifecycle::activation::project_source_authority(root.path());
+
+        // An earlier complete scout may omit an untracked root build output.
+        assert!(path_exclusion_proof(root.path(), relative, &authority).unwrap());
+
+        // If it becomes tracked before the writer-lock proof, it is eligible
+        // for the same rescue as the cold walk and must remain indexed.
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new(relative)).unwrap();
+        index.write().unwrap();
+        assert!(!path_exclusion_proof(root.path(), relative, &authority).unwrap());
+    }
 
     static GENERATED_OUTPUT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
