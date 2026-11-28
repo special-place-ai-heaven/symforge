@@ -1031,7 +1031,7 @@ pub(crate) fn load_ignore_matcher(root: &Path) -> Option<std::sync::Arc<IndexIgn
 impl IndexIgnore {
     pub(crate) fn refresh(&self, root: &Path) {
         let mut admission = self.admission.lock();
-        if admission.native.root() == root
+        if admission.root.rules.root() == root
             && let Some(current) = RepositoryIgnore::new(root)
         {
             *admission = current;
