@@ -177,11 +177,7 @@ async fn checkpoint_restored_and_restore(
     placement: &StatePlacement,
     shared: &SharedIndex,
 ) -> SharedIndex {
-    {
-        let index = shared.read();
-        persist::checkpoint_shared_index(&index, root, placement)
-            .expect("checkpoint restored index");
-    }
+    persist::checkpoint_shared_index(shared, root, placement).expect("checkpoint restored index");
     restore_checkpoint(root, placement).await
 }
 
