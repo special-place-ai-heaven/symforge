@@ -3595,6 +3595,7 @@ dependencies = [
  "reqwest",
  "rmcp",
  "rusqlite",
+ "same-file",
  "schemars",
  "serde",
  "serde-saphyr",

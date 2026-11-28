@@ -30,6 +30,8 @@ struct ReadBlock {
     _handle: std::fs::File,
     #[cfg(not(windows))]
     path: std::path::PathBuf,
+    #[cfg(not(windows))]
+    original_permissions: std::fs::Permissions,
 }
 
 impl ReadBlock {
@@ -52,15 +54,20 @@ impl ReadBlock {
         #[cfg(not(windows))]
         {
             use std::os::unix::fs::PermissionsExt;
+            let original_permissions = std::fs::metadata(path)
+                .expect("read original permissions")
+                .permissions();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000))
                 .expect("chmod 000");
             if readable(path) {
                 // Root reads through mode 000; the scenario cannot be built here.
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).ok();
+                std::fs::set_permissions(path, original_permissions)
+                    .expect("restore original permissions after root read-through");
                 return None;
             }
             Some(Self {
                 path: path.to_path_buf(),
+                original_permissions,
             })
         }
     }
@@ -78,9 +85,39 @@ fn readable(path: &Path) -> bool {
 #[cfg(not(windows))]
 impl Drop for ReadBlock {
     fn drop(&mut self) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o644)).ok();
+        std::fs::set_permissions(&self.path, self.original_permissions.clone())
+            .expect("restore original permissions after read block");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn read_block_restores_original_file_and_directory_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("private.rs");
+    let directory = root.path().join("traversable");
+    std::fs::write(&file, "pub fn private() {}\n").unwrap();
+    std::fs::create_dir(&directory).unwrap();
+    let child = directory.join("child.rs");
+    let child_bytes = b"pub fn child() {}\n";
+    std::fs::write(&child, child_bytes).unwrap();
+
+    for (path, mode) in [(&file, 0o640), (&directory, 0o750)] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let original_mode = std::fs::metadata(path).unwrap().permissions().mode();
+        let held = ReadBlock::hold(path);
+        drop(held);
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode(),
+            original_mode,
+            "restoring {} must preserve its original mode",
+            path.display()
+        );
+        assert!(readable(path));
+    }
+    assert_eq!(std::fs::read(&child).unwrap(), child_bytes);
 }
 
 /// Every regular file beneath `dir`.

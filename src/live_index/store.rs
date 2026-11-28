@@ -1863,6 +1863,14 @@ pub(crate) enum FencedRemoval {
     Rejected,
 }
 
+pub(crate) enum ScopedRemovalResult {
+    Removed,
+    NothingHeld,
+    Rejected,
+    NotExcluded,
+    ProofFailed(String),
+}
+
 /// One path the snapshot verify re-read off-lock, ready for a batch publish.
 pub(crate) struct SnapshotVerifiedFile {
     pub path: String,
@@ -2358,9 +2366,8 @@ pub struct LiveIndex {
     pub(crate) files_by_dir_component: HashMap<String, Vec<String>>,
     /// Trigram search index for file-level text search acceleration.
     pub(crate) trigram_index: super::trigram::TrigramIndex,
-    /// Compiled gitignore patterns loaded at index time. Used by NoisePolicy
-    /// to classify files as vendor/generated/ignored noise.
-    pub(crate) gitignore: Option<ignore::gitignore::Gitignore>,
+    /// Keep noise classification separate from hierarchical source admission.
+    pub(crate) gitignore: Option<Arc<discovery::IndexIgnore>>,
     /// Canonical catalog/disposition state for the current live generation.
     ///
     /// This is the runtime `RepositoryManifest.entries` lane. Gate E wraps it in
@@ -4906,7 +4913,7 @@ impl SharedIndexHandle {
         path: &str,
         expected_gen: u64,
     ) -> FencedRemoval {
-        self.remove_file_with_fences(path, expected_gen, None, None, None)
+        self.remove_file_with_fences(path, expected_gen, None, None, None, None)
     }
 
     pub fn remove_file_at_publication_fence(&self, path: &str, expected: PublicationFence) -> bool {
@@ -4926,6 +4933,7 @@ impl SharedIndexHandle {
             expected.project_generation,
             None,
             Some(expected),
+            None,
             None,
         )
     }
@@ -4947,25 +4955,43 @@ impl SharedIndexHandle {
             None,
             None,
             Some(absolute_path),
+            None,
         )
     }
 
-    pub(crate) fn remove_file_if_scout_entry_at_generation(
+    /// Recheck policy under the writer lock, alongside the prior scout entry.
+    pub(crate) fn remove_file_if_absent_or_excluded_at_generation(
         &self,
         path: &str,
         expected_entry: &crate::domain::ScoutedEntry,
         expected_gen: u64,
-    ) -> bool {
-        matches!(
+        is_excluded: impl Fn() -> Result<bool, String>,
+    ) -> ScopedRemovalResult {
+        let proof = std::cell::RefCell::new(None);
+        let removal = {
+            let prove = || {
+                let result = is_excluded();
+                *proof.borrow_mut() = Some(result.clone());
+                result
+            };
             self.remove_file_with_fences(
                 path,
                 expected_gen,
                 Some(expected_entry),
                 None,
                 expected_entry.absolute_path.as_deref(),
-            ),
-            FencedRemoval::Removed(_)
-        )
+                Some(&prove),
+            )
+        };
+        match removal {
+            FencedRemoval::Removed(_) => ScopedRemovalResult::Removed,
+            FencedRemoval::NothingHeld => ScopedRemovalResult::NothingHeld,
+            FencedRemoval::Rejected => match proof.into_inner() {
+                Some(Ok(false)) => ScopedRemovalResult::NotExcluded,
+                Some(Err(error)) => ScopedRemovalResult::ProofFailed(error),
+                _ => ScopedRemovalResult::Rejected,
+            },
+        }
     }
 
     fn remove_file_with_fences(
@@ -4975,6 +5001,7 @@ impl SharedIndexHandle {
         expected_scout_entry: Option<&crate::domain::ScoutedEntry>,
         expected_publication: Option<PublicationFence>,
         expected_absent_path: Option<&Path>,
+        is_excluded: Option<&dyn Fn() -> Result<bool, String>>,
     ) -> FencedRemoval {
         let _wg = self.write_mutex.lock();
         let current_gen = self.project_generation.load(Ordering::Acquire);
@@ -5016,15 +5043,12 @@ impl SharedIndexHandle {
                 return FencedRemoval::Rejected;
             }
         }
-        if let Some(absolute_path) = expected_absent_path {
+        let needs_exclusion = if let Some(absolute_path) = expected_absent_path {
             match std::fs::symlink_metadata(absolute_path) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Ok(_) => {
-                    tracing::trace!(
-                        path,
-                        "rejecting file removal because the path was recreated"
-                    );
-                    return FencedRemoval::Rejected;
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Ok(metadata) => {
+                    !(expected_scout_entry.is_some() && is_excluded.is_some())
+                        || metadata.file_type().is_file()
                 }
                 Err(error) => {
                     tracing::trace!(
@@ -5035,8 +5059,23 @@ impl SharedIndexHandle {
                     return FencedRemoval::Rejected;
                 }
             }
+        } else {
+            is_excluded.is_some()
+        };
+        if needs_exclusion {
+            match is_excluded.map(|prove| prove()) {
+                Some(Ok(true)) => {}
+                Some(Ok(false)) => {
+                    tracing::trace!(path, "file exclusion was not proven");
+                    return FencedRemoval::Rejected;
+                }
+                Some(Err(error)) => {
+                    tracing::trace!(path, %error, "file exclusion proof failed");
+                    return FencedRemoval::Rejected;
+                }
+                None => return FencedRemoval::Rejected,
+            }
         }
-
         let mut live = (*self.live.load_full()).clone();
         let path_owned = path.to_string();
         let (mut released, mut removed_content) = (false, false);
@@ -6423,7 +6462,7 @@ pub(crate) struct ReloadData {
     pub manifest_entries: Vec<CatalogEntry>,
     pub cb_state: CircuitBreakerState,
     pub load_duration: Duration,
-    pub gitignore: Option<ignore::gitignore::Gitignore>,
+    pub gitignore: Option<Arc<discovery::IndexIgnore>>,
     pub derived: DerivedIndices,
     pub coupling_store: Option<Arc<super::coupling::CouplingStore>>,
     /// Normalized root this reload was built from. Carried through so
@@ -7437,7 +7476,7 @@ impl LiveIndex {
         info!("trigram index built in {:?}", trigram_elapsed);
 
         let phase = Instant::now();
-        let gitignore = discovery::load_gitignore(root);
+        let gitignore = discovery::load_ignore_matcher(root);
         let coupling_store = project_state_dir
             .and_then(|state_dir| super::coupling::init_coupling_store(root, state_dir));
         let stores_elapsed = phase.elapsed();
@@ -7845,7 +7884,7 @@ impl LiveIndex {
         let derived = DerivedIndices::build_from_files_cancellable(&new_files, cancel)?;
         let derived_elapsed = phase.elapsed();
         check_reload_cancelled(cancel)?;
-        let gitignore = discovery::load_gitignore(root);
+        let gitignore = discovery::load_ignore_matcher(root);
         let coupling_store = project_state_dir
             .and_then(|state_dir| super::coupling::init_coupling_store(root, state_dir));
         check_reload_cancelled(cancel)?;
@@ -8063,8 +8102,9 @@ impl LiveIndex {
             return false;
         }
         gitignore
-            .matched_path_or_any_parents(relative_path, false)
-            .is_ignore()
+            .admission
+            .lock()
+            .is_ignored(std::path::Path::new(relative_path), false)
     }
 
     /// Insert a new file into the index (alias for `update_file`).
@@ -10152,14 +10192,93 @@ mod tests {
         fs::write(&path, "pub fn recreated() {}\n").expect("recreate before removal");
 
         assert!(
-            !shared.remove_file_if_scout_entry_at_generation(
-                "lib.rs",
-                &expected_entry,
-                shared.current_project_generation(),
+            matches!(
+                shared.remove_file_if_absent_or_excluded_at_generation(
+                    "lib.rs",
+                    &expected_entry,
+                    shared.current_project_generation(),
+                    || Ok(false),
+                ),
+                ScopedRemovalResult::NotExcluded
             ),
             "a complete-scout deletion must re-confirm absence at publication"
         );
         assert!(shared.read().get_file("lib.rs").is_some());
+    }
+
+    #[cfg(any(feature = "server", feature = "embed"))]
+    #[test]
+    fn excluded_scout_removal_rechecks_policy_after_waiting_for_the_writer() {
+        let directory = TempDir::new().unwrap();
+        let root = directory.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::write(root.join("lib.rs"), "pub fn saved() {}\n").unwrap();
+        let shared = LiveIndex::load(root).unwrap();
+        let expected = shared
+            .scout_plan()
+            .unwrap()
+            .entries
+            .iter()
+            .find(|entry| entry.path.normalized_utf8.as_deref() == Some("lib.rs"))
+            .unwrap()
+            .clone();
+        let authority = crate::index_lifecycle::activation::project_source_authority(root);
+        fs::write(root.join(".gitignore"), "lib.rs\n").unwrap();
+        assert!(
+            crate::live_index::persist::path_ignored_from_source_anchor(root, "lib.rs", &authority)
+                .unwrap()
+        );
+        let generation = shared.current_project_generation();
+        let writer = shared.write_mutex.lock();
+        let (ready, queued) = std::sync::mpsc::sync_channel(0);
+        let worker = {
+            let shared = shared.clone();
+            let expected = expected.clone();
+            let root = root.to_path_buf();
+            std::thread::spawn(move || {
+                ready.send(()).unwrap();
+                shared.remove_file_if_absent_or_excluded_at_generation(
+                    "lib.rs",
+                    &expected,
+                    generation,
+                    || {
+                        crate::live_index::persist::path_ignored_from_source_anchor(
+                            &root, "lib.rs", &authority,
+                        )
+                    },
+                )
+            })
+        };
+        queued.recv().unwrap();
+        fs::write(root.join(".ignore"), "!lib.rs\n").unwrap();
+        drop(writer);
+        assert!(matches!(
+            worker.join().unwrap(),
+            ScopedRemovalResult::NotExcluded
+        ));
+        assert!(shared.read().get_file("lib.rs").is_some());
+        let proof_result = shared.remove_file_if_absent_or_excluded_at_generation(
+            "lib.rs",
+            &expected,
+            generation,
+            || Err("incomplete rules".to_string()),
+        );
+        match proof_result {
+            ScopedRemovalResult::ProofFailed(error) => assert_eq!(error, "incomplete rules"),
+            _ => panic!("the exclusion proof error must be preserved"),
+        }
+        assert!(shared.read().get_file("lib.rs").is_some());
+        fs::remove_file(root.join("lib.rs")).unwrap();
+        fs::create_dir(root.join("lib.rs")).unwrap();
+        assert!(matches!(
+            shared.remove_file_if_absent_or_excluded_at_generation(
+                "lib.rs",
+                &expected,
+                generation,
+                || panic!("a non-regular path must not read ignore files"),
+            ),
+            ScopedRemovalResult::Removed
+        ));
     }
 
     #[test]

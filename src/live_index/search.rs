@@ -1639,6 +1639,7 @@ pub(crate) fn search_structural_with_admission(
         options,
         refuse,
         STRUCTURAL_SEARCH_ROUND_DEADLINE,
+        STRUCTURAL_SEARCH_FILE_DEADLINE,
         crate::parsing::ast_grep::compile_structural_pattern,
     )
 }
@@ -1673,6 +1674,7 @@ fn search_structural_with_compiler(
         options,
         None,
         STRUCTURAL_SEARCH_ROUND_DEADLINE,
+        STRUCTURAL_SEARCH_FILE_DEADLINE,
         compile_pattern,
     )
     .map(|(result, _)| result)
@@ -1684,6 +1686,7 @@ fn search_structural_impl(
     options: &TextSearchOptions,
     refuse: Option<&dyn Fn(&str) -> bool>,
     round_deadline: std::time::Duration,
+    file_deadline: std::time::Duration,
     mut compile_pattern: impl FnMut(
         &str,
         &LanguageId,
@@ -1783,7 +1786,7 @@ fn search_structural_impl(
             crate::parsing::ast_grep::structural_search_bounded(
                 std::str::from_utf8(&file.content).ok()?,
                 compiled_pattern,
-                STRUCTURAL_SEARCH_FILE_DEADLINE,
+                file_deadline,
                 STRUCTURAL_SEARCH_MAX_FILE_MATCHES,
             )
             .ok()
@@ -4746,6 +4749,7 @@ mod tests {
                 &options,
                 None,
                 deadline,
+                STRUCTURAL_SEARCH_FILE_DEADLINE,
                 crate::parsing::ast_grep::compile_structural_pattern,
             )
         })
@@ -4814,33 +4818,63 @@ mod tests {
 
     #[test]
     fn structural_search_reaches_files_past_the_old_byte_bounds() {
-        let filler =
-            |bytes: usize| "// filler line for a large source file\n".repeat(bytes / 40 + 1);
+        // One comment token per large file keeps parsing cheap while the bytes
+        // still cross the historical per-file and total-search bounds.
+        let filler = |bytes: usize| format!("// {}\n", "x".repeat(bytes.saturating_sub(4)));
         let mut files = vec![make_file(
             "src/a_big.rs",
             &format!("{}fn big() {{ big_witness(); }}\n", filler(1_200_000)),
             vec![],
         )];
-        for i in 0..16 {
+        for i in 0..18 {
             files.push(make_file(
                 &format!("src/b{i:02}.rs"),
-                &filler(1_100_000),
+                &filler(900_000),
                 vec![],
             ));
         }
         files.push(make_file(
             "src/c_late.rs",
-            "fn late() { late_witness(); }\n",
+            &format!("{}fn late() {{ late_witness(); }}\n", filler(700_000)),
             vec![],
         ));
         let index = make_index(files);
         let options = TextSearchOptions::default();
+        let old_max_file_bytes = 1024 * 1024;
+        let old_max_total_bytes = 16 * 1024 * 1024;
+        let total_indexed_bytes: usize =
+            index.all_files().map(|(_, file)| file.content.len()).sum();
+        assert!(
+            index.get_file("src/a_big.rs").unwrap().content.len() > old_max_file_bytes,
+            "the fixture must exceed the historical per-file byte bound"
+        );
+        assert!(
+            index.get_file("src/b00.rs").unwrap().content.len() <= old_max_file_bytes,
+            "aggregate-bound filler files must fit under the historical per-file bound"
+        );
+        assert!(
+            index.get_file("src/c_late.rs").unwrap().content.len() <= old_max_file_bytes,
+            "the aggregate-bound witness must fit under the historical per-file bound"
+        );
+        assert!(
+            total_indexed_bytes > old_max_total_bytes,
+            "the fixture must exceed the historical total byte bound"
+        );
         for (pattern, path) in [
             ("big_witness()", "src/a_big.rs"),
             ("late_witness()", "src/c_late.rs"),
         ] {
             let started = std::time::Instant::now();
-            let result = search_structural(&index, pattern, &options).unwrap();
+            let (result, _) = search_structural_impl(
+                &index,
+                pattern,
+                &options,
+                None,
+                std::time::Duration::MAX,
+                std::time::Duration::MAX,
+                crate::parsing::ast_grep::compile_structural_pattern,
+            )
+            .unwrap();
             let paths: Vec<&str> = result.files.iter().map(|f| f.path.as_str()).collect();
             assert_eq!(paths, [path], "{pattern} after {:?}", started.elapsed());
             assert_eq!(result.unparsed_files, 0, "{pattern}");
@@ -4883,6 +4917,7 @@ mod tests {
             &options,
             None,
             STRUCTURAL_SEARCH_ROUND_DEADLINE,
+            STRUCTURAL_SEARCH_FILE_DEADLINE,
             |pattern, lang, tsx| {
                 if *lang == LanguageId::Python {
                     Err("invalid structural pattern: fixture grammar rejected it".to_string())
