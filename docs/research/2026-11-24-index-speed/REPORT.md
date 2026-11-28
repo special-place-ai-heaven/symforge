@@ -159,8 +159,9 @@ for lane in ("together", "apart"):
         source = "use crate::shared::Shared;\n" + f"pub fn f{i}(_: Shared) {{}}\n"
         source += "".join(f"pub struct T{j};\n" for j in ids)
         (Path(lane) / f"m{i:03}.rs").write_text(source, encoding="utf-8")
-subprocess.run(["git", "init", "-q"], check=True)
-subprocess.run(["git", "add", "."], check=True)
+git_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+subprocess.run(["git", "init", "-q"], check=True, creationflags=git_flags)
+subprocess.run(["git", "add", "."], check=True, creationflags=git_flags)
 ```
 
 The production AAP error is consistent with the query HTTP deadline. `DaemonSessionClient::new_with_auth_token` constructs the per-session client with a 60 s timeout, and `call_code_query` adds the message `calling daemon code-query` to send failures. The session-open request has a separate budget. The server schedules non-abortable work, so a client retry after expiration can overlap the original request. The error string alone cannot distinguish a deadline from another transport failure or prove when the server finished. Extending the deadline would leave the two-second target unmet.
