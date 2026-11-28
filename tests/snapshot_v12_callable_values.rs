@@ -638,7 +638,7 @@ fn file_set(shared: &SharedIndex) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_linked_worktree_restore_honours_the_common_info_exclude() {
+async fn a_linked_worktree_with_a_relative_gitdir_restore_honours_common_excludes() {
     let tmp = tempfile::tempdir().unwrap();
     let main = tmp.path().join("main");
     fs::create_dir_all(&main).unwrap();
@@ -655,6 +655,11 @@ async fn a_linked_worktree_restore_honours_the_common_info_exclude() {
         worktree.join(".git").is_file(),
         "a linked worktree has a .git file"
     );
+    fs::write(
+        worktree.join(".git"),
+        "gitdir: ../main/.git/worktrees/linked\n",
+    )
+    .unwrap();
     fs::write(main.join(".git/info/exclude"), "hidden/\n").unwrap();
     write_fixture(
         &worktree,
