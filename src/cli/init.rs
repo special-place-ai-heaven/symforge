@@ -30,6 +30,43 @@ use crate::cli::{InitClient, InitSurface};
 // Public API
 // ---------------------------------------------------------------------------
 
+/// Outcome of checking and synchronizing one harness artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigSync {
+    /// Proper configuration already existed on disk; file was left untouched byte-for-byte.
+    Unchanged,
+    /// Configuration file or SymForge entry did not exist and was created.
+    Created,
+    /// Configuration existed with missing or wrong SymForge fields and was corrected.
+    Corrected,
+}
+
+impl ConfigSync {
+    fn mcp_verb(self) -> &'static str {
+        match self {
+            Self::Unchanged => "already properly configured in",
+            Self::Created => "registered in",
+            Self::Corrected => "repaired in",
+        }
+    }
+
+    fn hooks_verb(self) -> &'static str {
+        match self {
+            Self::Unchanged => "already current in",
+            Self::Created => "installed in",
+            Self::Corrected => "repaired in",
+        }
+    }
+
+    fn guidance_verb(self) -> &'static str {
+        match self {
+            Self::Unchanged => "already current in",
+            Self::Created => "written to",
+            Self::Corrected => "updated in",
+        }
+    }
+}
+
 #[derive(Debug)]
 struct InitPaths {
     claude_settings: PathBuf,
@@ -39,19 +76,27 @@ struct InitPaths {
     codex_config: PathBuf,
     codex_agents: PathBuf,
     grok_config: PathBuf,
+    grok_agents: PathBuf,
     gemini_settings: PathBuf,
     gemini_memory: PathBuf,
     gemini_trusted_folders: PathBuf,
+    antigravity_config: PathBuf,
+    antigravity_agents: PathBuf,
     kilo_project_config: PathBuf,
     kilo_user_config: PathBuf,
     kilo_rules_guidance: PathBuf,
+    opencode_config: PathBuf,
+    opencode_agents: PathBuf,
     cline_config: PathBuf,
     roo_project_config: PathBuf,
     vscode_project_config: PathBuf,
     copilot_portable_config: PathBuf,
+    copilot_instructions: PathBuf,
     continue_drop: PathBuf,
     cursor_config: PathBuf,
+    cursor_rules_mdc: PathBuf,
     omp_config: PathBuf,
+    omp_agents: PathBuf,
 }
 
 impl InitPaths {
@@ -77,25 +122,36 @@ impl InitPaths {
             codex_config: home.join(".codex").join("config.toml"),
             codex_agents: home.join(".codex").join("AGENTS.md"),
             grok_config: home.join(".grok").join("config.toml"),
+            grok_agents: home.join(".grok").join("AGENTS.md"),
             gemini_settings: home.join(".gemini").join("settings.json"),
             gemini_memory: home.join(".gemini").join("GEMINI.md"),
             gemini_trusted_folders: home.join(".gemini").join("trustedFolders.json"),
+            antigravity_config: home
+                .join(".gemini")
+                .join("antigravity")
+                .join("mcp_config.json"),
+            antigravity_agents: home.join(".gemini").join("antigravity").join("AGENTS.md"),
             kilo_project_config: kilo_project_config_path(working_dir),
             kilo_user_config: kilo_user_config_path(home),
             kilo_rules_guidance: working_dir
                 .join(".kilocode")
                 .join("rules")
                 .join("symforge.md"),
+            opencode_config: opencode_user_config_path(home),
+            opencode_agents: home.join(".config").join("opencode").join("AGENTS.md"),
             cline_config: home.join(".cline").join("mcp.json"),
             roo_project_config: working_dir.join(".roo").join("mcp.json"),
             vscode_project_config: working_dir.join(".vscode").join("mcp.json"),
             copilot_portable_config: home.join(".copilot").join("mcp-config.json"),
+            copilot_instructions: home.join(".copilot").join("copilot-instructions.md"),
             continue_drop: working_dir
                 .join(".continue")
                 .join("mcpServers")
                 .join("symforge.json"),
             cursor_config: home.join(".cursor").join("mcp.json"),
+            cursor_rules_mdc: home.join(".cursor").join("rules").join("symforge.mdc"),
             omp_config: home.join(".omp").join("agent").join("mcp.json"),
+            omp_agents: home.join(".omp").join("agent").join("AGENTS.md"),
         }
     }
 }
@@ -125,7 +181,7 @@ fn kilo_project_config_path(working_dir: &std::path::Path) -> PathBuf {
     dot.join("kilo.jsonc")
 }
 
-fn kilo_user_config_path(home: &std::path::Path) -> PathBuf {
+pub(crate) fn kilo_user_config_path(home: &std::path::Path) -> PathBuf {
     kilo_config_file(&home.join(".config").join("kilo"))
 }
 
@@ -142,6 +198,32 @@ fn kilo_config_file(dir: &std::path::Path) -> PathBuf {
 fn kilo_user_installed(home: &std::path::Path) -> bool {
     let dir = home.join(".config").join("kilo");
     dir.is_dir() || dir.join("kilo.jsonc").is_file() || dir.join("kilo.json").is_file()
+}
+
+pub(crate) fn opencode_user_config_path(home: &std::path::Path) -> PathBuf {
+    opencode_config_file(&home.join(".config").join("opencode"))
+}
+
+fn opencode_project_config_path(working_dir: &std::path::Path) -> PathBuf {
+    opencode_config_file(working_dir)
+}
+
+fn opencode_config_file(dir: &std::path::Path) -> PathBuf {
+    let json = dir.join("opencode.json");
+    let jsonc = dir.join("opencode.jsonc");
+    if jsonc.is_file() && !json.is_file() {
+        jsonc
+    } else {
+        json
+    }
+}
+
+fn opencode_installed(home: &std::path::Path, opencode_config: &std::path::Path) -> bool {
+    opencode_config.exists() || home.join(".config").join("opencode").is_dir()
+}
+
+fn antigravity_installed(home: &std::path::Path, antigravity_config: &std::path::Path) -> bool {
+    antigravity_config.exists() || home.join(".gemini").join("antigravity").is_dir()
 }
 
 pub(crate) fn claude_desktop_config_path(
@@ -381,6 +463,280 @@ fn unexposed_agent_tool_warnings(
     warnings
 }
 
+/// Single-underscore `mcp__symforge_*` tool names exposed inside Oh My Pi (`omp`).
+/// OMP strips a leading `<server>_` prefix from tool names (`symforge_edit` -> `mcp__symforge_edit`).
+fn exposed_omp_symforge_tools(surface: InitSurface) -> Vec<String> {
+    match surface {
+        InitSurface::Code => vec![
+            "mcp__symforge_code_search".to_string(),
+            "mcp__symforge_code_execute".to_string(),
+            "mcp__symforge_edit".to_string(),
+            "mcp__symforge_status".to_string(),
+        ],
+        InitSurface::Compact => vec![
+            "mcp__symforge_symforge".to_string(),
+            "mcp__symforge_edit".to_string(),
+            "mcp__symforge_status".to_string(),
+        ],
+        InitSurface::Full => SYMFORGE_TOOL_NAMES
+            .iter()
+            .filter_map(|name| name.strip_prefix("mcp__symforge__"))
+            .map(|tool| {
+                let stripped = tool.strip_prefix("symforge_").unwrap_or(tool);
+                format!("mcp__symforge_{stripped}")
+            })
+            .collect(),
+    }
+}
+
+fn unexposed_omp_agent_tool_warnings(
+    agents_dir: &std::path::Path,
+    surface: InitSurface,
+) -> Vec<String> {
+    let exposed = exposed_omp_symforge_tools(surface);
+    let Ok(read_dir) = std::fs::read_dir(agents_dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = read_dir
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+        .collect();
+    files.sort();
+    let mut warnings = Vec::new();
+    for file in files {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let mut lines = text.lines();
+        if lines.next().map(str::trim) != Some("---") {
+            continue;
+        }
+        let mut missing: Vec<String> = Vec::new();
+        for line in lines.take_while(|line| line.trim() != "---") {
+            let Some(list) = line.trim_start().strip_prefix("tools:") else {
+                continue;
+            };
+            for raw in list.split([',', ' ', '\t']) {
+                let name = raw.trim_matches(['"', '\'', '[', ']']);
+                if name.starts_with("mcp__symforge_")
+                    && !exposed.iter().any(|allowed| allowed == name)
+                    && !missing.iter().any(|m| m == name)
+                {
+                    missing.push(name.to_string());
+                }
+            }
+        }
+        if !missing.is_empty() {
+            warnings.push(format!(
+                "warning: OMP agent {} lists {}, not exposed by the {} surface (exposed: {})",
+                file.display(),
+                missing.join(", "),
+                surface.as_str(),
+                exposed.join(", ")
+            ));
+        }
+    }
+    warnings
+}
+
+fn is_mutating_symforge_tool_token(raw: &str) -> bool {
+    let suffix = raw
+        .strip_prefix("mcp__symforge__")
+        .or_else(|| raw.strip_prefix("mcp__symforge_"))
+        .unwrap_or("");
+    matches!(
+        suffix,
+        "replace_symbol_body"
+            | "edit_within_symbol"
+            | "insert_symbol"
+            | "delete_symbol"
+            | "batch_edit"
+            | "batch_insert"
+            | "batch_rename"
+            | "symforge_edit"
+            | "edit"
+            | "curate_knowledge"
+    )
+}
+
+fn canonical_agent_symforge_tools(
+    omp_single_underscore: bool,
+    surface: InitSurface,
+    wants_edit: bool,
+) -> Vec<String> {
+    if omp_single_underscore {
+        match surface {
+            InitSurface::Code => {
+                let mut out = vec![
+                    "mcp__symforge_code_search".to_string(),
+                    "mcp__symforge_code_execute".to_string(),
+                    "mcp__symforge_status".to_string(),
+                ];
+                if wants_edit {
+                    out.push("mcp__symforge_edit".to_string());
+                }
+                out
+            }
+            InitSurface::Compact => {
+                let mut out = vec![
+                    "mcp__symforge_symforge".to_string(),
+                    "mcp__symforge_status".to_string(),
+                ];
+                if wants_edit {
+                    out.push("mcp__symforge_edit".to_string());
+                }
+                out
+            }
+            InitSurface::Full => exposed_omp_symforge_tools(InitSurface::Full),
+        }
+    } else {
+        match surface {
+            InitSurface::Code => {
+                let mut out = vec![
+                    "mcp__symforge__code_search".to_string(),
+                    "mcp__symforge__code_execute".to_string(),
+                    "mcp__symforge__status".to_string(),
+                ];
+                if wants_edit {
+                    out.push("mcp__symforge__symforge_edit".to_string());
+                }
+                out
+            }
+            InitSurface::Compact => {
+                let mut out = vec![
+                    "mcp__symforge__symforge".to_string(),
+                    "mcp__symforge__status".to_string(),
+                ];
+                if wants_edit {
+                    out.push("mcp__symforge__symforge_edit".to_string());
+                }
+                out
+            }
+            InitSurface::Full => SYMFORGE_TOOL_NAMES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        }
+    }
+}
+
+/// Check subagent `.md` files in `agents_dir` and repair frontmatter `tools:` lines
+/// that reference unexposed or wrong-prefix `mcp__symforge*` tools for `surface`.
+/// Files that already list valid tools (or list no SymForge tools) are left untouched.
+fn reconcile_agent_symforge_tools(
+    agents_dir: &std::path::Path,
+    omp_single_underscore: bool,
+    surface: InitSurface,
+) -> anyhow::Result<usize> {
+    let Ok(read_dir) = std::fs::read_dir(agents_dir) else {
+        return Ok(0);
+    };
+    let allowed: Vec<String> = if omp_single_underscore {
+        exposed_omp_symforge_tools(surface)
+    } else {
+        exposed_symforge_tools(surface)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    };
+    let mut files: Vec<PathBuf> = read_dir
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+        .collect();
+    files.sort();
+
+    let mut repaired = 0usize;
+    for file in files {
+        let Ok(existing) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let nl = if uses_crlf(&existing) { "\r\n" } else { "\n" };
+        let trailing_nl = existing.ends_with('\n');
+        let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
+        if lines.first().map(|s| s.trim()) != Some("---") {
+            continue;
+        }
+        let Some(end_fm) = lines.iter().skip(1).position(|l| l.trim() == "---") else {
+            continue;
+        };
+        let end_fm = end_fm + 1;
+        let mut changed = false;
+        for line in &mut lines[1..end_fm] {
+            let trimmed_start = line.trim_start();
+            let indent_len = line.len() - trimmed_start.len();
+            let indent = line[..indent_len].to_string();
+            let Some(rest) = trimmed_start.strip_prefix("tools:") else {
+                continue;
+            };
+            let bracketed = rest.trim().starts_with('[') && rest.trim().ends_with(']');
+            let inner = rest.trim().trim_start_matches('[').trim_end_matches(']');
+            let tokens: Vec<&str> = inner
+                .split(',')
+                .flat_map(|part| {
+                    let t = part.trim();
+                    if t.contains(' ') && !inner.contains(',') {
+                        t.split_whitespace().collect::<Vec<_>>()
+                    } else if t.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![t]
+                    }
+                })
+                .collect();
+            let sf_tokens: Vec<&str> = tokens
+                .iter()
+                .copied()
+                .filter(|tok| tok.trim_matches(['"', '\'']).starts_with("mcp__symforge_"))
+                .collect();
+            if sf_tokens.is_empty() {
+                continue;
+            }
+            let all_valid = sf_tokens.iter().all(|tok| {
+                let clean = tok.trim_matches(['"', '\'']);
+                allowed.iter().any(|a| a == clean)
+            });
+            if all_valid {
+                continue;
+            }
+            let wants_edit = sf_tokens
+                .iter()
+                .any(|tok| is_mutating_symforge_tool_token(tok.trim_matches(['"', '\''])));
+            let replacement =
+                canonical_agent_symforge_tools(omp_single_underscore, surface, wants_edit);
+            let mut rebuilt: Vec<String> = Vec::new();
+            let mut inserted = false;
+            for tok in tokens {
+                let clean = tok.trim_matches(['"', '\'']);
+                if clean.starts_with("mcp__symforge_") {
+                    if !inserted {
+                        rebuilt.extend(replacement.iter().cloned());
+                        inserted = true;
+                    }
+                } else {
+                    rebuilt.push(tok.to_string());
+                }
+            }
+            let joined = rebuilt.join(", ");
+            *line = if bracketed {
+                format!("{indent}tools: [{joined}]")
+            } else {
+                format!("{indent}tools: {joined}")
+            };
+            changed = true;
+        }
+        if changed {
+            let mut out = lines.join(nl);
+            if trailing_nl {
+                out.push_str(nl);
+            }
+            crate::cli::harness_apply::atomic_write(&file, out.as_bytes())
+                .with_context(|| format!("writing {}", file.display()))?;
+            repaired += 1;
+        }
+    }
+    Ok(repaired)
+}
+
 /// A CLAUDE.md that `@`-imports an AGENTS.md already carries its content.
 fn imports_agents_md(text: &str) -> bool {
     text.lines().any(|line| {
@@ -408,15 +764,19 @@ fn remove_markdown_block(existing: &str) -> String {
     }
 }
 
-fn remove_guidance_markdown(path: &std::path::Path) -> anyhow::Result<()> {
+fn remove_guidance_markdown(path: &std::path::Path) -> anyhow::Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
     let existing =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let merged = remove_markdown_block(&existing);
     if merged == existing {
-        return Ok(());
+        return Ok(false);
     }
     crate::cli::harness_apply::atomic_write(path, merged.as_bytes())
-        .with_context(|| format!("writing {}", path.display()))
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(true)
 }
 
 /// Write the Claude guidance, keeping one copy: when CLAUDE.md imports
@@ -425,17 +785,20 @@ fn write_claude_guidance(
     claude_md: &std::path::Path,
     agents_md: &std::path::Path,
     surface: InitSurface,
-) -> anyhow::Result<std::path::PathBuf> {
+) -> anyhow::Result<(std::path::PathBuf, ConfigSync)> {
     let imports = std::fs::read_to_string(claude_md)
         .map(|text| imports_agents_md(&text))
         .unwrap_or(false);
     if !imports {
-        upsert_guidance_markdown(claude_md, &guidance_block(surface))?;
-        return Ok(claude_md.to_path_buf());
+        let sync = sync_guidance_markdown(claude_md, &guidance_block(surface))?;
+        return Ok((claude_md.to_path_buf(), sync));
     }
-    remove_guidance_markdown(claude_md)?;
-    upsert_guidance_markdown(agents_md, &guidance_block(surface))?;
-    Ok(agents_md.to_path_buf())
+    let removed_dup = remove_guidance_markdown(claude_md)?;
+    let mut sync = sync_guidance_markdown(agents_md, &guidance_block(surface))?;
+    if removed_dup && sync == ConfigSync::Unchanged {
+        sync = ConfigSync::Corrected;
+    }
+    Ok((agents_md.to_path_buf(), sync))
 }
 
 /// Entry point called by main.rs for `symforge init`.
@@ -522,6 +885,18 @@ pub fn install_code_skill_for_client(
             home_dir
                 .join(".omp")
                 .join("agent")
+                .join("skills")
+                .join("symforge-code")
+                .join("SKILL.md"),
+        );
+    }
+
+    let opencode_present = home_dir.join(".config").join("opencode").is_dir();
+    if client == InitClient::OpenCode || (client == InitClient::All && opencode_present) {
+        targets.push(
+            home_dir
+                .join(".config")
+                .join("opencode")
                 .join("skills")
                 .join("symforge-code")
                 .join("SKILL.md"),
@@ -791,25 +1166,43 @@ fn run_init_with_paths(
         &paths.claude_settings,
         harness::harness_installed(HarnessId::ClaudeCode, &paths.claude_config),
     ) {
-        register_mcp_server(&paths.claude_config, &binary_path_str)?;
+        let mcp_sync = sync_claude_mcp_server(&paths.claude_config, &binary_path_str)?;
         eprintln!(
-            "Claude MCP server registered in {}",
+            "Claude MCP server {} {}",
+            mcp_sync.mcp_verb(),
             paths.claude_config.display()
         );
         let surface = effective_surface(&paths.claude_config);
 
-        merge_hooks_into_settings_for(&paths.claude_settings, &registration_binary_path, surface)?;
+        let hooks_sync = sync_hooks_into_settings_for(
+            &paths.claude_settings,
+            &registration_binary_path,
+            surface,
+        )?;
         eprintln!(
-            "Claude hooks installed in {}",
+            "Claude hooks {} {}",
+            hooks_sync.hooks_verb(),
             paths.claude_settings.display()
         );
 
-        let guidance_path =
+        let (guidance_path, guidance_sync) =
             write_claude_guidance(&paths.claude_memory, &paths.codex_agents, surface)?;
-        eprintln!("Claude guidance written to {}", guidance_path.display());
+        eprintln!(
+            "Claude guidance {} {}",
+            guidance_sync.guidance_verb(),
+            guidance_path.display()
+        );
 
         if let Some(config_dir) = paths.claude_settings.parent() {
-            for warning in unexposed_agent_tool_warnings(&config_dir.join("agents"), surface) {
+            let agents_dir = config_dir.join("agents");
+            let repaired = reconcile_agent_symforge_tools(&agents_dir, false, surface)?;
+            if repaired > 0 {
+                eprintln!(
+                    "Claude subagents repaired ({repaired} file(s)) in {}",
+                    agents_dir.display()
+                );
+            }
+            for warning in unexposed_agent_tool_warnings(&agents_dir, surface) {
                 eprintln!("{warning}");
             }
         }
@@ -823,13 +1216,14 @@ fn run_init_with_paths(
         &paths.claude_desktop_config,
         harness::harness_installed(HarnessId::ClaudeDesktop, &paths.claude_desktop_config),
     ) {
-        register_claude_desktop_mcp_server_with_home(
+        let sync = sync_claude_desktop_mcp_server_with_home(
             &paths.claude_desktop_config,
             &binary_path_str,
             home_dir,
         )?;
         eprintln!(
-            "Claude Desktop MCP server registered in {}",
+            "Claude Desktop MCP server {} {}",
+            sync.mcp_verb(),
             paths.claude_desktop_config.display()
         );
     }
@@ -842,17 +1236,22 @@ fn run_init_with_paths(
         &paths.codex_config,
         harness::harness_installed(HarnessId::Codex, &paths.codex_config),
     ) {
-        register_codex_mcp_server(&paths.codex_config, &binary_path_str)?;
+        let mcp_sync = sync_codex_mcp_server(&paths.codex_config, &binary_path_str)?;
         eprintln!(
-            "Codex MCP server registered in {}",
+            "Codex MCP server {} {}",
+            mcp_sync.mcp_verb(),
             paths.codex_config.display()
         );
 
-        upsert_guidance_markdown(
+        let guidance_sync = sync_guidance_markdown(
             &paths.codex_agents,
             &guidance_block(effective_surface(&paths.codex_config)),
         )?;
-        eprintln!("Codex guidance written to {}", paths.codex_agents.display());
+        eprintln!(
+            "Codex guidance {} {}",
+            guidance_sync.guidance_verb(),
+            paths.codex_agents.display()
+        );
         eprintln!(
             "note: Codex gets MCP tools only. Codex CLI does ship SessionStart and pre-tool hooks, but symforge does not register them yet, so transparent enrichment remains Claude-only for now."
         );
@@ -866,13 +1265,22 @@ fn run_init_with_paths(
         &paths.grok_config,
         harness::config_installed(&paths.grok_config),
     ) {
-        register_grok_mcp_server(&paths.grok_config, &binary_path_str)?;
+        let mcp_sync = sync_grok_mcp_server(&paths.grok_config, &binary_path_str)?;
         eprintln!(
-            "Grok MCP server registered in {}",
+            "Grok MCP server {} {}",
+            mcp_sync.mcp_verb(),
             paths.grok_config.display()
         );
+        let guidance_sync = sync_guidance_markdown(
+            &paths.grok_agents,
+            &guidance_block(effective_surface(&paths.grok_config)),
+        )?;
+        eprintln!(
+            "Grok guidance {} {}",
+            guidance_sync.guidance_verb(),
+            paths.grok_agents.display()
+        );
     }
-
     if targeted(
         client,
         InitClient::Gemini,
@@ -881,18 +1289,20 @@ fn run_init_with_paths(
         &paths.gemini_settings,
         harness::harness_installed(HarnessId::Gemini, &paths.gemini_settings),
     ) {
-        register_gemini_mcp_server(&paths.gemini_settings, &binary_path_str)?;
+        let mcp_sync = sync_gemini_mcp_server(&paths.gemini_settings, &binary_path_str)?;
         eprintln!(
-            "Gemini MCP server registered in {}",
+            "Gemini MCP server {} {}",
+            mcp_sync.mcp_verb(),
             paths.gemini_settings.display()
         );
 
-        upsert_guidance_markdown(
+        let guidance_sync = sync_guidance_markdown(
             &paths.gemini_memory,
             &guidance_block(effective_surface(&paths.gemini_settings)),
         )?;
         eprintln!(
-            "Gemini guidance written to {}",
+            "Gemini guidance {} {}",
+            guidance_sync.guidance_verb(),
             paths.gemini_memory.display()
         );
 
@@ -910,39 +1320,113 @@ fn run_init_with_paths(
         }
     }
 
+    if targeted(
+        client,
+        InitClient::Antigravity,
+        "Antigravity",
+        "antigravity",
+        &paths.antigravity_config,
+        antigravity_installed(home_dir, &paths.antigravity_config),
+    ) {
+        let mcp_sync = sync_classic_mcp_servers(&paths.antigravity_config, &binary_path_str)?;
+        eprintln!(
+            "Antigravity MCP server {} {}",
+            mcp_sync.mcp_verb(),
+            paths.antigravity_config.display()
+        );
+        let guidance_sync = sync_guidance_markdown(
+            &paths.antigravity_agents,
+            &guidance_block(effective_surface(&paths.antigravity_config)),
+        )?;
+        eprintln!(
+            "Antigravity guidance {} {}",
+            guidance_sync.guidance_verb(),
+            paths.antigravity_agents.display()
+        );
+    }
     // Kilo config is project-local (written under the CWD), so `all` never
     // implies it: it runs only when named.
     if client == InitClient::All {
         eprintln!("{KILO_SKIPPED_LINE}");
     }
     if client == InitClient::KiloCode {
-        register_kilo_mcp_server(&paths.kilo_project_config, &binary_path_str)?;
+        let proj_sync = sync_kilo_mcp_server(&paths.kilo_project_config, &binary_path_str)?;
         eprintln!(
-            "Kilo Code MCP server registered in {}",
+            "Kilo Code MCP server {} {}",
+            proj_sync.mcp_verb(),
             paths.kilo_project_config.display()
         );
-        register_kilo_mcp_server(&paths.kilo_user_config, &binary_path_str)?;
+        let user_sync = sync_kilo_mcp_server(&paths.kilo_user_config, &binary_path_str)?;
         eprintln!(
-            "Kilo Code MCP server registered in {}",
+            "Kilo Code MCP server {} {}",
+            user_sync.mcp_verb(),
             paths.kilo_user_config.display()
         );
 
-        upsert_guidance_markdown(
+        let guidance_sync = sync_guidance_markdown(
             &paths.kilo_rules_guidance,
             &guidance_block(effective_surface(&paths.kilo_project_config)),
         )?;
         eprintln!(
-            "Kilo Code guidance written to {}",
+            "Kilo Code guidance {} {}",
+            guidance_sync.guidance_verb(),
             paths.kilo_rules_guidance.display()
         );
-    } else if client == InitClient::All && kilo_user_installed(home_dir) {
-        register_kilo_mcp_server(&paths.kilo_user_config, &binary_path_str)?;
-        eprintln!(
-            "Kilo Code MCP server registered in {}",
-            paths.kilo_user_config.display()
-        );
+    } else if client == InitClient::KiloUser
+        || (client == InitClient::All && kilo_user_installed(home_dir))
+    {
+        if kilo_user_installed(home_dir) || client == InitClient::KiloUser {
+            let user_sync = sync_kilo_mcp_server(&paths.kilo_user_config, &binary_path_str)?;
+            eprintln!(
+                "Kilo Code MCP server {} {}",
+                user_sync.mcp_verb(),
+                paths.kilo_user_config.display()
+            );
+        }
+        let home_kilocode_mcp = home_dir.join(".kilocode").join("mcp.json");
+        repair_if_symforge_present(&home_kilocode_mcp, json_has_symforge, |path| {
+            register_classic_mcp_servers(path, &binary_path_str)
+        })?;
+        let home_kilocode_rules = home_dir.join(".kilocode").join("rules").join("symforge.md");
+        if home_kilocode_rules.is_file() {
+            let surface = if home_kilocode_mcp.is_file() {
+                effective_surface(&home_kilocode_mcp)
+            } else {
+                effective_surface(&paths.kilo_user_config)
+            };
+            sync_guidance_markdown(&home_kilocode_rules, &guidance_block(surface))?;
+        }
     }
 
+    if targeted(
+        client,
+        InitClient::OpenCode,
+        "OpenCode",
+        "opencode",
+        &paths.opencode_config,
+        opencode_installed(home_dir, &paths.opencode_config),
+    ) {
+        let mcp_sync = sync_kilo_mcp_server(&paths.opencode_config, &binary_path_str)?;
+        eprintln!(
+            "OpenCode MCP server {} {}",
+            mcp_sync.mcp_verb(),
+            paths.opencode_config.display()
+        );
+        let surface = effective_surface(&paths.opencode_config);
+        // OpenCode v2 falls back to `~/.claude/CLAUDE.md` when `~/.config/opencode/AGENTS.md`
+        // is absent; creating a stub file would shadow the user's shared rules.
+        let inherits_shared_rules = !paths.opencode_agents.exists()
+            && (paths.claude_memory.exists() || paths.codex_agents.exists());
+        if !inherits_shared_rules {
+            let guidance_sync =
+                sync_guidance_markdown(&paths.opencode_agents, &guidance_block(surface))?;
+            eprintln!(
+                "OpenCode guidance {} {}",
+                guidance_sync.guidance_verb(),
+                paths.opencode_agents.display()
+            );
+        }
+    }
     if targeted(
         client,
         InitClient::Cline,
@@ -951,25 +1435,28 @@ fn run_init_with_paths(
         &paths.cline_config,
         paths.cline_config.exists() || home_dir.join(".cline").is_dir(),
     ) {
-        register_classic_mcp_servers(&paths.cline_config, &binary_path_str)?;
+        let sync = sync_classic_mcp_servers(&paths.cline_config, &binary_path_str)?;
         eprintln!(
-            "Cline MCP server registered in {}",
+            "Cline MCP server {} {}",
+            sync.mcp_verb(),
             paths.cline_config.display()
         );
     }
 
     if client == InitClient::Roo {
-        register_classic_mcp_servers(&paths.roo_project_config, &binary_path_str)?;
+        let sync = sync_classic_mcp_servers(&paths.roo_project_config, &binary_path_str)?;
         eprintln!(
-            "Roo Code MCP server registered in {}",
+            "Roo Code MCP server {} {}",
+            sync.mcp_verb(),
             paths.roo_project_config.display()
         );
     }
 
     if client == InitClient::VsCode {
-        register_vscode_mcp_server(&paths.vscode_project_config, &binary_path_str)?;
+        let sync = sync_vscode_mcp_server(&paths.vscode_project_config, &binary_path_str)?;
         eprintln!(
-            "VS Code MCP server registered in {}",
+            "VS Code MCP server {} {}",
+            sync.mcp_verb(),
             paths.vscode_project_config.display()
         );
     }
@@ -982,17 +1469,28 @@ fn run_init_with_paths(
         &paths.copilot_portable_config,
         paths.copilot_portable_config.exists() || home_dir.join(".copilot").is_dir(),
     ) {
-        register_classic_mcp_servers(&paths.copilot_portable_config, &binary_path_str)?;
+        let mcp_sync = sync_classic_mcp_servers(&paths.copilot_portable_config, &binary_path_str)?;
         eprintln!(
-            "VS Code portable MCP server registered in {}",
+            "VS Code portable MCP server {} {}",
+            mcp_sync.mcp_verb(),
             paths.copilot_portable_config.display()
+        );
+        let guidance_sync = sync_guidance_markdown(
+            &paths.copilot_instructions,
+            &guidance_block(effective_surface(&paths.copilot_portable_config)),
+        )?;
+        eprintln!(
+            "Copilot guidance {} {}",
+            guidance_sync.guidance_verb(),
+            paths.copilot_instructions.display()
         );
     }
 
     if client == InitClient::Continue {
-        register_classic_mcp_servers(&paths.continue_drop, &binary_path_str)?;
+        let sync = sync_classic_mcp_servers(&paths.continue_drop, &binary_path_str)?;
         eprintln!(
-            "Continue MCP drop written to {}",
+            "Continue MCP drop {} {}",
+            sync.guidance_verb(),
             paths.continue_drop.display()
         );
     }
@@ -1005,10 +1503,20 @@ fn run_init_with_paths(
         &paths.cursor_config,
         harness::harness_installed(HarnessId::Cursor, &paths.cursor_config),
     ) {
-        register_cursor_mcp_server(&paths.cursor_config, &binary_path_str)?;
+        let mcp_sync = sync_cursor_mcp_server(&paths.cursor_config, &binary_path_str)?;
         eprintln!(
-            "Cursor MCP server registered in {}",
+            "Cursor MCP server {} {}",
+            mcp_sync.mcp_verb(),
             paths.cursor_config.display()
+        );
+        let guidance_sync = sync_cursor_rule_mdc(
+            &paths.cursor_rules_mdc,
+            &guidance_block(effective_surface(&paths.cursor_config)),
+        )?;
+        eprintln!(
+            "Cursor guidance {} {}",
+            guidance_sync.guidance_verb(),
+            paths.cursor_rules_mdc.display()
         );
     }
 
@@ -1020,11 +1528,32 @@ fn run_init_with_paths(
         &paths.omp_config,
         omp_installed(home_dir, &paths.omp_config),
     ) {
-        register_omp_mcp_server(&paths.omp_config, &binary_path_str)?;
+        let mcp_sync = sync_omp_mcp_server(&paths.omp_config, &binary_path_str)?;
         eprintln!(
-            "Oh My Pi MCP server registered in {}",
+            "Oh My Pi MCP server {} {}",
+            mcp_sync.mcp_verb(),
             paths.omp_config.display()
         );
+        let surface = effective_surface(&paths.omp_config);
+        let guidance_sync = sync_guidance_markdown(&paths.omp_agents, &guidance_block(surface))?;
+        eprintln!(
+            "Oh My Pi guidance {} {}",
+            guidance_sync.guidance_verb(),
+            paths.omp_agents.display()
+        );
+        if let Some(agent_dir) = paths.omp_config.parent() {
+            let agents_dir = agent_dir.join("agents");
+            let repaired = reconcile_agent_symforge_tools(&agents_dir, true, surface)?;
+            if repaired > 0 {
+                eprintln!(
+                    "Oh My Pi subagents repaired ({repaired} file(s)) in {}",
+                    agents_dir.display()
+                );
+            }
+            for warning in unexposed_omp_agent_tool_warnings(&agents_dir, surface) {
+                eprintln!("{warning}");
+            }
+        }
     }
 
     // Project scope wins over the user file for Codex, Grok, Cursor, Gemini,
@@ -1112,33 +1641,37 @@ pub fn merge_hooks_into_settings_for(
     binary_path: &std::path::Path,
     surface: InitSurface,
 ) -> anyhow::Result<()> {
-    // Ensure parent dir exists.
-    if let Some(parent) = settings_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
+    sync_hooks_into_settings_for(settings_path, binary_path, surface).map(|_| ())
+}
 
-    // Read existing settings or start with empty object.
-    let mut settings: Value = if settings_path.exists() {
+fn sync_hooks_into_settings_for(
+    settings_path: &std::path::Path,
+    binary_path: &std::path::Path,
+    surface: InitSurface,
+) -> anyhow::Result<ConfigSync> {
+    let original: Option<Value> = if settings_path.exists() {
         let settings_json = read_config_text(settings_path)?;
-        serde_json::from_str(&settings_json)
-            .with_context(|| format!("parsing {}", settings_path.display()))?
+        Some(
+            serde_json::from_str(&settings_json)
+                .with_context(|| format!("parsing {}", settings_path.display()))?,
+        )
     } else {
-        json!({})
+        None
     };
-
-    // Normalise binary path to forward slashes for JSON command strings.
+    let existed_hooks = original.as_ref().is_some_and(|v| {
+        v.get("hooks")
+            .and_then(Value::as_object)
+            .is_some_and(|hooks| {
+                hooks.values().any(|arr| {
+                    arr.as_array()
+                        .is_some_and(|entries| entries.iter().any(is_symforge_entry))
+                })
+            })
+    });
+    let mut settings = original.clone().unwrap_or_else(|| json!({}));
     let binary_str = binary_path.display().to_string().replace('\\', "/");
-
-    // Merge hooks in-place.
     merge_symforge_hooks_for(&mut settings, &binary_str, surface);
-
-    // Write back.
-    let pretty = serde_json::to_string_pretty(&settings)?;
-    crate::cli::harness_apply::atomic_write(settings_path, pretty.as_bytes())
-        .with_context(|| format!("writing {}", settings_path.display()))?;
-
-    Ok(())
+    write_json_if_changed(settings_path, original.as_ref(), existed_hooks, &settings)
 }
 
 // ---------------------------------------------------------------------------
@@ -1447,13 +1980,18 @@ fn names_the_native_binary(arg: &str, native_command: &str) -> bool {
     }
     let arg_name = launch_file_name(&arg_native);
     let command_name = launch_file_name(&command_native);
+    if matches!(
+        arg_name.to_ascii_lowercase().as_str(),
+        "symforge" | "symforge.exe" | "symforge.cmd" | "symforge.js"
+    ) {
+        return true;
+    }
     if cfg!(windows) {
         arg_name.eq_ignore_ascii_case(command_name)
     } else {
         arg_name == command_name
     }
 }
-
 fn looks_like_executable_path(arg: &str) -> bool {
     if arg.contains('/') || arg.contains('\\') {
         return true;
@@ -1510,8 +2048,39 @@ fn json_launch_is_remote(entry: &serde_json::Map<String, Value>) -> bool {
 fn is_package_runner(executable: &str) -> bool {
     matches!(
         launch_file_name(executable).to_ascii_lowercase().as_str(),
-        "npx" | "npx.cmd" | "npm" | "npm.cmd" | "node" | "node.exe"
+        "npx"
+            | "npx.cmd"
+            | "npm"
+            | "npm.cmd"
+            | "pnpm"
+            | "pnpm.cmd"
+            | "bunx"
+            | "bunx.exe"
+            | "node"
+            | "node.exe"
+            | "cmd"
+            | "cmd.exe"
     )
+}
+
+fn args_contain_symforge_subcommand(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "serve"
+                | "daemon"
+                | "admin"
+                | "setup"
+                | "update"
+                | "trust"
+                | "analytics"
+                | "code"
+                | "q"
+                | "query"
+                | "hook"
+                | "init"
+        )
+    })
 }
 
 fn json_arg_strings(entry: &serde_json::Map<String, Value>) -> anyhow::Result<Vec<String>> {
@@ -1539,8 +2108,16 @@ fn refresh_json_stdio_launch_with_command(
     if json_launch_is_remote(entry) {
         return Ok(());
     }
+    let existing_cmd = entry
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let existing = json_arg_strings(entry)?;
-    let args = reconcile_native_stdio_args(&existing, native_binary)?;
+    let args = if is_package_runner(existing_cmd) && !args_contain_symforge_subcommand(&existing) {
+        Vec::new()
+    } else {
+        reconcile_native_stdio_args(&existing, native_binary)?
+    };
     entry.insert(
         "command".to_string(),
         Value::String(command_path.to_string()),
@@ -1588,15 +2165,37 @@ fn refresh_toml_stdio_launch(
     if toml_launch_is_remote(server) {
         return Ok(());
     }
+    let existing_cmd = server
+        .get("command")
+        .and_then(Item::as_str)
+        .unwrap_or_default();
     let existing = toml_arg_strings(server.get("args"))?;
     let command = native_command_path(binary_path);
-    let args = reconcile_native_stdio_args(&existing, &command)?;
-    server.insert("command", value(command));
-    let mut array = Array::new();
-    for arg in &args {
-        array.push(arg.as_str());
+    let args = if is_package_runner(existing_cmd) && !args_contain_symforge_subcommand(&existing) {
+        Vec::new()
+    } else {
+        reconcile_native_stdio_args(&existing, &command)?
+    };
+    if server.get("command").and_then(Item::as_str) != Some(command.as_str()) {
+        set_toml_item_preserving_decor(server, "command", value(command));
     }
-    server.insert("args", value(array));
+    let existing_matches = server
+        .get("args")
+        .and_then(Item::as_array)
+        .is_some_and(|arr| {
+            arr.len() == args.len()
+                && arr
+                    .iter()
+                    .zip(&args)
+                    .all(|(item, want)| item.as_str() == Some(want.as_str()))
+        });
+    if !existing_matches {
+        let mut array = Array::new();
+        for arg in &args {
+            array.push(arg.as_str());
+        }
+        set_toml_item_preserving_decor(server, "args", value(array));
+    }
     Ok(())
 }
 
@@ -1657,6 +2256,31 @@ fn json_has_symforge(text: &str) -> bool {
                 .and_then(|servers| servers.get("symforge"))
                 .is_some()
         })
+}
+
+/// Inspect a Kilo Code / OpenCode JSON document whose server map lives under
+/// top-level `mcp` (with fallback to legacy `mcpServers`).
+pub(crate) fn mcp_map_symforge_entry(text: &str) -> EntryKind {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return EntryKind::Absent;
+    };
+    let entry = value
+        .get("mcp")
+        .and_then(|servers| servers.get("symforge"))
+        .or_else(|| {
+            value
+                .get("mcpServers")
+                .and_then(|servers| servers.get("symforge"))
+        });
+    match entry {
+        None => EntryKind::Absent,
+        Some(entry) if entry.as_object().is_some_and(json_launch_is_remote) => EntryKind::Remote,
+        Some(_) => EntryKind::Stdio,
+    }
+}
+
+fn mcp_map_has_symforge(text: &str) -> bool {
+    mcp_map_symforge_entry(text) != EntryKind::Absent
 }
 
 /// Re-register a project-scoped file only when it already has a SymForge entry.
@@ -1727,7 +2351,7 @@ fn repair_project_launch_pairs(
     if selected(InitClient::KiloCode) {
         repair_if_symforge_present(
             &kilo_project_config_path(working_dir),
-            json_has_symforge,
+            mcp_map_has_symforge,
             |path| register_kilo_mcp_server(path, binary_path),
         )?;
         // Legacy `.kilocode/mcp.json` is still the HTTP-attach registry path.
@@ -1737,6 +2361,13 @@ fn repair_project_launch_pairs(
             &working_dir.join(".kilocode").join("mcp.json"),
             json_has_symforge,
             |path| register_classic_mcp_servers(path, binary_path),
+        )?;
+    }
+    if selected(InitClient::OpenCode) {
+        repair_if_symforge_present(
+            &opencode_project_config_path(working_dir),
+            mcp_map_has_symforge,
+            |path| register_kilo_mcp_server(path, binary_path),
         )?;
     }
     if selected(InitClient::Roo) {
@@ -1766,7 +2397,62 @@ fn repair_project_launch_pairs(
     Ok(())
 }
 
-/// Insert each `(key, value)` into `entry[field]` ONLY when the key is absent.
+/// Read and parse an optional JSON config file, returning `(original_value, symforge_entry_existed)`.
+fn load_json_config_with_entry(
+    path: &std::path::Path,
+    server_map_key: &str,
+) -> anyhow::Result<(Option<Value>, bool)> {
+    if !path.exists() {
+        return Ok((None, false));
+    }
+    let text = read_config_text(path)?;
+    let val: Value =
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let existed = val
+        .get(server_map_key)
+        .and_then(|m| m.get("symforge"))
+        .is_some()
+        || (server_map_key == "mcp"
+            && val
+                .get("mcpServers")
+                .and_then(|m| m.get("symforge"))
+                .is_some());
+    Ok((Some(val), existed))
+}
+
+/// Write `updated` to `path` ONLY when it semantically differs from `original`.
+/// When `original == Some(updated)`, the file on disk is left untouched byte-for-byte
+/// (preserving user indentation, key ordering, trailing newline, and mtime).
+fn write_json_if_changed(
+    path: &std::path::Path,
+    original: Option<&Value>,
+    existed_entry: bool,
+    updated: &Value,
+) -> anyhow::Result<ConfigSync> {
+    if let Some(orig) = original
+        && orig == updated
+    {
+        return Ok(ConfigSync::Unchanged);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let pretty = serde_json::to_string_pretty(updated)?;
+    crate::cli::harness_apply::atomic_write(path, pretty.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(if existed_entry {
+        ConfigSync::Corrected
+    } else {
+        ConfigSync::Created
+    })
+}
+
+/// Insert each `(key, value)` into `entry[field]`:
+/// - For `SYMFORGE_SURFACE`: an explicit `--surface` pick overwrites; an existing valid
+///   surface (`code` / `full` / `compact`) is preserved (normalized to lowercase);
+///   a missing, non-string, or unrecognized surface value is corrected to `val` (`"code"`).
+/// - For other keys: missing or non-string values are initialized to `val`.
 fn insert_string_map_defaults(
     entry: &mut serde_json::Map<String, Value>,
     field: &str,
@@ -1784,24 +2470,32 @@ fn insert_string_map_defaults(
         .expect("string map is an object");
     let pick = surface_pick();
     for (key, val) in defaults {
-        match pick {
-            // An explicit surface pick overwrites; no pick preserves (G-036).
-            Some(surface) if *key == SURFACE_ENV => {
-                map.insert(
-                    (*key).to_string(),
-                    Value::String(surface.as_str().to_string()),
-                );
+        if *key == SURFACE_ENV {
+            let resolved = match pick {
+                Some(surface) => surface.as_str(),
+                None => map
+                    .get(*key)
+                    .and_then(Value::as_str)
+                    .and_then(InitSurface::from_env_value)
+                    .map(InitSurface::as_str)
+                    .unwrap_or(*val),
+            };
+            if map.get(*key).and_then(Value::as_str) != Some(resolved) {
+                map.insert((*key).to_string(), Value::String(resolved.to_string()));
             }
-            _ => {
-                map.entry((*key).to_string())
-                    .or_insert_with(|| Value::String((*val).to_string()));
+        } else {
+            let valid_existing = map
+                .get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !valid_existing {
+                map.insert((*key).to_string(), Value::String((*val).to_string()));
             }
         }
     }
 }
 
-/// Insert each `(key, value)` env default into the entry's `env` object ONLY
-/// when the key is absent — a present env key's value is preserved verbatim.
+/// Insert and validate env defaults in `entry["env"]`.
 fn insert_env_defaults(entry: &mut serde_json::Map<String, Value>, defaults: &[(&str, &str)]) {
     insert_string_map_defaults(entry, "env", defaults);
 }
@@ -1826,47 +2520,33 @@ fn union_allow_names(entry: &mut serde_json::Map<String, Value>, key: &str, name
 
 /// Register symforge as an MCP server in `~/.claude.json` using the absolute binary path.
 ///
-/// This ensures Claude Code launches the native binary directly — no shell, no .cmd wrapper,
-/// no Node.js intermediary. Works on all platforms.
+/// Checks whether a proper configuration already exists first; if so, leaves the file untouched.
 pub fn register_mcp_server(
     claude_json_path: &std::path::Path,
     binary_path: &str,
 ) -> anyhow::Result<()> {
-    let mut config: Value = if claude_json_path.exists() {
-        let config_json = read_config_text(claude_json_path)?;
-        serde_json::from_str(&config_json)
-            .with_context(|| format!("parsing {}", claude_json_path.display()))?
-    } else {
-        json!({})
-    };
+    sync_claude_mcp_server(claude_json_path, binary_path).map(|_| ())
+}
+
+fn sync_claude_mcp_server(
+    claude_json_path: &std::path::Path,
+    binary_path: &str,
+) -> anyhow::Result<ConfigSync> {
+    let (original, existed) = load_json_config_with_entry(claude_json_path, "mcpServers")?;
+    let mut config = original.clone().unwrap_or_else(|| json!({}));
 
     let entry = symforge_json_entry_mut(&mut config);
-    // Refresh the managed launch pair; preserve every other user-set field.
-    // Windows command paths use backslashes (Claude Code spawns natively, not via shell).
     refresh_json_stdio_launch(entry, binary_path)?;
-    entry
-        .entry("disabled".to_string())
-        .or_insert_with(|| Value::Bool(false));
-    // Pin the surface (default Code Mode). Never clobber a user-set value
-    // without an explicit pick (the 8.10.1 SYMFORGE_SURFACE=full wipe).
+    if !entry.get("disabled").is_some_and(Value::is_boolean) {
+        entry.insert("disabled".to_string(), Value::Bool(false));
+    }
     insert_env_defaults(entry, &[("SYMFORGE_SURFACE", "code")]);
     union_allow_names(entry, "alwaysAllow", CLAUDE_ALWAYS_ALLOW);
 
-    let pretty = serde_json::to_string_pretty(&config)?;
-    crate::cli::harness_apply::atomic_write(claude_json_path, pretty.as_bytes())
-        .with_context(|| format!("writing {}", claude_json_path.display()))?;
-
-    Ok(())
+    write_json_if_changed(claude_json_path, original.as_ref(), existed, &config)
 }
 
 /// Register symforge as an MCP server in Claude Desktop's `claude_desktop_config.json`.
-///
-/// On Windows, Claude Desktop launches MCP servers with CWD = `C:\WINDOWS\System32`,
-/// which causes symforge to crash with "Access is denied (os error 5)" when it tries
-/// to write files. We work around this by generating a thin `.cmd` wrapper that changes
-/// directory to `%USERPROFILE%` before launching the real binary.
-///
-/// On other platforms the binary is registered directly (no CWD issue).
 pub fn register_claude_desktop_mcp_server(
     desktop_config_path: &std::path::Path,
     binary_path: &str,
@@ -1880,69 +2560,45 @@ fn register_claude_desktop_mcp_server_with_home(
     binary_path: &str,
     home_dir: &std::path::Path,
 ) -> anyhow::Result<()> {
-    if let Some(parent) = desktop_config_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
+    sync_claude_desktop_mcp_server_with_home(desktop_config_path, binary_path, home_dir).map(|_| ())
+}
 
-    let mut config: Value = if desktop_config_path.exists() {
-        let config_json = read_config_text(desktop_config_path)?;
-        serde_json::from_str(&config_json)
-            .with_context(|| format!("parsing {}", desktop_config_path.display()))?
-    } else {
-        json!({})
-    };
+fn sync_claude_desktop_mcp_server_with_home(
+    desktop_config_path: &std::path::Path,
+    binary_path: &str,
+    home_dir: &std::path::Path,
+) -> anyhow::Result<ConfigSync> {
+    let (original, existed) = load_json_config_with_entry(desktop_config_path, "mcpServers")?;
+    let mut config = original.clone().unwrap_or_else(|| json!({}));
 
     let desktop_binary_path =
         desktop_binary_for_registration(std::path::Path::new(binary_path), home_dir)?;
     let desktop_binary_path_str = desktop_binary_path.display().to_string();
 
-    // Discover the operator's workspace at install time (TR-03 / FR-013). The
-    // `symforge init` process CWD is the project the operator is in, so
-    // `find_project_root_from_cwd` resolves the real workspace here — unlike cold start
-    // under Claude Desktop, whose CWD is `System32` (Windows) and is useless.
-    // We thread the discovered root into both the launcher CWD and the
-    // registered `env`, so the server indexes a populated workspace instead of
-    // binding an empty index and emitting the TR-02 dead-end. CLAUDE_PROJECT_DIR
-    // is deliberately not consulted: an init spawned from a Claude Code hook
-    // would pin Desktop's authoritative root to that one session's project.
     let workspace_root = crate::discovery::find_project_root_from_cwd();
     let workspace_root_str = workspace_root.as_ref().map(|r| r.display().to_string());
 
-    // Write a proven env instead of `{}` (TR-03 / FR-013):
-    //  - SYMFORGE_SURFACE=code pins Code Mode (the token-lightest surface and
-    //    the server default) explicitly in the registered config, so the
-    //    choice stays visible to operators.
-    //  - SYMFORGE_WORKSPACE_ROOT carries the discovered workspace so cold start
-    //    populates the index even when the launcher CWD is unusable. Only set
-    //    when a real root was discovered (the server validates it again at
-    //    startup via the same trust-boundary guard).
     let mut env_defaults: Vec<(&str, &str)> = vec![("SYMFORGE_SURFACE", "code")];
     if let Some(root) = workspace_root_str.as_deref() {
         env_defaults.push((crate::discovery::WORKSPACE_ROOT_ENV, root));
     }
 
+    let mut wrapper_changed = false;
     let entry = symforge_json_entry_mut(&mut config);
-    // Refresh the managed launch pair; preserve every other user-set field,
-    // including a user-set env value or an existing SYMFORGE_WORKSPACE_ROOT.
-    // On Windows the command is the `.cmd` wrapper and `%*` forwards args to
-    // the native binary, so args are reconciled against that binary. An HTTP
-    // entry (url / type http|sse) keeps its transport and does not get a wrapper.
     if !json_launch_is_remote(entry) {
         let stdio_command = if cfg!(windows) {
-            // Generate a wrapper script that sets CWD before launching symforge.
-            // It lives in the Claude Desktop config dir (%APPDATA%\Claude) — a
-            // stable, symforge-managed injection point — NEVER next to the npm
-            // platform binary: npm wipes that bin dir on every package swap,
-            // which deleted the wrapper and left Desktop pointing at nothing.
             let wrapper_dir = desktop_config_path
                 .parent()
                 .context("cannot determine Claude Desktop config directory")?;
+            let wrapper_file = wrapper_dir.join("symforge-desktop.cmd");
+            let before_wrapper = std::fs::read(&wrapper_file).ok();
             let wrapper_path = create_desktop_wrapper_windows(
                 &desktop_binary_path_str,
                 workspace_root_str.as_deref(),
                 wrapper_dir,
             )?;
+            let after_wrapper = std::fs::read(&wrapper_file).ok();
+            wrapper_changed = before_wrapper != after_wrapper;
             native_command_path(&wrapper_path)
         } else {
             native_command_path(&desktop_binary_path_str)
@@ -1955,11 +2611,11 @@ fn register_claude_desktop_mcp_server_with_home(
     }
     insert_env_defaults(entry, &env_defaults);
 
-    let pretty = serde_json::to_string_pretty(&config)?;
-    crate::cli::harness_apply::atomic_write(desktop_config_path, pretty.as_bytes())
-        .with_context(|| format!("writing {}", desktop_config_path.display()))?;
-
-    Ok(())
+    let mut sync = write_json_if_changed(desktop_config_path, original.as_ref(), existed, &config)?;
+    if wrapper_changed && sync == ConfigSync::Unchanged {
+        sync = ConfigSync::Corrected;
+    }
+    Ok(sync)
 }
 
 fn binary_path_for_registration(
@@ -2090,17 +2746,19 @@ pub fn register_codex_mcp_server(
     codex_config_path: &std::path::Path,
     binary_path: &str,
 ) -> anyhow::Result<()> {
-    if let Some(parent) = codex_config_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
+    sync_codex_mcp_server(codex_config_path, binary_path).map(|_| ())
+}
 
+fn sync_codex_mcp_server(
+    codex_config_path: &std::path::Path,
+    binary_path: &str,
+) -> anyhow::Result<ConfigSync> {
     let config_toml = if codex_config_path.exists() {
         read_config_text(codex_config_path)?
     } else {
         String::new()
     };
-
+    let existed = toml_has_symforge(&config_toml);
     let mut config = if config_toml.trim().is_empty() {
         DocumentMut::new()
     } else {
@@ -2110,11 +2768,21 @@ pub fn register_codex_mcp_server(
     };
 
     merge_symforge_codex_server(&mut config, binary_path)?;
-
-    crate::cli::harness_apply::atomic_write(codex_config_path, config.to_string().as_bytes())
+    let rendered = config.to_string();
+    if codex_config_path.exists() && rendered == config_toml {
+        return Ok(ConfigSync::Unchanged);
+    }
+    if let Some(parent) = codex_config_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    crate::cli::harness_apply::atomic_write(codex_config_path, rendered.as_bytes())
         .with_context(|| format!("writing {}", codex_config_path.display()))?;
-
-    Ok(())
+    Ok(if existed {
+        ConfigSync::Corrected
+    } else {
+        ConfigSync::Created
+    })
 }
 
 fn set_toml_item_preserving_decor(table: &mut dyn toml_edit::TableLike, key: &str, new_item: Item) {
@@ -2143,16 +2811,19 @@ pub fn register_grok_mcp_server(
     grok_config_path: &std::path::Path,
     binary_path: &str,
 ) -> anyhow::Result<()> {
-    if let Some(parent) = grok_config_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
+    sync_grok_mcp_server(grok_config_path, binary_path).map(|_| ())
+}
 
+fn sync_grok_mcp_server(
+    grok_config_path: &std::path::Path,
+    binary_path: &str,
+) -> anyhow::Result<ConfigSync> {
     let config_toml = if grok_config_path.exists() {
         read_config_text(grok_config_path)?
     } else {
         String::new()
     };
+    let existed = toml_has_symforge(&config_toml);
     let mut config = if config_toml.trim().is_empty() {
         DocumentMut::new()
     } else {
@@ -2178,21 +2849,20 @@ pub fn register_grok_mcp_server(
         .and_then(Item::as_table_like_mut)
         .expect("symforge server entry must be a table or inline table");
 
-    // ponytail: Grok replaces `args` with [] instead of `reconcile_native_stdio_args`.
-    // The stdio server accepts no args, and this writer already promised that
-    // replacement (the `--stale` fixture). A `url` entry is HTTP and is not
-    // given a command. Upgrade path: call the shared reconciler if Grok must
-    // keep a future no-subcommand flag instead of deleting it.
     if !toml_launch_is_remote(symforge) {
-        set_toml_item_preserving_decor(
-            symforge,
-            "command",
-            value(native_command_path(binary_path)),
-        );
-        set_toml_item_preserving_decor(symforge, "args", value(Array::new()));
+        let cmd = native_command_path(binary_path);
+        if symforge.get("command").and_then(Item::as_str) != Some(cmd.as_str()) {
+            set_toml_item_preserving_decor(symforge, "command", value(cmd));
+        }
+        let args_already_empty = symforge
+            .get("args")
+            .and_then(Item::as_array)
+            .is_some_and(Array::is_empty);
+        if !args_already_empty {
+            set_toml_item_preserving_decor(symforge, "args", value(Array::new()));
+        }
     }
-    // A user's `enabled = false` is theirs; update runs this on every run.
-    if symforge.get("enabled").is_none() {
+    if !symforge.get("enabled").is_some_and(Item::is_bool) {
         set_toml_item_preserving_decor(symforge, "enabled", value(true));
     }
     if symforge.get("env").is_none_or(|item| !item.is_table_like()) {
@@ -2203,11 +2873,37 @@ pub fn register_grok_mcp_server(
         .and_then(Item::as_table_like_mut)
         .expect("env must be a table or inline table");
     remove_legacy_grok_workspace_pin(env);
-    set_toml_item_preserving_decor(env, "RUST_LOG", value("off"));
+    if env.get("RUST_LOG").and_then(Item::as_str) != Some("off") {
+        set_toml_item_preserving_decor(env, "RUST_LOG", value("off"));
+    }
+    let desired_surface = match surface_pick() {
+        Some(surface) => surface.as_str(),
+        None => env
+            .get(SURFACE_ENV)
+            .and_then(Item::as_str)
+            .and_then(InitSurface::from_env_value)
+            .map(InitSurface::as_str)
+            .unwrap_or("code"),
+    };
+    if env.get(SURFACE_ENV).and_then(Item::as_str) != Some(desired_surface) {
+        set_toml_item_preserving_decor(env, SURFACE_ENV, value(desired_surface));
+    }
 
-    crate::cli::harness_apply::atomic_write(grok_config_path, config.to_string().as_bytes())
+    let rendered = config.to_string();
+    if grok_config_path.exists() && rendered == config_toml {
+        return Ok(ConfigSync::Unchanged);
+    }
+    if let Some(parent) = grok_config_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    crate::cli::harness_apply::atomic_write(grok_config_path, rendered.as_bytes())
         .with_context(|| format!("writing {}", grok_config_path.display()))?;
-    Ok(())
+    Ok(if existed {
+        ConfigSync::Corrected
+    } else {
+        ConfigSync::Created
+    })
 }
 
 /// Remove the workspace root an earlier `init` wrote into a global Grok entry.
@@ -2283,16 +2979,23 @@ fn merge_codex_mcp_env_overrides(symforge: &mut Table, target_os: &str) {
         .as_table_like_mut()
         .expect("symforge env must be a table or inline table");
 
-    // Default is Code Mode. Never clobber a user-set value without an explicit
-    // pick (G-036: the 8.10.1 update wiped SYMFORGE_SURFACE=full).
-    if let Some(surface) = surface_pick() {
-        env.insert(SURFACE_ENV, value(surface.as_str()));
-    } else if env.get(SURFACE_ENV).is_none() {
-        env.insert(SURFACE_ENV, value("code"));
+    let desired_surface = match surface_pick() {
+        Some(surface) => surface.as_str(),
+        None => env
+            .get(SURFACE_ENV)
+            .and_then(Item::as_str)
+            .and_then(InitSurface::from_env_value)
+            .map(InitSurface::as_str)
+            .unwrap_or("code"),
+    };
+    if env.get(SURFACE_ENV).and_then(Item::as_str) != Some(desired_surface) {
+        set_toml_item_preserving_decor(env, SURFACE_ENV, value(desired_surface));
     }
 
     for (name, env_value) in codex_mcp_env_overrides_for_target_os(target_os) {
-        env.insert(name, value(*env_value));
+        if env.get(name).and_then(Item::as_str) != Some(*env_value) {
+            set_toml_item_preserving_decor(env, name, value(*env_value));
+        }
     }
 }
 
@@ -2336,67 +3039,43 @@ pub fn register_gemini_mcp_server(
     gemini_settings_path: &std::path::Path,
     binary_path: &str,
 ) -> anyhow::Result<()> {
-    if let Some(parent) = gemini_settings_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
+    sync_gemini_mcp_server(gemini_settings_path, binary_path).map(|_| ())
+}
 
-    let mut config: Value = if gemini_settings_path.exists() {
-        let config_json = read_config_text(gemini_settings_path)?;
-        serde_json::from_str(&config_json)
-            .with_context(|| format!("parsing {}", gemini_settings_path.display()))?
-    } else {
-        json!({})
-    };
+fn sync_gemini_mcp_server(
+    gemini_settings_path: &std::path::Path,
+    binary_path: &str,
+) -> anyhow::Result<ConfigSync> {
+    let (original, existed) = load_json_config_with_entry(gemini_settings_path, "mcpServers")?;
+    let mut config = original.clone().unwrap_or_else(|| json!({}));
 
     let entry = symforge_json_entry_mut(&mut config);
-    // Refresh the managed launch pair; preserve every other user-set field.
     refresh_json_stdio_launch(entry, binary_path)?;
-    // No `timeout` is seeded: Gemini's own default (600000 ms) is longer than
-    // anything init would pick. The 120000 ms an earlier init seeded is removed;
-    // any other value is the user's and stays.
     if entry.get("timeout").and_then(Value::as_u64) == Some(LEGACY_SEEDED_GEMINI_TIMEOUT_MS) {
         entry.remove("timeout");
     }
-    entry
-        .entry("trust".to_string())
-        .or_insert_with(|| Value::Bool(true));
-    // Gemini CLI full-injects (~16k tokens/turn) but accepts all 36 tools
-    // (measured 2026-07-03); operator flipped init to full 2026-07-06.
-    // `SYMFORGE_SURFACE=compact` stays the documented escape hatch.
+    if !entry.get("trust").is_some_and(Value::is_boolean) {
+        entry.insert("trust".to_string(), Value::Bool(true));
+    }
     insert_env_defaults(entry, &[("SYMFORGE_SURFACE", "code")]);
 
-    let pretty = serde_json::to_string_pretty(&config)?;
-    crate::cli::harness_apply::atomic_write(gemini_settings_path, pretty.as_bytes())
-        .with_context(|| format!("writing {}", gemini_settings_path.display()))?;
-    Ok(())
+    write_json_if_changed(gemini_settings_path, original.as_ref(), existed, &config)
 }
 
-/// Register symforge in a Kilo Code config (`kilo.jsonc` / `kilo.json`).
-///
-/// Current kilo.ai docs: top-level `mcp` (not `mcpServers`), `type: "local"`,
-/// `command` as an array (the executable plus its args), `environment` (not
-/// `env`). A prior `mcpServers.symforge` object in the same file is moved
-/// under `mcp` and that key is removed. Whether a Kilo build still reads
-/// `mcpServers` is UNVERIFIED; this writer does not keep emitting it.
-/// JSONC comments are not stripped: a file serde_json cannot parse is left
-/// untouched because the parse error aborts before the write.
+/// Register symforge in a Kilo Code or OpenCode config (`kilo.json[c]` / `opencode.json[c]`).
 pub fn register_kilo_mcp_server(
     kilo_config_path: &std::path::Path,
     binary_path: &str,
 ) -> anyhow::Result<()> {
-    if let Some(parent) = kilo_config_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
+    sync_kilo_mcp_server(kilo_config_path, binary_path).map(|_| ())
+}
 
-    let mut config: Value = if kilo_config_path.exists() {
-        let config_json = read_config_text(kilo_config_path)?;
-        serde_json::from_str(&config_json)
-            .with_context(|| format!("parsing {}", kilo_config_path.display()))?
-    } else {
-        json!({})
-    };
+fn sync_kilo_mcp_server(
+    kilo_config_path: &std::path::Path,
+    binary_path: &str,
+) -> anyhow::Result<ConfigSync> {
+    let (original, existed) = load_json_config_with_entry(kilo_config_path, "mcp")?;
+    let mut config = original.clone().unwrap_or_else(|| json!({}));
 
     let legacy = take_legacy_kilo_symforge(&mut config);
     let entry = json_server_entry_mut(&mut config, "mcp");
@@ -2419,19 +3098,16 @@ pub fn register_kilo_mcp_server(
         {
             entry.insert("environment".to_string(), env);
         }
-        entry
-            .entry("type".to_string())
-            .or_insert_with(|| json!("local"));
-        entry
-            .entry("enabled".to_string())
-            .or_insert_with(|| Value::Bool(true));
+        if entry.get("type").and_then(Value::as_str) != Some("local") {
+            entry.insert("type".to_string(), json!("local"));
+        }
+        if !entry.get("enabled").is_some_and(Value::is_boolean) {
+            entry.insert("enabled".to_string(), Value::Bool(true));
+        }
         insert_string_map_defaults(entry, "environment", &[("SYMFORGE_SURFACE", "code")]);
     }
 
-    let pretty = serde_json::to_string_pretty(&config)?;
-    crate::cli::harness_apply::atomic_write(kilo_config_path, pretty.as_bytes())
-        .with_context(|| format!("writing {}", kilo_config_path.display()))?;
-    Ok(())
+    write_json_if_changed(kilo_config_path, original.as_ref(), existed, &config)
 }
 
 fn take_legacy_kilo_symforge(config: &mut Value) -> Option<serde_json::Map<String, Value>> {
@@ -2499,80 +3175,55 @@ pub fn register_classic_mcp_servers(
     config_path: &std::path::Path,
     binary_path: &str,
 ) -> anyhow::Result<()> {
-    if let Some(parent) = config_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    let mut config: Value = if config_path.exists() {
-        let text = read_config_text(config_path)?;
-        serde_json::from_str(&text).with_context(|| format!("parsing {}", config_path.display()))?
-    } else {
-        json!({})
-    };
+    sync_classic_mcp_servers(config_path, binary_path).map(|_| ())
+}
+
+fn sync_classic_mcp_servers(
+    config_path: &std::path::Path,
+    binary_path: &str,
+) -> anyhow::Result<ConfigSync> {
+    let (original, existed) = load_json_config_with_entry(config_path, "mcpServers")?;
+    let mut config = original.clone().unwrap_or_else(|| json!({}));
     let entry = symforge_json_entry_mut(&mut config);
     refresh_json_stdio_launch(entry, binary_path)?;
     insert_env_defaults(entry, &[("SYMFORGE_SURFACE", "code")]);
-    let pretty = serde_json::to_string_pretty(&config)?;
-    crate::cli::harness_apply::atomic_write(config_path, pretty.as_bytes())
-        .with_context(|| format!("writing {}", config_path.display()))?;
-    Ok(())
+    write_json_if_changed(config_path, original.as_ref(), existed, &config)
 }
 
 /// VS Code Copilot native workspace file: top-level `servers`, not `mcpServers`.
-/// Portable `.mcp.json` / `~/.copilot/mcp-config.json` stay on
-/// [`register_classic_mcp_servers`].
 pub fn register_vscode_mcp_server(
     config_path: &std::path::Path,
     binary_path: &str,
 ) -> anyhow::Result<()> {
-    if let Some(parent) = config_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    let mut config: Value = if config_path.exists() {
-        let text = read_config_text(config_path)?;
-        serde_json::from_str(&text).with_context(|| format!("parsing {}", config_path.display()))?
-    } else {
-        json!({})
-    };
+    sync_vscode_mcp_server(config_path, binary_path).map(|_| ())
+}
+
+fn sync_vscode_mcp_server(
+    config_path: &std::path::Path,
+    binary_path: &str,
+) -> anyhow::Result<ConfigSync> {
+    let (original, existed) = load_json_config_with_entry(config_path, "servers")?;
+    let mut config = original.clone().unwrap_or_else(|| json!({}));
     let entry = json_server_entry_mut(&mut config, "servers");
-    if !json_launch_is_remote(entry) {
-        entry
-            .entry("type".to_string())
-            .or_insert_with(|| json!("stdio"));
+    if !json_launch_is_remote(entry) && entry.get("type").and_then(Value::as_str) != Some("stdio") {
+        entry.insert("type".to_string(), json!("stdio"));
     }
     refresh_json_stdio_launch(entry, binary_path)?;
     insert_env_defaults(entry, &[("SYMFORGE_SURFACE", "code")]);
-    let pretty = serde_json::to_string_pretty(&config)?;
-    crate::cli::harness_apply::atomic_write(config_path, pretty.as_bytes())
-        .with_context(|| format!("writing {}", config_path.display()))?;
-    Ok(())
+    write_json_if_changed(config_path, original.as_ref(), existed, &config)
 }
 
-/// Zed settings key `context_servers`. The settings file path is not fixed in
-/// the sourced docs (the UI writes it), so init does not guess one. Callers
-/// pass the file.
+/// Zed settings key `context_servers`.
 pub fn register_zed_context_server(
     config_path: &std::path::Path,
     binary_path: &str,
 ) -> anyhow::Result<()> {
-    if let Some(parent) = config_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    let mut config: Value = if config_path.exists() {
-        let text = read_config_text(config_path)?;
-        serde_json::from_str(&text).with_context(|| format!("parsing {}", config_path.display()))?
-    } else {
-        json!({})
-    };
+    let (original, existed) = load_json_config_with_entry(config_path, "context_servers")?;
+    let mut config = original.clone().unwrap_or_else(|| json!({}));
     let entry = json_server_entry_mut(&mut config, "context_servers");
     refresh_json_stdio_launch(entry, binary_path)?;
     insert_env_defaults(entry, &[("SYMFORGE_SURFACE", "code")]);
-    let pretty = serde_json::to_string_pretty(&config)?;
-    crate::cli::harness_apply::atomic_write(config_path, pretty.as_bytes())
-        .with_context(|| format!("writing {}", config_path.display()))?;
-    Ok(())
+    write_json_if_changed(config_path, original.as_ref(), existed, &config).map(|_| ())
 }
 
 /// Register symforge as an MCP server in Cursor's global `~/.cursor/mcp.json`.
@@ -2606,72 +3257,64 @@ pub fn register_cursor_mcp_server(
     cursor_config_path: &std::path::Path,
     binary_path: &str,
 ) -> anyhow::Result<()> {
-    if let Some(parent) = cursor_config_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
+    sync_cursor_mcp_server(cursor_config_path, binary_path).map(|_| ())
+}
 
-    let mut config: Value = if cursor_config_path.exists() {
-        let config_json = read_config_text(cursor_config_path)?;
-        serde_json::from_str(&config_json)
-            .with_context(|| format!("parsing {}", cursor_config_path.display()))?
-    } else {
-        json!({})
-    };
+fn sync_cursor_mcp_server(
+    cursor_config_path: &std::path::Path,
+    binary_path: &str,
+) -> anyhow::Result<ConfigSync> {
+    let (original, existed) = load_json_config_with_entry(cursor_config_path, "mcpServers")?;
+    let mut config = original.clone().unwrap_or_else(|| json!({}));
 
     let entry = symforge_json_entry_mut(&mut config);
-    // Refresh the managed launch pair; preserve every other user-set field.
     refresh_json_stdio_launch(entry, binary_path)?;
     remove_legacy_pinned_workspace(entry);
     insert_env_defaults(entry, &[("SYMFORGE_SURFACE", "code")]);
 
-    let pretty = serde_json::to_string_pretty(&config)?;
-    crate::cli::harness_apply::atomic_write(cursor_config_path, pretty.as_bytes())
-        .with_context(|| format!("writing {}", cursor_config_path.display()))?;
-    Ok(())
+    write_json_if_changed(cursor_config_path, original.as_ref(), existed, &config)
 }
 
 /// Register symforge in Oh My Pi's user MCP file `~/.omp/agent/mcp.json`.
-///
-/// OMP's stdio entry is `mcpServers.<name>.{command,args}` (type defaults to
-/// stdio). `url` plus `type` `http` or `sse` is a remote server and is not
-/// given a command: OMP rejects an entry that sets both. `enabled`, `timeout`,
-/// `cwd`, and every other server stay as the user wrote them. OMP does not
-/// read Claude's `alwaysAllow` / `disabled` keys, so this writer does not add
-/// them.
 pub fn register_omp_mcp_server(
     omp_config_path: &std::path::Path,
     binary_path: &str,
 ) -> anyhow::Result<()> {
-    if let Some(parent) = omp_config_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
+    sync_omp_mcp_server(omp_config_path, binary_path).map(|_| ())
+}
 
-    let mut config: Value = if omp_config_path.exists() {
-        let config_json = read_config_text(omp_config_path)?;
-        serde_json::from_str(&config_json)
-            .with_context(|| format!("parsing {}", omp_config_path.display()))?
-    } else {
-        json!({})
-    };
+fn sync_omp_mcp_server(
+    omp_config_path: &std::path::Path,
+    binary_path: &str,
+) -> anyhow::Result<ConfigSync> {
+    let (original, existed) = load_json_config_with_entry(omp_config_path, "mcpServers")?;
+    let mut config = original.clone().unwrap_or_else(|| json!({}));
 
     let entry = symforge_json_entry_mut(&mut config);
     refresh_json_stdio_launch(entry, binary_path)?;
-    insert_env_defaults(entry, &[("SYMFORGE_SURFACE", "code")]);
+    insert_env_defaults(
+        entry,
+        &[
+            ("SYMFORGE_SURFACE", "code"),
+            ("SYMFORGE_CODE_OUTPUT", "json"),
+        ],
+    );
+    // On Code Mode in OMP, `SYMFORGE_CODE_OUTPUT` must be `"json"` or OMP's bash
+    // wrapper strips all lean text preceding `Host-call completeness` JSON lines.
+    if let Some(env) = entry.get_mut("env").and_then(Value::as_object_mut)
+        && env.get(SURFACE_ENV).and_then(Value::as_str) == Some("code")
+        && env.get("SYMFORGE_CODE_OUTPUT").and_then(Value::as_str) != Some("json")
+    {
+        env.insert(
+            "SYMFORGE_CODE_OUTPUT".to_string(),
+            Value::String("json".to_string()),
+        );
+    }
 
-    let pretty = serde_json::to_string_pretty(&config)?;
-    crate::cli::harness_apply::atomic_write(omp_config_path, pretty.as_bytes())
-        .with_context(|| format!("writing {}", omp_config_path.display()))?;
-    Ok(())
+    write_json_if_changed(omp_config_path, original.as_ref(), existed, &config)
 }
 
 /// Remove the workspace pin an earlier `init` wrote into a global Cursor entry.
-///
-/// That writer set `cwd` and `env.SYMFORGE_WORKSPACE_ROOT` to the same literal
-/// path. Only that fingerprint is removed: a `cwd` and root that are both
-/// literal paths and equal. A root without a matching `cwd`, or a differing pair,
-/// was set by the user and stays.
 fn remove_legacy_pinned_workspace(entry: &mut serde_json::Map<String, Value>) {
     let root_key = crate::discovery::WORKSPACE_ROOT_ENV;
     let pinned = match (
@@ -2692,27 +3335,68 @@ fn remove_legacy_pinned_workspace(entry: &mut serde_json::Map<String, Value>) {
     }
 }
 
+#[cfg(test)]
 fn upsert_guidance_markdown(path: &std::path::Path, guidance_block: &str) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
+    sync_guidance_markdown(path, guidance_block).map(|_| ())
+}
 
-    let existing = if path.exists() {
+fn sync_guidance_markdown(
+    path: &std::path::Path,
+    guidance_block: &str,
+) -> anyhow::Result<ConfigSync> {
+    let existed_file = path.exists();
+    let existing = if existed_file {
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?
     } else {
         String::new()
     };
-
+    let had_block = existing.contains(SYMFORGE_GUIDANCE_START);
     let merged = upsert_markdown_block(&existing, guidance_block);
-    // Idempotent: an unchanged block must not churn the file's mtime.
-    if merged == existing {
-        return Ok(());
+    if existed_file && merged == existing {
+        return Ok(ConfigSync::Unchanged);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
     }
     crate::cli::harness_apply::atomic_write(path, merged.as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
+    Ok(if existed_file && had_block {
+        ConfigSync::Corrected
+    } else {
+        ConfigSync::Created
+    })
+}
 
-    Ok(())
+fn sync_cursor_rule_mdc(
+    path: &std::path::Path,
+    guidance_block: &str,
+) -> anyhow::Result<ConfigSync> {
+    if path.exists() {
+        let existing =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        if !existing.trim_start().starts_with("---") {
+            let merged = upsert_markdown_block(&existing, guidance_block);
+            let with_fm = format!(
+                "---\ndescription: SymForge MCP usage rules\nalwaysApply: true\n---\n\n{}",
+                merged.trim_start()
+            );
+            crate::cli::harness_apply::atomic_write(path, with_fm.as_bytes())
+                .with_context(|| format!("writing {}", path.display()))?;
+            return Ok(ConfigSync::Corrected);
+        }
+        return sync_guidance_markdown(path, guidance_block);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let content = format!(
+        "---\ndescription: SymForge MCP usage rules\nalwaysApply: true\n---\n\n{guidance_block}\n"
+    );
+    crate::cli::harness_apply::atomic_write(path, content.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(ConfigSync::Created)
 }
 
 fn gemini_workspace_trust_warning(
@@ -2888,7 +3572,7 @@ refs = find_references(name="parse_config")
 
 | Task | Operation inside `code_execute` |
 |---|---|
-| Repo overview | `repo_map` (low detail first on large repos) |
+| Repo overview | `repo_map` (`detail="compact"` first on large repos) |
 | Before reading a file | `file_context` — outline/imports/consumers; `file_content` only when exact text is needed |
 | Before grepping | `search_text(group_by="symbol")` |
 | Find a function/class/type | `search_symbols`; exact source via `get_symbol` |
@@ -5492,6 +6176,249 @@ url = 'http://127.0.0.1:9/mcp'
         assert!(
             unexposed_agent_tool_warnings(&dir.path().join("missing"), InitSurface::Code)
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn omp_registration_sets_json_code_output_writes_guidance_and_warns_on_stale_single_underscore_tools()
+     {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let agents_dir = home.path().join(".omp").join("agent").join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(
+            agents_dir.join("stale.md"),
+            "---\nname: stale\ntools: read, mcp__symforge_get_file_context, mcp__symforge_code_execute, mcp__symforge_edit\n---\n",
+        )
+        .unwrap();
+
+        let before_warnings = unexposed_omp_agent_tool_warnings(&agents_dir, InitSurface::Code);
+        assert_eq!(before_warnings.len(), 1, "{before_warnings:?}");
+        assert!(before_warnings[0].contains("mcp__symforge_get_file_context"));
+        assert!(!before_warnings[0].contains("lists mcp__symforge_edit"));
+
+        run_init_with_context(
+            InitClient::Omp,
+            home.path(),
+            cwd.path(),
+            std::path::Path::new("/usr/local/bin/symforge"),
+        )
+        .unwrap();
+
+        let mcp: Value = serde_json::from_str(
+            &std::fs::read_to_string(home.path().join(".omp/agent/mcp.json")).unwrap(),
+        )
+        .unwrap();
+        let env = &mcp["mcpServers"]["symforge"]["env"];
+        assert_eq!(env["SYMFORGE_SURFACE"].as_str(), Some("code"));
+        assert_eq!(env["SYMFORGE_CODE_OUTPUT"].as_str(), Some("json"));
+
+        let agents_md = std::fs::read_to_string(home.path().join(".omp/agent/AGENTS.md")).unwrap();
+        assert!(agents_md.contains("## SymForge MCP — code mode"));
+
+        assert!(
+            unexposed_omp_agent_tool_warnings(&agents_dir, InitSurface::Code).is_empty(),
+            "init must auto-repair stale OMP agent frontmatter tools"
+        );
+    }
+
+    #[test]
+    fn grok_registration_defaults_surface_to_code_and_honors_explicit_surface_pick() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        run_init_with_context(
+            InitClient::Grok,
+            home.path(),
+            cwd.path(),
+            std::path::Path::new("/usr/local/bin/symforge"),
+        )
+        .unwrap();
+        let doc = std::fs::read_to_string(home.path().join(".grok/config.toml"))
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert_eq!(
+            doc["mcp_servers"]["symforge"]["env"]["SYMFORGE_SURFACE"].as_str(),
+            Some("code")
+        );
+        assert!(
+            std::fs::read_to_string(home.path().join(".grok/AGENTS.md"))
+                .unwrap()
+                .contains("## SymForge MCP — code mode")
+        );
+
+        let _pick = SurfacePickGuard::set(Some(InitSurface::Full));
+        run_init_with_context(
+            InitClient::Grok,
+            home.path(),
+            cwd.path(),
+            std::path::Path::new("/usr/local/bin/symforge"),
+        )
+        .unwrap();
+        let doc2 = std::fs::read_to_string(home.path().join(".grok/config.toml"))
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert_eq!(
+            doc2["mcp_servers"]["symforge"]["env"]["SYMFORGE_SURFACE"].as_str(),
+            Some("full")
+        );
+    }
+
+    #[test]
+    fn repair_project_launch_pairs_repairs_kilo_and_opencode_mcp_map_entries() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let kilo_proj = cwd.path().join(".kilo").join("kilo.jsonc");
+        std::fs::create_dir_all(kilo_proj.parent().unwrap()).unwrap();
+        std::fs::write(
+            &kilo_proj,
+            r#"{"mcp":{"symforge":{"type":"local","command":["/old/symforge"],"enabled":true,"environment":{"SYMFORGE_SURFACE":"code"}}}}"#,
+        )
+        .unwrap();
+        let oc_proj = cwd.path().join("opencode.json");
+        std::fs::write(
+            &oc_proj,
+            r#"{"mcp":{"symforge":{"type":"local","command":["/old/symforge"],"enabled":true,"environment":{"SYMFORGE_SURFACE":"code"}}}}"#,
+        )
+        .unwrap();
+
+        run_init_with_context(
+            InitClient::All,
+            home.path(),
+            cwd.path(),
+            std::path::Path::new("/usr/local/bin/symforge"),
+        )
+        .unwrap();
+
+        let expected = native_command_path("/usr/local/bin/symforge");
+        for path in [&kilo_proj, &oc_proj] {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(
+                v["mcp"]["symforge"]["command"][0].as_str(),
+                Some(expected.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn proper_existing_configs_are_left_byte_untouched_while_wrong_configs_are_corrected() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = native_command_path("/usr/local/bin/symforge");
+
+        // 1. Custom 4-space formatted OMP config that is ALREADY proper must stay byte-exact!
+        let omp_path = dir.path().join("omp.json");
+        let custom_proper_omp = format!(
+            "{{\n    \"mcpServers\": {{\n        \"symforge\": {{\n            \"command\": {},\n            \"args\": [],\n            \"env\": {{\n                \"SYMFORGE_SURFACE\": \"code\",\n                \"SYMFORGE_CODE_OUTPUT\": \"json\"\n            }}\n        }}\n    }}\n}}\n",
+            serde_json::to_string(&bin).unwrap()
+        );
+        std::fs::write(&omp_path, &custom_proper_omp).unwrap();
+        assert_eq!(
+            sync_omp_mcp_server(&omp_path, "/usr/local/bin/symforge").unwrap(),
+            ConfigSync::Unchanged
+        );
+        assert_eq!(
+            std::fs::read_to_string(&omp_path).unwrap(),
+            custom_proper_omp,
+            "already-proper custom-indented JSON must not be reformatted"
+        );
+
+        // 2. Wrong OMP config (`npx -y symforge`, invalid surface `"codemode"`, wrong `SYMFORGE_CODE_OUTPUT: "lean"`) is corrected!
+        std::fs::write(
+            &omp_path,
+            r#"{"mcpServers":{"symforge":{"command":"npx","args":["-y","symforge"],"env":{"SYMFORGE_SURFACE":"codemode","SYMFORGE_CODE_OUTPUT":"lean"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            sync_omp_mcp_server(&omp_path, "/usr/local/bin/symforge").unwrap(),
+            ConfigSync::Corrected
+        );
+        let fixed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&omp_path).unwrap()).unwrap();
+        assert_eq!(
+            fixed["mcpServers"]["symforge"]["command"].as_str(),
+            Some(bin.as_str())
+        );
+        assert_eq!(fixed["mcpServers"]["symforge"]["args"], json!([]));
+        assert_eq!(
+            fixed["mcpServers"]["symforge"]["env"]["SYMFORGE_SURFACE"],
+            json!("code")
+        );
+        assert_eq!(
+            fixed["mcpServers"]["symforge"]["env"]["SYMFORGE_CODE_OUTPUT"],
+            json!("json")
+        );
+
+        // 3. Wrong OpenCode/Kilo config (`type: "stdio"` and invalid surface `""`) is corrected to `type: "local"` + `code`!
+        let oc_path = dir.path().join("opencode.json");
+        std::fs::write(
+            &oc_path,
+            r#"{"mcp":{"symforge":{"type":"stdio","command":["npx","-y","symforge"],"enabled":"yes","environment":{"SYMFORGE_SURFACE":""}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            sync_kilo_mcp_server(&oc_path, "/usr/local/bin/symforge").unwrap(),
+            ConfigSync::Corrected
+        );
+        let oc_fixed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&oc_path).unwrap()).unwrap();
+        assert_eq!(oc_fixed["mcp"]["symforge"]["type"], json!("local"));
+        assert_eq!(oc_fixed["mcp"]["symforge"]["enabled"], json!(true));
+        assert_eq!(oc_fixed["mcp"]["symforge"]["command"], json!([bin]));
+        assert_eq!(
+            oc_fixed["mcp"]["symforge"]["environment"]["SYMFORGE_SURFACE"],
+            json!("code")
+        );
+        assert_eq!(
+            sync_kilo_mcp_server(&oc_path, "/usr/local/bin/symforge").unwrap(),
+            ConfigSync::Unchanged
+        );
+    }
+
+    #[test]
+    fn reconcile_agent_symforge_tools_repairs_stale_frontmatter_preserving_readonly_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let reviewer = dir.path().join("code-reviewer.md");
+        std::fs::write(
+            &reviewer,
+            "---\nname: code-reviewer\ntools: read, grep, mcp__symforge_get_file_context, mcp__symforge_search_symbols\n---\nKeep body untouched.\n",
+        )
+        .unwrap();
+        let coder = dir.path().join("rust-pro.md");
+        std::fs::write(
+            &coder,
+            "---\nname: rust-pro\ntools: read, edit, mcp__symforge__get_symbol, mcp__symforge__replace_symbol_body\n---\nCoder body.\n",
+        )
+        .unwrap();
+
+        let count = reconcile_agent_symforge_tools(dir.path(), true, InitSurface::Code).unwrap();
+        assert_eq!(count, 2);
+
+        let rev_after = std::fs::read_to_string(&reviewer).unwrap();
+        assert!(
+            rev_after.contains(
+                "tools: read, grep, mcp__symforge_code_search, mcp__symforge_code_execute, mcp__symforge_status\n"
+            ),
+            "{rev_after}"
+        );
+        assert!(
+            !rev_after.contains("mcp__symforge_edit"),
+            "read-only agent must not gain edit: {rev_after}"
+        );
+        assert!(rev_after.ends_with("Keep body untouched.\n"));
+
+        let coder_after = std::fs::read_to_string(&coder).unwrap();
+        assert!(
+            coder_after.contains(
+                "tools: read, edit, mcp__symforge_code_search, mcp__symforge_code_execute, mcp__symforge_status, mcp__symforge_edit\n"
+            ),
+            "{coder_after}"
+        );
+
+        // Second run finds proper configuration and leaves every file untouched (0 repaired).
+        assert_eq!(
+            reconcile_agent_symforge_tools(dir.path(), true, InitSurface::Code).unwrap(),
+            0
         );
     }
 }

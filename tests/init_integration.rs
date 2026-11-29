@@ -1601,3 +1601,157 @@ fn recv_id(
         }
     }
 }
+
+#[test]
+fn test_run_init_all_configures_antigravity_opencode_copilot_cursor_omp_and_grok_guidance() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let binary_path = fake_binary_path();
+
+    for dir in [
+        ".omp",
+        ".gemini/antigravity",
+        ".config/opencode",
+        ".copilot",
+        ".cursor",
+        ".grok",
+    ] {
+        std::fs::create_dir_all(home.path().join(dir)).unwrap();
+    }
+
+    run_init_with_context(InitClient::All, home.path(), cwd.path(), &binary_path)
+        .expect("all-client init must configure every installed harness");
+
+    // OMP: mcp.json (SYMFORGE_SURFACE=code + SYMFORGE_CODE_OUTPUT=json) + AGENTS.md
+    let omp_mcp: serde_json::Value =
+        serde_json::from_str(&read_text(&home.path().join(".omp/agent/mcp.json"))).unwrap();
+    assert_eq!(
+        omp_mcp["mcpServers"]["symforge"]["env"]["SYMFORGE_SURFACE"].as_str(),
+        Some("code")
+    );
+    assert_eq!(
+        omp_mcp["mcpServers"]["symforge"]["env"]["SYMFORGE_CODE_OUTPUT"].as_str(),
+        Some("json")
+    );
+    assert!(read_text(&home.path().join(".omp/agent/AGENTS.md")).contains("code_execute"));
+
+    // Antigravity: mcp_config.json + AGENTS.md
+    let ag_mcp: serde_json::Value = serde_json::from_str(&read_text(
+        &home.path().join(".gemini/antigravity/mcp_config.json"),
+    ))
+    .unwrap();
+    assert_eq!(
+        ag_mcp["mcpServers"]["symforge"]["env"]["SYMFORGE_SURFACE"].as_str(),
+        Some("code")
+    );
+    assert!(read_text(&home.path().join(".gemini/antigravity/AGENTS.md")).contains("code_execute"));
+
+    // OpenCode standalone (no Claude/Codex installed): opencode.json + AGENTS.md
+    let oc_mcp: serde_json::Value = serde_json::from_str(&read_text(
+        &home.path().join(".config/opencode/opencode.json"),
+    ))
+    .unwrap();
+    assert_eq!(
+        oc_mcp["mcp"]["symforge"]["environment"]["SYMFORGE_SURFACE"].as_str(),
+        Some("code")
+    );
+    assert!(read_text(&home.path().join(".config/opencode/AGENTS.md")).contains("code_execute"));
+
+    // Copilot, Cursor (.mdc with frontmatter), and Grok
+    assert!(
+        read_text(&home.path().join(".copilot/copilot-instructions.md")).contains("code_execute")
+    );
+    let cursor_mdc = read_text(&home.path().join(".cursor/rules/symforge.mdc"));
+    assert!(cursor_mdc.starts_with("---\n") && cursor_mdc.contains("alwaysApply: true"));
+    assert!(cursor_mdc.contains("code_execute"));
+    assert!(read_text(&home.path().join(".grok/AGENTS.md")).contains("code_execute"));
+}
+
+#[test]
+fn test_opencode_init_does_not_shadow_existing_claude_md_fallback() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let binary_path = fake_binary_path();
+    std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+    std::fs::create_dir_all(home.path().join(".config/opencode")).unwrap();
+
+    run_init_with_context(InitClient::All, home.path(), cwd.path(), &binary_path).unwrap();
+
+    assert!(home.path().join(".config/opencode/opencode.json").is_file());
+    assert!(home.path().join(".claude/CLAUDE.md").is_file());
+    assert!(
+        !home.path().join(".config/opencode/AGENTS.md").exists(),
+        "OpenCode v2 falls back to ~/.claude/CLAUDE.md when AGENTS.md is absent"
+    );
+}
+
+#[test]
+fn test_init_repairs_wrong_npx_and_stale_subagents_then_leaves_proper_configs_untouched() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let binary_path = fake_binary_path();
+    let expected_bin = if cfg!(windows) {
+        FAKE_BINARY.replace('/', "\\")
+    } else {
+        FAKE_BINARY.to_string()
+    };
+
+    // Seed broken Codex (`npx -y symforge` + invalid surface), broken OMP (`npx` + stale agent),
+    // and an ALREADY-proper Cursor config with custom 4-space formatting.
+    std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+    std::fs::write(
+        home.path().join(".codex/config.toml"),
+        "[mcp_servers.symforge]\ncommand = \"npx\"\nargs = [\"-y\", \"symforge\"]\n[mcp_servers.symforge.env]\nSYMFORGE_SURFACE = \"broken\"\n",
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(home.path().join(".omp/agent/agents")).unwrap();
+    std::fs::write(
+        home.path().join(".omp/agent/mcp.json"),
+        r#"{"mcpServers":{"symforge":{"command":"npx","args":["-y","symforge"],"env":{"SYMFORGE_SURFACE":"code","SYMFORGE_CODE_OUTPUT":"lean"}}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.path().join(".omp/agent/agents/scout.md"),
+        "---\nname: scout\ntools: read, mcp__symforge_get_repo_map\n---\nScout.\n",
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(home.path().join(".cursor/rules")).unwrap();
+    let proper_cursor = format!(
+        "{{\n    \"mcpServers\": {{\n        \"symforge\": {{\n            \"args\": [],\n            \"command\": {},\n            \"env\": {{\n                \"SYMFORGE_SURFACE\": \"code\"\n            }}\n        }}\n    }}\n}}\n",
+        serde_json::to_string(&expected_bin).unwrap()
+    );
+    std::fs::write(home.path().join(".cursor/mcp.json"), &proper_cursor).unwrap();
+
+    run_init_with_context(InitClient::All, home.path(), cwd.path(), &binary_path).unwrap();
+
+    // Already-proper Cursor JSON was left byte-for-byte untouched (custom 4-space indentation kept).
+    assert_eq!(
+        read_text(&home.path().join(".cursor/mcp.json")),
+        proper_cursor
+    );
+
+    // Broken Codex config was repaired.
+    let codex_doc = read_text(&home.path().join(".codex/config.toml"))
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    assert_eq!(
+        codex_doc["mcp_servers"]["symforge"]["command"].as_str(),
+        Some(expected_bin.as_str())
+    );
+    assert_eq!(
+        codex_doc["mcp_servers"]["symforge"]["env"]["SYMFORGE_SURFACE"].as_str(),
+        Some("code")
+    );
+
+    // Broken OMP config and stale subagent frontmatter were repaired.
+    let omp_v: serde_json::Value =
+        serde_json::from_str(&read_text(&home.path().join(".omp/agent/mcp.json"))).unwrap();
+    assert_eq!(
+        omp_v["mcpServers"]["symforge"]["env"]["SYMFORGE_CODE_OUTPUT"].as_str(),
+        Some("json")
+    );
+    let scout = read_text(&home.path().join(".omp/agent/agents/scout.md"));
+    assert!(scout.contains("mcp__symforge_code_execute") && !scout.contains("get_repo_map"));
+}

@@ -157,6 +157,15 @@ pub enum InitClient {
     /// Continue drop file `.continue/mcpServers/symforge.json`.
     #[value(name = "continue")]
     Continue,
+    /// Google Antigravity `~/.gemini/antigravity/mcp_config.json` (`mcpServers`).
+    #[value(name = "antigravity")]
+    Antigravity,
+    /// OpenCode v2 `~/.config/opencode/opencode.json` (`mcp`).
+    #[value(name = "opencode")]
+    OpenCode,
+    /// Internal user-scope Kilo repair target invoked by `symforge update`.
+    #[value(name = "kilo-user", hide = true)]
+    KiloUser,
     All,
 }
 
@@ -295,6 +304,8 @@ mod tests {
             ("copilot", InitClient::Copilot),
             ("vscode-portable", InitClient::Copilot),
             ("continue", InitClient::Continue),
+            ("antigravity", InitClient::Antigravity),
+            ("opencode", InitClient::OpenCode),
         ] {
             let cli = Cli::parse_from(["symforge", "init", "--client", name]);
             match cli.command {
