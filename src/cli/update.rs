@@ -348,13 +348,22 @@ pub(crate) struct HarnessScan {
     grok_entry: EntryKind,
     /// What `~/.omp/agent/mcp.json` holds for SymForge, same rule.
     omp_entry: EntryKind,
+    /// What `~/.gemini/antigravity/mcp_config.json` holds for SymForge.
+    antigravity_entry: EntryKind,
+    /// What `~/.config/opencode/opencode.json[c]` holds for SymForge.
+    opencode_entry: EntryKind,
+    /// What `~/.config/kilo/kilo.json[c]` (or `~/.kilocode/mcp.json`) holds for SymForge.
+    kilo_user_entry: EntryKind,
+    /// What `~/.copilot/mcp-config.json` holds for SymForge.
+    copilot_entry: EntryKind,
+    /// What `~/.cline/mcp.json` holds for SymForge.
+    cline_entry: EntryKind,
     /// Harnesses attached over HTTP: no binary path to repoint.
     http_attached: Vec<HarnessId>,
 }
 
 /// One client `update` re-registers: the `init --client` value and the name
-/// shown to the user. Grok and Oh My Pi are not in the harness registry, so
-/// this is not a [`HarnessId`].
+/// shown to the user. Non-registry stdio clients are modeled directly here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Target {
     slug: &'static str,
@@ -369,6 +378,26 @@ impl Target {
     const OMP: Self = Self {
         slug: "omp",
         name: "Oh My Pi",
+    };
+    const ANTIGRAVITY: Self = Self {
+        slug: "antigravity",
+        name: "Antigravity",
+    };
+    const OPENCODE: Self = Self {
+        slug: "opencode",
+        name: "OpenCode",
+    };
+    const KILO_USER: Self = Self {
+        slug: "kilo-user",
+        name: "Kilo CLI",
+    };
+    const COPILOT: Self = Self {
+        slug: "copilot",
+        name: "VS Code portable",
+    };
+    const CLINE: Self = Self {
+        slug: "cline",
+        name: "Cline",
     };
 }
 
@@ -427,6 +456,11 @@ fn plan_reregistration(scan: &HarnessScan) -> (Vec<Target>, Vec<String>) {
     for (entry, target) in [
         (scan.grok_entry, Target::GROK),
         (scan.omp_entry, Target::OMP),
+        (scan.antigravity_entry, Target::ANTIGRAVITY),
+        (scan.opencode_entry, Target::OPENCODE),
+        (scan.kilo_user_entry, Target::KILO_USER),
+        (scan.copilot_entry, Target::COPILOT),
+        (scan.cline_entry, Target::CLINE),
     ] {
         match entry {
             EntryKind::Stdio => targets.push(target),
@@ -839,6 +873,19 @@ impl UpdateOps for RealUpdateOps {
         let entry_of = |path: PathBuf, kind: fn(&str) -> EntryKind| {
             crate::cli::init::read_config_text(&path).map_or(EntryKind::Absent, |text| kind(&text))
         };
+        let kilo_user_cfg = entry_of(
+            crate::cli::init::kilo_user_config_path(&self.home),
+            crate::cli::init::mcp_map_symforge_entry,
+        );
+        let kilo_home_legacy = entry_of(
+            self.home.join(".kilocode").join("mcp.json"),
+            crate::cli::init::json_symforge_entry,
+        );
+        let kilo_user_entry = if kilo_user_cfg != EntryKind::Absent {
+            kilo_user_cfg
+        } else {
+            kilo_home_legacy
+        };
         HarnessScan {
             statuses,
             grok_entry: entry_of(
@@ -847,6 +894,26 @@ impl UpdateOps for RealUpdateOps {
             ),
             omp_entry: entry_of(
                 self.home.join(".omp").join("agent").join("mcp.json"),
+                crate::cli::init::json_symforge_entry,
+            ),
+            antigravity_entry: entry_of(
+                self.home
+                    .join(".gemini")
+                    .join("antigravity")
+                    .join("mcp_config.json"),
+                crate::cli::init::json_symforge_entry,
+            ),
+            opencode_entry: entry_of(
+                crate::cli::init::opencode_user_config_path(&self.home),
+                crate::cli::init::mcp_map_symforge_entry,
+            ),
+            kilo_user_entry,
+            copilot_entry: entry_of(
+                self.home.join(".copilot").join("mcp-config.json"),
+                crate::cli::init::json_symforge_entry,
+            ),
+            cline_entry: entry_of(
+                self.home.join(".cline").join("mcp.json"),
                 crate::cli::init::json_symforge_entry,
             ),
             http_attached,
@@ -2071,6 +2138,11 @@ mod tests {
                 .collect(),
             grok_entry: EntryKind::Absent,
             omp_entry: EntryKind::Absent,
+            antigravity_entry: EntryKind::Absent,
+            opencode_entry: EntryKind::Absent,
+            kilo_user_entry: EntryKind::Absent,
+            copilot_entry: EntryKind::Absent,
+            cline_entry: EntryKind::Absent,
             http_attached: Vec::new(),
         }
     }
@@ -2996,6 +3068,29 @@ mod tests {
             summary.notes
         );
         assert_eq!(ops.reconciled_with, Some(false));
+    }
+
+    #[test]
+    fn plan_reregistration_includes_antigravity_opencode_kilo_user_copilot_and_cline_stdio_entries()
+    {
+        let mut scan = scan_of(&[]);
+        scan.antigravity_entry = EntryKind::Stdio;
+        scan.opencode_entry = EntryKind::Stdio;
+        scan.kilo_user_entry = EntryKind::Stdio;
+        scan.copilot_entry = EntryKind::Remote;
+        scan.cline_entry = EntryKind::Stdio;
+
+        let (targets, notes) = plan_reregistration(&scan);
+        assert_eq!(
+            names(&targets),
+            vec!["antigravity", "opencode", "kilo-user", "cline"]
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("VS Code portable (it attaches over HTTP")),
+            "{notes:?}"
+        );
     }
 
     #[test]
