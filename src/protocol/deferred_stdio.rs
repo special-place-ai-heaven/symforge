@@ -1306,9 +1306,13 @@ mod tests {
     }
 
     /// No revision is offered a capability this server cannot honour: no
-    /// logging, no resource subscriptions, no list-changed notifications.
+    /// logging, no resource subscriptions, no list-changed notifications, and
+    /// only the exact SEP-2640 skills + SEP-2663 tasks extensions on `full`.
     #[tokio::test]
     async fn every_revision_is_offered_exactly_tools_prompts_and_resources() {
+        use crate::protocol::surface_probe::SurfaceEnvVarGuard;
+        let _tools = SurfaceEnvVarGuard::set("SYMFORGE_TOOLS", None);
+        let _surface = SurfaceEnvVarGuard::set("SYMFORGE_SURFACE", Some("full"));
         for revision in REVISIONS {
             let (front, _startup) = DeferredStdioServer::new(Path::new("/work/repo"));
             let mut client = connect(front);
@@ -1320,7 +1324,26 @@ mod tests {
                 .map(String::as_str)
                 .collect();
             keys.sort_unstable();
-            assert_eq!(keys, ["prompts", "resources", "tools"], "{revision}");
+            assert_eq!(
+                keys,
+                ["extensions", "prompts", "resources", "tools"],
+                "{revision}"
+            );
+            let mut ext_keys: Vec<&str> = capabilities["extensions"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{revision}: {capabilities}"))
+                .keys()
+                .map(String::as_str)
+                .collect();
+            ext_keys.sort_unstable();
+            assert_eq!(
+                ext_keys,
+                [
+                    "io.modelcontextprotocol/skills",
+                    "io.modelcontextprotocol/tasks"
+                ],
+                "{revision}"
+            );
             for (area, flag) in [
                 ("tools", "listChanged"),
                 ("prompts", "listChanged"),

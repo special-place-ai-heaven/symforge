@@ -522,7 +522,7 @@ d758bcaba415dc6018dba2c5079b33a1f084cb56b5745ee6e50fa20fcef93d2d  protocol/code_
 
 c0e9d9801b08df63b39366eb24fb8d0c69ee329f796c7a8c2c468b088b8785cd  protocol/conventions.rs
 
-fc7963d1a387afd62692b3e613a0e837c9939e268d1c5333d6e6d692b78ca6a8  protocol/deferred_stdio.rs
+f18023139e5472f0e1e592e750240a04ec9d58590fe0d627b12ce7d8cb4a78d4  protocol/deferred_stdio.rs
 
 b73b1db13aacc0392db5c7b8076afab1632fa8a5577c255caeb37b4127486c04  protocol/edit.rs
 
