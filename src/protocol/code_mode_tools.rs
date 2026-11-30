@@ -356,7 +356,7 @@ fn render_execute_call_result(
         }
         text
     } else {
-        serde_json::to_string(&outcome)
+        serde_json::to_string_pretty(&outcome)
             .unwrap_or_else(|e| format!("{{\"status\":\"error\",\"message\":\"{e}\"}}"))
     };
     let mut result = ResultStatus::new(class).into_call_tool_result(text);

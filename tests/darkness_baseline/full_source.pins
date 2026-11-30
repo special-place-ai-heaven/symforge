@@ -30,7 +30,7 @@ b7e5b6c2f64fc28f912b87ef7e899cc2996207dcf32694073062fdf2d90414ad  cli/code.rs
 
 20eaf5a49851cbc39b210649e8f4a94ca36ec76cb0a258019f54d919dd532dbd  cli/hook.rs
 
-c1c3ab0d3f596e434478556520fe23c0facc26b70a6f6f55fdb0906031598c44  cli/init.rs
+4ba64fee057f7106fa24caafac993f4b15b0f35af754fa7ec5ce876d6380ab05  cli/init.rs
 
 637c7f9af832eb1f5e47f5970d0a6864071a9534c991fab8bdc892c173ddca1f  cli/mod.rs
 
@@ -518,7 +518,7 @@ b3a33c9e3fe095810aaa6ffb6ba477dbe68811593ae687c28219078d1e2de0ff  protocol/ccr.r
 
 0f188f34cfe1bd81085893403ba646b994c1e29e5c3c514b737a33bd7c8aa3b2  protocol/claim_provenance.rs
 
-d758bcaba415dc6018dba2c5079b33a1f084cb56b5745ee6e50fa20fcef93d2d  protocol/code_mode_tools.rs
+f917a4a0da9a49324ad7fe9c9aa32c48b0de5c659421676bc76b816b055668d2  protocol/code_mode_tools.rs
 
 c0e9d9801b08df63b39366eb24fb8d0c69ee329f796c7a8c2c468b088b8785cd  protocol/conventions.rs
 

@@ -539,6 +539,135 @@ fn unexposed_omp_agent_tool_warnings(
     warnings
 }
 
+fn omp_config_yml_enables_eval_namespaces(text: &str) -> bool {
+    let Ok(val) = serde_saphyr::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
+        return false;
+    };
+    val["mcp.evalNamespaces"].as_bool() == Some(true)
+        || val["mcp"]["evalNamespaces"].as_bool() == Some(true)
+}
+
+fn omp_environment_warnings(
+    home_dir: &std::path::Path,
+    agent_dir: &std::path::Path,
+    include_plugin_lock: bool,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if include_plugin_lock {
+        let lock_path = home_dir
+            .join(".omp")
+            .join("plugins")
+            .join("omp-plugins.lock.json");
+        if lock_path.is_file()
+            && let Ok(text) = read_config_text(&lock_path)
+            && let Ok(val) = serde_json::from_str::<Value>(&text)
+            && val["plugins"]["context-mode"]["enabled"].as_bool() == Some(true)
+        {
+            warnings.push(format!(
+                "warning: OMP plugin context-mode is enabled in {}; it intercepts >4 KB Code Mode outputs into ctx_search and adds duplicate ctx_* schemas. Run `omp plugin disable context-mode`.",
+                lock_path.display()
+            ));
+        }
+    }
+
+    let cfg_path = agent_dir.join("config.yml");
+    if cfg_path.is_file()
+        && let Ok(text) = read_config_text(&cfg_path)
+        && omp_config_yml_enables_eval_namespaces(&text)
+    {
+        warnings.push(format!(
+            "warning: OMP setting mcp.evalNamespaces is true in {}; this hides mcp__symforge_* bash commands required by OMP subagents.",
+            cfg_path.display()
+        ));
+    }
+
+    let mcp_path = agent_dir.join("mcp.json");
+    if mcp_path.is_file()
+        && let Ok(text) = read_config_text(&mcp_path)
+        && let Ok(val) = serde_json::from_str::<Value>(&text)
+        && val["disabledServers"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("symforge")))
+    {
+        warnings.push(format!(
+            "warning: SymForge is listed in disabledServers in {}; run `/mcp enable symforge` in OMP when ready.",
+            mcp_path.display()
+        ));
+    }
+
+    warnings
+}
+
+fn sync_single_omp_profile(
+    home_dir: &std::path::Path,
+    prof_agent: &std::path::Path,
+    prof_mcp: &std::path::Path,
+    binary_path: &str,
+) -> anyhow::Result<()> {
+    let sync = sync_omp_mcp_server(prof_mcp, binary_path)?;
+    if sync != ConfigSync::Unchanged {
+        eprintln!(
+            "Oh My Pi profile MCP server {} {}",
+            sync.mcp_verb(),
+            prof_mcp.display()
+        );
+    }
+    repair_if_symforge_present(&prof_agent.join(".mcp.json"), json_has_symforge, |path| {
+        register_omp_mcp_server(path, binary_path)
+    })?;
+    let prof_surface = effective_surface(prof_mcp);
+    let prof_agents_md = prof_agent.join("AGENTS.md");
+    let guidance_sync = sync_guidance_markdown(&prof_agents_md, &guidance_block(prof_surface))?;
+    if guidance_sync != ConfigSync::Unchanged {
+        eprintln!(
+            "Oh My Pi profile guidance {} {}",
+            guidance_sync.guidance_verb(),
+            prof_agents_md.display()
+        );
+    }
+    let prof_agents_dir = prof_agent.join("agents");
+    let repaired = reconcile_agent_symforge_tools(&prof_agents_dir, true, prof_surface)?;
+    if repaired > 0 {
+        eprintln!(
+            "Oh My Pi profile subagents repaired ({repaired} file(s)) in {}",
+            prof_agents_dir.display()
+        );
+    }
+    for warning in unexposed_omp_agent_tool_warnings(&prof_agents_dir, prof_surface) {
+        eprintln!("{warning}");
+    }
+    for warning in omp_environment_warnings(home_dir, prof_agent, false) {
+        eprintln!("{warning}");
+    }
+    Ok(())
+}
+
+fn sync_omp_named_profiles(home_dir: &std::path::Path, binary_path: &str) {
+    let profiles_dir = home_dir.join(".omp").join("profiles");
+    let Ok(entries) = std::fs::read_dir(&profiles_dir) else {
+        return;
+    };
+    let mut profile_dirs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    profile_dirs.sort();
+
+    for profile_dir in profile_dirs {
+        let prof_agent = profile_dir.join("agent");
+        let prof_mcp = prof_agent.join("mcp.json");
+        if !prof_mcp.is_file() {
+            continue;
+        }
+        if let Err(err) = sync_single_omp_profile(home_dir, &prof_agent, &prof_mcp, binary_path) {
+            eprintln!(
+                "warning: skipping malformed Oh My Pi profile {}: {err}",
+                prof_mcp.display()
+            );
+        }
+    }
+}
+
 fn is_mutating_symforge_tool_token(raw: &str) -> bool {
     let suffix = raw
         .strip_prefix("mcp__symforge__")
@@ -1542,6 +1671,9 @@ fn run_init_with_paths(
             paths.omp_agents.display()
         );
         if let Some(agent_dir) = paths.omp_config.parent() {
+            repair_if_symforge_present(&agent_dir.join(".mcp.json"), json_has_symforge, |path| {
+                register_omp_mcp_server(path, &binary_path_str)
+            })?;
             let agents_dir = agent_dir.join("agents");
             let repaired = reconcile_agent_symforge_tools(&agents_dir, true, surface)?;
             if repaired > 0 {
@@ -1553,7 +1685,11 @@ fn run_init_with_paths(
             for warning in unexposed_omp_agent_tool_warnings(&agents_dir, surface) {
                 eprintln!("{warning}");
             }
+            for warning in omp_environment_warnings(home_dir, agent_dir, true) {
+                eprintln!("{warning}");
+            }
         }
+        sync_omp_named_profiles(home_dir, &binary_path_str);
     }
 
     // Project scope wins over the user file for Codex, Grok, Cursor, Gemini,
@@ -2347,6 +2483,11 @@ fn repair_project_launch_pairs(
             json_has_symforge,
             |path| register_omp_mcp_server(path, binary_path),
         )?;
+        repair_if_symforge_present(
+            &working_dir.join(".omp").join(".mcp.json"),
+            json_has_symforge,
+            |path| register_omp_mcp_server(path, binary_path),
+        )?;
     }
     if selected(InitClient::KiloCode) {
         repair_if_symforge_present(
@@ -2408,6 +2549,9 @@ fn load_json_config_with_entry(
     let text = read_config_text(path)?;
     let val: Value =
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    if !val.is_object() {
+        anyhow::bail!("expected a JSON object at top level in {}", path.display());
+    }
     let existed = val
         .get(server_map_key)
         .and_then(|m| m.get("symforge"))
@@ -3292,6 +3436,12 @@ fn sync_omp_mcp_server(
 
     let entry = symforge_json_entry_mut(&mut config);
     refresh_json_stdio_launch(entry, binary_path)?;
+    if !json_launch_is_remote(entry)
+        && let Some(kind) = entry.get("type")
+        && kind.as_str() != Some("stdio")
+    {
+        entry.insert("type".to_string(), Value::String("stdio".to_string()));
+    }
     insert_env_defaults(
         entry,
         &[
@@ -6420,5 +6570,278 @@ url = 'http://127.0.0.1:9/mcp'
             reconcile_agent_symforge_tools(dir.path(), true, InitSurface::Code).unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn omp_mcp_sync_repairs_invalid_type_preserves_valid_type_and_disabled_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let omp_path = dir.path().join("mcp.json");
+        let bin = native_command_path("/usr/local/bin/symforge");
+        let bin_json = serde_json::to_string(&bin).unwrap();
+
+        // 1. `"type": "local"` is repaired to `"type": "stdio"`, and `"disabledServers": ["symforge"]` is preserved.
+        std::fs::write(
+            &omp_path,
+            format!(
+                r#"{{"disabledServers":["symforge"],"mcpServers":{{"symforge":{{"type":"local","command":{bin_json},"args":[],"env":{{"SYMFORGE_SURFACE":"code","SYMFORGE_CODE_OUTPUT":"json"}}}}}}}}"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            sync_omp_mcp_server(&omp_path, "/usr/local/bin/symforge").unwrap(),
+            ConfigSync::Corrected
+        );
+        let repaired_text = std::fs::read_to_string(&omp_path).unwrap();
+        let repaired: Value = serde_json::from_str(&repaired_text).unwrap();
+        assert_eq!(repaired["mcpServers"]["symforge"]["type"], json!("stdio"));
+        assert_eq!(repaired["disabledServers"], json!(["symforge"]));
+
+        // 2. Existing config with `"type": "stdio"` and custom indentation remains Unchanged and byte-exact.
+        let custom_with_stdio = format!(
+            "{{\n    \"disabledServers\": [\n        \"symforge\"\n    ],\n    \"mcpServers\": {{\n        \"symforge\": {{\n            \"type\": \"stdio\",\n            \"command\": {bin_json},\n            \"args\": [],\n            \"env\": {{\n                \"SYMFORGE_SURFACE\": \"code\",\n                \"SYMFORGE_CODE_OUTPUT\": \"json\"\n            }}\n        }}\n    }}\n}}\n"
+        );
+        std::fs::write(&omp_path, &custom_with_stdio).unwrap();
+        assert_eq!(
+            sync_omp_mcp_server(&omp_path, "/usr/local/bin/symforge").unwrap(),
+            ConfigSync::Unchanged
+        );
+        assert_eq!(
+            std::fs::read_to_string(&omp_path).unwrap(),
+            custom_with_stdio
+        );
+
+        // 3. Existing config with omitted `"type"` remains Unchanged and byte-exact.
+        let custom_without_type = format!(
+            "{{\n    \"mcpServers\": {{\n        \"symforge\": {{\n            \"command\": {bin_json},\n            \"args\": [],\n            \"env\": {{\n                \"SYMFORGE_SURFACE\": \"code\",\n                \"SYMFORGE_CODE_OUTPUT\": \"json\"\n            }}\n        }}\n    }}\n}}\n"
+        );
+        std::fs::write(&omp_path, &custom_without_type).unwrap();
+        assert_eq!(
+            sync_omp_mcp_server(&omp_path, "/usr/local/bin/symforge").unwrap(),
+            ConfigSync::Unchanged
+        );
+        assert_eq!(
+            std::fs::read_to_string(&omp_path).unwrap(),
+            custom_without_type
+        );
+    }
+
+    #[test]
+    fn omp_init_syncs_named_profiles_and_repairs_existing_dot_mcp_json_only() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let bin = native_command_path("/usr/local/bin/symforge");
+
+        // Named profile `work` with stale `mcp.json` and stale agent frontmatter, but NO `.mcp.json`.
+        let work_agent = home
+            .path()
+            .join(".omp")
+            .join("profiles")
+            .join("work")
+            .join("agent");
+        std::fs::create_dir_all(work_agent.join("agents")).unwrap();
+        std::fs::write(
+            work_agent.join("mcp.json"),
+            r#"{"mcpServers":{"other":{"command":"echo","args":[]},"symforge":{"type":"local","command":"/old/symforge","args":[]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            work_agent.join("agents").join("dev.md"),
+            "---\nname: dev\ntools: read, edit, mcp__symforge_get_symbol, mcp__symforge_replace_symbol_body\n---\nBody.\n",
+        )
+        .unwrap();
+
+        // Compatibility `.mcp.json` present in `~/.omp/agent/.mcp.json` and `<cwd>/.omp/.mcp.json`.
+        let user_dot_mcp = home.path().join(".omp").join("agent").join(".mcp.json");
+        std::fs::create_dir_all(user_dot_mcp.parent().unwrap()).unwrap();
+        std::fs::write(
+            &user_dot_mcp,
+            r#"{"mcpServers":{"symforge":{"type":"local","command":"/old/symforge","args":[]}}}"#,
+        )
+        .unwrap();
+        let proj_dot_mcp = cwd.path().join(".omp").join(".mcp.json");
+        std::fs::create_dir_all(proj_dot_mcp.parent().unwrap()).unwrap();
+        std::fs::write(
+            &proj_dot_mcp,
+            r#"{"mcpServers":{"symforge":{"type":"local","command":"/old/symforge","args":[]}}}"#,
+        )
+        .unwrap();
+
+        run_init_with_context(
+            InitClient::Omp,
+            home.path(),
+            cwd.path(),
+            std::path::Path::new("/usr/local/bin/symforge"),
+        )
+        .unwrap();
+
+        for path in [work_agent.join("mcp.json"), user_dot_mcp, proj_dot_mcp] {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let entry = &v["mcpServers"]["symforge"];
+            assert_eq!(entry["type"], json!("stdio"), "{}", path.display());
+            assert_eq!(entry["command"], json!(bin), "{}", path.display());
+            assert_eq!(entry["env"]["SYMFORGE_SURFACE"], json!("code"));
+            assert_eq!(entry["env"]["SYMFORGE_CODE_OUTPUT"], json!("json"));
+        }
+        assert!(
+            std::fs::read_to_string(work_agent.join("AGENTS.md"))
+                .unwrap()
+                .contains("## SymForge MCP — code mode")
+        );
+        let dev_after = std::fs::read_to_string(work_agent.join("agents").join("dev.md")).unwrap();
+        assert!(
+            dev_after.contains("mcp__symforge_code_execute"),
+            "{dev_after}"
+        );
+        assert!(dev_after.contains("mcp__symforge_edit"), "{dev_after}");
+
+        // Absent `.mcp.json` files must never be created from scratch.
+        assert!(!work_agent.join(".mcp.json").exists());
+        let clean_home = tempfile::tempdir().unwrap();
+        let clean_cwd = tempfile::tempdir().unwrap();
+        run_init_with_context(
+            InitClient::Omp,
+            clean_home.path(),
+            clean_cwd.path(),
+            std::path::Path::new("/usr/local/bin/symforge"),
+        )
+        .unwrap();
+        assert!(!clean_home.path().join(".omp/agent/.mcp.json").exists());
+        assert!(!clean_cwd.path().join(".omp/.mcp.json").exists());
+        assert!(!clean_cwd.path().join(".omp/mcp.json").exists());
+
+        // `InitClient::All` syncs named profiles even when `mcp.json` lacks `"symforge"`
+        // (creating `AGENTS.md`), ignores regular files in `profiles/`, and skips malformed
+        // profiles (`[]` or invalid JSON) without aborting subsequent profiles.
+        let all_home = tempfile::tempdir().unwrap();
+        let all_cwd = tempfile::tempdir().unwrap();
+        let profiles_root = all_home.path().join(".omp").join("profiles");
+        std::fs::create_dir_all(&profiles_root).unwrap();
+        std::fs::write(profiles_root.join("README.txt"), "regular file").unwrap();
+
+        let broken_arr = profiles_root.join("a_broken_array").join("agent");
+        std::fs::create_dir_all(&broken_arr).unwrap();
+        std::fs::write(broken_arr.join("mcp.json"), "[]").unwrap();
+
+        let broken_syn = profiles_root.join("b_broken_syntax").join("agent");
+        std::fs::create_dir_all(&broken_syn).unwrap();
+        std::fs::write(broken_syn.join("mcp.json"), "{invalid json").unwrap();
+
+        let fresh_prof = profiles_root.join("z_fresh").join("agent");
+        std::fs::create_dir_all(&fresh_prof).unwrap();
+        std::fs::write(
+            fresh_prof.join("mcp.json"),
+            r#"{"mcpServers":{"other":{"command":"echo","args":[]}}}"#,
+        )
+        .unwrap();
+
+        run_init_with_context(
+            InitClient::All,
+            all_home.path(),
+            all_cwd.path(),
+            std::path::Path::new("/usr/local/bin/symforge"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(broken_arr.join("mcp.json")).unwrap(),
+            "[]"
+        );
+        assert!(!broken_arr.join("AGENTS.md").exists());
+        let fresh_val: Value =
+            serde_json::from_str(&std::fs::read_to_string(fresh_prof.join("mcp.json")).unwrap())
+                .unwrap();
+        assert_eq!(fresh_val["mcpServers"]["symforge"]["command"], json!(bin));
+        assert_eq!(
+            fresh_val["mcpServers"]["symforge"]["env"]["SYMFORGE_CODE_OUTPUT"],
+            json!("json")
+        );
+        assert!(
+            std::fs::read_to_string(fresh_prof.join("AGENTS.md"))
+                .unwrap()
+                .contains("## SymForge MCP — code mode")
+        );
+    }
+
+    #[test]
+    fn omp_environment_warnings_and_eval_namespaces_yaml_detection() {
+        assert!(omp_config_yml_enables_eval_namespaces(
+            "mcp.evalNamespaces: true\n"
+        ));
+        assert!(omp_config_yml_enables_eval_namespaces(
+            "mcp:\n  notifications: false\n  evalNamespaces: true # inline comment\n"
+        ));
+        assert!(omp_config_yml_enables_eval_namespaces(
+            "mcp: { evalNamespaces: true }\n"
+        ));
+        assert!(omp_config_yml_enables_eval_namespaces(
+            "mcp:\r\n  evalNamespaces: true\r\n"
+        ));
+        assert!(omp_config_yml_enables_eval_namespaces(
+            "\"mcp\":\n  \"evalNamespaces\": true\n"
+        ));
+        assert!(!omp_config_yml_enables_eval_namespaces(
+            "mcp:\n  evalNamespaces: false\n"
+        ));
+        assert!(!omp_config_yml_enables_eval_namespaces(
+            "mcp:\n  # evalNamespaces: true\n"
+        ));
+        assert!(!omp_config_yml_enables_eval_namespaces(
+            "# mcp.evalNamespaces: true\n"
+        ));
+        assert!(!omp_config_yml_enables_eval_namespaces(
+            "mcp:\n  notifications: true\nother:\n  evalNamespaces: true\n"
+        ));
+        assert!(!omp_config_yml_enables_eval_namespaces(
+            "other:\n  evalNamespaces: true\n"
+        ));
+
+        let home = tempfile::tempdir().unwrap();
+        let agent_dir = home.path().join(".omp").join("agent");
+        let plugins_dir = home.path().join(".omp").join("plugins");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+
+        std::fs::write(
+            plugins_dir.join("omp-plugins.lock.json"),
+            r#"{"plugins":{"context-mode":{"enabled":true}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            agent_dir.join("config.yml"),
+            "mcp:\n  evalNamespaces: true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            agent_dir.join("mcp.json"),
+            r#"{"disabledServers":["symforge"],"mcpServers":{"symforge":{"command":"symforge"}}}"#,
+        )
+        .unwrap();
+
+        let full = omp_environment_warnings(home.path(), &agent_dir, true);
+        assert_eq!(full.len(), 3, "{full:?}");
+        assert!(full[0].contains("OMP plugin context-mode is enabled"));
+        assert!(full[1].contains("mcp.evalNamespaces is true"));
+        assert!(full[2].contains("disabledServers"));
+
+        let profile_only = omp_environment_warnings(home.path(), &agent_dir, false);
+        assert_eq!(profile_only.len(), 2, "{profile_only:?}");
+        assert!(profile_only.iter().all(|w| !w.contains("context-mode")));
+
+        std::fs::write(
+            plugins_dir.join("omp-plugins.lock.json"),
+            r#"{"plugins":{"context-mode":{"enabled":false}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            agent_dir.join("config.yml"),
+            "mcp:\n  evalNamespaces: false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            agent_dir.join("mcp.json"),
+            r#"{"disabledServers":["other"],"mcpServers":{"symforge":{"command":"symforge"}}}"#,
+        )
+        .unwrap();
+        assert!(omp_environment_warnings(home.path(), &agent_dir, true).is_empty());
     }
 }
