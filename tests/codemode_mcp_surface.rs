@@ -222,6 +222,26 @@ async fn code_execute_json_opt_out_restores_the_full_outcome_text() {
     assert_eq!(parsed["calls"], 1);
     assert_eq!(parsed["stdout"], "");
     assert_eq!(code_execute_meta(&res)["calls"], 1);
+
+    let res = server
+        .dispatch_tool_result_for_tests(
+            "code_execute",
+            json!({"code": r#"search_symbols(query="add_pair")"#}),
+        )
+        .await
+        .expect("code_execute");
+    let text = first_text_block(&res);
+    assert!(
+        text.contains('\n'),
+        "json output must be pretty-printed: {text}"
+    );
+    assert!(
+        text.lines().all(|line| line.len() < 768),
+        "every pretty-printed JSON line must stay under OMP's 768-byte OutputSink clamp: {text}"
+    );
+    let parsed: Value = serde_json::from_str(text).expect("pretty json result");
+    assert_eq!(parsed["status"], "ok");
+    assert_eq!(parsed["value"][0]["name"], "add_pair");
 }
 
 const OVER_CAP_ROWS_SCRIPT: &str =
