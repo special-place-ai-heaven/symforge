@@ -12,12 +12,16 @@ updates:
       tree-sitter-grammars:
         patterns:
           - "tree-sitter*"
+      notify:
+        patterns:
+          - "notify*"
       minor-and-patch:
         update-types:
           - minor
           - patch
         exclude-patterns:
           - "tree-sitter*"
+          - "notify*"
 
   - package-ecosystem: npm
     directory: /npm

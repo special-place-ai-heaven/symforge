@@ -1004,13 +1004,11 @@ pub(crate) fn start_watcher(
     // `process_events` never uses. On large trees with many gitignored entries
     // (`target/`, `node_modules/`) that walk dominates watcher startup latency.
     let mut debouncer = new_debouncer_opt::<_, NotifyRecommendedWatcher, NoCache>(
-        Duration::from_millis(debounce_ms),
-        None,
+        notify_debouncer_full::Config::default().with_timeout(Duration::from_millis(debounce_ms)),
         move |result: DebounceEventResult| {
             let _ = tx.send(result);
         },
         NoCache::new(),
-        notify::Config::default(),
     )?;
 
     debouncer.watch(repo_root, RecursiveMode::Recursive)?;
