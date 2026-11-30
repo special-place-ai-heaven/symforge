@@ -1,0 +1,546 @@
+//! Embedded Agent Skills served over MCP (SEP-2640, `io.modelcontextprotocol/skills`).
+//!
+//! Skills are compiled into the SymForge binary so `stdio` (including cold
+//! startup via `DeferredStdioServer`), daemon-proxied sessions, and `symforge serve`
+//! HTTP instances all serve identical byte-verified manifests with `Public`
+//! caching and zero runtime filesystem dependencies.
+//!
+//! Surface honesty: each skill declares the MCP tools its workflow invokes
+//! (`required_tools`) and is advertised/served only when every required tool is
+//! callable on the active process surface (`SYMFORGE_SURFACE` + `SYMFORGE_TOOLS`).
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
+
+use rmcp::ErrorData as McpError;
+use rmcp::model::{
+    CacheScope, DIRECTORY_MIME_TYPE, GetSkillResult, ListSkillsResult, PaginatedRequestParams,
+    ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult, ReadResourceResult, Resource,
+    ResourceContents, Skill, SkillFrontmatter, SkillResource, SkillResources, validate_skills,
+};
+
+use super::surface_probe;
+
+/// URI prefix shared by every embedded SymForge skill and supporting file.
+pub const SKILL_URI_PREFIX: &str = "skill://";
+
+/// Static cache TTL (1 hour) matching SymForge's Spec-025 FR-310/FR-311 static lists.
+pub const SKILL_CACHE_TTL_MS: u64 = 3_600_000;
+
+const MARKDOWN_MIME_TYPE: &str = "text/markdown";
+
+struct SkillSpec {
+    name: &'static str,
+    description: &'static str,
+    required_tools: &'static [&'static str],
+    skill_md: &'static str,
+    references: &'static [(&'static str, &'static str)],
+}
+
+const EMBEDDED_SPECS: &[SkillSpec] = &[
+    SkillSpec {
+        name: "symforge-code-mode",
+        description: "Chain multi-step symbol discovery, caller tracing, and impact analysis in one turn with SymForge code_execute.",
+        required_tools: &["code_search", "code_execute"],
+        skill_md: "\
+---
+name: symforge-code-mode
+description: Chain multi-step symbol discovery, caller tracing, and impact analysis in one turn with SymForge code_execute.
+---
+
+# SymForge Code Mode Playbook
+
+Use SymForge's zero-egress Python sandbox (`code_execute`) to chain multiple read queries in a single model turn so intermediate results never bloat context.
+
+## Workflow
+
+1. **Discover exact signatures first**: Call `code_search` (omit `query` for the full 1-line index, or pass a keyword like `\"impact\"` or `\"caller\"`) to confirm keyword-only parameter names and `TypedDict` return shapes.
+2. **Compose multi-step reads in one `code_execute` script**:
+   - Every SymForge read function is a pre-bound global accepting **keyword arguments only** (`fn(k=v)`).
+   - End the script with a compact dict/list expression containing only the distilled facts you need.
+3. **Prefer structural summaries before raw source**:
+   - File orientation: `file_context(path=...)`
+   - Text search grouped by symbol: `search_text(query=..., group_by=\"symbol\")`
+   - Exact symbol source: `get_symbol(path=..., name=...)`
+   - Enclosing callers & callees: `symbol_context(name=..., path=...)`
+   - Blast radius & uncommitted diffs: `detect_impact(...)`, `what_changed()`, `diff_symbols()`
+
+Read `references/patterns.md` for ready-to-run `code_execute` scripts.
+",
+        references: &[(
+            "patterns.md",
+            "\
+# Multi-Step `code_execute` Recipes
+
+## 1. Trace Symbol Definition + Top Non-Test Callers
+```python
+hits = search_symbols(query=\"dispatch_gated_tool_call\", limit=5)
+target = hits[0]
+ctx = symbol_context(name=target[\"name\"], path=target[\"path\"], include_tests=False)
+src = get_symbol(path=target[\"path\"], name=target[\"name\"])
+{
+    \"target\": target,
+    \"total_callers\": ctx.get(\"total_callers\", 0),
+    \"callers\": ctx.get(\"callers\", [])[:10],
+    \"source\": src,
+}
+```
+
+## 2. Pre-Commit Uncommitted Change & Impact Audit
+```python
+changed = what_changed()
+sym_diff = diff_symbols()
+{\"changed\": changed, \"diff_symbols\": sym_diff}
+```
+",
+        )],
+    },
+    SkillSpec {
+        name: "symforge-safe-refactor",
+        description: "Execute symbol-level structural edits safely using SymForge caller discovery, symforge_edit preview/apply, and symbol-diff verification.",
+        required_tools: &["code_execute", "symforge_edit"],
+        skill_md: "\
+---
+name: symforge-safe-refactor
+description: Execute symbol-level structural edits safely using SymForge caller discovery, symforge_edit preview/apply, and symbol-diff verification.
+---
+
+# Safe Structural Refactoring with SymForge
+
+Mutate symbols structurally rather than rewriting whole files so spans, AST syntax, imports, and caller contracts stay verified.
+
+## Workflow
+
+1. **Map callers and blast radius in one `code_execute` turn**:
+   - Inspect target definition (`get_symbol`), all callers (`symbol_context(name=..., path=...)` / `find_references(name=...)`), and file-level dependents (`find_dependents` / `detect_impact`).
+2. **Preview or apply structural edits via `symforge_edit`**:
+   - Operations: `replace`, `insert_before`, `insert_after`, `edit_within`.
+   - `symforge_edit` validates tree-sitter syntax and byte spans automatically; when changing a function's return shape or signature, update every caller and test assertion uncovered in step 1 in the same pass.
+3. **Verify symbol-level diff**:
+   - Run `diff_symbols()` inside `code_execute` to confirm no unintended public API removals occurred before running targeted tests.
+
+Read `references/checklist.md` before cross-file signature or visibility changes.
+",
+        references: &[(
+            "checklist.md",
+            "\
+# Structural Refactor Checklist
+
+- Verify `total_callers` via `symbol_context(name=..., path=..., include_tests=False)` (production callers) and `include_tests=True` (contract tests).
+- Keep edits byte-exact on untouched symbols; prefer `edit_within` for localized body patches on large functions.
+- After applying edits, run `diff_symbols()` in `code_execute` to confirm no unintended public API removals occurred.
+",
+        )],
+    },
+    SkillSpec {
+        name: "symforge-triage-debug",
+        description: "Isolate regressions and runtime bugs systematically using SymForge git-aware symbol diffs, caller chains, and repository knowledge.",
+        required_tools: &["code_execute"],
+        skill_md: "\
+---
+name: symforge-triage-debug
+description: Isolate regressions and runtime bugs systematically using SymForge git-aware symbol diffs, caller chains, and repository knowledge.
+---
+
+# Regression & Bug Triage with SymForge
+
+Pinpoint root causes without reading unrelated files into context.
+
+## Workflow
+
+1. **Check recent workspace deltas & prior rulings**:
+   - Run `what_changed()`, `diff_symbols()`, and `search_knowledge(query=...)` inside `code_execute` to surface modified symbols and recorded architectural invariants.
+2. **Walk the failing call path backward**:
+   - Locate the symptom symbol (`search_symbols` or `search_text(query=..., group_by=\"symbol\")`), read its body (`get_symbol(path=..., name=...)`), and inspect callers (`symbol_context(name=..., path=...)`) to trace bad inputs to their origin.
+3. **Fix at the shared root cause**:
+   - Check all sibling callers of the faulty helper before patching so every caller benefits and no caller relying on old error text silently breaks.
+",
+        references: &[],
+    },
+];
+
+#[derive(Debug)]
+struct CompiledSkill {
+    skill: Skill,
+    required_tools: &'static [&'static str],
+}
+
+#[derive(Debug)]
+struct CompiledFile {
+    body: &'static str,
+    required_tools: &'static [&'static str],
+}
+
+#[derive(Debug)]
+struct CompiledDirectory {
+    items: Vec<Resource>,
+    required_tools: &'static [&'static str],
+}
+
+/// Immutable in-memory catalog of SymForge's embedded SEP-2640 skills.
+#[derive(Debug)]
+pub struct EmbeddedSkillCatalog {
+    skills: Vec<CompiledSkill>,
+    files: HashMap<String, CompiledFile>,
+    directories: BTreeMap<String, CompiledDirectory>,
+}
+
+static CATALOG: OnceLock<EmbeddedSkillCatalog> = OnceLock::new();
+
+/// Return the process-wide validated [`EmbeddedSkillCatalog`].
+pub fn embedded_catalog() -> &'static EmbeddedSkillCatalog {
+    CATALOG.get_or_init(EmbeddedSkillCatalog::build)
+}
+
+/// Whether `tool_name` is callable on this process's active surface and allow-list.
+pub fn tool_callable_on_current_surface(tool_name: &str) -> bool {
+    surface_probe::allow_list_refusal(tool_name, None).is_none()
+        && !surface_probe::compact_surface_blocks(
+            surface_probe::surface_profile_from_env(),
+            tool_name,
+        )
+}
+
+fn tools_allowed(required_tools: &[&str]) -> bool {
+    required_tools
+        .iter()
+        .all(|tool| tool_callable_on_current_surface(tool))
+}
+
+/// Whether at least one embedded skill is callable on this process's active surface.
+pub fn any_skill_allowed_on_current_surface() -> bool {
+    embedded_catalog()
+        .skills
+        .iter()
+        .any(|entry| tools_allowed(entry.required_tools))
+}
+
+impl EmbeddedSkillCatalog {
+    fn build() -> Self {
+        let mut skills = Vec::with_capacity(EMBEDDED_SPECS.len());
+        let mut files = HashMap::new();
+        let mut directories = BTreeMap::new();
+
+        for spec in EMBEDDED_SPECS {
+            let root_uri = format!("{SKILL_URI_PREFIX}{}", spec.name);
+            let skill_md_uri = format!("{root_uri}/SKILL.md");
+
+            let mut manifest = Vec::with_capacity(1 + spec.references.len());
+            manifest.push(SkillResource::from_bytes(
+                skill_md_uri.clone(),
+                spec.skill_md.as_bytes(),
+            ));
+            files.insert(
+                skill_md_uri.clone(),
+                CompiledFile {
+                    body: spec.skill_md,
+                    required_tools: spec.required_tools,
+                },
+            );
+
+            let mut root_children = vec![markdown_resource(
+                &skill_md_uri,
+                "SKILL.md",
+                spec.skill_md.len() as u64,
+            )];
+
+            if !spec.references.is_empty() {
+                let refs_dir_uri = format!("{root_uri}/references");
+                root_children.push(
+                    Resource::new(refs_dir_uri.clone(), "references")
+                        .with_mime_type(DIRECTORY_MIME_TYPE),
+                );
+                let mut ref_children = Vec::with_capacity(spec.references.len());
+                for &(file_name, body) in spec.references {
+                    let file_uri = format!("{refs_dir_uri}/{file_name}");
+                    manifest.push(SkillResource::from_bytes(file_uri.clone(), body.as_bytes()));
+                    files.insert(
+                        file_uri.clone(),
+                        CompiledFile {
+                            body,
+                            required_tools: spec.required_tools,
+                        },
+                    );
+                    ref_children.push(markdown_resource(&file_uri, file_name, body.len() as u64));
+                }
+                directories.insert(
+                    refs_dir_uri,
+                    CompiledDirectory {
+                        items: ref_children,
+                        required_tools: spec.required_tools,
+                    },
+                );
+            }
+
+            directories.insert(
+                root_uri,
+                CompiledDirectory {
+                    items: root_children,
+                    required_tools: spec.required_tools,
+                },
+            );
+            skills.push(CompiledSkill {
+                skill: Skill::new(
+                    skill_md_uri,
+                    SkillFrontmatter::new(spec.name, spec.description),
+                    SkillResources::Files(manifest),
+                ),
+                required_tools: spec.required_tools,
+            });
+        }
+
+        skills.sort_by(|a, b| a.skill.uri.cmp(&b.skill.uri));
+        let raw_skills: Vec<Skill> = skills.iter().map(|entry| entry.skill.clone()).collect();
+        validate_skills(&raw_skills).expect("embedded SEP-2640 skills must pass spec validation");
+
+        Self {
+            skills,
+            files,
+            directories,
+        }
+    }
+
+    /// Answer `skills/list` with `Public` cache hints and pagination cursor validation.
+    pub fn list_skills(
+        &self,
+        request: Option<PaginatedRequestParams>,
+    ) -> Result<ListSkillsResult, McpError> {
+        if request.and_then(|params| params.cursor).is_some() {
+            return Err(McpError::invalid_params("unknown pagination cursor", None));
+        }
+        let visible: Vec<Skill> = self
+            .skills
+            .iter()
+            .filter(|entry| tools_allowed(entry.required_tools))
+            .map(|entry| entry.skill.clone())
+            .collect();
+        Ok(ListSkillsResult::with_all_items(visible)
+            .with_ttl_ms(SKILL_CACHE_TTL_MS)
+            .with_cache_scope(CacheScope::Public))
+    }
+
+    /// Answer `skills/get`; returns `-32602` (`invalid_params`) when unknown or gated off.
+    pub fn get_skill(&self, uri: &str) -> Result<GetSkillResult, McpError> {
+        self.skills
+            .iter()
+            .find(|entry| entry.skill.uri == uri && tools_allowed(entry.required_tools))
+            .map(|entry| {
+                GetSkillResult::new(entry.skill.clone())
+                    .with_ttl_ms(SKILL_CACHE_TTL_MS)
+                    .with_cache_scope(CacheScope::Public)
+            })
+            .ok_or_else(|| McpError::invalid_params(format!("unknown skill {uri}"), None))
+    }
+
+    /// Answer `resources/read` for any `skill://` URI, or `None` for non-skill URIs.
+    pub fn read_resource(&self, uri: &str) -> Option<Result<ReadResourceResult, McpError>> {
+        if !uri.starts_with(SKILL_URI_PREFIX) {
+            return None;
+        }
+        Some(
+            self.files
+                .get(uri)
+                .filter(|file| tools_allowed(file.required_tools))
+                .map(|file| {
+                    let contents =
+                        ResourceContents::text(file.body, uri).with_mime_type(MARKDOWN_MIME_TYPE);
+                    ReadResourceResult::new(vec![contents])
+                        .with_ttl_ms(SKILL_CACHE_TTL_MS)
+                        .with_cache_scope(CacheScope::Public)
+                })
+                .ok_or_else(|| {
+                    McpError::resource_not_found(
+                        format!("unknown skill resource: {uri}"),
+                        Some(serde_json::json!({ "uri": uri })),
+                    )
+                }),
+        )
+    }
+
+    /// Answer `resources/directory/read`; returns `-32602` on unknown directory or cursor.
+    pub fn read_resource_directory(
+        &self,
+        request: &ReadResourceDirectoryRequestParams,
+    ) -> Result<ReadResourceDirectoryResult, McpError> {
+        if request.cursor.is_some() {
+            return Err(McpError::invalid_params("unknown pagination cursor", None));
+        }
+        let uri = request.uri.as_str();
+        self.directories
+            .get(uri)
+            .filter(|dir| tools_allowed(dir.required_tools))
+            .map(|dir| {
+                ReadResourceDirectoryResult::with_all_items(dir.items.clone())
+                    .with_ttl_ms(SKILL_CACHE_TTL_MS)
+                    .with_cache_scope(CacheScope::Public)
+            })
+            .ok_or_else(|| McpError::invalid_params(format!("not a directory: {uri}"), None))
+    }
+}
+
+fn markdown_resource(uri: &str, name: &str, size: u64) -> Resource {
+    Resource::new(uri, name)
+        .with_size(size)
+        .with_mime_type(MARKDOWN_MIME_TYPE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_skills_validate_match_manifests_and_use_exact_code_mode_signatures() {
+        let catalog = embedded_catalog();
+        assert_eq!(catalog.skills.len(), 3);
+
+        for compiled in &catalog.skills {
+            let skill = &compiled.skill;
+            let SkillResources::Files(files) = &skill.resources else {
+                panic!("embedded skills use static file manifests");
+            };
+            for entry in files {
+                let file = catalog.files.get(&entry.uri).expect("manifest file exists");
+                entry
+                    .verify(file.body.as_bytes())
+                    .expect("served bytes match SHA-256 digest and size");
+                assert!(
+                    !file.body.contains("file="),
+                    "{} must use symbol_context(path=...), never file=...",
+                    entry.uri
+                );
+                assert!(
+                    !file.body.contains("validate_file_syntax"),
+                    "{} must not instruct Code Mode callers to invoke gated validate_file_syntax",
+                    entry.uri
+                );
+            }
+        }
+
+        assert!(
+            catalog
+                .list_skills(Some(
+                    PaginatedRequestParams::default().with_cursor(Some("stale".to_string()))
+                ))
+                .is_err(),
+            "skills/list must reject unknown pagination cursors"
+        );
+        assert!(
+            catalog
+                .read_resource_directory(
+                    &ReadResourceDirectoryRequestParams::new("skill://symforge-code-mode")
+                        .with_cursor("stale")
+                )
+                .is_err(),
+            "resources/directory/read must reject unknown pagination cursors"
+        );
+        assert!(
+            catalog
+                .read_resource_directory(&ReadResourceDirectoryRequestParams::new(
+                    "skill://symforge-code-mode/SKILL.md"
+                ))
+                .is_err(),
+            "file URI must not be served as a directory"
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_stdio_serves_skills_while_runtime_is_still_starting() {
+        use serde_json::{Value, json};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (front, _sender) =
+            crate::protocol::deferred_stdio::DeferredStdioServer::new(dir.path());
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let server_task = tokio::spawn(async move {
+            let running = rmcp::serve_server(front, server_io).await.unwrap();
+            let _ = running.waiting().await;
+        });
+
+        let (read_half, mut writer) = tokio::io::split(client_io);
+        let mut lines = BufReader::new(read_half).lines();
+
+        async fn rpc(
+            writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+            lines: &mut tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+            id: u64,
+            method: &str,
+            params: Value,
+        ) -> Value {
+            let mut frame = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            })
+            .to_string();
+            frame.push('\n');
+            writer.write_all(frame.as_bytes()).await.unwrap();
+            loop {
+                let line = lines.next_line().await.unwrap().unwrap();
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                if msg.get("id") == Some(&json!(id)) {
+                    return msg["result"].clone();
+                }
+            }
+        }
+
+        let init = rpc(
+            &mut writer,
+            &mut lines,
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "stdio-test", "version": "0.1.0"}
+            }),
+        )
+        .await;
+        assert_eq!(
+            init["capabilities"]["extensions"]["io.modelcontextprotocol/skills"]["directoryRead"],
+            true
+        );
+        writer
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            .await
+            .unwrap();
+
+        let skills = rpc(&mut writer, &mut lines, 2, "skills/list", json!({})).await;
+        assert_eq!(skills["skills"].as_array().unwrap().len(), 3);
+
+        let one = rpc(
+            &mut writer,
+            &mut lines,
+            3,
+            "skills/get",
+            json!({"uri": "skill://symforge-code-mode/SKILL.md"}),
+        )
+        .await;
+        assert_eq!(one["skill"]["frontmatter"]["name"], "symforge-code-mode");
+
+        let dir_listing = rpc(
+            &mut writer,
+            &mut lines,
+            4,
+            "resources/directory/read",
+            json!({"uri": "skill://symforge-code-mode/references"}),
+        )
+        .await;
+        assert_eq!(dir_listing["resources"].as_array().unwrap().len(), 1);
+
+        let content = rpc(
+            &mut writer,
+            &mut lines,
+            5,
+            "resources/read",
+            json!({"uri": "skill://symforge-code-mode/SKILL.md"}),
+        )
+        .await;
+        assert_eq!(content["contents"].as_array().unwrap().len(), 1);
+
+        drop(lines);
+        drop(writer);
+        let _ = server_task.await;
+    }
+}
