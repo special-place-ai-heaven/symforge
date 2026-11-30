@@ -28,6 +28,7 @@ pub use crate::knowledge::secret_dismissals;
 pub(crate) mod secret_remediate;
 pub(crate) mod serve_projects;
 pub mod session;
+pub mod skills;
 pub mod smart_query;
 pub mod surface_probe;
 pub(crate) mod tool_contract;
@@ -305,6 +306,9 @@ pub struct SymForgeServer {
     /// on the one server `/mcp` dispatches through, which routes each call to a
     /// registry entry; the entries themselves carry `None`.
     pub(crate) serve_projects: Option<Arc<serve_projects::ServeProjects>>,
+    /// SEP-2663 (`io.modelcontextprotocol/tasks`) in-memory task store shared
+    /// across every cloned protocol handle (`stdio` and `/mcp` HTTP).
+    pub(crate) task_manager: rmcp::task_manager::TaskManager,
 }
 
 fn default_analytics_db_path(project_state_dir: Option<&ProjectStateDir>) -> PathBuf {
@@ -454,6 +458,7 @@ impl SymForgeServer {
             #[cfg(feature = "server")]
             ledger_writes: Arc::new(LedgerWriteTracker::default()),
             serve_projects: None,
+            task_manager: rmcp::task_manager::TaskManager::new(),
         }
     }
 
@@ -533,6 +538,7 @@ impl SymForgeServer {
             #[cfg(feature = "server")]
             ledger_writes: Arc::new(LedgerWriteTracker::default()),
             serve_projects: None,
+            task_manager: rmcp::task_manager::TaskManager::new(),
         }
     }
 
@@ -2108,17 +2114,20 @@ impl ServerHandler for SymForgeServer {
         // `CARGO_CRATE_NAME`/`CARGO_PKG_VERSION` inside the rmcp crate and would
         // otherwise identify this server as "rmcp"/<rmcp version>. `env!` here
         // expands in the symforge crate, staying in sync with Cargo.toml.
-        let config = ServerConfig::new(
-            ServerCapabilities::builder()
-                .enable_tools()
-                .enable_prompts()
-                .enable_resources()
-                .build(),
-        )
-        .with_server_info(rmcp::model::Implementation::new(
-            "symforge",
-            env!("CARGO_PKG_VERSION"),
-        ));
+        let mut capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_prompts()
+            .enable_resources();
+        if skills::any_skill_allowed_on_current_surface() {
+            capabilities = capabilities.enable_skills_with_directory_read();
+        }
+        if self.serve_projects.is_none() && skills::tool_callable_on_current_surface("index_folder")
+        {
+            capabilities = capabilities.enable_tasks();
+        }
+        let config = ServerConfig::new(capabilities.build()).with_server_info(
+            rmcp::model::Implementation::new("symforge", env!("CARGO_PKG_VERSION")),
+        );
         // SF-ADOPT-04: same env-driven profile `list_tools` serves, so the
         // instructions only name tools this connection can call (#874: with a
         // tool allow-list set, a generated line names exactly those tools).
@@ -2189,6 +2198,65 @@ impl ServerHandler for SymForgeServer {
             .with_cache_scope(rmcp::model::CacheScope::Public)))
     }
 
+    fn list_skills(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<rmcp::model::ListSkillsResult, rmcp::ErrorData>> + Send + '_
+    {
+        std::future::ready(skills::embedded_catalog().list_skills(request))
+    }
+
+    fn get_skill(
+        &self,
+        request: rmcp::model::GetSkillRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<rmcp::model::GetSkillResult, rmcp::ErrorData>> + Send + '_
+    {
+        std::future::ready(skills::embedded_catalog().get_skill(&request.uri))
+    }
+
+    fn read_resource_directory(
+        &self,
+        request: rmcp::model::ReadResourceDirectoryRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<rmcp::model::ReadResourceDirectoryResult, rmcp::ErrorData>>
+    + Send
+    + '_ {
+        std::future::ready(skills::embedded_catalog().read_resource_directory(&request))
+    }
+
+    fn get_task(
+        &self,
+        request: rmcp::model::GetTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<rmcp::model::GetTaskResult, rmcp::ErrorData>> + Send + '_ {
+        std::future::ready(
+            self.task_manager
+                .get_task(&request.task_id)
+                .map(rmcp::model::GetTaskResult::new),
+        )
+    }
+
+    fn update_task(
+        &self,
+        request: rmcp::model::UpdateTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<(), rmcp::ErrorData>> + Send + '_ {
+        std::future::ready(
+            self.task_manager
+                .update_task(&request.task_id, request.input_responses),
+        )
+    }
+
+    fn cancel_task(
+        &self,
+        request: rmcp::model::CancelTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<(), rmcp::ErrorData>> + Send + '_ {
+        std::future::ready(self.task_manager.cancel_task(&request.task_id))
+    }
+
     fn read_resource(
         &self,
         request: ReadResourceRequestParams,
@@ -2207,6 +2275,9 @@ impl ServerHandler for SymForgeServer {
         // scope `tools/call` uses (an inner daemon-proxied handler may
         // overwrite the seeded local evidence with its receipt).
         async move {
+            if let Some(skill_read) = skills::embedded_catalog().read_resource(&uri) {
+                return skill_read.map(rmcp::model::ReadResourceResponse::Complete);
+            }
             // #875: a multi-repository serve routes the read by its `project` query.
             // The reply keeps the URI the client asked for, `?project=` included, so
             // two repositories' contents never share one URI.
@@ -2259,6 +2330,61 @@ impl ServerHandler for SymForgeServer {
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
         surface_probe::enforce_compact_surface(request.name.as_ref())?;
+        // SEP-2663 (`io.modelcontextprotocol/tasks`): only hand off `index_folder`
+        // as an asynchronous task when the client explicitly declared task support
+        // and no multi-repo front refusal applies. Fast read/edit tools remain
+        // synchronous so callers never pay extra polling turns.
+        let client_supports_tasks = context
+            .client_capabilities()
+            .is_some_and(|caps| caps.supports_tasks());
+        if client_supports_tasks
+            && self.serve_projects.is_none()
+            && request.name.as_ref() == "index_folder"
+        {
+            let mut precheck_args = request.arguments.clone();
+            if let Err(mut refusal) =
+                self.refuse_invalid_arguments(request.name.as_ref(), &mut precheck_args)
+            {
+                let evidence = self
+                    .initial_project_evidence_for_call(request.arguments.as_ref())
+                    .await;
+                result_status::with_project_evidence_scope(evidence, async {
+                    result_status::attach_project_evidence_meta(&mut refusal.meta);
+                })
+                .await;
+                return Ok(rmcp::model::CallToolResponse::Complete(refusal));
+            }
+            let server = self.clone();
+            let version = context.protocol_version();
+            let task = self.task_manager.spawn(
+                rmcp::task_manager::TaskOptions::new()
+                    .with_status_message("Indexing workspace folder"),
+                move |task_ctx| {
+                    Box::pin(async move {
+                        if task_ctx.is_cancel_requested() {
+                            return Err(rmcp::task_manager::TaskExit::Cancelled);
+                        }
+                        let mut response = server
+                            .dispatch_gated_tool_call(request, context)
+                            .await
+                            .map_err(rmcp::task_manager::TaskExit::Error)?;
+                        attach_structured_output("index_folder", version.as_ref(), &mut response);
+                        match response {
+                            rmcp::model::CallToolResponse::Complete(result) => Ok(result),
+                            _ => Err(rmcp::task_manager::TaskExit::Error(
+                                rmcp::ErrorData::internal_error(
+                                    "unexpected non-complete inner index_folder response",
+                                    None,
+                                ),
+                            )),
+                        }
+                    })
+                },
+            );
+            return Ok(rmcp::model::CallToolResponse::Task(
+                rmcp::model::CreateTaskResult::new(task),
+            ));
+        }
         let tool = request.name.clone();
         let version = context.protocol_version();
         // #875: a `symforge serve` with operator-fixed repositories routes the

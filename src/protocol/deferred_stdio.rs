@@ -386,6 +386,60 @@ impl ServerHandler for DeferredStdioServer {
         self.shell.list_prompts(request, context).await
     }
 
+    async fn list_skills(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ListSkillsResult, ErrorData> {
+        self.shell.list_skills(request, context).await
+    }
+
+    async fn get_skill(
+        &self,
+        request: rmcp::model::GetSkillRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::GetSkillResult, ErrorData> {
+        self.shell.get_skill(request, context).await
+    }
+
+    async fn read_resource_directory(
+        &self,
+        request: rmcp::model::ReadResourceDirectoryRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ReadResourceDirectoryResult, ErrorData> {
+        self.shell.read_resource_directory(request, context).await
+    }
+
+    async fn get_task(
+        &self,
+        request: rmcp::model::GetTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::GetTaskResult, ErrorData> {
+        self.ready_server().await?.get_task(request, context).await
+    }
+
+    async fn update_task(
+        &self,
+        request: rmcp::model::UpdateTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.ready_server()
+            .await?
+            .update_task(request, context)
+            .await
+    }
+
+    async fn cancel_task(
+        &self,
+        request: rmcp::model::CancelTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.ready_server()
+            .await?
+            .cancel_task(request, context)
+            .await
+    }
+
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
@@ -405,6 +459,9 @@ impl ServerHandler for DeferredStdioServer {
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
+        if request.uri.starts_with(super::skills::SKILL_URI_PREFIX) {
+            return self.shell.read_resource(request, context).await;
+        }
         self.ready_server()
             .await?
             .read_resource(request, context)
@@ -1249,9 +1306,13 @@ mod tests {
     }
 
     /// No revision is offered a capability this server cannot honour: no
-    /// logging, no resource subscriptions, no list-changed notifications.
+    /// logging, no resource subscriptions, no list-changed notifications, and
+    /// only the exact SEP-2640 skills + SEP-2663 tasks extensions on `full`.
     #[tokio::test]
     async fn every_revision_is_offered_exactly_tools_prompts_and_resources() {
+        use crate::protocol::surface_probe::SurfaceEnvVarGuard;
+        let _tools = SurfaceEnvVarGuard::set("SYMFORGE_TOOLS", None);
+        let _surface = SurfaceEnvVarGuard::set("SYMFORGE_SURFACE", Some("full"));
         for revision in REVISIONS {
             let (front, _startup) = DeferredStdioServer::new(Path::new("/work/repo"));
             let mut client = connect(front);
@@ -1263,7 +1324,26 @@ mod tests {
                 .map(String::as_str)
                 .collect();
             keys.sort_unstable();
-            assert_eq!(keys, ["prompts", "resources", "tools"], "{revision}");
+            assert_eq!(
+                keys,
+                ["extensions", "prompts", "resources", "tools"],
+                "{revision}"
+            );
+            let mut ext_keys: Vec<&str> = capabilities["extensions"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{revision}: {capabilities}"))
+                .keys()
+                .map(String::as_str)
+                .collect();
+            ext_keys.sort_unstable();
+            assert_eq!(
+                ext_keys,
+                [
+                    "io.modelcontextprotocol/skills",
+                    "io.modelcontextprotocol/tasks"
+                ],
+                "{revision}"
+            );
             for (area, flag) in [
                 ("tools", "listChanged"),
                 ("prompts", "listChanged"),
