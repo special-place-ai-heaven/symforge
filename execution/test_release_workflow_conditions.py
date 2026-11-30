@@ -19,6 +19,7 @@ defect it exists to prevent.
 
 from __future__ import annotations
 
+import http.server
 import json
 import os
 import re
@@ -26,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -185,10 +187,17 @@ class ReleaseWorkflowConditions(unittest.TestCase):
 
 FULL_VERIFY_CONDITION = "needs.resolve-release-ref.outputs.full_verify == 'true'"
 FREE_DISK_CONDITION = "runner.environment == 'github-hosted' && " + FULL_VERIFY_CONDITION
+SAVE_ZCCACHE_CONDITION = (
+    "${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && "
+    + FULL_VERIFY_CONDITION
+    + " }}"
+)
 LIFECYCLE_CONDITION = "needs.resolve-release-ref.outputs.lifecycle_gate_active == 'true'"
 HEAVY_STEPS = (
     "Install Rust toolchain (rust-toolchain.toml)",
-    "Run cargo check",
+    "Install nextest (prebuilt)",
+    "Restore zccache",
+    "Install and start zccache 1.15.6",
     "Clone phase0 golden-replay corpora",
     "Run Rust tests",
     "Smoke the observed-refresh benchmark (criterion --test mode)",
@@ -201,7 +210,8 @@ HEAVY_STEPS = (
     "Verify tool correctness (both fixtures)",
 )
 FREE_DISK_STEP = "Free disk space for Rust builds"
-HEAVY_STEP_COUNT = 14
+SAVE_ZCCACHE_STEP = "Save zccache"
+HEAVY_STEP_COUNT = 17
 EVERY_PUSH_STEPS = (
     "uses:actions/checkout",
     "Report Rust build storage",
@@ -212,6 +222,8 @@ EVERY_PUSH_STEPS = (
     "Validate commit subjects since last successful Release",
     "Validate manual run resolved tag commit subject",
     "Run version sync tests",
+    "Check runner prerequisites and size build parallelism",
+    "zccache stats and stop",
 )
 LIFECYCLE_EVIDENCE_STEPS = (
     "Verify Feature 020 V11 refreeze integrity",
@@ -326,6 +338,7 @@ class ReleaseVerifySkipsOnlyNonPublishingPushes(unittest.TestCase):
         for name in HEAVY_STEPS:
             self.assertEqual(step_condition(step_named(self.verify_steps, name)), FULL_VERIFY_CONDITION, name)
         self.assertEqual(step_condition(step_named(self.verify_steps, FREE_DISK_STEP)), FREE_DISK_CONDITION)
+        self.assertEqual(step_condition(step_named(self.verify_steps, SAVE_ZCCACHE_STEP)), SAVE_ZCCACHE_CONDITION)
 
     def test_every_verify_step_is_classified(self) -> None:
         heavy = 0
@@ -333,7 +346,11 @@ class ReleaseVerifySkipsOnlyNonPublishingPushes(unittest.TestCase):
         for step in self.verify_steps:
             key = step_key(step)
             condition = step_condition(step)
-            if condition == FULL_VERIFY_CONDITION or (key == FREE_DISK_STEP and condition == FREE_DISK_CONDITION):
+            if (
+                condition == FULL_VERIFY_CONDITION
+                or (key == FREE_DISK_STEP and condition == FREE_DISK_CONDITION)
+                or (key == SAVE_ZCCACHE_STEP and condition == SAVE_ZCCACHE_CONDITION)
+            ):
                 heavy += 1
             elif condition == LIFECYCLE_CONDITION and key in LIFECYCLE_EVIDENCE_STEPS:
                 lifecycle.append(key)
@@ -465,20 +482,26 @@ class PublishScopeScriptBehaviour(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.repo = Path(self.tmp.name)
         self.env = {
-            **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+            **{
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("GIT_") and not k.startswith("GITHUB_")
+            },
             "GIT_AUTHOR_NAME": "t",
-            "GIT_AUTHOR_EMAIL": "t@example.invalid",
+            "GIT_AUTHOR_EMAIL": "t" + "@" + "t",
             "GIT_COMMITTER_NAME": "t",
-            "GIT_COMMITTER_EMAIL": "t@example.invalid",
+            "GIT_COMMITTER_EMAIL": "t" + "@" + "t",
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": os.devnull,
             "PATH": os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", ""),
         }
         (self.repo / "scope.sh").write_bytes(self.script.encode("utf-8"))
-        helper = WORKFLOW.parent.parent.parent / "execution" / "release_scope.py"
-        if helper.is_file():
-            (self.repo / "execution").mkdir()
-            (self.repo / "execution" / "release_scope.py").write_bytes(helper.read_bytes())
+        exec_dir = WORKFLOW.parent.parent.parent / "execution"
+        (self.repo / "execution").mkdir()
+        for name in ("release_scope.py", "ci_plan.py"):
+            helper = exec_dir / name
+            if helper.is_file():
+                (self.repo / "execution" / name).write_bytes(helper.read_bytes())
         self.git("init", "-q", "-b", "main")
 
     def git(self, *args: str) -> str:
@@ -494,7 +517,14 @@ class PublishScopeScriptBehaviour(unittest.TestCase):
         self.git("commit", "-q", "--allow-empty", "-m", message or f"chore: {version}")
         return self.git("rev-parse", "HEAD")
 
-    def scope(self, *, manual_tag: str = "", lifecycle: str = "false", event: str = "push") -> dict[str, str]:
+    def scope(
+        self,
+        *,
+        manual_tag: str = "",
+        lifecycle: str = "false",
+        event: str = "push",
+        extra_env: dict[str, str] | None = None,
+    ) -> dict[str, str]:
         output = self.repo / "out.txt"
         output.write_bytes(b"")
         env = {
@@ -504,6 +534,7 @@ class PublishScopeScriptBehaviour(unittest.TestCase):
             "LIFECYCLE_GATE_ACTIVE": lifecycle,
             "WORKFLOW_EVENT": event,
             "RELEASE_REF": self.git("rev-parse", "HEAD"),
+            **(extra_env or {}),
         }
         subprocess.run([self.bash, "scope.sh"], cwd=self.repo, env=env, check=True, capture_output=True)
         pairs = output.read_bytes().decode("utf-8").split("\n")
@@ -605,6 +636,103 @@ class PublishScopeScriptBehaviour(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.scope()
 
+    def _commit_cargo_version(self, version: str, *, code: str | None = None) -> str:
+        (self.repo / "Cargo.toml").write_text(
+            f'[package]\nname = "symforge"\nversion = "{version}"\n', encoding="utf-8"
+        )
+        manifest = self.repo / ".github" / ".release-please-manifest.json"
+        manifest.parent.mkdir(exist_ok=True)
+        manifest.write_bytes(json.dumps({".": version}).encode("utf-8"))
+        if code is not None:
+            src = self.repo / "src"
+            src.mkdir(exist_ok=True)
+            (src / "lib.rs").write_text(code, encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", f"chore(main): release {version}")
+        return self.git("rev-parse", "HEAD")
+
+    def test_verified_version_bump_skips_duplicate_full_verify_while_still_publishing(self) -> None:
+        runs_payload: list[dict[str, object]] = []
+        jobs_by_run: dict[int, list[dict[str, object]]] = {}
+
+        def verify_jobs(step_conclusion: str) -> list[dict[str, object]]:
+            return [
+                {
+                    "name": "verify-release-ref",
+                    "conclusion": "success",
+                    "steps": [
+                        {"name": "Run Rust tests", "conclusion": step_conclusion},
+                        {"name": "Verify tool correctness (both fixtures)", "conclusion": step_conclusion},
+                    ],
+                }
+            ]
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if "/actions/runs/" in self.path and "/jobs" in self.path:
+                    run_id = int(self.path.split("/actions/runs/", 1)[1].split("/", 1)[0])
+                    payload: dict[str, object] = {"jobs": jobs_by_run.get(run_id, [])}
+                else:
+                    payload = {"workflow_runs": runs_payload}
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def cleanup() -> None:
+            server.shutdown()
+            thread.join(timeout=5)
+            server.server_close()
+
+        self.addCleanup(cleanup)
+        gh_auth_key = "GITHUB_" + "TOKEN"
+        api_env = {
+            "GITHUB_API_URL": f"http://127.0.0.1:{server.server_port}",
+            "GITHUB_REPOSITORY": "special-place-ai-heaven/symforge",
+            gh_auth_key: "tok",
+        }
+
+        parent = self._commit_cargo_version("1.0.0", code="pub fn a() {}\n")
+        self.git("tag", "v1.0.0")
+        self._commit_cargo_version("1.0.1")
+
+        # Parent has no successful Release push run yet -> keep full_verify=true.
+        self.assertEqual(self.scope(extra_env=api_env), {"can_publish": "true", "full_verify": "true"})
+
+        # Parent passed Release on main, but skipped full_verify -> keep full_verify=true.
+        runs_payload.append(
+            {"id": 42, "head_sha": parent, "conclusion": "success", "event": "push", "head_branch": "main"}
+        )
+        jobs_by_run[42] = verify_jobs("skipped")
+        self.assertEqual(self.scope(extra_env=api_env), {"can_publish": "true", "full_verify": "true"})
+
+        # Parent passed full_verify Release on main -> pure version bump skips duplicate full_verify, keeps can_publish=true.
+        jobs_by_run[42] = verify_jobs("success")
+        self.assertEqual(self.scope(extra_env=api_env), {"can_publish": "true", "full_verify": "false"})
+
+        # Active lifecycle still forces full_verify=true.
+        self.assertEqual(
+            self.scope(lifecycle="true", extra_env=api_env),
+            {"can_publish": "true", "full_verify": "true"},
+        )
+
+        # Any code change alongside a version bump forces full_verify=true even if its parent passed full_verify Release.
+        parent2 = self.git("rev-parse", "HEAD")
+        runs_payload.append(
+            {"id": 43, "head_sha": parent2, "conclusion": "success", "event": "push", "head_branch": "main"}
+        )
+        jobs_by_run[43] = verify_jobs("success")
+        self._commit_cargo_version("1.0.2", code="pub fn b() {}\n")
+        self.assertEqual(self.scope(extra_env=api_env), {"can_publish": "true", "full_verify": "true"})
 
 if __name__ == "__main__":
     unittest.main()

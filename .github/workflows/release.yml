@@ -13,11 +13,12 @@ on:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  CARGO_BUILD_JOBS: "2"
   # Reduce disposable Rust artifacts; assertions and release settings stay unchanged.
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
+  # One nextest version for verify-release-ref.
+  NEXTEST_VERSION: "0.9.151"
 
 concurrency:
   group: release-${{ github.repository }}
@@ -30,7 +31,11 @@ jobs:
   resolve-release-ref:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
     outputs:
+      linux: ${{ steps.plan.outputs.linux }}
       release_ref: ${{ steps.resolve.outputs.release_ref }}
       tag_name: ${{ steps.resolve.outputs.tag_name }}
       lifecycle_gate_active: ${{ steps.lifecycle-requirements.outputs.active }}
@@ -46,6 +51,20 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
+
+      - name: Choose runners
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_OWNER: ${{ github.repository_owner }}
+          ACTOR: ${{ github.actor }}
+          REF_NAME: ${{ github.ref_name }}
+          BEFORE_SHA: ''
+          CI_RUNNERS: ${{ vars.CI_RUNNERS }}
+          RUNNER_STATUS_TOKEN: ${{ secrets.CI_RUNNER_STATUS_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 execution/ci_plan.py
 
       - id: lifecycle-requirements
         name: Validate committed Feature 020 lifecycle release requirements
@@ -241,6 +260,10 @@ jobs:
         name: Decide whether this run can publish
         shell: bash
         env:
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_TOKEN: ${{ github.token }}
           LIFECYCLE_GATE_ACTIVE: ${{ steps.lifecycle-requirements.outputs.active }}
           MANUAL_TAG: ${{ inputs.tag }}
           RELEASE_REF: ${{ steps.resolve.outputs.release_ref }}
@@ -264,14 +287,18 @@ jobs:
             if python -I execution/release_scope.py --base "$TAG_COMMIT" --head "$RELEASE_REF"; then
               FULL_VERIFY=false
             fi
+          elif [[ "$CAN_PUBLISH" == "true" && "$LIFECYCLE_GATE_ACTIVE" == "false" && "$WORKFLOW_EVENT" == "push" && -z "$MANUAL_TAG" ]]; then
+            if python -I execution/release_scope.py --verified-version-bump --head "$RELEASE_REF"; then
+              FULL_VERIFY=false
+            fi
           fi
           echo "can_publish=$CAN_PUBLISH" >> "$GITHUB_OUTPUT"
           echo "full_verify=$FULL_VERIFY" >> "$GITHUB_OUTPUT"
 
   verify-release-ref:
     needs: resolve-release-ref
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
+    runs-on: ${{ fromJSON(needs.resolve-release-ref.outputs.linux) }}
+    timeout-minutes: 45
     # `gh run list` (last successful Release run) needs actions: read.
     permissions:
       actions: read
@@ -287,6 +314,11 @@ jobs:
         run: |
           df -B1 "$GITHUB_WORKSPACE"
           df -i "$GITHUB_WORKSPACE"
+
+      - name: Check runner prerequisites and size build parallelism
+        run: |
+          jobs="$(bash execution/ci_prepare.sh git curl tar jq sha256sum cc make cmake python3)"
+          echo "CARGO_BUILD_JOBS=$jobs" >> "$GITHUB_ENV"
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -362,9 +394,30 @@ jobs:
         if: needs.resolve-release-ref.outputs.full_verify == 'true'
         run: bash execution/ensure_rustup.sh
 
-      - name: Run cargo check
+      - name: Install nextest (prebuilt)
         if: needs.resolve-release-ref.outputs.full_verify == 'true'
-        run: cargo check
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: nextest@${{ env.NEXTEST_VERSION }}
+
+      - name: Restore zccache
+        if: needs.resolve-release-ref.outputs.full_verify == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/zccache
+            !${{ runner.temp }}/zccache/**/*.sock
+            !${{ runner.temp }}/zccache/**/*.lock
+            !${{ runner.temp }}/zccache/**/logs
+          key: zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            zccache-1.15.6-${{ runner.os }}-${{ github.job }}-
+            zccache-1.15.6-${{ runner.os }}-test-build-
+
+      - name: Install and start zccache 1.15.6
+        if: needs.resolve-release-ref.outputs.full_verify == 'true'
+        run: bash execution/zccache_start.sh
 
       - name: Clone phase0 golden-replay corpora
         if: needs.resolve-release-ref.outputs.full_verify == 'true'
@@ -372,11 +425,9 @@ jobs:
 
       - name: Run Rust tests
         if: needs.resolve-release-ref.outputs.full_verify == 'true'
-        # `--lib --bins --tests`, not `--all-targets`: the trailing libtest
-        # flag is forwarded to EVERY selected binary, and the criterion
-        # bench target (harness = false, T068) rejects `--test-threads`.
-        # The bench's own smoke gate runs it in criterion's --test mode.
-        run: cargo test --lib --bins --tests -- --test-threads=1
+        env:
+          SYMFORGE_HOME: ${{ runner.temp }}/symforge-test-home
+        run: cargo nextest run --lib --bins --tests --no-fail-fast
 
       - name: Smoke the observed-refresh benchmark (criterion --test mode)
         if: needs.resolve-release-ref.outputs.full_verify == 'true'
@@ -402,12 +453,12 @@ jobs:
         if: needs.resolve-release-ref.outputs.full_verify == 'true'
         run: |
           set -euo pipefail
-          cargo test --no-default-features --features embed,__test-internals --test embed_parity --test embed_replay_v1 -- --test-threads=1 2>&1 | tee /tmp/embed-parity-replay.log
-          if grep -E 'running 0 tests' /tmp/embed-parity-replay.log; then
+          cargo test --no-default-features --features embed,__test-internals --test embed_parity --test embed_replay_v1 -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/embed-parity-replay.log"
+          if grep -E 'running 0 tests' "$RUNNER_TEMP/embed-parity-replay.log"; then
             echo 'embed_parity or embed_replay_v1 executed zero tests' >&2
             exit 1
           fi
-          matches=$(grep -cE 'test result: ok\. [1-9][0-9]* passed' /tmp/embed-parity-replay.log || true)
+          matches=$(grep -cE 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/embed-parity-replay.log" || true)
           test "$matches" -ge 2
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -531,6 +582,23 @@ jobs:
           path: target/ci/lifecycle-v11/
           if-no-files-found: error
           retention-days: 1
+
+      - name: zccache stats and stop
+        if: ${{ always() }}
+        run: |
+          command -v zccache >/dev/null 2>&1 && zccache status || true
+          command -v zccache >/dev/null 2>&1 && zccache stop || true
+
+      - name: Save zccache
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.resolve-release-ref.outputs.full_verify == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/zccache
+            !${{ runner.temp }}/zccache/**/*.sock
+            !${{ runner.temp }}/zccache/**/*.lock
+            !${{ runner.temp }}/zccache/**/logs
+          key: zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
 
   feature-020-v11-gate:
     needs:
@@ -2391,32 +2459,49 @@ jobs:
 
   build:
     needs:
+      - resolve-release-ref
       - prepare-release
       - gate-release-ref
-    if: ${{ !cancelled() && needs.gate-release-ref.result == 'success' && needs.prepare-release.result == 'success' && needs.prepare-release.outputs.release_created == 'true' }}
+    if: ${{ !cancelled() && needs.resolve-release-ref.result == 'success' && needs.gate-release-ref.result == 'success' && needs.prepare-release.result == 'success' && needs.prepare-release.outputs.release_created == 'true' }}
     strategy:
       matrix:
         include:
-          - runner: ubuntu-latest
+          - os: linux
             target: x86_64-unknown-linux-gnu
             artifact: symforge-linux-x64
             binary: target/x86_64-unknown-linux-gnu/release/symforge
             builder: cargo
-          - runner: windows-latest
+          - os: windows
             target: x86_64-pc-windows-msvc
             artifact: symforge-windows-x64.exe
             binary: target/x86_64-pc-windows-msvc/release/symforge.exe
             builder: cargo
 
-    # Linux uses GitHub-hosted ubuntu-latest; Windows uses windows-latest.
+    # Linux uses the planned self-hosted/hosted runner; Windows uses windows-latest.
     # macOS is not built.
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ fromJSON(matrix.os == 'linux' && needs.resolve-release-ref.outputs.linux || '"windows-latest"') }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.gate-release-ref.outputs.release_ref }}
           persist-credentials: false
+
+      - name: Check runner prerequisites and size build parallelism (Linux)
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          jobs="$(bash execution/ci_prepare.sh git curl tar sha256sum cc make cmake python3)"
+          echo "CARGO_BUILD_JOBS=$jobs" >> "$GITHUB_ENV"
+
+      - name: Size build parallelism (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $cpus = [Environment]::ProcessorCount
+          @(
+            "CARGO_BUILD_JOBS=$([Math]::Min($cpus, 8))"
+          ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -2430,6 +2515,27 @@ jobs:
       - name: Install Rust toolchain (rust-toolchain.toml)
         shell: bash
         run: bash execution/ensure_rustup.sh target add ${{ matrix.target }}
+
+      - name: Restore zccache
+        if: matrix.os == 'linux'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/zccache
+            !${{ runner.temp }}/zccache/**/*.sock
+            !${{ runner.temp }}/zccache/**/*.lock
+            !${{ runner.temp }}/zccache/**/logs
+          key: zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            zccache-1.15.6-${{ runner.os }}-${{ github.job }}-
+            zccache-1.15.6-${{ runner.os }}-verify-release-ref-
+            zccache-1.15.6-${{ runner.os }}-release-build-
+
+      - name: Install and start zccache 1.15.6
+        if: matrix.os == 'linux'
+        shell: bash
+        run: bash execution/zccache_start.sh
 
       - name: Build release binary
         shell: bash
@@ -2445,6 +2551,24 @@ jobs:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}
           if-no-files-found: error
+
+      - name: zccache stats and stop
+        if: ${{ always() && matrix.os == 'linux' }}
+        shell: bash
+        run: |
+          command -v zccache >/dev/null 2>&1 && zccache status || true
+          command -v zccache >/dev/null 2>&1 && zccache stop || true
+
+      - name: Save zccache
+        if: ${{ !cancelled() && matrix.os == 'linux' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/zccache
+            !${{ runner.temp }}/zccache/**/*.sock
+            !${{ runner.temp }}/zccache/**/*.lock
+            !${{ runner.temp }}/zccache/**/logs
+          key: zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
 
   build-npm-package:
     needs:
@@ -2593,13 +2717,14 @@ jobs:
 
   cargo-publish:
     needs:
+      - resolve-release-ref
       - prepare-release
       - gate-release-ref
       - build
       - build-npm-package
       - upload-release-assets
-    if: ${{ !cancelled() && needs.gate-release-ref.result == 'success' && needs.prepare-release.result == 'success' && needs.build.result == 'success' && needs.build-npm-package.result == 'success' && needs.upload-release-assets.result == 'success' && needs.prepare-release.outputs.release_created == 'true' }}
-    runs-on: ubuntu-latest
+    if: ${{ !cancelled() && needs.resolve-release-ref.result == 'success' && needs.gate-release-ref.result == 'success' && needs.prepare-release.result == 'success' && needs.build.result == 'success' && needs.build-npm-package.result == 'success' && needs.upload-release-assets.result == 'success' && needs.prepare-release.outputs.release_created == 'true' }}
+    runs-on: ${{ fromJSON(needs.resolve-release-ref.outputs.linux) }}
     timeout-minutes: 20
     environment: cargo-publish
     steps:
@@ -2607,6 +2732,11 @@ jobs:
         with:
           ref: ${{ needs.gate-release-ref.outputs.release_ref }}
           persist-credentials: false
+
+      - name: Check runner prerequisites and size build parallelism
+        run: |
+          jobs="$(bash execution/ci_prepare.sh git curl tar sha256sum cc make cmake python3)"
+          echo "CARGO_BUILD_JOBS=$jobs" >> "$GITHUB_ENV"
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -2617,6 +2747,24 @@ jobs:
       - name: Install Rust toolchain (rust-toolchain.toml)
         run: bash execution/ensure_rustup.sh
 
+      - name: Restore zccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/zccache
+            !${{ runner.temp }}/zccache/**/*.sock
+            !${{ runner.temp }}/zccache/**/*.lock
+            !${{ runner.temp }}/zccache/**/logs
+          key: zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            zccache-1.15.6-${{ runner.os }}-build-
+            zccache-1.15.6-${{ runner.os }}-verify-release-ref-
+            zccache-1.15.6-${{ runner.os }}-release-build-
+
+      - name: Install and start zccache 1.15.6
+        run: bash execution/zccache_start.sh
+
       - name: Publish to crates.io
         run: >
           python execution/release_ops.py publish-cargo
@@ -2624,6 +2772,12 @@ jobs:
           --version "${{ needs.prepare-release.outputs.version }}"
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+      - name: zccache stats and stop
+        if: ${{ always() }}
+        run: |
+          command -v zccache >/dev/null 2>&1 && zccache status || true
+          command -v zccache >/dev/null 2>&1 && zccache stop || true
 
   npm-publish:
     needs:
