@@ -1878,7 +1878,9 @@ fn full_source_set_matches_reviewed_darkness_baseline() {
 // three in, none a doctest lane; census still 91/53/2.
 const WORKFLOW_FINGERPRINTS: &[(&str, &str)] = &[
     ("ci.yml", "8183f93cd4f3e020:47016"),
-    ("release.yml", "78734eda719ef051:118468"),
+    // Refreshed 2026-11-30 for release.yml runner-plan, ci_prepare, zccache 1.15.6,
+    // nextest, and verified release-please version-bump skip; census 100/50/2, no doctests.
+    ("release.yml", "8dfb504d74dd681f:125714"),
 ];
 
 /// The repo's cargo config, verbatim. Pinned rather than parsed: an
@@ -1944,15 +1946,14 @@ const CARGO_LINES: &[(&str, usize)] = &[
         "# types. `cargo tree -d` cannot distinguish this (it lists any",
         1,
     ),
-    ("- name: Run cargo check", 1),
-    ("CARGO_BUILD_JOBS: \"2\"", 1),
-    // ci.yml sizes build parallelism per job from the runner's CPUs and
-    // memory (execution/ci_prepare.sh prints a number), and on Windows keeps
-    // the toolchain home and build output inside the runner work directory.
+    // ci.yml and release.yml size build parallelism per job from the runner's
+    // CPUs and memory (execution/ci_prepare.sh prints a number; 9 Linux jobs in
+    // ci.yml + 3 in release.yml = 12), and on Windows keep parallelism capped
+    // at 8 (ci.yml windows-native + release.yml build = 2).
     // Environment assignments: none starts a process or names a doctest lane.
-    ("echo \"CARGO_BUILD_JOBS=$jobs\" >> \"$GITHUB_ENV\"", 9),
-    // PowerShell string items the Windows job appends to GITHUB_ENV.
-    (r#""CARGO_BUILD_JOBS=$([Math]::Min($cpus, 8))""#, 1),
+    ("echo \"CARGO_BUILD_JOBS=$jobs\" >> \"$GITHUB_ENV\"", 12),
+    // PowerShell string items the Windows jobs append to GITHUB_ENV.
+    (r#""CARGO_BUILD_JOBS=$([Math]::Min($cpus, 8))""#, 2),
     (r#""CARGO_HOME=$root\cargo-home""#, 1),
     (r#""CARGO_TARGET_DIR=$root\target""#, 1),
     // A path to the machine's rustup binary and a download URL for the
@@ -1983,17 +1984,19 @@ const CARGO_LINES: &[(&str, usize)] = &[
     ("builder: cargo", 2),
     ("cargo-publish:", 1),
     ("environment: cargo-publish", 1),
-    // zccache cache keys and restore-key prefixes (#831), one restore and one
-    // save per caching job, scoped by `github.job`. They name `Cargo.lock`
-    // only as a `hashFiles` input to an actions/cache key; a cache key starts
-    // no process and cannot select a doctest lane.
+    // zccache cache keys and restore-key prefixes (#831): 9 restore+save jobs
+    // across ci.yml (7) and release.yml (verify-release-ref, build) plus
+    // cargo-publish's restore-only step (19 exact keys, 10 lockfile-scoped
+    // restore-keys). They name `Cargo.lock` only as a `hashFiles` input to an
+    // actions/cache key; a cache key starts no process and cannot select a
+    // doctest lane.
     (
         "key: zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}",
-        14,
+        19,
     ),
     (
         "zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-",
-        7,
+        10,
     ),
     // Commands that invoke no test harness at all.
     ("[\"cargo\", \"metadata\", \"--format-version\", \"1\"],", 1),
@@ -2008,7 +2011,6 @@ const CARGO_LINES: &[(&str, usize)] = &[
         1,
     ),
     ("run: cargo build --release", 2),
-    ("run: cargo check", 1),
     (
         "run: cargo check --manifest-path tests/fixtures/embed-refresh-v1-consumer/Cargo.toml --target-dir target",
         1,
@@ -2027,18 +2029,18 @@ const CARGO_LINES: &[(&str, usize)] = &[
         1,
     ),
     ("run: cargo fmt --check", 2),
-    // The nine test gates, seven distinct — two run in both workflows.
+    // The test gates across ci.yml and release.yml.
     // Each carries a doctest-excluding target selector before its bare
-    // `--`, which is why the doctest lane stays shut; drop one and the
-    // line no longer matches this pin, and drop one COPY and its count
-    // no longer matches either.
-    // C7: the suite selects `--lib --bins --tests` — explicit target
-    // selection SUPPRESSES the doctest lane (doctests build only under
-    // `--doc` or a bare no-selection `cargo test`), and the criterion
-    // bench target rejects libtest's `--test-threads`.
+    // `--` (or uses nextest, which never builds doctests), keeping the doctest
+    // lane shut; drop one and the line no longer matches this pin, and drop one
+    // COPY and its count no longer matches either.
+    // C7: ci.yml's scheduled serial-suite selects `--lib --bins --tests` —
+    // explicit target selection SUPPRESSES the doctest lane (doctests build
+    // only under `--doc` or a bare no-selection `cargo test`), and the
+    // criterion bench target rejects libtest's `--test-threads`.
     (
         "run: cargo test --lib --bins --tests -- --test-threads=1",
-        2,
+        1,
     ),
     // C7: `cargo bench` never builds doctests; criterion's `--test` mode
     // runs one pass per campaign as the bench smoke gate.
@@ -2074,9 +2076,10 @@ const CARGO_LINES: &[(&str, usize)] = &[
         "run: cargo nextest run --features embed,__test-internals --lib --no-tests=fail -E 'test(server_and_embed_)'",
         1,
     ),
-    // Release CI retains the parity and replay binaries without the focused refresh target.
+    // Release CI retains the parity and replay binaries without the focused refresh target,
+    // writing its tee log under $RUNNER_TEMP rather than shared /tmp.
     (
-        "cargo test --no-default-features --features embed,__test-internals --test embed_parity --test embed_replay_v1 -- --test-threads=1 2>&1 | tee /tmp/embed-parity-replay.log",
+        "cargo test --no-default-features --features embed,__test-internals --test embed_parity --test embed_replay_v1 -- --test-threads=1 2>&1 | tee \"$RUNNER_TEMP/embed-parity-replay.log\"",
         1,
     ),
     (
@@ -2102,13 +2105,13 @@ const CARGO_LINES: &[(&str, usize)] = &[
         "run: cargo nextest run --no-fail-fast --partition \"slice:$env:SLICE\"",
         1,
     ),
-    // Linux suite. Builds then runs the same `--lib --bins --tests`
-    // selection as the serial gate in one job; nextest never builds or runs
-    // doctests, and `--no-run` only builds.
+    // Linux nextest suites in ci.yml (test-build) and release.yml
+    // (verify-release-ref): `--lib --bins --tests`, and nextest never builds
+    // or runs doctests (`--no-run` in ci.yml only builds).
     ("cargo nextest run --lib --bins --tests --no-run", 1),
     (
         "run: cargo nextest run --lib --bins --tests --no-fail-fast",
-        1,
+        2,
     ),
 ];
 
@@ -2964,8 +2967,8 @@ fn no_gate_builds_doctests() {
     let distinct: std::collections::BTreeSet<_> = seen.iter().collect();
     assert_eq!(
         (seen.len(), distinct.len(), files),
-        (91, 53, 2),
-        "the CI workflows hold ninety-one cargo-mentioning lines, fifty-three \
+        (100, 50, 2),
+        "the CI workflows hold one hundred cargo-mentioning lines, fifty \
          of them distinct, across two workflow files; this walk saw {:?}. A gate \
          added, removed, reworded, or a workflow file added — reconcile \
          CARGO_LINES with the workflows deliberately, never by loosening this \
