@@ -48,7 +48,7 @@ afd6b2491b83645a0efbf5b6df1ce5898b9ec6450cc2bd17aaed56bc251660db  cli/update.rs
 
 6b5ebddfb76c15316c1ca393ba63fbf138c66556dbc04e5f2319d50fb6729e54  cli/version.rs
 
-01752b05baba3de90d6026824ed723165ed6128ff91fb3d6511880fd5f1f20e5  codemode/backend.rs
+36504a0b371f17d90bf2df9da8472d2aeda56039147b7140f0d5760b67961ca9  codemode/backend.rs
 
 1ab38eb4583ffb33c6a1f2220a550b42e4a73bad188652f573f6cb33c7d24490  codemode/catalog.rs
 
@@ -236,7 +236,7 @@ d4e47bb0ddddf4b9aaf9860976b6ef54fbf237188151fbe2e99046d953e3e61d  index_lifecycl
 
 acf728181bd145bbfadd50b6096dce068694651620db22f869b27257915bb1b1  index_lifecycle/guidance/conventions.rs
 
-8f8ac87903c719cc350ad218f027c4a0e6ba481827736b0070d9a744b5690bcf  index_lifecycle/guidance/edit_body.rs
+d35c94a59234355bdd7d7f895d9e56de4176ed50f8c9562ac67f4c1b5f873627  index_lifecycle/guidance/edit_body.rs
 
 662393e09afd44e014a605db3071957a93bd4f25d7349de0e247dfaefe1121c0  index_lifecycle/guidance/edit_plan.rs
 
@@ -382,7 +382,7 @@ e3fdc2be5e6657b1c250d976aae9e2a213554da501ce85ad04aca283786eb652  live_index/cou
 
 c59e1323c8939295f6c15d8b874785362673ae5576b564a3c31e09aa92ba1e74  live_index/coupling/walker.rs
 
-47a76d09955dbd2bee9a1e73469cb131356b2db0be9a9780aaf1f636616f6bda  live_index/disambiguation.rs
+1be418458dd39470ad9ecd886151702d4b291f341191a4118bf879eae6d35d93  live_index/disambiguation.rs
 
 73caebe540f86b6116041b7c2d1671a89040afcee85ac5cdf8ea53fad125921e  live_index/frecency.rs
 

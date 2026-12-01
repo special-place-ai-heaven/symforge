@@ -393,7 +393,7 @@ pub(crate) fn enclosing_impl_owner(
 /// 4. Qualification stripping (C++ `Foo::bar` → `bar`, Go `Type.Method` → `Method`)
 /// 5. CSS/SCSS selector prefix (LLM sends `@media`, index has `@media (max-width: …)`)
 /// 6. Swift extension prefix (LLM sends `extension MyClass: Drawable`, index has `MyClass`)
-fn find_candidates_cascade<'a>(
+pub(crate) fn find_candidates_cascade<'a>(
     file: &'a IndexedFile,
     name: &str,
     symbol_kind: Option<&str>,

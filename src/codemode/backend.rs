@@ -12,6 +12,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::live_index::disambiguation::find_candidates_cascade;
 use crate::live_index::query::{SymbolSelectorMatch, resolve_symbol_selector};
 use crate::live_index::store::{IndexState, LiveIndex, PublishedGeneration, PublishedSourceSet};
 use crate::live_index::{
@@ -511,6 +512,7 @@ fn execute_value_on_generation(
 
         CodeReadOp::GetSymbol => {
             let input: crate::protocol::tools::GetSymbolInput = decode_op_args(op, kwargs, notes)?;
+            let mut owned_note: Option<(String, usize, Option<String>)> = None;
             let mut listed_targets = input.targets.filter(|list| !list.is_empty());
             let cap = crate::index_lifecycle::guidance::read_contract::MAX_SYMBOL_TARGETS;
             if let Some(list) = listed_targets.as_mut()
@@ -522,66 +524,69 @@ fn execute_value_on_generation(
                 ));
                 list.truncate(cap);
             }
-            let targets: Vec<crate::protocol::tools::SymbolTarget> = if let Some(list) =
-                listed_targets
-            {
-                list
-            } else {
-                if input.name.trim().is_empty() {
-                    return Err(CodeBackendError::invalid_args(
-                        "get_symbol requires `name` (with optional `path`) or `targets=[...]`",
-                    ));
-                }
-                if input.path.trim().is_empty() {
-                    let definitions = ranked_definitions(
-                        &generation.live,
-                        &input.name,
-                        input.kind.as_deref(),
-                        input.symbol_line,
-                    );
-                    if definitions.is_empty() {
-                        let near = near_symbols(generation, &input.name);
-                        if !near.is_empty() {
-                            notes.push(with_near(format!("\"{}\" not found", input.name), &near));
-                        }
-                        return Ok(json!([{
-                            "path": "",
-                            "name": input.name,
-                            "kind": input.kind.unwrap_or_default(),
-                            "start_line": 0,
-                            "end_line": 0,
-                            "source": Value::Null,
-                            "refusal": "not_found",
-                            "withheld_reason": Value::Null,
-                        }]));
-                    }
-                    if definitions.len() > 1 {
-                        let first = &definitions[0].0;
-                        let single_file = definitions
-                            .iter()
-                            .all(|(path, _)| path == first)
-                            .then_some(first.as_str());
-                        notes.push(definitions_note(
-                            &input.name,
-                            definitions.len(),
-                            definitions.len().min(SHOWN_DEFINITIONS),
-                            single_file,
+            let targets: Vec<crate::protocol::tools::SymbolTarget> =
+                if let Some(list) = listed_targets {
+                    list
+                } else {
+                    if input.name.trim().is_empty() {
+                        return Err(CodeBackendError::invalid_args(
+                            "get_symbol requires `name` (with optional `path`) or `targets=[...]`",
                         ));
                     }
-                    definitions
-                        .into_iter()
-                        .take(SHOWN_DEFINITIONS)
-                        .map(|(path, line)| crate::protocol::tools::SymbolTarget {
-                            path,
-                            name: Some(input.name.clone()),
-                            kind: input.kind.clone(),
-                            symbol_line: Some(line),
-                            start_byte: None,
-                            end_byte: None,
-                        })
-                        .collect()
-                } else {
-                    vec![crate::protocol::tools::SymbolTarget {
+                    if input.path.trim().is_empty() {
+                        let definitions = ranked_definitions(
+                            &generation.live,
+                            &input.name,
+                            input.kind.as_deref(),
+                            input.symbol_line,
+                        );
+                        if definitions.is_empty() {
+                            let near = near_symbols(generation, &input.name);
+                            if !near.is_empty() {
+                                notes.push(with_near(
+                                    format!(
+                                        "\"{}\"{} not found",
+                                        input.name,
+                                        filter_suffix(input.kind.as_deref(), input.symbol_line)
+                                    ),
+                                    &near,
+                                ));
+                            }
+                            return Ok(json!([{
+                                "path": "",
+                                "name": input.name,
+                                "kind": input.kind.unwrap_or_default(),
+                                "start_line": 0,
+                                "end_line": 0,
+                                "source": Value::Null,
+                                "refusal": "not_found",
+                                "withheld_reason": Value::Null,
+                            }]));
+                        }
+                        if definitions.len() > 1 {
+                            let first = &definitions[0].0;
+                            let single_file = definitions
+                                .iter()
+                                .all(|(path, _)| path == first)
+                                .then(|| first.clone());
+                            owned_note = Some((input.name.clone(), definitions.len(), single_file));
+                        }
+                        let mut locations = definitions;
+                        locations.dedup();
+                        locations
+                            .into_iter()
+                            .take(SHOWN_DEFINITIONS)
+                            .map(|(path, line)| crate::protocol::tools::SymbolTarget {
+                                path,
+                                name: Some(input.name.clone()),
+                                kind: input.kind.clone(),
+                                symbol_line: Some(line),
+                                start_byte: None,
+                                end_byte: None,
+                            })
+                            .collect()
+                    } else {
+                        vec![crate::protocol::tools::SymbolTarget {
                         path: crate::index_lifecycle::guidance::read_gate::normalize_requested_path(
                             &input.path,
                         ),
@@ -591,8 +596,8 @@ fn execute_value_on_generation(
                         start_byte: None,
                         end_byte: None,
                     }]
-                }
-            };
+                    }
+                };
 
             let max_bytes = input
                 .max_tokens
@@ -713,7 +718,13 @@ fn execute_value_on_generation(
                                 let near = near_symbols(generation, sym_name);
                                 if !near.is_empty() {
                                     notes.push(with_near(
-                                        format!("\"{sym_name}\" not found in {norm_path}"),
+                                        format!(
+                                            "\"{sym_name}\"{} not found in {norm_path}",
+                                            filter_suffix(
+                                                target.kind.as_deref(),
+                                                target.symbol_line
+                                            )
+                                        ),
                                         &near,
                                     ));
                                 }
@@ -729,34 +740,32 @@ fn execute_value_on_generation(
                                 "withheld_reason": Value::Null,
                             }));
                         }
-                        SymbolSelectorMatch::Ambiguous(mut lines) => {
-                            lines.dedup();
-                            let shown = lines.len().min(SHOWN_DEFINITIONS);
-                            notes.push(definitions_note(
+                        SymbolSelectorMatch::Ambiguous(_) => {
+                            let candidates = find_candidates_cascade(
+                                file,
                                 sym_name,
-                                lines.len(),
-                                shown,
-                                Some(&norm_path),
-                            ));
-                            for line in lines.into_iter().take(shown) {
-                                if let SymbolSelectorMatch::Selected(_idx, sym) =
-                                    resolve_symbol_selector(
-                                        file,
-                                        sym_name,
-                                        target.kind.as_deref(),
-                                        Some(line + 1),
-                                    )
-                                {
-                                    let span = sym.display_span(Some(file.language));
-                                    results.push(source_row(
-                                        &norm_path,
-                                        &sym.name,
-                                        &sym.kind.to_string(),
-                                        Some(sym.line_range.0 + 1),
-                                        &file.content,
-                                        span,
-                                    ));
-                                }
+                                target.kind.as_deref(),
+                                target.symbol_line,
+                            );
+                            let total = candidates.len();
+                            for (_idx, sym) in candidates.into_iter().take(SHOWN_DEFINITIONS) {
+                                let span = sym.display_span(Some(file.language));
+                                results.push(source_row(
+                                    &norm_path,
+                                    &sym.name,
+                                    &sym.kind.to_string(),
+                                    Some(sym.line_range.0 + 1),
+                                    &file.content,
+                                    span,
+                                ));
+                            }
+                            if owned_note.is_none() {
+                                notes.push(definitions_note(
+                                    sym_name,
+                                    total,
+                                    total.min(SHOWN_DEFINITIONS),
+                                    Some(&norm_path),
+                                ));
                             }
                         }
                     }
@@ -783,6 +792,18 @@ fn execute_value_on_generation(
                         "withheld_reason": Value::Null,
                     }));
                 }
+            }
+            if let Some((name, total, single_file)) = owned_note {
+                let shown = results
+                    .iter()
+                    .filter(|row| row["source"].is_string())
+                    .count();
+                notes.push(definitions_note(
+                    &name,
+                    total,
+                    shown,
+                    single_file.as_deref(),
+                ));
             }
             if !unselected.is_empty() {
                 let (verb, rows) = if unselected.len() == 1 {
@@ -1544,25 +1565,38 @@ fn execute_value_on_generation(
             let target_path = if let Some(p) = input.path.as_deref().or(input.file.as_deref()) {
                 crate::index_lifecycle::guidance::read_gate::normalize_requested_path(p)
             } else {
-                let mut candidates =
-                    crate::index_lifecycle::guidance::reference_read::symbol_candidate_paths(
-                        &generation.live,
-                        &input.name,
-                    );
+                let mut candidates: Vec<String> = Vec::new();
+                for (path, _line) in ranked_definitions(
+                    &generation.live,
+                    &input.name,
+                    input.symbol_kind.as_deref(),
+                    input.symbol_line,
+                ) {
+                    if candidates.last() != Some(&path) {
+                        candidates.push(path);
+                    }
+                }
                 if candidates.is_empty() {
                     return Err(symbol_not_found(
                         generation,
                         &input.name,
-                        format!("Symbol '{}' not found in index", input.name),
+                        format!(
+                            "Symbol '{}'{} not found in index",
+                            input.name,
+                            filter_suffix(input.symbol_kind.as_deref(), input.symbol_line)
+                        ),
                     ));
                 }
-                rank_definition_paths(&generation.live, &mut candidates);
                 let top = candidates
                     .iter()
                     .position(|path| direct_read_refusal(&generation.live, path).is_none())
                     .unwrap_or(0);
                 let chosen = candidates.remove(top);
-                other_files = candidates;
+                let refused = search_refusal_predicate(generation);
+                other_files = candidates
+                    .into_iter()
+                    .filter(|path| !refused(path))
+                    .collect();
                 chosen
             };
             if let Some(refusal) = direct_read_refusal(&generation.live, &target_path) {
@@ -1754,7 +1788,10 @@ fn execute_value_on_generation(
                 ContextBundleView::SymbolNotFound { name, .. } => Err(symbol_not_found(
                     generation,
                     &name,
-                    format!("Symbol '{name}' not found in {target_path}"),
+                    format!(
+                        "Symbol '{name}'{} not found in {target_path}",
+                        filter_suffix(input.symbol_kind.as_deref(), input.symbol_line)
+                    ),
                 )),
             }
         }
@@ -2648,7 +2685,6 @@ fn check_secret_or_scope_refusal(live: &LiveIndex, norm_path: &str) -> Option<St
     crate::index_lifecycle::guidance::read_gate::refuse_by_policy_with(live, norm_path, &mut noop)
 }
 
-/// Direct refusals may gather bounded evidence, but never release refused bytes.
 const SHOWN_DEFINITIONS: usize = 5;
 const NEAR_MATCHES: usize = 3;
 
@@ -2682,11 +2718,12 @@ fn ranked_definitions(
         let Some(file) = live.get_file(&path) else {
             continue;
         };
-        let lines = match resolve_symbol_selector(file, name, kind, symbol_line) {
+        let mut lines = match resolve_symbol_selector(file, name, kind, symbol_line) {
             SymbolSelectorMatch::Selected(_, symbol) => vec![symbol.line_range.0],
             SymbolSelectorMatch::Ambiguous(lines) => lines,
             SymbolSelectorMatch::NotFound => Vec::new(),
         };
+        lines.sort_unstable();
         definitions.extend(lines.into_iter().map(|line| (path.clone(), line + 1)));
     }
     definitions
@@ -2766,6 +2803,19 @@ fn near_symbols(generation: &PublishedGeneration, name: &str) -> Vec<String> {
         .collect()
 }
 
+fn filter_suffix(kind: Option<&str>, symbol_line: Option<u32>) -> String {
+    let filters: Vec<String> = kind
+        .map(|kind| format!("kind={kind}"))
+        .into_iter()
+        .chain(symbol_line.map(|line| format!("symbol_line={line}")))
+        .collect();
+    if filters.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", filters.join(", "))
+    }
+}
+
 fn with_near(message: String, near: &[String]) -> String {
     if near.is_empty() {
         message
@@ -2804,6 +2854,7 @@ fn file_not_found(generation: &PublishedGeneration, path: &str) -> CodeBackendEr
     )
 }
 
+/// Direct refusals may gather bounded evidence, but never release refused bytes.
 fn direct_read_refusal(live: &LiveIndex, path: &str) -> Option<CodeBackendError> {
     use crate::index_lifecycle::guidance::read_gate;
 

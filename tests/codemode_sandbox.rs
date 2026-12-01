@@ -1631,6 +1631,92 @@ fn symbol_context_not_found_lists_near_symbols() {
 }
 
 #[test]
+fn symbol_context_without_path_applies_line_and_kind_before_choosing_a_file() {
+    let (_dir, backend) = repo_backend(&[
+        ("src/a.rs", "pub fn new() {}\n"),
+        ("src/b/c.rs", "pub struct S;\n\npub fn new() {}\n"),
+    ]);
+    let (value, notes) = served(&backend, r#"symbol_context(name="new", symbol_line=3)"#);
+    assert_eq!(value["path"], "src/b/c.rs", "{value}");
+    assert!(notes.is_empty(), "{notes:?}");
+
+    let (_dir, backend) = repo_backend(&[
+        ("src/a.rs", "pub fn shared() {}\n"),
+        ("src/b.rs", "pub struct shared;\n"),
+        ("src/c.rs", "pub struct shared;\n"),
+    ]);
+    let (value, notes) = served(
+        &backend,
+        r#"symbol_context(name="shared", symbol_kind="struct")"#,
+    );
+    assert_eq!(value["path"], "src/b.rs", "{value}");
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 symbol_context: "shared" is defined in 2 files; answered for src/b.rs:1. Others: src/c.rs. Pass path= to choose."#
+                .to_owned()
+        ]
+    );
+}
+
+#[test]
+fn get_symbol_serves_every_definition_that_shares_a_start_line() {
+    let (_dir, backend) = repo_backend(&[(
+        "src/lib.rs",
+        "pub struct A; impl A { pub fn make() {} } pub struct B; impl B { pub fn make() {} }\n",
+    )]);
+    for snippet in [
+        r#"get_symbol(name="make")"#,
+        r#"get_symbol(path="src/lib.rs", name="make")"#,
+    ] {
+        let (value, notes) = served(&backend, snippet);
+        assert_eq!(
+            row_places(&value),
+            vec![("src/lib.rs".to_owned(), 1), ("src/lib.rs".to_owned(), 1)],
+            "{snippet}: {value}"
+        );
+        assert_eq!(
+            notes,
+            vec![
+                r#"call 1 get_symbol: "make" has 2 definitions in src/lib.rs. Pass symbol_line= to choose."#
+                    .to_owned()
+            ],
+            "{snippet}"
+        );
+    }
+}
+
+#[test]
+fn not_found_under_a_filter_names_the_filter() {
+    let (_dir, backend) = repo_backend(&[("src/a.rs", "pub struct Foo;\n")]);
+    for (snippet, expected) in [
+        (
+            r#"get_symbol(name="Foo", kind="enum")"#,
+            r#"call 1 get_symbol: "Foo" (kind=enum) not found. Near: Foo (src/a.rs:1)"#,
+        ),
+        (
+            r#"get_symbol(name="Foo", symbol_line=9)"#,
+            r#"call 1 get_symbol: "Foo" (symbol_line=9) not found. Near: Foo (src/a.rs:1)"#,
+        ),
+    ] {
+        let (_value, notes) = served(&backend, snippet);
+        assert_eq!(notes, vec![expected.to_owned()], "{snippet}");
+    }
+    let out = CodeModeRunner::default().execute(
+        r#"symbol_context(name="Foo", symbol_kind="enum")"#,
+        &backend,
+    );
+    let value = out.value.expect("value");
+    assert_eq!(value["error"], "not_found", "{value}");
+    assert!(
+        value["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("Symbol 'Foo' (kind=enum) not found in index")),
+        "{value}"
+    );
+}
+
+#[test]
 fn near_symbols_fall_back_to_edit_distance_when_the_search_finds_nothing() {
     let (_dir, backend) = friction_backend();
     for name in ["sample", "smaple_target"] {
