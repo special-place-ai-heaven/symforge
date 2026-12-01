@@ -1350,6 +1350,7 @@ fn sidecar_state_for_server(server: &SymForgeServer) -> SidecarState {
         token_stats: server.token_stats.clone().unwrap_or_else(TokenStats::new),
         repo_root: server.capture_repo_root(),
         symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+        impact_follow_ups: Default::default(),
     }
 }
 
@@ -3684,6 +3685,7 @@ impl SymForgeServer {
         let impact = ImpactParams {
             path: params.0.path.clone(),
             new_file: params.0.new_file,
+            budget_ms: None,
         };
         let output = match impact_tool_text(state, &impact).await {
             Ok(output) => output,

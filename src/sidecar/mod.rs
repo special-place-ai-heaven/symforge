@@ -226,6 +226,55 @@ pub struct SidecarState {
     /// generation the cache was associated with, and a generation move
     /// clears it deterministically.
     pub symbol_cache: Arc<RwLock<SymbolSnapshotCache>>,
+    pub impact_follow_ups: Arc<ImpactFollowUps>,
+}
+
+const IMPACT_FOLLOW_UP_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const IMPACT_FOLLOW_UP_LIMIT: usize = 32;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingImpact {
+    pub path: String,
+    pub content_hash: String,
+    pub byte_len: u64,
+    pub new_file: bool,
+    recorded_at: std::time::Instant,
+}
+
+#[derive(Debug, Default)]
+pub struct ImpactFollowUps {
+    pending: Mutex<Vec<PendingImpact>>,
+}
+
+impl ImpactFollowUps {
+    pub fn record(&self, path: &str, content_hash: &str, byte_len: u64, new_file: bool) {
+        let mut pending = self.pending.lock();
+        pending.retain(|entry| entry.path != path);
+        if pending.len() >= IMPACT_FOLLOW_UP_LIMIT {
+            pending.remove(0);
+        }
+        pending.push(PendingImpact {
+            path: path.to_string(),
+            content_hash: content_hash.to_string(),
+            byte_len,
+            new_file,
+            recorded_at: std::time::Instant::now(),
+        });
+    }
+
+    pub fn forget(&self, path: &str) {
+        self.pending.lock().retain(|entry| entry.path != path);
+    }
+
+    pub fn live(&self) -> Vec<PendingImpact> {
+        let mut pending = self.pending.lock();
+        pending.retain(|entry| entry.recorded_at.elapsed() < IMPACT_FOLLOW_UP_TTL);
+        pending.clone()
+    }
+
+    pub fn delivered(&self, delivered: &PendingImpact) {
+        self.pending.lock().retain(|entry| entry != delivered);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -451,6 +500,7 @@ mod tests {
             token_stats: TokenStats::new(),
             repo_root: None,
             symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
         };
 
         // Clone must work (derived Clone)

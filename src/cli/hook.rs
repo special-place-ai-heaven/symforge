@@ -593,6 +593,29 @@ pub fn run_hook_with_input_at(
             };
             (b, initial_outcome, effective_session_id.clone())
         }
+        EnrichmentHttpResult::Pending => {
+            let lane = if used_daemon_fallback {
+                HookOutcome::DaemonFallback
+            } else {
+                HookOutcome::Routed
+            };
+            emit_impact_pending(
+                origin,
+                event_name,
+                lane,
+                effective_session_id.as_deref(),
+                row_lifetime(effective_session_id.as_deref()),
+                HookOutcomeDetail {
+                    reason: "impact_pending",
+                    endpoint: Some(path),
+                    timing: Some(timing(first_deadline)),
+                    project_root: &repo_root_text,
+                    ..HookOutcomeDetail::default()
+                },
+                verbose,
+            );
+            return Ok(());
+        }
         initial_failure @ (EnrichmentHttpResult::IndexNotReady
         | EnrichmentHttpResult::RootConflict
         | EnrichmentHttpResult::HttpFailure(_)
@@ -735,6 +758,18 @@ pub fn run_hook_with_input_at(
                         );
                     }
                     (b, HookOutcome::DaemonFallback, Some(daemon_session_id))
+                }
+                Ok((EnrichmentHttpResult::Pending, daemon_session_id)) => {
+                    emit_impact_pending(
+                        origin,
+                        event_name,
+                        HookOutcome::DaemonFallback,
+                        Some(&daemon_session_id),
+                        row_lifetime(Some(&daemon_session_id)),
+                        refusal("impact_pending", None, Some(timing(deadline))),
+                        verbose,
+                    );
+                    return Ok(());
                 }
                 Ok((EnrichmentHttpResult::IndexNotReady, daemon_session_id)) => {
                     emit_live_refusal_fail_open(
@@ -938,6 +973,25 @@ pub fn run_hook_with_input_at(
         None => println!("{}", success_json(event_name, &body)),
     }
     Ok(())
+}
+
+fn emit_impact_pending(
+    origin: RowOrigin<'_>,
+    event_name: &str,
+    lane: HookOutcome,
+    session_id: Option<&str>,
+    lifetime: Option<&str>,
+    detail: HookOutcomeDetail<'_>,
+    verbose: bool,
+) {
+    if verbose {
+        eprintln!(
+            "[symforge-hook] outcome={} reason=impact_pending — the edit is not published yet",
+            lane.label()
+        );
+    }
+    record_hook_outcome_with_detail(origin, lane, session_id, lifetime, Some(detail));
+    println!("{}", fail_open_json(event_name));
 }
 
 fn emit_live_refusal_fail_open(
@@ -1646,6 +1700,7 @@ struct HttpResponse {
 #[derive(Debug, PartialEq, Eq)]
 enum EnrichmentHttpResult {
     Success(String),
+    Pending,
     IndexNotReady,
     RootConflict,
     HttpFailure(u16),
@@ -1842,6 +1897,7 @@ fn parse_http_response(response: &[u8], eof: bool) -> anyhow::Result<Option<Http
 
 fn classify_enrichment_response(response: HttpResponse) -> EnrichmentHttpResult {
     match response.status_code {
+        202 => EnrichmentHttpResult::Pending,
         200..=299 => EnrichmentHttpResult::Success(response.body),
         409 => EnrichmentHttpResult::RootConflict,
         503 => EnrichmentHttpResult::IndexNotReady,
@@ -1863,10 +1919,25 @@ fn sync_enrichment_http_get(
     let Some(timeout) = time_left(deadline) else {
         return EnrichmentHttpResult::NotSent;
     };
+    let query = with_impact_budget(path, query, timeout);
     match sync_http_response_with_timeout(port, path, query, timeout) {
         Ok(response) => classify_enrichment_response(response),
         Err(HttpError::DeadlinePassed) => EnrichmentHttpResult::TimedOut,
         Err(HttpError::ConnectFailed | HttpError::Malformed) => EnrichmentHttpResult::Unavailable,
+    }
+}
+
+const IMPACT_ANSWER_MARGIN: Duration = Duration::from_millis(25);
+
+fn with_impact_budget(path: &str, query: String, timeout: Duration) -> String {
+    if !path.ends_with("/impact") {
+        return query;
+    }
+    let budget = timeout.saturating_sub(IMPACT_ANSWER_MARGIN).as_millis();
+    if query.is_empty() {
+        format!("budget_ms={budget}")
+    } else {
+        format!("{query}&budget_ms={budget}")
     }
 }
 
@@ -2523,6 +2594,38 @@ mod tests {
                 body: "trusted context".to_string(),
             }),
             EnrichmentHttpResult::Success("trusted context".to_string())
+        );
+    }
+
+    #[test]
+    fn a_pending_impact_answer_is_not_context() {
+        assert_eq!(
+            classify_enrichment_response(HttpResponse {
+                status_code: 202,
+                body: "must not be injected".to_string(),
+            }),
+            EnrichmentHttpResult::Pending
+        );
+    }
+
+    #[test]
+    fn impact_requests_carry_the_time_left_minus_the_answer_margin() {
+        let left = Duration::from_millis(300);
+        assert_eq!(
+            with_impact_budget(
+                "/v1/sessions/s/sidecar/impact",
+                "path=a.rs".to_string(),
+                left
+            ),
+            "path=a.rs&budget_ms=275"
+        );
+        assert_eq!(
+            with_impact_budget("/impact", String::new(), Duration::from_millis(10)),
+            "budget_ms=0"
+        );
+        assert_eq!(
+            with_impact_budget("/outline", "path=a.rs".to_string(), left),
+            "path=a.rs"
         );
     }
 

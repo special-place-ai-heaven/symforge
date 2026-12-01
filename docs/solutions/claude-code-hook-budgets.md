@@ -44,3 +44,57 @@ release that added them, so earlier 2.1.x builds may also support them. The
 hook cannot detect this itself. Use `symforge init` with Claude Code 2.1.23 or
 newer; on an older build, edit the PostToolUse entry to drop `--background`,
 which gives every workflow it runs the 300 ms budget.
+
+## How the daemon answers `/impact` inside the budget
+
+The hook sends the time it has left, minus 25 ms for the answer to travel
+back, as `budget_ms` on every `/impact` request (`with_impact_budget` in
+`src/cli/hook.rs`). Without the parameter the daemon uses 250 ms; it never
+waits more than 10 s.
+
+The daemon (`impact_hook_text` in `src/sidecar/handlers.rs`) reads the file
+once and compares its hash with the published copy. It takes no impact lock
+and publishes nothing itself on this path:
+
+- The bytes are already published: it diffs the copy the publication kept
+  from before the edit against the published copy and answers at once. A bad
+  path is refused with 400 before any of this.
+- The bytes are not published yet: it starts the same single-file admission
+  the watcher runs (a second admission of the same bytes is a no-op) and waits
+  for the next publication, signalled by `subscribe_publications` on the
+  index, until the budget runs out.
+- The budget ran out: it answers 202 with an empty body. The hook records
+  `reason=impact_pending` with `elapsed_ms` and adds no context. The daemon
+  keeps the path and the hash it read for that session (at most 32 entries,
+  10 minutes each). The next hook answer for the same session (outline,
+  impact, symbol context or prompt context) whose index has published those
+  bytes starts with `Impact of your edit to <path>: ...`, once.
+
+The MCP `analyze_file_impact` tool keeps its own path: it re-reads the file
+and publishes it under the impact lock, so it answers whether or not the
+watcher has caught up.
+
+## Re-reading an unchanged file publishes nothing
+
+A watcher event or an impact request for a file whose bytes, stamp and catalog
+entry did not change returns the current publication without copying the
+index (`publish_hash_skip_at_generation` in `src/live_index/store.rs`).
+Scout entries are compared without their absolute path spelling: the cold
+load records `\?\C:\...\src\x.rs` while the watcher and the hook pass
+`C:\...\src/x.rs`, and treating those as different made every such event on
+Windows publish a full new generation.
+
+Measured on a synthetic index of 2,000 files and 60,000 symbols (debug build,
+`hook_impact_latency_on_a_large_index`, run with `--ignored --nocapture`):
+
+| Case | Before | After |
+|---|---|---|
+| Re-admitting an unchanged file | 26-68 ms | 3.7-6.5 ms |
+| Hook `/impact`, unchanged file | 24-30 ms | 1.7-2.9 ms |
+| Hook `/impact`, edit already published | 26-45 ms | 2.5-4.8 ms |
+| Hook `/impact`, edit not yet published | 71-87 ms | 71-140 ms |
+
+The last row is a real publication, which the hook now waits for only up to
+its budget. The synthetic index has no documentation files, so it does not
+show the knowledge rebuild that made each needless publication take seconds
+on a real repository.

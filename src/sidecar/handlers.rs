@@ -47,6 +47,8 @@ pub struct ImpactParams {
     pub path: String,
     /// If `true`, treat this as a new-file indexing request (HOOK-06).
     pub new_file: Option<bool>,
+    #[serde(default)]
+    pub budget_ms: Option<u64>,
 }
 
 pub(crate) struct ImpactToolOutput {
@@ -618,7 +620,7 @@ pub async fn outline_handler(
     let fence = require_queryable_sidecar_index(&state)?;
     let result = outline_hook_text(&state, &params, &fence);
     let published = capture_queryable_sidecar_generation(&state, &fence)?;
-    with_staleness_marker(&published, result)
+    with_impact_follow_ups(&state, &fence, with_staleness_marker(&published, result))
 }
 
 /// Workflow adapter for source-code reads/orientation.
@@ -737,13 +739,181 @@ pub async fn impact_handler(
     Query(params): Query<ImpactParams>,
 ) -> Result<String, StatusCode> {
     let fence = require_queryable_sidecar_index(&state)?;
-    let impact_index = state.index.data_plane().clone();
-    let _impact_guard = impact_index.lock_impact_analysis().await;
     let published = capture_queryable_sidecar_generation(&state, &fence)?;
-    let result = impact_hook_text(state.clone(), &params, &fence).await;
+    let result = impact_hook_text(&state, &params, &fence).await;
     let result =
         finish_impact_response_at_fence(&state, &fence, with_withheld_note(&state, result));
-    with_staleness_marker(&published, result)
+    with_impact_follow_ups(&state, &fence, with_staleness_marker(&published, result))
+}
+
+const HOOK_IMPACT_DEFAULT_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+const HOOK_IMPACT_MAX_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn with_impact_follow_ups(
+    state: &SidecarState,
+    fence: &SidecarQueryFence,
+    result: Result<String, StatusCode>,
+) -> Result<String, StatusCode> {
+    let text = result?;
+    let mut notes = delivered_impact_follow_ups(state, fence);
+    if notes.is_empty() {
+        return Ok(text);
+    }
+    if !text.is_empty() {
+        notes.push(text);
+    }
+    Ok(notes.join("\n\n"))
+}
+
+fn delivered_impact_follow_ups(state: &SidecarState, fence: &SidecarQueryFence) -> Vec<String> {
+    let pending = state.impact_follow_ups.live();
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    let shared = state.index.data_plane().clone();
+    let mut notes = Vec::new();
+    for entry in pending {
+        let disk = file_impact::DiskObservation::Content {
+            hash: entry.content_hash.clone(),
+            byte_len: entry.byte_len,
+        };
+        let mut cache = SidecarImpactCache {
+            state,
+            expected_generation: fence.project_generation,
+        };
+        let answer = file_impact::impact_from_publication(
+            &shared,
+            &fence.indexed_root,
+            &entry.path,
+            entry.new_file,
+            fence.project_generation,
+            &disk,
+            std::time::Duration::ZERO,
+            &mut cache,
+            &mut hook_impact_refusal,
+        );
+        if let Ok(file_impact::PublishedImpact::Ready(render)) = answer {
+            state.impact_follow_ups.delivered(&entry);
+            let text = apply_impact_stats(state, HOOK_RENDER_OPTIONS, render).text;
+            let heading = format!("── Impact: {} ──\n", entry.path);
+            let body = text.strip_prefix(&heading).unwrap_or(&text);
+            notes.push(format!("Impact of your edit to {}: {body}", entry.path));
+        }
+    }
+    notes
+}
+
+fn hook_impact_refusal(live: &crate::live_index::LiveIndex, relative: &str) -> Option<String> {
+    crate::index_lifecycle::guidance::read_gate::refuse_by_policy_naming_lines_with(
+        live,
+        relative,
+        &mut |_| {},
+    )
+}
+
+fn impact_status(failure: file_impact::ImpactFailure) -> StatusCode {
+    match failure {
+        file_impact::ImpactFailure::NotFound => StatusCode::NOT_FOUND,
+        file_impact::ImpactFailure::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+fn impact_request_path(root: &std::path::Path, requested: &str) -> Result<String, StatusCode> {
+    let requested = std::path::Path::new(requested);
+    let absolute = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        root.join(requested)
+    };
+    let relative =
+        crate::watcher::normalize_event_path(&absolute, root).ok_or(StatusCode::BAD_REQUEST)?;
+    let normalized_path = crate::live_index::query::normalize_path_query(&relative);
+    if normalized_path.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    crate::protocol::tools::safe_repo_path_for_freshen(root, &normalized_path)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok(normalized_path)
+}
+
+async fn impact_hook_text(
+    state: &SidecarState,
+    params: &ImpactParams,
+    fence: &SidecarQueryFence,
+) -> Result<String, StatusCode> {
+    let root = fence.indexed_root.clone();
+    let path = impact_request_path(&root, &params.path)?;
+    let new_file = params.new_file.unwrap_or(false);
+    let generation = fence.project_generation;
+    let budget = params
+        .budget_ms
+        .map_or(HOOK_IMPACT_DEFAULT_BUDGET, std::time::Duration::from_millis)
+        .min(HOOK_IMPACT_MAX_BUDGET);
+    let deadline = tokio::time::Instant::now() + budget;
+    let shared = state.index.data_plane().clone();
+    let mut publications = shared.subscribe_publications();
+    let disk = std::sync::Arc::new(file_impact::observe_disk(&root.join(&path)));
+    let mut admission_started = false;
+    loop {
+        let worker = state.clone();
+        let worker_root = root.clone();
+        let worker_path = path.clone();
+        let worker_disk = std::sync::Arc::clone(&disk);
+        let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let answer = tokio::task::spawn_blocking(move || {
+            let shared = worker.index.data_plane().clone();
+            let mut cache = SidecarImpactCache {
+                state: &worker,
+                expected_generation: generation,
+            };
+            file_impact::impact_from_publication(
+                &shared,
+                &worker_root,
+                &worker_path,
+                new_file,
+                generation,
+                &worker_disk,
+                wait,
+                &mut cache,
+                &mut hook_impact_refusal,
+            )
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(impact_status)?;
+        if let file_impact::PublishedImpact::Ready(render) = answer {
+            state.impact_follow_ups.forget(&path);
+            return Ok(apply_impact_stats(state, HOOK_RENDER_OPTIONS, render).text);
+        }
+        if !admission_started {
+            admission_started = true;
+            let admit_shared = shared.clone();
+            let admit_path = path.clone();
+            let admit_abs = root.join(&path);
+            tokio::task::spawn_blocking(move || {
+                crate::watcher::admit_and_index_single_path_with_receipt(
+                    &admit_path,
+                    &admit_abs,
+                    &admit_shared,
+                    generation,
+                )
+            });
+        }
+        let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let published = !wait.is_zero()
+            && matches!(
+                tokio::time::timeout(wait, publications.changed()).await,
+                Ok(Ok(()))
+            );
+        if !published {
+            if let file_impact::DiskObservation::Content { hash, byte_len } = disk.as_ref() {
+                state
+                    .impact_follow_ups
+                    .record(&path, hash, *byte_len, new_file);
+            }
+            return Err(StatusCode::ACCEPTED);
+        }
+    }
 }
 
 /// Leads a hook enrichment with the files the snapshot verify withheld, so a
@@ -832,25 +1002,6 @@ pub(crate) async fn impact_tool_text(
     result
 }
 
-async fn impact_hook_text(
-    state: SidecarState,
-    params: &ImpactParams,
-    fence: &SidecarQueryFence,
-) -> Result<String, StatusCode> {
-    let root = fence.indexed_root.clone();
-    let published = capture_sidecar_generation_at_fence(&state, fence)?;
-    impact_text(
-        state,
-        params,
-        HOOK_RENDER_OPTIONS,
-        root,
-        fence.project_generation,
-        published,
-    )
-    .await
-    .map(|output| output.text)
-}
-
 async fn impact_text(
     state: SidecarState,
     params: &ImpactParams,
@@ -862,22 +1013,7 @@ async fn impact_text(
     if state.index.data_plane().current_project_generation() != expected_generation {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    let requested = std::path::Path::new(&params.path);
-    let absolute = if requested.is_absolute() {
-        requested.to_path_buf()
-    } else {
-        root.join(requested)
-    };
-    let relative =
-        crate::watcher::normalize_event_path(&absolute, &root).ok_or(StatusCode::BAD_REQUEST)?;
-    let normalized_path = crate::live_index::query::normalize_path_query(&relative);
-    if normalized_path.is_empty() {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    // Both branches below publish this caller-supplied path into the index, so
-    // it takes the same alias refusal as every other caller-path entry point.
-    crate::protocol::tools::safe_repo_path_for_freshen(&root, &normalized_path)
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let normalized_path = impact_request_path(&root, &params.path)?;
 
     let is_new_file = params.new_file.unwrap_or(false);
     let worker = state.clone();
@@ -903,22 +1039,20 @@ async fn impact_text(
                 )
             },
             &mut cache,
-            &mut |live, relative| {
-                crate::index_lifecycle::guidance::read_gate::refuse_by_policy_naming_lines_with(
-                    live,
-                    relative,
-                    &mut |_| {},
-                )
-            },
+            &mut hook_impact_refusal,
         )
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|failure| match failure {
-        file_impact::ImpactFailure::NotFound => StatusCode::NOT_FOUND,
-        file_impact::ImpactFailure::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
-    })?;
+    .map_err(impact_status)?;
+    Ok(apply_impact_stats(&state, options, render))
+}
 
+fn apply_impact_stats(
+    state: &SidecarState,
+    options: RenderOptions,
+    render: file_impact::ImpactRender,
+) -> ImpactToolOutput {
     let mut text = render.text;
     match render.stats {
         file_impact::ImpactStats::None => {}
@@ -940,10 +1074,10 @@ async fn impact_text(
             }
         }
     }
-    Ok(ImpactToolOutput {
+    ImpactToolOutput {
         text,
         published: render.published,
-    })
+    }
 }
 
 /// The sidecar's generation-checked symbol cache as the impact engine's
@@ -985,7 +1119,11 @@ pub async fn symbol_context_handler(
     let fence = require_queryable_sidecar_index(&state)?;
     let result = symbol_context_hook_text(&state, &params, &fence);
     let published = capture_queryable_sidecar_generation(&state, &fence)?;
-    with_staleness_marker(&published, with_withheld_note(&state, result))
+    with_impact_follow_ups(
+        &state,
+        &fence,
+        with_staleness_marker(&published, with_withheld_note(&state, result)),
+    )
 }
 
 /// Workflow adapter for search-hit expansion and quick caller/context reads.
@@ -1146,7 +1284,11 @@ pub async fn prompt_context_handler(
     let fence = require_queryable_sidecar_index(&state)?;
     let result = prompt_context_hook_text(&state, &params, &fence).await;
     let published = capture_queryable_sidecar_generation(&state, &fence)?;
-    with_staleness_marker(&published, with_withheld_note(&state, result))
+    with_impact_follow_ups(
+        &state,
+        &fence,
+        with_staleness_marker(&published, with_withheld_note(&state, result)),
+    )
 }
 
 /// Workflow adapter for prompt-context narrowing.
@@ -2093,6 +2235,7 @@ mod tests {
             token_stats: TokenStats::new(),
             repo_root: None,
             symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
         }
     }
 
@@ -2111,6 +2254,7 @@ mod tests {
             token_stats: TokenStats::new(),
             repo_root: None,
             symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
         }
     }
 
@@ -2125,6 +2269,7 @@ mod tests {
             token_stats: TokenStats::new(),
             repo_root: Some(repo_root),
             symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
         }
     }
 
@@ -2147,6 +2292,7 @@ mod tests {
             token_stats: TokenStats::new(),
             repo_root: Some(project_a.path().to_path_buf()),
             symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
         };
 
         let source_authority = freshen_sidecar_path_if_stale_at_generation(
@@ -2430,6 +2576,7 @@ mod tests {
             token_stats: TokenStats::new(),
             repo_root: None,
             symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
         };
         let published = state.index.data_plane().published_generation();
         assert_eq!(published.health.status_label(), "Ready");
@@ -2784,6 +2931,7 @@ mod tests {
             Query(ImpactParams {
                 path: "src/foo.rs".to_string(),
                 new_file: Some(false),
+                budget_ms: None,
             }),
         )
         .await
@@ -2795,6 +2943,7 @@ mod tests {
             Query(ImpactParams {
                 path: "src/new.rs".to_string(),
                 new_file: Some(true),
+                budget_ms: None,
             }),
         )
         .await
@@ -2907,6 +3056,7 @@ mod tests {
             token_stats: TokenStats::new(),
             repo_root: None,
             symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
         };
         let error = outline_handler(
             State(state),
@@ -3078,6 +3228,7 @@ mod tests {
         let params = ImpactParams {
             path: abs_path_str.clone(),
             new_file: Some(true),
+            budget_ms: None,
         };
 
         // The handler uses cwd.join(path), so with abs path it resolves correctly.
@@ -3089,7 +3240,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn impact_entry_points_share_the_index_single_flight_lock() {
+    async fn direct_tool_impact_waits_for_the_index_single_flight_lock() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("src")).unwrap();
         std::fs::write(tmp.path().join("src/db.rs"), "pub fn connect() {}\n").unwrap();
@@ -3102,33 +3253,6 @@ mod tests {
         let state = make_state_with_root(vec![("src/db.rs", file)], tmp.path().to_path_buf());
 
         let held = state.index.data_plane().lock_impact_analysis().await;
-        let http_state = state.clone();
-        let mut http = tokio::spawn(async move {
-            impact_handler(
-                State(http_state),
-                Query(ImpactParams {
-                    path: "src/db.rs".to_string(),
-                    new_file: None,
-                }),
-            )
-            .await
-        });
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(25), &mut http)
-                .await
-                .is_err(),
-            "HTTP impact must wait for the shared index lock"
-        );
-        drop(held);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(2), http)
-                .await
-                .expect("HTTP impact completes after lock release")
-                .expect("HTTP impact task joins")
-                .is_ok()
-        );
-
-        let held = state.index.data_plane().lock_impact_analysis().await;
         let tool_state = state.clone();
         let mut tool = tokio::spawn(async move {
             impact_tool_text(
@@ -3136,6 +3260,7 @@ mod tests {
                 &ImpactParams {
                     path: "src/db.rs".to_string(),
                     new_file: None,
+                    budget_ms: None,
                 },
             )
             .await
@@ -3154,6 +3279,247 @@ mod tests {
                 .expect("direct-tool impact task joins")
                 .is_ok()
         );
+    }
+
+    fn loaded_state(root: &std::path::Path) -> SidecarState {
+        let shared = LiveIndex::load(root).expect("project index");
+        SidecarState {
+            index: crate::live_index::index_lifecycle::activation::ProjectRuntimeHandle::bind(
+                shared,
+            ),
+            token_stats: TokenStats::new(),
+            repo_root: Some(root.to_path_buf()),
+            symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
+        }
+    }
+
+    fn hook_impact_params(path: &str) -> ImpactParams {
+        ImpactParams {
+            path: path.to_string(),
+            new_file: None,
+            budget_ms: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn hook_impact_refuses_a_path_outside_the_root_without_waiting_for_the_impact_lock() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("src")).unwrap();
+        std::fs::write(project.path().join("src/db.rs"), "pub fn connect() {}\n").unwrap();
+        let state = loaded_state(project.path());
+
+        let held = state.index.data_plane().lock_impact_analysis().await;
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            impact_handler(
+                State(state.clone()),
+                Query(hook_impact_params("../outside.rs")),
+            ),
+        )
+        .await;
+        drop(held);
+        assert_eq!(
+            answer.expect("a refused path must not wait for the impact lock"),
+            Err(StatusCode::BAD_REQUEST)
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_impact_answers_a_published_edit_without_the_lock_or_a_publication() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("src")).unwrap();
+        let source = project.path().join("src/db.rs");
+        std::fs::write(&source, "pub fn connect() {}\n").unwrap();
+        let state = loaded_state(project.path());
+        let shared = state.index.data_plane().clone();
+
+        std::fs::write(
+            &source,
+            "pub fn connect() { let retries = 3; }\npub fn close() {}\n",
+        )
+        .unwrap();
+        let receipt = crate::watcher::admit_and_index_single_path_with_receipt(
+            "src/db.rs",
+            &source,
+            &shared,
+            shared.current_project_generation(),
+        );
+        assert!(matches!(
+            receipt.outcome,
+            crate::live_index::single_file::ReindexOutcome::Reindexed
+        ));
+        let published_before = shared.published_generation().publication_generation;
+
+        let held = shared.lock_impact_analysis().await;
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            impact_handler(State(state.clone()), Query(hook_impact_params("src/db.rs"))),
+        )
+        .await;
+        drop(held);
+        let text = answer
+            .expect("an edit the watcher already published must not wait for the impact lock")
+            .expect("impact answer");
+        assert!(text.contains("[Added]   fn close"), "{text}");
+        assert!(text.contains("[Changed] fn connect"), "{text}");
+        assert_eq!(
+            shared.published_generation().publication_generation,
+            published_before,
+            "answering from the published copy must not publish"
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_impact_answers_pending_and_the_next_hook_answer_carries_the_edit_once() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("src")).unwrap();
+        let source = project.path().join("src/db.rs");
+        std::fs::write(&source, "pub fn connect() {}\n").unwrap();
+        std::fs::write(project.path().join("src/other.rs"), "pub fn other() {}\n").unwrap();
+        let state = loaded_state(project.path());
+        let shared = state.index.data_plane().clone();
+        let generation = shared.current_project_generation();
+        std::fs::write(&source, "pub fn connect() {}\npub fn close() {}\n").unwrap();
+        let mut publications = shared.subscribe_publications();
+
+        let answer = impact_handler(
+            State(state.clone()),
+            Query(ImpactParams {
+                path: "src/db.rs".to_string(),
+                new_file: None,
+                budget_ms: Some(0),
+            }),
+        )
+        .await;
+        assert_eq!(answer, Err(StatusCode::ACCEPTED));
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), publications.changed())
+            .await
+            .expect("the pending answer starts publishing the edit")
+            .expect("publication signal");
+        let _ = shared.peek_pre_update_snapshot_at_generation("src/db.rs", generation);
+
+        let outline = |state: SidecarState| {
+            outline_handler(
+                State(state),
+                Query(OutlineParams {
+                    path: "src/other.rs".to_string(),
+                    max_tokens: None,
+                    sections: None,
+                }),
+            )
+        };
+        let next = outline(state.clone()).await.expect("outline answer");
+        assert!(
+            next.starts_with("Impact of your edit to src/db.rs: "),
+            "{next}"
+        );
+        assert!(next.contains("[Added]   fn close"), "{next}");
+        let after = outline(state.clone()).await.expect("outline answer");
+        assert!(!after.contains("Impact of your edit"), "{after}");
+    }
+
+    #[tokio::test]
+    async fn hook_impact_answers_an_unchanged_file_without_a_publication() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("src")).unwrap();
+        std::fs::write(project.path().join("src/db.rs"), "pub fn connect() {}\n").unwrap();
+        let state = loaded_state(project.path());
+        let shared = state.index.data_plane().clone();
+        let published_before = shared.published_generation().publication_generation;
+
+        let text = impact_handler(State(state.clone()), Query(hook_impact_params("src/db.rs")))
+            .await
+            .expect("impact answer");
+
+        assert!(text.contains("Status: indexed and unchanged"), "{text}");
+        assert_eq!(
+            shared.published_generation().publication_generation,
+            published_before,
+            "an unchanged file must not publish"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "latency measurement on a synthetic 2,000-file index; run with --ignored --nocapture"]
+    async fn hook_impact_latency_on_a_large_index() {
+        const FILES: usize = 2_000;
+        const SYMBOLS_PER_FILE: usize = 30;
+        let project = tempfile::tempdir().unwrap();
+        for file in 0..FILES {
+            let dir = project.path().join(format!("src/m{:02}", file % 40));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut body = String::new();
+            for symbol in 0..SYMBOLS_PER_FILE {
+                body.push_str(&format!(
+                    "pub fn f_{file}_{symbol}() -> usize {{ g_{symbol}() + {symbol} }}\n"
+                ));
+            }
+            std::fs::write(dir.join(format!("f{file}.rs")), body).unwrap();
+        }
+        let loaded = std::time::Instant::now();
+        let state = loaded_state(project.path());
+        let shared = state.index.data_plane().clone();
+        println!(
+            "load: {} files, {} symbols in {:?}",
+            shared.read().file_count(),
+            shared.read().symbol_count(),
+            loaded.elapsed()
+        );
+        let relative = "src/m07/f7.rs";
+        let source = project.path().join(relative);
+        let generation = shared.current_project_generation();
+
+        let mut hash_skip = Vec::new();
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            crate::watcher::admit_and_index_single_path_with_receipt(
+                relative, &source, &shared, generation,
+            );
+            hash_skip.push(started.elapsed());
+        }
+        println!("unchanged-file publication: {hash_skip:?}");
+
+        let mut unchanged = Vec::new();
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            let answer =
+                impact_handler(State(state.clone()), Query(hook_impact_params(relative))).await;
+            unchanged.push((started.elapsed(), answer.is_ok()));
+        }
+        println!("hook impact, unchanged file: {unchanged:?}");
+
+        let mut edited = Vec::new();
+        for revision in 0..5 {
+            std::fs::write(
+                &source,
+                format!("pub fn f_7_edit_{revision}() -> usize {{ {revision} }}\n"),
+            )
+            .unwrap();
+            let started = std::time::Instant::now();
+            let answer =
+                impact_handler(State(state.clone()), Query(hook_impact_params(relative))).await;
+            edited.push((started.elapsed(), answer.map(|text| text.len())));
+        }
+        println!("hook impact, edited file (no watcher): {edited:?}");
+
+        let mut watcher_first = Vec::new();
+        for revision in 0..5 {
+            std::fs::write(
+                &source,
+                format!("pub fn f_7_watched_{revision}() -> usize {{ {revision} }}\n"),
+            )
+            .unwrap();
+            crate::watcher::admit_and_index_single_path_with_receipt(
+                relative, &source, &shared, generation,
+            );
+            let started = std::time::Instant::now();
+            let answer =
+                impact_handler(State(state.clone()), Query(hook_impact_params(relative))).await;
+            watcher_first.push((started.elapsed(), answer.map(|text| text.len())));
+        }
+        println!("hook impact, edit already published: {watcher_first:?}");
     }
 
     // -----------------------------------------------------------------------
@@ -3187,6 +3553,7 @@ mod tests {
         let params = ImpactParams {
             path: "src/db.rs".to_string(),
             new_file: None,
+            budget_ms: None,
         };
 
         // The handler will try to read src/db.rs from disk (cwd). Since the file
@@ -3225,6 +3592,7 @@ mod tests {
         let params = ImpactParams {
             path: "src/ghost.rs".to_string(),
             new_file: None,
+            budget_ms: None,
         };
         let result = impact_handler(State(state), Query(params)).await;
         assert!(result.is_ok(), "handler must tolerate the watcher race");
@@ -3377,6 +3745,7 @@ mod tests {
         let params = ImpactParams {
             path: "src/foo.rs".to_string(),
             new_file: None,
+            budget_ms: None,
         };
         let result = impact_handler(State(state), Query(params))
             .await
@@ -3430,6 +3799,7 @@ mod tests {
         let params = ImpactParams {
             path: "src/db.rs".to_string(),
             new_file: None,
+            budget_ms: None,
         };
 
         // File doesn't exist on disk — impact must fail open without deleting
@@ -3740,6 +4110,7 @@ mod tests {
             token_stats: TokenStats::new(),
             repo_root: None,
             symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
         };
 
         let map = repo_map_handler(State(state)).await.unwrap();
@@ -3820,6 +4191,7 @@ mod tests {
             token_stats: TokenStats::new(),
             repo_root: Some(project.path().to_path_buf()),
             symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
         };
         let captured = shared.published_source_set().current_generation();
 
@@ -3860,6 +4232,7 @@ mod tests {
             token_stats: TokenStats::new(),
             repo_root: Some(project.path().to_path_buf()),
             symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
         };
         let captured = shared.published_source_set().current_generation();
 
@@ -6802,6 +7175,7 @@ mod tests {
             token_stats: TokenStats::new(),
             repo_root: Some(dir.path().to_path_buf()),
             symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
         };
 
         let leaked = workflow_source_read_handler(

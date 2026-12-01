@@ -521,6 +521,7 @@ struct SessionRecord {
     opened_at: SystemTime,
     /// Epoch millis stored atomically so heartbeats only need a read lock.
     last_seen_at: AtomicU64,
+    impact_follow_ups: Arc<crate::sidecar::ImpactFollowUps>,
 }
 
 impl Clone for SessionRecord {
@@ -536,6 +537,7 @@ impl Clone for SessionRecord {
             pid: self.pid,
             opened_at: self.opened_at,
             last_seen_at: AtomicU64::new(self.last_seen_at.load(Ordering::Relaxed)),
+            impact_follow_ups: Arc::clone(&self.impact_follow_ups),
         }
     }
 }
@@ -1263,6 +1265,7 @@ struct SessionRuntime {
     /// makes `projects=["*"]` expand only to projects open in this session.
     project_indexes:
         HashMap<String, crate::live_index::index_lifecycle::activation::ProjectRuntimeHandle>,
+    impact_follow_ups: Arc<crate::sidecar::ImpactFollowUps>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1696,6 +1699,7 @@ impl DaemonState {
             pid: request.pid,
             opened_at: now,
             last_seen_at: AtomicU64::new(now_epoch_millis()),
+            impact_follow_ups: Default::default(),
         };
         self.sessions.write().insert(session_id.clone(), session);
 
@@ -2651,6 +2655,7 @@ impl DaemonState {
             server,
             working_set: Arc::clone(&session.working_set),
             project_indexes,
+            impact_follow_ups: Arc::clone(&session.impact_follow_ups),
         })
     }
 
@@ -8286,6 +8291,7 @@ fn sidecar_state_for_runtime(runtime: &SessionRuntime) -> SidecarState {
         token_stats: Arc::clone(&runtime.token_stats),
         repo_root: Some(runtime.canonical_root.clone()),
         symbol_cache: Arc::clone(&runtime.symbol_cache),
+        impact_follow_ups: Arc::clone(&runtime.impact_follow_ups),
     }
 }
 
@@ -13032,6 +13038,7 @@ mod tests {
                 pid: Some(777),
                 opened_at: SystemTime::now(),
                 last_seen_at: AtomicU64::new(now_epoch_millis()),
+                impact_follow_ups: Default::default(),
             },
         );
 
