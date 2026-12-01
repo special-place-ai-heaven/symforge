@@ -28,7 +28,7 @@ b7e5b6c2f64fc28f912b87ef7e899cc2996207dcf32694073062fdf2d90414ad  cli/code.rs
 
 1cec75f20525ff65c8be9715f49bcaa0cc98bb0beadd4857d8649bc8891b8d11  cli/harness_command.rs
 
-a99adf5bada34b7ff0518217f3b7fb628333ddef94979d2ec16bfd6fd52fffc4  cli/hook.rs
+092ec1100ff23101c6ff0a18a4b6f64b15818ade5576607f6185e9caed72e005  cli/hook.rs
 
 b10cc5d3fd728f71e816445b937b51c7bf55ab1ff6d4c52e140cbe59cda076f1  cli/init.rs
 
@@ -60,7 +60,7 @@ b9908474fa88337bc16038a70bf3d0ca3115893bddf841d06295b60fdf004e57  codemode/runne
 
 b7b9b4ea16da0fdd49b62e73b38bb6f2e0e01249884ab6d4a34349a9d1b62820  codemode/value.rs
 
-12d4104d03ba96e69ce5c3bb5f3e12c0ddc91faf0a5314c874fb1966ca2b63e1  daemon.rs
+75b25a7a2d5e5591f29c9dfc8ccbbfa7ad0f1ed8a7588e64fb9370f1f5985394  daemon.rs
 
 bcf15572ace2ebfb2893f5072325bfa2df2126b323f87248d60f76cdb12d8141  discovery/mod.rs
 
@@ -246,7 +246,7 @@ ecce3cf57d4d37647abd7b9d6044d373d1984666d95ca3375fd276b7c7857de4  index_lifecycl
 
 31a1d63209d902e658444687e45dd0f9b610cc2a6f97ec2b5694e703ec83bd6c  index_lifecycle/guidance/explore.rs
 
-5e7966349cc95852e41f96d18d9332af5ad81d7097e1fc6ead4f6c7c6cef709c  index_lifecycle/guidance/file_impact.rs
+138bf2179ef6471bd857b752bce2caec7f1ab6cb98c00f173a650f23c7ffc3e5  index_lifecycle/guidance/file_impact.rs
 
 a793e1b869b4d067f66745d68eee9f4b61778396a2598651e0906b80e9735413  index_lifecycle/guidance/file_read.rs
 
@@ -414,9 +414,9 @@ e9bded0e817f58d773b483af7d58856c956096eb8f4ff71130bd3e47d7b3208f  live_index/qua
 
 4cdb8c05262ab54d5feb54a3341a8b0d869da7e49b5c7c7913a8bee024175d14  live_index/search.rs
 
-8794029457f7a56125f442decd6e73b54ef8b7b3604dd2b3b1b733128d92c2f4  live_index/single_file.rs
+e13f59f7fc1b45d9f1ec176acb0fe710cdc01fdd523c3e1c2e750dea725b0b46  live_index/single_file.rs
 
-9bcb572ad51d4295f6fb8fdc3e99d4964886f12487f5ca41fd432f2f492be607  live_index/store.rs
+655a4cd6436820b00d2a8e88f17d294610ae5bbf265b2e0e202ecb01b1e12a5f  live_index/store.rs
 
 9caad0fab128b9176c70b9d6f410b31f56f9b46b070f663bc04ce851abb016f6  live_index/trigram.rs
 
@@ -582,7 +582,7 @@ bcc519ab243cc36c18e16e870fa4ceb62b1528d07744770ed8718a3436b0abfc  protocol/surfa
 
 71b2e138709a6c5b2c07f9990335eea66d9dd68885f61c6daa998a44b5af4b1c  protocol/tool_contract.rs
 
-28bdadad35871ebad25b9e87c4158c09e429c762354ec54cc5bb89f5009d083f  protocol/tools.rs
+9ed8d1ddc4a793600fb604c23e292c51deee29acc60f96e456313a2bf6c25cf4  protocol/tools.rs
 
 ccaa0f8a3ff262982f65a97e4f41b0cdc5e73bb8b5cf6e0ccbac2139ae53ef0d  protocol/tools/tests/find_references.rs
 
@@ -616,15 +616,15 @@ e614f84fae033450f9949a13d90f911459ad55cc29d58ff9981d20d1e33d9dc5  server/mod.rs
 
 0edc6efe3917a718dd73bde560fa102f456de7dfe181bb47ef46093094b78d0f  sidecar/governor.rs
 
-a5d9a4e766d1982b01fd12d30f2f202d8f8afde2128a1bcd9b65de1c63001c13  sidecar/handlers.rs
+7e06d519528a0a7465795024788190f5dfa5215c74428290effdadb45737952a  sidecar/handlers.rs
 
-f908c7af2295e04dfe4fef3751c07e1a32b5ec4d59655ea4c4bb65557f502feb  sidecar/mod.rs
+2b5fd2d401aa14c1a22c9535e29430533fe65cf5befd6ae06cf50899c0e1a5ec  sidecar/mod.rs
 
 a5fe5c59f1aea4dccb8e2d77025292e44f762367b722a9c80d15970ff42e84ca  sidecar/port_file.rs
 
 7f172f208337ad8bdad706d3617e1e98c06cd19730065d8706422d0376e04052  sidecar/router.rs
 
-d02b22e609f97c30ffac2c5152319602bcc017a3a1e65c997264f7541552630e  sidecar/server.rs
+5616c97fdd30dce5225be1ad731478da6f3701a2dee6403020f36c17a062378f  sidecar/server.rs
 
 7fc24d2924ac1377926ba8f88016cfcb575e17ec145c40325fe549d65f0a55ff  stel/a029.rs
 
