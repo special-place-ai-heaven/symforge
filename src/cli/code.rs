@@ -384,7 +384,11 @@ pub fn run_query_cli(args: QueryCliArgs) -> anyhow::Result<MainExit> {
     let root = resolve_target_root(args.root.as_deref())?;
     let started = std::time::Instant::now();
     let result = run_with_resolved_backend(&root, args.project, |backend, _lane| {
-        backend.execute_op_with_completeness(op, kwargs as Map<String, Value>)
+        backend.execute_op_with_completeness(
+            op,
+            kwargs as Map<String, Value>,
+            &std::collections::BTreeSet::new(),
+        )
     })?;
     let duration_ms = started.elapsed().as_millis() as u64;
 

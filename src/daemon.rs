@@ -6709,6 +6709,7 @@ async fn code_query_handler(
     };
     let op = req.op;
     let kwargs = req.kwargs;
+    let already_listed = req.already_listed;
     let op_label = format!("code-query/{}", op.as_str());
     let outcome = state
         .governor
@@ -6739,6 +6740,7 @@ async fn code_query_handler(
                 let res = crate::codemode::execute_op_on_generation(
                     op,
                     kwargs,
+                    &already_listed,
                     &generation,
                     &source_set,
                     Some(&runtime.canonical_root),
@@ -8697,6 +8699,7 @@ mod code_query_revision_tests {
             op: CodeReadOp::SearchText,
             kwargs: Map::new(),
             project: None,
+            already_listed: Default::default(),
         }
     }
 

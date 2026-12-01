@@ -8,6 +8,7 @@
 //!    authenticated local SymForge daemon without spawning a background daemon.
 //! 3. Closures / mock backends for isolated sandbox containment tests.
 
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -69,6 +70,8 @@ pub struct DaemonCodeQueryRequest {
     pub kwargs: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub already_listed: BTreeSet<String>,
 }
 
 /// Observed omissions from one row-producing call, separate from its script value.
@@ -145,6 +148,7 @@ pub trait CodeReadBackend: Send + Sync {
         &self,
         op: CodeReadOp,
         kwargs: Map<String, Value>,
+        _already_listed: &BTreeSet<String>,
     ) -> Result<CodeReadResult, CodeBackendError> {
         self.execute_op(op, kwargs).map(|value| CodeReadResult {
             value,
@@ -310,7 +314,7 @@ impl CodeReadBackend for LocalCodeBackend {
         op: CodeReadOp,
         kwargs: Map<String, Value>,
     ) -> Result<Value, CodeBackendError> {
-        self.execute_op_with_completeness(op, kwargs)
+        self.execute_op_with_completeness(op, kwargs, &BTreeSet::new())
             .map(|result| result.value)
     }
 
@@ -318,11 +322,13 @@ impl CodeReadBackend for LocalCodeBackend {
         &self,
         op: CodeReadOp,
         kwargs: Map<String, Value>,
+        already_listed: &BTreeSet<String>,
     ) -> Result<CodeReadResult, CodeBackendError> {
         let (generation, source_set) = self.snapshot_pair();
         execute_op_on_generation(
             op,
             kwargs,
+            already_listed,
             &generation,
             &source_set,
             self.repo_root.as_deref(),
@@ -337,9 +343,11 @@ impl CodeReadBackend for LocalCodeBackend {
 /// Shared by `LocalCodeBackend`, the daemon `/code-query` handler, and local MCP
 /// `SYMFORGE_SURFACE=code` so warm-daemon and local-fallback modes produce
 /// byte-identical structured JSON.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_op_on_generation(
     op: CodeReadOp,
     kwargs: Map<String, Value>,
+    already_listed: &BTreeSet<String>,
     generation: &Arc<PublishedGeneration>,
     source_set: &Arc<PublishedSourceSet>,
     repo_root: Option<&Path>,
@@ -351,6 +359,7 @@ pub fn execute_op_on_generation(
     let value = execute_value_on_generation(
         op,
         kwargs,
+        already_listed,
         generation,
         source_set,
         repo_root,
@@ -378,6 +387,7 @@ pub fn execute_op_on_generation(
 fn execute_value_on_generation(
     op: CodeReadOp,
     mut kwargs: Map<String, Value>,
+    already_listed: &BTreeSet<String>,
     generation: &Arc<PublishedGeneration>,
     source_set: &Arc<PublishedSourceSet>,
     repo_root: Option<&Path>,
@@ -448,7 +458,7 @@ fn execute_value_on_generation(
                 false,
             )
             .map_err(|err| CodeBackendError::invalid_args(format!("{err:?}")))?;
-            note_withheld(completeness, generation, withheld_paths);
+            note_withheld(completeness, already_listed, generation, withheld_paths);
             let mut out = Vec::with_capacity(exec.result.hits.len());
             for hit in &exec.result.hits {
                 let tier = match hit.tier {
@@ -734,7 +744,12 @@ fn execute_value_on_generation(
                     }
                     admitted
                 });
-                note_withheld(completeness, generation, refused.iter().map(String::as_str));
+                note_withheld(
+                    completeness,
+                    already_listed,
+                    generation,
+                    refused.iter().map(String::as_str),
+                );
                 completeness.omitted_rows = entries.len().saturating_sub(cap);
                 let rows: Vec<Value> = entries
                     .into_iter()
@@ -827,6 +842,7 @@ fn execute_value_on_generation(
             }
             note_withheld(
                 completeness,
+                already_listed,
                 generation,
                 withheld.iter().map(String::as_str),
             );
@@ -949,6 +965,7 @@ fn execute_value_on_generation(
             }
             note_withheld(
                 completeness,
+                already_listed,
                 generation,
                 withheld.iter().map(String::as_str),
             );
@@ -1036,6 +1053,7 @@ fn execute_value_on_generation(
                 completeness.omitted_rows += deps.files.len().saturating_sub(30);
                 note_withheld(
                     completeness,
+                    already_listed,
                     generation,
                     withheld_reference_corpus(
                         &generation.live,
@@ -1156,7 +1174,7 @@ fn execute_value_on_generation(
                 exec.structural,
             )
             .map_err(|e| CodeBackendError::invalid_args(format!("{e:?}")))?;
-            note_withheld(completeness, generation, withheld_paths);
+            note_withheld(completeness, already_listed, generation, withheld_paths);
             completeness.unparsed_files = res.unparsed_files;
             completeness.omitted_rows_inexact = res.unparsed_files != 0;
             completeness.incompatible_grammar_files = exec.incompatible_grammar_files;
@@ -1566,6 +1584,7 @@ fn execute_value_on_generation(
                     };
                     note_withheld(
                         completeness,
+                        already_listed,
                         generation,
                         withheld.iter().map(String::as_str),
                     );
@@ -2296,13 +2315,16 @@ fn withheld_reference_corpus(
 
 fn note_withheld<'a>(
     completeness: &mut CodeReadCompleteness,
+    already_listed: &BTreeSet<String>,
     generation: &PublishedGeneration,
     paths: impl IntoIterator<Item = &'a str>,
 ) {
     let mut paths: Vec<&str> = paths.into_iter().collect();
-    paths.sort_unstable();
     completeness.withheld_files = paths.len();
+    paths.retain(|path| !already_listed.contains(*path));
+    paths.sort_unstable();
     paths.truncate(crate::live_index::search::WITHHELD_PATHS_LISTED);
+    let wanted: HashSet<&str> = paths.iter().copied().collect();
     let live = &generation.live;
     let dispositions: std::collections::HashMap<&str, &crate::domain::FileDisposition> =
         code_mode_withheld(generation)
@@ -2310,7 +2332,7 @@ fn note_withheld<'a>(
             .iter()
             .filter_map(|&i| live.manifest_entries.get(i))
             .filter_map(|entry| Some((entry.path.normalized_utf8.as_deref()?, &entry.disposition)))
-            .filter(|(path, _)| paths.contains(path))
+            .filter(|(path, _)| wanted.contains(path))
             .collect();
     completeness.withheld_listed = paths
         .into_iter()
@@ -2472,7 +2494,7 @@ impl CodeReadBackend for DaemonCodeBackend {
         op: CodeReadOp,
         kwargs: Map<String, Value>,
     ) -> Result<Value, CodeBackendError> {
-        self.execute_op_with_completeness(op, kwargs)
+        self.execute_op_with_completeness(op, kwargs, &BTreeSet::new())
             .map(|result| result.value)
     }
 
@@ -2480,11 +2502,13 @@ impl CodeReadBackend for DaemonCodeBackend {
         &self,
         op: CodeReadOp,
         kwargs: Map<String, Value>,
+        already_listed: &BTreeSet<String>,
     ) -> Result<CodeReadResult, CodeBackendError> {
         let req = DaemonCodeQueryRequest {
             op,
             kwargs,
             project: self.project_override.clone(),
+            already_listed: already_listed.clone(),
         };
         let session = self.session.clone();
         let (result, evidence) = self.handle.block_on(async move {
@@ -2650,6 +2674,7 @@ mod refusal_predicate_tests {
         let result = execute_op_on_generation(
             CodeReadOp::SearchText,
             kwargs,
+            &BTreeSet::new(),
             &generation,
             &source_set,
             None,
@@ -2697,6 +2722,7 @@ mod refusal_predicate_tests {
         execute_op_on_generation(
             op,
             kwargs,
+            &BTreeSet::new(),
             &shared.published_generation(),
             &shared.published_source_set(),
             None,
@@ -2888,6 +2914,7 @@ mod refusal_predicate_tests {
             execute_op_on_generation(
                 CodeReadOp::FindDependents,
                 kwargs,
+                &BTreeSet::new(),
                 &generation,
                 &source_set,
                 None,
@@ -2964,6 +2991,7 @@ mod refusal_predicate_tests {
             let err = execute_op_on_generation(
                 CodeReadOp::SearchText,
                 kwargs,
+                &BTreeSet::new(),
                 &shared.published_generation(),
                 &shared.published_source_set(),
                 None,

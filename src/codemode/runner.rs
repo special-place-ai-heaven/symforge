@@ -310,16 +310,20 @@ fn execute_script_inner(
                     }
                     Ok(kwargs) => {
                         host_calls += 1;
-                        match backend.execute_op_with_completeness(op, kwargs) {
+                        let already_listed: std::collections::BTreeSet<String> = notices
+                            .iter()
+                            .flat_map(|notice| &notice.completeness.withheld_listed)
+                            .map(|entry| entry.path.clone())
+                            .collect();
+                        match backend.execute_op_with_completeness(op, kwargs, &already_listed) {
                             Ok(mut result) => {
                                 result.withheld.retain(|meta| {
                                     !notices.iter().any(|notice| notice.withheld.contains(meta))
                                 });
-                                result.completeness.withheld_listed.retain(|entry| {
-                                    !notices.iter().any(|notice| {
-                                        notice.completeness.withheld_listed.contains(entry)
-                                    })
-                                });
+                                result
+                                    .completeness
+                                    .withheld_listed
+                                    .retain(|entry| !already_listed.contains(&entry.path));
                                 if !result.completeness.is_empty() || !result.withheld.is_empty() {
                                     notices.push(super::CodeReadNotice {
                                         call: host_calls,

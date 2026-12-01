@@ -307,6 +307,7 @@ impl symforge::codemode::CodeReadBackend for CappedBackend {
         &self,
         op: CodeReadOp,
         kwargs: Map<String, Value>,
+        _already_listed: &std::collections::BTreeSet<String>,
     ) -> Result<symforge::codemode::CodeReadResult, CodeBackendError> {
         Ok(symforge::codemode::CodeReadResult {
             value: mock_backend(op, kwargs)?,

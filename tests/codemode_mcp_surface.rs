@@ -240,9 +240,9 @@ async fn code_execute_notices_list_in_scope_withheld_files_and_mirror_them_in_me
         .iter()
         .map(|entry| entry["path"].as_str().expect("listed path"))
         .collect();
-    let expected: Vec<String> = (0..9).map(|i| format!("src/held_{i:02}.rs")).collect();
     assert_eq!(
-        listed, expected,
+        listed,
+        expected_second_listing(),
         "lib/held.rs was listed by the first notice: {tail}"
     );
     assert_eq!(meta["notices"], tail["notices"], "{meta}");
@@ -291,6 +291,62 @@ async fn code_execute_notices_list_in_scope_withheld_files_and_mirror_them_in_me
         !meaning.is_empty() && !meaning.contains("secret_remediate"),
         "a code-surface connection served by a full-env process cannot call secret_remediate: {meaning}"
     );
+}
+
+fn expected_second_listing() -> Vec<String> {
+    (0..10).map(|i| format!("src/held_{i:02}.rs")).collect()
+}
+
+#[tokio::test]
+async fn daemon_proxied_code_execute_fills_the_listing_with_files_not_yet_named() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let (dir, _local) = withheld_listing_server();
+    let daemon_home = TempDir::new().expect("daemon home");
+    let control_state = ControlStateDir::new(daemon_home.path().to_path_buf());
+    let loopback = std::net::Ipv4Addr::LOCALHOST.to_string();
+    let daemon = spawn_daemon_at(&loopback, &control_state)
+        .await
+        .expect("spawn isolated daemon");
+    let session = connect_existing_session_at(
+        dir.path(),
+        "mcp-code-withheld-listing-test",
+        Some(std::process::id()),
+        &control_state,
+    )
+    .await
+    .expect("connect daemon session")
+    .expect("daemon session available");
+    let server = SymForgeServer::new_daemon_proxy(session.clone());
+    let res = symforge::protocol::result_status::with_project_evidence_scope(
+        None,
+        server.dispatch_tool_result_for_tests(
+            "code_execute",
+            json!({"code": WITHHELD_LISTING_SCRIPT}),
+        ),
+    )
+    .await
+    .expect("code_execute over daemon");
+    let text = first_text_block(&res).to_owned();
+    let _ = session.close().await;
+    let _ = daemon.shutdown_tx.send(());
+    assert_ne!(res.is_error, Some(true), "{text}");
+    let (_, tail) = text
+        .split_once(
+            "
+
+Host-call completeness: ",
+        )
+        .unwrap_or_else(|| panic!("missing completeness suffix: {text}"));
+    let tail: Value = serde_json::from_str(tail).expect("notices json");
+    let refs = &tail["notices"][1];
+    assert_eq!(refs["withheld_files"], 12, "{tail}");
+    let listed: Vec<&str> = refs["withheld_listed"]
+        .as_array()
+        .unwrap_or_else(|| panic!("find_references lists withheld files: {tail}"))
+        .iter()
+        .map(|entry| entry["path"].as_str().expect("listed path"))
+        .collect();
+    assert_eq!(listed, expected_second_listing(), "{tail}");
 }
 
 #[tokio::test]
@@ -721,6 +777,7 @@ async fn daemon_proxied_code_execute_preserves_session_across_multiple_calls_and
             op: symforge::codemode::CodeReadOp::SearchSymbols,
             kwargs: serde_json::from_value(json!({"query": "triple"})).unwrap(),
             project: None,
+            already_listed: BTreeSet::new(),
         })
         .await
         .expect("session must still be open on daemon");
