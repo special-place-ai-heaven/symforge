@@ -2106,11 +2106,27 @@ struct WithheldFilesInput {
 }
 
 fn withheld_file_row(live: &LiveIndex, entry: &WithheldFileEntry) -> Value {
-    let findings: Vec<Value> = direct_read_refusal(live, &entry.path)
-        .map(|refusal| refusal.withheld)
-        .unwrap_or_default()
+    let findings = finding_rows(
+        direct_read_refusal(live, &entry.path)
+            .map(|refusal| refusal.withheld)
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|meta| meta.findings),
+    );
+    json!({
+        "path": entry.path,
+        "reason": entry.reason,
+        "rule_ids": entry.rule_ids,
+        "findings": findings,
+        "policy_version": crate::knowledge::SECRET_POLICY_VERSION,
+    })
+}
+
+fn finding_rows(
+    findings: impl IntoIterator<Item = crate::index_lifecycle::guidance::withheld::WithheldFinding>,
+) -> Vec<Value> {
+    findings
         .into_iter()
-        .flat_map(|meta| meta.findings)
         .filter(|finding| finding.line_start > 0)
         .map(|finding| (finding.line_start, finding.line_end, finding.rule_id))
         .collect::<std::collections::BTreeSet<_>>()
@@ -2122,14 +2138,7 @@ fn withheld_file_row(live: &LiveIndex, entry: &WithheldFileEntry) -> Value {
                 "line_end": line_end,
             })
         })
-        .collect();
-    json!({
-        "path": entry.path,
-        "reason": entry.reason,
-        "rule_ids": entry.rule_ids,
-        "findings": findings,
-        "policy_version": crate::knowledge::SECRET_POLICY_VERSION,
-    })
+        .collect()
 }
 
 fn withheld_catalog_entries(
@@ -2831,6 +2840,78 @@ mod refusal_predicate_tests {
                 "path_prefix {spelling:?} must scope like search_text"
             );
         }
+    }
+
+    #[test]
+    fn search_files_path_prefix_spellings_scope_like_the_plain_prefix() {
+        let repo = tempfile::tempdir().unwrap();
+        let shared = every_refusal_reason_index(repo.path());
+        let unscoped = run_named_op(&shared, "search_files", json!({"query": "rs", "limit": 50}));
+        let plain = run_named_op(
+            &shared,
+            "search_files",
+            json!({"query": "rs", "path_prefix": "src", "limit": 50}),
+        );
+        let row_paths = |value: &Value| -> Vec<String> {
+            value
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["path"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let plain_paths = row_paths(&plain.value);
+        assert!(
+            !plain_paths.is_empty() && plain_paths.iter().all(|path| path.starts_with("src/")),
+            "{}",
+            plain.value
+        );
+        assert!(
+            row_paths(&unscoped.value)
+                .iter()
+                .any(|path| !path.starts_with("src/")),
+            "the fixture needs a match outside src: {}",
+            unscoped.value
+        );
+        for spelling in ["./src", "src\\", "/src/", " src "] {
+            let spelled = run_named_op(
+                &shared,
+                "search_files",
+                json!({"query": "rs", "path_prefix": spelling, "limit": 50}),
+            );
+            assert_eq!(
+                spelled.value, plain.value,
+                "path_prefix {spelling:?} must scope like \"src\""
+            );
+        }
+    }
+
+    #[test]
+    fn finding_rows_merge_a_repeated_rule_and_line_pair_split_by_another_finding() {
+        let finding = |rule_id: &str, line: u32| {
+            crate::index_lifecycle::guidance::withheld::WithheldFinding {
+                id: format!("{rule_id}-{line}"),
+                rule_id: rule_id.to_owned(),
+                line_start: line,
+                line_end: line,
+                shape: "shape".to_owned(),
+                confidence: "high".to_owned(),
+                actions: Vec::new(),
+            }
+        };
+        let rows = finding_rows([
+            finding("rule.b", 4),
+            finding("rule.a", 2),
+            finding("rule.b", 4),
+            finding("rule.c", 0),
+        ]);
+        assert_eq!(
+            rows,
+            vec![
+                json!({"rule_id": "rule.a", "line_start": 2, "line_end": 2}),
+                json!({"rule_id": "rule.b", "line_start": 4, "line_end": 4}),
+            ]
+        );
     }
 
     #[test]

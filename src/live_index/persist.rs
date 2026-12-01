@@ -1008,8 +1008,7 @@ pub struct ArtifactExportReport {
 impl ArtifactExportReport {
     pub fn receipt_line(&self) -> String {
         let mut line = format!(
-            "Artifact exported: {} ({} bytes compressed from {} for {} file(s)); git_visibility={}
-Withheld files: {}",
+            "Artifact exported: {} ({} bytes compressed from {} for {} file(s)); git_visibility={}\nWithheld files: {}",
             self.path.display(),
             self.compressed_bytes,
             self.raw_bytes,
@@ -1024,10 +1023,7 @@ Withheld files: {}",
             .withheld_listed
             .iter()
             .map(|entry| {
-                let reason = serde_json::to_value(entry.reason)
-                    .ok()
-                    .and_then(|value| value.as_str().map(str::to_owned))
-                    .unwrap_or_default();
+                let reason = entry.reason.as_str();
                 if entry.rule_ids.is_empty() {
                     format!("{} [{reason}]", entry.path)
                 } else {

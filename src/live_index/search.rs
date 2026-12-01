@@ -332,6 +332,20 @@ pub enum WithheldReason {
     Unclassified,
 }
 
+impl WithheldReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SensitivePath => "sensitive_path",
+            Self::SensitiveContent => "sensitive_content",
+            Self::ContentNotInspected => "content_not_inspected",
+            Self::Oversized => "oversized",
+            Self::UnverifiedSinceRestore => "unverified_since_restore",
+            Self::ScopeExcluded => "scope_excluded",
+            Self::Unclassified => "unclassified",
+        }
+    }
+}
+
 pub(crate) fn withheld_catalog_entries(
     live: &LiveIndex,
     catalog: &CodeModeWithheld,
@@ -2588,6 +2602,24 @@ pub fn reorder_hits_by_frecency_fusion(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn withheld_reason_label_matches_its_wire_name() {
+        for reason in [
+            WithheldReason::SensitivePath,
+            WithheldReason::SensitiveContent,
+            WithheldReason::ContentNotInspected,
+            WithheldReason::Oversized,
+            WithheldReason::UnverifiedSinceRestore,
+            WithheldReason::ScopeExcluded,
+            WithheldReason::Unclassified,
+        ] {
+            assert_eq!(
+                serde_json::to_value(reason).unwrap(),
+                serde_json::Value::String(reason.as_str().to_owned())
+            );
+        }
+    }
+
     use std::collections::HashMap;
     use std::time::{Duration, Instant, SystemTime};
 

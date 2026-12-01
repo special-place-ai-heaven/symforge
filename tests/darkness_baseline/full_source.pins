@@ -48,7 +48,7 @@ afd6b2491b83645a0efbf5b6df1ce5898b9ec6450cc2bd17aaed56bc251660db  cli/update.rs
 
 6b5ebddfb76c15316c1ca393ba63fbf138c66556dbc04e5f2319d50fb6729e54  cli/version.rs
 
-00990a458df657b6bbf0232739b4e6a792532437b24987f6ca3bcdf66c9d7863  codemode/backend.rs
+6528f60070e008531f26af83bdfe3f59e65846400acfbc256d359fa487d65846  codemode/backend.rs
 
 fcddbb58f1bdc7fb266220cb1c298f161a1b9e02625bd46b31587e25239145eb  codemode/catalog.rs
 
@@ -404,7 +404,7 @@ f273b4114c254d900814a55d00beb2003a2621e70e56df3ae98d824dc0045ba6  live_index/kno
 
 31c8bdec782769fd3ac350aff34a56a62f015c05abcdda9da4ba40eca26622b1  live_index/mod.rs
 
-d6dd92bde1b5db3ae2ed64dd6832213adb82f63e721749445e781279404aa646  live_index/persist.rs
+5bb579d2c713d1fbc394188ff2efe78dc81d188ce16201117c4dc7108f49a301  live_index/persist.rs
 
 e9bded0e817f58d773b483af7d58856c956096eb8f4ff71130bd3e47d7b3208f  live_index/qualified_usages.rs
 
@@ -412,7 +412,7 @@ e9bded0e817f58d773b483af7d58856c956096eb8f4ff71130bd3e47d7b3208f  live_index/qua
 
 47eac41dc97e1b8ae7d264ec80b2fb51c369aa3a44c92b7fe2a0a8d586cde4cb  live_index/rank_signals.rs
 
-419251c6aa2bf34b7d9809ccda023b64fd7cc79cd3b500e2c6ef61d748a7554d  live_index/search.rs
+6e5afb268a0416e63031f559830624a895ef82e48b010ab0ac900a1f3e8e1a45  live_index/search.rs
 
 8794029457f7a56125f442decd6e73b54ef8b7b3604dd2b3b1b733128d92c2f4  live_index/single_file.rs
 
