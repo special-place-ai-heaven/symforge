@@ -67,7 +67,7 @@ This ledger tracks every finding from the 2026-12-01 review of SymForge, from re
 | SC-1 | Placeholders withheld whole files: bracketed redaction text, tag-style markers, dollar references, auth-header placeholders | In review | fix/llm-feedback-detector | src/knowledge/placeholder_form_tests.rs; census over 6 local repos: 616 files withheld before, all confirmed false alarms by the owner |
 | SC-2 | Review found a placeholder glued to an opening quote lets the next literal through | In flight | round-2 workflow | Test-first fix with withheld control rows |
 | SC-3 | Replace whole-file withholding with output masking; index and search every file | In flight | round-2 workflow | Same-length whole-value mask on every output path |
-| SC-4 | Confidence tiers: provider formats and private keys always; random values only outside tests, fixtures, docs, examples and i18n; placeholders never | In flight | round-2 workflow | — |
+| SC-4 | Confidence tiers: provider formats and private keys always; random values only outside tests, fixtures, docs, examples and i18n; placeholders never | In flight | round-2 workflow | Shell defaults such as a dollar-brace NAME colon-dash default are judged by the default value like any other value: placeholder defaults pass, random-looking defaults are masked and listed |
 | SC-5 | Edits over masked values: keep, replace, never write a mask to disk | In flight | round-2 workflow | Only partial or moved masks refused, with an exact instruction |
 | SC-6 | Secret listing operation, WARNING headline in status and session start, warning ahead of any result with a masked value | In flight | round-2 workflow | — |
 | SC-7 | Team export and anything committable carry only masked content | In flight | round-2 workflow | — |
@@ -111,7 +111,7 @@ This ledger tracks every finding from the 2026-12-01 review of SymForge, from re
 | IX-13 | The base-plus-overlay view in src/live_index/view.rs is carried but found redundant by its own decision record | Open | — | Remove or repurpose as the per-process dirty-file patch |
 | IX-14 | A map fix measured at 36 s to 69 ms sits on local branches and is not on main | Open | — | Check whether newer work superseded it; land or drop with evidence |
 | IX-15 | Engine spike: every candidate on one benchmark, judged by code and measurement only | Open | — | Fixed-snapshot control, heed/LMDB, SQLite WAL, redb 5.x, fjall, Turso, own segments; text search: own trigram planner, xgrep-search, reflex-search, csearch-rs. Profile open_read_only and one publication first |
-| IX-16 | Remove the classic tool surface, the compact facade and the daemon relay once readers map the store | Open | — | Owner decision for the next major release; keep embed, symforge q, symforge code run, the read gate and the edit replay store |
+| IX-16 | Every capability reachable from code mode, then decide on the separate 40-tool listing | Open | — | About 13 tools have no code-mode function yet (health, checkpoint_now, explore, validate_file_syntax, review_knowledge, curate_knowledge, analyze_file_impact, index_folder, secret_remediate, ask, conventions, context_inventory, batch edits); port them first. Removing the listing itself is an owner decision and saves maintenance, not tokens, because code mode is already the default |
 | IX-17 | No baseline for tokens per task | Open | — | Free scripted run on every pull request; paid three-arm run at each phase end (owner approves spend) |
 
 ## MCP surface (MCP)
@@ -119,6 +119,7 @@ This ledger tracks every finding from the 2026-12-01 review of SymForge, from re
 | Id | Item | State | Lane | Evidence or next step |
 |---|---|---|---|---|
 | MCP-1 | SymForge skills (SEP-2640) do not reach Claude Code when telemetry is off | Open | — | Server matches the spec. Claude Code's docs say MCP skills need feature-flag fetching, which DISABLE_TELEMETRY turns off; confirm with /status or a debug log. The owner keeps telemetry off on purpose, so the skills must reach models another way: see MCP-7 |
+| MCP-8 | After an upgrade, harness guidance stays stale until someone runs symforge update | Open | — | Owner: init owns the CLAUDE.md and AGENTS.md managed blocks. The session-start hook checks the block's version stamp and refreshes only SymForge-managed content (guidance block, skill files) so the next launch sees the change |
 | MCP-7 | Deliver the same skills without relying on client feature flags | Open | — | One source of truth for the skill texts: served over MCP where the client allows it, written by init as filesystem skills (init already has an opt-in for one code-mode skill), and summarised in code_search output so a model learns the workflows from its first call |
 | MCP-2 | Skill texts are stale: they recommend group_by "symbol" (does nothing), and omit completeness notices, limits (timeout, 64 calls, spill past 32k characters, rows per file), symforge_edit apply and if_match | Open | — | Same advice also in src/cli/init.rs guidance; update with this batch |
 | MCP-3 | Tasks never declared on the code surface; the existing index_folder task uses a 5-minute lifetime and 1 s polling | Open | — | Declare on the code surface or remove; lifetime at least 1 h, polling 10 s |
@@ -130,7 +131,7 @@ This ledger tracks every finding from the 2026-12-01 review of SymForge, from re
 
 | Id | Item | State | Lane | Evidence or next step |
 |---|---|---|---|---|
-| OPS-1 | CLAUDE.md says rmcp 3.5.0; the vendored copy is 3.10.0 | Parked | — | Owner edits CLAUDE.md |
+| OPS-1 | The repo CLAUDE.md says rmcp 3.5.0 (vendored copy is 3.10.0) and its architecture section predates this plan | Open | — | Owner approved the update; lands with the batch |
 | OPS-2 | Commit the hook findings report without private details | Open | — | Lands with the hook branch |
 | OPS-3 | 738 MB of set-aside snapshots in the symforge repo's quarantine | Open | — | Clear after HK-6 merges |
 | OPS-4 | A superseded local branch from the earlier index-speed campaign | Parked | — | Owner approves deleting it |
