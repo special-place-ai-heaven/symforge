@@ -1964,7 +1964,7 @@ pub fn merge_symforge_hooks_for(settings: &mut Value, binary_path: &str, surface
 fn build_post_tool_use_entries(binary_path: &str) -> Vec<Value> {
     vec![json!({
         "matcher": "Read|Edit|Write|Grep",
-        "hooks": [{"type": "command", "command": format!("{binary_path} hook"), "timeout": 5}]
+        "hooks": [{"type": "command", "command": format!("{binary_path} hook"), "timeout": 5, "async": true}]
     })]
 }
 
@@ -3898,6 +3898,26 @@ mod tests {
         let prompt = &result["hooks"]["UserPromptSubmit"][0];
         let prompt_cmd = prompt["hooks"][0]["command"].as_str().unwrap();
         assert_eq!(prompt_cmd, "/usr/local/bin/symforge hook prompt-submit");
+    }
+
+    #[test]
+    fn test_init_post_tool_use_hook_runs_in_background_and_context_hooks_do_not() {
+        let result = run_merge(json!({}));
+
+        let post_handler = &result["hooks"]["PostToolUse"][0]["hooks"][0];
+        assert_eq!(
+            post_handler["async"],
+            Value::Bool(true),
+            "the after-tool hook must never delay the tool call it follows: {post_handler}"
+        );
+        assert_eq!(post_handler["timeout"], 5);
+        for event in ["SessionStart", "UserPromptSubmit", "PreToolUse"] {
+            let handler = &result["hooks"][event][0]["hooks"][0];
+            assert!(
+                handler.get("async").is_none(),
+                "{event} context must arrive before the turn it serves: {handler}"
+            );
+        }
     }
 
     #[test]

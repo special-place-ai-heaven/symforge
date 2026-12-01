@@ -15,10 +15,10 @@
 //!   1. `no_sidecar` — sidecar descriptor missing and daemon fallback fails.
 //!      Exercises `record_hook_outcome_with_detail(NoSidecar,
 //!      reason="sidecar_port_missing")`.
-//!   2. `stale_port` — sidecar descriptor present but the listener never accepts,
-//!      so the subprocess's 50ms HTTP read times out. Exercises
+//!   2. `refused_sidecar_without_daemon` — sidecar descriptor present but its
+//!      port is closed and no daemon port record exists. Exercises
 //!      `record_hook_outcome_with_detail(NoSidecar,
-//!      reason="sidecar_port_stale")`.
+//!      reason="sidecar_port_stale")` and the once-per-window hint.
 //!   3. `routed_success` — sidecar descriptor points at a minimal in-test TCP
 //!      responder that returns `HTTP/1.1 200 OK`. Exercises the plain
 //!      `record_hook_outcome(Routed)` call on the success path.
@@ -27,9 +27,9 @@
 //!      `SYMFORGE_HOME`. Pins the stale-sidecar daemon fallback: the hook
 //!      must serve the daemon's ENRICHED body and record `DaemonFallback`,
 //!      not fail open. This is the reliability-gap regression guard.
-//!   5. `stale_sidecar_and_dead_daemon` — both unreachable. Pins the
-//!      degrade-to-pass-through guarantee: no hang, no error, recorded as
-//!      `no-sidecar`.
+//!   5. `unanswered_read` — sidecar and daemon both accept and never answer.
+//!      Pins the degrade-to-pass-through guarantee: the hook stops at its
+//!      budget and records `sidecar-error` with `reason=timeout`.
 //!
 //! The adoption-log sites assert against the tab-separated substring format
 //! written by `append_hook_adoption_event*`:
@@ -115,37 +115,6 @@ fn run_hook_no_sidecar_writes_source_read_no_sidecar_event() {
     );
 }
 
-/// Pin site 2: port file present, HTTP read times out.
-#[test]
-fn run_hook_stale_port_writes_source_read_no_sidecar_event() {
-    let tmp = TempDir::new().expect("tempdir creation");
-    let home = TempDir::new().expect("control-state tempdir creation");
-
-    // Bind an ephemeral port and HOLD the listener for the entire test —
-    // never accept. Subprocess's TCP connect may succeed (SYN queued) or
-    // fail depending on backlog; either way the 50ms read timeout in
-    // `sync_http_get_with_timeout` trips, producing an `Err` that drives
-    // `run_hook` into the stale-port branch.
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind stale-port listener");
-    let stale_port = listener.local_addr().expect("stale-port local_addr").port();
-    write_sidecar_descriptor(home.path(), tmp.path(), stale_port);
-
-    let contents = run_hook_in_tempdir_with_env(
-        tmp.path(),
-        READ_PAYLOAD,
-        &[("SYMFORGE_HOME", home.path().to_string_lossy().as_ref())],
-    )
-    .1;
-    drop(listener);
-
-    assert!(
-        contents.contains("\tsource-read\tno-sidecar"),
-        "log must contain a tab-separated `source-read\\tno-sidecar` entry \
-         (regression: record_hook_outcome_with_detail removed from the \
-         stale-port dispatch branch); got:\n{contents}"
-    );
-}
-
 /// Pin site 3: port file points at a responder; HTTP call succeeds.
 #[test]
 fn run_hook_routed_success_writes_source_read_routed_event() {
@@ -158,8 +127,8 @@ fn run_hook_routed_success_writes_source_read_routed_event() {
 
     // Minimal multi-shot HTTP responder. Started BEFORE the subprocess
     // spawns so the accept loop is already waiting when the subprocess
-    // connects — the 50ms HTTP_TIMEOUT leaves no room for thread start-up
-    // races. GET /health answers a DaemonHealth JSON body (the descriptor
+    // connects, so no thread start-up race can eat the hook budget.
+    // GET /health answers a DaemonHealth JSON body (the descriptor
     // boot-epoch probe; no epoch = legacy-compatible accept for a legacy
     // descriptor); any other request gets a fixed 200-OK and drops the
     // stream, which closes the connection and lets the subprocess's
@@ -1063,7 +1032,8 @@ fn assert_descriptor_daemon_failure_rediscovers_different_session(
 #[test]
 fn run_hook_stale_sidecar_with_live_daemon_routes_via_daemon_fallback() {
     // 1. Dead sidecar: bind-and-hold a port that never accepts, so the
-    //    subprocess's 50ms HTTP read trips into the stale-sidecar branch.
+    //    first request runs out of its share of the budget and the hook
+    //    falls back to the daemon with the rest.
     let dead_sidecar = TcpListener::bind("127.0.0.1:0").expect("bind dead sidecar listener");
     let stale_port = dead_sidecar
         .local_addr()
@@ -1121,52 +1091,252 @@ fn run_hook_stale_sidecar_with_live_daemon_routes_via_daemon_fallback() {
     );
 }
 
-/// Pin the degrade-to-pass-through guarantee: when BOTH the sidecar and the
-/// daemon are unreachable, the hook must still fail open cleanly (no hang, no
-/// error) and record `no-sidecar` with the stale reason.
-#[test]
-fn run_hook_stale_sidecar_and_dead_daemon_degrades_to_pass_through() {
-    // Dead sidecar (HTTP times out).
-    let dead_sidecar = TcpListener::bind("127.0.0.1:0").expect("bind dead sidecar listener");
-    let stale_port = dead_sidecar
-        .local_addr()
-        .expect("dead sidecar local_addr")
-        .port();
+fn adoption_row_columns<'a>(log: &'a str, lane: &str) -> Vec<(&'a str, &'a str)> {
+    let row = log
+        .lines()
+        .find(|line| line.contains(lane))
+        .unwrap_or_else(|| panic!("no `{lane}` row in adoption log:\n{log}"));
+    row.split('\t')
+        .filter_map(|column| column.split_once('='))
+        .collect()
+}
 
-    // Dead daemon: bind-and-hold a port pointed at by the daemon port file but
-    // never accept, so the daemon fallback's first HTTP round-trip times out.
-    let dead_daemon = TcpListener::bind("127.0.0.1:0").expect("bind dead daemon listener");
-    let dead_daemon_port = dead_daemon
-        .local_addr()
-        .expect("dead daemon local_addr")
-        .port();
+fn adoption_column<'a>(columns: &[(&'a str, &'a str)], key: &str) -> Option<&'a str> {
+    columns
+        .iter()
+        .find_map(|(name, value)| (*name == key).then_some(*value))
+}
+
+fn hint_marker_path(home: &Path) -> std::path::PathBuf {
+    symforge::paths::control_state_path(
+        &symforge::domain::ControlStateDir::new(home.to_path_buf()),
+        "hook-hint-shown",
+    )
+}
+
+#[test]
+fn run_hook_slow_impact_answer_within_budget_is_routed() {
+    const IMPACT_MARKER: &str = "IMPACT_ANSWERED_AFTER_120_MS";
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow sidecar listener");
+    let port = listener.local_addr().expect("slow sidecar address").port();
+    listener
+        .set_nonblocking(true)
+        .expect("set slow sidecar non-blocking");
+    let mock = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(error) => panic!("slow sidecar accept failed: {error}"),
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            if read_http_request(&mut stream).is_empty() {
+                continue;
+            }
+            thread::sleep(Duration::from_millis(120));
+            write_http_frame(&mut stream, "200 OK", IMPACT_MARKER);
+            wait_for_mock_client_close(&mut stream);
+            return;
+        }
+        panic!("hook never asked the slow sidecar for impact");
+    });
 
     let tmp = TempDir::new().expect("tempdir creation");
-
-    let home = TempDir::new().expect("home tempdir creation");
-    write_sidecar_descriptor(home.path(), tmp.path(), stale_port);
-    write_daemon_port(home.path(), dead_daemon_port);
-
+    let home = TempDir::new().expect("control-state tempdir creation");
+    write_sidecar_descriptor(home.path(), tmp.path(), port);
     let (stdout, log) = run_hook_in_tempdir_with_env(
+        tmp.path(),
+        r#"{"tool_name":"Edit","tool_input":{"file_path":"src/foo.rs"}}"#,
+        &[("SYMFORGE_HOME", home.path().to_string_lossy().as_ref())],
+    );
+    mock.join().expect("slow sidecar thread joins");
+
+    assert!(
+        stdout.contains(IMPACT_MARKER),
+        "an impact answer inside the after-edit budget must reach the agent; got:\n{stdout}"
+    );
+    assert!(
+        log.contains("\tpost-edit-impact\trouted"),
+        "a served impact answer is routed work; got:\n{log}"
+    );
+}
+
+#[test]
+fn run_hook_unanswered_read_reports_timeout_at_its_budget() {
+    let silent_sidecar = TcpListener::bind("127.0.0.1:0").expect("bind silent sidecar");
+    let sidecar_port = silent_sidecar.local_addr().expect("sidecar address").port();
+    let silent_daemon = TcpListener::bind("127.0.0.1:0").expect("bind silent daemon");
+    let daemon_port = silent_daemon.local_addr().expect("daemon address").port();
+
+    let tmp = TempDir::new().expect("tempdir creation");
+    let home = TempDir::new().expect("control-state tempdir creation");
+    write_sidecar_descriptor(home.path(), tmp.path(), sidecar_port);
+    write_daemon_port(home.path(), daemon_port);
+
+    let started = Instant::now();
+    let (stdout, log, stderr) = run_hook_in_tempdir_with_env_and_stderr(
         tmp.path(),
         READ_PAYLOAD,
         &[("SYMFORGE_HOME", home.path().to_string_lossy().as_ref())],
     );
+    let wall = started.elapsed();
+    drop(silent_sidecar);
+    drop(silent_daemon);
 
-    drop(dead_sidecar);
-    drop(dead_daemon);
-
-    // Must degrade to a valid fail-open JSON pass-through, never the enriched
-    // marker (no daemon served it) and never a crash.
+    let parsed: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("hook output must be valid fail-open JSON");
+    assert_eq!(parsed["hookSpecificOutput"]["additionalContext"], "");
+    let columns = adoption_row_columns(&log, "\tsource-read\tsidecar-error");
+    assert_eq!(
+        adoption_column(&columns, "reason"),
+        Some("timeout"),
+        "an unanswered request is a timeout, not a missing sidecar; log:\n{log}"
+    );
+    assert_eq!(adoption_column(&columns, "endpoint"), Some("/outline"));
+    assert_eq!(adoption_column(&columns, "budget_ms"), Some("1000"));
+    let elapsed_ms: u64 = adoption_column(&columns, "elapsed_ms")
+        .expect("timeout row carries elapsed_ms")
+        .parse()
+        .expect("elapsed_ms is a number");
     assert!(
-        !stdout.contains(ENRICHED_MARKER),
-        "no enrichment source is reachable, so stdout must not contain the \
-         daemon marker; got:\n{stdout}"
+        (900..=1300).contains(&elapsed_ms),
+        "the read budget is 1 s; elapsed_ms={elapsed_ms}"
     );
     assert!(
-        log.contains("\tsource-read\tno-sidecar"),
-        "both sidecar and daemon unreachable must degrade to no-sidecar; \
-         got:\n{log}"
+        wall >= Duration::from_millis(900) && wall < Duration::from_secs(5),
+        "the hook must give the read its whole budget and then stop; wall={wall:?}"
+    );
+    assert!(!log.contains("sidecar_port_stale"));
+    assert!(
+        !stderr.contains("symforge init"),
+        "a server that is slow to answer must not be reported as missing; stderr:\n{stderr}"
+    );
+    assert!(!hint_marker_path(home.path()).exists());
+}
+
+#[test]
+fn run_hook_refused_sidecar_without_daemon_prints_the_unreachable_hint_once() {
+    let closed_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind port to close");
+        listener.local_addr().expect("closed port address").port()
+    };
+    let tmp = TempDir::new().expect("tempdir creation");
+    let home = TempDir::new().expect("control-state tempdir creation");
+    write_sidecar_descriptor(home.path(), tmp.path(), closed_port);
+    let env = [("SYMFORGE_HOME", home.path().to_string_lossy().into_owned())];
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+    let (_, log, first_stderr) =
+        run_hook_in_tempdir_with_env_and_stderr(tmp.path(), READ_PAYLOAD, &env);
+    let (_, _, second_stderr) =
+        run_hook_in_tempdir_with_env_and_stderr(tmp.path(), READ_PAYLOAD, &env);
+
+    let columns = adoption_row_columns(&log, "\tsource-read\tno-sidecar");
+    assert_eq!(
+        adoption_column(&columns, "reason"),
+        Some("sidecar_port_stale")
+    );
+    assert!(
+        first_stderr.contains("No SymForge server answered on 127.0.0.1")
+            && first_stderr.contains("symforge init"),
+        "a refused sidecar with no daemon record must print the hint; stderr:\n{first_stderr}"
+    );
+    assert!(
+        !second_stderr.contains("No SymForge server answered"),
+        "the hint must not repeat inside its window; stderr:\n{second_stderr}"
+    );
+}
+
+#[test]
+fn run_hook_http_404_records_status_and_endpoint() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock sidecar listener");
+    let port = listener.local_addr().expect("mock sidecar address").port();
+    let mock =
+        thread::spawn(move || serve_mock_http_response(listener, "404 Not Found", "not indexed"));
+    let tmp = TempDir::new().expect("tempdir creation");
+    let home = TempDir::new().expect("control-state tempdir creation");
+    write_sidecar_descriptor(home.path(), tmp.path(), port);
+
+    let (_, log) = run_hook_in_tempdir_with_env(
+        tmp.path(),
+        READ_PAYLOAD,
+        &[("SYMFORGE_HOME", home.path().to_string_lossy().as_ref())],
+    );
+    mock.join().expect("mock sidecar thread joins");
+
+    let columns = adoption_row_columns(&log, "\tsource-read\tsidecar-error");
+    assert_eq!(adoption_column(&columns, "reason"), Some("http_failure"));
+    assert_eq!(adoption_column(&columns, "status"), Some("404"));
+    assert_eq!(adoption_column(&columns, "endpoint"), Some("/outline"));
+}
+
+#[test]
+fn run_hook_read_outside_workspace_sends_nothing() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind counting sidecar");
+    let port = listener
+        .local_addr()
+        .expect("counting sidecar address")
+        .port();
+    listener
+        .set_nonblocking(true)
+        .expect("set counting sidecar non-blocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counter = {
+        let stop = Arc::clone(&stop);
+        let connections = Arc::clone(&connections);
+        thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        connections.fetch_add(1, Ordering::SeqCst);
+                        write_http_response(&mut stream, "404 Not Found", "");
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        })
+    };
+
+    let tmp = TempDir::new().expect("tempdir creation");
+    let elsewhere = TempDir::new().expect("outside tempdir creation");
+    let home = TempDir::new().expect("control-state tempdir creation");
+    write_sidecar_descriptor(home.path(), tmp.path(), port);
+    std::fs::write(home.path().join(ADOPTION_LOG_FILE), "").expect("seed adoption log");
+    let outside = elsewhere.path().join("lib.rs");
+    let payload = serde_json::json!({
+        "tool_name": "Read",
+        "tool_input": {"file_path": outside.to_string_lossy()},
+    })
+    .to_string();
+
+    let (stdout, log) = run_hook_in_tempdir_with_env(
+        tmp.path(),
+        &payload,
+        &[("SYMFORGE_HOME", home.path().to_string_lossy().as_ref())],
+    );
+    stop.store(true, Ordering::SeqCst);
+    counter.join().expect("counting sidecar joins");
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("hook output must be valid fail-open JSON");
+    assert_eq!(parsed["hookSpecificOutput"]["additionalContext"], "");
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        0,
+        "a file outside the workspace must not reach the sidecar"
+    );
+    assert!(
+        log.is_empty(),
+        "nothing was asked, so nothing is recorded; got:\n{log}"
     );
 }
 
