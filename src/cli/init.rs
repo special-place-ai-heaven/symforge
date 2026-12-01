@@ -3731,6 +3731,7 @@ refs = find_references(name="parse_config")
 | Repo overview | `repo_map` (`detail="compact"` first on large repos) |
 | Before reading a file | `file_context` — outline/imports/consumers; `file_content` only when exact text is needed |
 | Before grepping | `search_text(group_by="symbol")` |
+| Shell search or print of indexed source (rg, git grep, cat) | the same: `search_text` / `file_context` / `get_symbol`; the shell bypasses the index |
 | Find a function/class/type | `search_symbols`; exact source via `get_symbol` |
 | Callers / usage | `find_references`, `find_dependents`; deep dive via `symbol_context` |
 | Editing a symbol | `symforge_edit` (a tool, not `code_execute`) |
@@ -4001,6 +4002,25 @@ mod tests {
 
         let lowered = run_merge(json!({"hooks": {"PostToolUse": [symforge_hook_entry("", 3)]}}));
         assert_eq!(lowered["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"], 5);
+    }
+
+    #[test]
+    fn test_init_installs_no_shell_hook() {
+        let result = run_merge(json!({}));
+        for (event, entries) in result["hooks"].as_object().unwrap() {
+            for entry in entries.as_array().unwrap() {
+                assert!(
+                    !entry["matcher"].as_str().unwrap_or("").contains("Bash"),
+                    "{event} must not watch shell commands: {entry}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn code_guidance_steers_shell_search_of_indexed_source_to_the_index() {
+        let code = guidance_block(InitSurface::Code);
+        assert!(code.contains("git grep"), "{code}");
     }
 
     #[test]
