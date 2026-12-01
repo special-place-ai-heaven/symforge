@@ -437,7 +437,8 @@ fn execute_value_on_generation(
 
     match op {
         CodeReadOp::SearchSymbols => {
-            let input: crate::protocol::tools::SearchSymbolsInput = decode_op_args(op, kwargs)?;
+            let input: crate::protocol::tools::SearchSymbolsInput =
+                decode_op_args(op, kwargs, notes)?;
             if let Some(q) = input.query.as_deref()
                 && crate::knowledge::guard_query(q).is_err()
             {
@@ -500,7 +501,7 @@ fn execute_value_on_generation(
         }
 
         CodeReadOp::GetSymbol => {
-            let input: crate::protocol::tools::GetSymbolInput = decode_op_args(op, kwargs)?;
+            let input: crate::protocol::tools::GetSymbolInput = decode_op_args(op, kwargs, notes)?;
             let targets: Vec<crate::protocol::tools::SymbolTarget> =
                 if let Some(list) = input.targets {
                     if list.is_empty() {
@@ -718,7 +719,8 @@ fn execute_value_on_generation(
 
         CodeReadOp::FindReferences => {
             let context = take_hit_context(&mut kwargs)?;
-            let input: crate::protocol::tools::FindReferencesInput = decode_op_args(op, kwargs)?;
+            let input: crate::protocol::tools::FindReferencesInput =
+                decode_op_args(op, kwargs, notes)?;
             if input.name.trim().is_empty() {
                 return Err(CodeBackendError::invalid_args("name must be non-empty"));
             }
@@ -906,7 +908,8 @@ fn execute_value_on_generation(
         }
 
         CodeReadOp::FindDependents => {
-            let input: crate::protocol::tools::FindDependentsInput = decode_op_args(op, kwargs)?;
+            let input: crate::protocol::tools::FindDependentsInput =
+                decode_op_args(op, kwargs, notes)?;
             let norm_path =
                 crate::index_lifecycle::guidance::read_gate::normalize_requested_path(&input.path);
             if let Some(refusal) = direct_read_refusal(&generation.live, &norm_path) {
@@ -989,7 +992,8 @@ fn execute_value_on_generation(
                 .get("include_tests")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let input: crate::protocol::tools::GetFileContextInput = decode_op_args(op, kwargs)?;
+            let input: crate::protocol::tools::GetFileContextInput =
+                decode_op_args(op, kwargs, notes)?;
             if let Some(secs) = crate::protocol::read_tools::visible_sections(&input.sections) {
                 for sec in &secs {
                     if !matches!(sec.as_str(), "outline" | "imports" | "consumers") {
@@ -1104,7 +1108,7 @@ fn execute_value_on_generation(
 
         CodeReadOp::FileContent => {
             let mut input: crate::protocol::tools::GetFileContentInput =
-                decode_op_args(op, kwargs)?;
+                decode_op_args(op, kwargs, notes)?;
             input.path =
                 crate::index_lifecycle::guidance::read_gate::normalize_requested_path(&input.path);
             crate::protocol::read_tools::normalize_file_content_aliases(&mut input)
@@ -1162,7 +1166,8 @@ fn execute_value_on_generation(
         }
 
         CodeReadOp::SearchText => {
-            let mut input: crate::protocol::tools::SearchTextInput = decode_op_args(op, kwargs)?;
+            let mut input: crate::protocol::tools::SearchTextInput =
+                decode_op_args(op, kwargs, notes)?;
             if let Some(q) = input.query.as_deref()
                 && crate::knowledge::guard_query(q).is_err()
             {
@@ -1275,7 +1280,8 @@ fn execute_value_on_generation(
         }
 
         CodeReadOp::SearchFiles => {
-            let input: crate::protocol::tools::SearchFilesInput = decode_op_args(op, kwargs)?;
+            let input: crate::protocol::tools::SearchFilesInput =
+                decode_op_args(op, kwargs, notes)?;
             let q = input.query.trim();
             if q.is_empty() {
                 return Err(CodeBackendError::invalid_args("query must be non-empty"));
@@ -1367,7 +1373,7 @@ fn execute_value_on_generation(
         }
 
         CodeReadOp::RepoMap => {
-            let input: crate::protocol::tools::GetRepoMapInput = decode_op_args(op, kwargs)?;
+            let input: crate::protocol::tools::GetRepoMapInput = decode_op_args(op, kwargs, notes)?;
             let detail = input.detail.as_deref().unwrap_or("compact");
             let max_files = input.max_files.unwrap_or(200) as usize;
             let clean_prefix = input
@@ -1458,7 +1464,8 @@ fn execute_value_on_generation(
                 .get("include_tests")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let input: crate::protocol::tools::GetSymbolContextInput = decode_op_args(op, kwargs)?;
+            let input: crate::protocol::tools::GetSymbolContextInput =
+                decode_op_args(op, kwargs, notes)?;
             if input.name.trim().is_empty() {
                 return Err(CodeBackendError::invalid_args("name must be non-empty"));
             }
@@ -1655,7 +1662,8 @@ fn execute_value_on_generation(
         }
 
         CodeReadOp::InspectMatch => {
-            let input: crate::protocol::tools::InspectMatchInput = decode_op_args(op, kwargs)?;
+            let input: crate::protocol::tools::InspectMatchInput =
+                decode_op_args(op, kwargs, notes)?;
             let norm_path =
                 crate::index_lifecycle::guidance::read_gate::normalize_requested_path(&input.path);
             if let Some(refusal) = direct_read_refusal(&generation.live, &norm_path) {
@@ -1709,7 +1717,8 @@ fn execute_value_on_generation(
         }
 
         CodeReadOp::WhatChanged => {
-            let input: crate::protocol::tools::WhatChangedInput = decode_op_args(op, kwargs)?;
+            let input: crate::protocol::tools::WhatChangedInput =
+                decode_op_args(op, kwargs, notes)?;
             let options = crate::index_lifecycle::guidance::changes::WhatChangedOptions {
                 since: input.since,
                 git_ref: input.git_ref.as_deref(),
@@ -1867,7 +1876,8 @@ fn execute_value_on_generation(
         }
 
         CodeReadOp::DiffSymbols => {
-            let input: crate::protocol::tools::DiffSymbolsInput = decode_op_args(op, kwargs)?;
+            let input: crate::protocol::tools::DiffSymbolsInput =
+                decode_op_args(op, kwargs, notes)?;
             let root = repo_root.ok_or_else(|| {
                 CodeBackendError::refusal("git_unavailable", "no repository root attached")
             })?;
@@ -1984,7 +1994,7 @@ fn execute_value_on_generation(
                 #[serde(default)]
                 paths: Option<Vec<String>>,
             }
-            let input: CodeDetectImpactArgs = decode_op_args(op, kwargs)?;
+            let input: CodeDetectImpactArgs = decode_op_args(op, kwargs, notes)?;
             let root = repo_root.ok_or_else(|| {
                 CodeBackendError::refusal("git_unavailable", "no repository root attached")
             })?;
@@ -2077,7 +2087,8 @@ fn execute_value_on_generation(
         }
 
         CodeReadOp::SearchKnowledge => {
-            let input: crate::protocol::tools::SearchKnowledgeInput = decode_op_args(op, kwargs)?;
+            let input: crate::protocol::tools::SearchKnowledgeInput =
+                decode_op_args(op, kwargs, notes)?;
             let projection = crate::knowledge::search::search_scoped_projection(source_set, &input)
                 .map_err(CodeBackendError::invalid_args)?;
             let rendered =
@@ -2111,7 +2122,7 @@ fn execute_value_on_generation(
         }
 
         CodeReadOp::WithheldFiles => {
-            let input: WithheldFilesInput = decode_op_args(op, kwargs)?;
+            let input: WithheldFilesInput = decode_op_args(op, kwargs, notes)?;
             let scope = crate::index_lifecycle::guidance::filters::normalize_path_prefix(
                 input.path_prefix.as_deref(),
             );
@@ -2305,20 +2316,41 @@ fn numbered_window<'a>(lines: impl Iterator<Item = (usize, &'a str)>) -> String 
 fn decode_op_args<T: serde::de::DeserializeOwned>(
     op: CodeReadOp,
     kwargs: Map<String, Value>,
+    notes: &mut Vec<String>,
 ) -> Result<T, CodeBackendError> {
     use crate::index_lifecycle::guidance::request_refusal::{
-        StrictError, decode_strict, unknown_arguments_refusal,
+        StrictError, capped_key, decode_noting_unknown, did_you_mean, unknown_arguments_refusal,
     };
 
-    match decode_strict::<T>(Value::Object(kwargs)) {
-        Ok(decoded) => Ok(decoded),
+    let valid: Vec<&str> = op.descriptor().params.iter().map(|p| p.name).collect();
+    match decode_noting_unknown::<T>(Value::Object(kwargs)) {
+        Ok((decoded, unknown)) => {
+            notes.extend(unknown.iter().map(|key| {
+                let path = key.path();
+                let shown = capped_key(&path);
+                match key.0.as_slice() {
+                    [top] => match did_you_mean(top, &valid) {
+                        Some(near) => {
+                            format!(
+                                "Ignored \"{shown}\": not an argument; did you mean \"{near}\"?"
+                            )
+                        }
+                        None => format!(
+                            "Ignored \"{shown}\": not an argument; valid arguments: {}.",
+                            valid.join(", ")
+                        ),
+                    },
+                    [parent, ..] => format!(
+                        "Ignored \"{shown}\": not a field of \"{}\".",
+                        capped_key(parent)
+                    ),
+                    [] => format!("Ignored \"{shown}\": not an argument."),
+                }
+            }));
+            Ok(decoded)
+        }
         Err(StrictError::Unknown(unknown)) => {
-            let valid: Vec<String> = op
-                .descriptor()
-                .params
-                .iter()
-                .map(|p| p.name.to_owned())
-                .collect();
+            let valid: Vec<String> = valid.iter().map(|name| (*name).to_owned()).collect();
             Err(CodeBackendError::invalid_args(format!(
                 "{} Signature: {}",
                 unknown_arguments_refusal(op.as_str(), &unknown, &valid),

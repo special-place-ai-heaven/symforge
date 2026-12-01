@@ -809,7 +809,7 @@ fn spill_ring_evicts_oldest_files_beyond_32_and_respects_allow_spill_files_false
 }
 
 #[test]
-fn local_backend_rejects_unknown_kwargs_and_invalid_enum_or_range_values() {
+fn local_backend_rejects_invalid_enum_or_range_values() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir_all(dir.path().join("src")).unwrap();
     std::fs::write(
@@ -823,16 +823,6 @@ fn local_backend_rejects_unknown_kwargs_and_invalid_enum_or_range_values() {
     let runner = CodeModeRunner::default();
 
     for (label, snippet, expected_substr) in [
-        (
-            "unknown_top_level_kwarg",
-            r#"search_symbols(bogus=1)"#,
-            "does not accept \"bogus\"",
-        ),
-        (
-            "unknown_find_references_kwarg",
-            r#"find_references(name="sample_target", file="src/lib.rs")"#,
-            "does not accept \"file\"",
-        ),
         (
             "invalid_repo_map_detail_enum",
             r#"repo_map(detail="bogus")"#,
@@ -877,20 +867,6 @@ fn local_backend_rejects_unknown_kwargs_and_invalid_enum_or_range_values() {
             "case `{label}` expected `{expected_substr}` in `{note}`"
         );
     }
-
-    let out = runner.execute(
-        r#"find_references(name="sample_target", file="src/lib.rs")"#,
-        &backend,
-    );
-    assert_eq!(out.value, Some(json!([])));
-    assert!(
-        out.notes.len() == 1
-            && out.notes[0].starts_with("call 1 find_references: invalid_request: ")
-            && !out.notes[0].contains("invalid_request: invalid_request:")
-            && out.notes[0].contains("\"file\""),
-        "unknown keyword must be reported in one note, got {:?}",
-        out.notes
-    );
 }
 
 #[test]
@@ -992,4 +968,71 @@ fn notes_stop_at_ten_lines_and_each_line_is_capped() {
         "{:?}",
         out.notes
     );
+}
+
+const FRICTION_LIB: &str = "pub fn sample_target() -> usize { 7 }\npub fn caller_one() -> usize { sample_target() }\npub trait Shape { fn area(&self) -> usize; }\npub struct Square;\nimpl Shape for Square { fn area(&self) -> usize { sample_target() } }\n";
+
+fn friction_backend() -> (tempfile::TempDir, symforge::codemode::LocalCodeBackend) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/lib.rs"), FRICTION_LIB).unwrap();
+    let backend =
+        symforge::codemode::LocalCodeBackend::open_read_only(dir.path()).expect("open backend");
+    (dir, backend)
+}
+
+fn served(backend: &symforge::codemode::LocalCodeBackend, snippet: &str) -> (Value, Vec<String>) {
+    let out = CodeModeRunner::default().execute(snippet, backend);
+    assert_eq!(out.status, ExecuteStatus::Ok, "{snippet}: {out:?}");
+    assert_eq!(out.failed_calls, 0, "{snippet} must be served: {out:?}");
+    (out.value.expect("value"), out.notes)
+}
+
+#[test]
+fn unknown_argument_is_ignored_with_a_did_you_mean_note() {
+    let (_dir, backend) = friction_backend();
+    let (value, notes) = served(
+        &backend,
+        r#"search_text(query="sample_target", file_glob="*.rs")"#,
+    );
+    assert!(!value.as_array().expect("rows").is_empty(), "{value}");
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 search_text: Ignored "file_glob": not an argument; did you mean "glob"?"#
+                .to_owned()
+        ]
+    );
+}
+
+#[test]
+fn unknown_argument_without_a_near_name_lists_the_valid_names() {
+    let (_dir, backend) = friction_backend();
+    let (value, notes) = served(
+        &backend,
+        r#"find_references(name="sample_target", file="src/lib.rs")"#,
+    );
+    assert!(!value.as_array().expect("rows").is_empty(), "{value}");
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].starts_with(
+            r#"call 1 find_references: Ignored "file": not an argument; valid arguments: "#
+        ) && notes[0].contains("path")
+            && !notes[0].contains("did you mean")
+            && !notes[0].contains("src/lib.rs"),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn unknown_nested_key_is_ignored() {
+    let (_dir, backend) = friction_backend();
+    let (value, notes) = served(
+        &backend,
+        r#"get_symbol(targets=[{"path": "src/lib.rs", "name": "sample_target", "zz": 1}])"#,
+    );
+    assert_eq!(value[0]["name"], "sample_target", "{value}");
+    assert!(value[0]["source"].as_str().is_some(), "{value}");
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("\"targets.0.zz\""), "{notes:?}");
 }

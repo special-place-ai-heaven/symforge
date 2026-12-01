@@ -527,6 +527,20 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
                 doc: "Language filter.",
             },
             ParamSpec {
+                name: "glob",
+                py_type: "str | None",
+                required: false,
+                default_repr: "None",
+                doc: "Repo-relative include glob, e.g. 'src/**/*.ts'.",
+            },
+            ParamSpec {
+                name: "exclude_glob",
+                py_type: "str | None",
+                required: false,
+                default_repr: "None",
+                doc: "Repo-relative exclude glob, e.g. '**/*.spec.ts'.",
+            },
+            ParamSpec {
                 name: "include_tests",
                 py_type: "bool | None",
                 required: false,

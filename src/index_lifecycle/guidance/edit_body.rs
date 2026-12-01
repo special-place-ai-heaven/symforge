@@ -710,7 +710,7 @@ fn has_separator_prefix(requested: &str, candidate: &str) -> bool {
     matches!(candidate_chars.next(), Some(ch) if !ch.is_alphanumeric())
 }
 
-fn bounded_levenshtein(left: &str, right: &str, max_distance: usize) -> Option<usize> {
+pub(crate) fn bounded_levenshtein(left: &str, right: &str, max_distance: usize) -> Option<usize> {
     let left_chars = left.chars().collect::<Vec<_>>();
     let right_chars = right.chars().collect::<Vec<_>>();
     if left_chars.len().abs_diff(right_chars.len()) > max_distance {
