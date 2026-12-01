@@ -26,7 +26,7 @@ pub const CODE_EXECUTE_META_KEY: &str = "symforge/code_execute";
 /// Input for `code_search` on `SYMFORGE_SURFACE=code`.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
 pub struct CodeSearchInput {
-    /// Topic or function name to inspect (omit for 1-line index of all 15 read functions).
+    /// Topic or function name to inspect (omit for 1-line index of all 16 read functions).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
     /// Max matching stubs to return when `query` is set (default 5).

@@ -1095,7 +1095,7 @@ refs = find_references(name=\"target_fn\", kind=\"call\")\n\
 '@ | & \"{safe_cmd}\" code run -\n\
 ```\n\n\
 ## 3. Discover Stubs & Idioms\n\
-- Compact 1-line index of all 15 read functions: `\"{safe_cmd}\" code stubs`\n\
+- Compact 1-line index of all 16 read functions: `\"{safe_cmd}\" code stubs`\n\
 - Full `TypedDict` return schemas for a topic: `\"{safe_cmd}\" code stubs references`\n\
 - Full Monty subset rules & examples: `\"{safe_cmd}\" code idioms`\n"
     )

@@ -76,7 +76,7 @@
   <text x="816" y="158" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10.5" fill="#8b9bb4">Resources + prompts + dispatch</text>
   <rect x="804" y="186" width="238" height="76" rx="8" fill="#0d2818" stroke="#2ea043" stroke-width="1.4"/>
   <text x="816" y="207" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="700" fill="#3fb950">Monty Bytecode VM (100% Rust)</text>
-  <text x="816" y="226" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10.5" font-weight="600" fill="#e6edf3">15 typed read ops · NoOs sandbox</text>
+  <text x="816" y="226" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10.5" font-weight="600" fill="#e6edf3">16 typed read ops · NoOs sandbox</text>
   <text x="816" y="244" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="10.5" fill="#8b9bb4">Zero filesystem/network egress</text>
   <rect x="804" y="274" width="238" height="66" rx="8" fill="#111927" stroke="#d29922" stroke-width="1.2"/>
   <text x="816" y="295" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="12" font-weight="700" fill="#f0883e">admit_disk_read Gate</text>

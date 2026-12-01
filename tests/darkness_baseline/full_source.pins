@@ -30,7 +30,7 @@ b7e5b6c2f64fc28f912b87ef7e899cc2996207dcf32694073062fdf2d90414ad  cli/code.rs
 
 20eaf5a49851cbc39b210649e8f4a94ca36ec76cb0a258019f54d919dd532dbd  cli/hook.rs
 
-4ba64fee057f7106fa24caafac993f4b15b0f35af754fa7ec5ce876d6380ab05  cli/init.rs
+e2457fa6f0674f1a2b87c74a1f1f2a92b37d59562090130c3228b5234bddafd0  cli/init.rs
 
 637c7f9af832eb1f5e47f5970d0a6864071a9534c991fab8bdc892c173ddca1f  cli/mod.rs
 
@@ -48,9 +48,9 @@ afd6b2491b83645a0efbf5b6df1ce5898b9ec6450cc2bd17aaed56bc251660db  cli/update.rs
 
 6b5ebddfb76c15316c1ca393ba63fbf138c66556dbc04e5f2319d50fb6729e54  cli/version.rs
 
-7ab57fda3cf7de70a1e539eccfc79a1efcfc7483abd010b25322c2f7e01fbe34  codemode/backend.rs
+7ad37a35b158a491de4217931e8a90516409187e3947593d5585342a6f02dd4f  codemode/backend.rs
 
-f91b40dc4a93a8cd4876b8d4e8c9f95571a9041090cc5090b24e6c381bff8493  codemode/catalog.rs
+d1b9dc5a979fdb0abb1273ad2470e44596eceb43b76124f34a74cc54c85f22a6  codemode/catalog.rs
 
 4deca75e1d4fb5e32b1fabd05056048e17b5e163fb56cbe61cf77858e3dd5d0e  codemode/lean.rs
 
@@ -518,7 +518,7 @@ b3a33c9e3fe095810aaa6ffb6ba477dbe68811593ae687c28219078d1e2de0ff  protocol/ccr.r
 
 0f188f34cfe1bd81085893403ba646b994c1e29e5c3c514b737a33bd7c8aa3b2  protocol/claim_provenance.rs
 
-5bf3cf68fc5fbf8c8061c29252a018756a0f12b314d05009bb5a1d46594ca7af  protocol/code_mode_tools.rs
+9c012932fc1dcec0d78c4b8ce644a3297f31c3e576de558d8c16f86a603925d4  protocol/code_mode_tools.rs
 
 c0e9d9801b08df63b39366eb24fb8d0c69ee329f796c7a8c2c468b088b8785cd  protocol/conventions.rs
 

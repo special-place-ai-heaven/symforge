@@ -1250,7 +1250,7 @@ fn execute_value_on_generation(
                         input.include_personal_tooling.unwrap_or(false),
                         &scope,
                     );
-                return Ok(match view {
+                let rows = match view {
                     SearchFilesResolveView::Resolved { path } => json!([{
                         "path": path,
                         "tier": "strong_path",
@@ -1275,7 +1275,8 @@ fn execute_value_on_generation(
                         )
                     }
                     _ => json!([]),
-                });
+                };
+                return Ok(with_withheld_reasons(generation, rows));
             }
 
             let limit = input.limit.unwrap_or(20).clamp(1, 100) as usize;
@@ -1320,7 +1321,7 @@ fn execute_value_on_generation(
                 }
                 _ => Vec::new(),
             };
-            Ok(Value::Array(out))
+            Ok(with_withheld_reasons(generation, Value::Array(out)))
         }
 
         CodeReadOp::RepoMap => {
@@ -2065,7 +2066,116 @@ fn execute_value_on_generation(
                 "withheld_count": withheld_count,
             }))
         }
+
+        CodeReadOp::WithheldFiles => {
+            let input: WithheldFilesInput = decode_op_args(op, kwargs)?;
+            let scope = match input.path_prefix.as_deref().map(str::trim) {
+                Some(p) if !p.is_empty() => {
+                    crate::live_index::search::PathScope::Prefix(p.to_owned())
+                }
+                _ => crate::live_index::search::PathScope::Any,
+            };
+            let entries = withheld_catalog_entries(generation, |path| scope.matches(path));
+            let cap = input.limit.unwrap_or(50).clamp(1, 200) as usize;
+            completeness.omitted_rows = entries.len().saturating_sub(cap);
+            let files: Vec<Value> = entries
+                .iter()
+                .take(cap)
+                .map(|entry| withheld_file_row(&generation.live, entry))
+                .collect();
+            Ok(json!({"total": entries.len(), "files": files}))
+        }
     }
+}
+
+#[derive(Deserialize)]
+struct WithheldFilesInput {
+    #[serde(default)]
+    path_prefix: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::index_lifecycle::guidance::serde_input::lenient_u32"
+    )]
+    limit: Option<u32>,
+}
+
+fn withheld_file_row(live: &LiveIndex, entry: &WithheldFileEntry) -> Value {
+    let mut findings: Vec<Value> = direct_read_refusal(live, &entry.path)
+        .map(|refusal| refusal.withheld)
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|meta| meta.findings)
+        .filter(|finding| finding.line_start > 0)
+        .map(|finding| {
+            json!({
+                "rule_id": finding.rule_id,
+                "line_start": finding.line_start,
+                "line_end": finding.line_end,
+            })
+        })
+        .collect();
+    findings.dedup();
+    json!({
+        "path": entry.path,
+        "reason": entry.reason,
+        "rule_ids": entry.rule_ids,
+        "findings": findings,
+        "policy_version": crate::knowledge::SECRET_POLICY_VERSION,
+    })
+}
+
+fn withheld_catalog_entries(
+    generation: &PublishedGeneration,
+    keep: impl Fn(&str) -> bool,
+) -> Vec<WithheldFileEntry> {
+    let live = &generation.live;
+    let catalog = code_mode_withheld(generation);
+    let mut held: std::collections::BTreeMap<&str, Option<&crate::domain::FileDisposition>> =
+        catalog
+            .manifest
+            .iter()
+            .filter_map(|&i| live.manifest_entries.get(i))
+            .filter_map(|entry| {
+                Some((
+                    entry.path.normalized_utf8.as_deref()?,
+                    Some(&entry.disposition),
+                ))
+            })
+            .filter(|(path, _)| keep(path))
+            .collect();
+    for (path, _) in &catalog.refused_files {
+        if keep(path) {
+            held.entry(path.as_str()).or_insert(None);
+        }
+    }
+    held.into_iter()
+        .map(|(path, disposition)| withheld_entry(live, path, disposition))
+        .collect()
+}
+
+fn with_withheld_reasons(generation: &PublishedGeneration, mut rows: Value) -> Value {
+    let reasons: std::collections::HashMap<String, WithheldReason> = {
+        let paths: std::collections::HashSet<&str> = rows
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["path"].as_str())
+            .collect();
+        withheld_catalog_entries(generation, |path| paths.contains(path))
+            .into_iter()
+            .map(|entry| (entry.path, entry.reason))
+            .collect()
+    };
+    for row in rows.as_array_mut().into_iter().flatten() {
+        let reason = row["path"]
+            .as_str()
+            .and_then(|path| reasons.get(path))
+            .copied();
+        if let Some(reason) = reason {
+            row["withheld_reason"] = json!(reason);
+        }
+    }
+    rows
 }
 
 fn protocol_tool_name(op: CodeReadOp) -> &'static str {
@@ -2715,6 +2825,179 @@ mod refusal_predicate_tests {
             "{completeness}"
         );
         assert_eq!(completeness["withheld_files"], 5, "{completeness}");
+    }
+
+    fn run_named_op(
+        shared: &crate::live_index::SharedIndex,
+        name: &str,
+        args: Value,
+    ) -> CodeReadResult {
+        let op = CodeReadOp::from_name(name)
+            .unwrap_or_else(|| panic!("{name} is not a registered code-mode read op"));
+        let Value::Object(kwargs) = args else {
+            panic!("kwargs must be a JSON object");
+        };
+        execute_op_on_generation(
+            op,
+            kwargs,
+            &shared.published_generation(),
+            &shared.published_source_set(),
+            None,
+            "fixture",
+            &|_| {},
+        )
+        .unwrap()
+    }
+
+    fn listed_paths(value: &Value) -> Vec<&str> {
+        value["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["path"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn withheld_files_lists_each_withheld_file_with_reason_rules_and_finding_lines() {
+        let repo = tempfile::tempdir().unwrap();
+        let shared = every_refusal_reason_index(repo.path());
+        let result = run_named_op(&shared, "withheld_files", json!({}));
+        let rendered = result.value.to_string();
+        assert!(
+            !rendered.contains("BEGIN") && !rendered.contains("placeholder"),
+            "{rendered}"
+        );
+        assert_eq!(
+            listed_paths(&result.value),
+            [
+                ".env",
+                "config/id_rsa",
+                "src/held.rs",
+                "src/indeterminate.rs",
+                "src/key.rs"
+            ],
+            "{rendered}"
+        );
+        assert_eq!(result.value["total"], 5, "{rendered}");
+        assert_eq!(
+            result.value["files"][0],
+            json!({
+                "path": ".env",
+                "reason": "sensitive_path",
+                "rule_ids": ["path.environment-credentials"],
+                "findings": [],
+                "policy_version": crate::knowledge::SECRET_POLICY_VERSION,
+            }),
+            "{rendered}"
+        );
+        assert_eq!(
+            result.value["files"][4],
+            json!({
+                "path": "src/key.rs",
+                "reason": "sensitive_content",
+                "rule_ids": ["secret.private-key-envelope"],
+                "findings": [{
+                    "rule_id": "secret.private-key-envelope",
+                    "line_start": 1,
+                    "line_end": 1,
+                }],
+                "policy_version": crate::knowledge::SECRET_POLICY_VERSION,
+            }),
+            "{rendered}"
+        );
+        assert!(result.completeness.is_empty(), "{:?}", result.completeness);
+        assert!(result.withheld.is_empty(), "{:?}", result.withheld);
+    }
+
+    #[test]
+    fn withheld_files_honours_path_prefix_and_cap_with_an_honest_total() {
+        let repo = tempfile::tempdir().unwrap();
+        let shared = every_refusal_reason_index(repo.path());
+        let scoped = run_named_op(&shared, "withheld_files", json!({"path_prefix": "src"}));
+        assert_eq!(scoped.value["total"], 3, "{}", scoped.value);
+        assert_eq!(
+            listed_paths(&scoped.value),
+            ["src/held.rs", "src/indeterminate.rs", "src/key.rs"]
+        );
+        let capped = run_named_op(
+            &shared,
+            "withheld_files",
+            json!({"path_prefix": "src/", "limit": 1}),
+        );
+        assert_eq!(
+            capped.value,
+            json!({
+                "total": 3,
+                "files": [{
+                    "path": "src/held.rs",
+                    "reason": "unverified_since_restore",
+                    "rule_ids": [],
+                    "findings": [],
+                    "policy_version": crate::knowledge::SECRET_POLICY_VERSION,
+                }],
+            })
+        );
+        assert_eq!(capped.completeness.omitted_rows, 2);
+        let partial_segment = run_named_op(&shared, "withheld_files", json!({"path_prefix": "sr"}));
+        assert_eq!(partial_segment.value, json!({"total": 0, "files": []}));
+    }
+
+    #[test]
+    fn search_files_rows_carry_the_withheld_reason_of_a_withheld_file() {
+        let repo = tempfile::tempdir().unwrap();
+        let shared = every_refusal_reason_index(repo.path());
+        let rows = run_named_op(
+            &shared,
+            "search_files",
+            json!({"query": "src", "limit": 20}),
+        );
+        let by_path: std::collections::BTreeMap<&str, &Value> = rows
+            .value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| (row["path"].as_str().unwrap(), row))
+            .collect();
+        assert_eq!(
+            by_path["src/key.rs"]["tier"], "metadata_only",
+            "{}",
+            rows.value
+        );
+        assert_eq!(
+            by_path["src/key.rs"]["withheld_reason"], "sensitive_content",
+            "{}",
+            rows.value
+        );
+        assert_eq!(
+            by_path["src/indeterminate.rs"]["withheld_reason"], "content_not_inspected",
+            "{}",
+            rows.value
+        );
+        assert_eq!(
+            by_path["src/held.rs"]["withheld_reason"], "unverified_since_restore",
+            "{}",
+            rows.value
+        );
+        assert!(
+            by_path["src/lib.rs"].get("withheld_reason").is_none(),
+            "{}",
+            rows.value
+        );
+        let resolved = run_named_op(
+            &shared,
+            "search_files",
+            json!({"query": "src/key.rs", "resolve": true}),
+        );
+        assert_eq!(
+            resolved.value,
+            json!([{
+                "path": "src/key.rs",
+                "tier": "metadata_only",
+                "coupling_score": null,
+                "withheld_reason": "sensitive_content",
+            }])
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Canonical 15-op read-only Code Mode function catalog, Python stub renderer,
+//! Canonical 16-op read-only Code Mode function catalog, Python stub renderer,
 //! and self-contained agent idioms manual.
 //!
 //! Mutating operations cannot be represented in [`CodeReadOp`].
@@ -24,6 +24,7 @@ pub enum CodeReadOp {
     DiffSymbols,
     DetectImpact,
     SearchKnowledge,
+    WithheldFiles,
 }
 
 /// Metadata for one keyword parameter on a sandbox function.
@@ -68,6 +69,7 @@ impl CodeReadOp {
             Self::DiffSymbols => "diff_symbols",
             Self::DetectImpact => "detect_impact",
             Self::SearchKnowledge => "search_knowledge",
+            Self::WithheldFiles => "withheld_files",
         }
     }
 
@@ -89,6 +91,7 @@ impl CodeReadOp {
             "diff_symbols" => Some(Self::DiffSymbols),
             "detect_impact" => Some(Self::DetectImpact),
             "search_knowledge" => Some(Self::SearchKnowledge),
+            "withheld_files" => Some(Self::WithheldFiles),
             _ => None,
         }
     }
@@ -120,7 +123,7 @@ impl CodeReadOp {
     }
 }
 
-/// All 15 canonical read-only operations exposed in Code Mode.
+/// All 16 canonical read-only operations exposed in Code Mode.
 pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
     CodeOpDescriptor {
         op: CodeReadOp::SearchSymbols,
@@ -601,7 +604,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
             },
         ],
         return_type: "list[FileHit]",
-        typed_dicts: "class FileHit(TypedDict):\n    path: str\n    tier: str\n    coupling_score: float | None",
+        typed_dicts: "class FileHit(TypedDict):\n    path: str\n    tier: str\n    coupling_score: float | None\n    withheld_reason: NotRequired[str]  # Present when the file's content is withheld; same values as withheld_files reason. A metadata_only row without it was not parsed for another reason, for example lockfile or binary.",
         keywords: &["files", "path", "filename", "glob", "locate", "find"],
     },
     CodeOpDescriptor {
@@ -919,6 +922,40 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
             "readme",
         ],
     },
+    CodeOpDescriptor {
+        op: CodeReadOp::WithheldFiles,
+        name: "withheld_files",
+        summary: "List files whose content is withheld from search and reads, with reason, rule ids and finding lines, never content.",
+        discovery_only: true,
+        params: &[
+            ParamSpec {
+                name: "path_prefix",
+                py_type: "str | None",
+                required: false,
+                default_repr: "None",
+                doc: "Restrict to a directory/file prefix (whole path segments).",
+            },
+            ParamSpec {
+                name: "limit",
+                py_type: "int | None",
+                required: false,
+                default_repr: "None",
+                doc: "Max files listed, default 50, clamped to 1..200; total still counts every withheld file in scope.",
+            },
+        ],
+        return_type: "WithheldFilesOut",
+        typed_dicts: "class FindingLines(TypedDict):\n    rule_id: str\n    line_start: int\n    line_end: int\n\nclass WithheldFile(TypedDict):\n    path: str\n    reason: str  # sensitive_path, sensitive_content, content_not_inspected, oversized, unverified_since_restore, scope_excluded or unclassified.\n    rule_ids: list[str]\n    findings: list[FindingLines]  # Rescanned now, as a direct read reports them; empty when the reason has no line evidence or the file could not be re-read.\n    policy_version: int\n\nclass WithheldFilesOut(TypedDict):\n    total: int  # Every withheld file under path_prefix, including those past limit.\n    files: list[WithheldFile]  # Sorted by path.",
+        keywords: &[
+            "withheld",
+            "secret",
+            "sensitive",
+            "policy",
+            "refused",
+            "hidden",
+            "excluded",
+            "invisible",
+        ],
+    },
 ];
 
 fn render_signature_line(desc: &CodeOpDescriptor) -> String {
@@ -967,7 +1004,7 @@ fn render_full_stub(desc: &CodeOpDescriptor) -> String {
 
 /// Renders Python stubs for `code_search` and `symforge code stubs`.
 ///
-/// - When `query` is `None` or blank: returns a compact 1-line signature index of all 15 functions.
+/// - When `query` is `None` or blank: returns a compact 1-line signature index of all 16 functions.
 /// - When `query` is non-empty: ranks matching functions by name/keyword/summary match and renders
 ///   their full `TypedDict` return definitions + keyword-only `def` stubs.
 #[must_use]
@@ -1065,7 +1102,7 @@ pub fn render_idioms() -> String {
 - **Inspect return fields**: `symforge code stubs <topic>` (e.g. `symforge code stubs references`).\n\
 - **Known source locations**: Return targeted `file_content` windows. Use `symbol_context(bundle=True, ...)` when you also need caller, callee, or type evidence.\n\
 - **Text search**: Use `group_by=\"count\"` only when locations are unnecessary. When returning many hits, group by path in the script to avoid repeating paths.\n\
-- **Partial answers**: search_text, search_symbols, find_references, find_dependents, search_files, get_symbol (token cuts), symbol_context (caps, test rows hidden by include_tests=False, bundle dependencies), file_context (consumers, imports), inspect_match (siblings), repo_map (full max_files), detect_impact (list caps, refused reads, clamped depth) and symbol diffs (same-name symbols) report omissions as host-call completeness notices, even when the script returns a scalar or empty list. A max_tokens cut in file_content or file_context is marked only in the text, and so is the compact repo_map: its budget cut is stated in the text, and its key types list is a top 15 marked with \"...\". Some other cuts carry no notice, so a missing notice is not proof that nothing was left out: the hidden tests module header in a file_context outline, symbol_context implementation suggestions, and directories folded by the depth limit of the repo_map tree view. Omitted rows are known matches. `withheld_files` counts files in the call's search scope that were not searched because they are withheld (policy or size); it repeats across calls with the same scope and is not a count of files with more hits, since those files may or may not contain matches. For find_references, find_dependents, symbol_context and file_context consumers it counts every withheld file in a language that could hold the reference, because withheld content is never read. `withheld_listed` names the first 10 of those files by path, each with `reason` and `rule_ids`; search never returns hit lines inside a withheld file, and a direct read (file_context or file_content) of one reports each finding's rule and line, never its bytes. In code_execute lean text the script value ends before the blank line that opens `Host-call completeness:`; the same notices array is also in `_meta[\"symforge/code_execute\"].notices`.\n\
+- **Partial answers**: search_text, search_symbols, find_references, find_dependents, search_files, get_symbol (token cuts), symbol_context (caps, test rows hidden by include_tests=False, bundle dependencies), file_context (consumers, imports), inspect_match (siblings), repo_map (full max_files), detect_impact (list caps, refused reads, clamped depth), withheld_files (limit) and symbol diffs (same-name symbols) report omissions as host-call completeness notices, even when the script returns a scalar or empty list. A max_tokens cut in file_content or file_context is marked only in the text, and so is the compact repo_map: its budget cut is stated in the text, and its key types list is a top 15 marked with \"...\". Some other cuts carry no notice, so a missing notice is not proof that nothing was left out: the hidden tests module header in a file_context outline, symbol_context implementation suggestions, and directories folded by the depth limit of the repo_map tree view. Omitted rows are known matches. `withheld_files` counts files in the call's search scope that were not searched because they are withheld (policy or size); it repeats across calls with the same scope and is not a count of files with more hits, since those files may or may not contain matches. For find_references, find_dependents, symbol_context and file_context consumers it counts every withheld file in a language that could hold the reference, because withheld content is never read. `withheld_listed` names the first 10 of those files by path, each with `reason` and `rule_ids`, and `withheld_files(path_prefix=...)` lists every withheld file under a prefix with the same reasons plus finding lines, its `total` counting past `limit`; search never returns hit lines inside a withheld file, and a direct read (file_context or file_content) of one reports each finding's rule and line, never its bytes. In code_execute lean text the script value ends before the blank line that opens `Host-call completeness:`; the same notices array is also in `_meta[\"symforge/code_execute\"].notices`.\n\
 - **Edits**: Mutations NEVER run inside Code Mode; perform edits explicitly after narrowing.\n\
 - **Direct read refusals**: `notices[].withheld` carries sanitized finding IDs, rules, line ranges, shapes, and available actions for scoped `secret_remediate` previews, even when the script catches the error or discards the result. Identical metadata is reported once per execution. `symforge q` errors carry it in `error.withheld`. Source bytes remain withheld.\n\
 \n\
