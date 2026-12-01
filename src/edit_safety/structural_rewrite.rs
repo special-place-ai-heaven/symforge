@@ -243,11 +243,8 @@ impl Scope {
         let glob = match request.glob.as_deref().filter(|glob| !glob.is_empty()) {
             None => None,
             Some(glob) => Some(
-                globset::GlobBuilder::new(glob)
-                    .literal_separator(true)
-                    .build()
-                    .map_err(|error| refusal(format_args!("invalid `glob` '{glob}': {error}")))?
-                    .compile_matcher(),
+                crate::live_index::search::text_glob_matcher(glob)
+                    .map_err(|error| refusal(format_args!("invalid `glob` '{glob}': {error}")))?,
             ),
         };
         if let Some(language) = language

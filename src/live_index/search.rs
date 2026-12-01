@@ -2124,16 +2124,26 @@ fn compile_text_glob(
         return Ok(None);
     };
 
-    let glob = GlobBuilder::new(pattern)
-        .literal_separator(true)
-        .build()
+    text_glob_matcher(pattern)
+        .map(Some)
         .map_err(|error| TextSearchError::InvalidGlob {
             field,
             pattern: pattern.to_string(),
             error: error.to_string(),
-        })?;
+        })
+}
 
-    Ok(Some(glob.compile_matcher()))
+pub(crate) fn text_glob_matcher(pattern: &str) -> Result<GlobMatcher, globset::Error> {
+    let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+    let pattern = match pattern.strip_prefix('/') {
+        Some(anchored) => anchored.to_string(),
+        None if !pattern.contains('/') => format!("**/{pattern}"),
+        None => pattern.to_string(),
+    };
+    Ok(GlobBuilder::new(&pattern)
+        .literal_separator(true)
+        .build()?
+        .compile_matcher())
 }
 
 fn compile_literal_whole_word_matcher(terms: &[String], case_sensitive: bool) -> regex::Regex {
@@ -5225,5 +5235,71 @@ mod tests {
                 .flat_map(|file| &file.matches)
                 .any(|found| found.line.contains('\u{212A}'))
         );
+    }
+
+    fn glob_search_paths(
+        paths: &[&str],
+        glob: Option<&str>,
+        exclude_glob: Option<&str>,
+    ) -> Vec<String> {
+        let index = make_index(
+            paths
+                .iter()
+                .map(|path| {
+                    make_file(
+                        path,
+                        "needle
+",
+                        Vec::new(),
+                    )
+                })
+                .collect(),
+        );
+        let options = TextSearchOptions {
+            glob: glob.map(str::to_string),
+            exclude_glob: exclude_glob.map(str::to_string),
+            ..TextSearchOptions::for_current_code_search()
+        };
+        let mut found: Vec<String> =
+            search_text_with_options(&index, Some("needle"), None, false, &options)
+                .expect("search should work")
+                .files
+                .into_iter()
+                .map(|file| file.path)
+                .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn glob_without_slash_matches_at_any_depth() {
+        let found = glob_search_paths(
+            &["lib.rs", "src/a.rs", "src/x/y.rs", "src/b.ts"],
+            Some("*.rs"),
+            None,
+        );
+        assert_eq!(found, vec!["lib.rs", "src/a.rs", "src/x/y.rs"]);
+    }
+
+    #[test]
+    fn glob_with_slash_is_anchored_and_star_stays_in_one_directory() {
+        let found = glob_search_paths(
+            &["src/a.rs", "src/x/y.rs", "a/src/b.rs"],
+            Some("src/*.rs"),
+            None,
+        );
+        assert_eq!(found, vec!["src/a.rs"]);
+    }
+
+    #[test]
+    fn leading_slash_anchors_to_root() {
+        let found = glob_search_paths(&["lib.rs", "src/lib.rs"], Some("/lib.rs"), None);
+        assert_eq!(found, vec!["lib.rs"]);
+    }
+
+    #[test]
+    fn exclude_glob_without_slash_excludes_nested_files() {
+        let found = glob_search_paths(&["app.ts", "web/x/b.ts", "src/a.rs"], None, Some("*.ts"));
+        assert_eq!(found, vec!["src/a.rs"]);
     }
 }

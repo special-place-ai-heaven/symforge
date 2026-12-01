@@ -527,3 +527,25 @@ refs = find_references(name="greet_once", limit=50, max_per_file=50)
         "the two calls on src/pkg/app.py:5 are distinct references even though they share a line: {output}"
     );
 }
+
+#[test]
+fn star_dot_rs_equals_double_star_dot_rs() {
+    let repo = tempfile::tempdir().unwrap();
+    for path in ["lib.rs", "src/a.rs", "src/x/y.rs", "web/app.ts"] {
+        let path = repo.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "pub fn g() { let glob_probe = 1; }\n").unwrap();
+    }
+    let output = run(
+        &repo,
+        r#"
+def paths(rows):
+    return sorted([row["path"] for row in rows])
+{"star": paths(search_text(query="glob_probe", glob="*.rs")),
+ "double": paths(search_text(query="glob_probe", glob="**/*.rs"))}
+"#,
+    );
+    let expected = json!(["lib.rs", "src/a.rs", "src/x/y.rs"]);
+    assert_eq!(output["value"]["double"], expected, "{output}");
+    assert_eq!(output["value"]["star"], expected, "{output}");
+}

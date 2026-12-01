@@ -531,14 +531,14 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
                 py_type: "str | None",
                 required: false,
                 default_repr: "None",
-                doc: "Repo-relative glob a file must match, e.g. 'src/**/*.ts'.",
+                doc: "Repo-relative glob a file must match, e.g. 'src/**/*.ts'; no '/' matches at any depth, like rg -g.",
             },
             ParamSpec {
                 name: "exclude_glob",
                 py_type: "str | None",
                 required: false,
                 default_repr: "None",
-                doc: "Repo-relative exclude glob, e.g. '**/*.spec.ts'.",
+                doc: "Repo-relative exclude glob, e.g. '*.spec.ts'; no '/' matches at any depth, like rg -g.",
             },
             ParamSpec {
                 name: "include_tests",

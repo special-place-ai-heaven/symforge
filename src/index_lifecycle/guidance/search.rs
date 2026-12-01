@@ -794,18 +794,14 @@ fn untracked_text_path_allowed(path: &str, options: &search::TextSearchOptions) 
 
 fn untracked_text_globs_allow(path: &str, options: &search::TextSearchOptions) -> bool {
     let include_matches = match options.glob.as_deref() {
-        Some(pattern) => globset::GlobBuilder::new(pattern)
-            .literal_separator(false)
-            .build()
-            .map(|glob| glob.compile_matcher().is_match(path))
+        Some(pattern) => search::text_glob_matcher(pattern)
+            .map(|glob| glob.is_match(path))
             .unwrap_or(false),
         None => true,
     };
     let exclude_matches = match options.exclude_glob.as_deref() {
-        Some(pattern) => globset::GlobBuilder::new(pattern)
-            .literal_separator(false)
-            .build()
-            .map(|glob| glob.compile_matcher().is_match(path))
+        Some(pattern) => search::text_glob_matcher(pattern)
+            .map(|glob| glob.is_match(path))
             .unwrap_or(false),
         None => false,
     };
@@ -1238,5 +1234,23 @@ mod tests {
             );
             assert!(callers.iter().all(|caller| caller.line == 2));
         }
+    }
+
+    #[test]
+    fn untracked_sweep_uses_the_same_glob_rule() {
+        let options = search::TextSearchOptions {
+            glob: Some("src/*.rs".to_string()),
+            ..search::TextSearchOptions::for_current_code_search()
+        };
+        assert!(untracked_text_globs_allow("src/a.rs", &options));
+        assert!(!untracked_text_globs_allow("src/x/y.rs", &options));
+        let any_depth = search::TextSearchOptions {
+            glob: Some("*.rs".to_string()),
+            exclude_glob: Some("/lib.rs".to_string()),
+            ..search::TextSearchOptions::for_current_code_search()
+        };
+        assert!(untracked_text_globs_allow("src/x/y.rs", &any_depth));
+        assert!(untracked_text_globs_allow("src/lib.rs", &any_depth));
+        assert!(!untracked_text_globs_allow("lib.rs", &any_depth));
     }
 }
