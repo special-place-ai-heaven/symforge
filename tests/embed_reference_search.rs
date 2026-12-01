@@ -232,3 +232,72 @@ fn dependent_search_preserves_file_graph_formats_and_symbol_redirect() {
             .is_err()
     );
 }
+
+#[test]
+fn reference_search_include_tests_false_drops_test_file_rows_and_the_default_keeps_them() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("lib.rs"),
+        "pub trait Shape {}\npub struct Real;\nimpl Shape for Real {}\npub fn target() {}\npub fn caller() { target(); }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.path().join("tests")).unwrap();
+    fs::write(
+        root.path().join("tests/shape_test.rs"),
+        "struct Mock;\nimpl Shape for Mock {}\nfn check() { target(); }\n",
+    )
+    .unwrap();
+    let runtime = ProcessIndexRuntime::acquire().unwrap();
+    let handle = open(&runtime, root.path());
+    let references = |include_tests: Option<bool>| {
+        let claim = handle
+            .query(
+                &QueryRequest::ReferenceSearch(ReferenceSearchRequest {
+                    name: "target".into(),
+                    include_tests,
+                    ..Default::default()
+                }),
+                QueryLimits::default(),
+            )
+            .unwrap();
+        let QueryOutput::ReferenceSearch(result) = claim.value() else {
+            panic!("references")
+        };
+        let mut paths: Vec<String> = result.files.iter().map(|file| file.path.clone()).collect();
+        paths.sort();
+        (paths, result.rendered.contains("test files excluded"))
+    };
+    assert_eq!(
+        references(None),
+        (
+            vec!["lib.rs".to_string(), "tests/shape_test.rs".to_string()],
+            false
+        )
+    );
+    assert_eq!(references(Some(false)), (vec!["lib.rs".to_string()], true));
+    let implementors = |include_tests: Option<bool>| {
+        let claim = handle
+            .query(
+                &QueryRequest::ReferenceSearch(ReferenceSearchRequest {
+                    name: "Shape".into(),
+                    mode: Some("implementations".into()),
+                    include_tests,
+                    ..Default::default()
+                }),
+                QueryLimits::default(),
+            )
+            .unwrap();
+        let QueryOutput::ReferenceSearch(result) = claim.value() else {
+            panic!("implementations")
+        };
+        let mut names: Vec<String> = result
+            .implementations
+            .iter()
+            .map(|entry| entry.implementor.clone())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(implementors(None), vec!["Mock", "Real"]);
+    assert_eq!(implementors(Some(false)), vec!["Real"]);
+}

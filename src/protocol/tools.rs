@@ -7159,29 +7159,42 @@ impl SymForgeServer {
             if let Some(message) = loading_guard_text(&guard) {
                 return Err(message);
             }
+            let in_scope =
+                |path: &str| input.include_tests != Some(false) || !guard.file_path_is_test(path);
+            let kind_filter = find_references_kind_filter(input.kind.as_deref());
+            let build = |mut refs: Vec<(&str, &crate::domain::ReferenceRecord)>| {
+                refs.retain(|(path, _)| in_scope(path));
+                guard.build_find_references_view(
+                    &refs,
+                    limits.total_hits,
+                    &input.name,
+                    crate::live_index::query::REFERENCE_CONTEXT_LINES,
+                )
+            };
             if let Some(path) = input.path.as_deref() {
                 (
-                    guard.capture_find_references_view_for_symbol(
-                        path,
-                        &input.name,
-                        input.symbol_kind.as_deref(),
-                        input.symbol_line,
-                        input.kind.as_deref(),
-                        limits.total_hits,
-                    ),
+                    guard
+                        .find_exact_references_for_symbol(
+                            path,
+                            &input.name,
+                            input.symbol_kind.as_deref(),
+                            input.symbol_line,
+                            kind_filter,
+                        )
+                        .map(build),
                     HashSet::new(),
                     Vec::new(),
                 )
             } else {
-                let kind_filter = find_references_kind_filter(input.kind.as_deref());
-                let refs = guard.find_references_for_name(&input.name, kind_filter, false);
+                let mut refs = guard.find_references_for_name(&input.name, kind_filter, false);
+                refs.retain(|(path, _)| in_scope(path));
                 let indexed_ranges = refs
                     .iter()
                     .map(|(file_path, reference)| ((*file_path).to_string(), reference.byte_range))
                     .collect();
                 let qualified_usages = if collect_qualified_usages {
                     let files = guard.files.iter().filter_map(|(path, file)| {
-                        (file.language == LanguageId::Rust).then_some(
+                        (file.language == LanguageId::Rust && in_scope(path)).then_some(
                             qualified_usages::QualifiedFileContent {
                                 file_path: path.as_str(),
                                 content: file.content.as_slice(),
@@ -7192,15 +7205,7 @@ impl SymForgeServer {
                 } else {
                     Vec::new()
                 };
-                (
-                    Ok(guard.capture_find_references_view(
-                        &input.name,
-                        input.kind.as_deref(),
-                        limits.total_hits,
-                    )),
-                    indexed_ranges,
-                    qualified_usages,
-                )
+                (Ok(build(refs)), indexed_ranges, qualified_usages)
             }
         };
         Ok(result.map(|mut view| {
@@ -7244,7 +7249,13 @@ impl SymForgeServer {
             let view = {
                 let guard = Arc::clone(&generation.live);
                 loading_guard!(guard);
-                guard.capture_implementations_view(&input.name, input.direction.as_deref())
+                let mut view =
+                    guard.capture_implementations_view(&input.name, input.direction.as_deref());
+                if input.include_tests == Some(false) {
+                    view.entries
+                        .retain(|entry| !guard.file_path_is_test(&entry.file_path));
+                }
+                view
             };
             rows.extend(view.entries.iter().map(|entry| entry.file_path.clone()));
             let cap = input.limit.unwrap_or(200).min(500);
@@ -9472,6 +9483,7 @@ impl SymForgeServer {
                         symbol_line: None,
                         limit: None,
                         max_per_file: None,
+                        include_tests: None,
                         compact: Some(true),
                         mode: None,
                         direction: None,
@@ -9576,6 +9588,7 @@ impl SymForgeServer {
                         symbol_line: None,
                         limit: None,
                         max_per_file: None,
+                        include_tests: None,
                         compact: None,
                         mode: Some("implementations".to_string()),
                         direction: None,
@@ -9669,6 +9682,7 @@ impl SymForgeServer {
                         symbol_line: None,
                         limit: None,
                         max_per_file: None,
+                        include_tests: None,
                         compact: None,
                         mode: Some("implementations".to_string()),
                         direction: None,
@@ -11674,6 +11688,7 @@ mod tests {
             symbol_line: None,
             limit: None,
             max_per_file: None,
+            include_tests: None,
             compact: None,
             mode: None,
             direction: None,
@@ -27035,6 +27050,7 @@ mod tests {
                 symbol_line: None,
                 limit: None,
                 max_per_file: None,
+                include_tests: None,
                 compact: None,
                 mode: None,
                 direction: None,
@@ -27500,6 +27516,7 @@ mod tests {
                 symbol_line: None,
                 limit: None,
                 max_per_file: None,
+                include_tests: None,
                 compact: None,
                 mode: None,
                 direction: None,
@@ -27552,6 +27569,7 @@ mod tests {
                 symbol_line: Some(2),
                 limit: None,
                 max_per_file: None,
+                include_tests: None,
                 compact: None,
                 mode: None,
                 direction: None,
@@ -27604,6 +27622,7 @@ mod tests {
                 symbol_line: None,
                 limit: None,
                 max_per_file: None,
+                include_tests: None,
                 compact: None,
                 mode: None,
                 direction: None,

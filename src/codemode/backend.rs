@@ -725,6 +725,8 @@ fn execute_value_on_generation(
             }
             let live = &generation.live;
             let refuse = search_refusal_predicate(generation);
+            let out_of_scope =
+                |path: &str| input.include_tests == Some(false) && live.file_path_is_test(path);
             if input.mode.as_deref() == Some("implementations") {
                 if context > 0 {
                     return Err(CodeBackendError::invalid_args(
@@ -737,8 +739,12 @@ fn execute_value_on_generation(
                     .capture_implementations_view(&input.name, input.direction.as_deref());
                 let mut refused =
                     withheld_reference_corpus(live, code_mode_withheld(generation), None, None);
+                refused.retain(|path| !out_of_scope(path));
                 let mut entries = impls.entries;
                 entries.retain(|entry| {
+                    if out_of_scope(&entry.file_path) {
+                        return false;
+                    }
                     let admitted = !refuse(&entry.file_path);
                     if !admitted {
                         refused.insert(entry.file_path.clone());
@@ -812,12 +818,16 @@ fn execute_value_on_generation(
                 .map(|f| f.language);
             let mut withheld =
                 withheld_reference_corpus(live, code_mode_withheld(generation), target_lang, None);
+            withheld.retain(|path| !out_of_scope(path));
             let mut selected = Vec::new();
             let mut shown_files = 0;
             for path in
                 live.order_find_references_file_paths_fair(by_file.keys().cloned().collect())
             {
                 let mut refs = by_file.remove(&path).expect("ordered reference path");
+                if out_of_scope(&path) {
+                    continue;
+                }
                 if refuse(&path) {
                     withheld.insert(path);
                     continue;
@@ -3134,5 +3144,63 @@ mod refusal_predicate_tests {
             json!({"query": "marker_fn", "group_by": "count"}),
         );
         assert_eq!(counted.value, json!([{"path": "src/lib.rs", "count": 1}]));
+    }
+
+    fn production_and_test_reference_index(root: &Path) -> crate::live_index::SharedIndex {
+        let files = [
+            (
+                "src/lib.rs",
+                "pub trait Shape {}\npub struct Real;\nimpl Shape for Real {}\npub fn target_fn() {}\npub fn caller() {\n    target_fn();\n}\n",
+            ),
+            (
+                "tests/shape_test.rs",
+                "struct Mock;\nimpl Shape for Mock {}\nfn check() {\n    target_fn();\n}\n",
+            ),
+        ];
+        for (path, body) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        LiveIndex::load(root).unwrap()
+    }
+
+    fn row_paths(value: &Value) -> std::collections::BTreeSet<&str> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["path"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn find_references_include_tests_false_drops_test_file_rows_and_the_default_keeps_them() {
+        let repo = tempfile::tempdir().unwrap();
+        let shared = production_and_test_reference_index(repo.path());
+        let both = std::collections::BTreeSet::from(["src/lib.rs", "tests/shape_test.rs"]);
+        let production = std::collections::BTreeSet::from(["src/lib.rs"]);
+        for (args, expected) in [
+            (json!({"name": "target_fn"}), &both),
+            (json!({"name": "target_fn", "include_tests": true}), &both),
+            (
+                json!({"name": "target_fn", "include_tests": false}),
+                &production,
+            ),
+            (json!({"name": "Shape", "mode": "implementations"}), &both),
+            (
+                json!({"name": "Shape", "mode": "implementations", "include_tests": false}),
+                &production,
+            ),
+        ] {
+            let result = run_named_op(&shared, "find_references", args.clone());
+            assert_eq!(
+                &row_paths(&result.value),
+                expected,
+                "{args}: {}",
+                result.value
+            );
+            assert_eq!(result.completeness.omitted_rows, 0, "{args}");
+        }
     }
 }

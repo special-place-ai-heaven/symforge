@@ -963,6 +963,7 @@ pub(crate) static TOOL_ARGUMENTS: &[(&str, &[&str])] = &[
             "compact",
             "direction",
             "estimate",
+            "include_tests",
             "kind",
             "limit",
             "max_per_file",

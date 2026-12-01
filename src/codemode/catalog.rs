@@ -313,6 +313,13 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
                 doc: "Max reference rows per file (default 10, capped at 50); references mode only.",
             },
             ParamSpec {
+                name: "include_tests",
+                py_type: "bool | None",
+                required: false,
+                default_repr: "None",
+                doc: "Include rows from test files (default True, so renames and impact checks stay complete). False drops rows from files the test-path rule marks as tests, the rule search_text uses, in both modes; dropped rows are out of scope and not counted in omitted_rows.",
+            },
+            ParamSpec {
                 name: "context",
                 py_type: "int",
                 required: false,

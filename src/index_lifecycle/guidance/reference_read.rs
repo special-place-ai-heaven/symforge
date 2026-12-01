@@ -616,6 +616,7 @@ pub(crate) fn find_references_match_type_label(
 
 pub(crate) fn find_references_scope_summary(input: &FindReferencesInput, mode: &str) -> String {
     let mut parts = Vec::new();
+    let tests_excluded = input.include_tests == Some(false);
     if mode == "implementations" {
         parts.push(format!(
             "repo-wide implementations for symbol token `{}`",
@@ -625,6 +626,9 @@ pub(crate) fn find_references_scope_summary(input: &FindReferencesInput, mode: &
             "direction `{}`",
             input.direction.as_deref().unwrap_or("auto")
         ));
+        if tests_excluded {
+            parts.push("test files excluded".to_string());
+        }
         return parts.join("; ");
     }
 
@@ -640,6 +644,9 @@ pub(crate) fn find_references_scope_summary(input: &FindReferencesInput, mode: &
     }
     if let Some(reference_kind) = input.kind.as_deref().filter(|kind| *kind != "all") {
         parts.push(format!("reference kind `{reference_kind}`"));
+    }
+    if tests_excluded {
+        parts.push("test files excluded".to_string());
     }
     parts.join("; ")
 }

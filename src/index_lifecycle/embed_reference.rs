@@ -143,6 +143,8 @@ fn capture(
     limits: &shared::OutputLimits,
 ) -> Result<FindReferencesView, QueryRefusalKind> {
     let live = &snapshot.generation.live;
+    let in_scope =
+        |path: &str| request.include_tests != Some(false) || !live.file_path_is_test(path);
     if let Some(path) = &request.path {
         let file = live.get_file(path).ok_or(QueryRefusalKind::NotFound)?;
         match crate::live_index::query::resolve_symbol_selector(
@@ -159,16 +161,22 @@ fn capture(
             }
             _ => {}
         }
-        return live
-            .capture_find_references_view_for_symbol(
+        let mut refs = live
+            .find_exact_references_for_symbol(
                 path,
                 &request.name,
                 request.symbol_kind.as_deref(),
                 request.symbol_line,
-                request.kind.as_deref(),
-                limits.total_hits,
+                shared::find_references_kind_filter(request.kind.as_deref()),
             )
-            .map_err(|_| QueryRefusalKind::InvalidRequest);
+            .map_err(|_| QueryRefusalKind::InvalidRequest)?;
+        refs.retain(|(path, _)| in_scope(path));
+        return Ok(live.build_find_references_view(
+            &refs,
+            limits.total_hits,
+            &request.name,
+            crate::live_index::query::REFERENCE_CONTEXT_LINES,
+        ));
     }
     let kind = shared::find_references_kind_filter(request.kind.as_deref());
     let mut refs = if request.symbol_kind.is_some() || request.symbol_line.is_some() {
@@ -200,6 +208,7 @@ fn capture(
     } else {
         live.find_references_for_name(&request.name, kind, false)
     };
+    refs.retain(|(path, _)| in_scope(path));
     refs.sort_by_key(|(path, reference)| (*path, reference.byte_range));
     refs.dedup_by_key(|(path, reference)| (*path, reference.byte_range));
     let mut view = live.build_find_references_view(
@@ -218,7 +227,7 @@ fn capture(
         let usages = qualified_usages::collect_qualified_usages(
             &request.name,
             live.all_files().filter_map(|(path, file)| {
-                (file.language == crate::domain::LanguageId::Rust).then_some(
+                (file.language == crate::domain::LanguageId::Rust && in_scope(path)).then_some(
                     qualified_usages::QualifiedFileContent {
                         file_path: path,
                         content: &file.content,
@@ -303,6 +312,10 @@ pub(super) fn references(
     if request.mode.as_deref() == Some("implementations") {
         let mut view =
             live.capture_implementations_view(&request.name, request.direction.as_deref());
+        if request.include_tests == Some(false) {
+            view.entries
+                .retain(|entry| !live.file_path_is_test(&entry.file_path));
+        }
         let cap = request.limit.unwrap_or(200).min(500);
         let limits = shared::OutputLimits::new(cap, cap);
         result.total_references = view.entries.len() as u64;

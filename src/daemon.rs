@@ -7372,6 +7372,11 @@ fn reject_unsupported_cross_project_scoping(
         rank_by: Option<String>,
         #[serde(default)]
         current_file: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "crate::index_lifecycle::guidance::serde_input::lenient_bool"
+        )]
+        include_tests: Option<bool>,
     }
     let peek: ScopePeek = serde_json::from_value(params.clone()).unwrap_or_default();
     let present = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
@@ -7398,6 +7403,9 @@ fn reject_unsupported_cross_project_scoping(
             }
             if present(&peek.direction) {
                 return refuse("direction");
+            }
+            if peek.include_tests == Some(false) {
+                return refuse("include_tests");
             }
         }
         "search_files" => {
@@ -15233,6 +15241,8 @@ mod tests {
             ("path", json!("src/db.rs")),
             ("symbol_kind", json!("fn")),
             ("direction", json!("trait")),
+            ("include_tests", json!(false)),
+            ("include_tests", json!("false")),
         ] {
             let err = reject_unsupported_cross_project_scoping(
                 "find_references",
@@ -15254,6 +15264,14 @@ mod tests {
             )
             .is_ok(),
             "blank path value must not trip the refusal"
+        );
+        assert!(
+            reject_unsupported_cross_project_scoping(
+                "find_references",
+                &json!({ "name": "x", "include_tests": true }),
+            )
+            .is_ok(),
+            "include_tests=true is the cross-project default and must not be refused"
         );
     }
 
