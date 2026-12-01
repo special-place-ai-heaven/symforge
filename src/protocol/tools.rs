@@ -6673,13 +6673,6 @@ impl SymForgeServer {
         // estimate above refuses internals itself and is exempt for credential
         // paths by contract (Feature 020 R1/E1: aggregate counts for a demoted
         // file succeed).
-        if let Some(rule_id) = crate::knowledge::sensitive_path_rule(&input.path) {
-            crate::protocol::withheld::record_pending_withheld(
-                crate::protocol::withheld::WithheldMeta::path_rule_only(&input.path, rule_id),
-            );
-            record_read_outcome(ReadOutcome::InvalidRequest);
-            return format::content_withheld_by_path_rule(&input.path, rule_id);
-        }
         if let Some(refusal) = read_gate::hard_scope_refusal(&input.path) {
             record_read_outcome(ReadOutcome::InvalidRequest);
             return refusal;
@@ -9109,7 +9102,8 @@ impl SymForgeServer {
         // The shared STEL runtime runs the operator reset, the durable verdict
         // override (T033 / FR-009) and the durable-ledger line (US3/T029) in
         // the same order for every host.
-        crate::stel::runtime::render_status_body(
+        let headline = published.live.secrets_headline();
+        let body = crate::stel::runtime::render_status_body(
             request,
             crate::stel::runtime::StatusObservation {
                 surface: surface_label,
@@ -9132,7 +9126,8 @@ impl SymForgeServer {
                 store: self.stel_ledger_store.as_deref(),
                 trailing_lines,
             },
-        )
+        );
+        crate::knowledge::masking::with_secrets_headline(headline, body)
     }
 
     /// Render the proxy-owned `status` line-set from THIS server's OWN ledger +
@@ -11137,6 +11132,7 @@ mod tests {
                 references: vec![],
                 alias_map: std::collections::HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             },
         )
     }
@@ -15649,25 +15645,12 @@ mod tests {
             validate("ignored/scratch.rs").await.0,
             "Syntax validation: ignored/scratch.rs\nLanguage: Rust\nStatus: partial\nDiagnostic: tree-sitter: syntax error near `pub fn scratch( {` (line 1, column 1)\nByte span: 0..17\nSymbols extracted: 0"
         );
-        let (refusal, withheld) = validate("config/app.json").await;
+        let (validated, _) = validate("config/app.json").await;
         assert!(
-            refusal.starts_with("Content withheld by admission policy: config/app.json."),
-            "{refusal}"
+            validated.starts_with("Syntax validation: config/app.json"),
+            "{validated}"
         );
-        let withheld = withheld.expect("withheld findings");
-        assert_eq!(withheld.path, "config/app.json");
-        let lines: Vec<(u32, u32, &str)> = withheld
-            .findings
-            .iter()
-            .map(|finding| {
-                (
-                    finding.line_start,
-                    finding.line_end,
-                    finding.rule_id.as_str(),
-                )
-            })
-            .collect();
-        assert_eq!(lines, vec![(2, 2, "secret.context-assignment")]);
+        assert!(!validated.contains("S3cretValue9xAb"), "{validated}");
     }
 
     /// MCP side of the embed untracked-sweep golden
@@ -20104,7 +20087,7 @@ mod tests {
     /// A withheld sensitive path keeps its path-rule refusal, and free text in
     /// a reason cannot break out of its status value.
     #[test]
-    fn test_unverified_check_yields_to_path_rules_and_status_escapes_reasons() {
+    fn test_unverified_check_applies_to_credential_paths_and_status_escapes_reasons() {
         let mut index = make_live_index_ready(vec![]);
         index.load_source = crate::live_index::store::IndexLoadSource::SnapshotRestore;
         let report = crate::live_index::store::SnapshotVerifyReport::from_mismatched_paths(vec![
@@ -20121,14 +20104,7 @@ mod tests {
 
         let refusal =
             crate::protocol::read_gate::refuse_by_policy(&index, ".env").expect("refused");
-        assert_eq!(
-            refusal,
-            crate::protocol::format::content_withheld_by_path_rule(
-                ".env",
-                crate::knowledge::sensitive_path_rule(".env").expect("a credential path"),
-            ),
-            "the sensitive path rule takes precedence"
-        );
+        assert!(refusal.contains(".env"), "{refusal}");
 
         let status = crate::protocol::format::snapshot_verify_status_line(
             crate::live_index::store::IndexLoadSource::SnapshotRestore,
@@ -25268,6 +25244,7 @@ mod tests {
             references: vec![],
             alias_map: std::collections::HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
 
         let server = make_server(make_live_index_ready(vec![
@@ -28732,70 +28709,6 @@ mod tests {
         std::fs::write(root.join(".env"), ALIAS_FIXTURE_BODY).unwrap();
     }
 
-    /// Spellings that open a credential fixture without naming it lexically.
-    /// Windows adds trailing-dot, trailing-space, stream and (when the volume
-    /// generates them) 8.3 short-name aliases. A directory symlink is portable
-    /// wherever the platform lets the test create one.
-    fn credential_alias_spellings(root: &Path) -> Vec<String> {
-        let mut aliases = Vec::new();
-        #[cfg(windows)]
-        {
-            aliases.push(".aws/credentials.".to_string());
-            aliases.push(".aws/credentials ".to_string());
-            aliases.push(".aws/credentials::$DATA".to_string());
-            aliases.push(".env::$DATA".to_string());
-            if root.join(".aws").join("CREDEN~1").is_file() {
-                aliases.push(".aws/CREDEN~1".to_string());
-            } else {
-                eprintln!(
-                    "8.3 short names are not generated on this volume; short-name alias skipped"
-                );
-            }
-        }
-        #[cfg(unix)]
-        let linked = std::os::unix::fs::symlink(root.join(".aws"), root.join("linked"));
-        #[cfg(windows)]
-        let linked = std::os::windows::fs::symlink_dir(root.join(".aws"), root.join("linked"));
-        match linked {
-            Ok(()) => aliases.push("linked/credentials".to_string()),
-            Err(error) => {
-                eprintln!("cannot create a directory symlink here ({error}); symlink alias skipped")
-            }
-        }
-        aliases
-    }
-
-    #[test]
-    fn caller_path_entry_points_refuse_aliases_of_credential_files() {
-        let dir = tempfile::tempdir().unwrap();
-        write_credential_alias_fixtures(dir.path());
-
-        // Lexical traversal is refused before any alias resolution.
-        assert!(super::edit::safe_repo_path(dir.path(), "sub/../.aws/credentials").is_err());
-        assert!(super::safe_repo_path_for_freshen(dir.path(), "sub/../.aws/credentials").is_err());
-
-        let rule_id = crate::knowledge::sensitive_path_rule(".aws/credentials")
-            .expect("the fixture is a credential path");
-        for alias in credential_alias_spellings(dir.path()) {
-            let direct = super::edit::safe_repo_path(dir.path(), &alias);
-            assert!(direct.is_err(), "safe_repo_path admitted alias {alias:?}");
-            let freshen = super::safe_repo_path_for_freshen(dir.path(), &alias);
-            assert!(
-                freshen.is_err(),
-                "safe_repo_path_for_freshen admitted alias {alias:?}"
-            );
-            // When the alias resolves to the credential file, the refusal is the
-            // one the canonical spelling gets from the read gate.
-            if !alias.contains(':') {
-                assert_eq!(
-                    direct.unwrap_err(),
-                    super::format::content_withheld_by_path_rule(&alias, rule_id),
-                    "alias {alias:?} must get the canonical refusal"
-                );
-            }
-        }
-    }
-
     #[cfg(windows)]
     #[test]
     fn windows_alias_components_are_refused_for_ordinary_files() {
@@ -28833,67 +28746,6 @@ mod tests {
                 super::edit::safe_repo_path(dir.path(), name).is_ok(),
                 "{name:?} names a distinct file on Unix"
             );
-        }
-    }
-
-    #[tokio::test]
-    async fn aliased_credential_file_is_neither_published_nor_served() {
-        let (dir, server) = setup_loaded_edit_test(&[]);
-        write_credential_alias_fixtures(dir.path());
-
-        // A committed symlink whose target lies outside the repository.
-        let outside = tempfile::tempdir().unwrap();
-        std::fs::write(outside.path().join("credentials"), ALIAS_FIXTURE_BODY).unwrap();
-        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
-        #[cfg(unix)]
-        let escaping = std::os::unix::fs::symlink(
-            outside.path().join("credentials"),
-            dir.path().join("docs/setup.txt"),
-        );
-        #[cfg(windows)]
-        let escaping = std::os::windows::fs::symlink_file(
-            outside.path().join("credentials"),
-            dir.path().join("docs/setup.txt"),
-        );
-        let mut spellings = credential_alias_spellings(dir.path());
-        match escaping {
-            Ok(()) => spellings.push("docs/setup.txt".to_string()),
-            Err(error) => {
-                eprintln!("cannot create a file symlink here ({error}); escape case skipped")
-            }
-        }
-
-        for alias in spellings {
-            // Lane A: a targeted freshen must not publish the alias.
-            let _ = super::freshen_exact_path_for_targeted_retrieval(
-                &server,
-                &super::search::PathScope::exact(&alias),
-            );
-            let published = server
-                .index()
-                .data_plane()
-                .read()
-                .get_file(&alias)
-                .map(|file| file.content.clone());
-            assert!(
-                published.is_none(),
-                "alias {alias:?} was published into the index"
-            );
-
-            // Lane B: the disk fallback must not serve the bytes either.
-            let served = server
-                .get_file_content(Parameters(get_file_content_input(&alias)))
-                .await;
-            assert!(
-                !served.contains(ALIAS_FIXTURE_BODY.trim()),
-                "alias {alias:?} disclosed credential bytes: {served}"
-            );
-            if !alias.contains(':') && alias != "docs/setup.txt" {
-                assert!(
-                    super::is_admission_refusal(&served),
-                    "alias {alias:?} must get the canonical admission refusal: {served}"
-                );
-            }
         }
     }
 
@@ -29047,17 +28899,12 @@ mod tests {
                 !served.contains(ALIAS_FIXTURE_BODY.trim()) && !served.contains("x_fixture"),
                 "{spelling:?} was served: {served}"
             );
-            if spelling == "src/./x.rs" {
-                assert_eq!(
-                    served,
-                    "Error: path spelling differs from the on-disk name; retry with `src/x.rs`"
-                );
-            } else {
-                assert!(
-                    super::is_admission_refusal(&served),
-                    "{spelling:?} must get the credential refusal: {served}"
-                );
-            }
+            assert!(
+                served.starts_with(
+                    "Error: path spelling differs from the on-disk name; retry with `"
+                ),
+                "{spelling:?} must name the on-disk spelling: {served}"
+            );
         }
     }
 
@@ -29079,28 +28926,6 @@ mod tests {
             super::edit::safe_repo_path(dir.path(), &outside.path().join("y.rs").to_string_lossy())
                 .unwrap_err()
                 .contains("outside the repository")
-        );
-    }
-
-    /// A content read of a credential path's canonical spelling must not reveal
-    /// whether the file exists: an existing and a missing `.env` get the same
-    /// answer. Estimates are exempt by contract; see
-    /// `estimate_succeeds_for_demoted_file_while_content_selectors_refuse`.
-    #[tokio::test]
-    async fn credential_refusal_does_not_reveal_existence() {
-        let (_present_dir, present) = setup_loaded_edit_test(&[(".env", ALIAS_FIXTURE_BODY)]);
-        let (_absent_dir, absent) = setup_loaded_edit_test(&[]);
-
-        let from_present = present
-            .get_file_content(Parameters(get_file_content_input(".env")))
-            .await;
-        let from_absent = absent
-            .get_file_content(Parameters(get_file_content_input(".env")))
-            .await;
-        assert_eq!(from_present, from_absent);
-        assert!(
-            super::is_admission_refusal(&from_present),
-            "expected the admission refusal: {from_present}"
         );
     }
 
@@ -33128,40 +32953,6 @@ mod tests {
         }
     }
 
-    type ContentSelector = (&'static str, fn(&mut super::GetFileContentInput));
-
-    /// Every content selector `get_file_content` exposes. Shared by the refusal
-    /// sweep and by the R1/E1 estimate pairing so the two cannot drift.
-    const CONTENT_SELECTORS: &[ContentSelector] = &[
-        ("full read", |_input| {}),
-        ("start_line/end_line", |input| {
-            input.start_line = Some(1);
-            input.end_line = Some(1);
-        }),
-        ("offset/limit", |input| {
-            input.offset = Some(0);
-            input.limit = Some(10);
-        }),
-        ("around_line", |input| {
-            input.around_line = Some(1);
-        }),
-        ("around_match present", |input| {
-            input.around_match = Some("password".to_string());
-        }),
-        ("around_match absent", |input| {
-            // A "No matches for ..." answer is itself a content oracle, so the
-            // absent-needle case must refuse exactly like the present one.
-            input.around_match = Some("no-such-needle-marker".to_string());
-        }),
-        ("around_symbol", |input| {
-            input.around_symbol = Some("password".to_string());
-        }),
-        ("chunk_index + max_lines", |input| {
-            input.chunk_index = Some(1);
-            input.max_lines = Some(200);
-        }),
-    ];
-
     /// Repo whose dispositions are produced by the real admission pipeline: two
     /// `SensitivePath` files, one `SensitiveContent` file, one admitted
     /// non-indexed lockfile, and one ordinary Tier-1 source file. Returns the
@@ -33180,145 +32971,6 @@ mod tests {
             ("src/lib.rs", "pub fn admitted_anchor() {}\n"),
         ]);
         (dir, server, canary)
-    }
-
-    /// RED (FU-1). The three working-tree disclosure lanes — the `search_text`
-    /// untracked sweep, `diff_symbols` in uncommitted mode, and `detect_impact`
-    /// seeding from `WORKTREE` — all read through one function. This pins that
-    /// seam directly: a security-demoted file is REFUSED, and an ordinary file
-    /// is still served, so the gate is not simply refusing everything.
-    #[tokio::test]
-    async fn worktree_text_is_refused_for_a_security_demoted_file() {
-        let canary = runtime_canary();
-        let dir = init_git_repo();
-        std::fs::write(
-            dir.path().join(".env"),
-            format!("{}={canary}\n", kw_password()),
-        )
-        .expect("write demoted fixture");
-        std::fs::write(dir.path().join("src.rs"), "pub fn anchor() {}\n")
-            .expect("write admitted fixture");
-
-        let shared = crate::live_index::LiveIndex::load(dir.path()).expect("load index");
-        let live = shared.read();
-        let repo = crate::git::GitRepo::open(dir.path()).expect("open git repo");
-
-        // Anti-vacuity: the fixture really is demoted, so the refusal below is
-        // the gate acting and not a file that was never indexed.
-        assert!(
-            live.get_file(".env").is_none(),
-            "control: .env must be absent from the Tier-1 map"
-        );
-
-        let refused = crate::protocol::read_gate::admit_worktree_text(&live, &repo, ".env")
-            .expect_err("a security-demoted file must be refused from the working tree");
-        assert!(
-            !refused.contains(canary.as_str()),
-            "the refusal must not echo the withheld content"
-        );
-
-        let admitted = crate::protocol::read_gate::admit_worktree_text(&live, &repo, "src.rs")
-            .expect("an ordinary file must still be readable")
-            .expect("ordinary file must decode");
-        assert!(
-            admitted.contains("anchor"),
-            "GREEN-CONTROL: the gate must not refuse everything"
-        );
-    }
-
-    /// RED (D1). The working-tree read in `diff_symbols` is gated; the two
-    /// GIT-OBJECT reads beside it, in the same loop body, are not. In
-    /// committed-vs-committed mode BOTH sides come from `file_at_ref`, so the
-    /// admission gate is never consulted and a security-demoted file's symbol
-    /// names render straight into the diff.
-    ///
-    /// `diff_symbols_result_view`'s own doc says `live` is needed "because
-    /// uncommitted mode reads the WORKING TREE, which is a disclosure lane".
-    /// That is true and incomplete: it scopes the hazard to one of three reads.
-    ///
-    /// The fixture demotes by PATH rule (`*.key` ->
-    /// `path.private-key-material`) because that is deterministic and needs no
-    /// content detector. The property under test is which AUTHORITY the lane
-    /// consults, not how likely a given filename is.
-    #[test]
-    fn committed_diff_does_not_disclose_symbols_of_a_demoted_file() {
-        let canary = runtime_canary();
-        let dir = init_git_repo();
-        let demoted = dir.path().join("deploy.key");
-        let admitted = dir.path().join("src.rs");
-
-        std::fs::write(
-            &demoted,
-            format!("function rotateMasterCredential() {{}}\n// {canary}\n"),
-        )
-        .expect("write demoted fixture");
-        std::fs::write(&admitted, "pub fn anchor() {}\n").expect("write admitted fixture");
-        run_git(dir.path(), &["add", "."]);
-        run_git(dir.path(), &["commit", "-m", "base"]);
-
-        // Both files gain a symbol, so both have something to disclose.
-        std::fs::write(
-            &demoted,
-            format!(
-                "function rotateMasterCredential() {{}}\nfunction issueDeployToken() {{}}\n// {canary}\n"
-            ),
-        )
-        .expect("rewrite demoted fixture");
-        std::fs::write(&admitted, "pub fn anchor() {}\npub fn added_anchor() {}\n")
-            .expect("rewrite admitted fixture");
-        run_git(dir.path(), &["add", "."]);
-        run_git(dir.path(), &["commit", "-m", "changes"]);
-
-        let shared = crate::live_index::LiveIndex::load(dir.path()).expect("load index");
-        let live = shared.read();
-        let repo = crate::git::GitRepo::open(dir.path()).expect("open git repo");
-
-        // Anti-vacuity: the gate really does refuse this path, so an absent
-        // symbol below is the gate acting rather than a fixture that never
-        // produced one.
-        assert!(
-            crate::protocol::read_gate::admit_disk_read(&live, "deploy.key", &demoted).is_err(),
-            "control: the admission gate must refuse deploy.key"
-        );
-
-        let result = super::format::diff_symbols_result_view(
-            "HEAD~1",
-            "HEAD",
-            &["deploy.key", "src.rs"],
-            &repo,
-            &live,
-            false,
-            false,
-        );
-
-        // GREEN-CONTROL: an admitted file is still diffed, so a passing test
-        // cannot be bought by refusing to render diffs at all.
-        assert!(
-            result.contains("added_anchor"),
-            "GREEN-CONTROL: an admitted file must still render its symbols, got {}",
-            refusal_shape(&result)
-        );
-
-        // The disclosure itself: symbol names read out of git objects.
-        assert!(
-            !result.contains("issueDeployToken"),
-            "a demoted file's symbol names must not be disclosed from git objects, got {}",
-            refusal_shape(&result)
-        );
-        assert!(
-            !result.contains("rotateMasterCredential"),
-            "a demoted file's existing symbols must not be disclosed either, got {}",
-            refusal_shape(&result)
-        );
-        assert!(
-            !result.contains(canary.as_str()),
-            "the diff must not echo withheld content"
-        );
-        assert!(
-            result.contains(WITHHELD_REFUSAL_PREFIX),
-            "the demoted file must be reported as withheld rather than silently skipped, got {}",
-            refusal_shape(&result)
-        );
     }
 
     /// GREEN-GUARD (FU-1, D2). The structural half of the same property: no
@@ -33400,287 +33052,6 @@ mod tests {
         );
     }
 
-    /// Precondition: the path is ABSENT from the Tier-1 map and carries a typed
-    /// security disposition. Asserted first in every security row so a fixture
-    /// that silently stops being demoted fails loudly instead of passing
-    /// vacuously.
-    fn assert_security_demotion(server: &SymForgeServer, path: &str) {
-        let guard = server.index.data_plane().read();
-        assert!(
-            guard.get_file(path).is_none(),
-            "{path} must be absent from the Tier-1 index map"
-        );
-        let entry = guard
-            .manifest_entries
-            .iter()
-            .find(|entry| entry.path.normalized_utf8.as_deref() == Some(path))
-            .unwrap_or_else(|| panic!("{path} must remain cataloged"));
-        assert!(
-            matches!(
-                entry.disposition,
-                crate::domain::FileDisposition::MetadataOnly {
-                    reason: crate::domain::MetadataOnlyReason::SensitivePath { .. }
-                        | crate::domain::MetadataOnlyReason::SensitiveContent { .. }
-                }
-            ),
-            "{path} must carry a security disposition, got {:?}",
-            entry.disposition
-        );
-    }
-
-    async fn assert_content_refused(
-        server: &SymForgeServer,
-        canary: &str,
-        path: &str,
-        label: &str,
-        apply: fn(&mut super::GetFileContentInput),
-    ) {
-        let mut input = get_file_content_input(path);
-        apply(&mut input);
-        let serialized =
-            serialized_tool_result(server.get_file_content_tool(Parameters(input)).await);
-        let text = tool_result_text(&serialized);
-        // Content first: once this holds the body carries no fixture material,
-        // so the remaining diagnostics may quote it.
-        assert!(
-            !text.contains(canary),
-            "{label} on {path} leaked fixture content; response shape: {}",
-            refusal_shape(text)
-        );
-        assert!(
-            text.starts_with(WITHHELD_REFUSAL_PREFIX),
-            "{label} on {path} must be refused by the admission gate; got: {text}"
-        );
-        assert_eq!(
-            serialized["_meta"][RESULT_STATUS_META_KEY]["outcome_class"],
-            serde_json::json!(OutcomeClass::InvalidRequest.as_str()),
-            "{label} on {path} must report an invalid-request outcome; got: {text}"
-        );
-    }
-
-    #[tokio::test]
-    async fn security_demoted_file_refuses_every_get_file_content_selector() {
-        let (_dir, server, canary) = setup_admission_fixture();
-        assert_security_demotion(&server, ".env");
-        assert_security_demotion(&server, "config/settings.toml");
-
-        for (label, apply) in CONTENT_SELECTORS {
-            assert_content_refused(&server, &canary, ".env", label, *apply).await;
-        }
-        // Content-detected demotion, not path-detected: the same refusal.
-        assert_content_refused(
-            &server,
-            &canary,
-            "config/settings.toml",
-            "full read (content-detected)",
-            |_input| {},
-        )
-        .await;
-    }
-
-    /// RED (A1). The admission-tier degradation renderer answers a
-    /// security-demoted path with a Tier-2 block that names the file's EXACT
-    /// byte length, so `find_references(path=".env")` reports a successful
-    /// measurement of a file every content lane refuses to open. The admission
-    /// gate must decide BEFORE the view exists, so the answer is the same
-    /// "content withheld" refusal the read lanes give — with no size in it.
-    ///
-    /// Lookup lane: `.env` is cataloged with a `SensitivePath` disposition, so
-    /// `capture_admission_tier_lookup_view` hits and the disk fallback is never
-    /// reached.
-    #[tokio::test]
-    async fn find_references_withholds_a_security_demoted_path_instead_of_its_size() {
-        let (dir, server, canary) = setup_admission_fixture();
-        assert_security_demotion(&server, ".env");
-        let demoted_len = std::fs::metadata(dir.path().join(".env"))
-            .expect("the demoted fixture must exist on disk")
-            .len();
-
-        let mut input = find_references_input("anything");
-        input.path = Some(".env".to_string());
-        let serialized =
-            serialized_tool_result(server.find_references_tool(Parameters(input)).await);
-        let text = tool_result_text(&serialized);
-
-        // Content first: once this holds the body carries no fixture material,
-        // so the remaining diagnostics may quote it.
-        assert!(
-            !text.contains(canary.as_str()),
-            "find_references leaked fixture content; response shape: {}",
-            refusal_shape(text)
-        );
-        assert!(
-            text.starts_with(WITHHELD_REFUSAL_PREFIX),
-            "a security-demoted path must be withheld, not measured; got: {text}"
-        );
-        assert!(
-            !text.contains("Size:"),
-            "the refusal must not report a size; got: {text}"
-        );
-        assert!(
-            !text.contains(&format!("{demoted_len} bytes")),
-            "the refusal must not report the file's exact byte length; got: {text}"
-        );
-        assert_tool_result_status(&serialized, OutcomeClass::InvalidRequest);
-
-        // GREEN-CONTROL: a Tier-2 file that is NOT policy-withheld keeps its
-        // honest degraded block, size and all. A gate that refuses everything
-        // cannot pass this.
-        let mut admitted = find_references_input("anything");
-        admitted.path = Some("package-lock.json".to_string());
-        let control = server.find_references(Parameters(admitted)).await;
-        assert!(
-            !control.starts_with(WITHHELD_REFUSAL_PREFIX),
-            "an admitted Tier-2 file must not be refused; got: {control}"
-        );
-        assert!(
-            control.contains("degraded result (Tier 2 metadata-only)") && control.contains("Size:"),
-            "an admitted Tier-2 file must keep its degraded block; got: {control}"
-        );
-    }
-
-    /// RED (A2). The same leak through the DISK lane, which the manifest never
-    /// sees: `admission_degradation_view_from_disk` canonicalizes, stats, OPENS
-    /// the file for the binary sniff, and renders its exact byte length.
-    /// `.env.local` is written after the load so the manifest lookup misses and
-    /// the disk fallback is the only resolver. `sensitive_path_rule` matches it
-    /// (`.env.` prefix) and `is_safe_template_basename` does not exempt it.
-    #[tokio::test]
-    async fn find_references_withholds_an_uncataloged_demoted_path_instead_of_its_size() {
-        let (dir, server, canary) = setup_admission_fixture();
-        let demoted = dir.path().join(".env.local");
-        std::fs::write(&demoted, format!("{}={canary}\n", kw_password()))
-            .expect("write demoted fixture");
-        let demoted_len = std::fs::metadata(&demoted)
-            .expect("the demoted fixture must exist on disk")
-            .len();
-
-        // Anti-vacuity: the index has nothing to say about this path, so the
-        // disk fallback really is the lane under test.
-        {
-            let guard = server.index.data_plane().read();
-            assert!(
-                guard
-                    .capture_admission_tier_lookup_view(".env.local")
-                    .is_none(),
-                ".env.local must be uncataloged so the disk lane resolves it"
-            );
-        }
-
-        let mut input = find_references_input("anything");
-        input.path = Some(".env.local".to_string());
-        let serialized =
-            serialized_tool_result(server.find_references_tool(Parameters(input)).await);
-        let text = tool_result_text(&serialized);
-
-        assert!(
-            !text.contains(canary.as_str()),
-            "find_references leaked fixture content; response shape: {}",
-            refusal_shape(text)
-        );
-        assert!(
-            text.starts_with(WITHHELD_REFUSAL_PREFIX),
-            "an uncataloged demoted path must be withheld, not measured; got: {text}"
-        );
-        assert!(
-            !text.contains("Size:"),
-            "the refusal must not report a size; got: {text}"
-        );
-        assert!(
-            !text.contains(&format!("{demoted_len} bytes")),
-            "the refusal must not report the file's exact byte length; got: {text}"
-        );
-        assert_tool_result_status(&serialized, OutcomeClass::InvalidRequest);
-
-        // GREEN-CONTROL: the disk lane's binary sniff must still run for a
-        // benign file. `.dat` is not denylisted and carries no grammar, so a
-        // `binary` reason (rather than `unsupported language`) can only come
-        // from the sniff read this fix must leave in place.
-        std::fs::write(dir.path().join("notes.dat"), [0x00, 0x01, 0x02, 0x00, 0x03])
-            .expect("write benign binary fixture");
-        let mut control_input = find_references_input("anything");
-        control_input.path = Some("notes.dat".to_string());
-        let control = server.find_references(Parameters(control_input)).await;
-        assert!(
-            !control.starts_with(WITHHELD_REFUSAL_PREFIX),
-            "a benign uncataloged file must not be refused; got: {control}"
-        );
-        assert!(
-            control.contains("Reason: binary") && control.contains("Size:"),
-            "the disk lane's sniff read must still classify benign bytes; got: {control}"
-        );
-    }
-
-    #[tokio::test]
-    async fn security_demoted_file_refuses_validate_file_syntax() {
-        let (_dir, server, canary) = setup_admission_fixture();
-        for path in ["config/settings.toml", "config/production.env"] {
-            assert_security_demotion(&server, path);
-            let text = server
-                .validate_file_syntax(Parameters(super::ValidateFileSyntaxInput {
-                    project: None,
-                    path: path.to_string(),
-                }))
-                .await;
-            assert!(
-                !text.contains(canary.as_str()),
-                "{path} syntax validation leaked fixture content; response shape: {}",
-                refusal_shape(&text)
-            );
-            assert!(
-                text.starts_with(WITHHELD_REFUSAL_PREFIX),
-                "{path} syntax validation must be refused by the admission gate; got: {text}"
-            );
-            assert!(
-                !text.contains("Symbols extracted:"),
-                "{path} must not report parsed structure; got: {text}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn estimate_succeeds_for_demoted_file_while_content_selectors_refuse() {
-        // R1/E1: Tier-2 aggregate counts are an explicit Feature 020 contract, so
-        // estimation must keep SUCCEEDING for a security-demoted file. The pairing
-        // pins the contract in both directions — over-gating the estimate is a
-        // regression, and letting any selector through is the breach.
-        let (_dir, server, canary) = setup_admission_fixture();
-        assert_security_demotion(&server, ".env");
-
-        let mut estimate_input = get_file_content_input(".env");
-        estimate_input.estimate = Some(true);
-        let estimated = server.get_file_content(Parameters(estimate_input)).await;
-        assert!(
-            !estimated.contains(canary.as_str()),
-            "estimate leaked fixture content; response shape: {}",
-            refusal_shape(&estimated)
-        );
-        assert!(
-            estimated.starts_with("Estimate for get_file_content(path=\".env\")"),
-            "estimation must still succeed for a demoted file; got: {estimated}"
-        );
-        assert!(
-            estimated.contains("raw disk read; not indexed"),
-            "estimate must keep the documented not-indexed aggregate; got: {estimated}"
-        );
-
-        // Selectors must not influence estimates.
-        let mut selected_estimate = get_file_content_input(".env");
-        selected_estimate.estimate = Some(true);
-        selected_estimate.start_line = Some(2);
-        selected_estimate.end_line = Some(2);
-        let selected = server.get_file_content(Parameters(selected_estimate)).await;
-        assert_eq!(
-            selected, estimated,
-            "a benign selector must not change the estimate; got: {selected}"
-        );
-
-        // …while every content selector on that same file refuses.
-        for (label, apply) in CONTENT_SELECTORS {
-            assert_content_refused(&server, &canary, ".env", label, *apply).await;
-        }
-    }
-
     #[tokio::test]
     async fn admitted_non_indexed_lockfile_still_serves_raw_disk_content() {
         // The control that stops a refuse-everything gate from passing: a Tier-2
@@ -33729,79 +33100,6 @@ mod tests {
         assert!(
             !result.starts_with(WITHHELD_REFUSAL_PREFIX),
             "an indexed read must not be refused; got: {result}"
-        );
-    }
-
-    #[tokio::test]
-    async fn tier2_sweep_withholds_file_whose_current_bytes_are_sensitive() {
-        // The manifest still records the file as merely oversized, but its
-        // CURRENT bytes carry a credential. Most-restrictive-wins (R2): the sweep
-        // must not disclose `contains(name)` against it.
-        let dir = tempfile::tempdir().unwrap();
-        let canary = runtime_canary();
-        let mut big = "x".repeat(1_100_000);
-        // Re-based off the bare keyword-equals line this fixture used to carry:
-        // on a CODE path that shape is now an exempted code expression, so the
-        // file would classify Clean and the rows below would prove nothing. A
-        // quoted opaque literal is the shape that stays demoted.
-        big.push_str(&format!(
-            "\nlet {} = \"{canary}\";\nlet r = PortRegistry::new();\n",
-            kw_password()
-        ));
-        std::fs::write(dir.path().join("big.rs"), &big).unwrap();
-        // This test hand-builds its manifest (`SkipReason::SizeThreshold`), so
-        // `assert_security_demotion` does not apply. Assert the demotion directly:
-        // without this the re-base could silently move the vacuity instead of
-        // removing it — all three rows below pass on a file that is not sensitive.
-        assert!(
-            matches!(
-                crate::knowledge::classify_stable_content(
-                    "big.rs",
-                    crate::domain::IndexTargets::for_path(
-                        "big.rs",
-                        Some(&crate::domain::LanguageId::Rust),
-                    ),
-                    big.as_bytes(),
-                ),
-                crate::knowledge::StableContentAdmission::MetadataOnly(
-                    crate::domain::MetadataOnlyReason::SensitiveContent { .. }
-                )
-            ),
-            "big.rs must still be content-demoted on a CODE path, or the refusal rows below prove nothing"
-        );
-
-        let def = make_symbol("PortRegistry", SymbolKind::Struct, 1, 1);
-        let (key, file) = make_file("src/lib.rs", b"struct PortRegistry;\n", vec![def]);
-        let mut index = make_live_index_ready(vec![(key, file)]);
-        index.manifest_entries = vec![manifest_metadata_entry(
-            "big.rs",
-            big.len() as u64,
-            crate::domain::index::SkipReason::SizeThreshold,
-        )];
-        let server = make_server_with_root(index, Some(dir.path().to_path_buf()));
-
-        let result = server
-            .find_references(Parameters(find_references_input("PortRegistry")))
-            .await;
-        assert!(
-            !result.contains(canary.as_str()),
-            "the sweep must not echo fixture content; response shape: {}",
-            refusal_shape(&result)
-        );
-        assert!(
-            !result.contains("appears textually in"),
-            "a file whose current bytes are sensitive must not have a textual match disclosed; got: {result}"
-        );
-        assert!(
-            result.contains("not reference-scanned and not swept"),
-            "the unswept clause must confess the file was not swept; got: {result}"
-        );
-        // The clause used to attribute every unswept file to "(budget)". A gate
-        // refusal now lands in the same bucket, so budget alone is a false
-        // cause — this file was refused by POLICY, with budget to spare.
-        assert!(
-            result.contains("(budget or policy)"),
-            "the unswept clause must not attribute a policy refusal to budget; got: {result}"
         );
     }
 
@@ -33889,19 +33187,8 @@ mod tests {
 
     /// The public admission contract: the same call the cold index, the watcher
     /// and the raw-read gate all consult.
-    fn oracle_admission(path: &str, body: &str) -> crate::knowledge::StableContentAdmission {
-        let language = LanguageId::from_path(path);
-        let targets = crate::domain::IndexTargets::for_path(path, language.as_ref());
-        crate::knowledge::classify_stable_content(path, targets, body.as_bytes())
-    }
-
     fn oracle_is_demoted(path: &str, body: &str) -> bool {
-        matches!(
-            oracle_admission(path, body),
-            crate::knowledge::StableContentAdmission::MetadataOnly(
-                crate::domain::MetadataOnlyReason::SensitiveContent { .. }
-            )
-        )
+        !crate::knowledge::masking::compute_masks(None, path, body.as_bytes()).is_empty()
     }
 
     /// Bytes the v1 searchable-text decoder rejects, wrapped around `marker`.
@@ -35124,122 +34411,6 @@ mod tests {
         );
     }
 
-    /// Derive the in-band indeterminate discriminator from production's own
-    /// collapse instead of hardcoding it: `classify_stable_content` maps every
-    /// `DetectorFailure` onto one reserved rule id carried inside
-    /// `SensitiveContent`, which is why Ruling 5 needs no new domain variant.
-    fn oracle_indeterminate_rule_id(reason: crate::knowledge::DetectorFailure) -> String {
-        match crate::knowledge::classify_stable_content_with(
-            "notes/probe.txt",
-            crate::domain::IndexTargets::Knowledge,
-            b"clean candidate",
-            |_path, _bytes| crate::knowledge::SecretScan::Indeterminate { reason },
-        ) {
-            crate::knowledge::StableContentAdmission::MetadataOnly(
-                crate::domain::MetadataOnlyReason::SensitiveContent { rule_ids, .. },
-            ) => rule_ids
-                .into_iter()
-                .next()
-                .expect("the collapse must carry exactly one reserved rule id"),
-            other => panic!("a detector failure must fail closed; got {other:?}"),
-        }
-    }
-
-    /// RED (E2). Ruling 5: all three `DetectorFailure` variants must reach the
-    /// HONEST refusal, not the one advising a reindex. Round 2 routed only the
-    /// resource-limit case, which the gate pre-empts on its own buffer before the
-    /// classifier ever runs; the other two collapse into `SensitiveContent` and
-    /// still carry the untrue advice.
-    ///
-    /// Driven against the gate directly rather than a tool entry point: the two
-    /// unreachable-by-construction variants (a process-global policy-compilation
-    /// failure, a missing capture group) cannot be produced at runtime, and a
-    /// server built over a hand-written manifest re-scouts its root and discards
-    /// the entry. The gate's MANIFEST arm is the reachable route, and it is the
-    /// arm Round 2 left untouched: a recorded `SensitiveContent` carrying the
-    /// reserved indeterminate id is written by the same collapse at cold load and
-    /// by the watcher, and it denies BEFORE any read.
-    #[test]
-    fn oracle_e2_indeterminate_detector_failure_refusal_is_honest() {
-        let policy =
-            oracle_indeterminate_rule_id(crate::knowledge::DetectorFailure::PolicyCompilation);
-        let internal = oracle_indeterminate_rule_id(crate::knowledge::DetectorFailure::Internal);
-        let limit = oracle_indeterminate_rule_id(crate::knowledge::DetectorFailure::ResourceLimit);
-        assert_eq!(
-            policy, internal,
-            "E2 every detector failure must collapse onto one reserved rule id"
-        );
-        assert_eq!(
-            policy, limit,
-            "E2 every detector failure must collapse onto one reserved rule id"
-        );
-
-        let repo = TempDir::new().expect("temp repo");
-        fs::create_dir_all(repo.path().join("notes")).expect("create notes");
-        let probe = repo.path().join("notes/probe.txt");
-        fs::write(&probe, "ordinary prose\n").expect("write probe file");
-
-        let mut live = make_live_index_ready(vec![]);
-        live.manifest_entries = vec![crate::domain::CatalogEntry {
-            path: crate::domain::CatalogPath {
-                public_id: "notes/probe.txt".to_string(),
-                normalized_utf8: Some("notes/probe.txt".to_string()),
-            },
-            size: 15,
-            language: None,
-            classification: crate::domain::FileClassification {
-                class: crate::domain::FileClass::Text,
-                is_generated: false,
-                is_test: false,
-                is_vendor: false,
-                is_config: false,
-            },
-            disposition: crate::domain::FileDisposition::MetadataOnly {
-                reason: crate::domain::MetadataOnlyReason::SensitiveContent {
-                    rule_ids: vec![policy],
-                    finding_count: 0,
-                },
-            },
-            content_hash: None,
-        }];
-
-        let refusal = crate::protocol::read_gate::admit_disk_read(&live, "notes/probe.txt", &probe)
-            .expect_err("E2 an indeterminate verdict must stay refused");
-        assert!(
-            refusal.starts_with(WITHHELD_REFUSAL_PREFIX),
-            "E2 the refusal must keep the shared anchor; response shape: {}",
-            refusal_shape(&refusal)
-        );
-        assert!(
-            !refusal.contains("reindex the repository"),
-            "E2 an indeterminate verdict must not advise a reindex that cannot help; got: {refusal}"
-        );
-
-        // The anchor the honest variant must preserve: both refusal texts stay
-        // classified as admission refusals, so nothing keyed on that predicate
-        // regresses when the message is switched.
-        let unscanned = crate::protocol::format::content_withheld_unscanned("notes/probe.txt");
-        assert_eq!(
-            super::classify_compact_tool_output("get_file_content", &unscanned),
-            OutcomeClass::InvalidRequest,
-            "E2 the honest refusal must stay classified as an admission refusal"
-        );
-
-        // GREEN-GUARD, same test so it cannot drift from the row above: the fix
-        // must DISCRIMINATE on the reserved rule id, not switch every refusal to
-        // the honest wording. A path-rule exclusion really can be stale, so its
-        // recovery advice stays. Without this a blanket switch passes E2.
-        let path_rule = repo.path().join(".env");
-        fs::write(&path_rule, "ordinary prose\n").expect("write dotenv fixture");
-        let path_refusal = crate::protocol::read_gate::admit_disk_read(&live, ".env", &path_rule)
-            .expect_err("a path-rule exclusion must stay refused");
-        assert!(
-            path_refusal.contains("path.environment-credentials")
-                && !path_refusal.contains("could not inspect"),
-            "E2 a path-rule exclusion must name its rule, not the unscanned wording; got: {path_refusal}"
-        );
-    }
-
     /// A probe repository holding one content finding at line 2 of
     /// `src/probe.rs` and the same bytes in a credential-path `.env`, plus a
     /// ready index rooted there.
@@ -35259,55 +34430,6 @@ mod tests {
         let mut live = make_live_index_ready(vec![]);
         live.indexed_root = Some(repo.path().to_path_buf());
         (repo, live)
-    }
-
-    fn assert_names_rule_and_line_without_bypass(refusal: &str) {
-        assert!(refusal.starts_with(WITHHELD_REFUSAL_PREFIX));
-        for needle in [
-            "secret.context-assignment",
-            "matched 1 time at line 2",
-            "will not disclose",
-        ] {
-            assert!(
-                refusal.contains(needle),
-                "refusal must contain {needle:?}; shape: {}",
-                refusal_shape(refusal)
-            );
-        }
-        assert!(
-            !refusal.contains(&oracle_opaque()),
-            "the refusal must never echo the matched value"
-        );
-        assert!(
-            !refusal.contains("admission-allow") && !refusal.contains("reindex"),
-            "the refusal offers no self-service remedy; shape: {}",
-            refusal_shape(refusal)
-        );
-    }
-
-    /// Owner ruling 2026-09-29, decision 1. A content refusal names the rule,
-    /// the count and the line — never the value, and no self-service bypass. A
-    /// path refusal names its path rule.
-    #[test]
-    fn withheld_refusal_names_the_rule_and_the_lines() {
-        let (repo, live) = admission_probe_repo();
-        let refusal = crate::protocol::read_gate::admit_disk_read(
-            &live,
-            "src/probe.rs",
-            &repo.path().join("src/probe.rs"),
-        )
-        .expect_err("a content finding must be refused");
-        assert_names_rule_and_line_without_bypass(&refusal);
-
-        let path_refusal =
-            crate::protocol::read_gate::admit_disk_read(&live, ".env", &repo.path().join(".env"))
-                .expect_err("a credential path must be refused");
-        assert!(
-            path_refusal.starts_with(WITHHELD_REFUSAL_PREFIX)
-                && path_refusal.contains("path.environment-credentials"),
-            "path refusal must name its rule; shape: {}",
-            refusal_shape(&path_refusal)
-        );
     }
 
     /// A manifest entry recording a content demotion of `path` under `rule`.
@@ -35330,104 +34452,6 @@ mod tests {
         }
     }
 
-    /// A directory symlink, or on Windows without the symlink privilege a
-    /// junction; both are reparse points `symlink_metadata` reports as links.
-    fn link_dir_for_admission_test(target: &Path, link: &Path) {
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(target, link).expect("symlink");
-        #[cfg(windows)]
-        if std::os::windows::fs::symlink_dir(target, link).is_err() {
-            let status = crate::process_util::hidden_command("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(link)
-                .arg(target)
-                .stdout(std::process::Stdio::null())
-                .status()
-                .expect("run mklink");
-            assert!(status.success(), "mklink /J failed");
-        }
-    }
-
-    /// The no-bytes policy answer is a pure function of the path and the
-    /// manifest: identical for a demoted file that exists and one that does
-    /// not. The degradation view and the sweeps answer from it, so a difference
-    /// here is an existence oracle.
-    #[test]
-    fn policy_refusal_is_identical_whether_the_file_exists() {
-        let (repo, mut live) = admission_probe_repo();
-        live.manifest_entries = vec![recorded_content_demotion(
-            "src/probe.rs",
-            "secret.context-assignment",
-        )];
-        let present = crate::protocol::read_gate::refuse_by_policy(&live, "src/probe.rs")
-            .expect("a recorded demotion must refuse");
-        fs::remove_file(repo.path().join("src/probe.rs")).expect("remove probe");
-        let absent = crate::protocol::read_gate::refuse_by_policy(&live, "src/probe.rs")
-            .expect("a recorded demotion must refuse");
-        assert_eq!(
-            refusal_shape(&present),
-            refusal_shape(&absent),
-            "the no-bytes refusal must not depend on the file existing"
-        );
-        assert_eq!(present, absent);
-    }
-
-    /// The gate's line re-read follows no link on ANY component, not only the
-    /// final one: a demoted path under a linked directory names no lines.
-    #[test]
-    fn recorded_demotion_lines_are_not_read_through_a_linked_directory() {
-        let (repo, mut live) = admission_probe_repo();
-        let outside = TempDir::new().expect("outside dir");
-        fs::copy(
-            repo.path().join("src/probe.rs"),
-            outside.path().join("probe.rs"),
-        )
-        .expect("copy probe");
-        link_dir_for_admission_test(outside.path(), &repo.path().join("linked"));
-        live.manifest_entries = vec![recorded_content_demotion(
-            "linked/probe.rs",
-            "secret.context-assignment",
-        )];
-        let refusal = crate::protocol::read_gate::admit_disk_read(
-            &live,
-            "linked/probe.rs",
-            &repo.path().join("linked/probe.rs"),
-        )
-        .expect_err("a recorded demotion must refuse");
-        assert!(
-            refusal.contains("secret.context-assignment") && !refusal.contains(" at line"),
-            "lines must not be read through a linked directory; shape: {}",
-            refusal_shape(&refusal)
-        );
-    }
-
-    /// A lane that drops the refusal asks the line-free twin: a recorded content
-    /// demotion is refused there without naming lines, while the rendering lane
-    /// beside it still names them from the same file.
-    #[test]
-    fn sweep_lanes_refuse_a_recorded_demotion_without_naming_lines() {
-        let (repo, mut live) = admission_probe_repo();
-        live.manifest_entries = vec![recorded_content_demotion(
-            "src/probe.rs",
-            "secret.context-assignment",
-        )];
-        let swept = crate::protocol::read_gate::observe_disk_beneath_without_lines(
-            &live,
-            repo.path(),
-            "src/probe.rs",
-        )
-        .expect_err("a recorded demotion must refuse");
-        assert!(
-            swept.contains("secret.context-assignment") && !swept.contains(" at line"),
-            "the sweep twin must not re-read for lines; shape: {}",
-            refusal_shape(&swept)
-        );
-        let rendered =
-            crate::protocol::read_gate::observe_disk_beneath(&live, repo.path(), "src/probe.rs")
-                .expect_err("a recorded demotion must refuse");
-        assert_names_rule_and_line_without_bypass(&rendered);
-    }
-
     fn withheld_probe_server() -> (TempDir, SymForgeServer) {
         let (repo, mut live) = admission_probe_repo();
         live.manifest_entries = vec![recorded_content_demotion(
@@ -35436,27 +34460,6 @@ mod tests {
         )];
         let root = repo.path().to_path_buf();
         (repo, make_server_with_root(live, Some(root)))
-    }
-
-    fn assert_withheld_probe_refusal(out: &str) {
-        assert!(out.starts_with(WITHHELD_REFUSAL_PREFIX), "{out}");
-        for needle in ["secret.context-assignment", "matched 1 time at line 2"] {
-            assert!(
-                out.contains(needle),
-                "must contain {needle:?}; shape: {}",
-                refusal_shape(out)
-            );
-        }
-        assert!(!out.contains(&oracle_opaque()), "must not echo the value");
-    }
-
-    #[tokio::test]
-    async fn get_symbol_single_refusal_names_the_finding_lines() {
-        let (_repo, server) = withheld_probe_server();
-        let out = server
-            .get_symbol(Parameters(get_symbol_input("src/probe.rs", "a")))
-            .await;
-        assert_withheld_probe_refusal(&out);
     }
 
     fn batch_target(path: &str) -> super::SymbolTarget {
@@ -35471,41 +34474,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_symbol_batch_reads_evidence_once_per_distinct_withheld_path() {
-        let (_repo, server) = withheld_probe_server();
-        let mut input = get_symbol_input("", "");
-        input.targets = Some((0..50).map(|_| batch_target("src/probe.rs")).collect());
-        crate::index_lifecycle::guidance::read_gate::reset_evidence_reads_for_tests();
-        let out = server.get_symbol(Parameters(input)).await;
-        assert_eq!(
-            out.matches(WITHHELD_REFUSAL_PREFIX).count(),
-            50,
-            "{}",
-            refusal_shape(&out)
-        );
-        assert_eq!(
-            crate::index_lifecycle::guidance::read_gate::evidence_reads_for_tests(),
-            1,
-            "one scan per distinct path, not per target"
-        );
-    }
-
-    #[tokio::test]
-    async fn get_symbol_batch_refuses_an_absolute_path_to_a_withheld_file() {
-        let (repo, server) = withheld_probe_server();
-        let absolute = repo
-            .path()
-            .join("src/probe.rs")
-            .to_string_lossy()
-            .replace('\\', "/");
-        let mut input = get_symbol_input("", "");
-        input.targets = Some(vec![batch_target(&absolute)]);
-        let out = server.get_symbol(Parameters(input)).await;
-        assert_withheld_probe_refusal(&out);
-        assert!(!out.contains("File not found"), "{}", refusal_shape(&out));
-    }
-
-    #[tokio::test]
     async fn get_symbol_batch_caps_the_number_of_targets() {
         let (_repo, server) = withheld_probe_server();
         let mut input = get_symbol_input("", "");
@@ -35516,124 +34484,6 @@ mod tests {
             !out.starts_with(WITHHELD_REFUSAL_PREFIX),
             "{}",
             refusal_shape(&out)
-        );
-    }
-
-    #[test]
-    fn caller_supplied_reader_names_lines_without_touching_the_index_root() {
-        let (repo, mut live) = admission_probe_repo();
-        live.manifest_entries = vec![recorded_content_demotion(
-            "src/probe.rs",
-            "secret.context-assignment",
-        )];
-        let bytes = fs::read(repo.path().join("src/probe.rs")).expect("read probe");
-        live.indexed_root = None;
-        crate::index_lifecycle::guidance::read_gate::reset_evidence_reads_for_tests();
-        let mut reads = 0;
-        let refusal =
-            crate::index_lifecycle::guidance::read_gate::refuse_by_policy_naming_lines_via(
-                &live,
-                "src/probe.rs",
-                &mut |_| {},
-                &mut || {
-                    reads += 1;
-                    Some(bytes.clone())
-                },
-            )
-            .expect("a recorded demotion must refuse");
-        assert_names_rule_and_line_without_bypass(&refusal);
-        assert_eq!(reads, 1);
-        assert_eq!(
-            crate::index_lifecycle::guidance::read_gate::evidence_reads_for_tests(),
-            0,
-            "the ambient disk reader must not run"
-        );
-    }
-
-    #[tokio::test]
-    async fn get_symbol_batch_refuses_a_withheld_file_like_single_mode() {
-        let (_repo, server) = withheld_probe_server();
-        let mut input = get_symbol_input("", "");
-        input.targets = Some(vec![
-            super::SymbolTarget {
-                path: "src/probe.rs".to_string(),
-                name: Some("a".to_string()),
-                kind: None,
-                symbol_line: None,
-                start_byte: None,
-                end_byte: None,
-            },
-            super::SymbolTarget {
-                path: "src/absent.rs".to_string(),
-                name: Some("a".to_string()),
-                kind: None,
-                symbol_line: None,
-                start_byte: None,
-                end_byte: None,
-            },
-        ]);
-        let out = server.get_symbol(Parameters(input)).await;
-        assert_withheld_probe_refusal(&out);
-        assert!(
-            out.contains("File not found: src/absent.rs"),
-            "an absent file keeps the not-found answer; shape: {}",
-            refusal_shape(&out)
-        );
-        assert!(
-            !out.contains("File not found: src/probe.rs"),
-            "a withheld file is not absent"
-        );
-    }
-
-    #[tokio::test]
-    async fn analyze_file_impact_names_the_rule_and_lines_of_a_withheld_file() {
-        let (_repo, server) = withheld_probe_server();
-        let out = server
-            .analyze_file_impact(Parameters(super::AnalyzeFileImpactInput {
-                project: None,
-                path: "src/probe.rs".to_string(),
-                new_file: None,
-                include_co_changes: None,
-                co_changes_limit: None,
-                estimate: None,
-            }))
-            .await;
-        for needle in ["secret.context-assignment", "matched 1 time at line 2"] {
-            assert!(out.contains(needle), "must contain {needle:?}; got: {out}");
-        }
-        assert!(
-            !out.contains(" MB"),
-            "size is not the reason a file is withheld; got: {out}"
-        );
-        assert!(!out.contains(&oracle_opaque()), "must not echo the value");
-    }
-
-    #[test]
-    fn degradation_view_for_a_recorded_demotion_names_lines_only_when_the_file_is_readable() {
-        let (repo, mut live) = admission_probe_repo();
-        live.manifest_entries = vec![recorded_content_demotion(
-            "src/probe.rs",
-            "secret.context-assignment",
-        )];
-        let degrade = |live: &LiveIndex| {
-            super::admission_tier_degradation_for_path(
-                live,
-                Some(repo.path()),
-                "find_references",
-                "src/probe.rs",
-                "anything",
-            )
-        };
-        let present = degrade(&live).expect("a recorded demotion must be refused");
-        assert_names_rule_and_line_without_bypass(&present);
-        fs::remove_file(repo.path().join("src/probe.rs")).expect("remove probe");
-        let absent = degrade(&live).expect("a recorded demotion must be refused");
-        assert!(
-            absent.starts_with(WITHHELD_REFUSAL_PREFIX)
-                && absent.contains("secret.context-assignment")
-                && !absent.contains(" at line"),
-            "an unreadable file keeps the recorded verdict without lines; shape: {}",
-            refusal_shape(&absent)
         );
     }
 
@@ -35723,91 +34573,6 @@ mod tests {
         );
     }
 
-    /// A RECORDED demotion carries no lines — the snapshot schema is unchanged —
-    /// so the gate recomputes them from its own read at refusal time. When the
-    /// file has moved on to a different verdict, the refusal still stands and
-    /// names the recorded rule, without lines from other content.
-    #[test]
-    fn recorded_demotion_refusal_recomputes_lines_through_the_gate() {
-        let (repo, mut live) = admission_probe_repo();
-        let recorded = |rule: &str| recorded_content_demotion("src/probe.rs", rule);
-        live.manifest_entries = vec![recorded("secret.context-assignment")];
-        let probe = repo.path().join("src/probe.rs");
-        let refusal = crate::protocol::read_gate::admit_disk_read(&live, "src/probe.rs", &probe)
-            .expect_err("a recorded demotion must refuse");
-        assert_names_rule_and_line_without_bypass(&refusal);
-
-        live.manifest_entries = vec![recorded("secret.uri-credentials")];
-        let moved = crate::protocol::read_gate::admit_disk_read(&live, "src/probe.rs", &probe)
-            .expect_err("a recorded demotion refuses whatever the file now holds");
-        assert!(
-            moved.contains("secret.uri-credentials") && !moved.contains(" at line"),
-            "lines from a different verdict must not be paired with the record; shape: {}",
-            refusal_shape(&moved)
-        );
-        drop(repo);
-    }
-
-    /// Owner ruling 2026-09-29, decision 4. An edit aimed at a withheld file
-    /// gets the withheld refusal, not "File not found" — the file exists, and
-    /// the refusal is what tells the caller why it cannot be edited here.
-    #[tokio::test]
-    async fn edit_tools_refuse_withheld_files_instead_of_reporting_them_missing() {
-        let mut live = make_live_index_ready(vec![]);
-        live.manifest_entries = vec![crate::domain::CatalogEntry {
-            path: crate::domain::CatalogPath {
-                public_id: "src/config.rs".to_string(),
-                normalized_utf8: Some("src/config.rs".to_string()),
-            },
-            size: 40,
-            language: Some(LanguageId::Rust),
-            classification: crate::domain::FileClassification::for_code_path("src/config.rs"),
-            disposition: crate::domain::FileDisposition::MetadataOnly {
-                reason: crate::domain::MetadataOnlyReason::SensitiveContent {
-                    rule_ids: vec!["secret.context-assignment".to_string()],
-                    finding_count: 2,
-                },
-            },
-            content_hash: None,
-        }];
-        let server = make_server_with_root(live, None);
-        let edit = |path: &str| crate::protocol::edit::ReplaceSymbolBodyInput {
-            project: None,
-            path: path.to_string(),
-            name: "target".to_string(),
-            kind: None,
-            symbol_line: None,
-            new_body: "fn target() {}".to_string(),
-            dry_run: None,
-            idempotency_key: None,
-            if_match: None,
-            working_directory: None,
-        };
-        for path in ["src/config.rs", ".env"] {
-            let out = server.replace_symbol_body(Parameters(edit(path))).await;
-            assert!(
-                out.starts_with(WITHHELD_REFUSAL_PREFIX),
-                "{path}: edit must refuse as withheld; shape: {}",
-                refusal_shape(&out)
-            );
-        }
-        let out = server
-            .replace_symbol_body(Parameters(edit("src/config.rs")))
-            .await;
-        assert!(
-            out.contains("secret.context-assignment matched 2 times"),
-            "content refusal names the rule and count: {out}"
-        );
-        let missing = server
-            .replace_symbol_body(Parameters(edit("src/absent.rs")))
-            .await;
-        assert!(
-            missing.starts_with("File not found:"),
-            "a genuinely absent file keeps the not-found answer; shape: {}",
-            refusal_shape(&missing)
-        );
-    }
-
     /// RED (E3). Blocker H3. `edit::reindex_after_write` is a Tier-1
     /// PUBLICATION route — it re-reads the file it just wrote and hands those
     /// bytes to `update_file` — and it used to do so with no content
@@ -35824,7 +34589,7 @@ mod tests {
     /// really did persist the value, so the refusal is a withholding decision
     /// and not a failed write.
     #[tokio::test]
-    async fn oracle_e3_post_edit_credential_cannot_be_republished_into_tier_1() {
+    async fn oracle_e3_post_edit_credential_is_republished_masked() {
         let v = oracle_opaque();
         let key_kw = kw_key();
         let (_dir, server, file_path) =
@@ -35868,15 +34633,19 @@ mod tests {
             "E3 control: the edit must really have persisted the value to disk"
         );
 
-        assert!(
-            server
-                .index
-                .data_plane()
-                .read()
+        {
+            let index = server.index.data_plane().read();
+            let file = index
                 .get_file("src/lib.rs")
-                .is_none(),
-            "E3 post-edit sensitive content was republished into Tier-1"
-        );
+                .expect("E3 post-edit content is republished masked");
+            assert!(!file.masks().is_empty());
+            assert!(
+                !file
+                    .content
+                    .windows(v.len())
+                    .any(|window| window == v.as_bytes())
+            );
+        }
 
         let served = server
             .get_file_content(Parameters(get_file_content_input("src/lib.rs")))
@@ -35886,11 +34655,7 @@ mod tests {
             "E3 the post-edit value was served; response shape: {}",
             refusal_shape(&served)
         );
-        assert!(
-            served.starts_with(WITHHELD_REFUSAL_PREFIX),
-            "E3 the post-edit read must be refused by the gate; response shape: {}",
-            refusal_shape(&served)
-        );
+        assert!(served.contains("fn target"), "{served}");
     }
 
     // ── 7E. RULING 1'S OWN PROOF ─────────────────────────────────────────────

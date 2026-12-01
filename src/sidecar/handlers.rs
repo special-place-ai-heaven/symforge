@@ -1130,7 +1130,10 @@ fn repo_map_text(state: &SidecarState, fence: &SidecarQueryFence) -> Result<Stri
 pub(crate) fn repo_map_text_for_generation(
     generation: &crate::live_index::PublishedGeneration,
 ) -> Result<String, StatusCode> {
-    Ok(crate::index_lifecycle::guidance::read_context::repo_map_text_for_generation(generation))
+    Ok(crate::knowledge::masking::with_secrets_headline(
+        generation.live.secrets_headline(),
+        crate::index_lifecycle::guidance::read_context::repo_map_text_for_generation(generation),
+    ))
 }
 /// `GET /prompt-context?text=<prompt>` — derive compact context from a user prompt.
 ///
@@ -1950,6 +1953,7 @@ mod tests {
             references,
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         }
     }
 
@@ -1990,6 +1994,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         }
     }
 
@@ -3640,6 +3645,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.rs",
@@ -3783,6 +3789,33 @@ mod tests {
             result.contains("0 files"),
             "empty index should show 0 files"
         );
+    }
+
+    #[test]
+    fn session_start_map_leads_with_the_secrets_warning() {
+        let project = tempfile::tempdir().expect("project");
+        std::fs::create_dir_all(project.path().join("src")).expect("src");
+        std::fs::write(project.path().join("src/model.rs"), "pub struct Model;\n").expect("src");
+        let value = "Qm7XkR2vTz9WbN4pLs8HdJ3cYf";
+        std::fs::write(
+            project.path().join(".env"),
+            format!("{}={value}\n", ["DB_PASS", "WORD"].concat()),
+        )
+        .expect("env");
+        let shared = LiveIndex::load(project.path()).expect("index");
+        let map = repo_map_text_for_generation(&shared.published_source_set().current_generation())
+            .expect("map");
+        assert!(
+            map.starts_with("WARNING: hardcoded secret values in 1 file (1 value)"),
+            "{map}"
+        );
+        assert!(!map.contains(value), "{map}");
+
+        std::fs::remove_file(project.path().join(".env")).expect("remove");
+        shared.reload(project.path()).expect("reload");
+        let map = repo_map_text_for_generation(&shared.published_source_set().current_generation())
+            .expect("map");
+        assert!(!map.contains("WARNING: hardcoded"), "{map}");
     }
 
     #[test]
@@ -4071,6 +4104,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.rs",
@@ -4360,6 +4394,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.rs",
@@ -4509,6 +4544,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![("src/db.rs", target), ("src/service.rs", dependent)]);
 
@@ -4600,6 +4636,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![("src/db.rs", target), ("src/service.rs", dependent)]);
 
@@ -4663,6 +4700,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![("src/db.rs", target), ("src/service.rs", dependent)]);
 
@@ -4726,6 +4764,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.rs",
@@ -4809,6 +4848,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.rs",
@@ -4893,6 +4933,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.rs",
@@ -4974,6 +5015,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.rs",
@@ -5026,6 +5068,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "src/app.ts".to_string(),
@@ -5057,6 +5100,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.ts",
@@ -5111,6 +5155,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "src/app.ts".to_string(),
@@ -5142,6 +5187,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.ts",
@@ -5193,6 +5239,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.ts",
@@ -5240,6 +5287,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "src/app.ts".to_string(),
@@ -5271,6 +5319,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.ts",
@@ -5339,6 +5388,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "src/app.ts".to_string(),
@@ -5370,6 +5420,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![
             ("src/utils/index.ts", target),
@@ -5429,6 +5480,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.rs",
@@ -5502,6 +5554,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.rs",
@@ -5639,6 +5692,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "pkg/service.py".to_string(),
@@ -5670,6 +5724,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = IndexedFile {
             relative_path: "pkg/other.py".to_string(),
@@ -5684,6 +5739,7 @@ mod tests {
             references: vec![make_reference("connect", ReferenceKind::Call, 1)],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![
             ("pkg/db.py", target),
@@ -5725,6 +5781,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "src/app.ts".to_string(),
@@ -5756,6 +5813,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = IndexedFile {
             relative_path: "src/other.ts".to_string(),
@@ -5770,6 +5828,7 @@ mod tests {
             references: vec![make_reference("connect", ReferenceKind::Call, 1)],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![
             ("src/utils/index.ts", target),
@@ -5815,6 +5874,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "src/app.ts".to_string(),
@@ -5846,6 +5906,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = IndexedFile {
             relative_path: "src/other.ts".to_string(),
@@ -5860,6 +5921,7 @@ mod tests {
             references: vec![make_reference("connect", ReferenceKind::Call, 1)],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![
             ("src/utils/index.ts", target),
@@ -5906,6 +5968,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "pkg/service.py".to_string(),
@@ -5937,6 +6000,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = IndexedFile {
             relative_path: "pkg/other.py".to_string(),
@@ -5951,6 +6015,7 @@ mod tests {
             references: vec![make_reference("connect", ReferenceKind::Call, 1)],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![
             ("pkg/db.py", target),
@@ -5993,6 +6058,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "src/app.ts".to_string(),
@@ -6024,6 +6090,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = IndexedFile {
             relative_path: "src/other.ts".to_string(),
@@ -6038,6 +6105,7 @@ mod tests {
             references: vec![make_reference("connect", ReferenceKind::Call, 1)],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![
             ("src/utils/index.ts", target),
@@ -6083,6 +6151,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "pkg/service.py".to_string(),
@@ -6114,6 +6183,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = IndexedFile {
             relative_path: "pkg/other.py".to_string(),
@@ -6128,6 +6198,7 @@ mod tests {
             references: vec![make_reference("connect", ReferenceKind::Call, 1)],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![
             ("pkg/db.py", target),
@@ -6177,6 +6248,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "pkg/service.py".to_string(),
@@ -6208,6 +6280,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![("pkg/db.py", target), ("pkg/service.py", dependent)]);
 
@@ -6245,6 +6318,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "src/app.ts".to_string(),
@@ -6276,6 +6350,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![
             ("src/utils/index.ts", target),
@@ -6473,6 +6548,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let test_dependent = IndexedFile {
             relative_path: "tests/helper.rs".to_string(),
@@ -6504,6 +6580,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![
             ("src/db.rs", src_target),
@@ -6575,6 +6652,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let test_dependent = IndexedFile {
             relative_path: "tests/helper.py".to_string(),
@@ -6606,6 +6684,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![
             ("src/db.rs", src_target),

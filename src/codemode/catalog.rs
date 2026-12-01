@@ -1,4 +1,4 @@
-//! Canonical 15-op read-only Code Mode function catalog, Python stub renderer,
+//! Canonical 16-op read-only Code Mode function catalog, Python stub renderer,
 //! and self-contained agent idioms manual.
 //!
 //! Mutating operations cannot be represented in [`CodeReadOp`].
@@ -24,6 +24,7 @@ pub enum CodeReadOp {
     DiffSymbols,
     DetectImpact,
     SearchKnowledge,
+    SecretFindings,
 }
 
 /// Metadata for one keyword parameter on a sandbox function.
@@ -68,6 +69,7 @@ impl CodeReadOp {
             Self::DiffSymbols => "diff_symbols",
             Self::DetectImpact => "detect_impact",
             Self::SearchKnowledge => "search_knowledge",
+            Self::SecretFindings => "secret_findings",
         }
     }
 
@@ -89,6 +91,7 @@ impl CodeReadOp {
             "diff_symbols" => Some(Self::DiffSymbols),
             "detect_impact" => Some(Self::DetectImpact),
             "search_knowledge" => Some(Self::SearchKnowledge),
+            "secret_findings" => Some(Self::SecretFindings),
             _ => None,
         }
     }
@@ -120,7 +123,7 @@ impl CodeReadOp {
     }
 }
 
-/// All 15 canonical read-only operations exposed in Code Mode.
+/// All 16 canonical read-only operations exposed in Code Mode.
 pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
     CodeOpDescriptor {
         op: CodeReadOp::SearchSymbols,
@@ -919,6 +922,40 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
             "readme",
         ],
     },
+    CodeOpDescriptor {
+        op: CodeReadOp::SecretFindings,
+        name: "secret_findings",
+        summary: "List hardcoded secret values found in indexed files: path, line, rule, key name and shape, never the value. Every other answer shows these values as '*' of the same length.",
+        discovery_only: true,
+        params: &[
+            ParamSpec {
+                name: "path_prefix",
+                py_type: "str | None",
+                required: false,
+                default_repr: "None",
+                doc: "Restrict to a directory or file (whole path segments).",
+            },
+            ParamSpec {
+                name: "limit",
+                py_type: "int | None",
+                required: false,
+                default_repr: "None",
+                doc: "Max rows, default 100, clamped to 1..1000; total still counts every finding in scope.",
+            },
+        ],
+        return_type: "SecretFindingsOut",
+        typed_dicts: "class SecretFinding(TypedDict):\n    path: str\n    line: int\n    id: str | None  # secret_remediate finding_ids; None for files secret by name\n    rule_id: str\n    key: str | None\n    shape: str\n\nclass SecretFindingsOut(TypedDict):\n    total: int\n    files: int\n    findings: list[SecretFinding]\n    omitted_rows: int",
+        keywords: &[
+            "secret",
+            "secrets",
+            "credential",
+            "password",
+            "token",
+            "key",
+            "masked",
+            "security",
+        ],
+    },
 ];
 
 fn render_signature_line(desc: &CodeOpDescriptor) -> String {
@@ -967,7 +1004,7 @@ fn render_full_stub(desc: &CodeOpDescriptor) -> String {
 
 /// Renders Python stubs for `code_search` and `symforge code stubs`.
 ///
-/// - When `query` is `None` or blank: returns a compact 1-line signature index of all 15 functions.
+/// - When `query` is `None` or blank: returns a compact 1-line signature index of all 16 functions.
 /// - When `query` is non-empty: ranks matching functions by name/keyword/summary match and renders
 ///   their full `TypedDict` return definitions + keyword-only `def` stubs.
 #[must_use]

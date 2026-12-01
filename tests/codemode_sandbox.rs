@@ -428,7 +428,7 @@ fn lean_output_spills_exactly_like_json_when_the_lean_text_is_over_the_cap() {
 
 #[test]
 fn stubs_and_idioms_stay_in_exact_lockstep_with_registered_ops() {
-    assert_eq!(CODE_READ_OPS.len(), 15);
+    assert_eq!(CODE_READ_OPS.len(), 16);
     let index = render_stubs(None, None);
     let idioms = render_idioms();
 

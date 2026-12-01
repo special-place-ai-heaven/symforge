@@ -2004,8 +2004,12 @@ impl SymForgeServer {
     ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
         // Feature 034: mirror production call_tool withheld scope so unit
         // harnesses observe `symforge/withheld` meta on admission refusals.
-        withheld::with_withheld_scope(self.dispatch_tool_result_for_tests_inner(tool_name, params))
-            .await
+        let mut result = withheld::with_withheld_scope(
+            self.dispatch_tool_result_for_tests_inner(tool_name, params),
+        )
+        .await?;
+        mask_strict_secret_text(&mut result);
+        Ok(result)
     }
 
     async fn dispatch_tool_result_for_tests_inner(
@@ -2394,6 +2398,7 @@ impl ServerHandler for SymForgeServer {
             Some(projects) => projects.route_tool_call(self, request, context).await?,
             None => self.dispatch_gated_tool_call(request, context).await?,
         };
+        mask_strict_secret_values(&mut response);
         attach_structured_output(tool.as_ref(), version.as_ref(), &mut response);
         Ok(response)
     }
@@ -2501,6 +2506,22 @@ impl ServerHandler for SymForgeServer {
 /// scoped to the repository the call was routed to. The text content is never
 /// touched. An error result (a refusal) gets none, and an existing value or a
 /// result without evidence is left as it is rather than filled in.
+fn mask_strict_secret_values(response: &mut rmcp::model::CallToolResponse) {
+    if let rmcp::model::CallToolResponse::Complete(result) = response {
+        mask_strict_secret_text(result);
+    }
+}
+
+fn mask_strict_secret_text(result: &mut rmcp::model::CallToolResult) {
+    for block in &mut result.content {
+        if let rmcp::model::ContentBlock::Text(text) = block
+            && let Some(masked) = crate::knowledge::masking::mask_strict(&text.text)
+        {
+            text.text = masked;
+        }
+    }
+}
+
 pub(crate) fn attach_structured_output(
     tool: &str,
     version: Option<&rmcp::model::ProtocolVersion>,

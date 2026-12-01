@@ -19664,6 +19664,7 @@ mod tests {
                 references: vec![],
                 alias_map: std::collections::HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             },
         );
         assert_eq!(

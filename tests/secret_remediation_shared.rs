@@ -7,7 +7,6 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use symforge::live_index::LiveIndex;
 use symforge::protocol::SymForgeServer;
-use symforge::protocol::withheld::WITHHELD_META_KEY;
 use symforge::watcher::WatcherInfo;
 
 fn write_source(root: &Path, path: &str, value: &str) {
@@ -33,6 +32,16 @@ async fn multi_file_externalize_uses_one_guarded_commit_and_exact_replay() {
         write_source(repository.path(), path, &synthetic);
     }
     let shared = LiveIndex::load(repository.path()).unwrap();
+    let finding_ids: Vec<String> = ["config/first.json", "config/second.json"]
+        .into_iter()
+        .map(|path| {
+            shared.read().secret_findings(Some(path))[0]
+                .1
+                .finding_id
+                .clone()
+                .expect("listed finding id")
+        })
+        .collect();
     let server = SymForgeServer::new(
         shared,
         "shared-remediation-test".into(),
@@ -40,14 +49,6 @@ async fn multi_file_externalize_uses_one_guarded_commit_and_exact_replay() {
         Some(repository.path().to_path_buf()),
         None,
     );
-    let mut finding_ids = Vec::new();
-    for path in ["config/first.json", "config/second.json"] {
-        let result = dispatch(&server, "get_file_content", json!({ "path": path })).await;
-        let id = result["_meta"][WITHHELD_META_KEY]["findings"][0]["id"]
-            .as_str()
-            .expect("redacted finding id");
-        finding_ids.push(id.to_owned());
-    }
     let input = json!({
         "scope": ["config/first.json", "config/second.json"],
         "finding_ids": finding_ids,

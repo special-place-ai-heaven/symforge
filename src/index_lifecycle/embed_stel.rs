@@ -141,7 +141,10 @@ impl EmbeddedSourceHandle {
             })
             .collect();
         Some(StelStatusReport {
-            rendered,
+            rendered: crate::knowledge::masking::with_secrets_headline(
+                published.live.secrets_headline(),
+                rendered,
+            ),
             not_applicable,
         })
     }

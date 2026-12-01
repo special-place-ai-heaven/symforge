@@ -260,7 +260,14 @@ impl BatchIo for ProtocolBatchIo<'_> {
     fn matches(&mut self, image: &StagedImage, expected: Option<&[u8]>) -> Result<bool, String> {
         let expected = expected.ok_or_else(|| "batch_absent_target_unsupported".to_string())?;
         std::fs::read(&image.absolute)
-            .map(|bytes| bytes == expected)
+            .map(|bytes| {
+                super::atomic_write::base_matches_disk(
+                    self.repo_root,
+                    &image.absolute,
+                    &bytes,
+                    expected,
+                )
+            })
             .map_err(|_| "batch_preimage_unreadable".to_string())
     }
 
@@ -273,6 +280,15 @@ impl BatchIo for ProtocolBatchIo<'_> {
         )
         .map_err(|error| error.to_string())
     }
+}
+
+fn staged_root(image: &StagedImage) -> PathBuf {
+    image
+        .absolute
+        .ancestors()
+        .nth(image.relative.components().count())
+        .unwrap_or(&image.absolute)
+        .to_path_buf()
 }
 
 pub(crate) struct EmbeddedBatchIo {
@@ -316,12 +332,27 @@ impl BatchIo for EmbeddedBatchIo {
     type Report = Option<super::tee::TeeSnapshot>;
 
     fn matches(&mut self, image: &StagedImage, expected: Option<&[u8]>) -> Result<bool, String> {
-        self.write
+        let exact = self
+            .write
             .matches_optional_beneath(&image.relative, expected)
-            .map_err(|_| "batch_source_image_unavailable".to_string())
+            .map_err(|_| "batch_source_image_unavailable".to_string())?;
+        Ok(exact
+            || expected.is_some_and(|expected| {
+                std::fs::read(&image.absolute).is_ok_and(|on_disk| {
+                    super::atomic_write::base_matches_disk(
+                        &staged_root(image),
+                        &image.absolute,
+                        &on_disk,
+                        expected,
+                    )
+                })
+            }))
     }
 
     fn write(&mut self, image: &StagedImage, bytes: &[u8]) -> Result<Self::Report, String> {
+        let bytes =
+            &*super::atomic_write::restore_masked_runs(&staged_root(image), &image.absolute, bytes)
+                .map_err(|error| error.to_string())?;
         let tee = self.tee.as_ref().map(|tee| {
             tee.snapshot(&image.absolute)
                 .unwrap_or_else(|err| super::tee::TeeSnapshot::Warning {

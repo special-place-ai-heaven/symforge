@@ -2183,7 +2183,7 @@ pub(crate) fn secret_dismissals_line(root: Option<&std::path::Path>) -> String {
     match root.map(crate::knowledge::secret_dismissals::dismissal_count) {
         None => "secret_dismissals: unbound".to_string(),
         Some(Some(count)) => format!("secret_dismissals: {count}"),
-        Some(None) => "secret_dismissals: store unreadable (all findings withheld)".to_string(),
+        Some(None) => "secret_dismissals: store unreadable (all findings masked)".to_string(),
     }
 }
 
@@ -2468,7 +2468,14 @@ pub(crate) fn render_health_report(
         }
     }
     result.push_str(&process.trailing);
-    result
+    crate::knowledge::masking::with_secrets_headline(
+        inputs
+            .source_set
+            .current_generation()
+            .live
+            .secrets_headline(),
+        result,
+    )
 }
 
 /// The `health_compact` projection of the same inputs.
@@ -2514,7 +2521,14 @@ pub(crate) fn render_health_compact(
     result.push('\n');
     result.push_str(&secret_dismissals_line(inputs.repo_root));
     result.push_str(&process.trailing);
-    result
+    crate::knowledge::masking::with_secrets_headline(
+        inputs
+            .source_set
+            .current_generation()
+            .live
+            .secrets_headline(),
+        result,
+    )
 }
 
 #[cfg(test)]

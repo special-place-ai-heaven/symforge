@@ -174,7 +174,7 @@ bodies = get_symbol(targets=callers)
 }
 
 #[test]
-fn warm_daemon_and_local_backend_return_identical_json_and_withhold_secrets() {
+fn warm_daemon_and_local_backend_return_identical_json_and_mask_secrets() {
     let repo = build_fixture_repo();
     let daemon_home = TempDir::new().expect("daemon home");
     let control_state = ControlStateDir::new(daemon_home.path().to_path_buf());
@@ -257,23 +257,19 @@ txt = search_text(query="QueryConfig")
         "warm daemon and local snapshot backends must return identical JSON values"
     );
 
-    // Secret-withholding parity: neither backend may disclose `.env` secret bytes.
-    assert_eq!(daemon_secret_outcome.status, ExecuteStatus::Error);
-    assert_eq!(local_secret_outcome.status, ExecuteStatus::Error);
-    let daemon_err = daemon_secret_outcome.error.unwrap();
-    let local_err = local_secret_outcome.error.unwrap();
-    assert!(
-        daemon_err.message.contains("policy_withheld")
-            && !daemon_err
-                .message
-                .contains("testfixturekey0123456789abcdef"),
-        "daemon leaked or missed policy refusal: {daemon_err:?}"
+    // Secret-masking parity: both backends answer `.env` with the value masked.
+    assert_eq!(daemon_secret_outcome.status, ExecuteStatus::Ok);
+    assert_eq!(local_secret_outcome.status, ExecuteStatus::Ok);
+    assert_eq!(
+        daemon_secret_outcome.value, local_secret_outcome.value,
+        "warm daemon and local snapshot backends must mask identically"
     );
+    let served = serde_json::to_string(&local_secret_outcome.value).unwrap();
     assert!(
-        local_err.message.contains("policy_withheld")
-            && !local_err.message.contains("testfixturekey0123456789abcdef"),
-        "local leaked or missed policy refusal: {local_err:?}"
+        !served.contains("testfixturekey0123456789abcdef"),
+        "local leaked the value: {served}"
     );
+    assert!(served.contains('*'), "the value must be masked: {served}");
 }
 
 #[test]

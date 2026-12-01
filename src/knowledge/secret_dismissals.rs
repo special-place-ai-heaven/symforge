@@ -441,20 +441,15 @@ mod tests {
     }
 
     #[test]
-    fn root_classifier_admits_only_fully_dismissed_unchanged_lines() {
-        use crate::knowledge::StableContentAdmission;
+    fn masks_lift_only_for_dismissed_unchanged_lines() {
         let dir = tempfile::tempdir().unwrap();
         let path = "config/app.json";
         let key = ["pass", "word"].concat();
         let body = format!("{{\n  \"{key}\": \"S3cretValue9xAb\"\n}}\n");
-        let targets = crate::domain::IndexTargets::for_path(path, None);
-        let classify = |bytes: &[u8]| {
-            crate::knowledge::classify_stable_content_for_root(dir.path(), path, targets, bytes)
+        let masked = |bytes: &[u8]| {
+            !crate::knowledge::masking::compute_masks(Some(dir.path()), path, bytes).is_empty()
         };
-        assert!(matches!(
-            classify(body.as_bytes()),
-            StableContentAdmission::MetadataOnly(_)
-        ));
+        assert!(masked(body.as_bytes()));
         assert_eq!(dismissal_store_digest(dir.path()), "");
 
         let crate::knowledge::SecretScan::Sensitive { findings, .. } =
@@ -480,16 +475,12 @@ mod tests {
             serde_json::to_vec(&DismissalStoreFile { records }).unwrap(),
         )
         .unwrap();
-        assert_eq!(classify(body.as_bytes()), StableContentAdmission::Admitted);
+        assert!(!masked(body.as_bytes()));
         assert_ne!(dismissal_store_digest(dir.path()), "");
         assert_eq!(dismissal_count(dir.path()), Some(findings.len()));
 
-        // A changed secret line no longer matches its dismissal digest.
         let changed = body.replace("S3cretValue9xAb", "Zt7Value9xAbQr3");
-        assert!(matches!(
-            classify(changed.as_bytes()),
-            StableContentAdmission::MetadataOnly(_)
-        ));
+        assert!(masked(changed.as_bytes()));
     }
 
     /// Write a store that dismisses every finding the scan of `body` reports.
@@ -524,8 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn truncated_scan_is_never_filtered() {
-        use crate::knowledge::StableContentAdmission;
+    fn twelfth_finding_stays_masked_when_eleven_are_dismissed() {
         let dir = tempfile::tempdir().unwrap();
         let path = "config/app.json";
         let key = ["pass", "word"].concat();
@@ -548,21 +538,14 @@ mod tests {
             "the scan keeps only the first eleven"
         );
         assert_eq!(dismiss_every_reported_finding(dir.path(), path, &body), 11);
-        let targets = crate::domain::IndexTargets::for_path(path, None);
-        assert!(matches!(
-            crate::knowledge::classify_stable_content_for_root(
-                dir.path(),
-                path,
-                targets,
-                body.as_bytes()
-            ),
-            StableContentAdmission::MetadataOnly(_)
-        ));
+        let masks =
+            crate::knowledge::masking::compute_masks(Some(dir.path()), path, body.as_bytes());
+        assert_eq!(masks.len(), 1, "{masks:?}");
+        assert_eq!(masks[0].line, 13);
     }
 
     #[test]
     fn private_key_envelope_is_never_dismissed() {
-        use crate::knowledge::StableContentAdmission;
         let dir = tempfile::tempdir().unwrap();
         let path = "docs/notes.txt";
         // Assembled at runtime so this source file carries no key header itself.
@@ -578,15 +561,13 @@ mod tests {
         assert!(rule_ids.contains(&"secret.private-key-envelope"));
         assert!(!rule_is_dismissable("secret.private-key-envelope"));
         dismiss_every_reported_finding(dir.path(), path, &body);
-        let targets = crate::domain::IndexTargets::for_path(path, None);
-        assert!(matches!(
-            crate::knowledge::classify_stable_content_for_root(
-                dir.path(),
-                path,
-                targets,
-                body.as_bytes()
-            ),
-            StableContentAdmission::MetadataOnly(_)
-        ));
+        let masks =
+            crate::knowledge::masking::compute_masks(Some(dir.path()), path, body.as_bytes());
+        assert!(
+            masks
+                .iter()
+                .any(|mask| mask.rule_id == "secret.private-key-envelope"),
+            "{masks:?}"
+        );
     }
 }

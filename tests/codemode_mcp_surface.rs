@@ -136,11 +136,10 @@ async fn code_execute_lean_text_explains_withheld_files_when_it_reports_them() {
         "pub fn add_pair(a: i32, b: i32) -> i32 { a + b }\n",
     )
     .expect("write math");
-    std::fs::write(
-        root.join("src/held.rs"),
-        format!("// -----BEGIN {} KEY-----\n", "PRIVATE"),
-    )
-    .expect("write held");
+    std::fs::File::create(root.join("src/held.rs"))
+        .expect("create held")
+        .set_len(4 * 1024 * 1024 + 1)
+        .expect("size held past the indexing limit");
     let canonical = root.canonicalize().expect("canon");
     let server = SymForgeServer::new(
         LiveIndex::load(&canonical).expect("load index"),

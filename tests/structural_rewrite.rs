@@ -283,37 +283,33 @@ async fn a_file_written_outside_symforge_is_reconciled_before_the_plan() {
 }
 
 #[tokio::test]
-async fn in_scope_files_withheld_by_admission_are_named_not_silently_skipped() {
+async fn files_with_masked_values_are_rewritten_and_keep_their_real_values() {
     let repo = fixture_repo();
     let root = repo.path();
     std::fs::write(
         root.join("src/creds.rs"),
         "pub fn creds() {\n    let password = \"S3cretValue9xAb\";\n    old_call(password);\n}\n",
     )
-    .expect("withheld file");
+    .expect("file with a flagged value");
     let server = server_for(root);
 
-    let (dry, dry_error) = call(
-        &server,
-        json!({ "rewrite": rewrite("old_call($A)", "new_call($A)"), "dry_run": true }),
-    )
-    .await;
+    let request = json!({ "rewrite": rewrite("old_call($A)", "new_call($A)"), "dry_run": true });
+    let (dry, dry_error) = call(&server, request.clone()).await;
     assert!(!dry_error, "{dry}");
     assert!(
-        dry.contains(
-            "4 structural match(es) across 3 file(s); not searched: 1 in-scope file(s) withheld by admission policy"
-        ),
+        dry.contains("5 structural match(es) across 4 file(s)"),
         "{dry}"
     );
+    assert!(!dry.contains("not searched"), "{dry}");
     assert!(!dry.contains("S3cretValue9xAb"), "{dry}");
 
-    let (elsewhere, _) = call(
-        &server,
-        json!({
-            "rewrite": { "pattern": "old_call($A)", "template": "new_call($A)", "path_prefix": "web" },
-            "dry_run": true
-        }),
-    )
-    .await;
-    assert!(!elsewhere.contains("not searched"), "{elsewhere}");
+    let mut apply = request;
+    apply["dry_run"] = json!(false);
+    let (real, real_error) = call(&server, apply).await;
+    assert!(!real_error, "{real}");
+    assert!(!real.contains("S3cretValue9xAb"), "{real}");
+    assert_eq!(
+        read(root, "src/creds.rs"),
+        "pub fn creds() {\n    let password = \"S3cretValue9xAb\";\n    new_call(password);\n}\n"
+    );
 }

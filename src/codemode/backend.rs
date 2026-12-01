@@ -413,14 +413,6 @@ fn execute_value_on_generation(
     match op {
         CodeReadOp::SearchSymbols => {
             let input: crate::protocol::tools::SearchSymbolsInput = decode_op_args(op, kwargs)?;
-            if let Some(q) = input.query.as_deref()
-                && crate::knowledge::guard_query(q).is_err()
-            {
-                return Err(CodeBackendError::refusal(
-                    "policy_withheld",
-                    "sensitive query rejected by repository safety policy",
-                ));
-            }
             let refused = search_refusal_predicate(generation);
             let exec =
                 crate::index_lifecycle::guidance::search::execute_symbol_search_for_code_mode(
@@ -695,12 +687,6 @@ fn execute_value_on_generation(
             let input: crate::protocol::tools::FindReferencesInput = decode_op_args(op, kwargs)?;
             if input.name.trim().is_empty() {
                 return Err(CodeBackendError::invalid_args("name must be non-empty"));
-            }
-            if crate::knowledge::guard_query(&input.name).is_err() {
-                return Err(CodeBackendError::refusal(
-                    "policy_withheld",
-                    "sensitive query rejected by repository safety policy",
-                ));
             }
             let live = &generation.live;
             let refuse = search_refusal_predicate(generation);
@@ -1106,14 +1092,6 @@ fn execute_value_on_generation(
 
         CodeReadOp::SearchText => {
             let input: crate::protocol::tools::SearchTextInput = decode_op_args(op, kwargs)?;
-            if let Some(q) = input.query.as_deref()
-                && crate::knowledge::guard_query(q).is_err()
-            {
-                return Err(CodeBackendError::refusal(
-                    "policy_withheld",
-                    "sensitive query rejected by repository safety policy",
-                ));
-            }
             let refused = search_refusal_predicate(generation);
             let exec = crate::index_lifecycle::guidance::search::execute_text_search_for_code_mode(
                 generation, &input, &refused,
@@ -1286,6 +1264,15 @@ fn execute_value_on_generation(
                 _ => Vec::new(),
             };
             Ok(Value::Array(out))
+        }
+
+        CodeReadOp::SecretFindings => {
+            let input: SecretFindingsInput = decode_op_args(op, kwargs)?;
+            Ok(secret_findings_value(
+                &generation.live,
+                &input,
+                completeness,
+            ))
         }
 
         CodeReadOp::RepoMap => {
@@ -2029,6 +2016,56 @@ fn execute_value_on_generation(
     }
 }
 
+const SECRET_FINDINGS_DEFAULT_LIMIT: u32 = 100;
+const SECRET_FINDINGS_MAX_LIMIT: u32 = 1000;
+
+#[derive(Debug, Default, Deserialize)]
+struct SecretFindingsInput {
+    #[serde(default)]
+    path_prefix: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+fn secret_findings_value(
+    live: &crate::live_index::LiveIndex,
+    input: &SecretFindingsInput,
+    completeness: &mut CodeReadCompleteness,
+) -> Value {
+    let rows = live.secret_findings(input.path_prefix.as_deref());
+    let limit = input
+        .limit
+        .unwrap_or(SECRET_FINDINGS_DEFAULT_LIMIT)
+        .clamp(1, SECRET_FINDINGS_MAX_LIMIT) as usize;
+    let files = rows
+        .iter()
+        .map(|(path, _)| *path)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let omitted = rows.len().saturating_sub(limit);
+    completeness.omitted_rows = omitted;
+    let findings: Vec<Value> = rows
+        .iter()
+        .take(limit)
+        .map(|(path, mask)| {
+            json!({
+                "path": path,
+                "line": mask.line,
+                "id": mask.finding_id,
+                "rule_id": mask.rule_id,
+                "key": mask.key_name,
+                "shape": mask.shape,
+            })
+        })
+        .collect();
+    json!({
+        "total": rows.len(),
+        "files": files,
+        "findings": findings,
+        "omitted_rows": omitted,
+    })
+}
+
 fn protocol_tool_name(op: CodeReadOp) -> &'static str {
     match op {
         CodeReadOp::FileContext => "get_file_context",
@@ -2167,15 +2204,13 @@ fn withheld_reference_corpus(
 
 fn path_refused_without_catalog(live: &LiveIndex, path: &str) -> bool {
     live.unverified_since_restore(path).is_some()
-        || crate::knowledge::sensitive_path_rule(path).is_some()
         || crate::discovery::path_is_hard_scope_excluded(Path::new(path))
 }
 
 // Bulk equivalent of the read gate's path, manifest and restore checks.
 // Index the sensitive dispositions once: the single-file lookup scans the manifest.
 fn build_code_mode_withheld(live: &LiveIndex) -> crate::live_index::search::CodeModeWithheld {
-    let sensitive = live.capture_sensitive_admission_paths();
-    let rule = |path: &str| sensitive.contains(path) || path_refused_without_catalog(live, path);
+    let rule = |path: &str| path_refused_without_catalog(live, path);
     let refused_entries =
         crate::live_index::store::ordered_parallel_map(&live.manifest_entries, |entry| {
             entry
@@ -2428,30 +2463,14 @@ mod refusal_predicate_tests {
     use crate::live_index::store::{SnapshotVerifyReport, SnapshotVerifyState};
 
     #[test]
-    fn direct_refusals_do_not_invent_content_findings_for_path_rules_or_unscanned_files() {
+    fn direct_reads_answer_secret_by_name_files_and_refuse_only_internals() {
         let repo = tempfile::tempdir().unwrap();
         std::fs::write(repo.path().join(".env"), "NAME=placeholder\n").unwrap();
         std::fs::write(repo.path().join("plain.rs"), "fn plain() {}\n").unwrap();
         let shared = LiveIndex::load(repo.path()).unwrap();
-        let mut live = shared.write();
-        for entry in &mut live.manifest_entries {
-            if entry.path.normalized_utf8.as_deref() == Some("plain.rs") {
-                entry.disposition = FileDisposition::MetadataOnly {
-                    reason: MetadataOnlyReason::SensitiveContent {
-                        rule_ids: vec![crate::knowledge::INDETERMINATE_RULE_ID.to_string()],
-                        finding_count: 0,
-                    },
-                };
-            }
-        }
-        let path = direct_read_refusal(&live, ".env").unwrap();
-        let finding = &path.withheld[0].findings[0];
-        assert!(finding.id.starts_with("path_rule:"));
-        assert_eq!((finding.line_start, finding.line_end), (0, 0));
-        assert!(finding.actions.iter().all(|action| !action.available));
-        let unscanned = direct_read_refusal(&live, "plain.rs").unwrap();
-        assert_eq!(unscanned.withheld.len(), 1);
-        assert!(unscanned.withheld[0].findings.is_empty());
+        let live = shared.read();
+        assert!(direct_read_refusal(&live, ".env").is_none());
+        assert!(direct_read_refusal(&live, "plain.rs").is_none());
         assert!(
             direct_read_refusal(&live, ".git/config")
                 .unwrap()
@@ -2527,17 +2546,12 @@ mod refusal_predicate_tests {
                 "bulk predicate and read gate disagree on {probe}"
             );
         }
-        for refused in [
-            "src/held.rs",
-            "src/indeterminate.rs",
-            "src/key.rs",
-            ".env",
-            "config/id_rsa",
-            ".git/config",
-        ] {
+        for refused in ["src/held.rs", ".git/config"] {
             assert!(refuse(refused), "{refused} must be refused");
         }
-        assert!(!refuse("src/lib.rs"));
+        for answered in ["src/lib.rs", "src/key.rs", ".env", "config/id_rsa"] {
+            assert!(!refuse(answered), "{answered} must be answered masked");
+        }
     }
 
     #[test]
@@ -2602,28 +2616,5 @@ mod refusal_predicate_tests {
         assert!(!Arc::ptr_eq(&first, &second));
         assert!(search_refusal_predicate(&second)("src/later.rs"));
         assert!(!search_refusal_predicate(&first)("src/later.rs"));
-        {
-            let mut live = shared.write();
-            for entry in live.manifest_entries.iter_mut() {
-                if entry.path.normalized_utf8.as_deref() == Some("src/lib.rs") {
-                    entry.disposition = FileDisposition::MetadataOnly {
-                        reason: MetadataOnlyReason::SensitiveContent {
-                            rule_ids: vec!["fixture.rule".to_string()],
-                            finding_count: 1,
-                        },
-                    };
-                }
-            }
-        }
-        let third = shared.published_generation();
-        assert!(search_refusal_predicate(&third)("src/lib.rs"));
-        assert!(!search_refusal_predicate(&second)("src/lib.rs"));
-        assert!(code_mode_withheld(&third).manifest.iter().any(|&i| {
-            third.live.manifest_entries[i]
-                .path
-                .normalized_utf8
-                .as_deref()
-                == Some("src/lib.rs")
-        }));
     }
 }

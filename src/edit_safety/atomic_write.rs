@@ -20,6 +20,50 @@ fn authority_refused(
     std::io::Error::other(format!("source mutation authority refused: {refusal:?}"))
 }
 
+fn relative_for_masks(repo_root: &Path, path: &Path) -> Option<String> {
+    path.strip_prefix(repo_root)
+        .ok()
+        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+}
+
+pub(crate) fn restore_masked_runs<'a>(
+    repo_root: &Path,
+    path: &Path,
+    content: &'a [u8],
+) -> std::io::Result<std::borrow::Cow<'a, [u8]>> {
+    let borrowed = std::borrow::Cow::Borrowed(content);
+    let Some(relative) = relative_for_masks(repo_root, path) else {
+        return Ok(borrowed);
+    };
+    let Ok(current) = std::fs::read(path) else {
+        return Ok(borrowed);
+    };
+    let masks = crate::knowledge::masking::compute_masks(Some(repo_root), &relative, &current);
+    if masks.is_empty() {
+        return Ok(borrowed);
+    }
+    match crate::knowledge::masking::restore_masked_runs(&current, &masks, content) {
+        Ok(Some(restored)) => Ok(std::borrow::Cow::Owned(restored)),
+        Ok(None) => Ok(borrowed),
+        Err(refusal) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            refusal.render(&relative),
+        )),
+    }
+}
+
+pub(crate) fn base_matches_disk(
+    repo_root: &Path,
+    path: &Path,
+    on_disk: &[u8],
+    base: &[u8],
+) -> bool {
+    on_disk == base
+        || relative_for_masks(repo_root, path).is_some_and(|relative| {
+            crate::knowledge::masking::masked_image_eq(Some(repo_root), &relative, on_disk, base)
+        })
+}
+
 pub(crate) fn atomic_write_file(
     repo_root: &Path,
     project_state_dir: Option<&crate::domain::ProjectStateDir>,
@@ -36,6 +80,7 @@ pub(crate) fn atomic_write_file_expected(
     content: &[u8],
     expected_publication: Option<crate::lifecycle_identity::PublicationIdentity>,
 ) -> std::io::Result<AtomicWriteReport> {
+    let content = &*restore_masked_runs(repo_root, path, content)?;
     // The tee snapshot is a ProjectStateDir state write and stays permit-free
     // per the frozen writers-category assertion; only the repository-source
     // byte write below carries mutation authority.
@@ -286,7 +331,7 @@ pub(crate) fn guarded_atomic_write_file_expected(
         // Re-read via the pinned (canonical) path so we compare the same file
         // we are about to write.
         let on_disk = std::fs::read(&pinned)?;
-        if on_disk.as_slice() != base {
+        if !base_matches_disk(repo_root, path, &on_disk, base) {
             return Ok(GuardedWriteOutcome::Rejected);
         }
     }

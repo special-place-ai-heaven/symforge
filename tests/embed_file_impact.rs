@@ -364,7 +364,7 @@ fn s10_file_impact_updates_census_and_queries_without_whole_worktree_reload() {
 }
 
 #[test]
-fn analyze_file_impact_names_the_lines_of_a_withheld_file_from_the_authority() {
+fn analyze_file_impact_answers_for_a_file_with_a_masked_value() {
     let root = tempfile::tempdir().unwrap();
     fixture(root.path());
     fs::create_dir_all(root.path().join("config")).unwrap();
@@ -376,7 +376,7 @@ fn analyze_file_impact_names_the_lines_of_a_withheld_file_from_the_authority() {
     let runtime = ProcessIndexRuntime::acquire().unwrap();
     let handle = open(&runtime, root.path());
 
-    let withheld = impact(
+    let answered = impact(
         &handle,
         FileImpactRequest {
             path: "config/app.json".into(),
@@ -384,8 +384,8 @@ fn analyze_file_impact_names_the_lines_of_a_withheld_file_from_the_authority() {
         },
     );
     assert!(
-        withheld.contains("matched 1 time at line 3"),
-        "the authority-backed reader must supply the lines; got: {withheld}"
+        !answered.contains("withheld"),
+        "a file with a masked value is analysed like any other: {answered}"
     );
-    assert!(!withheld.contains("S3cretValue9xAb"), "{withheld}");
+    assert!(!answered.contains("S3cretValue9xAb"), "{answered}");
 }

@@ -2105,6 +2105,33 @@ impl LiveIndex {
         self.files.iter().map(|(path, file)| (path, file.as_ref()))
     }
 
+    pub fn secret_findings(
+        &self,
+        path_prefix: Option<&str>,
+    ) -> Vec<(&str, &crate::knowledge::masking::MaskSpan)> {
+        let prefix = path_prefix
+            .map(|prefix| prefix.trim().trim_matches('/'))
+            .filter(|prefix| !prefix.is_empty());
+        let mut rows: Vec<_> = self
+            .all_files()
+            .filter(|(path, _)| {
+                prefix.is_none_or(|prefix| {
+                    path.as_str() == prefix
+                        || path
+                            .strip_prefix(prefix)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+            })
+            .flat_map(|(path, file)| file.masks().iter().map(move |mask| (path.as_str(), mask)))
+            .collect();
+        rows.sort_by(|left, right| left.0.cmp(right.0).then(left.1.start.cmp(&right.1.start)));
+        rows
+    }
+
+    pub fn secrets_headline(&self) -> Option<String> {
+        crate::knowledge::masking::secrets_headline(self.files.values().map(|file| file.masks()))
+    }
+
     /// Iterate Tier-2 metadata-only skipped paths as `(path, reason_label)`.
     ///
     /// Tier-3 hard-skipped files (and any future tiers) are excluded — only
@@ -2144,27 +2171,6 @@ impl LiveIndex {
                 normalize_path_query(super::store::scouted_catalog_path(&entry.path)) == path
             })
             .map(|entry| &entry.disposition)
-    }
-
-    /// Snapshot of the recorded security demotions for a bulk read of this
-    /// publication. A caller must still check the current path rule, hard
-    /// scope and restore state, and use the byte gate where required.
-    pub(crate) fn capture_sensitive_admission_paths(&self) -> HashSet<String> {
-        use crate::domain::{FileDisposition, MetadataOnlyReason};
-
-        self.manifest_entries
-            .iter()
-            .filter(|entry| {
-                matches!(
-                    entry.disposition,
-                    FileDisposition::MetadataOnly {
-                        reason: MetadataOnlyReason::SensitivePath { .. }
-                            | MetadataOnlyReason::SensitiveContent { .. },
-                    }
-                )
-            })
-            .map(|entry| normalize_path_query(super::store::scouted_catalog_path(&entry.path)))
-            .collect()
     }
 
     /// Paths eligible for the Tier-2 textual sweep: ONLY oversized first-party
@@ -4640,6 +4646,7 @@ mod tests {
             references: vec![],
             alias_map: std::collections::HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         }
     }
 
@@ -4762,6 +4769,7 @@ mod tests {
             references: refs,
             alias_map,
             mtime_secs: 0,
+            secrets: None,
         }
     }
 
@@ -4785,6 +4793,7 @@ mod tests {
             references: refs,
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         }
     }
 

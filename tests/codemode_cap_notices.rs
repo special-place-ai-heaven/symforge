@@ -207,16 +207,11 @@ walk = symbol_context(path="src/lib.rs", name="walk")
 }
 
 #[test]
-fn detect_impact_reports_capped_lists_refused_reads_and_clamped_depth() {
+fn detect_impact_reports_capped_lists_and_clamped_depth() {
     let repo = committed(&[("src/lib.rs", "// base\n".to_owned())]);
     fs::write(
         repo.path().join("src/lib.rs"),
         lines(201, |i| format!("pub fn changed{i}() {{}}\n")),
-    )
-    .unwrap();
-    fs::write(
-        repo.path().join("src/refused.rs"),
-        format!("// -----BEGIN {} KEY-----\n", "PRIVATE"),
     )
     .unwrap();
     let output = run(
@@ -232,7 +227,7 @@ deep = detect_impact(depth=9)
     assert_eq!(notices.len(), 2, "{output}");
     for notice in notices {
         assert_eq!(notice["omitted_rows"], 1, "{output}");
-        assert_eq!(notice["withheld_files"], 1, "{output}");
+        assert_eq!(notice["withheld_files"], 0, "{output}");
     }
     assert!(notices[0].get("omitted_rows_inexact").is_none(), "{output}");
     assert_eq!(notices[1]["omitted_rows_inexact"], true, "{output}");

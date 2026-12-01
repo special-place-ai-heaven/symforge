@@ -129,9 +129,14 @@ pub(crate) fn reindex_after_write(
         }
     };
 
-    debug_assert_eq!(
-        written,
-        on_disk.as_slice(),
+    debug_assert!(
+        written == on_disk.as_slice()
+            || crate::knowledge::masking::masked_image_eq(
+                index.read().indexed_root.as_deref(),
+                relative_path,
+                &on_disk,
+                written,
+            ),
         "reindex_after_write: disk content differs from written buffer for {}",
         abs_path.display()
     );
@@ -171,8 +176,12 @@ pub(crate) fn reindex_after_write(
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let result = crate::parsing::process_file(relative_path, &on_disk, language);
-    let indexed = IndexedFile::from_parse_result(result, on_disk).with_mtime(mtime_secs);
+    let root = index.read().indexed_root.clone();
+    let indexed =
+        IndexedFile::from_admitted_bytes(root.as_deref(), relative_path, on_disk, |bytes| {
+            crate::parsing::process_file(relative_path, bytes, language)
+        })
+        .with_mtime(mtime_secs);
     index.update_file(relative_path.to_string(), indexed);
 }
 
@@ -223,15 +232,19 @@ pub(crate) fn rebase_edit_base_for_reroute(
             resolved.target_path.display()
         )
     })?;
-    if target_bytes == file.content {
+    if target_bytes == file.real_bytes() {
         return Ok(EditBase {
             file,
             rebased: false,
         });
     }
-    let result = crate::parsing::process_file(&file.relative_path, &target_bytes, file.language);
+    let language = file.language;
+    let rebased =
+        IndexedFile::from_admitted_bytes(None, &file.relative_path, target_bytes, |bytes| {
+            crate::parsing::process_file(&file.relative_path, bytes, language)
+        });
     Ok(EditBase {
-        file: std::sync::Arc::new(IndexedFile::from_parse_result(result, target_bytes)),
+        file: std::sync::Arc::new(rebased),
         rebased: true,
     })
 }
@@ -2358,6 +2371,7 @@ mod tests {
             references: Vec::new(),
             alias_map: std::collections::HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         }
     }
 
@@ -4125,6 +4139,7 @@ mod tests {
             references: refs,
             alias_map: std::collections::HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         }
     }
 

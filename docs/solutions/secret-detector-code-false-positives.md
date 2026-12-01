@@ -5,6 +5,11 @@ credentials must not be withheld. This was measured on three large TypeScript
 service and spec files in a downstream repository. The `secret.context-assignment`
 rule withheld all three, but most of its findings were code shape, not credentials.
 
+Since the masking change (see `secret-values-masked-in-output.md`), a flagged
+value is shown as `*` in every answer and its file stays indexed. In this document
+"withheld" and "admitted" are kept as the detector's verdicts: withheld now means
+the value is masked and listed by `secret_findings()`.
+
 The behaviour lives in `src/knowledge/mod.rs`. The pins are:
 
 - `code_handling_rows`, through `code_handling_credentials_matrix_pins`;
@@ -183,7 +188,8 @@ by a census. The other direction was not: the shapes known to move from admitted
 under 12 to withheld under 13 were found from the rows of
 `comma_continuation_d1_matrix_pins` and the tests in
 `src/knowledge/placeholder_form_tests.rs`, and are explained under "Where the
-leftover-text walk starts". There may be others.
+leftover-text walk starts". There may be others. Under masking each such flip
+masks one value instead of hiding the whole file.
 
 - a placeholder followed directly by a quoted literal of 8 or more payload bytes
   (the glued literal);

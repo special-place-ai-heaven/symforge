@@ -1,6 +1,6 @@
 //! Bounded, source-policy-aware previews of exact staged postimages.
 
-use crate::knowledge::{SecretScan, guard_query, scan_secret_bytes};
+use crate::knowledge::masking::mask_text;
 
 pub(crate) const MAX_PREVIEW_BYTES: usize = 1_048_576;
 const TRUNCATED: &str = "[preview truncated; hashes cover the complete staged image]\n";
@@ -20,12 +20,11 @@ pub(crate) fn render_safe_change(
     new: &[u8],
     max_bytes: usize,
 ) -> Result<SafeDiff, ()> {
-    guard_query(path).map_err(|_| ())?;
-    let clean = matches!(scan_secret_bytes(path, old), SecretScan::Clean)
-        && matches!(scan_secret_bytes(path, new), SecretScan::Clean);
-    let old_text = std::str::from_utf8(old).ok();
-    let new_text = std::str::from_utf8(new).ok();
-    if !clean || old_text.is_none() || new_text.is_none() {
+    let old = mask_text(None, path, old.to_vec());
+    let new = mask_text(None, path, new.to_vec());
+    let old_text = std::str::from_utf8(&old).ok();
+    let new_text = std::str::from_utf8(&new).ok();
+    if old_text.is_none() || new_text.is_none() {
         return render_redacted(path, old.len(), new.len(), max_bytes);
     }
     let old_lines = old_text.unwrap().split_inclusive('\n').collect::<Vec<_>>();
@@ -76,11 +75,6 @@ pub(crate) fn render_safe_change(
     if truncated {
         rendered.push_str(TRUNCATED);
     }
-    if guard_query(&rendered).is_err() {
-        // The visible-field policy may be stricter than a file scan on diff
-        // syntax. Fall back to explicit redaction rather than leaking content.
-        return render_redacted(path, old.len(), new.len(), max_bytes);
-    }
     Ok(SafeDiff {
         rendered,
         truncated,
@@ -95,12 +89,11 @@ fn render_redacted(
     max_bytes: usize,
 ) -> Result<SafeDiff, ()> {
     let rendered = format!(
-        "--- a/{path}\n+++ b/{path}\n[content withheld by source safety policy; old_bytes={old_len}; new_bytes={new_len}]\n"
+        "--- a/{path}\n+++ b/{path}\n[binary or non-UTF-8 content not shown; old_bytes={old_len}; new_bytes={new_len}]\n"
     );
     if rendered.len() > max_bytes {
         return Err(());
     }
-    guard_query(&rendered).map_err(|_| ())?;
     Ok(SafeDiff {
         rendered,
         truncated: false,
@@ -161,12 +154,15 @@ mod tests {
     }
 
     #[test]
-    fn indeterminate_scan_withholds_content_explicitly() {
+    fn indeterminate_scan_masks_the_whole_image() {
         let oversized = vec![b'x'; 5 * 1_048_576];
         let preview =
-            render_safe_change("src/lib.rs", &oversized, b"safe\n", 256).expect("redacted preview");
-        assert!(preview.redacted);
-        assert!(preview.rendered.contains("content withheld"));
-        assert!(!preview.rendered.contains("xxxxxxxx"));
+            render_safe_change("src/lib.rs", &oversized, b"safe\n", 256).expect("masked preview");
+        assert!(!preview.rendered.is_empty());
+        assert!(
+            !preview.rendered.contains("xxxxxxxx"),
+            "{}",
+            preview.rendered
+        );
     }
 }

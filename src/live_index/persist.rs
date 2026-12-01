@@ -54,7 +54,8 @@ use crate::domain::ParseDiagnostic;
 // Format 12 requires a fresh parse: serialized JSX/callable xrefs and JS/TS
 // symbol item ranges changed even though the postcard field layout did not.
 // Format 13 reparses collection callback references absent from format 12.
-const CURRENT_VERSION: u32 = 13;
+// Format 14 stores each file's real bytes beside the secret masks served for it.
+const CURRENT_VERSION: u32 = 14;
 
 /// The on-disk snapshot format version this engine writes and restores
 /// (embed `engine_info` reporting; a mismatched snapshot fails soft to a
@@ -320,6 +321,7 @@ pub struct IndexedFileSnapshot {
     /// Seconds since UNIX epoch of the file's last modification time at index time.
     /// Used by `stat_check_files_from_view` for mtime comparison.
     pub mtime_secs: u64,
+    pub masks: Vec<crate::knowledge::masking::MaskSpan>,
 }
 
 // ── Result type for stat checking ─────────────────────────────────────────────
@@ -361,6 +363,24 @@ impl SnapshotResetReport {
 }
 
 // ── Public API ─────────────────────────────────────────────────────────────────
+
+fn masked_artifact_input(mut input: SnapshotBuildInput) -> SnapshotBuildInput {
+    let mut masked_any = false;
+    for file in input.files.values_mut() {
+        if file.secrets.is_some() {
+            let mut masked = file.as_ref().clone();
+            masked.secrets = None;
+            masked.content_hash = crate::hash::digest_hex(&masked.content);
+            *file = Arc::new(masked);
+            masked_any = true;
+        }
+    }
+    if masked_any {
+        input.trigrams =
+            super::trigram::TrigramIndex::build_from_files(&input.files).to_persisted();
+    }
+    input
+}
 
 fn capture_snapshot_build_input(index: &LiveIndex) -> SnapshotBuildInput {
     SnapshotBuildInput {
@@ -1069,7 +1089,7 @@ fn build_compressed_snapshot(
     let canonical_root = dunce::canonicalize(project_root)?;
     let project_id = crate::discovery::project_id_for_canonical_root(&canonical_root);
     let snapshot = build_snapshot(
-        capture_snapshot_build_input(index),
+        masked_artifact_input(capture_snapshot_build_input(index)),
         project_root,
         project_id,
     )?;
@@ -2892,11 +2912,22 @@ fn hydrate_snapshot_with_proof(
     // construction, so the next decision targets a measurement.
     let phase = Instant::now();
     for (path, snap_file) in snapshot_files {
+        let (content, secrets) = if snap_file.masks.is_empty() {
+            (snap_file.content, None)
+        } else {
+            (
+                crate::knowledge::masking::apply_masks(&snap_file.content, &snap_file.masks),
+                Some(Box::new(crate::live_index::store::FileSecrets {
+                    unmasked: snap_file.content.into_boxed_slice(),
+                    masks: snap_file.masks.into_boxed_slice(),
+                })),
+            )
+        };
         let indexed_file = IndexedFile {
             relative_path: snap_file.relative_path,
             language: snap_file.language,
             classification: snap_file.classification,
-            content: snap_file.content,
+            content,
             symbols: snap_file.symbols,
             parse_status: snap_file.parse_status,
             parse_diagnostic: snap_file.parse_diagnostic,
@@ -2905,6 +2936,7 @@ fn hydrate_snapshot_with_proof(
             references: snap_file.references,
             alias_map: snap_file.alias_map,
             mtime_secs: snap_file.mtime_secs,
+            secrets,
         };
         files.insert(path, Arc::new(indexed_file));
     }
@@ -3390,7 +3422,7 @@ pub(crate) fn prepare_snapshot_verify_from_source_anchor(
     root: &Path,
     authority: &crate::index_lifecycle::activation::ProjectSourceAuthority,
     base: Option<&std::sync::Arc<crate::live_index::store::IndexedFile>>,
-    records: &[crate::knowledge::secret_dismissals::DismissalRecord],
+    _records: &[crate::knowledge::secret_dismissals::DismissalRecord],
 ) -> Option<crate::live_index::store::SnapshotVerifiedFile> {
     use crate::domain::ScoutDecision;
     let path = Path::new(relative);
@@ -3439,16 +3471,8 @@ pub(crate) fn prepare_snapshot_verify_from_source_anchor(
         scouted,
         bytes,
         base,
-        |targets, bytes| {
-            crate::knowledge::classify_stable_content_with(
-                relative,
-                targets,
-                bytes,
-                |path, bytes| {
-                    crate::knowledge::secret_dismissals::scan_with_records(path, bytes, records)
-                },
-            )
-        },
+        Some(root),
+        |targets, bytes| crate::knowledge::classify_stable_content(relative, targets, bytes),
     )
 }
 
@@ -3771,7 +3795,7 @@ fn build_snapshot(
                 relative_path: file.relative_path.clone(),
                 language: file.language,
                 classification: file.classification,
-                content: file.content.clone(),
+                content: file.real_bytes().to_vec(),
                 symbols: file.symbols.clone(),
                 parse_status: file.parse_status.clone(),
                 parse_diagnostic: file.parse_diagnostic.clone(),
@@ -3780,6 +3804,7 @@ fn build_snapshot(
                 references: file.references.clone(),
                 alias_map: file.alias_map.clone(),
                 mtime_secs,
+                masks: file.masks().to_vec(),
             },
         );
     }
@@ -5294,6 +5319,7 @@ mod tests {
             references: vec![make_reference("other_func")],
             alias_map,
             mtime_secs: 0,
+            secrets: None,
         }
     }
 
@@ -9410,6 +9436,7 @@ mod tests {
                 references: vec![],
                 alias_map: HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             }),
         );
 
@@ -9430,6 +9457,7 @@ mod tests {
                 references: vec![],
                 alias_map: HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             }),
         );
 
@@ -9450,6 +9478,7 @@ mod tests {
                 references: vec![],
                 alias_map: HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             }),
         );
 
@@ -9514,7 +9543,7 @@ mod tests {
     #[test]
     fn test_persist_format_version_is_pinned() {
         assert_eq!(
-            CURRENT_VERSION, 13,
+            CURRENT_VERSION, 14,
             "persist format version changed — a format bump breaks every existing \
              user's .symforge/index.bin and requires orchestrator approval"
         );
@@ -9603,6 +9632,7 @@ mod tests {
             references: vec![rust_xref],
             alias_map,
             mtime_secs: 0,
+            secrets: None,
         };
         let python_file = IndexedFile {
             relative_path: "src/bar.py".to_string(),
@@ -9619,6 +9649,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let ts_file = IndexedFile {
             relative_path: "src/baz.ts".to_string(),
@@ -9633,6 +9664,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
 
         let mut file_map: HashMap<String, Arc<IndexedFile>> = HashMap::new();
@@ -10137,33 +10169,42 @@ mod tests {
     }
 
     #[test]
-    fn runtime_canary_is_absent_from_serialized_snapshot() {
+    fn team_artifact_holds_no_value_and_local_snapshot_restores_masks() {
         let tmp = TempDir::new().unwrap();
         let canary = ["runtime", "-", "canary", "-", "snapshot"].concat();
         let payload = format!("{}={}\n", ["to", "ken"].concat(), canary);
         std::fs::write(tmp.path().join("notes.txt"), payload.as_bytes()).unwrap();
+        let holds = |bytes: &[u8]| {
+            bytes
+                .windows(canary.len())
+                .any(|window| window == canary.as_bytes())
+        };
 
         let shared = LiveIndex::load(tmp.path()).unwrap();
         {
             let index = shared.read();
-            assert!(index.get_file("notes.txt").is_none());
+            assert!(!index.get_file("notes.txt").unwrap().masks().is_empty());
             serialize_index(&index, tmp.path()).unwrap();
+            let artifact =
+                decompress_artifact_bytes(&compress_snapshot(&index, tmp.path()).unwrap()).unwrap();
+            assert!(
+                !holds(&artifact),
+                "the team artifact must carry masked bytes only"
+            );
+            assert_eq!(
+                decode_snapshot(&artifact).unwrap().files["notes.txt"]
+                    .content
+                    .len(),
+                payload.len()
+            );
         }
 
-        let bytes = std::fs::read(tmp.path().join(".symforge").join("index.bin")).unwrap();
-        assert!(
-            !bytes
-                .windows(canary.len())
-                .any(|window| window == canary.as_bytes())
-        );
-        let snapshot = load_snapshot(tmp.path()).expect("safe snapshot must remain loadable");
-        assert!(!snapshot.files.contains_key("notes.txt"));
-        assert!(snapshot.manifest.entries.iter().any(|entry| matches!(
-            entry.disposition,
-            FileDisposition::MetadataOnly {
-                reason: MetadataOnlyReason::SensitiveContent { .. }
-            }
-        )));
+        let snapshot = load_snapshot(tmp.path()).expect("local snapshot must remain loadable");
+        assert!(!snapshot.files["notes.txt"].masks.is_empty());
+        let restored = snapshot_to_live_index(snapshot, tmp.path());
+        let file = restored.files.get("notes.txt").unwrap();
+        assert!(!holds(&file.content));
+        assert_eq!(file.real_bytes(), payload.as_bytes());
     }
 
     #[test]
@@ -10641,6 +10682,7 @@ mod tests {
                 references: vec![],
                 alias_map: HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             }),
         );
         let trigram_index = crate::live_index::trigram::TrigramIndex::build_from_files(&file_map);
@@ -10711,6 +10753,7 @@ mod tests {
                 references: vec![],
                 alias_map: HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             }),
         );
         let trigram_index = crate::live_index::trigram::TrigramIndex::build_from_files(&file_map);
@@ -10975,6 +11018,7 @@ mod tests {
                 references: vec![],
                 alias_map: HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             }),
         );
         let trigram_index = crate::live_index::trigram::TrigramIndex::build_from_files(&file_map);
@@ -11040,6 +11084,7 @@ mod tests {
                 references: vec![],
                 alias_map: HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             }),
         );
         let trigram_index = crate::live_index::trigram::TrigramIndex::build_from_files(&file_map);

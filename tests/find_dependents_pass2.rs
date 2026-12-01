@@ -52,6 +52,7 @@ fn indexed_file(
         references,
         alias_map: Default::default(),
         mtime_secs: 0,
+        secrets: None,
     }
 }
 

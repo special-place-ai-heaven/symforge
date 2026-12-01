@@ -1,4 +1,5 @@
-//! Direct Code Mode refusals retain actionable metadata without source bytes.
+//! Direct Code Mode reads of a file holding a secret value answer on every lane,
+//! with the value masked and no withheld notice.
 #![cfg(feature = "server")]
 
 use std::sync::Arc;
@@ -27,65 +28,49 @@ fn fixture() -> (TempDir, String) {
     (root, canary)
 }
 
-fn assert_metadata(envelope: &Value, canary: &str) {
+fn assert_masked_answer(envelope: &Value, canary: &str) {
     let serialized = envelope.to_string();
     assert!(!serialized.contains(canary), "source canary was disclosed");
-    assert!(!serialized.contains("return 42"), "source was disclosed");
-    let meta = &envelope["notices"][0]["withheld"][0];
-    assert_eq!(meta["path"], PATH);
-    assert_eq!(meta["contract_version"], 1);
-    let finding = &meta["findings"][0];
-    assert_eq!(finding["line_start"], 1);
-    assert_eq!(finding["line_end"], 1);
-    assert!(finding["rule_id"].as_str().is_some_and(|s| !s.is_empty()));
-    assert!(finding["shape"].as_str().is_some_and(|s| !s.is_empty()));
-    let keys: std::collections::BTreeSet<_> = finding
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
-    assert_eq!(
-        keys,
-        [
-            "actions",
-            "confidence",
-            "id",
-            "line_end",
-            "line_start",
-            "rule_id",
-            "shape"
-        ]
-        .into()
+    assert!(
+        serialized.contains("return 42"),
+        "the rest of the file must be served: {serialized}"
+    );
+    assert!(
+        !serialized.contains("policy_withheld") && !serialized.contains("\"withheld\""),
+        "a masked file is not withheld: {serialized}"
     );
 }
 
 #[test]
-fn local_direct_refusals_survive_ignored_values_and_caught_errors() {
+fn local_direct_reads_answer_masked() {
     let (root, canary) = fixture();
     std::fs::write(root.path().join("plain.py"), "def plain():\n    pass\n").unwrap();
     let backend = LocalCodeBackend::open_read_only(root.path()).expect("open index");
     for code in [
-        format!("{SYMBOL}\n0"),
-        format!("{SYMBOL}\n{SYMBOL}\n0"),
+        SYMBOL.to_string(),
         FILE.to_string(),
-        "file_context(path=\"fixture.py\")".to_string(),
-        "find_dependents(path=\"fixture.py\")".to_string(),
-        "symbol_context(path=\"fixture.py\", name=\"callback\")".to_string(),
-        "inspect_match(path=\"fixture.py\", line=3)".to_string(),
-        format!("try:\n    {FILE}\nexcept RuntimeError:\n    pass\n0"),
-        "get_symbol(targets=[{'path':'fixture.py','name':'callback'}, {'path':'plain.py'}])".to_string(),
-        "try:\n    get_symbol(targets=[{'path':'fixture.py','name':'callback'}, {'path':'plain.py'}])\nexcept RuntimeError:\n    pass\n0".to_string(),
+        format!("[{SYMBOL}, {FILE}]"),
+        "get_symbol(targets=[{'path':'fixture.py','name':'callback'}, {'path':'plain.py','name':'plain'}])"
+            .to_string(),
     ] {
         let outcome = CodeModeRunner::default().execute(&code, &backend);
-        let json = serde_json::to_value(outcome).unwrap();
-        assert_metadata(&json, &canary);
-        assert_eq!(json["notices"].as_array().unwrap().len(), 1);
+        assert_masked_answer(&serde_json::to_value(outcome).unwrap(), &canary);
+    }
+    for code in [
+        "file_context(path=\"fixture.py\")",
+        "symbol_context(path=\"fixture.py\", name=\"callback\")",
+        "inspect_match(path=\"fixture.py\", line=1)",
+    ] {
+        let outcome = serde_json::to_value(CodeModeRunner::default().execute(code, &backend))
+            .unwrap()
+            .to_string();
+        assert!(!outcome.contains(&canary), "{code}: {outcome}");
+        assert!(!outcome.contains("policy_withheld"), "{code}: {outcome}");
     }
 }
 
 #[test]
-fn cli_direct_refusals_include_sanitized_metadata() {
+fn cli_direct_reads_answer_masked() {
     let (root, canary) = fixture();
     let home = TempDir::new().expect("home");
     for code in [SYMBOL, FILE] {
@@ -104,28 +89,22 @@ fn cli_direct_refusals_include_sanitized_metadata() {
             .expect("run CLI");
         assert!(output.stderr.is_empty(), "unexpected stderr");
         let json: Value = serde_json::from_slice(&output.stdout).expect("JSON outcome");
-        assert_metadata(&json, &canary);
+        assert_masked_answer(&json, &canary);
     }
 }
 
 #[test]
-fn unindexed_disk_file_refusal_keeps_metadata() {
+fn unindexed_disk_file_is_served_masked() {
     let (root, canary) = fixture();
     let backend = LocalCodeBackend::open_read_only(root.path()).unwrap();
     let content = std::fs::read(root.path().join(PATH)).unwrap();
     std::fs::write(root.path().join("late.py"), content).unwrap();
     let outcome = CodeModeRunner::default().execute("file_content(path=\"late.py\")", &backend);
-    let envelope = serde_json::to_value(outcome).unwrap();
-    assert_eq!(envelope["notices"][0]["withheld"][0]["path"], "late.py");
-    assert_eq!(
-        envelope["notices"][0]["withheld"][0]["findings"][0]["line_start"],
-        1
-    );
-    assert!(!envelope.to_string().contains(&canary));
+    assert_masked_answer(&serde_json::to_value(outcome).unwrap(), &canary);
 }
 
 #[test]
-fn single_query_cli_preserves_refusal_metadata() {
+fn single_query_cli_answers_masked() {
     let (root, canary) = fixture();
     let home = TempDir::new().unwrap();
     for (op, args) in [
@@ -139,18 +118,13 @@ fn single_query_cli_preserves_refusal_metadata() {
             .output()
             .unwrap();
         let json: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(!json.to_string().contains(&canary));
-        let envelope = if json["status"] == "error" {
-            json!({"notices": [{"withheld": json["error"]["withheld"]}]})
-        } else {
-            json
-        };
-        assert_metadata(&envelope, &canary);
+        assert_ne!(json["status"], "error", "{json}");
+        assert_masked_answer(&json, &canary);
     }
 }
 
 #[test]
-fn daemon_direct_refusals_preserve_local_metadata() {
+fn daemon_direct_reads_match_local_and_answer_masked() {
     let (root, canary) = fixture();
     let home = TempDir::new().expect("daemon home");
     let state = symforge::domain::ControlStateDir::new(home.path().to_path_buf());
@@ -165,7 +139,7 @@ fn daemon_direct_refusals_preserve_local_metadata() {
             .unwrap();
         let session = symforge::daemon::connect_existing_session_at(
             root.path(),
-            "withheld-test",
+            "masked-test",
             Some(std::process::id()),
             &state,
         )
@@ -188,21 +162,22 @@ fn daemon_direct_refusals_preserve_local_metadata() {
     });
     let local = LocalCodeBackend::open_read_only(root.path()).unwrap();
     for (code, outcome) in [SYMBOL, FILE].into_iter().zip(outcomes) {
+        let local = CodeModeRunner::default().execute(code, &local);
         assert_eq!(
-            outcome.notices,
-            CodeModeRunner::default().execute(code, &local).notices
+            serde_json::to_value(&outcome).unwrap()["value"],
+            serde_json::to_value(&local).unwrap()["value"]
         );
-        assert_metadata(&serde_json::to_value(outcome).unwrap(), &canary);
+        assert_masked_answer(&serde_json::to_value(outcome).unwrap(), &canary);
     }
 }
 
 #[tokio::test]
-async fn mcp_direct_refusals_include_sanitized_metadata() {
+async fn mcp_direct_reads_answer_masked() {
     let (root, canary) = fixture();
     let canonical = root.path().canonicalize().unwrap();
     let server = SymForgeServer::new(
         LiveIndex::load(&canonical).expect("load index"),
-        "withheld-test".to_string(),
+        "masked-test".to_string(),
         Arc::new(Mutex::new(WatcherInfo::default())),
         Some(canonical),
         None,
@@ -212,34 +187,9 @@ async fn mcp_direct_refusals_include_sanitized_metadata() {
             .dispatch_tool_result_for_tests("code_execute", json!({"code": code}))
             .await
             .expect("MCP result");
-        let text = result
-            .content
-            .iter()
-            .find_map(|block| match block {
-                rmcp::model::ContentBlock::Text(text) => Some(text.text.as_str()),
-                _ => None,
-            })
-            .expect("text result");
-        let envelope: Value = match text.split_once("\n\nHost-call completeness: ") {
-            Some((_, notices)) => serde_json::from_str(notices).unwrap(),
-            None => serde_json::from_str(text).expect("JSON error outcome"),
-        };
-        assert_metadata(&envelope, &canary);
-        let id = &envelope["notices"][0]["withheld"][0]["findings"][0]["id"];
-        let preview = server
-            .dispatch_tool_result_for_tests(
-                "secret_remediate",
-                json!({
-                    "scope": PATH, "finding_ids": [id], "action": "externalize", "preview": true,
-                }),
-            )
-            .await
-            .expect("scoped remediation preview");
-        assert_ne!(preview.is_error, Some(true), "finding ID must resolve");
-        let preview = serde_json::to_string(&preview).unwrap();
-        assert!(preview.contains("secret_remediate preview (externalize)"));
-        assert!(preview.contains(PATH));
-        assert!(!preview.contains(&canary));
-        assert!(!serde_json::to_string(&result).unwrap().contains(&canary));
+        assert_ne!(result.is_error, Some(true), "{code}");
+        let serialized = serde_json::to_string(&result).unwrap();
+        assert!(!serialized.contains(&canary), "{serialized}");
+        assert!(serialized.contains("return 42"), "{serialized}");
     }
 }

@@ -71,6 +71,7 @@ fn make_rust_indexed_file(path: &str, content: &str) -> IndexedFile {
         references: vec![],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     }
 }
 

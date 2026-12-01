@@ -612,9 +612,6 @@ pub(crate) enum PathRefusal {
     /// space. Such a name never denotes a distinct file there.
     #[cfg_attr(not(windows), allow(dead_code))]
     WindowsAlias,
-    /// Another spelling of a credential path; it gets that path's refusal,
-    /// naming the path rule its on-disk name matches.
-    CredentialAlias(&'static str),
     /// Another spelling of an in-repository file: a symlink, letter case or an
     /// 8.3 short name. Carries the on-disk spelling to retry with, or `None`
     /// when that name is hard-scope excluded and must not be suggested.
@@ -764,9 +761,7 @@ fn listed_spelling(root: &Path, relative: &Path) -> Option<PathBuf> {
 /// that path's refusal, a hard-scope-excluded name is never suggested, and any
 /// other name is offered as the spelling to retry with.
 fn refuse_as_spelling_of(name: String) -> PathRefusal {
-    if let Some(rule_id) = crate::knowledge::sensitive_path_rule(&name) {
-        PathRefusal::CredentialAlias(rule_id)
-    } else if path_is_hard_scope_excluded(Path::new(&name)) {
+    if path_is_hard_scope_excluded(Path::new(&name)) {
         PathRefusal::SpellingDiffers(None)
     } else {
         PathRefusal::SpellingDiffers(Some(name))
@@ -808,26 +803,18 @@ fn absolute_beneath_root(root: &Path, requested: &Path) -> Option<String> {
 
 #[cfg(windows)]
 fn refuse_windows_alias_components(requested: &Path) -> std::result::Result<(), PathRefusal> {
-    let mut is_alias = false;
-    let mut stripped = Vec::new();
-    for component in requested.components() {
+    let is_alias = requested.components().any(|component| {
         let std::path::Component::Normal(name) = component else {
-            continue;
+            return false;
         };
         let name = name.to_string_lossy();
-        is_alias |= name.contains(':') || name.ends_with('.') || name.ends_with(' ');
-        let base = name.split(':').next().unwrap_or_default();
-        stripped.push(base.trim_end_matches(['.', ' ']).to_string());
+        name.contains(':') || name.ends_with('.') || name.ends_with(' ')
+    });
+    if is_alias {
+        Err(PathRefusal::WindowsAlias)
+    } else {
+        Ok(())
     }
-    if !is_alias {
-        return Ok(());
-    }
-    // The name Windows would open, so a credential file's alias gets that
-    // file's refusal whether or not it exists.
-    if let Some(rule_id) = crate::knowledge::sensitive_path_rule(&stripped.join("/")) {
-        return Err(PathRefusal::CredentialAlias(rule_id));
-    }
-    Err(PathRefusal::WindowsAlias)
 }
 
 fn repository_walk(
@@ -2271,14 +2258,6 @@ where
     let mut probe_failure = None;
     let decision = if let Some(reason) = path_reason {
         ScoutDecision::MetadataOnly { reason }
-    } else if let Some(rule_id) =
-        crate::knowledge::sensitive_path_rule_at(&entry.relative_path, &entry.absolute_path)
-    {
-        ScoutDecision::MetadataOnly {
-            reason: MetadataOnlyReason::SensitivePath {
-                rule_id: rule_id.to_string(),
-            },
-        }
     } else {
         match scout_decision_for_discovered(entry, file_size, None) {
             ScoutDecision::Ingest { .. } => {
@@ -6767,7 +6746,7 @@ mod tests {
         }
 
         #[test]
-        fn sensitive_path_is_terminal_before_any_content_probe() {
+        fn sensitive_path_is_ingested_like_any_text_file() {
             let tmp = TempDir::new().unwrap();
             create_file(tmp.path(), ".env", "placeholder=true\n");
 
@@ -6787,15 +6766,10 @@ mod tests {
                 .iter()
                 .find(|entry| entry.path.normalized_utf8.as_deref() == Some(".env"))
                 .expect("sensitive path must remain in the scout catalog");
-            assert!(matches!(
-                &entry.decision,
-                ScoutDecision::MetadataOnly {
-                    reason: MetadataOnlyReason::SensitivePath { rule_id }
-                } if rule_id == "path.environment-credentials"
-            ));
             assert!(
-                probed.lock().unwrap().is_empty(),
-                "path policy must run before content I/O"
+                matches!(&entry.decision, ScoutDecision::Ingest { .. }),
+                "got {:?}",
+                entry.decision
             );
         }
 
@@ -6889,15 +6863,6 @@ mod tests {
                 entry.file_size = metadata.len();
                 let decision = if let Some(reason) = path_reason {
                     ScoutDecision::MetadataOnly { reason }
-                } else if let Some(rule_id) = crate::knowledge::sensitive_path_rule_at(
-                    &entry.relative_path,
-                    &entry.absolute_path,
-                ) {
-                    ScoutDecision::MetadataOnly {
-                        reason: MetadataOnlyReason::SensitivePath {
-                            rule_id: rule_id.to_string(),
-                        },
-                    }
                 } else {
                     match scout_decision_for_discovered(&entry, entry.file_size, None) {
                         ScoutDecision::Ingest { .. } => match os_response::retry_transient(
@@ -7085,11 +7050,13 @@ mod tests {
         /// A root that IS `.aws` leaves the relative path `credentials`, which
         /// no anchored rule matches; the absolute path still does.
         #[test]
-        fn credential_file_under_a_credential_directory_root_is_withheld_by_path() {
+        fn credential_file_under_a_credential_directory_root_is_masked_by_path() {
             let parent = TempDir::new().unwrap();
             let root = parent.path().join(".aws");
             std::fs::create_dir(&root).unwrap();
-            create_file(&root, "credentials", "placeholder\n");
+            let value = ["Qm7XkR2v", "Tz9WbN4pLs8H"].concat();
+            let key = ["aws_secret", "_access_key"].concat();
+            create_file(&root, "credentials", &format!("{key} = {value}\n"));
 
             let plan = scout_repository_with_io(
                 &root,
@@ -7103,15 +7070,15 @@ mod tests {
                 .find(|entry| entry.path.normalized_utf8.as_deref() == Some("credentials"))
                 .expect("the credential file must stay catalog-visible");
             assert!(
-                matches!(
-                    &entry.decision,
-                    ScoutDecision::MetadataOnly {
-                        reason: MetadataOnlyReason::SensitivePath { rule_id }
-                    } if rule_id == "path.cloud-credential-store"
-                ),
+                matches!(&entry.decision, ScoutDecision::Ingest { .. }),
                 "got {:?}",
                 entry.decision
             );
+            let bytes = std::fs::read(root.join("credentials")).unwrap();
+            let masks =
+                crate::knowledge::masking::compute_masks(Some(&root), "credentials", &bytes);
+            assert_eq!(masks.len(), 1, "{masks:?}");
+            assert_eq!(masks[0].rule_id, "path.cloud-credential-store");
         }
 
         #[test]

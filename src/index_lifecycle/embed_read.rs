@@ -152,11 +152,11 @@ fn verify_indexed_content(
                 let Ok(before) = opened.metadata() else {
                     return Ok(false);
                 };
-                if before.len() != indexed.content.len() as u64 {
+                if before.len() != indexed.real_bytes().len() as u64 {
                     return Ok(false);
                 }
                 let mut buffer = [0u8; 8192];
-                for expected in indexed.content.chunks(buffer.len()) {
+                for expected in indexed.real_bytes().chunks(buffer.len()) {
                     let target = &mut buffer[..expected.len()];
                     if opened.read_exact(target).is_err() || target != expected {
                         return Ok(false);
@@ -241,13 +241,19 @@ pub(super) fn observe_syntax_in(
         return Err(budget.refuse_with(QueryRefusalKind::NotFound, file_read::not_found_file(path)));
     };
     admit_in(live, authority, expected, path, Some(&bytes), budget)?;
-    let result = crate::parsing::process_file_with_classification(
+    Ok(IndexedFile::from_admitted_bytes(
+        live.indexed_root.as_deref(),
         path,
-        &bytes,
-        language,
-        crate::domain::FileClassification::for_code_path(path),
-    );
-    Ok(IndexedFile::from_parse_result(result, bytes))
+        bytes,
+        |bytes| {
+            crate::parsing::process_file_with_classification(
+                path,
+                bytes,
+                language,
+                crate::domain::FileClassification::for_code_path(path),
+            )
+        },
+    ))
 }
 
 pub(super) fn page(

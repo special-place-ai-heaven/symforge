@@ -1075,6 +1075,13 @@ pub struct IndexedFile {
     /// Used by the freshness guard to detect files that changed on disk after indexing.
     /// Zero means mtime was not recorded (indexed before this field was added).
     pub mtime_secs: u64,
+    pub secrets: Option<Box<FileSecrets>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileSecrets {
+    pub unmasked: Box<[u8]>,
+    pub masks: Box<[crate::knowledge::masking::MaskSpan]>,
 }
 
 /// When a file's disk content was last found equal to its indexed content by
@@ -1227,7 +1234,38 @@ impl IndexedFile {
             references,
             alias_map,
             mtime_secs: 0,
+            secrets: None,
         }
+    }
+
+    pub fn from_admitted_bytes(
+        root: Option<&Path>,
+        relative_path: &str,
+        real: Vec<u8>,
+        parse: impl FnOnce(&[u8]) -> FileProcessingResult,
+    ) -> Self {
+        let masks = crate::knowledge::masking::compute_masks(root, relative_path, &real);
+        if masks.is_empty() {
+            return Self::from_parse_result(parse(&real), real);
+        }
+        let masked = crate::knowledge::masking::apply_masks(&real, &masks);
+        let mut file = Self::from_parse_result(parse(&masked), masked);
+        file.content_hash = crate::hash::digest_hex(&real);
+        file.secrets = Some(Box::new(FileSecrets {
+            unmasked: real.into_boxed_slice(),
+            masks: masks.into_boxed_slice(),
+        }));
+        file
+    }
+
+    pub fn real_bytes(&self) -> &[u8] {
+        self.secrets
+            .as_ref()
+            .map_or(self.content.as_slice(), |secrets| &secrets.unmasked)
+    }
+
+    pub fn masks(&self) -> &[crate::knowledge::masking::MaskSpan] {
+        self.secrets.as_ref().map_or(&[], |secrets| &secrets.masks)
     }
 
     /// Set the mtime recorded at index time. Call after `from_parse_result` for
@@ -7197,12 +7235,20 @@ fn admit_and_parse_entries(
                 let relative_path = entry.relative_path.clone();
                 let classification =
                     FileClassification::for_indexed_path(&relative_path, planned.targets);
-                let result = parsing::process_file_with_classification(
+                let indexed = IndexedFile::from_admitted_bytes(
+                    Some(source_scope.as_ref()),
                     &relative_path,
-                    &bytes,
-                    language,
-                    classification,
-                );
+                    bytes,
+                    |bytes| {
+                        parsing::process_file_with_classification(
+                            &relative_path,
+                            bytes,
+                            language,
+                            classification,
+                        )
+                    },
+                )
+                .with_mtime(mtime_secs);
                 note_reload_parsed(&source_scope);
                 pause_after_parse_for_test(&source_scope, cancel);
                 if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
@@ -7219,9 +7265,8 @@ fn admit_and_parse_entries(
                         },
                     );
                 }
-                let indexed = IndexedFile::from_parse_result(result, bytes).with_mtime(mtime_secs);
                 note_reload_symbols(&source_scope, indexed.symbols.len() as u64);
-                debug_assert_eq!(crate::hash::digest(&indexed.content), accepted_hash);
+                debug_assert_eq!(crate::hash::digest(indexed.real_bytes()), accepted_hash);
                 let resident_bytes = u64::try_from(indexed.content.len()).unwrap_or(u64::MAX);
                 if !staged_accounting.handoff(resident_bytes, permit) {
                     let decision =
@@ -8026,8 +8071,8 @@ impl LiveIndex {
         }
         self.trigram_index.update_file(
             &path,
-            old_row.as_ref().map(|row| row.content.as_slice()),
-            &self.files[&path].content,
+            old_row.as_ref().map(|row| row.real_bytes()),
+            self.files[&path].real_bytes(),
         );
         self.insert_reverse_index_for_path(&path);
         self.insert_path_indices_for_path(&path);
@@ -8141,7 +8186,7 @@ impl LiveIndex {
         let Some(row) = self.files.remove(path) else {
             return false;
         };
-        self.trigram_index.remove_file(path, Some(&row.content));
+        self.trigram_index.remove_file(path, Some(row.real_bytes()));
         self.remove_path_indices_for_path(path);
         true
     }
@@ -11500,6 +11545,7 @@ mod tests {
             references: vec![],
             alias_map: std::collections::HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         }
     }
 
@@ -11695,6 +11741,7 @@ mod tests {
             references: vec![],
             alias_map: std::collections::HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         index.update_file("src/foo.rs".to_string(), file1);
 
@@ -11711,6 +11758,7 @@ mod tests {
             references: vec![],
             alias_map: std::collections::HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         index.update_file("src/foo.rs".to_string(), file2);
 
@@ -11837,6 +11885,7 @@ mod tests {
             references: refs,
             alias_map: std::collections::HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         }
     }
 
@@ -12833,12 +12882,13 @@ mod tests {
     }
 
     #[test]
-    fn sensitive_files_remain_catalog_only_with_zero_value_leakage() {
+    fn sensitive_files_are_indexed_masked_with_zero_value_leakage() {
         let tmp = TempDir::new().unwrap();
         let canary = runtime_canary();
         let password_kw = ["pass", "word"].concat();
         let token_kw = ["to", "ken"].concat();
-        write_file(tmp.path(), ".env", &format!("{password_kw}={canary}\n"));
+        let env_text = format!("{password_kw}={canary}\n");
+        write_file(tmp.path(), ".env", &env_text);
         write_file(
             tmp.path(),
             "notes/guide.txt",
@@ -12847,34 +12897,23 @@ mod tests {
 
         let shared = LiveIndex::load(tmp.path()).expect("sensitive fixture must load safely");
         let index = shared.read();
-        assert!(index.get_file(".env").is_none());
-        assert!(index.get_file("notes/guide.txt").is_none());
-
-        let env = index
-            .manifest_entries
-            .iter()
-            .find(|entry| entry.path.normalized_utf8.as_deref() == Some(".env"))
-            .expect("sensitive path must remain cataloged");
-        assert!(matches!(
-            env.disposition,
-            FileDisposition::MetadataOnly {
-                reason: MetadataOnlyReason::SensitivePath { .. }
-            }
-        ));
-        assert!(env.content_hash.is_none());
-
-        let content = index
-            .manifest_entries
-            .iter()
-            .find(|entry| entry.path.normalized_utf8.as_deref() == Some("notes/guide.txt"))
-            .expect("detector-positive content must remain cataloged");
-        assert!(matches!(
-            content.disposition,
-            FileDisposition::MetadataOnly {
-                reason: MetadataOnlyReason::SensitiveContent { .. }
-            }
-        ));
-        assert!(content.content_hash.is_none());
+        for path in [".env", "notes/guide.txt"] {
+            let file = index
+                .get_file(path)
+                .unwrap_or_else(|| panic!("{path} must be indexed"));
+            assert!(!file.masks().is_empty(), "{path} must carry its masks");
+            assert!(
+                !file
+                    .content
+                    .windows(canary.len())
+                    .any(|window| window == canary.as_bytes()),
+                "{path} must be served masked"
+            );
+        }
+        assert_eq!(
+            index.get_file(".env").unwrap().real_bytes(),
+            env_text.as_bytes()
+        );
 
         let serialized = serde_json::to_vec(&index.manifest_entries).unwrap();
         assert!(
@@ -12882,65 +12921,6 @@ mod tests {
                 .windows(canary.len())
                 .any(|window| window == canary.as_bytes())
         );
-    }
-
-    /// The Display-level tests in `domain::index` pin the WORDING of
-    /// `PolicyWithheld`; they cannot catch a regression that stops producing it.
-    /// This asserts the production projection itself, on entries minted by a
-    /// real admission run: both security variants must reach
-    /// `SkipReason::PolicyWithheld`, and neither may reach
-    /// `SkipReason::UnsupportedLanguage` — the false language verdict that made
-    /// a detector hit on valid source look like a broken grammar.
-    #[test]
-    fn security_demotions_project_to_policy_withheld_not_a_language_verdict() {
-        let tmp = TempDir::new().unwrap();
-        let canary = runtime_canary();
-        let password_kw = ["pass", "word"].concat();
-        let token_kw = ["to", "ken"].concat();
-        write_file(tmp.path(), ".env", &format!("{password_kw}={canary}\n"));
-        // A .rs path CANNOT match a sensitive path rule, so this entry can only
-        // be a content-detector demotion — the exact case TestPilot hit on
-        // valid TypeScript.
-        write_file(
-            tmp.path(),
-            "src/config.rs",
-            &format!("let {token_kw} = \"{canary}\";\n"),
-        );
-
-        let shared = LiveIndex::load(tmp.path()).expect("sensitive fixture must load safely");
-        let index = shared.read();
-
-        for path in [".env", "src/config.rs"] {
-            let entry = index
-                .manifest_entries
-                .iter()
-                .find(|entry| entry.path.normalized_utf8.as_deref() == Some(path))
-                .unwrap_or_else(|| panic!("{path} must remain cataloged"));
-            assert!(
-                matches!(
-                    entry.disposition,
-                    FileDisposition::MetadataOnly {
-                        reason: MetadataOnlyReason::SensitivePath { .. }
-                            | MetadataOnlyReason::SensitiveContent { .. }
-                    }
-                ),
-                "{path} must be a security demotion, got {:?}",
-                entry.disposition
-            );
-
-            let decision = compatibility_admission_decision(entry)
-                .unwrap_or_else(|| panic!("{path} is Tier-2, so it must project a decision"));
-            assert_eq!(
-                decision.reason,
-                Some(SkipReason::PolicyWithheld),
-                "{path} must project to PolicyWithheld"
-            );
-            assert_ne!(
-                decision.reason,
-                Some(SkipReason::UnsupportedLanguage),
-                "{path} must never be reported as a language problem"
-            );
-        }
     }
 
     #[test]
@@ -12956,19 +12936,17 @@ mod tests {
 
         let shared = LiveIndex::load(tmp.path()).expect("safe template fixture must load");
         let index = shared.read();
-        let entry = index
-            .manifest_entries
-            .iter()
-            .find(|entry| entry.path.normalized_utf8.as_deref() == Some(".env.example"))
-            .expect("template must remain cataloged");
-        assert!(matches!(
-            entry.disposition,
-            FileDisposition::MetadataOnly {
-                reason: MetadataOnlyReason::SensitiveContent { .. }
-            }
-        ));
-        assert!(entry.content_hash.is_none());
-        assert!(index.get_file(".env.example").is_none());
+        let file = index
+            .get_file(".env.example")
+            .expect("a template is indexed like any text file");
+        assert!(!file.masks().is_empty(), "the detector still runs on it");
+        assert!(
+            !file
+                .content
+                .windows(canary.len())
+                .any(|window| window == canary.as_bytes()),
+            "its value is served masked"
+        );
     }
 
     #[test]

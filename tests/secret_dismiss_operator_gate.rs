@@ -9,10 +9,9 @@ use parking_lot::Mutex;
 use serde_json::json;
 use symforge::live_index::LiveIndex;
 use symforge::protocol::SymForgeServer;
-use symforge::protocol::withheld::WITHHELD_META_KEY;
 use symforge::watcher::WatcherInfo;
 
-const WITHHELD_PREFIX: &str = "Content withheld by admission policy:";
+const VALUE: &str = "S3cretValue9xAb";
 
 async fn dispatch(server: &SymForgeServer, tool: &str, params: serde_json::Value) -> String {
     let result = server
@@ -37,7 +36,7 @@ fn server_for(root: &Path) -> SymForgeServer {
 }
 
 #[tokio::test]
-async fn dismiss_apply_over_mcp_alone_leaves_refusal_in_force() {
+async fn dismiss_apply_over_mcp_alone_leaves_the_mask_in_force() {
     assert!(std::env::var_os("SYMFORGE_SECRET_DISMISS_APPROVED").is_none());
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join(".git")).unwrap();
@@ -49,15 +48,14 @@ async fn dismiss_apply_over_mcp_alone_leaves_refusal_in_force() {
     .unwrap();
     let server = server_for(dir.path());
     let read = json!({ "path": "config/app.json" });
-    let result = server
-        .dispatch_tool_result_for_tests("get_file_content", read.clone())
-        .await
-        .expect("dispatch");
-    let refusal = serde_json::to_value(&result).unwrap();
-    let id = refusal["_meta"][WITHHELD_META_KEY]["findings"][0]["id"]
-        .as_str()
-        .expect("finding id from the refusal")
-        .to_string();
+    let id = LiveIndex::load(dir.path())
+        .expect("index")
+        .read()
+        .secret_findings(Some("config/app.json"))[0]
+        .1
+        .finding_id
+        .clone()
+        .expect("listed finding id");
 
     for key in [None, Some("dismiss-gate-key")] {
         let mut request = json!({
@@ -82,16 +80,16 @@ async fn dismiss_apply_over_mcp_alone_leaves_refusal_in_force() {
             "an unapproved dismiss must write nothing"
         );
         assert!(
-            dispatch(&server, "get_file_content", read.clone())
+            !dispatch(&server, "get_file_content", read.clone())
                 .await
-                .starts_with(WITHHELD_PREFIX),
-            "the refusal must remain in force"
+                .contains(VALUE),
+            "the mask must remain in force"
         );
     }
     let fresh = server_for(dir.path());
     assert!(
-        dispatch(&fresh, "get_file_content", read)
+        !dispatch(&fresh, "get_file_content", read)
             .await
-            .starts_with(WITHHELD_PREFIX)
+            .contains(VALUE)
     );
 }

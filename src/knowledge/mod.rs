@@ -8,6 +8,9 @@ pub(crate) mod curation_contract;
 #[cfg(test)]
 mod f3_admission_tests;
 mod markdown_boundary;
+pub mod masking;
+#[cfg(test)]
+mod masking_tests;
 #[cfg(test)]
 mod placeholder_form_tests;
 mod placeholder_forms;
@@ -332,17 +335,15 @@ pub fn scan_secret_spans(path: &str, bytes: &[u8]) -> SecretSpansScan {
                 .filter(|byte| **byte == b'\n')
                 .count();
             cursor = secret.start();
-            if spans.len() < FINDING_LINE_RANGES_KEPT {
-                let line_1based = u32::try_from(line.saturating_add(1)).unwrap_or(u32::MAX);
-                spans.push(SecretMatchSpan {
-                    rule_id: rule.id,
-                    line_start: line_1based,
-                    line_end: line_1based,
-                    shape: describe_secret_shape(secret.as_bytes(), rule.id),
-                    value_start: secret.start(),
-                    value_end: secret.end(),
-                });
-            }
+            let line_1based = u32::try_from(line.saturating_add(1)).unwrap_or(u32::MAX);
+            spans.push(SecretMatchSpan {
+                rule_id: rule.id,
+                line_start: line_1based,
+                line_end: line_1based,
+                shape: describe_secret_shape(secret.as_bytes(), rule.id),
+                value_start: secret.start(),
+                value_end: secret.end(),
+            });
         }
     }
     SecretSpansScan::Spans(spans)
@@ -428,6 +429,28 @@ fn compile_secret_rules() -> Result<Vec<SecretRule>, DetectorFailure> {
                     .map_err(|_| DetectorFailure::PolicyCompilation)
             },
         )
+        .collect()
+}
+
+const STRICT_RULE_IDS: &[&str] = &["secret.private-key-envelope", "secret.provider-token"];
+
+pub(crate) fn strict_secret_matches(bytes: &[u8]) -> Vec<(&'static str, std::ops::Range<usize>)> {
+    let Ok(rules) = SECRET_RULES.get_or_init(compile_secret_rules) else {
+        return Vec::new();
+    };
+    rules
+        .iter()
+        .filter(|rule| STRICT_RULE_IDS.contains(&rule.id))
+        .filter(|rule| {
+            rule.keywords
+                .iter()
+                .any(|keyword| contains_ascii_case_insensitive(bytes, keyword))
+        })
+        .flat_map(|rule| {
+            rule.pattern
+                .find_iter(bytes)
+                .map(move |found| (rule.id, found.range()))
+        })
         .collect()
 }
 
@@ -2290,43 +2313,10 @@ pub enum StableContentAdmission {
 }
 
 pub fn classify_stable_content(
-    path: &str,
-    targets: crate::domain::IndexTargets,
-    bytes: &[u8],
-) -> StableContentAdmission {
-    classify_stable_content_with(path, targets, bytes, scan_secret_bytes)
-}
-
-/// [`classify_stable_content`] with the dismissal store at `root` applied: a
-/// content-rule verdict whose EVERY finding is dismissed (path + rule + line
-/// content digest) is admitted. A changed line, a new finding elsewhere, an
-/// indeterminate scan, a sensitive path, or an unloadable store stays withheld.
-/// Every working-tree publication route uses this, so a dismissed file gets
-/// symbols and search hits, not only raw reads.
-pub fn classify_stable_content_for_root(
-    root: &std::path::Path,
-    path: &str,
-    targets: crate::domain::IndexTargets,
-    bytes: &[u8],
-) -> StableContentAdmission {
-    classify_stable_content_with(path, targets, bytes, |path, bytes| {
-        secret_dismissals::scan_with_dismissals(root, path, bytes)
-    })
-}
-
-/// `_targets` is retained so every publication route keeps declaring what it is
-/// publishing, but no admission decision reads it any more: encoding validation
-/// used to be gated on `includes_knowledge()`, which silently exempted every
-/// code language (Ruling 4).
-pub fn classify_stable_content_with<F>(
-    path: &str,
+    _path: &str,
     _targets: crate::domain::IndexTargets,
     bytes: &[u8],
-    scan: F,
-) -> StableContentAdmission
-where
-    F: FnOnce(&str, &[u8]) -> SecretScan,
-{
+) -> StableContentAdmission {
     if let Some(pointer) = detect_lfs_pointer(bytes) {
         return StableContentAdmission::MetadataOnly(
             crate::domain::MetadataOnlyReason::LfsPointer {
@@ -2335,41 +2325,21 @@ where
             },
         );
     }
-    // Every Tier-1 publication route funnels through here — cold load
-    // (`live_index::store`), watcher reindex (`watcher`), local-ref blob lane
-    // (`live_index::local_ref_scout`) and post-edit reindex
-    // (`protocol::edit::reindex_after_write`) — so this is where the WHOLE byte
-    // buffer is encoding-validated. It is deliberately NOT gated on
-    // `targets.includes_knowledge()`: that is FALSE for every code language, and
-    // the binary sniff clips at `BINARY_SNIFF_BYTES`, so a code file whose first
-    // invalid byte lands past the clip was published and served from memory
-    // without any encoding check at all. Read-time lanes gain nothing here:
-    // content already in the index was validated once, before `IndexedFile`
-    // existed.
     if decode_searchable_text(bytes).is_err() {
         return StableContentAdmission::MetadataOnly(
             crate::domain::MetadataOnlyReason::UnsupportedTextEncoding,
         );
     }
-    match scan(path, bytes) {
-        SecretScan::Clean => StableContentAdmission::Admitted,
-        SecretScan::Sensitive {
-            rule_ids,
-            finding_count,
-            ..
-        } => StableContentAdmission::MetadataOnly(
-            crate::domain::MetadataOnlyReason::SensitiveContent {
-                rule_ids: rule_ids.into_iter().map(ToOwned::to_owned).collect(),
-                finding_count,
-            },
-        ),
-        SecretScan::Indeterminate { .. } => StableContentAdmission::MetadataOnly(
-            crate::domain::MetadataOnlyReason::SensitiveContent {
-                rule_ids: vec![INDETERMINATE_RULE_ID.to_string()],
-                finding_count: 0,
-            },
-        ),
-    }
+    StableContentAdmission::Admitted
+}
+
+pub fn classify_stable_content_for_root(
+    _root: &std::path::Path,
+    path: &str,
+    targets: crate::domain::IndexTargets,
+    bytes: &[u8],
+) -> StableContentAdmission {
+    classify_stable_content(path, targets, bytes)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2500,7 +2470,7 @@ pub fn project_markdown_sections(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{IndexTargets, MetadataOnlyReason};
+    use crate::domain::IndexTargets;
 
     fn runtime_canary() -> String {
         ["runtime", "-", "canary", "-", "segment"].concat()
@@ -2526,28 +2496,6 @@ mod tests {
         assert_eq!(decoded.text, "α\r\nlast");
         assert_eq!(decoded.leading_bytes, 3);
         assert!(decode_searchable_text(&[0xff, 0xfe, b'x']).is_err());
-    }
-
-    #[test]
-    fn detector_failure_fails_closed_and_discards_transient_bytes() {
-        let bytes = b"clean candidate".to_vec();
-        let decision = classify_stable_content_with(
-            "notes/guide.txt",
-            IndexTargets::Knowledge,
-            &bytes,
-            |_path, _bytes| SecretScan::Indeterminate {
-                reason: DetectorFailure::Internal,
-            },
-        );
-        drop(bytes);
-
-        assert!(matches!(
-            decision,
-            StableContentAdmission::MetadataOnly(MetadataOnlyReason::SensitiveContent {
-                finding_count: 0,
-                ..
-            })
-        ));
     }
 
     #[derive(Debug)]

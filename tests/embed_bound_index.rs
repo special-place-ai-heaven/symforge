@@ -1260,7 +1260,7 @@ fn embedded_search_knowledge_reports_relationships_authority_and_coverage() {
 }
 
 #[test]
-fn embedded_search_knowledge_reports_withheld_evidence() {
+fn embedded_search_knowledge_never_serves_a_masked_value() {
     let repository = knowledge_repo();
     fs::write(
         repository.path().join(".env"),
@@ -1279,17 +1279,18 @@ fn embedded_search_knowledge_reports_withheld_evidence() {
             limit: 32,
         })
         .expect("embedded knowledge search");
+    let served = format!("{:?}", result.value());
     assert!(
-        result.value().withheld_count > 0,
-        "withheld files in scope must be reported"
+        !served.contains("NeedleType-should-be-withheld"),
+        "a secret value is never served: {served}"
     );
     assert!(
-        result
+        !result
             .value()
             .withheld_reasons
             .iter()
-            .all(|reason| reason == "policy_withheld"),
-        "reasons must stay neutral: {:?}",
+            .any(|reason| reason == "policy_withheld"),
+        "a masked file is not withheld: {:?}",
         result.value().withheld_reasons
     );
 }
