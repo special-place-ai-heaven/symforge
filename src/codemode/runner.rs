@@ -678,6 +678,9 @@ fn execute_script_inner(
                                         withheld: std::mem::take(&mut backend_err.withheld),
                                     });
                                 }
+                                for note in std::mem::take(&mut backend_err.notes) {
+                                    trail.note(call_no, op, note);
+                                }
                                 let failed = trail.fail(
                                     call_no,
                                     op,

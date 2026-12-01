@@ -1140,6 +1140,96 @@ fn an_argument_dropped_for_its_mode_gets_only_the_ignored_note() {
     }
 }
 
+fn noted(backend: &symforge::codemode::LocalCodeBackend, snippet: &str) -> Vec<String> {
+    let out = CodeModeRunner::default().execute(snippet, backend);
+    assert_eq!(out.status, ExecuteStatus::Ok, "{snippet}: {out:?}");
+    out.notes
+}
+
+#[test]
+fn a_failed_call_keeps_the_notes_of_its_adjusted_arguments() {
+    let (_dir, backend) = friction_backend();
+    let notes = noted(&backend, r#"file_content(path="src/nope.rs", end_linee=3)"#);
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert_eq!(
+        notes[0],
+        r#"call 1 file_content: Ignored "end_linee": not an argument; did you mean "end_line"?"#
+    );
+    assert!(
+        notes[1].starts_with("call 1 file_content: invalid_path"),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn numbers_outside_the_field_type_are_set_to_the_nearest_bound() {
+    let (_dir, backend) = friction_backend();
+    let (value, notes) = served(&backend, r#"search_symbols(query="sample", limit=-1)"#);
+    assert!(!value.as_array().expect("rows").is_empty(), "{value}");
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 search_symbols: "limit" = -1 is below its minimum of 1; 1 was used."#
+                .to_owned()
+        ]
+    );
+    let notes = noted(
+        &backend,
+        r#"file_content(path="src/lib.rs", start_line=99999999999)"#,
+    );
+    assert_eq!(
+        notes.first().map(String::as_str),
+        Some(
+            r#"call 1 file_content: "start_line" = 99999999999 is above its maximum of 4294967295; 4294967295 was used."#
+        ),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn did_you_mean_skips_a_name_the_call_already_gives() {
+    let (_dir, backend) = friction_backend();
+    let (_value, notes) = served(
+        &backend,
+        r#"search_text(query="sample_target", query_regex=True)"#,
+    );
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 search_text: Ignored "query_regex": not an argument; did you mean "regex"?"#
+                .to_owned()
+        ]
+    );
+}
+
+#[test]
+fn a_blank_name_refusal_names_the_near_miss_key() {
+    let (_dir, backend) = friction_backend();
+    let notes = noted(
+        &backend,
+        r#"get_symbol(path="src/lib.rs", nme="sample_target")"#,
+    );
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains(r#"requires a non-empty "name""#)
+            && notes[0].contains(r#""nme" is not an argument; did you mean "name"?"#),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn a_top_level_kind_beside_targets_gets_only_the_ignored_note() {
+    let (_dir, backend) = friction_backend();
+    let (_value, notes) = served(
+        &backend,
+        r#"get_symbol(kind="zz", targets=[{"path": "src/lib.rs", "name": "sample_target"}])"#,
+    );
+    assert_eq!(
+        notes,
+        vec![r#"call 1 get_symbol: Ignored "kind": not used when "targets" is given."#.to_owned()]
+    );
+}
+
 #[test]
 fn count_grouping_serves_context_with_a_note() {
     let (_dir, backend) = friction_backend();

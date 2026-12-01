@@ -3,7 +3,9 @@
 //! work by every lane an LLM talks to, the MCP server (`protocol::tool_contract`, the
 //! daemon route) and the embed host (`HostRoom::dispatch_wire`, the typed query lane), so
 //! a mistyped `kind` or a `limit` of 0 is refused with the same bytes everywhere instead
-//! of answering a different question.
+//! of answering a different question. Code mode and `symforge q` serve instead: they
+//! judge through [`settle_values`], which sets a value to its nearest bound or removes it
+//! and says so in a note.
 //!
 //! A row refuses a value the handler would otherwise replace with its default, ignore, or
 //! clamp without saying so. Not here: values a handler already refuses with its own text
@@ -400,8 +402,11 @@ pub(crate) fn settle_values(
         }
         let mut dropped: Vec<String> = Vec::new();
         for (path, value) in values_of(row.argument, args) {
+            let outside = matches!(row.accepts, Range(..) | Capped(..))
+                .then(|| outside_field(tool, &path, &value))
+                .flatten();
             let text = match (row.accepts, judge(tool, &path, row.accepts, &value)) {
-                (_, Judged::Valid) => continue,
+                (_, Judged::Valid) if outside.is_none() => continue,
                 (_, Judged::Capped(note)) => {
                     set_number(args, &path, note.max);
                     note.plain_sentence()
@@ -417,27 +422,31 @@ pub(crate) fn settle_values(
                         listed(values)
                     )
                 }
-                (Range(min, _) | Capped(min, _), Judged::Refused(_)) => {
-                    let Some(number) = integer(tool, &path, &value) else {
+                (Range(min, _) | Capped(min, _), _) => {
+                    let Some(number) =
+                        outside.or_else(|| integer(tool, &path, &value).map(i128::from))
+                    else {
                         continue;
                     };
-                    if number < min && row.argument == "max_tokens" {
+                    if number < i128::from(min) && row.argument == "max_tokens" {
                         removals.push(path.clone());
                         format!(
                             "\"{path}\" = {} is below its minimum of {min}; the default was used.",
                             capped_key(&number.to_string())
                         )
                     } else {
-                        let max = if let Range(_, max) = row.accepts {
-                            max
-                        } else {
-                            None
-                        };
+                        let max = match row.accepts {
+                            Range(_, max) => max,
+                            Capped(_, max) => Some(max),
+                            _ => None,
+                        }
+                        .unwrap_or_else(|| field_max(tool, &path));
                         let (used, sentence) = clamped(&path, number, min, max);
                         set_number(args, &path, used);
                         sentence
                     }
                 }
+                (OneOf(_) | OneOfCaseless(_), _) => continue,
             };
             notes.push(SettledNote {
                 argument: top_level(&path),
@@ -473,25 +482,19 @@ fn top_level(path: &str) -> String {
     path.split('.').next().unwrap_or(path).to_owned()
 }
 
-fn clamped(path: &str, number: u64, min: u64, max: Option<u64>) -> (u64, String) {
-    match max {
-        Some(max) if number > max => (
-            max,
-            CapNote {
-                path: path.to_string(),
-                requested: number,
-                max,
-            }
-            .plain_sentence(),
+fn clamped(path: &str, number: i128, min: u64, max: u64) -> (u64, String) {
+    let (used, side) = if number > i128::from(max) {
+        (max, "above its maximum")
+    } else {
+        (min, "below its minimum")
+    };
+    (
+        used,
+        format!(
+            "\"{path}\" = {} is {side} of {used}; {used} was used.",
+            capped_key(&number.to_string())
         ),
-        _ => (
-            min,
-            format!(
-                "\"{path}\" = {} is below its minimum of {min}; {min} was used.",
-                capped_key(&number.to_string())
-            ),
-        ),
-    }
+    )
 }
 
 fn materialize_array(args: &mut Map<String, Value>, array: &str) {
@@ -681,10 +684,35 @@ fn integer(tool: &str, path: &str, value: &Value) -> Option<u64> {
         Value::String(text) => text.parse::<u64>().ok(),
         _ => None,
     }?;
-    // Every judged number is a `u32` field except the `max_tokens` budgets, which are
-    // `u64` everywhere but the `symforge` facade.
-    let wide = path == "max_tokens" && tool != "symforge";
-    (wide || number <= u64::from(u32::MAX)).then_some(number)
+    (number <= field_max(tool, path)).then_some(number)
+}
+
+// Every judged number is a `u32` field except the `max_tokens` budgets, which are
+// `u64` everywhere but the `symforge` facade.
+fn field_max(tool: &str, path: &str) -> u64 {
+    if path == "max_tokens" && tool != "symforge" {
+        u64::MAX
+    } else {
+        u64::from(u32::MAX)
+    }
+}
+
+fn outside_field(tool: &str, path: &str, value: &Value) -> Option<i128> {
+    let number = match value {
+        Value::Number(number) => number
+            .as_i64()
+            .map(i128::from)
+            .or_else(|| number.as_u64().map(i128::from))
+            .or_else(|| {
+                number
+                    .as_f64()
+                    .filter(|float| float.fract() == 0.0)
+                    .map(|float| float as i128)
+            }),
+        Value::String(text) => text.parse::<i128>().ok(),
+        _ => None,
+    }?;
+    (number < 0 || number > i128::from(field_max(tool, path))).then_some(number)
 }
 
 enum Judged {

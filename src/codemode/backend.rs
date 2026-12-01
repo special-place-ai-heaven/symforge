@@ -31,6 +31,8 @@ pub struct CodeBackendError {
     pub message: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub withheld: Vec<WithheldMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 impl CodeBackendError {
@@ -40,6 +42,7 @@ impl CodeBackendError {
             kind: "invalid_request".to_owned(),
             message: message.into(),
             withheld: Vec::new(),
+            notes: Vec::new(),
         }
     }
 
@@ -49,6 +52,7 @@ impl CodeBackendError {
             kind: kind.into(),
             message: message.into(),
             withheld: Vec::new(),
+            notes: Vec::new(),
         }
     }
 }
@@ -382,6 +386,7 @@ pub fn execute_op_on_generation(
                 error.withheld.push(meta);
             }
         }
+        error.notes = std::mem::take(&mut notes);
         error
     })?;
     Ok(CodeReadResult {
@@ -1145,6 +1150,7 @@ fn execute_value_on_generation(
                     kind: "policy_withheld".to_string(),
                     message,
                     withheld: metadata,
+                    notes: Vec::new(),
                 })?
             } else {
                 return Err(CodeBackendError::refusal(
@@ -2310,22 +2316,44 @@ fn validate_op_contract(
     kwargs: &mut Map<String, Value>,
 ) -> Result<Vec<String>, CodeBackendError> {
     let tool = protocol_tool_name(op);
+    let mut notes: Vec<String> = drop_unused_context(op, kwargs).into_iter().collect();
+    notes.extend(crate::protocol::tool_contract::drop_outside_mode(
+        tool, kwargs,
+    ));
     let settled = crate::index_lifecycle::guidance::argument_values::settle_values(tool, kwargs)
-        .map_err(|refusal| CodeBackendError::invalid_args(refusal.text))?;
-    let unused_context = drop_unused_context(op, kwargs);
-    let before: Vec<String> = kwargs.keys().cloned().collect();
-    let dropped = crate::protocol::tool_contract::drop_outside_mode(tool, kwargs);
-    let mut notes: Vec<String> = settled
-        .into_iter()
-        .filter(|note| kwargs.contains_key(&note.argument) || !before.contains(&note.argument))
-        .map(|note| note.text)
-        .collect();
-    notes.extend(unused_context);
-    notes.extend(dropped);
+        .map_err(|refusal| {
+            CodeBackendError::invalid_args(match near_name_hint(op, kwargs) {
+                Some(hint) => format!("{} {hint}", refusal.text),
+                None => refusal.text,
+            })
+        })?;
+    notes.extend(settled.into_iter().map(|note| note.text));
     if let Err(refusal) = crate::protocol::tool_contract::apply_conditions(tool, kwargs) {
         return Err(CodeBackendError::invalid_args(refusal));
     }
     Ok(notes)
+}
+
+fn near_name_hint(op: CodeReadOp, kwargs: &Map<String, Value>) -> Option<String> {
+    use crate::index_lifecycle::guidance::request_refusal::{capped_key, did_you_mean};
+
+    let valid: Vec<&str> = op.descriptor().params.iter().map(|p| p.name).collect();
+    let absent: Vec<&str> = valid
+        .iter()
+        .copied()
+        .filter(|name| !kwargs.contains_key(*name))
+        .collect();
+    kwargs
+        .keys()
+        .filter(|key| !valid.contains(&key.as_str()))
+        .find_map(|key| {
+            did_you_mean(key, &absent).map(|near| {
+                format!(
+                    "\"{}\" is not an argument; did you mean \"{near}\"?",
+                    capped_key(key)
+                )
+            })
+        })
 }
 
 fn drop_unused_context(op: CodeReadOp, kwargs: &mut Map<String, Value>) -> Option<String> {
@@ -2373,13 +2401,18 @@ fn decode_op_args<T: serde::de::DeserializeOwned>(
     };
 
     let valid: Vec<&str> = op.descriptor().params.iter().map(|p| p.name).collect();
+    let absent: Vec<&str> = valid
+        .iter()
+        .copied()
+        .filter(|name| !kwargs.contains_key(*name))
+        .collect();
     match decode_noting_unknown::<T>(Value::Object(kwargs)) {
         Ok((decoded, unknown)) => {
             let mut unmatched: Vec<String> = Vec::new();
             for key in &unknown {
                 let shown = capped_key(&key.path());
                 notes.push(match key.0.as_slice() {
-                    [top] => match did_you_mean(top, &valid) {
+                    [top] => match did_you_mean(top, &absent) {
                         Some(near) => {
                             format!(
                                 "Ignored \"{shown}\": not an argument; did you mean \"{near}\"?"
@@ -2553,6 +2586,7 @@ fn direct_read_refusal(live: &LiveIndex, path: &str) -> Option<CodeBackendError>
         kind: "policy_withheld".to_string(),
         message,
         withheld,
+        notes: Vec::new(),
     })
 }
 
