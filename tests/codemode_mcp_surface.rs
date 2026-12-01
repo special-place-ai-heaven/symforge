@@ -506,7 +506,53 @@ async fn code_execute_inlines_lean_text_when_only_the_json_form_is_over_the_cap(
         .expect("code_execute");
     let parsed: Value = serde_json::from_str(first_text_block(&res)).expect("json result");
     assert_eq!(parsed["truncated"], true);
-    assert_eq!(parsed["value"]["_truncated"], true);
+    let rows = parsed["value"].as_array().expect("whole-row list");
+    assert!(!rows.is_empty() && rows.len() < 1000, "{}", rows.len());
+    assert_eq!(
+        rows[0],
+        json!({"kind": "fn", "name": "n0", "path": "src/x.rs"})
+    );
+    let notes = parsed["notes"].as_array().expect("notes");
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].as_str().unwrap().starts_with(&format!(
+            "value cut to fit 32000 chars: {} of 1000 rows shown",
+            rows.len()
+        )),
+        "{notes:?}"
+    );
+}
+
+#[tokio::test]
+async fn over_cap_lean_text_has_no_preview_json_or_spill_path() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let (_dir, server) = build_server_fixture();
+    let script = "[{'kind': 'fn', 'name': 'symbol_number_' + str(i), 'line': i, 'path': 'src/x.rs'} for i in range(3000)]";
+    let res = server
+        .dispatch_tool_result_for_tests("code_execute", json!({"code": script}))
+        .await
+        .expect("code_execute");
+    let text = first_text_block(&res);
+    for absent in [
+        "preview_json",
+        "spill_path",
+        "symforge-code-spill-",
+        "_truncated",
+    ] {
+        assert!(!text.contains(absent), "{absent} in {text}");
+    }
+    let (body, notes) = text.split_once("\n\nNote: ").expect("cut note");
+    assert_eq!(body.lines().nth(1), Some("@ src/x.rs"), "{body}");
+    assert!(body.contains("symbol_number_0"), "{body}");
+    assert!(
+        notes.starts_with("value cut to fit 32000 chars: "),
+        "{notes}"
+    );
+    assert!(notes.contains(" of 3000 rows shown"), "{notes}");
+    let meta_notes = code_execute_meta(&res)["notes"]
+        .as_array()
+        .expect("meta notes");
+    assert_eq!(meta_notes.len(), 1, "{meta_notes:?}");
 }
 
 #[tokio::test]

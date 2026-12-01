@@ -188,12 +188,14 @@ impl Trail {
                 )
             })
             .collect();
+        let execution = std::mem::take(&mut outcome.notes);
         if self.notes.len() > MAX_NOTE_LINES {
             lines.push(format!("+{} more notes", self.notes.len() - MAX_NOTE_LINES));
         }
         if !self.skipped.is_empty() {
             lines.push(skipped_calls_note(limits.max_host_calls, &self.skipped));
         }
+        lines.extend(execution);
         outcome.notes = lines.into_iter().map(cap_note).collect();
         outcome.failed_calls = self.failed_calls;
         outcome.failure_kinds = self.failure_kinds;
@@ -930,7 +932,8 @@ fn finalize_error_with_stdout(
     spill_dir: Option<&Path>,
     notices: &[super::CodeReadNotice],
 ) -> ExecuteOutcome {
-    let (capped_stdout, stdout_truncated) = cap_utf8_inline(&stdout_buf, limits.max_output_chars);
+    let capped_stdout = cut_lines(&stdout_buf, limits.max_output_chars).to_owned();
+    let stdout_truncated = capped_stdout.len() < stdout_buf.len();
     let (spill_path, total_bytes) = if stdout_truncated {
         let mut full = json!({
             "stdout": &stdout_buf,
@@ -1022,8 +1025,6 @@ fn finalize_ok_outcome(
         };
     }
 
-    drop_json_iteratively(value);
-
     #[derive(Serialize)]
     struct SpillEnvelope<'a> {
         value: &'a RawValue,
@@ -1035,8 +1036,8 @@ fn finalize_ok_outcome(
         total_bytes: usize,
     }
 
-    let spill_path = if limits.allow_spill_files {
-        RawValue::from_string(value_json_str.clone())
+    let spill_path = if limits.allow_spill_files && !limits.lean_output {
+        RawValue::from_string(value_json_str)
             .ok()
             .and_then(|raw_val| {
                 let env = SpillEnvelope {
@@ -1054,23 +1055,44 @@ fn finalize_ok_outcome(
         None
     };
 
-    let half_budget = (limits.max_output_chars / 2).max(128);
-    let (stdout_preview, _) = cap_utf8_inline(&stdout_buf, half_budget);
-    let remaining_budget = limits
-        .max_output_chars
-        .saturating_sub(stdout_preview.chars().count())
-        .max(128);
-    let (value_preview, _) = cap_utf8_inline(&value_json_str, remaining_budget);
+    let max = limits.max_output_chars;
+    let mut notes = Vec::new();
+    let stdout = cut_lines(&stdout_buf, max / 2);
+    let stdout_note = (stdout.len() < stdout_buf.len()).then(|| {
+        format!(
+            "stdout cut to fit {max} chars: {} of {} lines shown.",
+            stdout.lines().count(),
+            stdout_buf.lines().count()
+        )
+    });
+    let stdout = stdout.to_owned();
+    let stdout_chars = stdout.chars().count();
+    let fit = if limits.lean_output {
+        let label = if stdout.is_empty() {
+            0
+        } else {
+            LEAN_STDOUT_LABEL.len()
+        };
+        fit_value(value, max.saturating_sub(stdout_chars + label), &|v| {
+            render_lean(v).chars().count()
+        })
+    } else {
+        fit_value(value, max.saturating_sub(stdout_chars), &json_chars)
+    };
+    if let Some(shown) = fit.shown() {
+        notes.push(format!(
+            "value cut to fit {max} chars: {shown} shown; narrow with limit=, path_prefix= or slicing."
+        ));
+    }
+    notes.extend(stdout_note);
+    let lean_text = limits
+        .lean_output
+        .then(|| render_lean_with_stdout(&fit.value, &stdout));
 
     ExecuteOutcome {
         status: ExecuteStatus::Ok,
-        value: Some(json!({
-            "_truncated": true,
-            "preview_json": value_preview,
-            "spill_path": spill_path,
-            "total_bytes": total_bytes,
-        })),
-        stdout: stdout_preview,
+        value: Some(fit.value),
+        stdout,
         calls,
         duration_ms,
         notices: Vec::new(),
@@ -1079,21 +1101,222 @@ fn finalize_ok_outcome(
         spill_path,
         total_bytes: Some(total_bytes),
         error: None,
-        notes: Vec::new(),
+        notes,
         partial: None,
         failed_calls: 0,
         failure_kinds: Vec::new(),
-        lean_text: None,
+        lean_text,
     }
 }
 
-fn cap_utf8_inline(text: &str, max_chars: usize) -> (String, bool) {
-    let mut char_indices = text.char_indices();
-    if let Some((byte_idx, _)) = char_indices.nth(max_chars) {
-        (text[..byte_idx].to_owned(), true)
-    } else {
-        (text.to_owned(), false)
+const LEAN_STDOUT_LABEL: &str = "\nstdout:\n";
+
+fn json_chars(value: &Value) -> usize {
+    serde_json::to_string(value).map_or(0, |text| text.chars().count())
+}
+
+fn json_len(value: &Value) -> usize {
+    let mut counter = ByteBudget { left: usize::MAX };
+    let _ = serde_json::to_writer(&mut counter, value);
+    usize::MAX - counter.left
+}
+
+fn cut_lines(text: &str, max_chars: usize) -> &str {
+    let Some((end, _)) = text.char_indices().nth(max_chars) else {
+        return text;
+    };
+    let prefix = &text[..end];
+    prefix
+        .rfind('\n')
+        .map_or(prefix, |newline| &text[..=newline])
+}
+
+struct Fit {
+    value: Value,
+    rows: (usize, usize),
+    entries: (usize, usize),
+    lines: (usize, usize),
+}
+
+impl Fit {
+    fn shown(&self) -> Option<String> {
+        let parts: Vec<String> = [
+            (self.rows, "rows"),
+            (self.entries, "entries"),
+            (self.lines, "lines"),
+        ]
+        .into_iter()
+        .filter(|((_, total), _)| *total > 0)
+        .map(|((kept, total), unit)| format!("{kept} of {total} {unit}"))
+        .collect();
+        (!parts.is_empty()).then(|| parts.join(" and "))
     }
+}
+
+#[derive(Clone)]
+enum Step {
+    Key(String),
+    Index(usize),
+}
+
+#[derive(Clone, Copy)]
+enum Cut {
+    Rows,
+    Entries,
+    Lines,
+}
+
+fn fit_value(mut value: Value, budget: usize, measure: &dyn Fn(&Value) -> usize) -> Fit {
+    let mut fit = Fit {
+        value: Value::Null,
+        rows: (0, 0),
+        entries: (0, 0),
+        lines: (0, 0),
+    };
+    loop {
+        let size = measure(&value);
+        if size <= budget {
+            break;
+        }
+        let Some((path, cut)) = trim_target(&value, size - budget) else {
+            break;
+        };
+        let Some((kept, total)) = trim_at(&mut value, &path, budget, measure) else {
+            break;
+        };
+        let tally = match cut {
+            Cut::Rows => &mut fit.rows,
+            Cut::Entries => &mut fit.entries,
+            Cut::Lines => &mut fit.lines,
+        };
+        tally.0 += kept;
+        tally.1 += total;
+    }
+    fit.value = value;
+    fit
+}
+
+fn trim_target(value: &Value, overshoot: usize) -> Option<(Vec<Step>, Cut)> {
+    let array = |node: &Value| matches!(node, Value::Array(items) if !items.is_empty());
+    let long_text =
+        |node: &Value| matches!(node, Value::String(text) if text.chars().count() >= overshoot);
+    let object = |node: &Value| matches!(node, Value::Object(map) if !map.is_empty());
+    let text = |node: &Value| matches!(node, Value::String(text) if !text.is_empty());
+    largest_node(value, &array)
+        .map(|path| (path, Cut::Rows))
+        .or_else(|| largest_node(value, &long_text).map(|path| (path, Cut::Lines)))
+        .or_else(|| largest_node(value, &object).map(|path| (path, Cut::Entries)))
+        .or_else(|| largest_node(value, &text).map(|path| (path, Cut::Lines)))
+}
+
+fn largest_node(value: &Value, wanted: &dyn Fn(&Value) -> bool) -> Option<Vec<Step>> {
+    let mut best: Option<(usize, Vec<Step>)> = None;
+    let mut path = Vec::new();
+    visit_nodes(value, &mut path, &mut |node, path| {
+        if wanted(node) {
+            let size = json_len(node);
+            if best.as_ref().is_none_or(|(seen, _)| size > *seen) {
+                best = Some((size, path.to_vec()));
+            }
+        }
+    });
+    best.map(|(_, path)| path)
+}
+
+fn visit_nodes(value: &Value, path: &mut Vec<Step>, seen: &mut dyn FnMut(&Value, &[Step])) {
+    seen(value, path);
+    match value {
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                path.push(Step::Index(index));
+                visit_nodes(item, path, seen);
+                path.pop();
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                path.push(Step::Key(key.clone()));
+                visit_nodes(item, path, seen);
+                path.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn slot_mut<'a>(mut node: &'a mut Value, path: &[Step]) -> Option<&'a mut Value> {
+    for step in path {
+        node = match (node, step) {
+            (Value::Array(items), Step::Index(index)) => items.get_mut(*index)?,
+            (Value::Object(map), Step::Key(key)) => map.get_mut(key)?,
+            _ => return None,
+        };
+    }
+    Some(node)
+}
+
+fn leading(original: &Value, count: usize) -> Value {
+    match original {
+        Value::Array(items) => Value::Array(items[..count.min(items.len())].to_vec()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .take(count)
+                .map(|(key, item)| (key.clone(), item.clone()))
+                .collect(),
+        ),
+        Value::String(text) => {
+            let cut = cut_lines(text, count);
+            let cut = if cut.len() < text.len() {
+                cut.strip_suffix('\n').unwrap_or(cut)
+            } else {
+                cut
+            };
+            Value::String(cut.to_owned())
+        }
+        other => other.clone(),
+    }
+}
+
+fn units(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => items.len(),
+        Value::Object(map) => map.len(),
+        Value::String(text) => text.lines().count(),
+        _ => 0,
+    }
+}
+
+fn trim_at(
+    value: &mut Value,
+    path: &[Step],
+    budget: usize,
+    measure: &dyn Fn(&Value) -> usize,
+) -> Option<(usize, usize)> {
+    let original = std::mem::take(slot_mut(value, path)?);
+    let span = match &original {
+        Value::String(text) => text.chars().count(),
+        other => units(other),
+    };
+    let mut fits = |count: usize| {
+        if let Some(slot) = slot_mut(value, path) {
+            *slot = leading(&original, count);
+        }
+        measure(value) <= budget
+    };
+    let (mut low, mut high) = (0usize, span);
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if fits(mid) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    let kept = leading(&original, low);
+    let shown = (units(&kept), units(&original));
+    *slot_mut(value, path)? = kept;
+    drop_json_iteratively(original);
+    Some(shown)
 }
 
 fn write_spill_bytes(bytes: &[u8], custom_dir: Option<&Path>) -> Option<String> {

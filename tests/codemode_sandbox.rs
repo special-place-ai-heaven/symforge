@@ -637,54 +637,195 @@ fn lean_output_inlines_values_whose_lean_text_fits_although_their_json_does_not(
     assert!(json.spill_path.is_some());
 }
 
-#[test]
-fn lean_output_spills_exactly_like_json_when_the_lean_text_is_over_the_cap() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let run = |lean_output| {
-        execute_script(
-            &ExecuteRequest {
-                code: "print('p' * 50)\n{'big': 'z' * 2000}".to_owned(),
-                limits: CodeModeLimits {
-                    max_output_chars: 256,
-                    lean_output,
-                    ..CodeModeLimits::default()
-                },
-                spill_dir: Some(temp.path().to_path_buf()),
-            },
-            &mock_backend,
-        )
-    };
-    let spilled = |out: &symforge::codemode::ExecuteOutcome| {
-        let mut saved: Value = serde_json::from_str(
-            &std::fs::read_to_string(out.spill_path.as_ref().expect("spill_path")).unwrap(),
-        )
-        .unwrap();
-        saved.as_object_mut().unwrap().remove("duration_ms");
-        saved
-    };
-    let envelope = |out: &symforge::codemode::ExecuteOutcome| {
-        let mut value = out.value.clone().expect("preview envelope");
-        value.as_object_mut().unwrap().remove("spill_path");
-        (
-            value,
-            out.stdout.clone(),
-            out.truncated,
-            out.total_bytes,
-            out.output_bytes,
-            out.calls,
-        )
-    };
+const UNIFORM_ROWS: &str = "[{'kind': 'fn', 'name': 'symbol_number_' + str(i), 'line': i, 'path': 'src/x.rs'} for i in range(3000)]";
 
-    let lean = run(true);
-    let json = run(false);
-    assert_eq!(lean.lean_text, None);
-    assert_eq!(lean.truncated, Some(true));
-    assert_eq!(envelope(&lean), envelope(&json));
-    assert_eq!(spilled(&lean), spilled(&json));
-    assert_eq!(
-        lean.value.as_ref().unwrap()["spill_path"].as_str(),
-        lean.spill_path.as_deref()
+fn uniform_row(i: usize) -> Value {
+    json!({"kind": "fn", "name": format!("symbol_number_{i}"), "line": i, "path": "src/x.rs"})
+}
+
+fn cut_request(
+    code: &str,
+    max_output_chars: usize,
+    lean_output: bool,
+    dir: &std::path::Path,
+) -> ExecuteRequest {
+    ExecuteRequest {
+        code: code.to_owned(),
+        limits: CodeModeLimits {
+            max_output_chars,
+            lean_output,
+            ..CodeModeLimits::default()
+        },
+        spill_dir: Some(dir.to_path_buf()),
+    }
+}
+
+fn lean_body(text: &str) -> &str {
+    text.split_once("\n\nNote: ").map_or(text, |(body, _)| body)
+}
+
+#[test]
+fn lean_over_cap_keeps_whole_rows_and_one_cut_note() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let out = execute_script(
+        &cut_request(UNIFORM_ROWS, 32_000, true, temp.path()),
+        &mock_backend,
     );
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+    assert_eq!(out.truncated, Some(true));
+    assert_eq!(out.spill_path, None);
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    let text = out.lean_text.as_deref().expect("lean text");
+    let body = lean_body(text);
+    assert!(body.chars().count() <= 32_000, "{}", body.chars().count());
+    let mut lines = body.lines();
+    let header = lines.next().expect("header");
+    let tabs = header.matches('\t').count();
+    let mut data = 0;
+    for line in lines.filter(|line| !line.starts_with("@ ")) {
+        assert_eq!(line.matches('\t').count(), tabs, "cut row: {line:?}");
+        data += 1;
+    }
+    assert!(data > 100 && data < 3000, "{data}");
+    let cut: Vec<&String> = out
+        .notes
+        .iter()
+        .filter(|n| n.contains("of 3000 rows shown"))
+        .collect();
+    assert_eq!(cut.len(), 1, "{:?}", out.notes);
+    assert!(
+        cut[0].starts_with(&format!(
+            "value cut to fit 32000 chars: {data} of 3000 rows shown"
+        )),
+        "{}",
+        cut[0]
+    );
+    assert!(text.ends_with(&format!("\n\nNote: {}", cut[0])), "{text}");
+}
+
+#[test]
+fn json_over_cap_value_is_a_prefix_of_whole_rows_and_the_spill_is_lossless() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let out = execute_script(
+        &cut_request(UNIFORM_ROWS, 32_000, false, temp.path()),
+        &mock_backend,
+    );
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+    assert_eq!(out.truncated, Some(true));
+    let rows = out
+        .value
+        .as_ref()
+        .and_then(Value::as_array)
+        .expect("row list");
+    assert!(!rows.is_empty() && rows.len() < 3000, "{}", rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row, &uniform_row(i));
+    }
+    assert!(serde_json::to_string(&out.value).unwrap().chars().count() <= 32_000);
+    assert_eq!(
+        out.notes,
+        vec![format!(
+            "value cut to fit 32000 chars: {} of 3000 rows shown; narrow with limit=, path_prefix= or slicing.",
+            rows.len()
+        )]
+    );
+    let saved: Value = serde_json::from_str(
+        &std::fs::read_to_string(out.spill_path.as_ref().expect("spill_path")).unwrap(),
+    )
+    .unwrap();
+    let all = saved["value"].as_array().expect("spilled rows");
+    assert_eq!(all.len(), 3000);
+    assert_eq!(all[2999], uniform_row(2999));
+}
+
+#[test]
+fn oversized_single_string_is_cut_at_a_line_boundary_with_a_note() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let code = "'\\n'.join(['line ' + str(i) for i in range(5000)])";
+    let full: String = (0..5000).map(|i| format!("line {i}\n")).collect();
+    for lean in [true, false] {
+        let out = execute_script(&cut_request(code, 2000, lean, temp.path()), &mock_backend);
+        assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+        let kept = out
+            .value
+            .as_ref()
+            .and_then(Value::as_str)
+            .expect("string value");
+        assert!(!kept.is_empty());
+        assert!(
+            full.starts_with(&format!("{kept}\n")),
+            "cut mid-line: {:?}",
+            &kept[kept.len().saturating_sub(20)..]
+        );
+        let shown = kept.lines().count();
+        assert_eq!(
+            out.notes,
+            vec![format!(
+                "value cut to fit 2000 chars: {shown} of 5000 lines shown; narrow with limit=, path_prefix= or slicing."
+            )]
+        );
+        if lean {
+            let text = out.lean_text.as_deref().expect("lean text");
+            assert_eq!(lean_body(text), kept);
+        }
+    }
+}
+
+#[test]
+fn nested_object_trims_its_largest_array_first() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let code = "{'small': [1, 2, 3], 'big': ['x' * 20 for i in range(3000)], 'name': 'keep'}";
+    for lean in [true, false] {
+        let out = execute_script(&cut_request(code, 2000, lean, temp.path()), &mock_backend);
+        assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+        let value = out.value.as_ref().expect("value");
+        assert_eq!(value["small"], json!([1, 2, 3]));
+        assert_eq!(value["name"], "keep");
+        let big = value["big"].as_array().expect("big");
+        assert!(!big.is_empty() && big.len() < 3000, "{}", big.len());
+        assert_eq!(out.notes.len(), 1, "{:?}", out.notes);
+        assert!(
+            out.notes[0].contains(&format!("{} of 3000 rows shown", big.len())),
+            "{:?}",
+            out.notes
+        );
+    }
+}
+
+#[test]
+fn large_stdout_is_cut_at_whole_lines_and_notes_survive() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let code = "for i in range(3000):\n    print('out line ' + str(i))\nsymbol_context(name='ghost')\n'done'";
+    for lean in [true, false] {
+        let out = execute_script(&cut_request(code, 2000, lean, temp.path()), &ghost_backend);
+        assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+        assert_eq!(out.value, Some(json!("done")));
+        assert!(
+            out.stdout.chars().count() <= 1000,
+            "{}",
+            out.stdout.chars().count()
+        );
+        let shown = out.stdout.lines().count();
+        assert!(shown > 0);
+        for (i, line) in out.stdout.lines().enumerate() {
+            assert_eq!(line, format!("out line {i}"));
+        }
+        assert!(out.stdout.ends_with('\n'));
+        assert_eq!(
+            out.notes,
+            vec![
+                "call 1 symbol_context: not_found: no symbol named ghost".to_owned(),
+                format!("stdout cut to fit 2000 chars: {shown} of 3000 lines shown."),
+            ]
+        );
+        if lean {
+            let text = out.lean_text.as_deref().expect("lean text");
+            assert!(text.starts_with("done\nstdout:\nout line 0\n"), "{text}");
+            assert!(text.ends_with(&format!(
+                "\n\nNote: call 1 symbol_context: not_found: no symbol named ghost\nNote: stdout cut to fit 2000 chars: {shown} of 3000 lines shown."
+            )), "{text}");
+        }
+    }
 }
 
 #[test]
