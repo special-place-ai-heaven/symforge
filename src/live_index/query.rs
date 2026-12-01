@@ -1915,6 +1915,7 @@ pub struct FindReferencesView {
     pub target_candidate_count: usize,
     pub target_candidates: Vec<ReferenceTargetCandidateView>,
     pub target_indexed_file_parse_coverage_complete: bool,
+    pub test_references_excluded: Option<usize>,
 }
 
 /// One entry in an implementations-mode `find_references` result.
@@ -1934,6 +1935,7 @@ pub struct ImplementationEntryView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImplementationsView {
     pub entries: Vec<ImplementationEntryView>,
+    pub test_implementations_excluded: Option<usize>,
 }
 
 /// A sibling symbol at the same depth within the same file.
@@ -3013,7 +3015,10 @@ impl LiveIndex {
                 .then(a.line.cmp(&b.line))
         });
 
-        ImplementationsView { entries }
+        ImplementationsView {
+            entries,
+            test_implementations_excluded: None,
+        }
     }
 
     pub fn capture_find_references_view_for_symbol(
@@ -3628,6 +3633,7 @@ impl LiveIndex {
             target_candidate_count,
             target_candidates: visible_target_candidates,
             target_indexed_file_parse_coverage_complete,
+            test_references_excluded: None,
         }
     }
 
@@ -3726,7 +3732,10 @@ impl LiveIndex {
         let implementations = if wants("implementations") {
             self.capture_implementations_view(name, None)
         } else {
-            ImplementationsView { entries: vec![] }
+            ImplementationsView {
+                entries: vec![],
+                test_implementations_excluded: None,
+            }
         };
 
         TraceSymbolView::Found(Box::new(TraceSymbolFoundView {

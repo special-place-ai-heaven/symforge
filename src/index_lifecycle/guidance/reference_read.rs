@@ -1,6 +1,6 @@
 //! Shared reference/dependent evidence, bounded rendering, and qualification.
 use super::reference_contract::FindReferencesInput;
-use crate::domain::ReferenceKind;
+use crate::domain::{ReferenceKind, ReferenceRecord};
 use crate::live_index::qualified_usages::QualifiedUsage;
 use crate::live_index::{
     FindDependentsView, FindReferencesView, ImplementationsView, LiveIndex,
@@ -55,9 +55,7 @@ pub fn find_references_result_view(
     limits: &OutputLimits,
 ) -> String {
     if view.total_refs == 0 {
-        let mut lines = vec![format!(
-            "No references found for \"{name}\". Either the name is misspelled (try search_symbols(query={name})), it has no callers (public API, entry point, or dead code), or you wanted implementors (try find_references with mode=implementations)."
-        )];
+        let mut lines = vec![no_references_line(view, name)];
         append_reference_target_candidates(&mut lines, view, true);
         return lines.join("\n");
     }
@@ -257,9 +255,7 @@ pub fn find_references_compact_view(
     limits: &OutputLimits,
 ) -> String {
     if view.total_refs == 0 {
-        let mut lines = vec![format!(
-            "No references found for \"{name}\". Either the name is misspelled (try search_symbols(query={name})), it has no callers (public API, entry point, or dead code), or you wanted implementors (try find_references with mode=implementations)."
-        )];
+        let mut lines = vec![no_references_line(view, name)];
         append_reference_target_candidates(&mut lines, view, false);
         return lines.join("\n");
     }
@@ -329,7 +325,7 @@ pub fn implementations_result_view(
     limits: &OutputLimits,
 ) -> String {
     if view.entries.is_empty() {
-        return format!("No implementations found for \"{name}\"");
+        return no_implementations_line(view, name);
     }
 
     let total = view.entries.len();
@@ -766,6 +762,91 @@ pub(crate) fn should_collect_qualified_usages(input: &FindReferencesInput) -> bo
             input.kind.as_deref(),
             None | Some("all") | Some("type_usage")
         )
+}
+
+pub(crate) fn drop_test_file_references<'a>(
+    index: &LiveIndex,
+    include_tests: Option<bool>,
+    refs: &mut Vec<(&'a str, &'a ReferenceRecord)>,
+    usages: &mut Vec<QualifiedUsage>,
+) -> Option<usize> {
+    if include_tests != Some(false) {
+        return None;
+    }
+    let mut dropped = HashSet::new();
+    refs.retain(|(path, reference)| {
+        let test = index.file_path_is_test(path);
+        if test {
+            dropped.insert(((*path).to_owned(), reference.byte_range));
+        }
+        !test
+    });
+    usages.retain(|usage| {
+        let test = index.file_path_is_test(&usage.file_path);
+        if test {
+            dropped.insert((usage.file_path.clone(), usage.byte_range));
+        }
+        !test
+    });
+    Some(dropped.len())
+}
+
+pub(crate) fn drop_test_file_implementations(
+    index: &LiveIndex,
+    include_tests: Option<bool>,
+    view: &mut ImplementationsView,
+) {
+    if include_tests == Some(false) {
+        let before = view.entries.len();
+        view.entries
+            .retain(|entry| !index.file_path_is_test(&entry.file_path));
+        view.test_implementations_excluded = Some(before - view.entries.len());
+    }
+}
+
+fn tests_excluded_clause(dropped: usize, noun: &str) -> String {
+    let plural = if dropped == 1 { "" } else { "s" };
+    format!(" outside test files (include_tests=false dropped {dropped} test-file {noun}{plural})")
+}
+
+pub(crate) fn no_implementations_line(view: &ImplementationsView, name: &str) -> String {
+    let scope = view
+        .test_implementations_excluded
+        .map(|dropped| tests_excluded_clause(dropped, "implementation"))
+        .unwrap_or_default();
+    format!("No implementations found for \"{name}\"{scope}")
+}
+
+fn no_references_line(view: &FindReferencesView, name: &str) -> String {
+    let causes = format!(
+        "Either the name is misspelled (try search_symbols(query={name})), it has no callers (public API, entry point, or dead code), or you wanted implementors (try find_references with mode=implementations)."
+    );
+    match view.test_references_excluded {
+        None => format!("No references found for \"{name}\". {causes}"),
+        Some(0) => format!(
+            "No references found for \"{name}\"{}. {causes}",
+            tests_excluded_clause(0, "reference")
+        ),
+        Some(dropped) => format!(
+            "No references found for \"{name}\"{}.",
+            tests_excluded_clause(dropped, "reference")
+        ),
+    }
+}
+
+pub(crate) fn text_search_fallback_note(
+    view: &FindReferencesView,
+    name: &str,
+    files: usize,
+) -> String {
+    let scope = if view.test_references_excluded.is_some() {
+        " outside test files"
+    } else {
+        ""
+    };
+    format!(
+        "\n\nNote: no indexed references found{scope}, but search_text found {files} file(s) containing \"{name}\". The index may miss qualified-path calls (e.g., module::{name}()). Use search_text(query=\"{name}\") for full coverage."
+    )
 }
 
 pub(crate) fn qualified_usage_hit_view(usage: &QualifiedUsage) -> ReferenceHitView {

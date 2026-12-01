@@ -1227,6 +1227,11 @@ use crate::index_lifecycle::guidance::reference_read::should_collect_qualified_u
 
 use crate::index_lifecycle::guidance::reference_read::merge_qualified_usages_into_view;
 
+use crate::index_lifecycle::guidance::reference_read::{
+    drop_test_file_implementations, drop_test_file_references, no_implementations_line,
+    text_search_fallback_note,
+};
+
 use crate::index_lifecycle::guidance::reference_read::implementations_parse_state_for_paths;
 
 use crate::index_lifecycle::guidance::reference_read::implementations_completeness_label;
@@ -7159,17 +7164,16 @@ impl SymForgeServer {
             if let Some(message) = loading_guard_text(&guard) {
                 return Err(message);
             }
-            let in_scope =
-                |path: &str| input.include_tests != Some(false) || !guard.file_path_is_test(path);
             let kind_filter = find_references_kind_filter(input.kind.as_deref());
-            let build = |mut refs: Vec<(&str, &crate::domain::ReferenceRecord)>| {
-                refs.retain(|(path, _)| in_scope(path));
-                guard.build_find_references_view(
-                    &refs,
+            let build = |refs: &[(&str, &crate::domain::ReferenceRecord)], excluded| {
+                let mut view = guard.build_find_references_view(
+                    refs,
                     limits.total_hits,
                     &input.name,
                     crate::live_index::query::REFERENCE_CONTEXT_LINES,
-                )
+                );
+                view.test_references_excluded = excluded;
+                view
             };
             if let Some(path) = input.path.as_deref() {
                 (
@@ -7181,20 +7185,23 @@ impl SymForgeServer {
                             input.symbol_line,
                             kind_filter,
                         )
-                        .map(build),
+                        .map(|mut refs| {
+                            let excluded = drop_test_file_references(
+                                &guard,
+                                input.include_tests,
+                                &mut refs,
+                                &mut Vec::new(),
+                            );
+                            build(&refs, excluded)
+                        }),
                     HashSet::new(),
                     Vec::new(),
                 )
             } else {
                 let mut refs = guard.find_references_for_name(&input.name, kind_filter, false);
-                refs.retain(|(path, _)| in_scope(path));
-                let indexed_ranges = refs
-                    .iter()
-                    .map(|(file_path, reference)| ((*file_path).to_string(), reference.byte_range))
-                    .collect();
-                let qualified_usages = if collect_qualified_usages {
+                let mut qualified_usages = if collect_qualified_usages {
                     let files = guard.files.iter().filter_map(|(path, file)| {
-                        (file.language == LanguageId::Rust && in_scope(path)).then_some(
+                        (file.language == LanguageId::Rust).then_some(
                             qualified_usages::QualifiedFileContent {
                                 file_path: path.as_str(),
                                 content: file.content.as_slice(),
@@ -7205,7 +7212,17 @@ impl SymForgeServer {
                 } else {
                     Vec::new()
                 };
-                (Ok(build(refs)), indexed_ranges, qualified_usages)
+                let excluded = drop_test_file_references(
+                    &guard,
+                    input.include_tests,
+                    &mut refs,
+                    &mut qualified_usages,
+                );
+                let indexed_ranges = refs
+                    .iter()
+                    .map(|(file_path, reference)| ((*file_path).to_string(), reference.byte_range))
+                    .collect();
+                (Ok(build(&refs, excluded)), indexed_ranges, qualified_usages)
             }
         };
         Ok(result.map(|mut view| {
@@ -7251,10 +7268,7 @@ impl SymForgeServer {
                 loading_guard!(guard);
                 let mut view =
                     guard.capture_implementations_view(&input.name, input.direction.as_deref());
-                if input.include_tests == Some(false) {
-                    view.entries
-                        .retain(|entry| !guard.file_path_is_test(&entry.file_path));
-                }
+                drop_test_file_implementations(&guard, input.include_tests, &mut view);
                 view
             };
             rows.extend(view.entries.iter().map(|entry| entry.file_path.clone()));
@@ -7279,7 +7293,7 @@ impl SymForgeServer {
             } else {
                 ReadOutcome::Found
             });
-            if view.entries.is_empty() {
+            if view.entries.is_empty() && view.test_implementations_excluded.unwrap_or(0) == 0 {
                 let guard = Arc::clone(&generation.live);
                 let is_concrete = guard.all_files().any(|(_, file)| {
                     file.symbols.iter().any(|s| {
@@ -7295,10 +7309,9 @@ impl SymForgeServer {
                 if is_concrete {
                     drop(guard);
                     return format!(
-                        "No implementations found for \"{}\" — it is a class/struct, not an \
-                         interface/trait.\nUse find_references with mode=\"references\" to find \
-                         callers and usages instead.",
-                        input.name
+                        "{} — it is a class/struct, not an interface/trait.\nUse find_references \
+                         with mode=\"references\" to find callers and usages instead.",
+                        no_implementations_line(&view, &input.name)
                     );
                 }
                 // Check if the symbol exists at all in the indexed project
@@ -7309,10 +7322,10 @@ impl SymForgeServer {
                 if !exists_in_project {
                     record_read_outcome(ReadOutcome::NotFound);
                     return format!(
-                        "No implementations found for \"{}\" — this symbol is not defined \
-                         in the indexed project (likely from an external dependency).\n\
-                         Use search_text to find usages of this symbol in your code instead.",
-                        input.name
+                        "{} — this symbol is not defined in the indexed project (likely from an \
+                         external dependency).\nUse search_text to find usages of this symbol in \
+                         your code instead.",
+                        no_implementations_line(&view, &input.name)
                     );
                 }
             }
@@ -7439,11 +7452,10 @@ impl SymForgeServer {
                     if let Ok(tr) = text_result
                         && !tr.files.is_empty()
                     {
-                        output.push_str(&format!(
-                            "\n\nNote: no indexed references found, but search_text found {} file(s) \
-                             containing \"{}\". The index may miss qualified-path calls (e.g., \
-                             module::{}()). Use search_text(query=\"{}\") for full coverage.",
-                            tr.files.len(), input.name, input.name, input.name
+                        output.push_str(&text_search_fallback_note(
+                            &view,
+                            &input.name,
+                            tr.files.len(),
                         ));
                     }
                 }

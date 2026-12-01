@@ -147,3 +147,135 @@ impl Pool for MockPool {}
     let filtered = run(implementations(Some(false))).await;
     assert!(!filtered.contains("MockPool"), "{filtered}");
 }
+
+#[tokio::test]
+async fn include_tests_false_names_the_exclusion_when_every_reference_is_in_test_files() {
+    let target = make_file(
+        "src/db.rs",
+        b"pub fn connect() {}
+pub trait Pool {}
+pub struct Widget;
+pub fn idle() {}
+pub struct Plain;
+",
+        vec![
+            make_symbol("connect", SymbolKind::Function, 1, 1),
+            make_symbol("Pool", SymbolKind::Trait, 2, 2),
+            make_symbol("Widget", SymbolKind::Struct, 3, 3),
+            make_symbol("idle", SymbolKind::Function, 4, 4),
+            make_symbol("Plain", SymbolKind::Struct, 5, 5),
+        ],
+    );
+    let test = make_file_with_refs(
+        "tests/db_test.rs",
+        b"use crate::db::connect;
+fn check() { connect(); }
+impl Pool for Widget {}
+",
+        vec![make_symbol("check", SymbolKind::Function, 2, 2)],
+        vec![
+            make_ref("db", Some("crate::db"), ReferenceKind::Import, 0, None),
+            make_ref(
+                "connect",
+                Some("crate::db::connect"),
+                ReferenceKind::Call,
+                1,
+                Some(0),
+            ),
+            make_ref("Pool", Some("Widget"), ReferenceKind::Implements, 2, None),
+        ],
+    );
+    let server = make_server(make_live_index_ready(vec![target, test]));
+    let run = |input: super::super::FindReferencesInput| server.find_references(Parameters(input));
+
+    for path in [None, Some("src/db.rs")] {
+        for compact in [None, Some(true)] {
+            let filtered = run(super::super::FindReferencesInput {
+                name: "connect".to_string(),
+                kind: Some("call".to_string()),
+                path: path.map(str::to_string),
+                compact,
+                include_tests: Some(false),
+                ..Default::default()
+            })
+            .await;
+            assert!(
+                filtered.contains(
+                    "No references found for \"connect\" outside test files (include_tests=false dropped 1 test-file reference)."
+                ),
+                "{path:?} {compact:?}: {filtered}"
+            );
+            assert!(
+                !filtered.contains("dead code"),
+                "{path:?} {compact:?}: {filtered}"
+            );
+        }
+    }
+
+    let unscoped = |include_tests| super::super::FindReferencesInput {
+        name: "connect".to_string(),
+        include_tests,
+        ..Default::default()
+    };
+    let default = run(unscoped(None)).await;
+    let default_total = default
+        .lines()
+        .find_map(|line| line.split_once(" references in ")?.0.parse::<usize>().ok())
+        .unwrap_or_else(|| panic!("default reference count: {default}"));
+    assert!(default_total >= 2, "{default}");
+    let filtered = run(unscoped(Some(false))).await;
+    assert!(
+        filtered.contains(&format!(
+            "No references found for \"connect\" outside test files (include_tests=false dropped {default_total} test-file references)."
+        )),
+        "{filtered}"
+    );
+    assert!(!filtered.contains("dead code"), "{filtered}");
+    assert!(
+        !filtered.contains("no indexed references found,"),
+        "{filtered}"
+    );
+
+    for name in ["Pool", "Widget"] {
+        let filtered = run(super::super::FindReferencesInput {
+            name: name.to_string(),
+            mode: Some("implementations".to_string()),
+            include_tests: Some(false),
+            ..Default::default()
+        })
+        .await;
+        assert!(
+            filtered.contains(&format!(
+                "No implementations found for \"{name}\" outside test files (include_tests=false dropped 1 test-file implementation)"
+            )),
+            "{name}: {filtered}"
+        );
+        assert!(!filtered.contains("class/struct"), "{name}: {filtered}");
+    }
+
+    let nothing_dropped = run(super::super::FindReferencesInput {
+        name: "idle".to_string(),
+        include_tests: Some(false),
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        nothing_dropped.contains(
+            "No references found for \"idle\" outside test files (include_tests=false dropped 0 test-file references). Either the name is misspelled"
+        ),
+        "{nothing_dropped}"
+    );
+    let plain = run(super::super::FindReferencesInput {
+        name: "Plain".to_string(),
+        mode: Some("implementations".to_string()),
+        include_tests: Some(false),
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        plain.contains(
+            "No implementations found for \"Plain\" outside test files (include_tests=false dropped 0 test-file implementations) — it is a class/struct"
+        ),
+        "{plain}"
+    );
+}

@@ -301,3 +301,76 @@ fn reference_search_include_tests_false_drops_test_file_rows_and_the_default_kee
     assert_eq!(implementors(None), vec!["Mock", "Real"]);
     assert_eq!(implementors(Some(false)), vec!["Real"]);
 }
+
+#[test]
+fn reference_search_include_tests_false_names_the_exclusion_when_every_reference_is_in_test_files()
+{
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("lib.rs"),
+        "pub trait Probe {}\npub struct Gadget;\npub fn only_tested() {}\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.path().join("tests")).unwrap();
+    fs::write(
+        root.path().join("tests/probe_test.rs"),
+        "impl Probe for Gadget {}\nfn check() { only_tested(); }\n",
+    )
+    .unwrap();
+    let runtime = ProcessIndexRuntime::acquire().unwrap();
+    let handle = open(&runtime, root.path());
+    let search = |request: ReferenceSearchRequest| {
+        let claim = handle
+            .query(
+                &QueryRequest::ReferenceSearch(request),
+                QueryLimits::default(),
+            )
+            .unwrap();
+        let QueryOutput::ReferenceSearch(result) = claim.value() else {
+            panic!("reference search")
+        };
+        result.clone()
+    };
+    let default = search(ReferenceSearchRequest {
+        name: "only_tested".into(),
+        ..Default::default()
+    });
+    assert_eq!(default.total_references, 1, "{}", default.rendered);
+    for compact in [None, Some(true)] {
+        let filtered = search(ReferenceSearchRequest {
+            name: "only_tested".into(),
+            compact,
+            include_tests: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(filtered.total_references, 0, "{}", filtered.rendered);
+        assert!(
+            filtered.rendered.contains(
+                "No references found for \"only_tested\" outside test files (include_tests=false dropped 1 test-file reference)."
+            ),
+            "{compact:?}: {}",
+            filtered.rendered
+        );
+        assert!(
+            !filtered.rendered.contains("dead code"),
+            "{compact:?}: {}",
+            filtered.rendered
+        );
+    }
+    for name in ["Probe", "Gadget"] {
+        let filtered = search(ReferenceSearchRequest {
+            name: name.into(),
+            mode: Some("implementations".into()),
+            include_tests: Some(false),
+            ..Default::default()
+        });
+        assert!(filtered.implementations.is_empty(), "{}", filtered.rendered);
+        assert!(
+            filtered.rendered.contains(&format!(
+                "No implementations found for \"{name}\" outside test files (include_tests=false dropped 1 test-file implementation)"
+            )),
+            "{name}: {}",
+            filtered.rendered
+        );
+    }
+}
