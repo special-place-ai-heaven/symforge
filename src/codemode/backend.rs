@@ -2631,6 +2631,36 @@ mod refusal_predicate_tests {
         );
     }
 
+    #[test]
+    fn snapshot_pair_pins_a_generation_only_once_it_is_ready() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("lib.rs"), "fn ready() {}\n").unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        let settled = std::mem::replace(
+            &mut shared.write().snapshot_verify_state,
+            SnapshotVerifyState::Pending,
+        );
+        let backend = LocalCodeBackend::new(
+            Arc::clone(&shared),
+            Some(repo.path().to_path_buf()),
+            "repo",
+            None,
+        );
+        let (loading, _) = backend.snapshot_pair();
+        assert_eq!(loading.live.index_state(), IndexState::Loading);
+        assert!(backend.pinned_snapshot.lock().is_none());
+
+        shared.write().snapshot_verify_state = settled;
+        let (ready, _) = backend.snapshot_pair();
+        assert_eq!(ready.live.index_state(), IndexState::Ready);
+        let pinned = backend
+            .pinned_snapshot
+            .lock()
+            .as_ref()
+            .map(|pair| Arc::clone(&pair.0));
+        assert!(pinned.is_some_and(|pinned| Arc::ptr_eq(&pinned, &ready)));
+    }
+
     fn every_refusal_reason_index(root: &Path) -> crate::live_index::SharedIndex {
         let key_marker = format!("// -----BEGIN {} KEY-----\n", "PRIVATE");
         let files = [

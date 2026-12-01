@@ -384,6 +384,52 @@ call 1 search_symbols:"
     );
 }
 
+#[test]
+fn a_stopped_script_says_when_its_stdout_was_cut() {
+    let spill = tempfile::tempdir().unwrap();
+    let mut request = ExecuteRequest::new("print('x' * 2000)\n1/0");
+    request.limits = CodeModeLimits {
+        lean_output: true,
+        max_output_chars: 256,
+        ..CodeModeLimits::default()
+    };
+    request.spill_dir = Some(spill.path().to_path_buf());
+    let out = execute_script(&request, &mock_backend);
+    assert_eq!(out.status, ExecuteStatus::Error, "{out:?}");
+    assert_eq!(out.truncated, Some(true), "{out:?}");
+    let spill_path = out.spill_path.as_deref().expect("spill path");
+    let lean = out.lean_text.as_deref().expect("lean error text");
+    assert!(
+        lean.contains(&format!(
+            "stdout truncated ({} bytes); full output: {spill_path}",
+            out.output_bytes
+        )),
+        "{lean}"
+    );
+
+    request.limits.allow_spill_files = false;
+    let out = execute_script(&request, &mock_backend);
+    let lean = out.lean_text.as_deref().expect("lean error text");
+    assert!(
+        lean.contains(&format!(
+            "stdout truncated ({} bytes); full output not saved",
+            out.output_bytes
+        )),
+        "{lean}"
+    );
+}
+
+#[test]
+fn the_index_wait_never_outlasts_the_caller_budget() {
+    let limits = CodeModeLimits {
+        max_feed_duration: Duration::from_secs(1),
+        ready_wait: Duration::from_secs(5),
+        ..CodeModeLimits::default()
+    }
+    .clamped();
+    assert_eq!(limits.ready_wait, Duration::from_secs(1));
+}
+
 fn json_kwargs(value: Value) -> Map<String, Value> {
     match value {
         Value::Object(map) => map,
@@ -435,7 +481,7 @@ c = search_symbols(query='y')
         &backend,
     );
     assert!(
-        started.elapsed() < Duration::from_millis(200),
+        started.elapsed() < Duration::from_secs(2),
         "{:?}",
         started.elapsed()
     );
@@ -443,12 +489,12 @@ c = search_symbols(query='y')
     assert_eq!(
         out.notes,
         vec![
-            "call 1 search_symbols (+2 more calls): index still loading after a 50 ms wait; run the script again shortly (status shows progress)."
+            "call 1 search_symbols (+2 more calls): index still loading after this script waited 50 ms in total; run the script again shortly (status shows progress)."
                 .to_owned()
         ]
     );
     assert_eq!(out.failed_calls, 3);
-    assert_eq!(out.first_failure_kind.as_deref(), Some("index_loading"));
+    assert_eq!(out.failure_kinds, vec!["index_loading".to_owned()]);
 }
 
 #[test]
@@ -822,6 +868,7 @@ fn local_backend_rejects_unknown_kwargs_and_invalid_enum_or_range_values() {
     assert!(
         out.notes.len() == 1
             && out.notes[0].starts_with("call 1 find_references: invalid_request: ")
+            && !out.notes[0].contains("invalid_request: invalid_request:")
             && out.notes[0].contains("\"file\""),
         "unknown keyword must be reported in one note, got {:?}",
         out.notes

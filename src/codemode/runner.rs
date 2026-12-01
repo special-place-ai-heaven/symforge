@@ -89,7 +89,7 @@ struct Trail {
     kept_bytes: usize,
     skipped: Vec<CodeReadOp>,
     failed_calls: usize,
-    first_failure_kind: Option<String>,
+    failure_kinds: Vec<String>,
     ready_wait: Duration,
     ready_left: Duration,
 }
@@ -102,7 +102,7 @@ impl Trail {
             kept_bytes: 0,
             skipped: Vec::new(),
             failed_calls: 0,
-            first_failure_kind: None,
+            failure_kinds: Vec::new(),
             ready_wait,
             ready_left: ready_wait,
         }
@@ -146,18 +146,20 @@ impl Trail {
         budget: usize,
     ) -> Value {
         self.failed_calls += 1;
-        self.first_failure_kind
-            .get_or_insert_with(|| kind.to_owned());
+        if !self.failure_kinds.iter().any(|seen| seen == kind) {
+            self.failure_kinds.push(kind.to_owned());
+        }
         let text = match kind {
             INDEX_LOADING if self.ready_wait.is_zero() => {
                 "index still loading; run the script again shortly (status shows progress)."
                     .to_owned()
             }
             INDEX_LOADING => format!(
-                "index still loading after a {} wait; run the script again shortly (status shows progress).",
-                describe_wait(self.ready_wait)
+                "index still loading after this script waited {} in total; run the script again shortly (status shows progress).",
+                describe_wait(self.ready_wait - self.ready_left)
             ),
-            "index_degraded" => format!("{kind}: {message}; status shows details."),
+            "index_degraded" => format!("{message}; status shows details."),
+            _ if message.starts_with(&format!("{kind}:")) => message.to_owned(),
             _ => format!("{kind}: {message}"),
         };
         self.note(call, op, text);
@@ -193,7 +195,7 @@ impl Trail {
         }
         outcome.notes = lines.into_iter().map(cap_note).collect();
         outcome.failed_calls = self.failed_calls;
-        outcome.first_failure_kind = self.first_failure_kind;
+        outcome.failure_kinds = self.failure_kinds;
         if outcome.status == ExecuteStatus::Error {
             if limits.lean_output {
                 outcome.lean_text = Some(stopped_lean_text(outcome, &self.kept));
@@ -326,6 +328,16 @@ fn stopped_lean_text(outcome: &ExecuteOutcome, kept: &[(String, Value)]) -> Stri
     if !outcome.stdout.is_empty() {
         text.push_str("\nstdout:\n");
         text.push_str(&outcome.stdout);
+    }
+    if outcome.truncated == Some(true) {
+        let saved = match &outcome.spill_path {
+            Some(path) => format!(": {path}"),
+            None => " not saved".to_owned(),
+        };
+        text.push_str(&format!(
+            "\nstdout truncated ({} bytes); full output{saved}",
+            outcome.output_bytes
+        ));
     }
     push_note_lines(&mut text, &outcome.notes);
     text
@@ -949,7 +961,7 @@ fn finalize_error_with_stdout(
         notes: Vec::new(),
         partial: None,
         failed_calls: 0,
-        first_failure_kind: None,
+        failure_kinds: Vec::new(),
         lean_text: None,
     }
 }
@@ -994,7 +1006,7 @@ fn finalize_ok_outcome(
             notes: Vec::new(),
             partial: None,
             failed_calls: 0,
-            first_failure_kind: None,
+            failure_kinds: Vec::new(),
             lean_text,
         };
     }
@@ -1059,7 +1071,7 @@ fn finalize_ok_outcome(
         notes: Vec::new(),
         partial: None,
         failed_calls: 0,
-        first_failure_kind: None,
+        failure_kinds: Vec::new(),
         lean_text: None,
     }
 }

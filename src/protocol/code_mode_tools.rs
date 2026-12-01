@@ -330,17 +330,34 @@ fn withheld_files_meaning() -> String {
     meaning
 }
 
+fn failure_class(kind: &str) -> OutcomeClass {
+    match kind {
+        "not_found" => OutcomeClass::NotFound,
+        "ambiguous_symbol" => OutcomeClass::Ambiguous,
+        "invalid_request" | "invalid_path" | "policy_withheld" => OutcomeClass::InvalidRequest,
+        _ => OutcomeClass::InternalFailure,
+    }
+}
+
+fn failure_rank(class: OutcomeClass) -> u8 {
+    match class {
+        OutcomeClass::InternalFailure => 3,
+        OutcomeClass::InvalidRequest => 2,
+        OutcomeClass::Ambiguous => 1,
+        _ => 0,
+    }
+}
+
 fn render_execute_call_result(
     mut outcome: crate::codemode::ExecuteOutcome,
 ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
     let class = match outcome.status {
-        ExecuteStatus::Ok if outcome.calls > 0 && outcome.failed_calls >= outcome.calls => {
-            if outcome.first_failure_kind.as_deref() == Some("not_found") {
-                OutcomeClass::NotFound
-            } else {
-                OutcomeClass::EmptyResult
-            }
-        }
+        ExecuteStatus::Ok if outcome.calls > 0 && outcome.failed_calls >= outcome.calls => outcome
+            .failure_kinds
+            .iter()
+            .map(|kind| failure_class(kind))
+            .max_by_key(|class| failure_rank(*class))
+            .unwrap_or(OutcomeClass::InternalFailure),
         ExecuteStatus::Ok => OutcomeClass::Found,
         ExecuteStatus::Error => {
             let msg = outcome
@@ -399,7 +416,7 @@ mod tests {
     fn outcome_with_failures(
         calls: usize,
         failed: usize,
-        kind: &str,
+        kinds: &[&str],
     ) -> crate::codemode::ExecuteOutcome {
         crate::codemode::ExecuteOutcome {
             status: ExecuteStatus::Ok,
@@ -413,10 +430,10 @@ mod tests {
             spill_path: None,
             total_bytes: None,
             error: None,
-            notes: vec![format!("call 1 search_symbols: {kind}: x")],
+            notes: vec![format!("call 1 search_symbols: {}: x", kinds[0])],
             partial: None,
             failed_calls: failed,
-            first_failure_kind: Some(kind.to_owned()),
+            failure_kinds: kinds.iter().map(|kind| (*kind).to_owned()).collect(),
             lean_text: Some("[]".to_owned()),
         }
     }
@@ -428,18 +445,34 @@ mod tests {
     }
 
     #[test]
-    fn index_not_ready_is_not_an_internal_failure() {
-        let result =
-            render_execute_call_result(outcome_with_failures(2, 2, "index_loading")).unwrap();
-        assert_eq!(class_of(&result), "empty_result");
-        assert_ne!(result.is_error, Some(true));
+    fn a_script_whose_calls_never_ran_is_not_an_empty_answer() {
+        for (kinds, expected) in [
+            (&["index_loading"][..], "internal_failure"),
+            (&["index_empty"][..], "internal_failure"),
+            (&["index_degraded"][..], "internal_failure"),
+            (&["invalid_request"][..], "invalid_request"),
+            (&["policy_withheld"][..], "invalid_request"),
+            (&["ambiguous_symbol"][..], "ambiguous"),
+            (&["not_found", "index_loading"][..], "internal_failure"),
+            (&["not_found", "invalid_request"][..], "invalid_request"),
+        ] {
+            let result = render_execute_call_result(outcome_with_failures(2, 2, kinds)).unwrap();
+            assert_eq!(class_of(&result), expected, "{kinds:?}");
+            assert_eq!(
+                result.content[0].as_text().expect("text").text,
+                "[]",
+                "{kinds:?}"
+            );
+        }
     }
 
     #[test]
     fn a_partly_failed_script_is_found_and_an_all_not_found_one_is_not_found() {
-        let result = render_execute_call_result(outcome_with_failures(2, 1, "not_found")).unwrap();
+        let result =
+            render_execute_call_result(outcome_with_failures(2, 1, &["not_found"])).unwrap();
         assert_eq!(class_of(&result), "found");
-        let result = render_execute_call_result(outcome_with_failures(2, 2, "not_found")).unwrap();
+        let result =
+            render_execute_call_result(outcome_with_failures(2, 2, &["not_found"])).unwrap();
         assert_eq!(class_of(&result), "not_found");
     }
 }

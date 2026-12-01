@@ -83,10 +83,11 @@ impl CodeModeLimits {
     /// Clamps caller-supplied overrides to hard ceilings and non-zero floors.
     #[must_use]
     pub fn clamped(self) -> Self {
+        let max_feed_duration = self
+            .max_feed_duration
+            .clamp(Duration::from_millis(1), MAX_FEED_DURATION_CEILING);
         Self {
-            max_feed_duration: self
-                .max_feed_duration
-                .clamp(Duration::from_millis(1), MAX_FEED_DURATION_CEILING),
+            max_feed_duration,
             max_memory_bytes: self
                 .max_memory_bytes
                 .clamp(64 * 1024, MAX_MEMORY_BYTES_CEILING),
@@ -97,7 +98,10 @@ impl CodeModeLimits {
             max_output_chars: self.max_output_chars.clamp(256, MAX_OUTPUT_CHARS_CEILING),
             allow_spill_files: self.allow_spill_files,
             lean_output: self.lean_output,
-            ready_wait: self.ready_wait.min(READY_WAIT_CEILING),
+            ready_wait: self
+                .ready_wait
+                .min(READY_WAIT_CEILING)
+                .min(max_feed_duration),
         }
     }
 }
@@ -178,7 +182,7 @@ pub struct ExecuteOutcome {
     #[serde(skip)]
     pub failed_calls: usize,
     #[serde(skip)]
-    pub first_failure_kind: Option<String>,
+    pub failure_kinds: Vec<String>,
     #[serde(skip)]
     pub lean_text: Option<String>,
 }
