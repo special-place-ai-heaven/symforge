@@ -53,8 +53,16 @@ back, as `budget_ms` on every `/impact` request (`with_impact_budget` in
 waits more than 10 s.
 
 The daemon (`impact_hook_text` in `src/sidecar/handlers.rs`) reads the file
-once and compares its hash with the published copy. It takes no impact lock
-and publishes nothing itself on this path:
+once, on a blocking thread, and compares its hash with the published copy. It
+takes no impact lock and publishes nothing itself on this path. A file over
+the 100 MB per-file ceiling, or a file the index keeps as metadata only at the
+same size, is not read at all; the answer comes from its size and the
+admission tier (`observe_disk` in
+`src/index_lifecycle/guidance/file_impact.rs`).
+
+In the daemon, `/impact` runs under its own request governor, not the one MCP
+tool calls share, so hook requests waiting for a publication never hold a
+permit an MCP tool call needs.
 
 - The bytes are already published: it diffs the copy the publication kept
   from before the edit against the published copy and answers at once. A bad
@@ -74,7 +82,16 @@ and publishes nothing itself on this path:
   once. Other sessions on the same checkout never see it.
 - One answer claims a note before rendering it, so two hook answers running at
   the same time cannot both carry it. A note whose bytes are not published yet
-  goes back on the list unless a newer edit to that file replaced it.
+  goes back on the list unless a newer edit to that file replaced it or an
+  `/impact` answer for that same file went out meanwhile. Answers for other
+  files do not affect it.
+- A note is dropped, not shown, when the copy from before the edit is gone by
+  the time its bytes are published (another `analyze_file_impact` call or
+  another session's hook took it, or a reset cleared it). Without that copy the
+  change cannot be shown, and the note must not claim the file is unchanged.
+- Health shows how many post-edit answers were pending
+  (`Post-edit impact: routed N, pending M (no impact shown yet)`); those rows
+  are part of the routed count.
 - A note leaves the list when an answer carries it, not when the hook reads
   that answer. If that answer reaches the hook after its deadline, the hook
   drops it and the note is lost; nothing retries it. A degraded index still
