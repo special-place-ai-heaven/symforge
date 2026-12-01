@@ -1879,7 +1879,7 @@ fn snapshot_quarantine_dir(state_dir: &ProjectStateDir) -> PathBuf {
         .join("index-snapshots")
 }
 
-fn quarantined_snapshot_stem(file_name: &str) -> Option<(u64, u32, &str)> {
+fn quarantined_snapshot_stem(file_name: &str) -> Option<(u64, u32, &str, &str)> {
     let stem = file_name
         .strip_suffix(".bin")
         .or_else(|| file_name.strip_suffix(".json"))?;
@@ -1893,42 +1893,51 @@ fn quarantined_snapshot_stem(file_name: &str) -> Option<(u64, u32, &str)> {
     parts
         .next()
         .filter(|part| part.len() == 16 && part.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
-    parts.next().filter(|reason| {
+    let reason = parts.next().filter(|reason| {
         !reason.is_empty()
             && reason
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
     })?;
-    Some((seconds.parse().ok()?, nanos.parse().ok()?, stem))
+    Some((seconds.parse().ok()?, nanos.parse().ok()?, stem, reason))
 }
+
+type QuarantinedPairs = BTreeMap<(u64, u32, String), Vec<PathBuf>>;
 
 fn prune_quarantined_snapshots(dir: &Path, just_preserved: Option<&str>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut older: BTreeMap<(u64, u32, String), Vec<PathBuf>> = BTreeMap::new();
+    let mut by_reason: HashMap<String, (bool, QuarantinedPairs)> = HashMap::new();
     for path in entries.flatten().map(|entry| entry.path()) {
-        let Some((seconds, nanos, stem)) = path
+        let Some((seconds, nanos, stem, reason)) = path
             .file_name()
             .and_then(|name| name.to_str())
             .and_then(quarantined_snapshot_stem)
         else {
             continue;
         };
+        let (holds_preserved, older) = by_reason.entry(reason.to_owned()).or_default();
         if Some(stem) == just_preserved {
+            *holds_preserved = true;
             continue;
         }
-        let key = (seconds, nanos, stem.to_owned());
-        older.entry(key).or_default().push(path);
+        older
+            .entry((seconds, nanos, stem.to_owned()))
+            .or_default()
+            .push(path);
     }
-    let kept = KEPT_QUARANTINED_SNAPSHOTS - usize::from(just_preserved.is_some());
-    let excess = older.len().saturating_sub(kept);
-    for path in older.into_values().take(excess).flatten() {
-        if let Err(error) = std::fs::remove_file(&path) {
-            warn!(
-                path = %path.display(),
-                "failed to remove an older quarantined index snapshot: {error}"
-            );
+    for (holds_preserved, older) in by_reason.into_values() {
+        let kept = KEPT_QUARANTINED_SNAPSHOTS - usize::from(holds_preserved);
+        let excess = older.len().saturating_sub(kept);
+        for path in older.into_values().take(excess).flatten() {
+            match std::fs::remove_file(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => warn!(
+                    path = %path.display(),
+                    "failed to remove an older quarantined index snapshot: {error}"
+                ),
+                _ => {}
+            }
         }
     }
 }
@@ -11489,7 +11498,7 @@ mod tests {
     }
 
     #[test]
-    fn quarantining_a_snapshot_keeps_only_the_two_newest_pairs() {
+    fn quarantining_a_snapshot_keeps_only_the_two_newest_pairs_of_each_reason() {
         let tmp = TempDir::new().expect("create project");
         let dir = plant_quarantined_snapshot_pairs(tmp.path(), 5);
         std::fs::write(dir.join("notes.bin"), b"operator note").unwrap();
@@ -11522,11 +11531,12 @@ mod tests {
         assert_eq!(
             quarantined_snapshot_stems(&dir),
             vec![
+                "1003-000000007-0000000000000003-version-mismatch".to_string(),
                 "1004-000000007-0000000000000004-version-mismatch".to_string(),
                 newest,
                 "notes".to_string(),
             ],
-            "only the two newest quarantined pairs remain and unrelated files are untouched"
+            "only the two newest quarantined pairs of each reason remain and unrelated files are untouched"
         );
         assert!(preserved.exists());
         assert!(preserved.with_extension("json").exists());
@@ -11550,6 +11560,49 @@ mod tests {
                 "1003-000000007-0000000000000003-version-mismatch".to_string(),
                 "1004-000000007-0000000000000004-version-mismatch".to_string(),
             ]
+        );
+    }
+
+    fn quarantine_snapshot_bytes(root: &Path, bytes: &[u8], reason: &str) -> PathBuf {
+        let active = root.join(".symforge").join(INDEX_FILENAME);
+        std::fs::create_dir_all(active.parent().unwrap()).unwrap();
+        std::fs::write(&active, bytes).unwrap();
+        quarantine_bad_snapshot(root, &active, bytes, reason, "test detail".to_string())
+            .expect("quarantine bad snapshot")
+    }
+
+    #[test]
+    fn three_real_quarantines_of_one_reason_leave_the_two_newest() {
+        let tmp = TempDir::new().expect("create project");
+        let oldest = quarantine_snapshot_bytes(tmp.path(), b"corrupt 0", "deserialize-error");
+        let middle = quarantine_snapshot_bytes(tmp.path(), b"corrupt 1", "deserialize-error");
+        let newest = quarantine_snapshot_bytes(tmp.path(), b"corrupt 2", "deserialize-error");
+
+        assert!(!oldest.exists() && !oldest.with_extension("json").exists());
+        assert!(middle.exists() && newest.exists());
+        assert_eq!(
+            quarantined_snapshot_stems(newest.parent().unwrap()).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_foreign_snapshot_stays_quarantined_through_later_quarantines_of_another_reason() {
+        let tmp = TempDir::new().expect("create project");
+        let foreign = quarantine_snapshot_bytes(tmp.path(), b"foreign", "project-id-mismatch");
+        for n in 0..3 {
+            quarantine_snapshot_bytes(
+                tmp.path(),
+                format!("corrupt {n}").as_bytes(),
+                "deserialize-error",
+            );
+        }
+
+        assert!(foreign.exists() && foreign.with_extension("json").exists());
+        assert_eq!(
+            quarantined_snapshot_stems(foreign.parent().unwrap()).len(),
+            3,
+            "the foreign pair and the two newest of the other reason remain"
         );
     }
 

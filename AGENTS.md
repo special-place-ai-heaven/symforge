@@ -133,7 +133,7 @@ Current v8.14.0 recovery contract:
   snapshot verification state, and mismatch summaries.
 - Bad or version-incompatible snapshots are preserved under
   `.symforge/quarantine/index-snapshots/` with metadata instead of being served
-  silently; only the two newest are kept.
+  silently; only the two newest of each reason are kept.
 - Use `index_folder` reset when the active index must be rebuilt from source
   after health, verification, or quarantine evidence shows a snapshot is not a
   valid recovery source.
