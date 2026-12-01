@@ -2504,9 +2504,9 @@ pub struct SharedIndexHandle {
     freshness_status: ArcSwap<FreshnessStatus>,
     /// Serializes writers — only one mutation in flight at a time.
     write_mutex: Mutex<()>,
-    /// Serializes impact analyses that share this index. Watcher publications
-    /// remain concurrent, but two hook/tool requests cannot regress the
-    /// sidecar's per-file baseline cache out of order.
+    /// Serializes the MCP `analyze_file_impact` path. Watcher publications and
+    /// hook impact answers do not take it: a hook answer stores the symbols of
+    /// the published content it checked, after that publication.
     impact_mutex: tokio::sync::Mutex<()>,
     publications: tokio::sync::watch::Sender<u64>,
     published_state: ArcSwap<PublishedIndexState>,
@@ -3436,8 +3436,8 @@ impl SharedIndexHandle {
         if !held {
             return false;
         }
-        let degraded_required =
-            manifest_requires_degraded_coverage(live, &self.settled_unreadable_paths());
+        let degraded_required = discovery::observation_degrades_coverage(&current)
+            || manifest_requires_degraded_coverage(live, &self.settled_unreadable_paths());
         degraded_required == (current.coverage == crate::domain::CoverageStatus::Degraded)
     }
 
@@ -6611,21 +6611,29 @@ fn scouted_entry_path(entry: &crate::domain::ScoutedEntry) -> &str {
 /// degraded (SF-ADOPT-01). ponytail: fixed constant; the owner left N open.
 pub(crate) const UNREADABLE_SETTLE_SWEEPS: u32 = 3;
 
-/// `settled` holds `Unreadable` paths that survived
-/// [`UNREADABLE_SETTLE_SWEEPS`] consecutive sweeps: they no longer degrade
-/// coverage. Their freshness reason (`ObservationFailed`) is kept, so the
-/// index still says it is not fully observed.
 fn same_scouted_file(
     held: &crate::domain::ScoutedEntry,
     seen: &crate::domain::ScoutedEntry,
 ) -> bool {
-    held.path == seen.path
-        && held.stamp == seen.stamp
-        && held.language == seen.language
-        && held.classification == seen.classification
-        && held.decision == seen.decision
+    let crate::domain::ScoutedEntry {
+        path,
+        absolute_path: _,
+        stamp,
+        language,
+        classification,
+        decision,
+    } = held;
+    *path == seen.path
+        && *stamp == seen.stamp
+        && *language == seen.language
+        && *classification == seen.classification
+        && *decision == seen.decision
 }
 
+/// `settled` holds `Unreadable` paths that survived
+/// [`UNREADABLE_SETTLE_SWEEPS`] consecutive sweeps: they no longer degrade
+/// coverage. Their freshness reason (`ObservationFailed`) is kept, so the
+/// index still says it is not fully observed.
 fn manifest_requires_degraded_coverage(
     live: &LiveIndex,
     settled: &HashSet<crate::domain::CatalogPath>,
@@ -10969,6 +10977,65 @@ mod tests {
                 .iter()
                 .any(|symbol| symbol.name == "second"),
             "the baseline is the tree the refresh replaced"
+        );
+    }
+
+    #[test]
+    fn a_scouted_file_is_the_same_whatever_spelling_its_absolute_path_has() {
+        let project = TempDir::new().unwrap();
+        write_file(
+            project.path(),
+            "src/a.rs",
+            "fn a() {}
+",
+        );
+        let shared = LiveIndex::load(project.path()).unwrap();
+        let held = shared
+            .scout_plan()
+            .expect("cold scout plan")
+            .entries
+            .iter()
+            .find(|entry| entry.path.normalized_utf8.as_deref() == Some("src/a.rs"))
+            .expect("scout entry")
+            .clone();
+        let mut seen = held.clone();
+        seen.absolute_path = Some(PathBuf::from("another/spelling/of/src/a.rs"));
+        assert!(same_scouted_file(&held, &seen));
+        seen.stamp.size += 1;
+        assert!(!same_scouted_file(&held, &seen));
+    }
+
+    #[test]
+    fn an_untouched_entry_is_held_while_a_scout_issue_degrades_coverage() {
+        let project = TempDir::new().unwrap();
+        write_file(
+            project.path(),
+            "src/a.rs",
+            "fn a() {}
+",
+        );
+        let shared = LiveIndex::load(project.path()).unwrap();
+        let mut plan = (*shared.scout_plan().expect("cold scout plan")).clone();
+        let entry = plan
+            .entries
+            .iter()
+            .find(|entry| entry.path.normalized_utf8.as_deref() == Some("src/a.rs"))
+            .expect("scout entry")
+            .clone();
+        plan.issues.push(crate::domain::ScoutIssue {
+            path_id: None,
+            safe_path: Some("src/locked".to_string()),
+            kind: crate::domain::ScoutIssueKind::DirectoryEntryUnreadable {
+                kind: crate::domain::AccessErrorKind::PermissionDenied,
+            },
+            safe_message: "unreadable directory".to_string(),
+        });
+        plan.coverage = crate::domain::CoverageStatus::Degraded;
+        shared.scout_plan.store(Some(Arc::new(plan)));
+
+        assert!(
+            shared.scout_plan_holds_entry_locked(&entry, &shared.live.load_full()),
+            "a plan issue already degrades coverage; an untouched file must take the fast path"
         );
     }
 
