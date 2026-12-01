@@ -50,7 +50,7 @@ afd6b2491b83645a0efbf5b6df1ce5898b9ec6450cc2bd17aaed56bc251660db  cli/update.rs
 
 b1e321379d58926c913c5610418751433457254f2a8cad561d9996df77f62767  codemode/backend.rs
 
-172ac8ceeecb1560ca7ae4a7d6220d1bbd70d5742ad0c580788d6ef526fc7b60  codemode/catalog.rs
+d418695a57841493522c4b584c0ad8b35dd0a64ff57a0109b32a4212432012f2  codemode/catalog.rs
 
 4deca75e1d4fb5e32b1fabd05056048e17b5e163fb56cbe61cf77858e3dd5d0e  codemode/lean.rs
 
@@ -518,7 +518,7 @@ b3a33c9e3fe095810aaa6ffb6ba477dbe68811593ae687c28219078d1e2de0ff  protocol/ccr.r
 
 0f188f34cfe1bd81085893403ba646b994c1e29e5c3c514b737a33bd7c8aa3b2  protocol/claim_provenance.rs
 
-62c995486c80e7ed24fcb96f9edddc3a19e68371090dcfc6a70e273b949f3710  protocol/code_mode_tools.rs
+e210bf64c1855aad4fdf0d3ca9100c91df1faf7fbde9941edc9bc056ae363194  protocol/code_mode_tools.rs
 
 c0e9d9801b08df63b39366eb24fb8d0c69ee329f796c7a8c2c468b088b8785cd  protocol/conventions.rs
 
@@ -582,7 +582,7 @@ bcc519ab243cc36c18e16e870fa4ceb62b1528d07744770ed8718a3436b0abfc  protocol/surfa
 
 71b2e138709a6c5b2c07f9990335eea66d9dd68885f61c6daa998a44b5af4b1c  protocol/tool_contract.rs
 
-de8998777dfbda1f7d8a7f435cfbe591e5fe95a16f3c12c60f870234f6cdbffc  protocol/tools.rs
+424c576a37332f6c02af8aa26910079597b388faaf238fc66f9d94812f0e5b7e  protocol/tools.rs
 
 0eb7dcca3abac8755b17029b1c5330405770e49b5535c7e5bba1947cd277b853  protocol/tools/tests/find_references.rs
 

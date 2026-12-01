@@ -19572,6 +19572,10 @@ mod tests {
             "artifact receipt must disclose its exact Git visibility: {result}"
         );
         assert!(
+            result.contains("Withheld files: 0"),
+            "the tool response must carry the withheld count from receipt_line: {result}"
+        );
+        assert!(
             temp.path()
                 .join(".symforge")
                 .join(crate::live_index::persist::ARTIFACT_FILENAME)

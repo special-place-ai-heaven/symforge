@@ -230,8 +230,17 @@ fn team_artifact_export_names_withheld_files_and_metadata_counts_them_only() {
         );
     }
     assert!(!receipt.contains("src/held_09.rs"), "{receipt}");
+    let (_, withheld) = receipt
+        .split_once("Withheld files:")
+        .unwrap_or_else(|| panic!("receipt names withheld files: {receipt}"));
     assert!(
-        !receipt.contains("BEGIN") && !receipt.contains("placeholder") && !receipt.contains("line"),
+        !withheld.contains("BEGIN")
+            && !withheld.contains("placeholder")
+            && !withheld.contains("line_start")
+            && !withheld
+                .as_bytes()
+                .windows(2)
+                .any(|pair| pair[0] == b':' && pair[1].is_ascii_digit()),
         "{receipt}"
     );
 

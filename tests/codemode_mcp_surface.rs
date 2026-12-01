@@ -327,15 +327,32 @@ async fn daemon_proxied_code_execute_fills_the_listing_with_files_not_yet_named(
     .await
     .expect("code_execute over daemon");
     let text = first_text_block(&res).to_owned();
+    let status_res = server
+        .dispatch_tool_result_for_tests("status", json!({}))
+        .await
+        .expect("status after code_execute");
+    let status_text = first_text_block(&status_res).to_owned();
     let _ = session.close().await;
     let _ = daemon.shutdown_tx.send(());
     assert_ne!(res.is_error, Some(true), "{text}");
+    assert!(
+        !status_text.contains("daemon_degraded_local_fallback"),
+        "the daemon must answer, not the local fallback: {status_text}"
+    );
+    let evidence = res
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.0.get("symforge/project_evidence"))
+        .unwrap_or_else(|| panic!("daemon project evidence attached: {text}"));
+    assert!(
+        evidence
+            .get("project_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id.starts_with("project-v1-")),
+        "expected a daemon project_id receipt: {evidence}"
+    );
     let (_, tail) = text
-        .split_once(
-            "
-
-Host-call completeness: ",
-        )
+        .split_once("\n\nHost-call completeness: ")
         .unwrap_or_else(|| panic!("missing completeness suffix: {text}"));
     let tail: Value = serde_json::from_str(tail).expect("notices json");
     let refs = &tail["notices"][1];
