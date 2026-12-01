@@ -367,12 +367,29 @@ fn pre_update_baseline(pre: PreUpdateSnapshot) -> (Vec<SymbolSnapshot>, Option<V
 
 pub(crate) enum DiskObservation {
     Content { hash: String, byte_len: u64 },
+    Unread { byte_len: u64 },
     Missing,
     Unreadable,
 }
 
-pub(crate) fn observe_disk(abs_path: &Path) -> DiskObservation {
-    match std::fs::read(abs_path) {
+pub(crate) fn observe_disk(shared: &SharedIndex, root: &Path, path: &str) -> DiskObservation {
+    let abs_path = root.join(path);
+    let byte_len = match std::fs::metadata(&abs_path) {
+        Ok(metadata) => metadata.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return DiskObservation::Missing;
+        }
+        Err(_) => return DiskObservation::Unreadable,
+    };
+    if byte_len > crate::domain::index::HARD_SKIP_BYTES {
+        return DiskObservation::Unread { byte_len };
+    }
+    let published = shared.published_generation();
+    if !published.live.files.contains_key(path) && skipped_at_size(&published.live, path, byte_len)
+    {
+        return DiskObservation::Unread { byte_len };
+    }
+    match std::fs::read(&abs_path) {
         Ok(bytes) => DiskObservation::Content {
             hash: crate::hash::digest_hex(&bytes),
             byte_len: bytes.len() as u64,
@@ -405,7 +422,8 @@ pub(crate) fn impact_from_publication(
     }
     let published = shared.published_generation();
     let (hash, byte_len) = match disk {
-        DiskObservation::Content { hash, byte_len } => (hash.as_str(), *byte_len),
+        DiskObservation::Content { hash, byte_len } => (Some(hash.as_str()), *byte_len),
+        DiskObservation::Unread { byte_len } => (None, *byte_len),
         DiskObservation::Missing if new_file => return Err(ImpactFailure::NotFound),
         DiskObservation::Missing => {
             let previous = published
@@ -434,12 +452,13 @@ Status: temporarily unreadable — last-valid state retained"
             }));
         }
     };
-    if published
-        .live
-        .files
-        .get(path)
-        .is_none_or(|file| file.content_hash != hash)
-    {
+    let Some(hash) = hash.filter(|hash| {
+        published
+            .live
+            .files
+            .get(path)
+            .is_some_and(|file| file.content_hash == *hash)
+    }) else {
         return Ok(
             match settled_skip_text(shared, &published, path, byte_len, refuse) {
                 Some(text) => PublishedImpact::Ready(ImpactRender {
@@ -450,7 +469,7 @@ Status: temporarily unreadable — last-valid state retained"
                 None => PublishedImpact::NotYet,
             },
         );
-    }
+    };
     let (published, pre_update) =
         match shared.take_pre_update_for_published_content(path, expected_generation, hash, wait) {
             PublishedContent::WriterBusy | PublishedContent::NotPublished => {
@@ -510,15 +529,15 @@ fn settled_skip_text(
     let excluded = crate::discovery::path_is_hard_scope_excluded(relative)
         || shared.is_source_excluded(relative)
         || published.live.is_path_gitignored(path);
-    let settled = excluded
-        || published
-            .live
-            .capture_admission_tier_lookup_view(path)
-            .is_some_and(|view| {
-                view.tier != crate::domain::index::AdmissionTier::Normal
-                    && view.size == Some(byte_len)
-            });
+    let settled = excluded || skipped_at_size(&published.live, path, byte_len);
     settled.then(|| impact_skipped_text(published, path, refuse))
+}
+
+fn skipped_at_size(live: &LiveIndex, path: &str, byte_len: u64) -> bool {
+    live.capture_admission_tier_lookup_view(path)
+        .is_some_and(|view| {
+            view.tier != crate::domain::index::AdmissionTier::Normal && view.size == Some(byte_len)
+        })
 }
 
 fn not_found_render(

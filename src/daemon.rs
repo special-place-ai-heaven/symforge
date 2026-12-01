@@ -406,6 +406,7 @@ pub struct DaemonState {
     control_state_dir: Option<ControlStateDir>,
     /// Concurrency governor — limits parallel tool calls and enforces timeouts.
     governor: crate::sidecar::governor::RequestGovernor,
+    hook_impact_governor: crate::sidecar::governor::RequestGovernor,
     /// Epoch millis of the last completed AUTHENTICATED request — the idle-shutdown signal.
     last_activity_at: AtomicU64,
     /// Authenticated handlers currently in flight. Idle shutdown must not cut
@@ -1324,6 +1325,7 @@ impl DaemonState {
             auth_token,
             control_state_dir,
             governor: crate::sidecar::governor::RequestGovernor::new(),
+            hook_impact_governor: crate::sidecar::governor::RequestGovernor::new(),
             last_activity_at: AtomicU64::new(now_epoch_millis()),
             active_authenticated_requests: AtomicU64::new(0),
             idle_shutdown: tokio::sync::Notify::new(),
@@ -6917,7 +6919,7 @@ async fn sidecar_impact_handler(
     };
     let sidecar = sidecar_state_for_runtime(&runtime);
     state
-        .governor
+        .hook_impact_governor
         .execute("sidecar/impact", async move {
             let handle = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {

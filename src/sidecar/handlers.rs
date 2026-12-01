@@ -896,7 +896,16 @@ async fn impact_hook_text(
     let deadline = tokio::time::Instant::now() + budget;
     let shared = state.index.data_plane().clone();
     let mut publications = shared.subscribe_publications();
-    let disk = std::sync::Arc::new(file_impact::observe_disk(&root.join(&path)));
+    let observer = shared.clone();
+    let observed_root = root.clone();
+    let observed_path = path.clone();
+    let disk = std::sync::Arc::new(
+        tokio::task::spawn_blocking(move || {
+            file_impact::observe_disk(&observer, &observed_root, &observed_path)
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    );
     let mut admission_started = false;
     loop {
         let worker = state.clone();
@@ -3579,6 +3588,32 @@ mod tests {
         assert_eq!(notes.len(), 1, "{answers:#?}");
         assert!(notes[0].contains("[Added]   fn close"), "{}", notes[0]);
         drop(pending.project);
+    }
+
+    #[tokio::test]
+    async fn hook_impact_answers_a_metadata_only_file_from_its_size_without_reading_it() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("src")).unwrap();
+        std::fs::write(project.path().join("src/db.rs"), "pub fn connect() {}\n").unwrap();
+        std::fs::write(project.path().join("Cargo.lock"), "# lock\n").unwrap();
+        let state = loaded_state(project.path());
+        let shared = state.index.data_plane().clone();
+
+        assert!(matches!(
+            file_impact::observe_disk(&shared, project.path(), "Cargo.lock"),
+            file_impact::DiskObservation::Unread { byte_len: 7 }
+        ));
+        assert!(matches!(
+            file_impact::observe_disk(&shared, project.path(), "src/db.rs"),
+            file_impact::DiskObservation::Content { byte_len: 20, .. }
+        ));
+        let text = impact_handler(
+            State(state.clone()),
+            Query(hook_impact_params("Cargo.lock")),
+        )
+        .await
+        .expect("impact answer");
+        assert!(text.contains("Tier 2 (metadata only)"), "{text}");
     }
 
     #[tokio::test]
