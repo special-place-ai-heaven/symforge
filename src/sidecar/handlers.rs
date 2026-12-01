@@ -3476,7 +3476,7 @@ mod tests {
             .await
             .unwrap();
         assert!(result.contains("src/main.rs"), "should contain the file");
-        assert!(result.contains("line 5"), "should show line number");
+        assert!(result.contains("line 6"), "should show line number");
         assert!(
             result.contains("whole-file read") || result.contains("windowed read"),
             "should have footer: {result}"
@@ -3490,7 +3490,7 @@ mod tests {
             "got: {result}"
         );
         assert!(
-            result.contains("Evidence: symbol token `process` anchored at src/main.rs:5"),
+            result.contains("Evidence: symbol token `process` anchored at src/main.rs:6"),
             "got: {result}"
         );
     }
@@ -3504,6 +3504,7 @@ mod tests {
             "src/a.rs",
             vec![],
             vec![
+                make_reference("target", ReferenceKind::Call, 1),
                 make_reference("target", ReferenceKind::Call, 1),
                 make_reference("target", ReferenceKind::Call, 2),
                 make_reference("target", ReferenceKind::Call, 3),
@@ -3533,7 +3534,7 @@ mod tests {
             .unwrap();
         assert!(
             result.contains(
-                "Evidence: symbol token `target` anchored at src/a.rs:1, src/a.rs:2, src/a.rs:3 (+3 more files)"
+                "Evidence: symbol token `target` anchored at src/a.rs:2, src/a.rs:3, src/a.rs:4 (+3 more files)"
             ),
             "evidence must flag caller files the anchor cap left unnamed; got: {result}"
         );
@@ -3542,6 +3543,73 @@ mod tests {
             assert!(
                 result.contains(file),
                 "body must list {file}; got: {result}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_symbol_context_anchors_lead_with_definition_and_skip_repeated_lines() {
+        let project = tempfile::tempdir().unwrap();
+        let mut settings: Vec<String> = (1..=12).map(|n| format!("# note {n}")).collect();
+        settings.push("API_LIMIT = 5".to_string());
+        settings.extend((14..=39).map(|n| format!("# note {n}")));
+        settings.extend(
+            [
+                "class Limiter:",
+                "    def cap(self):",
+                "        return max(API_LIMIT, 1)",
+                "",
+                "def build():",
+                "    return make(Limiter)",
+            ]
+            .map(str::to_string),
+        );
+        std::fs::create_dir_all(project.path().join("web")).unwrap();
+        std::fs::create_dir_all(project.path().join("tests")).unwrap();
+        std::fs::write(
+            project.path().join("web/settings.py"),
+            settings.join("\n") + "\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.path().join("tests/test_settings.py"),
+            "from web.settings import API_LIMIT, Limiter\n\n\ndef test_limit():\n    assert pick(API_LIMIT, API_LIMIT) == same(Limiter, Limiter)\n",
+        )
+        .unwrap();
+        let state = SidecarState {
+            index: crate::live_index::index_lifecycle::activation::ProjectRuntimeHandle::bind(
+                LiveIndex::load(project.path()).unwrap(),
+            ),
+            token_stats: TokenStats::new(),
+            repo_root: None,
+            symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+        };
+
+        for (name, anchors) in [
+            (
+                "API_LIMIT",
+                "tests/test_settings.py:1, tests/test_settings.py:5, web/settings.py:42",
+            ),
+            (
+                "Limiter",
+                "web/settings.py:40 (definition), web/settings.py:45, tests/test_settings.py:1",
+            ),
+        ] {
+            let params = SymbolContextParams {
+                name: name.to_string(),
+                file: None,
+                path: None,
+                symbol_kind: None,
+                symbol_line: None,
+            };
+            let result = symbol_context_handler(State(state.clone()), Query(params))
+                .await
+                .unwrap();
+            assert!(
+                result.contains(&format!(
+                    "Evidence: symbol token `{name}` anchored at {anchors}\n"
+                )),
+                "anchors must be 1-based, unique per line, and lead with a known definition; got: {result}"
             );
         }
     }
@@ -3575,7 +3643,7 @@ mod tests {
             .unwrap();
         // Should show at most 10 matches (either via our cap-at-10 note, or via budget truncation).
         // Count the number of "line 1" occurrences to verify we don't show more than 10.
-        let match_count = result.matches("line 1").count();
+        let match_count = result.matches("line 2").count();
         assert!(
             match_count <= 10,
             "should show at most 10 matches, got {}: {}",
