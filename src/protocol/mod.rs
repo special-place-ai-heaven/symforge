@@ -2993,6 +2993,7 @@ mod tests {
             load_source: "fake-daemon".to_string(),
             index_files: 11,
             index_symbols: 13,
+            stale_because: None,
         };
         let mut headers = HeaderMap::new();
         if state.malformed_evidence_for_tool.as_deref() == Some(tool_name.as_str()) {
@@ -3642,6 +3643,7 @@ mod tests {
             load_source: "truncated-daemon".to_string(),
             index_files: 11,
             index_symbols: 13,
+            stale_because: None,
         };
         let (base_url, server_task) =
             spawn_truncated_project_evidence_server(target_evidence).await;
@@ -3661,6 +3663,7 @@ mod tests {
             load_source: "home-seed".to_string(),
             index_files: 5,
             index_symbols: 8,
+            stale_because: None,
         };
 
         crate::protocol::result_status::with_project_evidence_scope(Some(home_evidence), async {
@@ -3713,6 +3716,7 @@ mod tests {
             load_source: "home-seed".to_string(),
             index_files: 5,
             index_symbols: 8,
+            stale_because: None,
         };
 
         crate::protocol::result_status::with_project_evidence_scope(Some(home_evidence), async {
@@ -3848,6 +3852,7 @@ mod tests {
             load_source: "home-seed".to_string(),
             index_files: 5,
             index_symbols: 8,
+            stale_because: None,
         };
         let cases = [
             serde_json::json!({
@@ -4186,6 +4191,7 @@ mod tests {
             load_source: "memory".to_string(),
             index_files: 1,
             index_symbols: 1,
+            stale_because: None,
         };
         let observed = || {
             repeat::ServeObservation::observed_for_test(repeat::ObservedServe::for_test(
@@ -4599,6 +4605,7 @@ mod tests {
             load_source: "home-seed".to_string(),
             index_files: 5,
             index_symbols: 8,
+            stale_because: None,
         };
         let request = crate::stel::StelRequest {
             query: "who references cfg_if".to_string(),
@@ -4888,6 +4895,7 @@ mod tests {
             load_source: "home-seed".to_string(),
             index_files: 5,
             index_symbols: 8,
+            stale_because: None,
         };
         let request = crate::stel::StelRequest {
             query: "who references cfg_if".to_string(),

@@ -3347,7 +3347,7 @@ impl LiveIndex {
         refs
     }
 
-    fn file_path_is_test(&self, file_path: &str) -> bool {
+    pub(crate) fn file_path_is_test(&self, file_path: &str) -> bool {
         self.get_file(file_path)
             .map(|file| file.classification.is_test)
             .unwrap_or_else(|| FileClassification::for_code_path(file_path).is_test)

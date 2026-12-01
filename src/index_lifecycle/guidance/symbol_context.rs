@@ -1223,6 +1223,7 @@ const MAX_EVIDENCE_ANCHORS: usize = 3;
 type ReferenceRows = std::collections::HashMap<String, Vec<(u32, String, Option<String>)>>;
 
 fn reference_evidence_anchors(
+    index: &crate::live_index::LiveIndex,
     files: &[String],
     map: &ReferenceRows,
     definition: Option<(&str, u32)>,
@@ -1235,7 +1236,12 @@ fn reference_evidence_anchors(
         anchored_lines.insert((path, line));
     }
     let mut ordered: Vec<&String> = files.iter().collect();
-    ordered.sort_by_key(|file| definition.is_none_or(|(path, _)| path != file.as_str()));
+    ordered.sort_by_cached_key(|file| {
+        (
+            definition.is_none_or(|(path, _)| path != file.as_str()),
+            index.file_path_is_test(file),
+        )
+    });
     let mut anchored_files = 0usize;
     for file in ordered {
         if anchors.len() >= MAX_EVIDENCE_ANCHORS {
@@ -1386,7 +1392,8 @@ pub(crate) fn symbol_context_references(
     } else {
         None
     };
-    let (evidence_anchors, anchored_files) = reference_evidence_anchors(&files, &map, definition);
+    let (evidence_anchors, anchored_files) =
+        reference_evidence_anchors(guard, &files, &map, definition);
 
     let mut body_lines: Vec<String> = Vec::new();
 
@@ -1455,11 +1462,17 @@ pub(crate) fn symbol_context_references(
         }
     } else if let Some(file) = params.file {
         format!("file filter `{file}` for symbol `{}`", params.name)
-    } else if evidence_anchors.is_empty() {
-        format!(
-            "symbol token `{}` with no indexed reference anchors",
-            params.name
-        )
+    } else if files.is_empty() {
+        match definition {
+            Some((path, line)) => format!(
+                "symbol token `{}` defined at {path}:{line} with no indexed reference anchors",
+                params.name
+            ),
+            None => format!(
+                "symbol token `{}` with no indexed reference anchors",
+                params.name
+            ),
+        }
     } else {
         let more_files = files.len().saturating_sub(anchored_files);
         if more_files > 0 {

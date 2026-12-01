@@ -6123,6 +6123,10 @@ fn project_evidence_for_publication(
         load_source: generation.live.load_source().label().to_string(),
         index_files: generation.health.file_count,
         index_symbols: generation.health.symbol_count,
+        stale_because: crate::index_lifecycle::guidance::health::stale_reasons_in_words(
+            &generation.freshness,
+            &generation.live.manifest_entries,
+        ),
     }
 }
 
@@ -6734,6 +6738,10 @@ async fn code_query_handler(
                     load_source: generation.live.load_source().label().to_string(),
                     index_files: generation.health.file_count,
                     index_symbols: generation.health.symbol_count,
+                    stale_because: crate::index_lifecycle::guidance::health::stale_reasons_in_words(
+                        &generation.freshness,
+                        &generation.live.manifest_entries,
+                    ),
                 };
                 let server = &runtime.server;
                 let res = crate::codemode::execute_op_on_generation(

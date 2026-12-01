@@ -410,6 +410,7 @@ fn published_sidecar_index_is_queryable(
 /// degraded-but-queryable index, naming the reasons the gate observed.
 pub(crate) fn sidecar_staleness_marker(
     freshness: &crate::domain::FreshnessStatus,
+    entries: &[crate::domain::CatalogEntry],
 ) -> Option<String> {
     let crate::domain::FreshnessStatus::Degraded { reason_codes, .. } = freshness else {
         return None;
@@ -417,12 +418,20 @@ pub(crate) fn sidecar_staleness_marker(
     let causes: Vec<String> = reason_codes
         .iter()
         .map(|reason| {
-            let words = crate::index_lifecycle::guidance::health::freshness_reason_words(*reason);
+            use crate::index_lifecycle::guidance::health;
             match reason {
                 crate::domain::FreshnessReason::ObservationFailed => {
-                    format!("{words} (full health names them)")
+                    health::observation_failure_words(entries).map_or_else(
+                        || health::freshness_reason_words(*reason).to_string(),
+                        |counted| {
+                            format!(
+                                "{counted} ({} names them)",
+                                health::FULL_SURFACE_HEALTH_TOOL
+                            )
+                        },
+                    )
                 }
-                _ => words.to_string(),
+                _ => health::freshness_reason_words(*reason).to_string(),
             }
         })
         .collect();
@@ -762,12 +771,15 @@ fn with_staleness_marker(
     published: &crate::live_index::PublishedGeneration,
     result: Result<String, StatusCode>,
 ) -> Result<String, StatusCode> {
-    result.map(
-        |text| match sidecar_staleness_marker(published.freshness.as_ref()) {
+    result.map(|text| {
+        match sidecar_staleness_marker(
+            published.freshness.as_ref(),
+            &published.live.manifest_entries,
+        ) {
             Some(marker) if !text.is_empty() => format!("{marker}\n{text}"),
             _ => text,
-        },
-    )
+        }
+    })
 }
 
 fn finish_impact_response_at_fence(
@@ -2437,7 +2449,10 @@ mod tests {
         .await
         .expect("Ready index with one unreadable file must answer 200");
         assert!(
-            text.starts_with("[symforge: index may be stale"),
+            text.starts_with(
+                "[symforge: index may be stale \u{2014} 1 file could not be read (the `health` \
+                 tool on the full surface names them)"
+            ),
             "got:\n{text}"
         );
         assert!(
@@ -2489,7 +2504,7 @@ mod tests {
             "hook text must lead with the staleness marker; got:\n{text}"
         );
         assert!(text.contains("could not be read"), "got:\n{text}");
-        assert!(text.contains("(full health names them)"), "got:\n{text}");
+        assert!(!text.contains("names them"), "got:\n{text}");
         assert!(
             text.contains("the SymForge file outline for src/foo.rs,"),
             "enrichment body must follow; got:\n{text}"
@@ -3573,7 +3588,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             project.path().join("tests/test_settings.py"),
-            "from web.settings import API_LIMIT, Limiter\n\n\ndef test_limit():\n    assert pick(API_LIMIT, API_LIMIT) == same(Limiter, Limiter)\n",
+            "from web.settings import API_LIMIT, Limiter\n\n\ndef test_limit():\n    assert pick(API_LIMIT, API_LIMIT) == same(Limiter, Limiter)\ndef test_again():\n    assert pick(API_LIMIT)\n",
         )
         .unwrap();
         let state = SidecarState {
@@ -3588,7 +3603,7 @@ mod tests {
         for (name, anchors) in [
             (
                 "API_LIMIT",
-                "tests/test_settings.py:1, tests/test_settings.py:5, web/settings.py:42",
+                "web/settings.py:42, tests/test_settings.py:1, tests/test_settings.py:5",
             ),
             (
                 "Limiter",
@@ -3612,6 +3627,25 @@ mod tests {
                 "anchors must be 1-based, unique per line, and lead with a known definition; got: {result}"
             );
         }
+
+        let unreferenced = symbol_context_handler(
+            State(state.clone()),
+            Query(SymbolContextParams {
+                name: "build".to_string(),
+                file: None,
+                path: None,
+                symbol_kind: None,
+                symbol_line: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            unreferenced.contains(
+                "Evidence: symbol token `build` defined at web/settings.py:44 with no indexed reference anchors\n"
+            ),
+            "a defined but unreferenced symbol names its definition and no anchors; got: {unreferenced}"
+        );
     }
 
     #[tokio::test]
@@ -3641,8 +3675,6 @@ mod tests {
         let result = symbol_context_handler(State(state), Query(params))
             .await
             .unwrap();
-        // Should show at most 10 matches (either via our cap-at-10 note, or via budget truncation).
-        // Count the number of "line 1" occurrences to verify we don't show more than 10.
         let match_count = result.matches("line 2").count();
         assert!(
             match_count <= 10,

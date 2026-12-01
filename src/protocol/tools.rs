@@ -5376,6 +5376,10 @@ impl SymForgeServer {
             load_source,
             index_files: published.file_count,
             index_symbols: published.symbol_count,
+            stale_because: crate::index_lifecycle::guidance::health::stale_reasons_in_words(
+                &generation.freshness,
+                &generation.live.manifest_entries,
+            ),
         })
     }
 
@@ -9968,6 +9972,7 @@ mod tests {
             load_source: "home-seed".to_string(),
             index_files: 2,
             index_symbols: 3,
+            stale_because: None,
         };
         let requests = [
             crate::stel::StelRequest {
@@ -15297,7 +15302,7 @@ mod tests {
         project_root: {root}\n\
         index_ready: true\n\
         index_files: 1\n\
-        git_head: none (the project root is not a git repository)\n\
+        git_head: none (no git repository at the project root; parent folders were not searched)\n\
         git_head_at_publication: none (no commit was recorded)\n\
         ──\n\
         project: {project}\n\
@@ -15452,9 +15457,17 @@ mod tests {
             observed.contains(
                 "index_trust: Ready (stale)\nindex_stale_because: 1 file could not be read and 1 \
                  changed while being read; a reconcile sweep has not yet covered the whole tree \
-                 (full health has the detail)\n"
+                 (the `health` tool on the full surface has the detail)\n"
             ),
             "{observed}"
+        );
+        let evidence = serde_json::to_value(server.local_project_evidence().expect("evidence"))
+            .expect("evidence json");
+        assert_eq!(
+            evidence["stale_because"],
+            "1 file could not be read and 1 changed while being read; a reconcile sweep has not \
+             yet covered the whole tree (the `health` tool on the full surface has the detail)",
+            "{evidence}"
         );
         for (reasons, words) in [
             (
@@ -15485,7 +15498,7 @@ mod tests {
             let body = status();
             assert!(
                 body.contains(&format!(
-                    "\nindex_stale_because: {words} (full health has the detail)\n"
+                    "\nindex_stale_because: {words} (the `health` tool on the full surface has the detail)\n"
                 )),
                 "{reasons:?}: {body}"
             );
@@ -15493,6 +15506,9 @@ mod tests {
         shared.set_freshness_status(crate::domain::FreshnessStatus::Current);
         let current = status();
         assert!(!current.contains("index_stale_because"), "{current}");
+        let fresh = serde_json::to_value(server.local_project_evidence().expect("evidence"))
+            .expect("evidence json");
+        assert!(fresh.get("stale_because").is_none(), "{fresh}");
     }
 
     #[tokio::test]
@@ -15544,14 +15560,18 @@ mod tests {
         };
         let first = commit("first");
         let server = embed_parity_server(repo.path());
+        server
+            .index
+            .data_plane()
+            .install_loading_knowledge_for_test();
         let generation = server
             .index
             .data_plane()
             .published_generation()
             .publication_generation;
         let recorded = format!(
-            "\ngit_head_at_publication: {first} (recorded when generation {generation} was \
-             published)\n"
+            "\ngit_head_at_publication: {first} (the commit carried by published generation \
+             {generation}, read at the index's last source capture, not by this call)\n"
         );
         let body = server.render_stel_status_body(&crate::stel::StelStatusRequest::default());
         assert!(
@@ -15578,10 +15598,23 @@ mod tests {
             .render_stel_status_body(&crate::stel::StelStatusRequest::default());
         assert!(
             plain_body.contains(
-                "\ngit_head: none (the project root is not a git repository)\n\
+                "\ngit_head: none (no git repository at the project root; parent folders were not searched)\n\
                  git_head_at_publication: none (no commit was recorded)\n"
             ),
             "{plain_body}"
+        );
+
+        let nested = repo.path().join("nested");
+        fs::create_dir_all(&nested).expect("nested dir");
+        fs::write(nested.join("lib.rs"), "pub fn nested() {}\n").expect("source");
+        let nested_body = embed_parity_server(&nested)
+            .render_stel_status_body(&crate::stel::StelStatusRequest::default());
+        assert!(
+            nested_body.contains(
+                "\ngit_head: none (no git repository at the project root; parent folders were \
+                 not searched)\n"
+            ),
+            "{nested_body}"
         );
     }
 

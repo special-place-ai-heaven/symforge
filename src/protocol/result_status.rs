@@ -77,6 +77,8 @@ pub struct ProjectEvidence {
     pub load_source: String,
     pub index_files: usize,
     pub index_symbols: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_because: Option<String>,
 }
 
 /// Match a daemon receipt to a project selector without turning an ID/name
@@ -353,6 +355,7 @@ mod tests {
             load_source: "memory".to_string(),
             index_files: 1,
             index_symbols: 1,
+            stale_because: None,
         };
 
         assert!(project_evidence_matches_selector(&evidence, Some("repo")));

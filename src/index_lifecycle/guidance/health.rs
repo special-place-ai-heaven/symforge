@@ -1123,7 +1123,7 @@ pub(crate) fn freshness_reason_words(reason: crate::domain::FreshnessReason) -> 
     }
 }
 
-fn observation_failure_words(entries: &[CatalogEntry]) -> Option<String> {
+pub(crate) fn observation_failure_words(entries: &[CatalogEntry]) -> Option<String> {
     let count = |unstable: bool| {
         entries
             .iter()
@@ -1149,6 +1149,8 @@ fn observation_failure_words(entries: &[CatalogEntry]) -> Option<String> {
     }
 }
 
+pub(crate) const FULL_SURFACE_HEALTH_TOOL: &str = "the `health` tool on the full surface";
+
 pub(crate) fn stale_reasons_in_words(
     freshness: &FreshnessStatus,
     entries: &[CatalogEntry],
@@ -1170,7 +1172,10 @@ pub(crate) fn stale_reasons_in_words(
     if parts.is_empty() {
         parts.push("no reason was recorded".to_string());
     }
-    Some(format!("{} (full health has the detail)", parts.join("; ")))
+    Some(format!(
+        "{} ({FULL_SURFACE_HEALTH_TOOL} has the detail)",
+        parts.join("; ")
+    ))
 }
 
 pub(crate) fn status_git_head_lines(
@@ -1180,7 +1185,8 @@ pub(crate) fn status_git_head_lines(
     let now = match root.map(git2::Repository::open) {
         None => "unknown (no project root is bound)".to_string(),
         Some(Err(error)) if error.code() == git2::ErrorCode::NotFound => {
-            "none (the project root is not a git repository)".to_string()
+            "none (no git repository at the project root; parent folders were not searched)"
+                .to_string()
         }
         Some(Err(error)) => format!(
             "unknown (the repository could not be opened: {})",
@@ -1204,7 +1210,8 @@ pub(crate) fn status_git_head_lines(
         None => "unknown (no source version was published)".to_string(),
         Some(version) => match &version.commit {
             Some(commit) => format!(
-                "{commit} (recorded when generation {} was published)",
+                "{commit} (the commit carried by published generation {}, read at the index's \
+                 last source capture, not by this call)",
                 published.publication_generation
             ),
             None => "none (no commit was recorded)".to_string(),
@@ -2828,13 +2835,13 @@ mod stale_reason_words_tests {
             stale_reasons_in_words(&degraded(vec![FreshnessReason::ObservationFailed]), &[])
                 .as_deref(),
             Some(
-                "some files could not be read or changed while being read (full health has the \
-                 detail)"
+                "some files could not be read or changed while being read (the `health` tool on \
+                 the full surface has the detail)"
             )
         );
         assert_eq!(
             stale_reasons_in_words(&degraded(Vec::new()), &[]).as_deref(),
-            Some("no reason was recorded (full health has the detail)")
+            Some("no reason was recorded (the `health` tool on the full surface has the detail)")
         );
         for fresh in [FreshnessStatus::Current, FreshnessStatus::Verifying] {
             assert_eq!(stale_reasons_in_words(&fresh, &[]), None, "{fresh:?}");
