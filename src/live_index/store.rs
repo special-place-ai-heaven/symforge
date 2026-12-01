@@ -2403,6 +2403,16 @@ pub struct PreUpdateSnapshot {
     pub symbols: Vec<PreUpdateSymbol>,
 }
 
+pub(crate) enum PublishedContent {
+    WriterBusy,
+    NotPublished,
+    ProjectMoved,
+    Published {
+        published: Arc<PublishedGeneration>,
+        pre_update: Option<PreUpdateSnapshot>,
+    },
+}
+
 #[derive(Clone, Debug)]
 struct StoredPreUpdateSnapshot {
     snapshot: PreUpdateSnapshot,
@@ -2498,6 +2508,7 @@ pub struct SharedIndexHandle {
     /// remain concurrent, but two hook/tool requests cannot regress the
     /// sidecar's per-file baseline cache out of order.
     impact_mutex: tokio::sync::Mutex<()>,
+    publications: tokio::sync::watch::Sender<u64>,
     published_state: ArcSwap<PublishedIndexState>,
     /// Publish-versioning counter for `PublishedIndexState`; bumped on every publish.
     next_generation: AtomicU64,
@@ -2868,6 +2879,7 @@ impl SharedIndexHandle {
             freshness_status: ArcSwap::new(Arc::new(freshness_status)),
             write_mutex: Mutex::new(()),
             impact_mutex: tokio::sync::Mutex::new(()),
+            publications: tokio::sync::watch::Sender::new(0),
             published_state: ArcSwap::new(published_state),
             next_generation: AtomicU64::new(1),
             project_generation: AtomicU64::new(0),
@@ -3387,7 +3399,7 @@ impl SharedIndexHandle {
             .iter()
             .position(|existing| existing.path == entry.path)
         {
-            Some(position) if plan.entries[position] == entry => false,
+            Some(position) if same_scouted_file(&plan.entries[position], &entry) => false,
             Some(position) => {
                 plan.entries[position] = entry;
                 true
@@ -3405,6 +3417,28 @@ impl SharedIndexHandle {
             return Ok(None);
         }
         Ok(Some(Arc::new(plan)))
+    }
+
+    fn scout_plan_holds_entry_locked(
+        &self,
+        entry: &crate::domain::ScoutedEntry,
+        live: &LiveIndex,
+    ) -> bool {
+        self.forget_readable_unreadable_counts_locked(live);
+        let Some(current) = self.scout_plan.load_full() else {
+            return true;
+        };
+        let held = current
+            .entries
+            .iter()
+            .find(|existing| existing.path == entry.path)
+            .is_some_and(|existing| same_scouted_file(existing, entry));
+        if !held {
+            return false;
+        }
+        let degraded_required =
+            manifest_requires_degraded_coverage(live, &self.settled_unreadable_paths());
+        degraded_required == (current.coverage == crate::domain::CoverageStatus::Degraded)
     }
 
     fn scout_plan_without_path_locked(
@@ -3829,6 +3863,43 @@ impl SharedIndexHandle {
 
     pub fn published_generation(&self) -> Arc<PublishedGeneration> {
         self.published_source_set.load_full().current_generation()
+    }
+
+    pub(crate) fn subscribe_publications(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.publications.subscribe()
+    }
+
+    pub(crate) fn take_pre_update_for_published_content(
+        &self,
+        path: &str,
+        expected_gen: u64,
+        content_hash: &str,
+        wait: Duration,
+    ) -> PublishedContent {
+        let Some(_wg) = self.write_mutex.try_lock_for(wait) else {
+            return PublishedContent::WriterBusy;
+        };
+        if self.project_generation.load(Ordering::Acquire) != expected_gen {
+            return PublishedContent::ProjectMoved;
+        }
+        let published = self.published_generation();
+        if published
+            .live
+            .files
+            .get(path)
+            .is_none_or(|file| file.content_hash != content_hash)
+        {
+            return PublishedContent::NotPublished;
+        }
+        let pre_update = self
+            .pre_update_snapshots
+            .lock()
+            .remove(path)
+            .map(|stored| stored.snapshot);
+        PublishedContent::Published {
+            published,
+            pre_update,
+        }
     }
 
     pub fn published_source_set(&self) -> Arc<PublishedSourceSet> {
@@ -4780,15 +4851,8 @@ impl SharedIndexHandle {
         }
 
         let current = self.live.load_full();
-        let mut live = (*current).clone();
-        let mut live_changed = false;
         let file = current.files.get(path)?;
-        if file.mtime_secs != new_mtime && new_mtime != 0 {
-            let mut updated = (**file).clone();
-            updated.mtime_secs = new_mtime;
-            live.files.insert(path.to_string(), Arc::new(updated));
-            live_changed = true;
-        }
+        let live_changed = file.mtime_secs != new_mtime && new_mtime != 0;
         let parse_status = match &file.parse_status {
             ParseStatus::Parsed => crate::domain::index::ParseStatus::Parsed,
             ParseStatus::PartialParse { .. } => crate::domain::index::ParseStatus::PartialParse,
@@ -4807,6 +4871,18 @@ impl SharedIndexHandle {
             .manifest_entries
             .iter()
             .any(|entry| entry == &manifest_entry);
+        if !live_changed
+            && !manifest_changed
+            && self.scout_plan_holds_entry_locked(&scouted, &current)
+        {
+            return Some(self.published_generation());
+        }
+        let mut live = (*current).clone();
+        if live_changed {
+            let mut updated = (**file).clone();
+            updated.mtime_secs = new_mtime;
+            live.files.insert(path.to_string(), Arc::new(updated));
+        }
         if manifest_changed {
             live.upsert_manifest_entry(manifest_entry);
         }
@@ -5182,7 +5258,7 @@ impl SharedIndexHandle {
             && self.scout_plan.load_full().is_some_and(|plan| {
                 plan.entries
                     .iter()
-                    .any(|entry| entry.path == scouted.path && entry == &scouted)
+                    .any(|entry| same_scouted_file(entry, &scouted))
             });
         if already_published {
             return Some(self.published_generation());
@@ -5620,7 +5696,7 @@ impl SharedIndexHandle {
             .collect();
         for entry in entries {
             match positions.get(&entry.path) {
-                Some(&position) if plan.entries[position] == entry => {}
+                Some(&position) if same_scouted_file(&plan.entries[position], &entry) => {}
                 Some(&position) => {
                     plan.entries[position] = entry;
                     changed = true;
@@ -5870,6 +5946,7 @@ impl SharedIndexHandle {
         after_live_swap();
         self.published_state.store(published_state);
         self.published_source_set.store(published_source_set);
+        self.publications.send_replace(generation);
         if let Some(owner) = deferred_owner {
             info!("publication/knowledge bridge deferred on cold publish (loading)");
             spawn_deferred_knowledge_publication_inner(&owner, true);
@@ -6538,6 +6615,17 @@ pub(crate) const UNREADABLE_SETTLE_SWEEPS: u32 = 3;
 /// [`UNREADABLE_SETTLE_SWEEPS`] consecutive sweeps: they no longer degrade
 /// coverage. Their freshness reason (`ObservationFailed`) is kept, so the
 /// index still says it is not fully observed.
+fn same_scouted_file(
+    held: &crate::domain::ScoutedEntry,
+    seen: &crate::domain::ScoutedEntry,
+) -> bool {
+    held.path == seen.path
+        && held.stamp == seen.stamp
+        && held.language == seen.language
+        && held.classification == seen.classification
+        && held.decision == seen.decision
+}
+
 fn manifest_requires_degraded_coverage(
     live: &LiveIndex,
     settled: &HashSet<crate::domain::CatalogPath>,
