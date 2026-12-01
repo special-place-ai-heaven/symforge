@@ -297,9 +297,7 @@ pub fn enforce_compact_surface(tool_name: &str) -> Result<(), rmcp::ErrorData> {
     let profile = surface_profile_from_env();
     if compact_surface_blocks(profile, tool_name) {
         let msg = match profile {
-            SurfaceProfile::Code => format!(
-                "tool '{tool_name}' not available on code surface; discover stubs with code_search and run queries in code_execute (or set SYMFORGE_SURFACE=full)"
-            ),
+            SurfaceProfile::Code => code_surface_refusal(tool_name),
             _ => format!(
                 "tool '{tool_name}' not available on compact surface; unset SYMFORGE_SURFACE or set SYMFORGE_SURFACE=full for the full tool surface"
             ),
@@ -307,6 +305,36 @@ pub fn enforce_compact_surface(tool_name: &str) -> Result<(), rmcp::ErrorData> {
         return Err(rmcp::ErrorData::invalid_request(msg, None));
     }
     Ok(())
+}
+
+fn code_surface_refusal(tool_name: &str) -> String {
+    let route = if let Some(op) = crate::codemode::CodeReadOp::from_cli_name(tool_name) {
+        let descriptor = op.descriptor();
+        let call = ["name", "query", "path"]
+            .into_iter()
+            .find(|arg| descriptor.params.iter().any(|param| param.name == *arg))
+            .map_or_else(
+                || format!("{}()", descriptor.name),
+                |arg| format!("{}({arg}=...)", descriptor.name),
+            );
+        format!("call {call} inside code_execute")
+    } else if matches!(
+        tool_name,
+        "replace_symbol_body"
+            | "edit_within_symbol"
+            | "insert_symbol"
+            | "delete_symbol"
+            | "batch_edit"
+            | "batch_insert"
+            | "batch_rename"
+    ) {
+        "edit with symforge_edit".to_owned()
+    } else if matches!(tool_name, "health" | "health_compact") {
+        "call status".to_owned()
+    } else {
+        "discover stubs with code_search and run queries in code_execute".to_owned()
+    };
+    format!("tool '{tool_name}' is not on the code surface; {route} (or set SYMFORGE_SURFACE=full)")
 }
 
 /// Upper bound for the `initialize` instructions string (SF-ADOPT-04): it is

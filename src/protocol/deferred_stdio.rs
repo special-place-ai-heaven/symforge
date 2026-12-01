@@ -215,7 +215,16 @@ impl DeferredStdioServer {
         // refuses it, ready or not: its router is the shell's.
         super::surface_probe::enforce_compact_surface(request.name.as_ref())?;
         if !self.shell.tool_router.has_route(request.name.as_ref()) {
-            return Err(ErrorData::invalid_params("tool not found", None));
+            let tools = self.shell.tool_router.list_all();
+            let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+            let message = match crate::index_lifecycle::guidance::request_refusal::did_you_mean(
+                request.name.as_ref(),
+                &names,
+            ) {
+                Some(near) => format!("tool '{}' not found; did you mean '{near}'?", request.name),
+                None => "tool not found".to_owned(),
+            };
+            return Err(ErrorData::invalid_params(message, None));
         }
         let diagnostic = matches!(
             request.name.as_ref(),
@@ -725,6 +734,23 @@ mod tests {
             status["result"]["_meta"]["symforge/project_evidence"]["bound"],
             json!(false),
             "{status}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_names_the_nearest_registered_tool() {
+        let _surface = crate::protocol::surface_probe::SurfaceEnvVarGuard::set(
+            "SYMFORGE_SURFACE",
+            Some("full"),
+        );
+        let (front, _startup) = DeferredStdioServer::new(Path::new("/work/large-repo"));
+        let mut client = connect(front.with_readiness_wait(Duration::from_millis(50)));
+        client.initialize().await;
+        let reply = client.call(2, "get_symbl", None).await;
+        let message = reply["error"]["message"].as_str().expect("error message");
+        assert!(
+            message.contains("get_symbl") && message.contains("did you mean 'get_symbol'?"),
+            "{reply}"
         );
     }
 

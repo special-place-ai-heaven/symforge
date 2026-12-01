@@ -662,6 +662,29 @@ async fn code_surface_advertises_four_tools_under_4800_bytes_and_gates_legacy_to
 }
 
 #[tokio::test]
+async fn code_surface_refusal_names_the_matching_code_function() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("code");
+    let refusal = |tool: &str| {
+        enforce_compact_surface(tool)
+            .expect_err("unlisted tool must be rejected on code surface")
+            .message
+            .to_string()
+    };
+    let read = refusal("get_symbol");
+    assert!(
+        read.contains("get_symbol(name=") && read.contains("code_execute"),
+        "{read}"
+    );
+    let aliased = refusal("get_file_content");
+    assert!(aliased.contains("file_content(path="), "{aliased}");
+    let edit = refusal("replace_symbol_body");
+    assert!(edit.contains("symforge_edit"), "{edit}");
+    let health = refusal("health");
+    assert!(health.contains("status"), "{health}");
+}
+
+#[tokio::test]
 async fn code_search_and_code_execute_and_symforge_edit_and_status_chain_e2e() {
     let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
     let (_dir, server) = build_server_fixture();
