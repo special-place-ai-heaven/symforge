@@ -887,12 +887,7 @@ fn execute_value_on_generation(
                         .live
                         .get_file(&file.file_path)
                         .is_some_and(|dep_file| {
-                            check_bytes_admission(
-                                &generation.live,
-                                &file.file_path,
-                                &dep_file.content,
-                            )
-                            .is_some()
+                            check_bytes_admission(&file.file_path, &dep_file.content).is_some()
                         })
                 {
                     withheld.insert(file.file_path);
@@ -1497,12 +1492,8 @@ fn execute_value_on_generation(
                                     return false;
                                 }
                                 if let Some(dep_file) = generation.live.get_file(&d.file_path)
-                                    && check_bytes_admission(
-                                        &generation.live,
-                                        &d.file_path,
-                                        &dep_file.content,
-                                    )
-                                    .is_some()
+                                    && check_bytes_admission(&d.file_path, &dep_file.content)
+                                        .is_some()
                                 {
                                     return false;
                                 }
@@ -2303,8 +2294,7 @@ fn check_secret_or_scope_refusal(live: &LiveIndex, norm_path: &str) -> Option<St
     {
         return Some(scope_err);
     }
-    let mut noop = |_meta| {};
-    crate::index_lifecycle::guidance::read_gate::refuse_by_policy_with(live, norm_path, &mut noop)
+    crate::index_lifecycle::guidance::read_gate::refuse_by_policy_with(live, norm_path)
 }
 
 /// Direct refusals may gather bounded evidence, but never release refused bytes.
@@ -2319,7 +2309,7 @@ fn direct_read_refusal(live: &LiveIndex, path: &str) -> Option<CodeBackendError>
     let refusal =
         read_gate::refuse_by_policy_naming_lines_with(live, path, &mut record).or_else(|| {
             let file = live.get_file(path)?;
-            read_gate::classify_admitted_bytes_with(live, path, &file.content, &mut record)
+            read_gate::classify_admitted_bytes_with(path, &file.content, &mut record)
         });
     refusal.map(|message| CodeBackendError {
         kind: "policy_withheld".to_string(),
@@ -2328,10 +2318,10 @@ fn direct_read_refusal(live: &LiveIndex, path: &str) -> Option<CodeBackendError>
     })
 }
 
-fn check_bytes_admission(live: &LiveIndex, norm_path: &str, bytes: &[u8]) -> Option<String> {
+fn check_bytes_admission(norm_path: &str, bytes: &[u8]) -> Option<String> {
     let mut noop = |_meta| {};
     crate::index_lifecycle::guidance::read_gate::classify_admitted_bytes_with(
-        live, norm_path, bytes, &mut noop,
+        norm_path, bytes, &mut noop,
     )
 }
 

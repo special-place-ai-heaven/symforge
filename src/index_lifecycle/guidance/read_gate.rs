@@ -38,24 +38,15 @@ pub(crate) fn unverified_notice(live: &LiveIndex, requested: &str) -> Option<Str
 /// gate is certain to refuse. Conservative by construction: it cannot see
 /// content that changed after publication, so a `false` here is advice, not
 /// authorization — the gate itself still decides on the exact bytes.
-pub(crate) fn disk_read_would_refuse(
-    _live: &LiveIndex,
-    _relative_path: &str,
-    size: Option<u64>,
-) -> bool {
+pub(crate) fn disk_read_would_refuse(size: Option<u64>) -> bool {
     size.is_some_and(|size| crate::knowledge::exceeds_scan_limit(size as usize))
 }
 
-pub(crate) fn refuse_by_policy_with(
-    live: &LiveIndex,
-    relative_path: &str,
-    _record: &mut dyn FnMut(WithheldMeta),
-) -> Option<String> {
+pub(crate) fn refuse_by_policy_with(live: &LiveIndex, relative_path: &str) -> Option<String> {
     unverified_notice(live, relative_path)
 }
 
 pub(crate) fn classify_admitted_bytes_with(
-    _live: &LiveIndex,
     relative_path: &str,
     bytes: &[u8],
     record: &mut dyn FnMut(WithheldMeta),
@@ -133,7 +124,7 @@ pub(crate) fn refuse_by_policy_naming_lines_via(
     record: &mut dyn FnMut(WithheldMeta),
     read_bytes: &mut dyn FnMut() -> Option<Vec<u8>>,
 ) -> Option<String> {
-    let refusal = refuse_by_policy_with(live, relative_path, record)?;
+    let refusal = refuse_by_policy_with(live, relative_path)?;
     Some(
         recorded_refusal_naming_lines_via(live, relative_path, record, read_bytes)
             .unwrap_or(refusal),
@@ -380,7 +371,7 @@ pub(crate) fn disk_read_with(
     name_lines: &mut dyn FnMut() -> Option<String>,
     record: &mut dyn FnMut(WithheldMeta),
 ) -> Result<Vec<u8>, String> {
-    if let Some(refusal) = refuse_by_policy_with(live, relative_path, record) {
+    if let Some(refusal) = refuse_by_policy_with(live, relative_path) {
         return Err(name_lines().unwrap_or(refusal));
     }
     // Required even when the manifest is clean or says Indexed: a clean
@@ -390,7 +381,7 @@ pub(crate) fn disk_read_with(
         Ok(bytes) => bytes,
         Err(e) => return Err(format!("{relative_path} [error: could not read file: {e}]")),
     };
-    if let Some(refusal) = classify_admitted_bytes_with(live, relative_path, &bytes, record) {
+    if let Some(refusal) = classify_admitted_bytes_with(relative_path, &bytes, record) {
         return Err(refusal);
     }
     Ok(mask_admitted_bytes(live, relative_path, bytes))
@@ -436,10 +427,10 @@ pub(crate) fn admit_bytes_with(
     bytes: Vec<u8>,
     record: &mut dyn FnMut(WithheldMeta),
 ) -> Result<Vec<u8>, String> {
-    if let Some(refusal) = refuse_by_policy_with(live, relative_path, record) {
+    if let Some(refusal) = refuse_by_policy_with(live, relative_path) {
         return Err(refusal);
     }
-    if let Some(refusal) = classify_admitted_bytes_with(live, relative_path, &bytes, record) {
+    if let Some(refusal) = classify_admitted_bytes_with(relative_path, &bytes, record) {
         return Err(refusal);
     }
     Ok(mask_admitted_bytes(live, relative_path, bytes))
@@ -460,7 +451,7 @@ pub(crate) fn admit_git_text_with(
 ) -> Result<Option<String>, String> {
     // Policy first: a path-ruled file is refused without touching the object
     // store at all.
-    if let Some(refusal) = refuse_by_policy_with(live, relative_path, record) {
+    if let Some(refusal) = refuse_by_policy_with(live, relative_path) {
         return Err(refusal);
     }
     let Some(text) = repo.file_at_ref(git_ref, relative_path)? else {

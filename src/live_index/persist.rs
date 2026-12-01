@@ -3384,13 +3384,7 @@ fn discover_files_from_source_anchor_within(
 #[cfg(any(feature = "server", feature = "embed"))]
 fn read_dismissals_from_source_anchor(
     authority: &crate::index_lifecycle::activation::ProjectSourceAuthority,
-) -> Result<
-    (
-        crate::knowledge::secret_dismissals::HeldDismissals,
-        Vec<crate::knowledge::secret_dismissals::DismissalRecord>,
-    ),
-    String,
-> {
+) -> Result<crate::knowledge::secret_dismissals::HeldDismissals, String> {
     use crate::knowledge::secret_dismissals as dismissals;
     let bytes = authority
         .with_source_anchor_read(|lease| {
@@ -3402,7 +3396,7 @@ fn read_dismissals_from_source_anchor(
         })
         .map_err(|_| "the admitted dismissal store could not be read".to_string())?;
     let Some(bytes) = bytes else {
-        return Ok((dismissals::HeldDismissals::default(), Vec::new()));
+        return Ok(dismissals::HeldDismissals::default());
     };
     let records = dismissals::parse_dismissals_bytes(&bytes)
         .map_err(|_| "the admitted dismissal store could not be parsed".to_string())?;
@@ -3413,7 +3407,7 @@ fn read_dismissals_from_source_anchor(
             .map(|record| record.path.replace('\\', "/"))
             .collect(),
     };
-    Ok((held, records))
+    Ok(held)
 }
 
 #[cfg(any(feature = "server", feature = "embed"))]
@@ -3422,7 +3416,6 @@ pub(crate) fn prepare_snapshot_verify_from_source_anchor(
     root: &Path,
     authority: &crate::index_lifecycle::activation::ProjectSourceAuthority,
     base: Option<&std::sync::Arc<crate::live_index::store::IndexedFile>>,
-    _records: &[crate::knowledge::secret_dismissals::DismissalRecord],
 ) -> Option<crate::live_index::store::SnapshotVerifiedFile> {
     use crate::domain::ScoutDecision;
     let path = Path::new(relative);
@@ -4322,15 +4315,10 @@ fn reverify_through_canonical_seam(
             }
             continue;
         }
-        let (_, records) = read_dismissals_from_source_anchor(authority)?;
+        read_dismissals_from_source_anchor(authority)?;
         let base = index.read().files.get(rel_path).cloned();
-        let prepared = prepare_snapshot_verify_from_source_anchor(
-            rel_path,
-            root,
-            authority,
-            base.as_ref(),
-            &records,
-        );
+        let prepared =
+            prepare_snapshot_verify_from_source_anchor(rel_path, root, authority, base.as_ref());
         let (removals, files) = if let Some(prepared) = prepared {
             (Vec::new(), vec![prepared])
         } else {
@@ -4629,7 +4617,7 @@ fn run_background_verify<F, C>(
     // the single publication below carries verdicts taken under THIS store.
     // With no recorded state, every restored path is re-read.
     #[cfg(any(feature = "server", feature = "embed"))]
-    let (dismissals_now, dismissal_records) = match read_dismissals_from_source_anchor(authority) {
+    let dismissals_now = match read_dismissals_from_source_anchor(authority) {
         Ok(observed) => observed,
         Err(reason) => {
             let unverified: Vec<String> = base.files.keys().cloned().collect();
@@ -4805,7 +4793,6 @@ fn run_background_verify<F, C>(
                     root,
                     authority,
                     base_rows.get(path),
-                    &dismissal_records,
                 );
                 if let Some(verified) = verified {
                     prepared_bytes = prepared_bytes.saturating_add(verified.resident_bytes());
@@ -7412,14 +7399,9 @@ mod tests {
         assert_eq!(rules.is_ignored("sibling.rs"), Ok(false));
         assert!(Arc::ptr_eq(&root_rules, &rules.directories[Path::new("")]));
         let base = restored.read().files["saved.rs"].clone();
-        let prepared = prepare_snapshot_verify_from_source_anchor(
-            "saved.rs",
-            root,
-            &authority,
-            Some(&base),
-            &[],
-        )
-        .unwrap();
+        let prepared =
+            prepare_snapshot_verify_from_source_anchor("saved.rs", root, &authority, Some(&base))
+                .unwrap();
         std::fs::write(root.join(".gitignore"), "saved.rs\n").unwrap();
         assert_eq!(rules.is_ignored("saved.rs"), Ok(false));
         let generation = restored.current_project_generation();

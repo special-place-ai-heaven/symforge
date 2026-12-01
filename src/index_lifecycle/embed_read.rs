@@ -97,8 +97,7 @@ fn admit_in(
     budget: &mut Budget,
 ) -> Result<(), QueryRefusalKind> {
     refuse_scope(path)?;
-    let mut record = |meta| budget.withheld = Some(meta);
-    if read_gate::refuse_by_policy_with(live, path, &mut record).is_some() {
+    if read_gate::refuse_by_policy_with(live, path).is_some() {
         // Recorded content demotion has no positions in the manifest. Recover
         // only redacted findings from an original-anchor bounded re-read, using
         // the same rule-set comparison as the MCP read gate. Failure to enrich
@@ -121,7 +120,7 @@ fn admit_in(
     }
     let mut record = |meta| budget.withheld = Some(meta);
     if bytes.is_some_and(|bytes| {
-        read_gate::classify_admitted_bytes_with(live, path, bytes, &mut record).is_some()
+        read_gate::classify_admitted_bytes_with(path, bytes, &mut record).is_some()
     }) {
         return Err(QueryRefusalKind::AdmissionUnavailable);
     }

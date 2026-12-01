@@ -2500,12 +2500,6 @@ impl ServerHandler for SymForgeServer {
     }
 }
 
-/// `structuredContent` for a [`surface_probe::STRUCTURED_OUTPUT_TOOLS`] result on
-/// a revision that defines it: a copy of the project evidence this result's
-/// `_meta` already carries, so it reports exactly what the call observed and is
-/// scoped to the repository the call was routed to. The text content is never
-/// touched. An error result (a refusal) gets none, and an existing value or a
-/// result without evidence is left as it is rather than filled in.
 fn mask_strict_secret_values(response: &mut rmcp::model::CallToolResponse) {
     if let rmcp::model::CallToolResponse::Complete(result) = response {
         mask_strict_secret_text(result);
@@ -2522,6 +2516,12 @@ fn mask_strict_secret_text(result: &mut rmcp::model::CallToolResult) {
     }
 }
 
+/// `structuredContent` for a [`surface_probe::STRUCTURED_OUTPUT_TOOLS`] result on
+/// a revision that defines it: a copy of the project evidence this result's
+/// `_meta` already carries, so it reports exactly what the call observed and is
+/// scoped to the repository the call was routed to. The text content is never
+/// touched. An error result (a refusal) gets none, and an existing value or a
+/// result without evidence is left as it is rather than filled in.
 pub(crate) fn attach_structured_output(
     tool: &str,
     version: Option<&rmcp::model::ProtocolVersion>,
