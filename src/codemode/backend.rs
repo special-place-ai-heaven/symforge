@@ -38,9 +38,13 @@ pub struct CodeBackendError {
 impl CodeBackendError {
     #[must_use]
     pub fn invalid_args(message: impl Into<String>) -> Self {
+        let message: String = message.into();
         Self {
             kind: "invalid_request".to_owned(),
-            message: message.into(),
+            message: match message.strip_prefix("invalid_request: ") {
+                Some(rest) => rest.to_owned(),
+                None => message,
+            },
             withheld: Vec::new(),
             notes: Vec::new(),
         }
@@ -518,60 +522,77 @@ fn execute_value_on_generation(
                 ));
                 list.truncate(cap);
             }
-            let targets: Vec<crate::protocol::tools::SymbolTarget> =
-                if let Some(list) = listed_targets {
-                    list
-                } else {
-                    if input.name.trim().is_empty() {
-                        return Err(CodeBackendError::invalid_args(
-                            "get_symbol requires `name` (with optional `path`) or `targets=[...]`",
+            let targets: Vec<crate::protocol::tools::SymbolTarget> = if let Some(list) =
+                listed_targets
+            {
+                list
+            } else {
+                if input.name.trim().is_empty() {
+                    return Err(CodeBackendError::invalid_args(
+                        "get_symbol requires `name` (with optional `path`) or `targets=[...]`",
+                    ));
+                }
+                if input.path.trim().is_empty() {
+                    let definitions = ranked_definitions(
+                        &generation.live,
+                        &input.name,
+                        input.kind.as_deref(),
+                        input.symbol_line,
+                    );
+                    if definitions.is_empty() {
+                        let near = near_symbols(generation, &input.name);
+                        if !near.is_empty() {
+                            notes.push(with_near(format!("\"{}\" not found", input.name), &near));
+                        }
+                        return Ok(json!([{
+                            "path": "",
+                            "name": input.name,
+                            "kind": input.kind.unwrap_or_default(),
+                            "start_line": 0,
+                            "end_line": 0,
+                            "source": Value::Null,
+                            "refusal": "not_found",
+                            "withheld_reason": Value::Null,
+                        }]));
+                    }
+                    if definitions.len() > 1 {
+                        let first = &definitions[0].0;
+                        let single_file = definitions
+                            .iter()
+                            .all(|(path, _)| path == first)
+                            .then_some(first.as_str());
+                        notes.push(definitions_note(
+                            &input.name,
+                            definitions.len(),
+                            definitions.len().min(SHOWN_DEFINITIONS),
+                            single_file,
                         ));
                     }
-                    let path = if input.path.trim().is_empty() {
-                        let candidates =
-                        crate::index_lifecycle::guidance::reference_read::symbol_candidate_paths(
-                            &generation.live,
-                            &input.name,
-                        );
-                        match candidates.len() {
-                            1 => candidates.into_iter().next().expect("1 candidate"),
-                            0 => {
-                                return Ok(json!([{
-                                    "path": "",
-                                    "name": input.name,
-                                    "kind": input.kind.unwrap_or_default(),
-                                    "start_line": 0,
-                                    "end_line": 0,
-                                    "source": Value::Null,
-                                    "refusal": "not_found",
-                                    "withheld_reason": Value::Null,
-                                }]));
-                            }
-                            _ => {
-                                return Err(CodeBackendError::refusal(
-                                    "ambiguous_symbol",
-                                    format!(
-                                        "symbol '{}' exists in multiple files ({}); pass `path`",
-                                        input.name,
-                                        candidates.join(", ")
-                                    ),
-                                ));
-                            }
-                        }
-                    } else {
-                        crate::index_lifecycle::guidance::read_gate::normalize_requested_path(
-                            &input.path,
-                        )
-                    };
+                    definitions
+                        .into_iter()
+                        .take(SHOWN_DEFINITIONS)
+                        .map(|(path, line)| crate::protocol::tools::SymbolTarget {
+                            path,
+                            name: Some(input.name.clone()),
+                            kind: input.kind.clone(),
+                            symbol_line: Some(line),
+                            start_byte: None,
+                            end_byte: None,
+                        })
+                        .collect()
+                } else {
                     vec![crate::protocol::tools::SymbolTarget {
-                        path,
+                        path: crate::index_lifecycle::guidance::read_gate::normalize_requested_path(
+                            &input.path,
+                        ),
                         name: Some(input.name),
                         kind: input.kind,
                         symbol_line: input.symbol_line,
                         start_byte: None,
                         end_byte: None,
                     }]
-                };
+                }
+            };
 
             let max_bytes = input
                 .max_tokens
@@ -620,6 +641,7 @@ fn execute_value_on_generation(
 
             let mut results = Vec::with_capacity(targets.len());
             let mut unselected: Vec<String> = Vec::new();
+            let mut near_lookups = 0;
             for (index, target) in targets.into_iter().enumerate() {
                 let norm_path =
                     crate::index_lifecycle::guidance::read_gate::normalize_requested_path(
@@ -644,6 +666,17 @@ fn execute_value_on_generation(
                     continue;
                 }
                 let Some(file) = generation.live.get_file(&norm_path) else {
+                    if near_lookups < NEAR_MATCHES {
+                        near_lookups += 1;
+                        let near = near_paths(generation, &norm_path);
+                        if !near.is_empty() {
+                            notes.push(
+                                crate::index_lifecycle::guidance::file_read::not_found_file_with_suggestions(
+                                    &norm_path, &near,
+                                ),
+                            );
+                        }
+                    }
                     results.push(json!({
                         "path": norm_path,
                         "name": target.name.unwrap_or_default(),
@@ -675,6 +708,16 @@ fn execute_value_on_generation(
                             ));
                         }
                         SymbolSelectorMatch::NotFound => {
+                            if near_lookups < NEAR_MATCHES {
+                                near_lookups += 1;
+                                let near = near_symbols(generation, sym_name);
+                                if !near.is_empty() {
+                                    notes.push(with_near(
+                                        format!("\"{sym_name}\" not found in {norm_path}"),
+                                        &near,
+                                    ));
+                                }
+                            }
                             results.push(json!({
                                 "path": norm_path,
                                 "name": sym_name,
@@ -686,17 +729,35 @@ fn execute_value_on_generation(
                                 "withheld_reason": Value::Null,
                             }));
                         }
-                        SymbolSelectorMatch::Ambiguous(_) => {
-                            results.push(json!({
-                                "path": norm_path,
-                                "name": sym_name,
-                                "kind": target.kind.unwrap_or_default(),
-                                "start_line": 0,
-                                "end_line": 0,
-                                "source": Value::Null,
-                                "refusal": "ambiguous_symbol",
-                                "withheld_reason": Value::Null,
-                            }));
+                        SymbolSelectorMatch::Ambiguous(mut lines) => {
+                            lines.dedup();
+                            let shown = lines.len().min(SHOWN_DEFINITIONS);
+                            notes.push(definitions_note(
+                                sym_name,
+                                lines.len(),
+                                shown,
+                                Some(&norm_path),
+                            ));
+                            for line in lines.into_iter().take(shown) {
+                                if let SymbolSelectorMatch::Selected(_idx, sym) =
+                                    resolve_symbol_selector(
+                                        file,
+                                        sym_name,
+                                        target.kind.as_deref(),
+                                        Some(line + 1),
+                                    )
+                                {
+                                    let span = sym.display_span(Some(file.language));
+                                    results.push(source_row(
+                                        &norm_path,
+                                        &sym.name,
+                                        &sym.kind.to_string(),
+                                        Some(sym.line_range.0 + 1),
+                                        &file.content,
+                                        span,
+                                    ));
+                                }
+                            }
                         }
                     }
                 } else if let Some(sb) = target.start_byte {
@@ -942,10 +1003,7 @@ fn execute_value_on_generation(
                     completeness.withheld_files = 1;
                     return Ok(Value::Array(Vec::new()));
                 }
-                return Err(CodeBackendError::refusal(
-                    "not_found",
-                    format!("File not in the index: {norm_path}"),
-                ));
+                return Err(file_not_found(generation, &norm_path));
             };
             let refuse = search_refusal_predicate(generation);
             let mut withheld = withheld_reference_corpus(
@@ -1026,10 +1084,7 @@ fn execute_value_on_generation(
                 return Err(refusal);
             }
             let Some(file) = generation.live.get_file(&norm_path) else {
-                return Err(CodeBackendError::refusal(
-                    "not_found",
-                    format!("File not found: {norm_path}"),
-                ));
+                return Err(file_not_found(generation, &norm_path));
             };
             let raw_tokens =
                 crate::stel::handler::estimate_tokens_from_bytes(file.content.len() as u64);
@@ -1137,8 +1192,12 @@ fn execute_value_on_generation(
             let bytes: Vec<u8> = if let Some(file) = generation.live.get_file(&input.path) {
                 file.content.clone()
             } else if let Some(root) = repo_root {
-                let _canon = crate::protocol::edit::safe_repo_path(root, &input.path)
-                    .map_err(|msg| CodeBackendError::refusal("invalid_path", msg))?;
+                if crate::index_lifecycle::guidance::read_gate::resolve_repo_path(root, &input.path)
+                    .map_err(|msg| CodeBackendError::refusal("invalid_path", msg))?
+                    .is_none()
+                {
+                    return Err(file_not_found(generation, &input.path));
+                }
                 let mut metadata = Vec::new();
                 crate::protocol::read_gate::observe_disk_beneath_recording(
                     generation.live.as_ref(),
@@ -1153,10 +1212,7 @@ fn execute_value_on_generation(
                     notes: Vec::new(),
                 })?
             } else {
-                return Err(CodeBackendError::refusal(
-                    "not_found",
-                    format!("File not found: {}", input.path),
-                ));
+                return Err(file_not_found(generation, &input.path));
             };
 
             let content_hash = crate::hash::digest_hex(&bytes);
@@ -1484,49 +1540,78 @@ fn execute_value_on_generation(
             if input.name.trim().is_empty() {
                 return Err(CodeBackendError::invalid_args("name must be non-empty"));
             }
+            let mut other_files: Vec<String> = Vec::new();
             let target_path = if let Some(p) = input.path.as_deref().or(input.file.as_deref()) {
                 crate::index_lifecycle::guidance::read_gate::normalize_requested_path(p)
             } else {
-                let candidates =
+                let mut candidates =
                     crate::index_lifecycle::guidance::reference_read::symbol_candidate_paths(
                         &generation.live,
                         &input.name,
                     );
-                match candidates.len() {
-                    1 => candidates.into_iter().next().expect("1 candidate"),
-                    0 => {
-                        return Err(CodeBackendError::refusal(
-                            "not_found",
-                            format!("Symbol '{}' not found in index", input.name),
-                        ));
-                    }
-                    _ => {
-                        return Err(CodeBackendError::refusal(
-                            "ambiguous_symbol",
-                            format!(
-                                "Symbol '{}' is defined in multiple files ({}); pass `path`",
-                                input.name,
-                                candidates.join(", ")
-                            ),
-                        ));
-                    }
+                if candidates.is_empty() {
+                    return Err(symbol_not_found(
+                        generation,
+                        &input.name,
+                        format!("Symbol '{}' not found in index", input.name),
+                    ));
                 }
+                rank_definition_paths(&generation.live, &mut candidates);
+                let top = candidates
+                    .iter()
+                    .position(|path| direct_read_refusal(&generation.live, path).is_none())
+                    .unwrap_or(0);
+                let chosen = candidates.remove(top);
+                other_files = candidates;
+                chosen
             };
             if let Some(refusal) = direct_read_refusal(&generation.live, &target_path) {
                 return Err(refusal);
             }
             const CODE_MODE_CALLERS_CAP: usize = 100;
             const CODE_MODE_SECTION_CAP: usize = 20;
-            let view = generation.live.capture_context_bundle_view_with_cap(
-                &target_path,
-                &input.name,
-                input.symbol_kind.as_deref(),
-                input.symbol_line,
-                usize::MAX,
-            );
+            let capture = |symbol_line: Option<u32>| {
+                generation.live.capture_context_bundle_view_with_cap(
+                    &target_path,
+                    &input.name,
+                    input.symbol_kind.as_deref(),
+                    symbol_line,
+                    usize::MAX,
+                )
+            };
+            let mut view = capture(input.symbol_line);
+            let mut other_lines: Vec<u32> = Vec::new();
+            if let ContextBundleView::AmbiguousSymbol {
+                candidate_lines, ..
+            } = &view
+                && let Some((first, rest)) = candidate_lines.split_first()
+            {
+                other_lines = rest.iter().map(|line| line + 1).collect();
+                view = capture(Some(first + 1));
+            }
             match view {
                 ContextBundleView::Found(found) => {
                     on_commitment_read(&target_path);
+                    let answered = format!("{}:{}", found.file_path, found.line_range.0 + 1);
+                    if !other_files.is_empty() {
+                        notes.push(format!(
+                            "\"{}\" is defined in {} files; answered for {answered}. Others: {}. Pass path= to choose.",
+                            input.name,
+                            other_files.len() + 1,
+                            listed_with_more(&other_files)
+                        ));
+                    } else if !other_lines.is_empty() {
+                        let others: Vec<String> = other_lines
+                            .iter()
+                            .map(|line| format!("{target_path}:{line}"))
+                            .collect();
+                        notes.push(format!(
+                            "\"{}\" is defined {} times in {target_path}; answered for {answered}. Others: {}. Pass symbol_line= to choose.",
+                            input.name,
+                            others.len() + 1,
+                            listed_with_more(&others)
+                        ));
+                    }
                     let is_test_entry = |path: &str| -> bool {
                         generation
                             .live
@@ -1665,12 +1750,10 @@ fn execute_value_on_generation(
                         input.name, target_path, candidate_lines
                     ),
                 )),
-                ContextBundleView::FileNotFound { path } => Err(CodeBackendError::refusal(
-                    "not_found",
-                    format!("File not found: {path}"),
-                )),
-                ContextBundleView::SymbolNotFound { name, .. } => Err(CodeBackendError::refusal(
-                    "not_found",
+                ContextBundleView::FileNotFound { path } => Err(file_not_found(generation, &path)),
+                ContextBundleView::SymbolNotFound { name, .. } => Err(symbol_not_found(
+                    generation,
+                    &name,
                     format!("Symbol '{name}' not found in {target_path}"),
                 )),
             }
@@ -1747,10 +1830,7 @@ fn execute_value_on_generation(
                         })).collect::<Vec<_>>(),
                     }))
                 }
-                InspectMatchView::FileNotFound { path } => Err(CodeBackendError::refusal(
-                    "not_found",
-                    format!("File not found: {path}"),
-                )),
+                InspectMatchView::FileNotFound { path } => Err(file_not_found(generation, &path)),
                 InspectMatchView::LineOutOfBounds {
                     path,
                     line,
@@ -2569,6 +2649,161 @@ fn check_secret_or_scope_refusal(live: &LiveIndex, norm_path: &str) -> Option<St
 }
 
 /// Direct refusals may gather bounded evidence, but never release refused bytes.
+const SHOWN_DEFINITIONS: usize = 5;
+const NEAR_MATCHES: usize = 3;
+
+fn rank_definition_paths(live: &LiveIndex, paths: &mut [String]) {
+    paths.sort_by_cached_key(|path| {
+        let tier = live.get_file(path).map_or(2, |file| {
+            let class = file.classification;
+            if class.is_vendor || class.is_generated {
+                2
+            } else if class.is_test {
+                1
+            } else {
+                0
+            }
+        });
+        (tier, path.matches('/').count(), path.clone())
+    });
+}
+
+fn ranked_definitions(
+    live: &LiveIndex,
+    name: &str,
+    kind: Option<&str>,
+    symbol_line: Option<u32>,
+) -> Vec<(String, u32)> {
+    let mut paths =
+        crate::index_lifecycle::guidance::reference_read::symbol_candidate_paths(live, name);
+    rank_definition_paths(live, &mut paths);
+    let mut definitions = Vec::new();
+    for path in paths {
+        let Some(file) = live.get_file(&path) else {
+            continue;
+        };
+        let lines = match resolve_symbol_selector(file, name, kind, symbol_line) {
+            SymbolSelectorMatch::Selected(_, symbol) => vec![symbol.line_range.0],
+            SymbolSelectorMatch::Ambiguous(lines) => lines,
+            SymbolSelectorMatch::NotFound => Vec::new(),
+        };
+        definitions.extend(lines.into_iter().map(|line| (path.clone(), line + 1)));
+    }
+    definitions
+}
+
+fn definitions_note(name: &str, total: usize, shown: usize, single_file: Option<&str>) -> String {
+    let mut note = format!("\"{name}\" has {total} definitions");
+    if let Some(path) = single_file {
+        note.push_str(&format!(" in {path}"));
+    }
+    if shown < total {
+        note.push_str(&format!("; showing {shown}"));
+        if single_file.is_none() {
+            note.push_str(" (source first, then tests, then vendor)");
+        }
+    }
+    note.push_str(match single_file {
+        Some(_) => ". Pass symbol_line= to choose.",
+        None => ". Pass path= to choose.",
+    });
+    note
+}
+
+fn listed_with_more(items: &[String]) -> String {
+    let mut listed: Vec<String> = items.iter().take(NEAR_MATCHES).cloned().collect();
+    if items.len() > NEAR_MATCHES {
+        listed.push(format!("+{} more", items.len() - NEAR_MATCHES));
+    }
+    listed.join(", ")
+}
+
+fn near_symbols(generation: &PublishedGeneration, name: &str) -> Vec<String> {
+    let refused = search_refusal_predicate(generation);
+    let searched = serde_json::from_value(json!({"query": name, "limit": NEAR_MATCHES}))
+        .ok()
+        .and_then(|input| {
+            crate::index_lifecycle::guidance::search::execute_symbol_search_for_code_mode(
+                &generation.live,
+                &input,
+                &refused,
+            )
+            .ok()
+        })
+        .map(|exec| {
+            exec.result
+                .hits
+                .iter()
+                .take(NEAR_MATCHES)
+                .map(|hit| format!("{} ({}:{})", hit.name, hit.path, hit.line))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if !searched.is_empty() {
+        return searched;
+    }
+    let mut close: Vec<(usize, &str, &str, u32)> = Vec::new();
+    for (path, file) in generation.live.all_files() {
+        if refused(path) {
+            continue;
+        }
+        for symbol in &file.symbols {
+            if let Some(distance) = crate::index_lifecycle::guidance::edit_body::bounded_levenshtein(
+                name,
+                &symbol.name,
+                2,
+            ) {
+                close.push((distance, &symbol.name, path, symbol.line_range.0 + 1));
+            }
+        }
+    }
+    close.sort_unstable();
+    close.dedup();
+    close
+        .into_iter()
+        .take(NEAR_MATCHES)
+        .map(|(_, symbol, path, line)| format!("{symbol} ({path}:{line})"))
+        .collect()
+}
+
+fn with_near(message: String, near: &[String]) -> String {
+    if near.is_empty() {
+        message
+    } else {
+        format!("{message}. Near: {}", near.join(", "))
+    }
+}
+
+fn symbol_not_found(
+    generation: &PublishedGeneration,
+    name: &str,
+    message: String,
+) -> CodeBackendError {
+    CodeBackendError::refusal(
+        "not_found",
+        with_near(message, &near_symbols(generation, name)),
+    )
+}
+
+fn near_paths(generation: &PublishedGeneration, path: &str) -> Vec<String> {
+    let refused = search_refusal_predicate(generation);
+    crate::index_lifecycle::guidance::file_read::suggest_similar_files(&generation.live, path)
+        .into_iter()
+        .filter(|candidate| !refused(candidate))
+        .take(NEAR_MATCHES)
+        .collect()
+}
+
+fn file_not_found(generation: &PublishedGeneration, path: &str) -> CodeBackendError {
+    CodeBackendError::refusal(
+        "not_found",
+        crate::index_lifecycle::guidance::file_read::not_found_file_with_suggestions(
+            path,
+            &near_paths(generation, path),
+        ),
+    )
+}
+
 fn direct_read_refusal(live: &LiveIndex, path: &str) -> Option<CodeBackendError> {
     use crate::index_lifecycle::guidance::read_gate;
 

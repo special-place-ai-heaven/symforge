@@ -1156,7 +1156,7 @@ fn a_failed_call_keeps_the_notes_of_its_adjusted_arguments() {
         r#"call 1 file_content: Ignored "end_linee": not an argument; did you mean "end_line"?"#
     );
     assert!(
-        notes[1].starts_with("call 1 file_content: invalid_path"),
+        notes[1].starts_with("call 1 file_content: not_found: File not found: src/nope.rs"),
         "{notes:?}"
     );
 }
@@ -1474,5 +1474,263 @@ fn blank_required_name_is_a_value_not_an_abort() {
             && out.notes[0].contains("\"name\""),
         "{:?}",
         out.notes
+    );
+}
+
+fn repo_backend(
+    files: &[(&str, &str)],
+) -> (tempfile::TempDir, symforge::codemode::LocalCodeBackend) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (path, text) in files {
+        let full = dir.path().join(path);
+        std::fs::create_dir_all(full.parent().expect("parent")).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+    let backend =
+        symforge::codemode::LocalCodeBackend::open_read_only(dir.path()).expect("open backend");
+    (dir, backend)
+}
+
+fn row_places(value: &Value) -> Vec<(String, u64)> {
+    value
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| {
+            (
+                row["path"].as_str().expect("path").to_owned(),
+                row["start_line"].as_u64().expect("start_line"),
+            )
+        })
+        .collect()
+}
+
+const TWO_MAKES: &str = "pub struct A;\nimpl A {\n    pub fn make() {}\n}\npub struct B;\nimpl B {\n    pub fn make() {}\n}\n";
+
+#[test]
+fn get_symbol_ambiguous_returns_ranked_rows() {
+    let (_dir, backend) = repo_backend(&[
+        ("src/a.rs", "pub fn new() {}\n"),
+        ("src/b/c.rs", "pub fn new() {}\n"),
+        ("src/x/y/z.rs", "pub fn new() {}\n"),
+        ("tests/t.rs", "pub fn new() {}\n"),
+        ("tests/deep/u.rs", "pub fn new() {}\n"),
+        ("vendor/v.rs", "pub fn new() {}\n"),
+        ("vendor/w.rs", "pub fn new() {}\n"),
+    ]);
+    let (value, notes) = served(&backend, r#"get_symbol(name="new")"#);
+    let paths: Vec<String> = row_places(&value)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "src/a.rs",
+            "src/b/c.rs",
+            "src/x/y/z.rs",
+            "tests/t.rs",
+            "tests/deep/u.rs"
+        ],
+        "{value}"
+    );
+    assert!(
+        value
+            .as_array()
+            .expect("rows")
+            .iter()
+            .all(|row| row["refusal"].is_null() && row["source"].is_string()),
+        "{value}"
+    );
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 get_symbol: "new" has 7 definitions; showing 5 (source first, then tests, then vendor). Pass path= to choose."#
+                .to_owned()
+        ]
+    );
+}
+
+#[test]
+fn get_symbol_same_name_twice_in_one_file_returns_both_rows() {
+    let (_dir, backend) = repo_backend(&[("src/lib.rs", TWO_MAKES)]);
+    for snippet in [
+        r#"get_symbol(name="make")"#,
+        r#"get_symbol(path="src/lib.rs", name="make")"#,
+    ] {
+        let (value, notes) = served(&backend, snippet);
+        assert_eq!(
+            row_places(&value),
+            vec![("src/lib.rs".to_owned(), 3), ("src/lib.rs".to_owned(), 7)],
+            "{snippet}: {value}"
+        );
+        assert_eq!(
+            notes,
+            vec![
+                r#"call 1 get_symbol: "make" has 2 definitions in src/lib.rs. Pass symbol_line= to choose."#
+                    .to_owned()
+            ],
+            "{snippet}"
+        );
+    }
+}
+
+#[test]
+fn symbol_context_ambiguous_answers_the_top_definition_and_names_the_others() {
+    let (_dir, backend) = repo_backend(&[
+        ("src/b.rs", "pub fn shared() {}\n"),
+        ("src/a.rs", "pub fn shared() {}\n"),
+        ("src/c/d.rs", "pub fn shared() {}\n"),
+        ("tests/t.rs", "pub fn shared() {}\n"),
+        ("vendor/v.rs", "pub fn shared() {}\n"),
+    ]);
+    let (value, notes) = served(&backend, r#"symbol_context(name="shared")"#);
+    assert_eq!(value["path"], "src/a.rs", "{value}");
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 symbol_context: "shared" is defined in 5 files; answered for src/a.rs:1. Others: src/b.rs, src/c/d.rs, tests/t.rs, +1 more. Pass path= to choose."#
+                .to_owned()
+        ]
+    );
+
+    let (_dir, backend) = repo_backend(&[("src/lib.rs", TWO_MAKES)]);
+    let (value, notes) = served(
+        &backend,
+        r#"symbol_context(name="make", path="src/lib.rs")"#,
+    );
+    assert_eq!(value["path"], "src/lib.rs", "{value}");
+    assert!(
+        value["body"]
+            .as_str()
+            .is_some_and(|body| body.contains("make")),
+        "{value}"
+    );
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 symbol_context: "make" is defined 2 times in src/lib.rs; answered for src/lib.rs:3. Others: src/lib.rs:7. Pass symbol_line= to choose."#
+                .to_owned()
+        ]
+    );
+}
+
+#[test]
+fn symbol_context_not_found_lists_near_symbols() {
+    let (_dir, backend) = repo_backend(&[("src/a.rs", "pub struct Foo;\n")]);
+    let out = CodeModeRunner::default().execute(r#"symbol_context(name="Fooo")"#, &backend);
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+    let value = out.value.expect("value");
+    assert_eq!(value["error"], "not_found", "{value}");
+    let message = value["message"].as_str().expect("message");
+    assert!(message.contains("Near: Foo (src/a.rs:1)"), "{message}");
+    assert_eq!(
+        out.notes,
+        vec![format!("call 1 symbol_context: not_found: {message}")]
+    );
+}
+
+#[test]
+fn near_symbols_fall_back_to_edit_distance_when_the_search_finds_nothing() {
+    let (_dir, backend) = friction_backend();
+    for name in ["sample", "smaple_target"] {
+        let out = CodeModeRunner::default()
+            .execute(&format!(r#"symbol_context(name="{name}")"#), &backend);
+        let value = out.value.expect("value");
+        assert!(
+            value["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("Near: sample_target (src/lib.rs:1)")),
+            "{name}: {value}"
+        );
+    }
+    let out = CodeModeRunner::default().execute(r#"get_symbol(name="smaple_target")"#, &backend);
+    assert_eq!(out.value.expect("value")[0]["refusal"], "not_found");
+    assert_eq!(
+        out.notes,
+        vec![
+            r#"call 1 get_symbol: "smaple_target" not found. Near: sample_target (src/lib.rs:1)"#
+                .to_owned()
+        ]
+    );
+}
+
+#[test]
+fn file_content_missing_path_is_not_found_with_near_paths() {
+    let (_dir, backend) = friction_backend();
+    let out = CodeModeRunner::default().execute(r#"file_content(path="src/lib.r")"#, &backend);
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+    let value = out.value.expect("value");
+    assert_eq!(value["error"], "not_found", "{value}");
+    let message = value["message"].as_str().expect("message");
+    assert!(
+        message.contains("src/lib.rs") && !message.contains("invalid_path"),
+        "{message}"
+    );
+}
+
+#[test]
+fn inspect_match_and_file_context_missing_file_give_not_found_values_with_near_paths() {
+    let (_dir, backend) = friction_backend();
+    for snippet in [
+        r#"inspect_match(path="src/lib.r", line=1)"#,
+        r#"file_context(path="src/lib.r")"#,
+    ] {
+        let out = CodeModeRunner::default().execute(snippet, &backend);
+        assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+        let value = out.value.expect("value");
+        assert_eq!(value["error"], "not_found", "{snippet}: {value}");
+        assert!(
+            value["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("Did you mean: src/lib.rs")),
+            "{snippet}: {value}"
+        );
+    }
+}
+
+#[test]
+fn find_dependents_missing_path_returns_empty_list_and_a_near_note() {
+    let (_dir, backend) = friction_backend();
+    let out = CodeModeRunner::default().execute(r#"find_dependents(path="src/lib.r")"#, &backend);
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+    assert_eq!(out.value, Some(json!([])));
+    assert_eq!(out.notes.len(), 1, "{:?}", out.notes);
+    assert!(
+        out.notes[0].starts_with("call 1 find_dependents: not_found: ")
+            && out.notes[0].contains("Did you mean: src/lib.rs"),
+        "{:?}",
+        out.notes
+    );
+}
+
+#[test]
+fn no_message_prints_the_kind_twice() {
+    let (_dir, backend) = friction_backend();
+    for snippet in [
+        r#"find_references(name=" ")"#,
+        r#"symbol_context(name=" ")"#,
+        r#"get_symbol(targets="src/lib.rs")"#,
+        r#"search_text(query="sample_target", terms="x")"#,
+    ] {
+        let out = CodeModeRunner::default().execute(snippet, &backend);
+        assert_eq!(out.status, ExecuteStatus::Ok, "{snippet}: {out:?}");
+        let rendered = format!("{:?} {:?}", out.value, out.notes);
+        assert!(
+            !rendered.contains("invalid_request: invalid_request"),
+            "{snippet}: {rendered}"
+        );
+        if let Some(message) = out.value.as_ref().and_then(|v| v["message"].as_str()) {
+            assert!(
+                !message.starts_with("invalid_request:"),
+                "{snippet}: {message}"
+            );
+        }
+    }
+    let error = CodeBackendError::invalid_args("invalid_request: get_symbol requires a name.");
+    assert_eq!(error.message, "get_symbol requires a name.");
+    assert_eq!(
+        error.to_string(),
+        "invalid_request: get_symbol requires a name."
     );
 }

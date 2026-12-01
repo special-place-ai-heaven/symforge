@@ -199,7 +199,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
                 py_type: "str",
                 required: false,
                 default_repr: "\"\"",
-                doc: "Relative file path when reading one symbol.",
+                doc: "Relative file path when reading one symbol. Omitted: up to 5 definitions of name are served, source then tests then vendor, with a note giving the count.",
             },
             ParamSpec {
                 name: "name",
@@ -685,7 +685,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
                 py_type: "str | None",
                 required: false,
                 default_repr: "None",
-                doc: "Disambiguating file path.",
+                doc: "Disambiguating file path. Omitted: the top definition (source, then tests, then vendor) is answered and a note names the others.",
             },
             ParamSpec {
                 name: "symbol_kind",
