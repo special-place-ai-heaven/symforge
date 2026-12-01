@@ -313,13 +313,18 @@ impl SymForgeServer {
     }
 }
 
-const WITHHELD_FILES_MEANING: &str = "withheld_files counts files in this call's search scope that were not searched because they are withheld; they may or may not contain matches, and the number is not a count of files with more hits. For find_references, find_dependents, symbol_context and file_context consumers it counts every withheld file in a language that could hold the reference, because withheld content is never read. withheld_listed, where present, names the first 10 by path with reason and rule_ids. Search never returns hit lines inside a withheld file; a direct read (file_context or file_content) of a listed path reports the refusal with each finding's rule and line, never its bytes";
+const WITHHELD_FILES_MEANING: &str = "withheld_files counts files in this call's search scope that were not searched because they are withheld; they may or may not contain matches, and the number is not a count of files with more hits. For find_references, find_dependents, symbol_context and file_context consumers it counts every withheld file in a language that could hold the reference, because withheld content is never read. withheld_listed, where present, names the first 10 by path with reason and rule_ids; each file is listed once per execution, so a later notice leaves out files an earlier notice listed while its withheld_files still counts them. Search never returns hit lines inside a withheld file. A direct read (file_context or file_content) of a file withheld as sensitive_path, sensitive_content, content_not_inspected or unverified_since_restore reports the refusal with each finding's rule and line, never its bytes; an oversized file is held from search only, and file_content reads it unless it is too large to scan for secrets, which is refused as not inspected";
 
 const WITHHELD_FILES_REMEDIATION: &str = "; for a false positive, secret_remediate with action dismiss and the finding ids from that read previews a dismissal, and applying it needs operator approval";
 
 fn withheld_files_meaning() -> String {
     let mut meaning = WITHHELD_FILES_MEANING.to_string();
-    if super::surface_probe::enforce_compact_surface("secret_remediate").is_ok() {
+    if super::surface_probe::allow_list_refusal("secret_remediate", None).is_none()
+        && !super::surface_probe::compact_surface_blocks(
+            super::surface_probe::connection_surface_or_env(),
+            "secret_remediate",
+        )
+    {
         meaning.push_str(WITHHELD_FILES_REMEDIATION);
     }
     meaning

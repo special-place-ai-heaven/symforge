@@ -193,8 +193,12 @@ fn withheld_listing_server() -> (TempDir, SymForgeServer) {
 const WITHHELD_LISTING_SCRIPT: &str = "a = search_text(query=\"add_pair\", path_prefix=\"lib\")\nb = find_references(name=\"add_pair\")\nlen(a) + len(b)";
 
 async fn withheld_listing_tail(server: &SymForgeServer) -> (Value, Value) {
+    withheld_script_tail(server, WITHHELD_LISTING_SCRIPT).await
+}
+
+async fn withheld_script_tail(server: &SymForgeServer, script: &str) -> (Value, Value) {
     let res = server
-        .dispatch_tool_result_for_tests("code_execute", json!({"code": WITHHELD_LISTING_SCRIPT}))
+        .dispatch_tool_result_for_tests("code_execute", json!({"code": script}))
         .await
         .expect("code_execute");
     let text = first_text_block(&res).to_owned();
@@ -236,9 +240,11 @@ async fn code_execute_notices_list_in_scope_withheld_files_and_mirror_them_in_me
         .iter()
         .map(|entry| entry["path"].as_str().expect("listed path"))
         .collect();
-    let mut expected = vec!["lib/held.rs".to_string()];
-    expected.extend((0..9).map(|i| format!("src/held_{i:02}.rs")));
-    assert_eq!(listed, expected, "{tail}");
+    let expected: Vec<String> = (0..9).map(|i| format!("src/held_{i:02}.rs")).collect();
+    assert_eq!(
+        listed, expected,
+        "lib/held.rs was listed by the first notice: {tail}"
+    );
     assert_eq!(meta["notices"], tail["notices"], "{meta}");
     let meaning = tail["withheld_files_meaning"]
         .as_str()
@@ -249,6 +255,8 @@ async fn code_execute_notices_list_in_scope_withheld_files_and_mirror_them_in_me
         "every withheld file in a language that could hold the reference",
         "file_context or file_content",
         "rule and line",
+        "listed once per execution",
+        "an oversized file is held from search only",
     ] {
         assert!(
             meaning.contains(phrase),
@@ -269,6 +277,49 @@ async fn code_execute_notices_list_in_scope_withheld_files_and_mirror_them_in_me
         meaning.contains("secret_remediate"),
         "the full surface names the remediation tool: {meaning}"
     );
+
+    let (tail, _) = {
+        let _surface = stel_surface_env::set_symforge_surface("full");
+        symforge::protocol::surface_probe::with_connection_surface(
+            Some(SurfaceProfile::Code),
+            withheld_listing_tail(&server),
+        )
+        .await
+    };
+    let meaning = tail["withheld_files_meaning"].as_str().unwrap_or_default();
+    assert!(
+        !meaning.is_empty() && !meaning.contains("secret_remediate"),
+        "a code-surface connection served by a full-env process cannot call secret_remediate: {meaning}"
+    );
+}
+
+#[tokio::test]
+async fn code_execute_lists_each_withheld_file_once_per_execution() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let (_dir, server) = withheld_listing_server();
+    let (tail, meta) = {
+        let _surface = stel_surface_env::set_symforge_surface("code");
+        withheld_script_tail(
+            &server,
+            "a = search_text(query=\"add_pair\", path_prefix=\"lib\")
+b = search_text(query=\"add_pair\", path_prefix=\"lib\")
+len(a) + len(b)",
+        )
+        .await
+    };
+    let notices = &tail["notices"];
+    assert_eq!(notices[0]["withheld_files"], 1, "{tail}");
+    assert_eq!(
+        notices[0]["withheld_listed"][0]["path"], "lib/held.rs",
+        "{tail}"
+    );
+    assert_eq!(notices[1]["call"], 2, "{tail}");
+    assert_eq!(notices[1]["withheld_files"], 1, "{tail}");
+    assert!(
+        notices[1].get("withheld_listed").is_none(),
+        "the second notice must not repeat lib/held.rs: {tail}"
+    );
+    assert_eq!(meta["notices"], tail["notices"], "{meta}");
 }
 
 #[tokio::test]

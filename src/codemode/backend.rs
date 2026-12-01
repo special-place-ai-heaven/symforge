@@ -1245,12 +1245,9 @@ fn execute_value_on_generation(
             if q.is_empty() {
                 return Err(CodeBackendError::invalid_args("query must be non-empty"));
             }
-            let scope = match input.path_prefix.as_deref().map(str::trim) {
-                Some(p) if !p.is_empty() => {
-                    crate::live_index::search::PathScope::Prefix(p.to_owned())
-                }
-                _ => crate::live_index::search::PathScope::Any,
-            };
+            let scope = crate::index_lifecycle::guidance::filters::normalize_path_prefix(
+                input.path_prefix.as_deref(),
+            );
             if input.resolve == Some(true) {
                 let view = generation
                     .live
@@ -2079,12 +2076,9 @@ fn execute_value_on_generation(
 
         CodeReadOp::WithheldFiles => {
             let input: WithheldFilesInput = decode_op_args(op, kwargs)?;
-            let scope = match input.path_prefix.as_deref().map(str::trim) {
-                Some(p) if !p.is_empty() => {
-                    crate::live_index::search::PathScope::Prefix(p.to_owned())
-                }
-                _ => crate::live_index::search::PathScope::Any,
-            };
+            let scope = crate::index_lifecycle::guidance::filters::normalize_path_prefix(
+                input.path_prefix.as_deref(),
+            );
             let entries = withheld_catalog_entries(generation, |path| scope.matches(path));
             let cap = input.limit.unwrap_or(50).clamp(1, 200) as usize;
             completeness.omitted_rows = entries.len().saturating_sub(cap);
@@ -2110,21 +2104,23 @@ struct WithheldFilesInput {
 }
 
 fn withheld_file_row(live: &LiveIndex, entry: &WithheldFileEntry) -> Value {
-    let mut findings: Vec<Value> = direct_read_refusal(live, &entry.path)
+    let findings: Vec<Value> = direct_read_refusal(live, &entry.path)
         .map(|refusal| refusal.withheld)
         .unwrap_or_default()
         .into_iter()
         .flat_map(|meta| meta.findings)
         .filter(|finding| finding.line_start > 0)
-        .map(|finding| {
+        .map(|finding| (finding.line_start, finding.line_end, finding.rule_id))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(|(line_start, line_end, rule_id)| {
             json!({
-                "rule_id": finding.rule_id,
-                "line_start": finding.line_start,
-                "line_end": finding.line_end,
+                "rule_id": rule_id,
+                "line_start": line_start,
+                "line_end": line_end,
             })
         })
         .collect();
-    findings.dedup();
     json!({
         "path": entry.path,
         "reason": entry.reason,
@@ -2960,6 +2956,13 @@ mod refusal_predicate_tests {
         assert_eq!(capped.completeness.omitted_rows, 2);
         let partial_segment = run_named_op(&shared, "withheld_files", json!({"path_prefix": "sr"}));
         assert_eq!(partial_segment.value, json!({"total": 0, "files": []}));
+        for spelling in ["./src", "src\\", "/src/", " src "] {
+            let spelled = run_named_op(&shared, "withheld_files", json!({"path_prefix": spelling}));
+            assert_eq!(
+                spelled.value, scoped.value,
+                "path_prefix {spelling:?} must scope like search_text"
+            );
+        }
     }
 
     #[test]

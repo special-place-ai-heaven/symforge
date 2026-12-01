@@ -315,6 +315,11 @@ fn execute_script_inner(
                                 result.withheld.retain(|meta| {
                                     !notices.iter().any(|notice| notice.withheld.contains(meta))
                                 });
+                                result.completeness.withheld_listed.retain(|entry| {
+                                    !notices.iter().any(|notice| {
+                                        notice.completeness.withheld_listed.contains(entry)
+                                    })
+                                });
                                 if !result.completeness.is_empty() || !result.withheld.is_empty() {
                                     notices.push(super::CodeReadNotice {
                                         call: host_calls,

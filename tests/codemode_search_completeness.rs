@@ -84,6 +84,23 @@ fn notice(call: usize, op: &str, omitted_rows: usize, withheld: &[&str]) -> Valu
     notice
 }
 
+fn listed_once(notices: Vec<Value>) -> Value {
+    let mut listed = std::collections::HashSet::new();
+    let notices: Vec<Value> = notices
+        .into_iter()
+        .map(|mut notice| {
+            if let Some(entries) = notice["withheld_listed"].as_array_mut() {
+                entries.retain(|entry| listed.insert(entry["path"].clone()));
+                if entries.is_empty() {
+                    notice.as_object_mut().unwrap().remove("withheld_listed");
+                }
+            }
+            notice
+        })
+        .collect();
+    Value::Array(notices)
+}
+
 #[test]
 fn transformed_script_keeps_call_order_and_exact_symbol_reference_and_dependent_counts() {
     let repo = fixture();
@@ -100,7 +117,7 @@ deps = find_dependents(path="src/target.rs", name="witness_target", limit=1, max
     assert_eq!(output["value"]["symbol_names"].as_array().unwrap().len(), 1);
     assert_eq!(
         output["notices"],
-        json!([
+        listed_once(vec![
             notice(1, "search_symbols", 2, SYMBOL_SCOPE),
             notice(2, "find_references", 2, CODE_CORPUS),
             notice(3, "find_dependents", 2, RUST_CORPUS),
@@ -125,7 +142,7 @@ counts = search_text(query="witness_marker", group_by="count", path_prefix="src"
     );
     assert_eq!(
         output["notices"],
-        json!([
+        listed_once(vec![
             notice(1, "search_text", 0, RUST_SCOPE),
             notice(2, "search_text", 1, RUST_SCOPE),
         ])
@@ -147,7 +164,7 @@ structural = search_text(query="target::witness_target()", structural=True, path
     assert_eq!(output["value"], json!([1, 1]));
     assert_eq!(
         output["notices"],
-        json!([
+        listed_once(vec![
             notice(1, "search_text", 2, RUST_SCOPE),
             notice(2, "search_text", 2, RUST_SCOPE),
         ])
@@ -219,7 +236,10 @@ counts = search_text(query="target::witness_target()", structural=True, group_by
         item["unparsed_files"] = json!(1);
         item["omitted_rows_inexact"] = json!(true);
     }
-    assert_eq!(output["notices"], json!([line_notice, count_notice]));
+    assert_eq!(
+        output["notices"],
+        listed_once(vec![line_notice, count_notice])
+    );
     assert!(!output.to_string().contains("dense.rs"));
 }
 
@@ -399,7 +419,7 @@ deps = find_dependents(path="src/target.rs", name="no_fixture_match")
     assert_eq!(output["value"], json!([0, 0, 0]));
     assert_eq!(
         output["notices"],
-        json!([
+        listed_once(vec![
             notice(1, "find_references", 0, CODE_CORPUS),
             notice(2, "find_references", 0, CODE_CORPUS),
             notice(3, "find_dependents", 0, RUST_CORPUS),
