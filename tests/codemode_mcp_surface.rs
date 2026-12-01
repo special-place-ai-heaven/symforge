@@ -678,6 +678,8 @@ async fn code_surface_refusal_names_the_matching_code_function() {
     );
     let aliased = refusal("get_file_content");
     assert!(aliased.contains("file_content(path="), "{aliased}");
+    let dependents = refusal("find_dependents");
+    assert!(dependents.contains("find_dependents(path="), "{dependents}");
     let edit = refusal("replace_symbol_body");
     assert!(edit.contains("symforge_edit"), "{edit}");
     let health = refusal("health");

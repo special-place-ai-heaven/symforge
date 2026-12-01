@@ -1677,13 +1677,94 @@ fn get_symbol_serves_every_definition_that_shares_a_start_line() {
         );
         assert_eq!(
             notes,
+            vec![r#"call 1 get_symbol: "make" has 2 definitions in src/lib.rs."#.to_owned()],
+            "{snippet}"
+        );
+    }
+}
+
+#[test]
+fn symbol_context_answers_the_first_of_definitions_that_share_a_start_line() {
+    let (_dir, backend) = repo_backend(&[(
+        "src/lib.rs",
+        "pub struct A; impl A { pub fn make() {} } pub struct B; impl B { pub fn make() {} }\n",
+    )]);
+    for snippet in [
+        r#"symbol_context(name="make")"#,
+        r#"symbol_context(name="make", path="src/lib.rs")"#,
+    ] {
+        let (value, notes) = served(&backend, snippet);
+        assert_eq!(value["path"], "src/lib.rs", "{snippet}: {value}");
+        assert!(
+            value["body"]
+                .as_str()
+                .is_some_and(|body| body.contains("make")),
+            "{snippet}: {value}"
+        );
+        assert_eq!(
+            notes,
             vec![
-                r#"call 1 get_symbol: "make" has 2 definitions in src/lib.rs. Pass symbol_line= to choose."#
+                r#"call 1 symbol_context: "make" is defined 2 times on src/lib.rs:1; answered for the first."#
                     .to_owned()
             ],
             "{snippet}"
         );
     }
+}
+
+#[test]
+fn symbol_context_in_several_files_also_counts_the_chosen_file() {
+    let (_dir, backend) = repo_backend(&[
+        ("src/a.rs", TWO_MAKES),
+        ("src/b/c.rs", "pub fn make() {}\n"),
+    ]);
+    let (value, notes) = served(&backend, r#"symbol_context(name="make")"#);
+    assert_eq!(value["path"], "src/a.rs", "{value}");
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 symbol_context: "make" is defined in 2 files, 2 times in src/a.rs; answered for src/a.rs:3. Others: src/b/c.rs. Pass path= to choose."#
+                .to_owned()
+        ]
+    );
+}
+
+#[test]
+fn get_symbol_fills_its_slots_with_readable_definitions_first() {
+    let canary = "synthetic-canary-".repeat(5);
+    let refused = format!("password = \"{canary}\"\n\ndef callback():\n    return 42\n");
+    let (_dir, backend) = repo_backend(&[
+        ("a.py", refused.as_str()),
+        ("p/b.py", "def callback():\n    return 1\n"),
+        ("p/c.py", "def callback():\n    return 1\n"),
+        ("p/d.py", "def callback():\n    return 1\n"),
+        ("p/e.py", "def callback():\n    return 1\n"),
+        ("p/f.py", "def callback():\n    return 1\n"),
+    ]);
+    let (value, _notes) = served(&backend, r#"get_symbol(name="callback")"#);
+    let paths: Vec<String> = row_places(&value)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    assert_eq!(
+        paths,
+        vec!["p/b.py", "p/c.py", "p/d.py", "p/e.py", "p/f.py"],
+        "{value}"
+    );
+    assert!(!value.to_string().contains(&canary), "{value}");
+}
+
+#[test]
+fn not_found_near_matches_skip_a_sensitive_name() {
+    let canary = ["runtime", "-", "canary", "-", "segment"].concat();
+    let (_dir, backend) = repo_backend(&[("docs/a.md", &format!("# token {canary}\n\ntext\n"))]);
+    let (_value, notes) = served(&backend, &format!(r#"get_symbol(name="token {canary}x")"#));
+    assert!(
+        notes.iter().any(|note| note.contains("Near: ")),
+        "{notes:?}"
+    );
+    let (_value, notes) = served(&backend, &format!(r#"get_symbol(name="token={canary}")"#));
+    assert!(notes.is_empty(), "{notes:?}");
 }
 
 #[test]

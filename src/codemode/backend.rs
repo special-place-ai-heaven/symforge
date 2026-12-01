@@ -512,7 +512,7 @@ fn execute_value_on_generation(
 
         CodeReadOp::GetSymbol => {
             let input: crate::protocol::tools::GetSymbolInput = decode_op_args(op, kwargs, notes)?;
-            let mut owned_note: Option<(String, usize, Option<String>)> = None;
+            let mut owned_note: Option<DefinitionsNote> = None;
             let mut listed_targets = input.targets.filter(|list| !list.is_empty());
             let cap = crate::index_lifecycle::guidance::read_contract::MAX_SYMBOL_TARGETS;
             if let Some(list) = listed_targets.as_mut()
@@ -565,10 +565,13 @@ fn execute_value_on_generation(
                         }
                         if definitions.len() > 1 {
                             let first = &definitions[0].0;
-                            let single_file = definitions
-                                .iter()
-                                .all(|(path, _)| path == first)
-                                .then(|| first.clone());
+                            let single_file =
+                                definitions.iter().all(|(path, _)| path == first).then(|| {
+                                    let one_line = definitions
+                                        .iter()
+                                        .all(|(_, line)| *line == definitions[0].1);
+                                    (first.clone(), one_line)
+                                });
                             owned_note = Some((input.name.clone(), definitions.len(), single_file));
                         }
                         let mut locations = definitions;
@@ -748,6 +751,9 @@ fn execute_value_on_generation(
                                 target.symbol_line,
                             );
                             let total = candidates.len();
+                            let one_line = candidates
+                                .iter()
+                                .all(|(_, sym)| sym.line_range.0 == candidates[0].1.line_range.0);
                             for (_idx, sym) in candidates.into_iter().take(SHOWN_DEFINITIONS) {
                                 let span = sym.display_span(Some(file.language));
                                 results.push(source_row(
@@ -765,6 +771,7 @@ fn execute_value_on_generation(
                                     total,
                                     total.min(SHOWN_DEFINITIONS),
                                     Some(&norm_path),
+                                    one_line,
                                 ));
                             }
                         }
@@ -794,6 +801,7 @@ fn execute_value_on_generation(
                 }
             }
             if let Some((name, total, single_file)) = owned_note {
+                let (single_file, one_line) = single_file.unzip();
                 let shown = results
                     .iter()
                     .filter(|row| row["source"].is_string())
@@ -803,6 +811,7 @@ fn execute_value_on_generation(
                     total,
                     shown,
                     single_file.as_deref(),
+                    one_line.unwrap_or(false),
                 ));
             }
             if !unselected.is_empty() {
@@ -1620,19 +1629,53 @@ fn execute_value_on_generation(
             } = &view
                 && let Some((first, rest)) = candidate_lines.split_first()
             {
+                let first_line = first + 1;
                 other_lines = rest.iter().map(|line| line + 1).collect();
-                view = capture(Some(first + 1));
+                view = capture(Some(first_line));
+                if matches!(view, ContextBundleView::AmbiguousSymbol { .. })
+                    && let Some(file) = generation.live.get_file(&target_path)
+                    && let Some(&(sym_idx, sym_rec)) = find_candidates_cascade(
+                        file,
+                        &input.name,
+                        input.symbol_kind.as_deref(),
+                        Some(first_line),
+                    )
+                    .first()
+                {
+                    view = generation.live.capture_context_bundle_for_symbol(
+                        &target_path,
+                        file,
+                        &input.name,
+                        sym_idx,
+                        sym_rec,
+                        usize::MAX,
+                    );
+                }
             }
             match view {
                 ContextBundleView::Found(found) => {
                     on_commitment_read(&target_path);
-                    let answered = format!("{}:{}", found.file_path, found.line_range.0 + 1);
+                    let answered_line = found.line_range.0 + 1;
+                    let answered = format!("{}:{answered_line}", found.file_path);
                     if !other_files.is_empty() {
+                        let same_file = if other_lines.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", {} times in {target_path}", other_lines.len() + 1)
+                        };
                         notes.push(format!(
-                            "\"{}\" is defined in {} files; answered for {answered}. Others: {}. Pass path= to choose.",
+                            "\"{}\" is defined in {} files{same_file}; answered for {answered}. Others: {}. Pass path= to choose.",
                             input.name,
                             other_files.len() + 1,
                             listed_with_more(&other_files)
+                        ));
+                    } else if !other_lines.is_empty()
+                        && other_lines.iter().all(|line| *line == answered_line)
+                    {
+                        notes.push(format!(
+                            "\"{}\" is defined {} times on {answered}; answered for the first.",
+                            input.name,
+                            other_lines.len() + 1
                         ));
                     } else if !other_lines.is_empty() {
                         let others: Vec<String> = other_lines
@@ -1781,7 +1824,12 @@ fn execute_value_on_generation(
                     "ambiguous_symbol",
                     format!(
                         "Ambiguous symbol '{}' in {} at lines {:?}; pass `symbol_line`",
-                        input.name, target_path, candidate_lines
+                        input.name,
+                        target_path,
+                        candidate_lines
+                            .iter()
+                            .map(|line| line + 1)
+                            .collect::<Vec<_>>()
                     ),
                 )),
                 ContextBundleView::FileNotFound { path } => Err(file_not_found(generation, &path)),
@@ -2686,6 +2734,8 @@ fn check_secret_or_scope_refusal(live: &LiveIndex, norm_path: &str) -> Option<St
 }
 
 const SHOWN_DEFINITIONS: usize = 5;
+
+type DefinitionsNote = (String, usize, Option<(String, bool)>);
 const NEAR_MATCHES: usize = 3;
 
 fn rank_definition_paths(live: &LiveIndex, paths: &mut [String]) {
@@ -2729,7 +2779,13 @@ fn ranked_definitions(
     definitions
 }
 
-fn definitions_note(name: &str, total: usize, shown: usize, single_file: Option<&str>) -> String {
+fn definitions_note(
+    name: &str,
+    total: usize,
+    shown: usize,
+    single_file: Option<&str>,
+    one_line: bool,
+) -> String {
     let mut note = format!("\"{name}\" has {total} definitions");
     if let Some(path) = single_file {
         note.push_str(&format!(" in {path}"));
@@ -2741,6 +2797,7 @@ fn definitions_note(name: &str, total: usize, shown: usize, single_file: Option<
         }
     }
     note.push_str(match single_file {
+        Some(_) if one_line => ".",
         Some(_) => ". Pass symbol_line= to choose.",
         None => ". Pass path= to choose.",
     });
@@ -2756,6 +2813,9 @@ fn listed_with_more(items: &[String]) -> String {
 }
 
 fn near_symbols(generation: &PublishedGeneration, name: &str) -> Vec<String> {
+    if crate::knowledge::guard_query(name).is_err() {
+        return Vec::new();
+    }
     let refused = search_refusal_predicate(generation);
     let searched = serde_json::from_value(json!({"query": name, "limit": NEAR_MATCHES}))
         .ok()

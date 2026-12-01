@@ -310,9 +310,17 @@ pub fn enforce_compact_surface(tool_name: &str) -> Result<(), rmcp::ErrorData> {
 fn code_surface_refusal(tool_name: &str) -> String {
     let route = if let Some(op) = crate::codemode::CodeReadOp::from_cli_name(tool_name) {
         let descriptor = op.descriptor();
-        let call = ["name", "query", "path"]
+        let has = |arg: &str, required_only: bool| {
+            descriptor
+                .params
+                .iter()
+                .any(|param| param.name == arg && (param.required || !required_only))
+        };
+        let args = ["name", "query", "path"];
+        let call = args
             .into_iter()
-            .find(|arg| descriptor.params.iter().any(|param| param.name == *arg))
+            .find(|arg| has(arg, true))
+            .or_else(|| args.into_iter().find(|arg| has(arg, false)))
             .map_or_else(
                 || format!("{}()", descriptor.name),
                 |arg| format!("{}({arg}=...)", descriptor.name),
