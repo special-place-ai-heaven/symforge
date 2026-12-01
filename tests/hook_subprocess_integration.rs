@@ -1205,7 +1205,11 @@ fn run_hook_foreground_edit_stops_at_the_short_budget() {
     );
     let columns = adoption_row_columns(&log, "\tpost-edit-impact\tsidecar-error");
     assert_eq!(adoption_column(&columns, "reason"), Some("timeout"));
-    assert_eq!(adoption_column(&columns, "budget_ms"), Some("300"));
+    assert_eq!(
+        adoption_column(&columns, "budget_ms"),
+        Some("150"),
+        "the row names the deadline the local sidecar request had: half of the 300 ms budget"
+    );
     let elapsed_ms: u64 = adoption_column(&columns, "elapsed_ms")
         .expect("timeout row carries elapsed_ms")
         .parse()
@@ -1249,7 +1253,11 @@ fn run_hook_unanswered_read_reports_timeout_at_its_budget() {
         "an unanswered request is a timeout, not a missing sidecar; log:\n{log}"
     );
     assert_eq!(adoption_column(&columns, "endpoint"), Some("/outline"));
-    assert_eq!(adoption_column(&columns, "budget_ms"), Some("1000"));
+    assert_eq!(
+        adoption_column(&columns, "budget_ms"),
+        Some("500"),
+        "the row names the deadline the local sidecar request had: half of the 1 s budget"
+    );
     let elapsed_ms: u64 = adoption_column(&columns, "elapsed_ms")
         .expect("timeout row carries elapsed_ms")
         .parse()
@@ -1649,9 +1657,10 @@ fn assert_file_read_asks_only_for_the_project_list(
     let parsed: serde_json::Value =
         serde_json::from_str(stdout.trim()).expect("hook output must be valid fail-open JSON");
     assert_eq!(parsed["hookSpecificOutput"]["additionalContext"], "");
-    assert!(
-        requests.iter().all(|path| path == "/v1/projects"),
-        "only the project list may be asked: {requests:?}"
+    assert_eq!(
+        requests,
+        ["/v1/projects"],
+        "the project list must be asked exactly once and nothing else"
     );
     assert!(log.is_empty(), "no project, no row; got:\n{log}");
     assert!(stderr.is_empty(), "nothing on stderr; got:\n{stderr}");
@@ -1669,7 +1678,7 @@ fn run_hook_read_in_no_listed_project_records_nothing() {
 #[test]
 fn run_hook_read_in_a_nested_checkout_is_not_attributed_to_the_outer_project() {
     let (project, session_folder, _) = file_project_fixture();
-    let worktree = project.path().join(".claude").join("worktrees").join("x");
+    let worktree = project.path().join("vendor").join("x");
     std::fs::create_dir_all(worktree.join("src")).expect("nested checkout src");
     std::fs::write(worktree.join(".git"), "gitdir: elsewhere\n").expect("nested .git file");
     let file = worktree.join("src").join("a.rs");

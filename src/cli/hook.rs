@@ -353,9 +353,9 @@ pub fn run_hook_with_input_at(
     };
 
     let repo_root_text = repo_root.to_string_lossy();
-    let timing = || RequestTiming {
+    let timing = |request_deadline: Instant| RequestTiming {
         elapsed_ms: started.elapsed().as_millis(),
-        budget_ms: budget.as_millis(),
+        budget_ms: request_deadline.duration_since(started).as_millis(),
     };
 
     let sidecar_endpoint = control_state_dir
@@ -754,7 +754,7 @@ pub fn run_hook_with_input_at(
                         event_name,
                         Some(&daemon_session_id),
                         row_lifetime(Some(&daemon_session_id)),
-                        refusal("timeout", None, Some(timing())),
+                        refusal("timeout", None, Some(timing(deadline))),
                         verbose,
                         &repo_root,
                     );
@@ -766,7 +766,7 @@ pub fn run_hook_with_input_at(
                         event_name,
                         effective_session_id.as_deref(),
                         row_lifetime(effective_session_id.as_deref()),
-                        refusal("timeout", None, Some(timing())),
+                        refusal("timeout", None, Some(timing(first_deadline))),
                         verbose,
                         &repo_root,
                     );
@@ -1567,15 +1567,11 @@ fn sync_http_response_with_timeout(
         return Err(HttpError::DeadlinePassed);
     }
     let deadline = Instant::now() + timeout;
-    let connect_limit = timeout.min(CONNECT_DEADLINE);
     let mut stream = TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        connect_limit,
+        timeout.min(CONNECT_DEADLINE),
     )
-    .map_err(|error| match error.kind() {
-        std::io::ErrorKind::TimedOut if connect_limit == timeout => HttpError::DeadlinePassed,
-        _ => HttpError::ConnectFailed,
-    })?;
+    .map_err(|_| HttpError::ConnectFailed)?;
 
     let request_path = if query.is_empty() {
         path.to_string()
@@ -1947,7 +1943,8 @@ fn is_loggable_hook_session(id: &str) -> bool {
 /// Format (tab-separated; columns after the third are `key=value`, so the
 /// loader reads them in any order and ignores unknown keys):
 ///   session \t workflow \t outcome \t lifetime=X [\t ts=unix_ms] [\t hook_session=X]
-///   [\t reason=X [\t searched_path=X] [\t suggestion=X] \t project_root=X]
+///   [\t reason=X [\t searched_path=X] [\t suggestion=X] [\t endpoint=X] [\t status=N]
+///   [\t elapsed_ms=N \t budget_ms=N] \t project_root=X]
 fn adoption_row(
     session_id: Option<&str>,
     lifetime: Option<&str>,
@@ -2660,6 +2657,16 @@ mod tests {
                 Duration::from_secs(1)
             ),
             Err(HttpError::ConnectFailed)
+        );
+        assert_eq!(
+            sync_http_response_with_timeout(
+                closed_port,
+                "/outline",
+                String::new(),
+                CONNECT_DEADLINE / 4
+            ),
+            Err(HttpError::ConnectFailed),
+            "a port that never accepted is unreachable even when the budget ends before the refusal"
         );
 
         let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind silent");
