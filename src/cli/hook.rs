@@ -171,6 +171,7 @@ pub(crate) struct HookAdoptionSnapshot {
     pub repo_start: WorkflowAdoptionCounts,
     pub prompt_context: WorkflowAdoptionCounts,
     pub post_edit_impact: WorkflowAdoptionCounts,
+    pub impact_pending: usize,
     pub first_repo_start: Option<HookOutcome>,
     /// Fail-open rows per recorded `reason=`; rows without one count as
     /// `unrecorded`.
@@ -2373,6 +2374,9 @@ fn load_hook_adoption_snapshot_from_path(
         if workflow == HookWorkflow::RepoStart && snapshot.first_repo_start.is_none() {
             snapshot.first_repo_start = Some(outcome);
         }
+        if workflow == HookWorkflow::PostEditImpact && reason == Some("impact_pending") {
+            snapshot.impact_pending += 1;
+        }
         if let Some(counts) = snapshot.counts_mut(workflow) {
             counts.record(outcome);
             if matches!(outcome, HookOutcome::NoSidecar | HookOutcome::SidecarError) {
@@ -3354,6 +3358,24 @@ mod tests {
         assert_eq!(snapshot.total_routed(), 1);
         assert_eq!(snapshot.total_fail_open(), 2);
         assert_eq!(snapshot.total_attempts(), 3);
+    }
+
+    #[test]
+    fn test_adoption_loader_counts_post_edit_answers_given_before_publication() {
+        let tmp = TempDir::new().unwrap();
+        let log_path = tmp.path().join("hook-adoption.log");
+        std::fs::write(
+            &log_path,
+            "s\tpost-edit-impact\trouted\treason=impact_pending\n\
+             s\tpost-edit-impact\tdaemon-fallback\treason=impact_pending\n\
+             s\tpost-edit-impact\trouted\n",
+        )
+        .unwrap();
+        let snapshot = load_hook_adoption_snapshot_from_path(&log_path, Some("s"), None).unwrap();
+        assert_eq!(snapshot.post_edit_impact.routed, 2);
+        assert_eq!(snapshot.post_edit_impact.daemon_fallback, 1);
+        assert_eq!(snapshot.impact_pending, 2);
+        assert!(snapshot.fail_open_reasons.is_empty());
     }
 
     #[test]

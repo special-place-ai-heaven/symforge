@@ -898,13 +898,16 @@ pub(crate) fn format_hook_adoption(snap: &HookAdoptionSnapshot) -> String {
     }
 
     let mut push_workflow_line =
-        |label: &str, counts: &crate::cli::hook::WorkflowAdoptionCounts| {
+        |label: &str, counts: &crate::cli::hook::WorkflowAdoptionCounts, pending: usize| {
             if counts.total() == 0 {
                 return;
             }
             let mut parts = vec![format!("routed {}", counts.routed)];
             if counts.daemon_fallback > 0 {
                 parts.push(format!("daemon fallback {}", counts.daemon_fallback));
+            }
+            if pending > 0 {
+                parts.push(format!("pending {pending} (no impact shown yet)"));
             }
             if counts.fail_open() > 0 && counts.no_sidecar > 0 {
                 parts.push(format!("no sidecar {}", counts.no_sidecar));
@@ -915,11 +918,15 @@ pub(crate) fn format_hook_adoption(snap: &HookAdoptionSnapshot) -> String {
             lines.push(format!("{label}: {}", parts.join(", ")));
         };
 
-    push_workflow_line("Source read", &snap.source_read);
-    push_workflow_line("Source search", &snap.source_search);
-    push_workflow_line("Repo start", &snap.repo_start);
-    push_workflow_line("Prompt context", &snap.prompt_context);
-    push_workflow_line("Post-edit impact", &snap.post_edit_impact);
+    push_workflow_line("Source read", &snap.source_read, 0);
+    push_workflow_line("Source search", &snap.source_search, 0);
+    push_workflow_line("Repo start", &snap.repo_start, 0);
+    push_workflow_line("Prompt context", &snap.prompt_context, 0);
+    push_workflow_line(
+        "Post-edit impact",
+        &snap.post_edit_impact,
+        snap.impact_pending,
+    );
 
     if let Some(first) = snap.first_repo_start {
         lines.push(format!("First repo start: {}", first.label()));

@@ -4487,6 +4487,26 @@ fn test_format_hook_adoption_shows_workflow_totals_and_first_repo_start() {
 }
 
 #[test]
+fn test_format_hook_adoption_separates_post_edit_answers_given_before_publication() {
+    let snap = crate::cli::hook::HookAdoptionSnapshot {
+        post_edit_impact: crate::cli::hook::WorkflowAdoptionCounts {
+            routed: 5,
+            no_sidecar: 0,
+            sidecar_error: 0,
+            daemon_fallback: 0,
+        },
+        impact_pending: 2,
+        ..Default::default()
+    };
+
+    let result = format_hook_adoption(&snap);
+    assert!(
+        result.contains("Post-edit impact: routed 5, pending 2 (no impact shown yet)"),
+        "health must separate answered-with-impact from answered-pending: {result}"
+    );
+}
+
+#[test]
 fn test_format_hook_adoption_marks_no_sidecar_fail_open_as_mostly_benign() {
     let snap = crate::cli::hook::HookAdoptionSnapshot {
         source_read: crate::cli::hook::WorkflowAdoptionCounts {
