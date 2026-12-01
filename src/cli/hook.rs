@@ -310,23 +310,59 @@ pub fn run_hook_with_input_at(
     let started = Instant::now();
     let deadline = started + budget;
     let daemon = DaemonView::new(deadline);
-
-    let file_project = match file_outside_folder(resolved.as_ref(), &input, &session_folder) {
-        Some(file) => match daemon.project_for_file(&file) {
-            Some(found) => Some(found),
-            None => {
-                if verbose {
-                    eprintln!(
-                        "[symforge-hook] the file is in no project the daemon lists — skipping"
-                    );
-                }
-                println!("{}", fail_open_json(event_name));
-                return Ok(());
-            }
-        },
-        None => None,
+    let origin = RowOrigin {
+        workflow,
+        hook_session: hook_session.as_deref(),
     };
-    let repo_root = match &file_project {
+
+    let file_project = match attributable_file(resolved.as_ref(), &input) {
+        Some(file)
+            if is_outside_workspace(&file.to_string_lossy(), &session_folder.to_string_lossy()) =>
+        {
+            match daemon.project_for_file(&file) {
+                Ok(Some(found)) => Some(found),
+                Err(DaemonMiss::NotServed) => {
+                    if verbose {
+                        eprintln!(
+                            "[symforge-hook] the daemon gave no usable project list after {} ms — skipping",
+                            started.elapsed().as_millis()
+                        );
+                    }
+                    record_hook_outcome_with_detail(
+                        origin,
+                        HookOutcome::NoSidecar,
+                        None,
+                        None,
+                        Some(HookOutcomeDetail {
+                            reason: "daemon_list_unanswered",
+                            timing: Some(RequestTiming {
+                                elapsed_ms: started.elapsed().as_millis(),
+                                budget_ms: budget.as_millis(),
+                            }),
+                            project_root: &session_folder.to_string_lossy(),
+                            ..HookOutcomeDetail::default()
+                        }),
+                    );
+                    println!("{}", fail_open_json(event_name));
+                    return Ok(());
+                }
+                Ok(None) | Err(_) => {
+                    if verbose {
+                        eprintln!(
+                            "[symforge-hook] the file is in no project the daemon lists — skipping"
+                        );
+                    }
+                    println!("{}", fail_open_json(event_name));
+                    return Ok(());
+                }
+            }
+        }
+        Some(file) if in_nested_checkout(&file, &session_folder) => {
+            daemon.project_for_file(&file).ok().flatten()
+        }
+        _ => None,
+    };
+    let mut repo_root = match &file_project {
         Some(found) => {
             if let Some(tool_input) = input.tool_input.as_mut() {
                 tool_input.file_path = Some(found.file.to_string_lossy().into_owned());
@@ -336,15 +372,11 @@ pub fn run_hook_with_input_at(
         None => session_folder.clone(),
     };
     input.cwd = Some(repo_root.to_string_lossy().into_owned());
-    let origin = RowOrigin {
-        workflow,
-        hook_session: hook_session.as_deref(),
-    };
 
     // SF-TE-09: nothing worth asking (e.g. a regex Grep) — fail open with no
     // HTTP request and no adoption row; nothing was routed. Decided BEFORE
     // descriptor selection, whose daemon epoch probe is itself an HTTP GET.
-    let Some((path, query)) = endpoint_for(resolved.as_ref(), &input) else {
+    let Some((mut path, mut query)) = endpoint_for(resolved.as_ref(), &input) else {
         if verbose {
             eprintln!("[symforge-hook] no enrichment endpoint for this input — skipping");
         }
@@ -352,7 +384,7 @@ pub fn run_hook_with_input_at(
         return Ok(());
     };
 
-    let repo_root_text = repo_root.to_string_lossy();
+    let mut repo_root_text = repo_root.to_string_lossy().into_owned();
     let timing = |request_deadline: Instant| RequestTiming {
         elapsed_ms: started.elapsed().as_millis(),
         budget_ms: request_deadline.duration_since(started).as_millis(),
@@ -418,7 +450,35 @@ pub fn run_hook_with_input_at(
             if verbose {
                 eprintln!("[symforge-hook] attempting daemon fallback...");
             }
-            match try_daemon_fallback(&daemon, &repo_root, None) {
+            let fallback = match try_daemon_fallback(&daemon, &repo_root, None) {
+                Err(DaemonMiss::NoProject) if file_project.is_none() => {
+                    let rerouted =
+                        daemon
+                            .project_enclosing_folder(&repo_root)
+                            .and_then(|enclosing| {
+                                input.cwd = Some(enclosing.root.to_string_lossy().into_owned());
+                                let endpoint = endpoint_for(resolved.as_ref(), &input)?;
+                                Some((enclosing.root, endpoint))
+                            });
+                    match rerouted {
+                        Some((root, endpoint)) => {
+                            if verbose {
+                                eprintln!(
+                                    "[symforge-hook] the session folder is inside project {} — routing there",
+                                    root.display()
+                                );
+                            }
+                            (path, query) = endpoint;
+                            repo_root = root;
+                            repo_root_text = repo_root.to_string_lossy().into_owned();
+                            try_daemon_fallback(&daemon, &repo_root, None)
+                        }
+                        None => Err(DaemonMiss::NoProject),
+                    }
+                }
+                other => other,
+            };
+            match fallback {
                 Ok(fallback) => {
                     if verbose {
                         eprintln!(
@@ -1175,19 +1235,25 @@ fn append_caller_root(query: String, root: &Path) -> Option<String> {
     append_caller_root_for_path(query, &root)
 }
 
-fn file_outside_folder(
-    subcommand: Option<&HookSubcommand>,
-    input: &HookInput,
-    folder: &Path,
-) -> Option<PathBuf> {
+fn attributable_file(subcommand: Option<&HookSubcommand>, input: &HookInput) -> Option<PathBuf> {
     match subcommand {
         Some(HookSubcommand::Read) if is_windowed_read(input) => None,
         Some(HookSubcommand::Read | HookSubcommand::Edit | HookSubcommand::Write) => {
-            let file = extract_file_path(input, "");
-            is_outside_workspace(&file, &folder.to_string_lossy()).then(|| PathBuf::from(file))
+            Some(PathBuf::from(extract_file_path(input, "")))
         }
         _ => None,
     }
+}
+
+fn in_nested_checkout(file: &Path, folder: &Path) -> bool {
+    let file = dunce::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let folder = dunce::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    file.starts_with(&folder)
+        && file
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| *dir != folder.as_path())
+            .any(|dir| dir.join(".git").exists())
 }
 
 fn append_caller_root_for_path(query: String, root: &Path) -> Option<String> {
@@ -1392,8 +1458,15 @@ impl DaemonView {
             .map_err(|miss| *miss)
     }
 
-    fn project_for_file(&self, file: &Path) -> Option<FileProject> {
-        listed_project_for_file(&self.listing().ok()?.projects, file)
+    fn project_for_file(&self, file: &Path) -> Result<Option<FileProject>, DaemonMiss> {
+        Ok(listed_project_for_file(&self.listing()?.projects, file))
+    }
+
+    fn project_enclosing_folder(&self, folder: &Path) -> Option<FileProject> {
+        if folder.join(".git").exists() {
+            return None;
+        }
+        self.project_for_file(folder).ok().flatten()
     }
 }
 
@@ -3512,6 +3585,80 @@ mod tests {
             listed_project_for_file(&projects, &sibling.join("b.rs")).is_none(),
             "a shared name prefix is not containment"
         );
+    }
+
+    fn answered_view(projects: Vec<DaemonProjectEntry>) -> DaemonView {
+        let view = DaemonView::new(Instant::now());
+        assert!(
+            view.listing
+                .set(Ok(DaemonListing { port: 1, projects }))
+                .is_ok()
+        );
+        view
+    }
+
+    #[test]
+    fn an_unanswered_project_list_is_not_reported_as_an_unlisted_file() {
+        let tmp = TempDir::new().unwrap();
+        let outer = tmp.path().join("outer");
+        std::fs::create_dir_all(outer.join(".git")).unwrap();
+        std::fs::write(outer.join("top.rs"), "fn top() {}\n").unwrap();
+
+        let unanswered = DaemonView::new(Instant::now());
+        assert!(unanswered.listing.set(Err(DaemonMiss::NotServed)).is_ok());
+        assert!(matches!(
+            unanswered.project_for_file(&outer.join("top.rs")),
+            Err(DaemonMiss::NotServed)
+        ));
+
+        let answered = answered_view(vec![listed(&outer)]);
+        assert!(matches!(
+            answered.project_for_file(&tmp.path().join("elsewhere.rs")),
+            Ok(None)
+        ));
+        assert!(matches!(
+            answered.project_for_file(&outer.join("top.rs")),
+            Ok(Some(_))
+        ));
+    }
+
+    #[test]
+    fn a_session_subfolder_resolves_to_its_project_and_nested_checkouts_are_seen_inside_it() {
+        let tmp = TempDir::new().unwrap();
+        let outer = tmp.path().join("outer");
+        let inner = outer.join("libs").join("inner");
+        let own = outer.join("tools").join("own");
+        let frontend = outer.join("frontend");
+        for checkout in [&outer, &inner, &own] {
+            std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        }
+        std::fs::create_dir_all(inner.join("src")).unwrap();
+        std::fs::create_dir_all(&frontend).unwrap();
+        std::fs::write(inner.join("src").join("a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(outer.join("top.rs"), "fn top() {}\n").unwrap();
+        std::fs::write(frontend.join("app.ts"), "export {}\n").unwrap();
+        let view = answered_view(vec![listed(&outer), listed(&inner)]);
+
+        let found = view.project_enclosing_folder(&frontend).unwrap();
+        assert!(
+            found.is_folder(&outer),
+            "a subfolder belongs to its project"
+        );
+        assert!(
+            view.project_enclosing_folder(&own).is_none(),
+            "a folder that is its own checkout is not the outer project"
+        );
+
+        let nested_file = inner.join("src").join("a.rs");
+        assert!(in_nested_checkout(&nested_file, &outer));
+        assert!(!in_nested_checkout(&outer.join("top.rs"), &outer));
+        assert!(!in_nested_checkout(&frontend.join("app.ts"), &outer));
+        assert!(
+            !in_nested_checkout(&nested_file, &inner),
+            "the session folder's own .git counts for nothing"
+        );
+        let found = view.project_for_file(&nested_file).unwrap().unwrap();
+        assert!(found.is_folder(&inner));
     }
 
     // ---- Hook-adoption metric regression tests ----
