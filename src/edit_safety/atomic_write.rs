@@ -38,7 +38,8 @@ pub(crate) fn restore_masked_runs<'a>(
     let Ok(current) = std::fs::read(path) else {
         return Ok(borrowed);
     };
-    let masks = crate::knowledge::masking::compute_masks(Some(repo_root), &relative, &current);
+    let masks =
+        crate::knowledge::masking::compute_restore_masks(Some(repo_root), &relative, &current);
     if masks.is_empty() {
         return Ok(borrowed);
     }

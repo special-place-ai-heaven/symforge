@@ -632,3 +632,62 @@ async fn status_and_health_lead_with_a_secrets_warning() {
     assert!(text.contains("secret_dismissals"), "{text}");
     assert!(!text.contains("WARNING: hardcoded"), "{text}");
 }
+
+#[tokio::test]
+async fn every_read_of_a_masked_value_names_it_ahead_of_the_rows() {
+    let root = TempDir::new().unwrap();
+    let value = synthetic(40, 30);
+    let ak = ["api", "_key"].concat();
+    write(
+        root.path(),
+        "src/probe.py",
+        &format!("def probe():\n    {ak} = \"{value}\"\n    return {ak}\n"),
+    );
+    write(
+        root.path(),
+        ".env",
+        &format!("{}={}\nPORT=8080\n", upper_pw(), synthetic(41, 20)),
+    );
+    let output = run(
+        root.path(),
+        "[file_content(path=\"src/probe.py\"), get_symbol(path=\"src/probe.py\", name=\"probe\"), secret_findings(min_tier=\"credential\"), secret_findings()]",
+    );
+    assert_no_window(&output.to_string(), &value);
+    let note = output["value"][0]["masked_secrets"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(note.contains(&format!("src/probe.py:2 {ak}")), "{output}");
+    let symbol = output["value"][1].to_string();
+    assert!(symbol.contains(&format!("src/probe.py:2 {ak}")), "{symbol}");
+    assert_eq!(output["value"][2]["total"], 2, "{output}");
+    assert_eq!(output["value"][3]["total"], 3, "{output}");
+    assert_eq!(output["value"][3]["findings"][2]["tier"], "secret_by_name");
+
+    let server = server_for(root.path());
+    for (tool, params) in [
+        ("get_file_content", json!({"path": "src/probe.py"})),
+        (
+            "get_file_content",
+            json!({"path": "src/probe.py", "start_line": 2, "end_line": 2}),
+        ),
+        (
+            "get_symbol",
+            json!({"path": "src/probe.py", "name": "probe"}),
+        ),
+        ("get_symbol_context", json!({"name": "probe"})),
+    ] {
+        let text = mcp_text(&server, tool, params.clone()).await;
+        assert!(
+            text.contains(&format!("src/probe.py:2 {ak}")),
+            "{tool} {params}: {text}"
+        );
+        assert_no_window(&text, &value);
+    }
+    let text = mcp_text(
+        &server,
+        "get_file_content",
+        json!({"path": "src/probe.py", "start_line": 3, "end_line": 3}),
+    )
+    .await;
+    assert!(!text.contains("masked secret values"), "{text}");
+}

@@ -1099,6 +1099,15 @@ pub(crate) fn render_symbol_context_header(
                 sym.line_range.0 + 1,
                 sym.line_range.1 + 1
             );
+            output = crate::knowledge::masking::with_masked_values_header(
+                crate::knowledge::masking::masked_values_header(
+                    &file.relative_path,
+                    &file.content,
+                    file.masks(),
+                    Some((sym.line_range.0 + 1, sym.line_range.1 + 1)),
+                ),
+                output,
+            );
             if actual_level != "full" && actual_level != verbosity {
                 output.push_str(&format!(
                     "\n[adaptive verbosity: {} — fits within {} token budget]",

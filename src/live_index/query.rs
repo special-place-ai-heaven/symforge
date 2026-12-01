@@ -2124,12 +2124,22 @@ impl LiveIndex {
             })
             .flat_map(|(path, file)| file.masks().iter().map(move |mask| (path.as_str(), mask)))
             .collect();
-        rows.sort_by(|left, right| left.0.cmp(right.0).then(left.1.start.cmp(&right.1.start)));
+        rows.sort_by_cached_key(|(path, mask)| {
+            (
+                crate::knowledge::masking::mask_tier(path, mask),
+                *path,
+                mask.start,
+            )
+        });
         rows
     }
 
     pub fn secrets_headline(&self) -> Option<String> {
-        crate::knowledge::masking::secrets_headline(self.files.values().map(|file| file.masks()))
+        crate::knowledge::masking::secrets_headline(
+            self.files
+                .iter()
+                .map(|(path, file)| (path.as_str(), file.masks())),
+        )
     }
 
     /// Iterate Tier-2 metadata-only skipped paths as `(path, reason_label)`.
@@ -3783,6 +3793,18 @@ impl LiveIndex {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        let excerpt = crate::knowledge::masking::with_masked_values_header(
+            crate::knowledge::masking::masked_values_header(
+                &file.relative_path,
+                &file.content,
+                file.masks(),
+                Some((
+                    u32::try_from(start).unwrap_or(u32::MAX),
+                    u32::try_from(end).unwrap_or(u32::MAX),
+                )),
+            ),
+            excerpt,
+        );
 
         // 2. Find enclosing symbol (deepest symbol containing the line).
         // `line` input is 1-based, symbol ranges are 0-based inclusive.

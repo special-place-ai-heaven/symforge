@@ -1906,13 +1906,12 @@ fn masked_display_line(
     line_idx: usize,
     line: &str,
     shown: &str,
-    is_match: &impl Fn(&str) -> bool,
 ) -> String {
-    if line == shown || is_match(shown) {
+    if line == shown {
         return truncate_display_line(shown);
     }
     let line_number = u32::try_from(line_idx + 1).unwrap_or(u32::MAX);
-    match crate::knowledge::masking::line_span_note(file.masks(), line_number) {
+    match crate::knowledge::masking::line_span_note(&file.content, file.masks(), line_number) {
         Some(note) => format!("{}  {note}", truncate_display_line(shown)),
         None => truncate_display_line(shown),
     }
@@ -2146,7 +2145,7 @@ where
             if matches.len() < options.max_per_file {
                 matches.push(TextLineMatch {
                     line_number: line_idx + 1,
-                    line: masked_display_line(file, line_idx, line, shown, &is_match),
+                    line: masked_display_line(file, line_idx, line, shown),
                     enclosing_symbol: file
                         .symbols
                         .iter()

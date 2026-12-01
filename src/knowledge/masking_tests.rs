@@ -360,3 +360,252 @@ fn guarded_write_accepts_the_masked_image_as_its_base() {
     .unwrap();
     assert!(matches!(outcome, GuardedWriteOutcome::Rejected));
 }
+
+fn env_fixture(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("deploy.env");
+    std::fs::write(&path, text).unwrap();
+    (root, path)
+}
+
+fn served(root: &std::path::Path, path: &std::path::Path) -> String {
+    let relative = path
+        .strip_prefix(root)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    String::from_utf8(mask_text(
+        Some(root),
+        &relative,
+        std::fs::read(path).unwrap(),
+    ))
+    .unwrap()
+}
+
+#[test]
+fn same_key_values_behind_the_same_text_each_keep_their_own_value() {
+    let (first, second) = (synthetic(30, 20), synthetic(31, 20));
+    let text = format!("# services\n    DB_PASSWORD={first}\n# worker\n    DB_PASSWORD={second}\n");
+    let (root, path) = env_fixture(&text);
+    let image = served(root.path(), &path);
+    assert_no_window(&image, &first);
+    write(
+        root.path(),
+        &path,
+        &image.replace("# worker", "# worker pool"),
+    )
+    .expect("an unrelated edit is written");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        text.replace("# worker", "# worker pool")
+    );
+}
+
+#[test]
+fn short_value_after_an_edited_line_is_kept() {
+    let value = synthetic(32, 20);
+    let text = format!("A={value}\nB=dev\n");
+    let (root, path) = env_fixture(&text);
+    let image = served(root.path(), &path);
+    assert_eq!(image, format!("A={}\nB=***\n", "*".repeat(20)));
+    write(root.path(), &path, "A=fresh-value-1\nB=***\n").expect("the edit is written");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "A=fresh-value-1\nB=dev\n"
+    );
+}
+
+#[test]
+fn renamed_key_keeps_its_masked_value() {
+    let value = synthetic(33, 24);
+    let text = format!("API_KEY={value}\nMODE=prod\n");
+    let (root, path) = env_fixture(&text);
+    let image = served(root.path(), &path);
+    write(
+        root.path(),
+        &path,
+        &image.replace("API_KEY=", "export API_TOKEN="),
+    )
+    .expect("a renamed key keeps its value");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("export API_TOKEN={value}\nMODE=prod\n")
+    );
+}
+
+#[test]
+fn edit_on_the_previous_line_keeps_the_masked_value() {
+    let value = synthetic(34, 24);
+    let text = format!("# a\nK={value}\n");
+    let (root, path) = env_fixture(&text);
+    let image = served(root.path(), &path);
+    write(root.path(), &path, &image.replace("# a", "# b"))
+        .expect("an edit above a masked value is written");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("# b\nK={value}\n")
+    );
+}
+
+#[test]
+fn dismissed_value_served_masked_survives_an_unrelated_edit() {
+    use crate::edit_safety::atomic_write::{GuardedWriteOutcome, guarded_atomic_write_file};
+    let (root, path, key, value) = write_fixture(35);
+    let original = std::fs::read_to_string(&path).unwrap();
+    let image = served(root.path(), &path);
+    assert_no_window(&image, &value);
+    let masks = compute_masks(Some(root.path()), "app.py", original.as_bytes());
+    let bytes = secret_dismissals::upsert_dismissal_bytes(
+        &[],
+        secret_dismissals::DismissalRecord {
+            path: "app.py".into(),
+            line_digest: secret_dismissals::line_content_digest(
+                secret_dismissals::line_bytes_at(original.as_bytes(), 1).unwrap(),
+            ),
+            rule_id: masks[0].rule_id.clone(),
+            created_at: None,
+            note: None,
+        },
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.path().join(".symforge")).unwrap();
+    std::fs::write(secret_dismissals::store_abs(root.path()), bytes).unwrap();
+    assert!(compute_masks(Some(root.path()), "app.py", original.as_bytes()).is_empty());
+    write(root.path(), &path, &image.replace("x = 1", "x = 2"))
+        .expect("an edit away from the dismissed value is written");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{key} = \"{value}\"\nx = 2\n")
+    );
+    let outcome = guarded_atomic_write_file(
+        root.path(),
+        None,
+        &path,
+        image.replace("x = 1", "x = 2").as_bytes(),
+        image.replace("x = 1", "x = 3").as_bytes(),
+        Some("guard"),
+    )
+    .unwrap();
+    assert!(matches!(outcome, GuardedWriteOutcome::Written(_)));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{key} = \"{value}\"\nx = 3\n")
+    );
+}
+
+#[test]
+fn multi_line_quoted_key_in_a_secret_by_name_file_is_masked_whole() {
+    let (first, second) = (synthetic(36, 64), synthetic(37, 40));
+    let text = format!(
+        "PRIVATE_KEY=\"-----BEGIN RSA {k}-----\n{first}\n{second}\n-----END RSA {k}-----\"\nPORT=8080\n",
+        k = pk()
+    );
+    let out = masked("deploy/.env", &text);
+    assert_no_window(&out, &first);
+    assert_no_window(&out, &second);
+    assert_eq!(out.len(), text.len());
+}
+
+#[test]
+fn cut_short_value_is_refused_with_line_and_column() {
+    let (root, path) = env_fixture("A=first-value-12\nB=devx\n");
+    let original = std::fs::read_to_string(&path).unwrap();
+    let error = write(root.path(), &path, "A=**************\nB=**\n")
+        .expect_err("a cut masked run never reaches disk");
+    let message = error.to_string();
+    assert!(message.contains("deploy.env:2:3:"), "{message}");
+    assert!(message.contains(" B "), "{message}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
+fn new_literal_stars_away_from_masked_values_are_written() {
+    let (root, path, key, value) = write_fixture(38);
+    let image = served(root.path(), &path);
+    let edited = image.replace("x = 1", "x = 1\n# ****** banner ******");
+    write(root.path(), &path, &edited).expect("literal stars are ordinary text");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{key} = \"{value}\"\nx = 1\n# ****** banner ******\n")
+    );
+}
+
+#[test]
+fn generic_findings_in_example_and_docs_paths_stay_masked_in_the_lowest_tier() {
+    let text = format!("{} = \"{}\"\n", pw(), synthetic(39, 24));
+    let masks = compute_masks(None, "src/settings.py", text.as_bytes());
+    assert_eq!(
+        mask_tier("src/settings.py", &masks[0]),
+        MaskTier::Credential
+    );
+    for path in [
+        "docs/setup.py",
+        "examples/client.py",
+        "tests/fixtures/conf.py",
+        "app/i18n/strings.py",
+        "src/settings.test.py",
+    ] {
+        let masks = compute_masks(None, path, text.as_bytes());
+        assert!(!masks.is_empty(), "{path} shows a generic finding");
+        assert_eq!(mask_tier(path, &masks[0]), MaskTier::TestOrDocs, "{path}");
+        assert!(
+            secrets_headline([(path, masks.as_slice())].into_iter())
+                .is_some_and(|line| !line.contains("WARNING"))
+        );
+    }
+    let tok = format!("{}{}_{}", "g", "hp", synthetic(40, 36));
+    let provider = format!("value = \"{tok}\"\n");
+    let masks = compute_masks(None, "docs/setup.py", provider.as_bytes());
+    assert_eq!(
+        mask_tier("docs/setup.py", &masks[0]),
+        MaskTier::ProviderOrPrivateKey
+    );
+}
+
+#[test]
+fn tiers_put_likely_real_values_first_and_headline_counts_only_them() {
+    let tok = format!("{}{}_{}", "g", "hp", synthetic(41, 36));
+    let provider = compute_masks(None, "src/a.py", format!("value = \"{tok}\"\n").as_bytes());
+    let env_text = format!("DB_PASSWORD={}\nPORT=8080\n", synthetic(42, 20));
+    let env = compute_masks(None, ".env", env_text.as_bytes());
+    assert_eq!(
+        mask_tier("src/a.py", &provider[0]),
+        MaskTier::ProviderOrPrivateKey
+    );
+    assert_eq!(mask_tier(".env", &env[0]), MaskTier::Credential);
+    assert_eq!(mask_tier(".env", &env[1]), MaskTier::SecretByName);
+    let headline =
+        secrets_headline([("src/a.py", provider.as_slice()), (".env", env.as_slice())].into_iter())
+            .unwrap();
+    assert!(
+        headline.starts_with(
+            "WARNING: hardcoded secret values in 2 files (2 values): 1 provider token or \
+             private key, 1 password, token or key value."
+        ),
+        "{headline}"
+    );
+    assert!(headline.contains("first: src/a.py:1"), "{headline}");
+    assert!(
+        headline.contains("Also shown as '*': 1 other value in files secret by name."),
+        "{headline}"
+    );
+    let quiet = secrets_headline([(".env", &env[1..])].into_iter()).unwrap();
+    assert!(!quiet.contains("WARNING"), "{quiet}");
+}
+
+#[test]
+fn header_names_masks_by_line_range_including_multi_line_values() {
+    let body = synthetic(43, 40);
+    let text = format!(
+        "x = 1\n-----BEGIN RSA {k}-----\n{body}\n{body}\n-----END RSA {k}-----\n",
+        k = pk()
+    );
+    let masks = compute_masks(None, "src/k.py", text.as_bytes());
+    let content = apply_masks(text.as_bytes(), &masks);
+    let header = masked_values_header("src/k.py", &content, &masks, Some((4, 4)))
+        .expect("a line inside the key body is named");
+    assert!(header.starts_with("── masked secret values"), "{header}");
+    assert!(header.contains("src/k.py:4"), "{header}");
+    assert!(masked_values_header("src/k.py", &content, &masks, Some((1, 1))).is_none());
+    assert!(line_span_note(&content, &masks, 4).is_some());
+}

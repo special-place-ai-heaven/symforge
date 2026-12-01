@@ -542,8 +542,9 @@ fn execute_value_on_generation(
                               name: &str,
                               kind: &str,
                               symbol_line: Option<u32>,
-                              content: &[u8],
+                              file: &crate::live_index::IndexedFile,
                               (start, end): (usize, usize)| {
+                let content = file.content.as_slice();
                 let start = start.min(content.len());
                 let end = end.clamp(start, content.len());
                 let mut source = String::from_utf8_lossy(&content[start..end]).into_owned();
@@ -574,6 +575,17 @@ fn execute_value_on_generation(
                 }
                 if truncated {
                     row["truncated"] = json!(true);
+                }
+                if let Some(note) = crate::knowledge::masking::masked_values_header(
+                    path,
+                    content,
+                    file.masks(),
+                    Some((
+                        u32::try_from(start_line).unwrap_or(u32::MAX),
+                        u32::try_from(end_line).unwrap_or(u32::MAX),
+                    )),
+                ) {
+                    row["masked_secrets"] = json!(note);
                 }
                 on_commitment_read(path);
                 row
@@ -630,7 +642,7 @@ fn execute_value_on_generation(
                                 &sym.name,
                                 &sym.kind.to_string(),
                                 Some(sym.line_range.0 + 1),
-                                &file.content,
+                                file,
                                 span,
                             ));
                         }
@@ -666,7 +678,7 @@ fn execute_value_on_generation(
                         "",
                         "slice",
                         None,
-                        &file.content,
+                        file,
                         (sb as usize, end),
                     ));
                 } else {
@@ -1040,7 +1052,8 @@ fn execute_value_on_generation(
             let options = crate::protocol::read_tools::file_content_options_from_input(&input)
                 .map_err(CodeBackendError::invalid_args)?;
 
-            let bytes: Vec<u8> = if let Some(file) = generation.live.get_file(&input.path) {
+            let indexed = generation.live.get_file(&input.path);
+            let bytes: Vec<u8> = if let Some(file) = indexed {
                 file.content.clone()
             } else if let Some(root) = repo_root {
                 let _canon = crate::protocol::edit::safe_repo_path(root, &input.path)
@@ -1077,12 +1090,23 @@ fn execute_value_on_generation(
             let approx_tokens =
                 crate::stel::handler::estimate_tokens_from_bytes(rendered.len() as u64);
             on_commitment_read(&input.path);
-            Ok(json!({
+            let mut out = json!({
                 "path": input.path,
                 "content_hash": content_hash,
                 "content": rendered,
                 "approximate_tokens": approx_tokens,
-            }))
+            });
+            if let Some(note) = indexed.and_then(|file| {
+                crate::knowledge::masking::masked_values_header(
+                    &file.relative_path,
+                    &file.content,
+                    file.masks(),
+                    None,
+                )
+            }) {
+                out["masked_secrets"] = json!(note);
+            }
+            Ok(out)
         }
 
         CodeReadOp::SearchText => {
@@ -1263,11 +1287,7 @@ fn execute_value_on_generation(
 
         CodeReadOp::SecretFindings => {
             let input: SecretFindingsInput = decode_op_args(op, kwargs)?;
-            Ok(secret_findings_value(
-                &generation.live,
-                &input,
-                completeness,
-            ))
+            secret_findings_value(&generation.live, &input, completeness)
         }
 
         CodeReadOp::RepoMap => {
@@ -2016,21 +2036,38 @@ struct SecretFindingsInput {
     path_prefix: Option<String>,
     #[serde(default)]
     limit: Option<u32>,
+    #[serde(default)]
+    min_tier: Option<String>,
 }
 
 fn secret_findings_value(
     live: &crate::live_index::LiveIndex,
     input: &SecretFindingsInput,
     completeness: &mut CodeReadCompleteness,
-) -> Value {
-    let rows = live.secret_findings(input.path_prefix.as_deref());
+) -> Result<Value, CodeBackendError> {
+    use crate::knowledge::masking::{MaskTier, mask_tier};
+    let floor = match input.min_tier.as_deref() {
+        None => MaskTier::TestOrDocs,
+        Some(label) => MaskTier::from_label(label).ok_or_else(|| {
+            CodeBackendError::invalid_args(format!(
+                "secret_findings: min_tier must be one of {}",
+                MaskTier::ALL.map(MaskTier::label).join(", ")
+            ))
+        })?,
+    };
+    let rows: Vec<_> = live
+        .secret_findings(input.path_prefix.as_deref())
+        .into_iter()
+        .map(|(path, mask)| (path, mask, mask_tier(path, mask)))
+        .filter(|(_, _, tier)| *tier <= floor)
+        .collect();
     let limit = input
         .limit
         .unwrap_or(SECRET_FINDINGS_DEFAULT_LIMIT)
         .clamp(1, SECRET_FINDINGS_MAX_LIMIT) as usize;
     let files = rows
         .iter()
-        .map(|(path, _)| *path)
+        .map(|(path, _, _)| *path)
         .collect::<std::collections::BTreeSet<_>>()
         .len();
     let omitted = rows.len().saturating_sub(limit);
@@ -2038,10 +2075,11 @@ fn secret_findings_value(
     let findings: Vec<Value> = rows
         .iter()
         .take(limit)
-        .map(|(path, mask)| {
+        .map(|(path, mask, tier)| {
             json!({
                 "path": path,
                 "line": mask.line,
+                "tier": tier.label(),
                 "id": mask.finding_id,
                 "rule_id": mask.rule_id,
                 "key": mask.key_name,
@@ -2049,12 +2087,12 @@ fn secret_findings_value(
             })
         })
         .collect();
-    json!({
+    Ok(json!({
         "total": rows.len(),
         "files": files,
         "findings": findings,
         "omitted_rows": omitted,
-    })
+    }))
 }
 
 fn protocol_tool_name(op: CodeReadOp) -> &'static str {

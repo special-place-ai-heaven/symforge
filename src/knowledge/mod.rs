@@ -8,6 +8,8 @@ pub(crate) mod curation_contract;
 #[cfg(test)]
 mod f3_admission_tests;
 mod markdown_boundary;
+mod mask_report;
+mod mask_restore;
 pub mod masking;
 #[cfg(test)]
 mod masking_tests;

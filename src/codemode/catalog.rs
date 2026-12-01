@@ -238,7 +238,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
             },
         ],
         return_type: "list[SymbolBody]",
-        typed_dicts: "class SymbolBody(TypedDict):\n    path: str\n    name: str\n    kind: str\n    symbol_line: NotRequired[int]  # 1-based selector for a resolved named symbol; absent for slices and refusals.\n    start_line: int  # First line of returned source, including attached docs; not the symbol_line selector.\n    end_line: int  # Last line returned (inclusive).\n    source: str | None\n    truncated: NotRequired[bool]\n    refusal: str | None\n    withheld_reason: str | None",
+        typed_dicts: "class SymbolBody(TypedDict):\n    path: str\n    name: str\n    kind: str\n    symbol_line: NotRequired[int]  # 1-based selector for a resolved named symbol; absent for slices and refusals.\n    start_line: int  # First line of returned source, including attached docs; not the symbol_line selector.\n    end_line: int  # Last line returned (inclusive).\n    source: str | None\n    truncated: NotRequired[bool]\n    masked_secrets: NotRequired[str]  # present when the returned lines hold secret values shown as '*'\n    refusal: str | None\n    withheld_reason: str | None",
         keywords: &[
             "symbol",
             "body",
@@ -475,7 +475,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
             },
         ],
         return_type: "FileContentOut",
-        typed_dicts: "class FileContentOut(TypedDict):\n    path: str\n    content_hash: str\n    content: str\n    approximate_tokens: int",
+        typed_dicts: "class FileContentOut(TypedDict):\n    path: str\n    content_hash: str\n    content: str\n    approximate_tokens: int\n    masked_secrets: NotRequired[str]  # present when the file holds secret values shown as '*': path, line, key and shape of each",
         keywords: &["read", "file", "content", "lines", "raw", "bytes", "source"],
     },
     CodeOpDescriptor {
@@ -925,7 +925,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
     CodeOpDescriptor {
         op: CodeReadOp::SecretFindings,
         name: "secret_findings",
-        summary: "List hardcoded secret values found in indexed files: path, line, rule, key name and shape, never the value. Every other answer shows these values as '*' of the same length.",
+        summary: "List hardcoded secret values found in indexed files, most likely real first: path, line, tier, rule, key name and shape, never the value. Every other answer shows these values as '*' of the same length.",
         discovery_only: true,
         params: &[
             ParamSpec {
@@ -942,9 +942,16 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
                 default_repr: "None",
                 doc: "Max rows, default 100, clamped to 1..1000; total still counts every finding in scope.",
             },
+            ParamSpec {
+                name: "min_tier",
+                py_type: "str | None",
+                required: false,
+                default_repr: "None",
+                doc: "Keep rows at least this likely to be real: provider_or_private_key, credential, secret_by_name, or test_or_docs (default, every row).",
+            },
         ],
         return_type: "SecretFindingsOut",
-        typed_dicts: "class SecretFinding(TypedDict):\n    path: str\n    line: int\n    id: str | None  # secret_remediate finding_ids; None for files secret by name\n    rule_id: str\n    key: str | None\n    shape: str\n\nclass SecretFindingsOut(TypedDict):\n    total: int\n    files: int\n    findings: list[SecretFinding]\n    omitted_rows: int",
+        typed_dicts: "class SecretFinding(TypedDict):\n    path: str\n    line: int\n    tier: str  # provider_or_private_key | credential | secret_by_name | test_or_docs\n    id: str | None  # secret_remediate finding_ids; None for files secret by name\n    rule_id: str\n    key: str | None\n    shape: str\n\nclass SecretFindingsOut(TypedDict):\n    total: int\n    files: int\n    findings: list[SecretFinding]\n    omitted_rows: int",
         keywords: &[
             "secret",
             "secrets",
