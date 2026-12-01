@@ -1151,19 +1151,28 @@ pub(crate) fn observation_failure_words(entries: &[CatalogEntry]) -> Option<Stri
 
 pub(crate) const FULL_SURFACE_HEALTH_TOOL: &str = "the `health` tool on the full surface";
 
-pub(crate) fn stale_reasons_in_words(
+pub(crate) fn stale_reason_parts(
     freshness: &FreshnessStatus,
     entries: &[CatalogEntry],
-) -> Option<String> {
+    counted_pointer: Option<&str>,
+) -> Option<Vec<String>> {
     let FreshnessStatus::Degraded { reason_codes, .. } = freshness else {
         return None;
     };
+    let observation_failed = crate::domain::FreshnessReason::ObservationFailed;
+    let counted = reason_codes
+        .contains(&observation_failed)
+        .then(|| observation_failure_words(entries))
+        .flatten()
+        .map(|counted| match counted_pointer {
+            Some(pointer) => format!("{counted} ({pointer})"),
+            None => counted,
+        });
     let mut parts: Vec<String> = Vec::new();
     for reason in reason_codes {
-        let words = match reason {
-            crate::domain::FreshnessReason::ObservationFailed => observation_failure_words(entries)
-                .unwrap_or_else(|| freshness_reason_words(*reason).to_string()),
-            other => freshness_reason_words(*other).to_string(),
+        let words = match (reason, &counted) {
+            (reason, Some(counted)) if *reason == observation_failed => counted.clone(),
+            (other, _) => freshness_reason_words(*other).to_string(),
         };
         if !parts.contains(&words) {
             parts.push(words);
@@ -1172,6 +1181,14 @@ pub(crate) fn stale_reasons_in_words(
     if parts.is_empty() {
         parts.push("no reason was recorded".to_string());
     }
+    Some(parts)
+}
+
+pub(crate) fn stale_reasons_in_words(
+    freshness: &FreshnessStatus,
+    entries: &[CatalogEntry],
+) -> Option<String> {
+    let parts = stale_reason_parts(freshness, entries, None)?;
     Some(format!(
         "{} ({FULL_SURFACE_HEALTH_TOOL} has the detail)",
         parts.join("; ")
@@ -1179,11 +1196,15 @@ pub(crate) fn stale_reasons_in_words(
 }
 
 pub(crate) fn status_git_head_lines(
-    root: Option<&std::path::Path>,
     published: &crate::live_index::PublishedGeneration,
 ) -> [String; 2] {
-    let now = match root.map(git2::Repository::open) {
-        None => "unknown (no project root is bound)".to_string(),
+    let now = match published
+        .live
+        .indexed_root
+        .as_deref()
+        .map(git2::Repository::open)
+    {
+        None => "unknown (no indexed project root is published)".to_string(),
         Some(Err(error)) if error.code() == git2::ErrorCode::NotFound => {
             "none (no git repository at the project root; parent folders were not searched)"
                 .to_string()

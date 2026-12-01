@@ -1180,7 +1180,7 @@ pub(crate) fn capture_trace_symbol_view(
 
 /// Whether any indexed file defines the selected symbol (name, plus kind and
 /// line when given), by the same selector every exact lane resolves with.
-// ponytail: linear scan over files, only on the empty-answer path; a name index if it grows hot.
+// ponytail: linear scan over every file's symbols, as unique_definition_line also runs on every repo-wide call; a per-publication name index if hook latency shows it.
 pub(crate) fn symbol_defined_anywhere(
     index: &crate::live_index::LiveIndex,
     name: &str,
@@ -1416,8 +1416,12 @@ pub(crate) fn symbol_context_references(
         // Dogfood #8 (2026-07-06): hooks feed this into prompt context on
         // every Grep, so a zero-hit report must cost one line.
         body_lines.push(
-            "No references found in the index (not a symbol, or only dynamic/external usage)."
-                .to_string(),
+            if definition.is_some() {
+                "No references found in the index (only dynamic/external usage, if any)."
+            } else {
+                "No references found in the index (not a symbol, or only dynamic/external usage)."
+            }
+            .to_string(),
         );
     }
 

@@ -412,29 +412,9 @@ pub(crate) fn sidecar_staleness_marker(
     freshness: &crate::domain::FreshnessStatus,
     entries: &[crate::domain::CatalogEntry],
 ) -> Option<String> {
-    let crate::domain::FreshnessStatus::Degraded { reason_codes, .. } = freshness else {
-        return None;
-    };
-    let causes: Vec<String> = reason_codes
-        .iter()
-        .map(|reason| {
-            use crate::index_lifecycle::guidance::health;
-            match reason {
-                crate::domain::FreshnessReason::ObservationFailed => {
-                    health::observation_failure_words(entries).map_or_else(
-                        || health::freshness_reason_words(*reason).to_string(),
-                        |counted| {
-                            format!(
-                                "{counted} ({} names them)",
-                                health::FULL_SURFACE_HEALTH_TOOL
-                            )
-                        },
-                    )
-                }
-                _ => health::freshness_reason_words(*reason).to_string(),
-            }
-        })
-        .collect();
+    use crate::index_lifecycle::guidance::health;
+    let pointer = format!("{} names them", health::FULL_SURFACE_HEALTH_TOOL);
+    let causes = health::stale_reason_parts(freshness, entries, Some(&pointer))?;
     Some(format!(
         "[symforge: index may be stale — {}]",
         causes.join("; ")
@@ -2461,6 +2441,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn staleness_marker_names_each_reason_once() {
+        let marker = sidecar_staleness_marker(
+            &crate::domain::FreshnessStatus::Degraded {
+                last_valid_content_generation: 0,
+                reason_codes: vec![
+                    crate::domain::FreshnessReason::CatalogEntryCapacityExceeded,
+                    crate::domain::FreshnessReason::CatalogMetadataCapacityExceeded,
+                ],
+            },
+            &[],
+        );
+        assert_eq!(
+            marker.as_deref(),
+            Some("[symforge: index may be stale \u{2014} the catalog capacity was exceeded]")
+        );
+    }
+
     #[tokio::test]
     async fn observation_degraded_ready_index_serves_hooks_with_staleness_marker() {
         let mut file = make_indexed_file(
@@ -2503,8 +2501,14 @@ mod tests {
             text.starts_with("[symforge: index may be stale"),
             "hook text must lead with the staleness marker; got:\n{text}"
         );
-        assert!(text.contains("could not be read"), "got:\n{text}");
-        assert!(!text.contains("names them"), "got:\n{text}");
+        assert!(
+            text.starts_with(
+                "[symforge: index may be stale \u{2014} some files could not be read or changed \
+                 while being read; a reconcile sweep has not yet covered the whole tree]\n"
+            ),
+            "got:\n{text}"
+        );
+        assert!(!text.contains("health"), "got:\n{text}");
         assert!(
             text.contains("the SymForge file outline for src/foo.rs,"),
             "enrichment body must follow; got:\n{text}"
@@ -3646,6 +3650,16 @@ mod tests {
             ),
             "a defined but unreferenced symbol names its definition and no anchors; got: {unreferenced}"
         );
+        assert!(
+            unreferenced.contains(
+                "No references found in the index (only dynamic/external usage, if any).\n"
+            ),
+            "a symbol the index shows defined must not be called possibly not a symbol; got: {unreferenced}"
+        );
+        assert!(
+            !unreferenced.contains("not a symbol"),
+            "got: {unreferenced}"
+        );
     }
 
     #[tokio::test]
@@ -3677,10 +3691,14 @@ mod tests {
             .unwrap();
         let match_count = result.matches("line 2").count();
         assert!(
-            match_count <= 10,
-            "should show at most 10 matches, got {}: {}",
+            (1..=10).contains(&match_count),
+            "should show between 1 and 10 one-based rows, got {}: {}",
             match_count,
             result
+        );
+        assert!(
+            result.contains(".rs:2 (+7 more files)\n"),
+            "the cap keeps exactly 10 reference files; got: {result}"
         );
         // Should indicate there are more matches (via "showing" or "truncated").
         assert!(

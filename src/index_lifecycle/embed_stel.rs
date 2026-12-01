@@ -128,7 +128,6 @@ impl EmbeddedSourceHandle {
                         &published.live.manifest_entries,
                     ),
                 git_head_lines: crate::index_lifecycle::guidance::health::status_git_head_lines(
-                    Some(&root),
                     &published,
                 )
                 .into(),

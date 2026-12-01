@@ -9135,7 +9135,6 @@ impl SymForgeServer {
                         &published.live.manifest_entries,
                     ),
                 git_head_lines: crate::index_lifecycle::guidance::health::status_git_head_lines(
-                    self.capture_repo_root().as_deref(),
                     &published,
                 )
                 .into(),
@@ -15615,6 +15614,16 @@ mod tests {
                  not searched)\n"
             ),
             "{nested_body}"
+        );
+
+        let unborn = TempDir::new().expect("unborn repo");
+        git2::Repository::init(unborn.path()).expect("git init");
+        fs::write(unborn.path().join("lib.rs"), "pub fn unborn() {}\n").expect("source");
+        let unborn_body = embed_parity_server(unborn.path())
+            .render_stel_status_body(&crate::stel::StelStatusRequest::default());
+        assert!(
+            unborn_body.contains("\ngit_head: none (no commit yet)\n"),
+            "{unborn_body}"
         );
     }
 
