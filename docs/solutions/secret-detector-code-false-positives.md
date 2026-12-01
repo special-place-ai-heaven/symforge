@@ -156,3 +156,86 @@ Both now scan linearly.
 - A 16-character base32 TOTP seed in a spec file is still flagged, even when it is
   the widely published example vector.
 - Long multi-word fixture strings over the 3-segment cap are still flagged.
+
+## Placeholder forms (policy 13)
+
+Owner ruling, 2026-12-01: "symforge should differentiate placeholders from real
+secrets, else we are going to have way too many false positives." The trigger was a
+source file of about 1,300 lines withheld whole because one constant held the
+bracketed text a redaction tool writes in place of a suspected credential. A census
+of six local repositories found 616 withheld files; 89% held only placeholder-like
+findings.
+
+The predicates live in `src/knowledge/placeholder_forms.rs`. They are called from
+`is_placeholder`, `is_placeholder_only_expression`, `is_placeholder_capture` and
+`uri_credentials_are_placeholder`, so `scan_secret_bytes` and `scan_secret_spans`
+agree. The pins are the tests in `src/knowledge/placeholder_form_tests.rs`; every
+admitted family there has a withheld control of the same shape.
+
+The secret policy version moved to 13. Verdicts moved one way: files policy 12
+withheld for the forms below are admitted under 13.
+
+### Redaction markers (`is_redaction_marker`)
+
+The whole value is one `[...]` pair or is wrapped in `*`. Inside there are only
+letters, spaces and `_ - : , .`, with 1 to 12 words. Every word is one case
+(lower, upper, or one capital then lower) and at most 16 letters. At least one word
+is hidden, redacted, removed, masked, withheld, omitted, filtered, scrubbed, elided,
+censored or sanitized. Examples: `[value hidden: looks like a token]`,
+`[REDACTED_SECRET]`, `[Filtered]`, `***REDACTED***`.
+
+Still withheld: any digit, a mixed-case word, no redaction word, no wrapper (a
+four-word phrase stays a passphrase), and a marker followed by a quoted literal.
+
+### Shell expansions
+
+- `${NAME:?message}` or `${NAME?message}` cut at a space: the value is read on to
+  its `}` within `ANGLE_PLACEHOLDER_LINE_BOUND`. After the `}` the line may hold
+  only one closing quote, `;`, `,`, `)` and whitespace
+  (`cut_expansion_is_placeholder`). The message is shown when the variable is
+  unset and is never the value. A default (`:-`, `:=`, `:+`) cut at a space is not
+  read on and stays withheld.
+- A lone `${NAME:-literal}` without spaces stays admitted, as before. Row G9a in
+  `src/protocol/tools.rs` pins that earlier ruling (H1); changing it is an owner
+  decision.
+- `$NAME` with an upper-case name of 2 or more characters, and `$(name)` with a
+  one-case identifier, are references (`is_name_reference`). A lower-case `$name`,
+  `$(echo ...)` and a mixed-case command name stay withheld.
+
+### Vendor-prefixed fill-ins (`is_prefixed_fill_in`)
+
+A `your` fill-in after a short vendor prefix, as API documentation writes it:
+`sk_live_your_key_here`, `rr_your_api_key`. The prefix is 1 or 2 segments of 1 to
+8 letters or digits; after `your` come 1 to 6 words of letters only, each one case
+and at most 16 letters; segments are joined by `_` or `-`. Digits or a mixed-case
+word after `your`, a longer prefix segment, or a third prefix segment stay withheld.
+
+### URL passwords (`uri_password_is_reference`)
+
+A password that is a `<word>` group (one-case letter words joined by `_` or `-`),
+`${NAME}`, `$NAME` or `$(name)` carries no literal, so it is admitted on any host.
+Word passwords such as `changeme` or `password` on a real host stay withheld (F7).
+
+### Authorization headers
+
+`secret.authorization-header` now uses the shared placeholder check, so
+`Bearer YOUR_API_KEY` is admitted when nothing quoted follows it. `YourAccessToken`
+stays withheld.
+
+### Accepted costs (policy 13)
+
+- `your_` followed by any letters and digits was already a placeholder for
+  context-assignment; it now also covers Authorization headers.
+- A real passphrase written in brackets that contains a redaction word is admitted.
+- A real password that is `$` plus upper-case letters, digits and `_` is admitted.
+
+### Not changed (policy 13)
+
+Left withheld for an owner decision or for lack of census evidence: masks of one
+repeated character, fill-in phrases such as `insert-key-here`, translated UI text
+of 4 or more words, test-data words in config files, quoted env-var names (row S9),
+bare env-var names as values, vendor documentation keys, PEM header text without a
+key body, `{name}`, `%(name)s`, `%NAME%`, `#{NAME}#` and the brace-free
+`${A}text` mixtures. Typed declarations (`API_SECRET: str = "..."`) and Go `:=`
+still never match the key pattern; closing that gap adds findings and needs its own
+census.

@@ -8,6 +8,9 @@ pub(crate) mod curation_contract;
 #[cfg(test)]
 mod f3_admission_tests;
 mod markdown_boundary;
+#[cfg(test)]
+mod placeholder_form_tests;
+mod placeholder_forms;
 mod python_lookup;
 pub(crate) mod review;
 pub(crate) mod review_contract;
@@ -76,7 +79,7 @@ pub fn decode_searchable_text(bytes: &[u8]) -> Result<DecodedText<'_>, std::str:
 /// lookups admit previously withheld code, requiring admissions to be re-scouted.
 /// Bumped to 12: parser-owned YAML flow values and punctuation outside complete
 /// Markdown code spans admit markers that policy 11 mistook for credential text.
-pub const SECRET_POLICY_VERSION: u32 = 12;
+pub const SECRET_POLICY_VERSION: u32 = 13;
 pub const SECRET_SCAN_MAX_BYTES: usize = crate::domain::index::METADATA_ONLY_CODE_BYTES as usize;
 /// The one reserved rule id every [`DetectorFailure`] collapses onto. Public so
 /// the disclosure gate can tell an indeterminate verdict — which a reindex
@@ -376,7 +379,7 @@ fn compile_secret_rules() -> Result<Vec<SecretRule>, DetectorFailure> {
             &[b"authorization"],
             r"(?i)authorization[ \t]*[:=][ \t]*(?:bearer|basic)[ \t]+([A-Za-z0-9._~+/=-]{8,})",
             1,
-            false,
+            true,
         ),
         (
             "secret.provider-token",
@@ -457,6 +460,13 @@ fn is_placeholder(value: &[u8]) -> bool {
     let Ok(value) = std::str::from_utf8(value) else {
         return false;
     };
+    let unquoted = value.trim_matches(|character: char| matches!(character, '"' | '\'' | '`'));
+    if placeholder_forms::is_redaction_marker(unquoted)
+        || placeholder_forms::is_name_reference(unquoted)
+        || placeholder_forms::is_prefixed_fill_in(unquoted)
+    {
+        return true;
+    }
     let normalized = value
         .trim_matches(|character: char| {
             matches!(character, '"' | '\'' | '`' | '<' | '>' | '[' | ']')
@@ -488,7 +498,9 @@ fn is_placeholder_capture(
     syntax: &std::cell::OnceCell<AssignmentSyntax>,
 ) -> bool {
     let value = &bytes[value_span.clone()];
-    if is_placeholder(value) {
+    if is_placeholder(value)
+        || placeholder_forms::cut_expansion_is_placeholder(bytes, value_span.clone())
+    {
         return true;
     }
     if !scan_path.rust {
@@ -856,6 +868,9 @@ fn uri_credentials_are_placeholder(
     userinfo_end: usize,
 ) -> bool {
     let userinfo = &bytes[userinfo_start..userinfo_end];
+    if placeholder_forms::uri_password_is_reference(userinfo) {
+        return true;
+    }
     let placeholder_userinfo = is_placeholder(userinfo)
         || matches!(
             userinfo.to_ascii_lowercase().as_slice(),
@@ -4224,6 +4239,31 @@ mod tests {
                 "uri real password",
                 "src/probe.rs",
                 ["let url = \"postgres://user:", &real, "@db/prod\";\n"].concat(),
+                URI_CREDENTIALS_RULE_ID,
+            ),
+            (
+                "cut shell default with real value",
+                "docker-compose.yml",
+                [
+                    "      - DB_PASS",
+                    "WORD=${DB_PASS",
+                    "WORD:-x ",
+                    &real,
+                    "}\n",
+                ]
+                .concat(),
+                CONTEXT_ASSIGNMENT_RULE_ID,
+            ),
+            (
+                "redaction framing around real value",
+                "src/probe.py",
+                [&apikey, " = \"[value hidden: ", &real, "]\"\n"].concat(),
+                CONTEXT_ASSIGNMENT_RULE_ID,
+            ),
+            (
+                "uri angle around real value",
+                "src/probe.rs",
+                ["let url = \"postgres://user:<", &real, ">@db/prod\";\n"].concat(),
                 URI_CREDENTIALS_RULE_ID,
             ),
             // The false-positive shapes, placeholder replaced by a real value.
