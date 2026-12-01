@@ -37,7 +37,7 @@ fn network_budget(workflow: HookWorkflow) -> Duration {
         HookWorkflow::PostEditImpact => Duration::from_secs(8),
         HookWorkflow::SourceRead | HookWorkflow::SourceSearch => Duration::from_secs(1),
         HookWorkflow::RepoStart | HookWorkflow::PromptContext => Duration::from_millis(500),
-        HookWorkflow::CodeEdit | HookWorkflow::PassThrough => Duration::ZERO,
+        HookWorkflow::PassThrough => Duration::ZERO,
     }
 }
 
@@ -96,8 +96,6 @@ enum HookWorkflow {
     PromptContext,
     /// Post-edit/write impact analysis on a touched file.
     PostEditImpact,
-    /// Direct source-code mutation intent.
-    CodeEdit,
     /// Everything intentionally left to fail-open or shell-native handling.
     PassThrough,
 }
@@ -188,7 +186,7 @@ impl HookAdoptionSnapshot {
             HookWorkflow::RepoStart => Some(&mut self.repo_start),
             HookWorkflow::PromptContext => Some(&mut self.prompt_context),
             HookWorkflow::PostEditImpact => Some(&mut self.post_edit_impact),
-            HookWorkflow::CodeEdit | HookWorkflow::PassThrough => None,
+            HookWorkflow::PassThrough => None,
         }
     }
 
@@ -266,30 +264,11 @@ pub fn run_hook_with_input_at(
     subcommand: Option<&HookSubcommand>,
     control_state_dir: Option<ControlStateDir>,
 ) -> anyhow::Result<()> {
-    let verbose = is_hook_verbose();
-    let repo_root = std::env::current_dir().unwrap_or_default();
-
-    // PreTool is a special case: no sidecar call needed, just output a
-    // tool-preference suggestion based on the tool_name from stdin.
-    //
-    // Suppress hints when the SymForge sidecar is already running — this means
-    // the agent is actively using SymForge tools and any Read/Grep/Edit calls
-    // are intentional fallbacks (e.g., reading external crate source, editing
-    // files where raw content is needed in context). Only show the hint when
-    // there is no active sidecar, meaning the agent may not realize SymForge
-    // is available.
     if matches!(subcommand, Some(HookSubcommand::PreTool)) {
-        let sidecar_active = control_state_dir
-            .as_ref()
-            .is_some_and(|state_dir| read_sidecar_endpoint(state_dir, &repo_root).is_ok());
-        if !sidecar_active {
-            let suggestion = pre_tool_suggestion(&input);
-            if !suggestion.is_empty() {
-                println!("{}", success_json("PreToolUse", &json_escape(&suggestion)));
-            }
-        }
         return Ok(());
     }
+    let verbose = is_hook_verbose();
+    let repo_root = std::env::current_dir().unwrap_or_default();
 
     // Resolve the effective subcommand: explicit takes priority; otherwise
     // derive from the stdin tool_name.
@@ -909,140 +888,6 @@ pub fn event_name_for(subcommand: &HookSubcommand) -> &'static str {
     }
 }
 
-/// Returns a tool-preference suggestion for the given tool, or empty string if
-/// no suggestion applies (e.g. non-source files, unknown tools).
-///
-/// This is the core of the PreToolUse interception: it tells the model which
-/// SymForge tool to use instead of the built-in tool it's about to call.
-fn pre_tool_suggestion(input: &HookInput) -> String {
-    pre_tool_suggestion_for(input, hook_surface())
-}
-
-/// Surface named on the hook command line (`hook --surface X`); the hook
-/// process does not see the MCP env. Unset means Code.
-static HOOK_SURFACE: std::sync::OnceLock<crate::cli::InitSurface> = std::sync::OnceLock::new();
-
-pub fn set_hook_surface(surface: crate::cli::InitSurface) {
-    let _ = HOOK_SURFACE.set(surface);
-}
-
-fn hook_surface() -> crate::cli::InitSurface {
-    HOOK_SURFACE.get().copied().unwrap_or_default()
-}
-
-/// Tool-preference text for `surface`: each surface names only tools it serves.
-fn pre_tool_suggestion_for(input: &HookInput, surface: crate::cli::InitSurface) -> String {
-    let tool = input.tool_name.as_deref().unwrap_or("");
-    let cwd = input.cwd.as_deref().unwrap_or("");
-
-    // Suppress hints for targets outside the workspace root: SymForge cannot
-    // serve paths outside the indexed repo (e.g. %TEMP% task outputs, other
-    // repos), so the hint would be pure noise. Fail-open silent.
-    let target = input
-        .tool_input
-        .as_ref()
-        .and_then(|ti| ti.file_path.as_deref().or(ti.path.as_deref()))
-        .unwrap_or("");
-    if is_outside_workspace(target, cwd) {
-        return String::new();
-    }
-    if tool == "Read" && (is_windowed_read(input) || !read_target_is_large(target, cwd)) {
-        return String::new();
-    }
-
-    let file = extract_file_path(input, cwd);
-    let pattern = input
-        .tool_input
-        .as_ref()
-        .and_then(|ti| ti.pattern.as_deref().or(ti.path.as_deref()))
-        .unwrap_or("");
-
-    let workflow = pre_tool_workflow(input);
-    match surface {
-        crate::cli::InitSurface::Full => full_pre_tool_text(workflow, tool, pattern, &file),
-        crate::cli::InitSurface::Code => code_pre_tool_text(workflow, tool, pattern, &file),
-        crate::cli::InitSurface::Compact => compact_pre_tool_text(workflow, tool, pattern, &file),
-    }
-}
-
-fn full_pre_tool_text(workflow: HookWorkflow, tool: &str, pattern: &str, file: &str) -> String {
-    match workflow {
-        HookWorkflow::SourceSearch if !pattern.is_empty() => format!(
-            "SymForge can answer this more directly. Start with search_text(query=\"{pattern}\") for symbol-aware source matches, or search_symbols(query=\"{pattern}\") if this is likely a symbol name."
-        ),
-        HookWorkflow::SourceSearch => "SymForge can answer this more directly. Prefer search_text for source-code search with enclosing symbol context, or search_symbols when you are searching by name/kind.".to_string(),
-        HookWorkflow::SourceRead if !file.is_empty() => format!(
-            "SymForge can answer this more efficiently. Start with get_file_context(path=\"{file}\") for structure and key references, or get_symbol/get_symbol_context if you only need a specific symbol."
-        ),
-        HookWorkflow::SourceRead => "SymForge can answer this more efficiently. Prefer get_file_context for source-file structure and get_symbol/get_symbol_context for targeted symbol reads.".to_string(),
-        HookWorkflow::CodeEdit => "SymForge MCP is connected. Prefer replace_symbol_body, edit_within_symbol, or batch_edit over Edit for source code modifications — they resolve by symbol name, auto-indent, and re-index atomically.".to_string(),
-        HookWorkflow::PassThrough if tool == "Glob" && !pattern.is_empty() => format!(
-            "SymForge can narrow this faster. Prefer search_files(query=\"{pattern}\") for ranked path discovery, or get_repo_map if you need a project overview first."
-        ),
-        HookWorkflow::PassThrough if tool == "Glob" => "SymForge can narrow this faster. Prefer search_files for ranked path discovery, or get_repo_map for repository overview.".to_string(),
-        _ => String::new(),
-    }
-}
-
-fn code_pre_tool_text(workflow: HookWorkflow, tool: &str, pattern: &str, file: &str) -> String {
-    match workflow {
-        HookWorkflow::SourceSearch if !pattern.is_empty() => format!(
-            "SymForge can answer this more directly. Use code_execute with search_text(query=\"{pattern}\") for symbol-aware source matches, or search_symbols(query=\"{pattern}\") if this is likely a symbol name."
-        ),
-        HookWorkflow::SourceSearch => "SymForge can answer this more directly. Use code_execute with search_text for source-code search with enclosing symbol context, or search_symbols when you are searching by name/kind.".to_string(),
-        HookWorkflow::SourceRead if !file.is_empty() => format!(
-            "SymForge can answer this more efficiently. Use code_execute with file_context(path=\"{file}\") for structure and key references, or get_symbol/symbol_context if you only need a specific symbol."
-        ),
-        HookWorkflow::SourceRead => "SymForge can answer this more efficiently. Use code_execute with file_context for source-file structure and get_symbol/symbol_context for targeted symbol reads.".to_string(),
-        HookWorkflow::CodeEdit => "SymForge MCP is connected. Prefer symforge_edit (op=replace|insert_before|insert_after|edit_within) over Edit for source code modifications — it resolves by symbol name, auto-indents, and re-indexes atomically.".to_string(),
-        HookWorkflow::PassThrough if tool == "Glob" && !pattern.is_empty() => format!(
-            "SymForge can narrow this faster. Use code_execute with search_files(query=\"{pattern}\") for ranked path discovery, or repo_map if you need a project overview first."
-        ),
-        HookWorkflow::PassThrough if tool == "Glob" => "SymForge can narrow this faster. Use code_execute with search_files for ranked path discovery, or repo_map for repository overview.".to_string(),
-        _ => String::new(),
-    }
-}
-
-fn compact_pre_tool_text(workflow: HookWorkflow, tool: &str, pattern: &str, file: &str) -> String {
-    match workflow {
-        HookWorkflow::SourceSearch if !pattern.is_empty() => format!(
-            "SymForge can answer this more directly. Use symforge to find \"{pattern}\" with symbol-aware source matches."
-        ),
-        HookWorkflow::SourceSearch => "SymForge can answer this more directly. Use symforge (find) for source-code search with enclosing symbol context.".to_string(),
-        HookWorkflow::SourceRead if !file.is_empty() => format!(
-            "SymForge can answer this more efficiently. Use symforge (read) on \"{file}\" for structure and key references."
-        ),
-        HookWorkflow::SourceRead => "SymForge can answer this more efficiently. Use symforge (read) for source-file structure and targeted symbol reads.".to_string(),
-        HookWorkflow::CodeEdit => "SymForge MCP is connected. Prefer symforge_edit over Edit for source code modifications — it resolves by symbol name, auto-indents, and re-indexes atomically.".to_string(),
-        HookWorkflow::PassThrough if tool == "Glob" => "SymForge can narrow this faster. Use symforge (find) for ranked path discovery.".to_string(),
-        _ => String::new(),
-    }
-}
-
-/// Classifies the workflow intent behind a pre-tool event.
-///
-/// This helper intentionally preserves current PR 1 behavior:
-/// - source `Read` gets a SymForge suggestion
-/// - docs/config/non-source `Read` remains pass-through
-/// - `Grep` is treated as source search
-/// - `Edit` is treated as code-edit intent
-/// - everything else remains pass-through for now
-fn pre_tool_workflow(input: &HookInput) -> HookWorkflow {
-    let tool = input.tool_name.as_deref().unwrap_or("");
-    let file_path = input
-        .tool_input
-        .as_ref()
-        .and_then(|ti| ti.file_path.as_deref())
-        .unwrap_or("");
-
-    match tool {
-        "Read" if !should_fail_open_read(file_path) => HookWorkflow::SourceRead,
-        "Grep" => HookWorkflow::SourceSearch,
-        "Edit" => HookWorkflow::CodeEdit,
-        _ => HookWorkflow::PassThrough,
-    }
-}
-
 /// Classifies the workflow intent behind a resolved hook subcommand.
 ///
 /// PR 1 does not change endpoint routing with this helper yet; it exists so
@@ -1058,8 +903,7 @@ fn workflow_for_subcommand(subcommand: Option<&HookSubcommand>, input: &HookInpu
         Some(HookSubcommand::SessionStart) => HookWorkflow::RepoStart,
         Some(HookSubcommand::PromptSubmit) => HookWorkflow::PromptContext,
         Some(HookSubcommand::Edit | HookSubcommand::Write) => HookWorkflow::PostEditImpact,
-        Some(HookSubcommand::PreTool) => pre_tool_workflow(input),
-        None => HookWorkflow::PassThrough,
+        Some(HookSubcommand::PreTool) | None => HookWorkflow::PassThrough,
     }
 }
 
@@ -1096,11 +940,6 @@ fn is_windowed_read(input: &HookInput) -> bool {
         .tool_input
         .as_ref()
         .is_some_and(|ti| ti.offset.is_some() || ti.limit.is_some())
-}
-
-fn read_target_is_large(file_path: &str, cwd: &str) -> bool {
-    std::fs::metadata(std::path::Path::new(cwd).join(file_path))
-        .is_ok_and(|meta| meta.len() >= crate::sidecar::handlers::READ_HOOK_MIN_FILE_BYTES)
 }
 
 /// Returns true when a read should stay conservative and fail open instead of
@@ -1362,7 +1201,7 @@ fn tracked_workflow_name(workflow: HookWorkflow) -> Option<&'static str> {
         HookWorkflow::RepoStart => Some("repo-start"),
         HookWorkflow::PromptContext => Some("prompt-context"),
         HookWorkflow::PostEditImpact => Some("post-edit-impact"),
-        HookWorkflow::CodeEdit | HookWorkflow::PassThrough => None,
+        HookWorkflow::PassThrough => None,
     }
 }
 
@@ -2868,37 +2707,6 @@ mod tests {
 
     // --- helpers ---
 
-    // --- pre_tool_suggestion ---
-
-    #[test]
-    fn test_pre_tool_suggestion_grep_suggests_search_text() {
-        let input = HookInput {
-            tool_name: Some("Grep".to_string()),
-            tool_input: Some(HookToolInput {
-                pattern: Some("helper".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let s = pre_tool_suggestion_for(&input, crate::cli::InitSurface::Full);
-        assert!(s.contains("search_text"), "should suggest search_text: {s}");
-        assert!(
-            s.contains("helper"),
-            "should include the query in the hint: {s}"
-        );
-    }
-
-    fn large_source_repo() -> tempfile::TempDir {
-        let repo = tempfile::TempDir::new().unwrap();
-        std::fs::create_dir_all(repo.path().join("src")).unwrap();
-        std::fs::write(
-            repo.path().join("src").join("main.rs"),
-            "x".repeat(crate::sidecar::handlers::READ_HOOK_MIN_FILE_BYTES as usize),
-        )
-        .unwrap();
-        repo
-    }
-
     fn read_input(
         file_path: &str,
         cwd: &str,
@@ -2914,224 +2722,11 @@ mod tests {
     }
 
     #[test]
-    fn test_pre_tool_suggestion_read_skips_windowed_and_small_reads() {
-        let repo = large_source_repo();
-        std::fs::write(repo.path().join("src").join("small.rs"), "fn small() {}\n").unwrap();
-        let cwd = repo.path().to_string_lossy().into_owned();
-        let full = crate::cli::InitSurface::Full;
-        assert!(
-            !pre_tool_suggestion_for(&read_input("src/main.rs", &cwd, None, None), full).is_empty()
-        );
-        assert_eq!(
-            pre_tool_suggestion_for(&read_input("src/main.rs", &cwd, Some(40), None), full),
-            ""
-        );
-        assert_eq!(
-            pre_tool_suggestion_for(&read_input("src/main.rs", &cwd, None, Some(110)), full),
-            ""
-        );
-        assert_eq!(
-            pre_tool_suggestion_for(&read_input("src/small.rs", &cwd, None, None), full),
-            ""
-        );
-        assert_eq!(
-            pre_tool_suggestion_for(&read_input("src/missing.rs", &cwd, None, None), full),
-            ""
-        );
-    }
-
-    #[test]
     fn test_endpoint_for_windowed_read_asks_nothing() {
         let input = read_input("/abs/src/foo.rs", "/abs", Some(40), Some(70));
         assert_eq!(endpoint_for(Some(&HookSubcommand::Read), &input), None);
         let input = read_input("/abs/src/foo.rs", "/abs", None, Some(70));
         assert_eq!(endpoint_for(Some(&HookSubcommand::Read), &input), None);
-    }
-
-    #[test]
-    fn test_pre_tool_suggestion_read_source_suggests_get_file_context() {
-        let repo = large_source_repo();
-        let input = HookInput {
-            tool_name: Some("Read".to_string()),
-            tool_input: Some(HookToolInput {
-                file_path: Some("src/main.rs".to_string()),
-                ..Default::default()
-            }),
-            cwd: Some(repo.path().to_string_lossy().into_owned()),
-            ..Default::default()
-        };
-        let s = pre_tool_suggestion_for(&input, crate::cli::InitSurface::Full);
-        assert!(
-            s.contains("get_file_context"),
-            "should suggest get_file_context for source: {s}"
-        );
-        assert!(
-            s.contains("src/main.rs"),
-            "should include the path hint: {s}"
-        );
-    }
-
-    #[test]
-    fn test_pre_tool_suggestion_read_markdown_is_empty() {
-        // PR 2 keeps docs/config conservative at hook time.
-        let input = HookInput {
-            tool_name: Some("Read".to_string()),
-            tool_input: Some(HookToolInput {
-                file_path: Some("docs/README.md".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let s = pre_tool_suggestion_for(&input, crate::cli::InitSurface::Full);
-        assert!(
-            s.is_empty(),
-            "should stay pass-through for markdown reads: {s}"
-        );
-    }
-
-    #[test]
-    fn test_pre_tool_suggestion_read_csv_is_empty() {
-        // CSV is still non-source — should not suggest
-        let input = HookInput {
-            tool_name: Some("Read".to_string()),
-            tool_input: Some(HookToolInput {
-                file_path: Some("data/export.csv".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let s = pre_tool_suggestion_for(&input, crate::cli::InitSurface::Full);
-        assert!(s.is_empty(), "should not suggest for .csv files: {s}");
-    }
-
-    #[test]
-    fn test_pre_tool_suggestion_glob_suggests_search_files() {
-        let input = HookInput {
-            tool_name: Some("Glob".to_string()),
-            ..Default::default()
-        };
-        let s = pre_tool_suggestion_for(&input, crate::cli::InitSurface::Full);
-        assert!(
-            s.contains("search_files"),
-            "should suggest search_files: {s}"
-        );
-    }
-
-    #[test]
-    fn test_pre_tool_suggestion_names_only_tools_the_surface_serves() {
-        use crate::cli::InitSurface::{Code, Compact, Full};
-        let grep = HookInput {
-            tool_name: Some("Grep".to_string()),
-            tool_input: Some(HookToolInput {
-                pattern: Some("helper".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let edit = HookInput {
-            tool_name: Some("Edit".to_string()),
-            ..Default::default()
-        };
-        let code = pre_tool_suggestion_for(&grep, Code);
-        assert!(
-            code.contains("code_execute with search_text(query=\"helper\")"),
-            "{code}"
-        );
-        assert!(pre_tool_suggestion_for(&edit, Code).contains("symforge_edit"));
-        assert!(!pre_tool_suggestion_for(&edit, Code).contains("replace_symbol_body"));
-        assert!(pre_tool_suggestion_for(&grep, Compact).contains("symforge"));
-        assert!(!pre_tool_suggestion_for(&grep, Compact).contains("code_execute"));
-        assert!(pre_tool_suggestion_for(&edit, Full).contains("replace_symbol_body"));
-    }
-
-    #[test]
-    fn test_pre_tool_suggestion_edit_suggests_replace_symbol_body() {
-        let input = HookInput {
-            tool_name: Some("Edit".to_string()),
-            ..Default::default()
-        };
-        let s = pre_tool_suggestion_for(&input, crate::cli::InitSurface::Full);
-        assert!(
-            s.contains("replace_symbol_body"),
-            "should suggest replace_symbol_body: {s}"
-        );
-    }
-
-    #[test]
-    fn test_pre_tool_suggestion_read_outside_workspace_is_empty() {
-        // B5: Read of a %TEMP%-style path outside the repo root must not hint —
-        // get_file_context cannot serve paths outside every indexed root.
-        let temp_target = std::env::temp_dir()
-            .join("claude")
-            .join("tasks")
-            .join("1.output");
-        let input = HookInput {
-            tool_name: Some("Read".to_string()),
-            tool_input: Some(HookToolInput {
-                file_path: Some(temp_target.to_string_lossy().into_owned()),
-                ..Default::default()
-            }),
-            cwd: Some("/repo".to_string()),
-            ..Default::default()
-        };
-        let s = pre_tool_suggestion_for(&input, crate::cli::InitSurface::Full);
-        assert!(s.is_empty(), "should not hint outside the workspace: {s}");
-    }
-
-    #[test]
-    fn test_pre_tool_suggestion_read_in_repo_absolute_still_hints() {
-        // In-repo absolute path under cwd keeps the hint. Use a real absolute
-        // path so the check is exercised on every platform.
-        let repo = large_source_repo();
-        let cwd = repo.path().to_path_buf();
-        let target = cwd.join("src").join("main.rs");
-        let input = HookInput {
-            tool_name: Some("Read".to_string()),
-            tool_input: Some(HookToolInput {
-                file_path: Some(target.to_string_lossy().into_owned()),
-                ..Default::default()
-            }),
-            cwd: Some(cwd.to_string_lossy().into_owned()),
-            ..Default::default()
-        };
-        let s = pre_tool_suggestion_for(&input, crate::cli::InitSurface::Full);
-        assert!(
-            s.contains("get_file_context"),
-            "in-repo absolute read should still hint: {s}"
-        );
-    }
-
-    #[test]
-    fn test_pre_tool_suggestion_grep_outside_workspace_is_empty() {
-        // B5: Grep scoped to a directory outside the repo root must not hint.
-        let temp_dir = std::env::temp_dir().join("scratch");
-        let input = HookInput {
-            tool_name: Some("Grep".to_string()),
-            tool_input: Some(HookToolInput {
-                pattern: Some("helper".to_string()),
-                path: Some(temp_dir.to_string_lossy().into_owned()),
-                ..Default::default()
-            }),
-            cwd: Some("/repo".to_string()),
-            ..Default::default()
-        };
-        let s = pre_tool_suggestion_for(&input, crate::cli::InitSurface::Full);
-        assert!(
-            s.is_empty(),
-            "should not hint for grep outside the workspace: {s}"
-        );
-    }
-
-    #[test]
-    fn test_pre_tool_workflow_classifies_source_read() {
-        let input = make_input("Read", Some("/repo/src/lib.rs"), None, "/repo");
-        assert_eq!(pre_tool_workflow(&input), HookWorkflow::SourceRead);
-    }
-
-    #[test]
-    fn test_pre_tool_workflow_leaves_non_source_read_as_passthrough() {
-        let input = make_input("Read", Some("/repo/docs/guide.md"), None, "/repo");
-        assert_eq!(pre_tool_workflow(&input), HookWorkflow::PassThrough);
     }
 
     #[test]
@@ -3171,16 +2766,6 @@ mod tests {
             workflow_for_subcommand(Some(&HookSubcommand::PromptSubmit), &input),
             HookWorkflow::PromptContext
         );
-    }
-
-    #[test]
-    fn test_pre_tool_suggestion_unknown_tool_is_empty() {
-        let input = HookInput {
-            tool_name: Some("Bash".to_string()),
-            ..Default::default()
-        };
-        let s = pre_tool_suggestion_for(&input, crate::cli::InitSurface::Full);
-        assert!(s.is_empty(), "should not suggest for unknown tools: {s}");
     }
 
     #[test]

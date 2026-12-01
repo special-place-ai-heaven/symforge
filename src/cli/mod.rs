@@ -101,7 +101,7 @@ pub enum Commands {
     Admin(admin::AdminCliArgs),
     /// Hook subcommands called by Claude Code (PostToolUse / SessionStart / UserPromptSubmit)
     Hook {
-        /// Surface the hook nudges name tools for (absent = `code`).
+        /// Accepted so hook commands written by older versions still parse; has no effect.
         #[arg(long, value_enum, global = true)]
         surface: Option<InitSurface>,
 
@@ -220,7 +220,7 @@ pub enum HookSubcommand {
     /// UserPromptSubmit hook — injects targeted context from file/symbol hints in the prompt
     #[command(name = "prompt-submit")]
     PromptSubmit,
-    /// PreToolUse hook — suggests SymForge alternatives before built-in tools execute
+    /// Retired PreToolUse hook: returns at once with no output; kept so installed entries do not error
     #[command(name = "pre-tool")]
     PreTool,
 }

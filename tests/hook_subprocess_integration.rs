@@ -1340,6 +1340,42 @@ fn run_hook_read_outside_workspace_sends_nothing() {
     );
 }
 
+#[test]
+fn run_hook_pre_tool_prints_nothing_and_writes_nothing() {
+    let tmp = TempDir::new().expect("tempdir creation");
+    let home = TempDir::new().expect("control-state tempdir creation");
+    let payload = serde_json::json!({
+        "tool_name": "Edit",
+        "tool_input": {"file_path": tmp.path().join("settings.json").to_string_lossy()},
+        "cwd": tmp.path().to_string_lossy(),
+    })
+    .to_string();
+
+    let (stdout, stderr) = spawn_hook(
+        tmp.path(),
+        &["pre-tool"],
+        &payload,
+        &[("SYMFORGE_HOME", home.path().to_string_lossy().as_ref())],
+    );
+
+    assert_eq!(
+        stdout, "",
+        "the before-tool hook must print nothing; stderr:\n{stderr}"
+    );
+    for dir in [tmp.path(), home.path()] {
+        let created: Vec<_> = std::fs::read_dir(dir)
+            .expect("read tempdir")
+            .map(|entry| entry.expect("dir entry").file_name())
+            .filter(|name| name != "versions.json")
+            .collect();
+        assert!(
+            created.is_empty(),
+            "the before-tool hook must create nothing in {}: {created:?}",
+            dir.display()
+        );
+    }
+}
+
 /// Regression guard: a hook whose stdin is held open without data must exit
 /// fail-open instead of hanging.
 ///
@@ -1974,6 +2010,27 @@ fn run_hook_subcommand_in_tempdir(
         .rev()
         .find_map(|(key, value)| (*key == "SYMFORGE_HOME").then_some(Path::new(*value)))
         .expect("hook subprocess tests must inject an isolated SYMFORGE_HOME");
+    let (stdout, stderr) = spawn_hook(cwd, subcommand, payload, extra_env);
+
+    let log_path = control_root.join(ADOPTION_LOG_FILE);
+    assert!(
+        log_path.exists(),
+        "run_hook must append to {ADOPTION_LOG_FILE} under the injected control-state root; \
+         missing at {}. This usually means a record_hook_outcome* call was \
+         removed from the run_hook dispatch branch being exercised.",
+        log_path.display()
+    );
+
+    let log = std::fs::read_to_string(&log_path).expect("log readable");
+    (stdout, log, stderr)
+}
+
+fn spawn_hook(
+    cwd: &Path,
+    subcommand: &[&str],
+    payload: &str,
+    extra_env: &[(&str, &str)],
+) -> (String, String) {
     let bin = env!("CARGO_BIN_EXE_symforge");
     let mut command = symforge::process_util::hidden_command(bin);
     command
@@ -2014,18 +2071,7 @@ fn run_hook_subcommand_in_tempdir(
     if let Some(mut err) = child.stderr.take() {
         let _ = err.read_to_string(&mut stderr);
     }
-
-    let log_path = control_root.join(ADOPTION_LOG_FILE);
-    assert!(
-        log_path.exists(),
-        "run_hook must append to {ADOPTION_LOG_FILE} under the injected control-state root; \
-         missing at {}. This usually means a record_hook_outcome* call was \
-         removed from the run_hook dispatch branch being exercised.",
-        log_path.display()
-    );
-
-    let log = std::fs::read_to_string(&log_path).expect("log readable");
-    (stdout, log, stderr)
+    (stdout, stderr)
 }
 
 /// Poll the child for exit with a timeout. `Ok(Some)` on clean exit,
