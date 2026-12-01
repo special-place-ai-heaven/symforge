@@ -413,13 +413,6 @@ mod tests {
                     "{} must not instruct Code Mode callers to invoke gated validate_file_syntax",
                     entry.uri
                 );
-                assert!(
-                    file.body
-                        .match_indices("group_by=")
-                        .all(|(at, _)| file.body[at..].starts_with("group_by=\"count\"")),
-                    "{} must pass code-mode search_text only group_by=\"count\"",
-                    entry.uri
-                );
             }
         }
 

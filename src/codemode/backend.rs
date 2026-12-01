@@ -1150,7 +1150,7 @@ fn execute_value_on_generation(
         }
 
         CodeReadOp::SearchText => {
-            let input: crate::protocol::tools::SearchTextInput = decode_op_args(op, kwargs)?;
+            let mut input: crate::protocol::tools::SearchTextInput = decode_op_args(op, kwargs)?;
             if let Some(q) = input.query.as_deref()
                 && crate::knowledge::guard_query(q).is_err()
             {
@@ -1158,6 +1158,13 @@ fn execute_value_on_generation(
                     "policy_withheld",
                     "sensitive query rejected by repository safety policy",
                 ));
+            }
+            let row_limit = input.limit;
+            let per_file = input.max_per_file.unwrap_or(5) as usize;
+            let drop_noise = matches!(input.group_by.as_deref(), Some("usage" | "purpose"));
+            if drop_noise {
+                input.limit = Some(u32::MAX);
+                input.max_per_file = Some(u32::MAX);
             }
             let refused = search_refusal_predicate(generation);
             let exec = crate::index_lifecycle::guidance::search::execute_text_search_for_code_mode(
@@ -1201,14 +1208,28 @@ fn execute_value_on_generation(
                 return Ok(Value::Array(counts));
             }
 
-            let cap = input.limit.unwrap_or(50).clamp(1, 500) as usize;
-            let available: usize = res.files.iter().map(|file| file.matches.len()).sum();
-            completeness.omitted_rows = res.overflow_count + available.saturating_sub(cap);
+            let cap = row_limit.unwrap_or(50).clamp(1, 500) as usize;
+            let in_scope = |m: &crate::live_index::search::TextLineMatch| {
+                !(drop_noise && crate::index_lifecycle::guidance::source::is_noise_line(&m.line))
+            };
+            let available: usize = res
+                .files
+                .iter()
+                .map(|file| file.matches.iter().filter(|m| in_scope(m)).count())
+                .sum();
+            let by_symbol = matches!(input.group_by.as_deref(), Some("symbol" | "names"));
             let mut out = Vec::new();
+            let mut groups: Vec<Value> = Vec::new();
+            let mut taken = 0usize;
             for file in res.files {
-                for m in file.matches {
-                    if out.len() >= cap {
+                for (in_file, m) in file.matches.into_iter().filter(|m| in_scope(m)).enumerate() {
+                    if taken >= cap || in_file >= per_file {
                         break;
+                    }
+                    taken += 1;
+                    if by_symbol {
+                        push_symbol_group(&mut groups, &file.path, &m);
+                        continue;
                     }
                     let mut row = json!({
                         "path": file.path,
@@ -1233,11 +1254,12 @@ fn execute_value_on_generation(
                     }
                     out.push(row);
                 }
-                if out.len() >= cap {
+                if taken >= cap {
                     break;
                 }
             }
-            Ok(Value::Array(out))
+            completeness.omitted_rows = res.overflow_count + available - taken;
+            Ok(Value::Array(if by_symbol { groups } else { out }))
         }
 
         CodeReadOp::SearchFiles => {
@@ -2187,20 +2209,45 @@ fn protocol_tool_name(op: CodeReadOp) -> &'static str {
     }
 }
 
+fn push_symbol_group(
+    groups: &mut Vec<Value>,
+    path: &str,
+    m: &crate::live_index::search::TextLineMatch,
+) {
+    let enclosing = m.enclosing_symbol.as_ref();
+    let name = enclosing.map(|s| s.name.as_str());
+    let start = enclosing.map(|s| s.line_range.0 + 1);
+    let end = enclosing.map(|s| s.line_range.1 + 1);
+    let existing = groups.iter_mut().find(|group| {
+        group["path"] == path
+            && group["enclosing_symbol"].as_str() == name
+            && group["kind"].as_str() == enclosing.map(|s| s.kind.as_str())
+            && group["line_start"].as_u64() == start.map(u64::from)
+            && group["line_end"].as_u64() == end.map(u64::from)
+    });
+    if let Some(group) = existing {
+        group["hits"] = json!(group["hits"].as_u64().unwrap_or(0) + 1);
+        if let Some(lines) = group["lines"].as_array_mut() {
+            lines.push(json!(m.line_number));
+        }
+        return;
+    }
+    groups.push(json!({
+        "path": path,
+        "enclosing_symbol": name,
+        "kind": enclosing.map(|s| s.kind.as_str()),
+        "line_start": start,
+        "line_end": end,
+        "lines": [m.line_number],
+        "hits": 1,
+    }));
+}
+
 fn validate_op_contract(
     op: CodeReadOp,
     kwargs: &mut Map<String, Value>,
 ) -> Result<(), CodeBackendError> {
     let tool = protocol_tool_name(op);
-    if op == CodeReadOp::SearchText
-        && kwargs
-            .get("group_by")
-            .is_some_and(|group| !group.is_null() && group.as_str() != Some("count"))
-    {
-        return Err(CodeBackendError::invalid_args(
-            "group_by in code mode accepts only 'count' (exact per-file totals as list[TextCountHit]); omit it to get list[TextHit] rows and group them by path or enclosing_symbol in the script.",
-        ));
-    }
     if let Err(refusal) =
         crate::index_lifecycle::guidance::argument_values::check_values(tool, kwargs)
     {
@@ -3060,16 +3107,60 @@ mod refusal_predicate_tests {
     }
 
     #[test]
-    fn search_text_refuses_a_group_by_other_than_count_without_echoing_it() {
+    fn search_text_usage_applies_the_row_caps_after_dropping_import_lines() {
         let repo = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(repo.path().join("src")).unwrap();
-        std::fs::write(repo.path().join("src/lib.rs"), "pub fn marker_fn() {}\n").unwrap();
+        let imports: String = (0..6)
+            .map(|i| format!("use crate::mod_{i}::usage_marker;\n"))
+            .collect();
+        std::fs::write(
+            repo.path().join("src/lib.rs"),
+            format!("{imports}pub fn caller() {{\n    usage_marker();\n    usage_marker();\n}}\n"),
+        )
+        .unwrap();
         let shared = LiveIndex::load(repo.path()).unwrap();
-        for value in ["symbol", "names", "grp-unlisted-value"] {
+        let usage = run_named_op(
+            &shared,
+            "search_text",
+            json!({"query": "usage_marker", "group_by": "usage", "max_per_file": 1}),
+        );
+        let lines: Vec<u64> = usage
+            .value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["line"].as_u64().unwrap())
+            .collect();
+        assert_eq!(lines, vec![8], "{usage:?}");
+        assert_eq!(usage.completeness.omitted_rows, 1, "{usage:?}");
+        assert!(!usage.completeness.omitted_rows_inexact, "{usage:?}");
+    }
+
+    #[test]
+    fn search_text_honours_every_listed_group_by_and_refuses_unknown_values_without_echoing() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(
+            repo.path().join("src/lib.rs"),
+            "use crate::marker_fn;\npub fn caller() {\n    marker_fn();\n    marker_fn();\n}\npub fn other() {\n    marker_fn();\n}\n",
+        )
+        .unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        let rows = run_named_op(&shared, "search_text", json!({"query": "marker_fn"}));
+        assert_eq!(
+            rows.value
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["line"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            vec![1, 3, 4, 7]
+        );
+        for value in ["file", "symbol", "names", "usage", "purpose"] {
             let Value::Object(kwargs) = json!({"query": "marker_fn", "group_by": value}) else {
                 unreachable!()
             };
-            let err = execute_op_on_generation(
+            let result = execute_op_on_generation(
                 CodeReadOp::SearchText,
                 kwargs,
                 &BTreeSet::new(),
@@ -3078,26 +3169,94 @@ mod refusal_predicate_tests {
                 None,
                 "fixture",
                 &|_| {},
-            )
-            .unwrap_err();
-            assert_eq!(err.kind, "invalid_request", "{value}: {}", err.message);
-            assert!(
-                err.message.contains("group_by") && err.message.contains("'count'"),
-                "{value}: {}",
-                err.message
             );
-            assert!(
-                !err.message.contains("grp-unlisted-value"),
-                "a refused group_by value must not be echoed: {}",
-                err.message
+            assert!(result.is_ok(), "{value}: {:?}", result.err());
+        }
+        let file = run_named_op(
+            &shared,
+            "search_text",
+            json!({"query": "marker_fn", "group_by": "file"}),
+        );
+        assert_eq!(file.value, rows.value);
+        let usage = run_named_op(
+            &shared,
+            "search_text",
+            json!({"query": "marker_fn", "group_by": "usage"}),
+        );
+        assert_eq!(
+            usage.value,
+            Value::Array(rows.value.as_array().unwrap()[1..].to_vec())
+        );
+        assert_eq!(usage.completeness.omitted_rows, 0);
+        for value in ["symbol", "names"] {
+            let grouped = run_named_op(
+                &shared,
+                "search_text",
+                json!({"query": "marker_fn", "group_by": value}),
+            );
+            let groups = grouped.value.as_array().unwrap();
+            let summary: Vec<(Option<&str>, Vec<u64>, u64)> = groups
+                .iter()
+                .map(|group| {
+                    (
+                        group["enclosing_symbol"].as_str(),
+                        group["lines"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|line| line.as_u64().unwrap())
+                            .collect(),
+                        group["hits"].as_u64().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                summary,
+                vec![
+                    (None, vec![1], 1),
+                    (Some("caller"), vec![3, 4], 2),
+                    (Some("other"), vec![7], 1),
+                ],
+                "{value}: {grouped:?}"
+            );
+            assert!(groups.iter().all(|group| group["path"] == "src/lib.rs"));
+            assert_eq!(groups[1]["kind"], "fn");
+            assert_eq!(
+                (
+                    groups[1]["line_start"].as_u64(),
+                    groups[1]["line_end"].as_u64()
+                ),
+                (Some(2), Some(5))
             );
         }
+        let Value::Object(kwargs) = json!({"query": "marker_fn", "group_by": "grp-unlisted-value"})
+        else {
+            unreachable!()
+        };
+        let err = execute_op_on_generation(
+            CodeReadOp::SearchText,
+            kwargs,
+            &BTreeSet::new(),
+            &shared.published_generation(),
+            &shared.published_source_set(),
+            None,
+            "fixture",
+            &|_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, "invalid_request", "{}", err.message);
+        assert!(err.message.contains("\"symbol\""), "{}", err.message);
+        assert!(
+            !err.message.contains("grp-unlisted-value"),
+            "{}",
+            err.message
+        );
         let counted = run_named_op(
             &shared,
             "search_text",
             json!({"query": "marker_fn", "group_by": "count"}),
         );
-        assert_eq!(counted.value, json!([{"path": "src/lib.rs", "count": 1}]));
+        assert_eq!(counted.value, json!([{"path": "src/lib.rs", "count": 4}]));
     }
 
     fn production_and_test_reference_index(root: &Path) -> crate::live_index::SharedIndex {

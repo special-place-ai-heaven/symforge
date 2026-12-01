@@ -545,14 +545,14 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
                 py_type: "str | None",
                 required: false,
                 default_repr: "None",
-                doc: "Only 'count' is accepted: exact per-file match counts as list[TextCountHit]. Any other value is an error; without group_by rows are always list[TextHit].",
+                doc: "None or 'file': list[TextHit] rows. 'usage' or 'purpose': list[TextHit] without import and comment lines, which are out of scope and not counted in omitted_rows; limit and max_per_file count only the rows that remain. 'symbol' or 'names': list[TextSymbolGroup], one per enclosing symbol per file in first-hit order, built from the rows limit and max_per_file return (context is ignored). 'count': exact per-file match counts as list[TextCountHit].",
             },
             ParamSpec {
                 name: "limit",
                 py_type: "int | None",
                 required: false,
                 default_repr: "None",
-                doc: "Max match rows, default 50, clamped to 1..500 (with group_by='count': max files, default 200, clamped to 1..1000).",
+                doc: "Max match rows, default 50, clamped to 1..500; symbol groups are built from at most this many rows (with group_by='count': max files, default 200, clamped to 1..1000).",
             },
             ParamSpec {
                 name: "max_per_file",
@@ -569,8 +569,8 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
                 doc: "Lines (0-20) around each hit, numbered, in the row's `context`.",
             },
         ],
-        return_type: "list[TextHit] | list[TextCountHit]",
-        typed_dicts: "class TextHit(TypedDict):\n    path: str\n    line: int\n    preview: str\n    enclosing_symbol: str | None\n    context: NotRequired[str]\n\nclass TextCountHit(TypedDict):\n    path: str\n    count: int",
+        return_type: "list[TextHit] | list[TextSymbolGroup] | list[TextCountHit]",
+        typed_dicts: "class TextHit(TypedDict):\n    path: str\n    line: int\n    preview: str\n    enclosing_symbol: str | None\n    context: NotRequired[str]\n\nclass TextSymbolGroup(TypedDict):\n    path: str\n    enclosing_symbol: str | None  # None groups the file's hits outside any symbol.\n    kind: str | None\n    line_start: int | None\n    line_end: int | None\n    lines: list[int]  # Matching line numbers.\n    hits: int\n\nclass TextCountHit(TypedDict):\n    path: str\n    count: int",
         keywords: &[
             "grep", "text", "search", "regex", "pattern", "ast", "literal", "code",
         ],
@@ -1108,7 +1108,7 @@ pub fn render_idioms() -> String {
 - **Multi-step chain / filtering**: `symforge code run script.py`, PowerShell `@' ... '@ | symforge code run -`, or `symforge code run -c \"<python>\"`.\n\
 - **Inspect return fields**: `symforge code stubs <topic>` (e.g. `symforge code stubs references`).\n\
 - **Known source locations**: Return targeted `file_content` windows. Use `symbol_context(bundle=True, ...)` when you also need caller, callee, or type evidence.\n\
-- **Text search**: `group_by` accepts only `\"count\"` (exact per-file totals); any other value is an error. Use it only when locations are unnecessary. Otherwise rows are always list[TextHit]: when returning many hits, group them by path or `enclosing_symbol` in the script.\n\
+- **Text search**: rows are list[TextHit] by default; `group_by=\"symbol\"` returns list[TextSymbolGroup] (one entry per enclosing symbol with its matching lines), `group_by=\"usage\"` drops import and comment lines, and `group_by=\"count\"` returns exact per-file totals when locations are unnecessary.\n\
 - **Partial answers**: search_text, search_symbols, find_references, find_dependents, search_files, get_symbol (token cuts), symbol_context (caps, test rows hidden by include_tests=False, bundle dependencies), file_context (consumers, imports), inspect_match (siblings), repo_map (full max_files), detect_impact (list caps, refused reads, clamped depth), withheld_files (limit) and symbol diffs (same-name symbols) report omissions as host-call completeness notices, even when the script returns a scalar or empty list. A max_tokens cut in file_content or file_context is marked only in the text, and so is the compact repo_map: its budget cut is stated in the text, and its key types list is a top 15 marked with \"...\". Some other cuts carry no notice, so a missing notice is not proof that nothing was left out: the hidden tests module header in a file_context outline, symbol_context implementation suggestions, and directories folded by the depth limit of the repo_map tree view. Omitted rows are known matches. `withheld_files` counts files in the call's search scope that were not searched because they are withheld (policy or size); it repeats across calls with the same scope and is not a count of files with more hits, since those files may or may not contain matches. For find_references, find_dependents, symbol_context and file_context consumers it counts every withheld file in a language that could hold the reference, because withheld content is never read. `withheld_listed` names the first 10 of those files by path, each with `reason` and `rule_ids`, and lists each file once per execution: a later notice leaves out files an earlier one listed, while its `withheld_files` still counts them. `withheld_files(path_prefix=...)` lists every withheld file under a prefix with the same reasons plus finding lines, its `total` counting past `limit`; search never returns hit lines inside a withheld file, and a direct read (file_context or file_content) of one withheld for a policy reason reports each finding's rule and line, never its bytes. An `oversized` file is held from search only: file_content reads it unless it is too large to scan for secrets. In code_execute lean text the script value ends before the blank line that opens `Host-call completeness:`; the same notices array is also in `_meta[\"symforge/code_execute\"].notices`.\n\
 - **Edits**: Mutations NEVER run inside Code Mode; perform edits explicitly after narrowing.\n\
 - **Direct read refusals**: `notices[].withheld` carries sanitized finding IDs, rules, line ranges, shapes, and available actions for scoped `secret_remediate` previews, even when the script catches the error or discards the result. Identical metadata is reported once per execution. `symforge q` errors carry it in `error.withheld`. Source bytes remain withheld.\n\

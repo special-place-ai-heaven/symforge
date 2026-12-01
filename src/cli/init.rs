@@ -6131,11 +6131,6 @@ url = 'http://127.0.0.1:9/mcp'
             assert!(code.contains(name), "code block must name {name}: {code}");
         }
         assert!(!code.contains("get_repo_map") && !code.contains("both live"));
-        assert!(
-            code.match_indices("group_by=")
-                .all(|(at, _)| code[at..].starts_with("group_by=\"count\"")),
-            "code-mode search_text accepts only group_by=\"count\": {code}"
-        );
 
         let full = guidance_block(InitSurface::Full);
         assert!(full.contains("Direct tools:") && !full.contains("both live"));
