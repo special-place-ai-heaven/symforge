@@ -390,6 +390,18 @@ fn withheld_files_limit_cap_is_noted() {
 }
 
 #[test]
+fn search_files_limit_reaches_the_backend_maximum_before_its_cap_note() {
+    let output = run(&cap_repo(), r#"len(search_files(query="lib", limit=80))"#);
+    assert_eq!(notes_of(&output), Vec::<String>::new(), "{output}");
+    let output = run(&cap_repo(), r#"len(search_files(query="lib", limit=500))"#);
+    assert_eq!(
+        notes_of(&output),
+        vec![r#"call 1 search_files: "limit" = 500 is above its maximum of 100; 100 was used."#],
+        "{output}"
+    );
+}
+
+#[test]
 fn table_capped_limit_reaches_the_cli_outcome_notes() {
     let output = run(
         &cap_repo(),
