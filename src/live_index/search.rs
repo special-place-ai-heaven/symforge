@@ -1193,13 +1193,13 @@ pub enum TextSearchError {
     },
 }
 
-struct CompiledTextGlobFilters {
+pub(crate) struct CompiledTextGlobFilters {
     include: Option<GlobMatcher>,
     exclude: Option<GlobMatcher>,
 }
 
 impl CompiledTextGlobFilters {
-    fn matches(&self, path: &str) -> bool {
+    pub(crate) fn matches(&self, path: &str) -> bool {
         self.include
             .as_ref()
             .is_none_or(|include| include.is_match(path))
@@ -2107,7 +2107,7 @@ fn structural_display_line(sm: &crate::parsing::ast_grep::StructuralMatch) -> St
     format!("{first_line}  // {}", caps.join(", "))
 }
 
-fn compile_text_glob_filters(
+pub(crate) fn compile_text_glob_filters(
     options: &TextSearchOptions,
 ) -> Result<CompiledTextGlobFilters, TextSearchError> {
     Ok(CompiledTextGlobFilters {
@@ -2134,11 +2134,20 @@ fn compile_text_glob(
 }
 
 pub(crate) fn text_glob_matcher(pattern: &str) -> Result<GlobMatcher, globset::Error> {
-    let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
-    let pattern = match pattern.strip_prefix('/') {
-        Some(anchored) => anchored.to_string(),
-        None if !pattern.contains('/') => format!("**/{pattern}"),
-        None => pattern.to_string(),
+    let pattern = pattern.replace('\\', "/");
+    let pattern = pattern.strip_prefix("./").unwrap_or(&pattern);
+    let (body, rooted) = match pattern.strip_prefix('/') {
+        Some(rest) => (rest, true),
+        None => (pattern, false),
+    };
+    let stem = body.trim_end_matches('/');
+    let directory = stem.len() != body.len();
+    let pattern = match (stem.is_empty(), rooted || stem.contains('/'), directory) {
+        (true, _, _) => "**".to_string(),
+        (false, true, false) => stem.to_string(),
+        (false, true, true) => format!("{stem}/**"),
+        (false, false, false) => format!("**/{stem}"),
+        (false, false, true) => format!("**/{stem}/**"),
     };
     Ok(GlobBuilder::new(&pattern)
         .literal_separator(true)

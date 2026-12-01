@@ -31859,17 +31859,14 @@ mod tests {
     #[test]
     fn test_normalize_search_text_glob() {
         use super::normalize_search_text_glob;
-        // Bare filename → auto-prefix with **/
         assert_eq!(
             normalize_search_text_glob(Some("foo.rs")),
-            Some("**/foo.rs".to_string())
+            Some("foo.rs".to_string())
         );
-        // Path with separator → no prefix
         assert_eq!(
             normalize_search_text_glob(Some("src/foo.rs")),
             Some("src/foo.rs".to_string())
         );
-        // Already has glob char → no prefix
         assert_eq!(
             normalize_search_text_glob(Some("*.rs")),
             Some("*.rs".to_string())
@@ -31882,17 +31879,14 @@ mod tests {
             normalize_search_text_glob(Some("src/**/*.ts")),
             Some("src/**/*.ts".to_string())
         );
-        // Leading ./ stripped, then bare → auto-prefix
         assert_eq!(
             normalize_search_text_glob(Some("./foo.rs")),
-            Some("**/foo.rs".to_string())
+            Some("./foo.rs".to_string())
         );
-        // Backslash replaced, leading / stripped, then bare → auto-prefix
         assert_eq!(
-            normalize_search_text_glob(Some("\\foo.rs")),
-            Some("**/foo.rs".to_string())
+            normalize_search_text_glob(Some(" \\foo.rs ")),
+            Some("/foo.rs".to_string())
         );
-        // Empty / whitespace → None
         assert_eq!(normalize_search_text_glob(Some("")), None);
         assert_eq!(normalize_search_text_glob(Some("  ")), None);
         assert_eq!(normalize_search_text_glob(None), None);

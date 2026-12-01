@@ -176,6 +176,35 @@ async fn scope_language_and_limit_narrow_the_rewrite() {
 }
 
 #[tokio::test]
+async fn rewrite_glob_follows_the_search_glob_rule() {
+    let repo = fixture_repo();
+    let root = repo.path();
+    let server = server_for(root);
+
+    for rooted in ["/lib.rs", "\\lib.rs"] {
+        let mut request = rewrite("old_call($A)", "new_call($A)");
+        request["glob"] = json!(rooted);
+        let (text, error) = call(&server, json!({ "rewrite": request })).await;
+        assert!(
+            error && text.contains("no indexed source file"),
+            "{rooted}: {text}"
+        );
+        unchanged(root);
+    }
+
+    let mut any_depth = rewrite("old_call($A)", "new_call($A)");
+    any_depth["glob"] = json!("*.rs");
+    let (text, error) = call(&server, json!({ "rewrite": any_depth })).await;
+    assert!(!error, "{text}");
+    assert_eq!(
+        read(root, "src/lib.rs"),
+        "pub fn run() {\n    new_call(1);\n    new_call(2);\n}\n"
+    );
+    assert_eq!(read(root, "web/app.ts"), FILES[1].1);
+    assert_eq!(read(root, "py/tool.py"), FILES[2].1);
+}
+
+#[tokio::test]
 async fn unrecoverable_requests_are_refused_and_write_nothing() {
     let repo = fixture_repo();
     let root = repo.path();

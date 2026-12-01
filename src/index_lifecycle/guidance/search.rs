@@ -777,7 +777,11 @@ pub(crate) fn append_untracked_file_diagnostic(output: &mut String, paths: &[Str
     }
 }
 
-fn untracked_text_path_allowed(path: &str, options: &search::TextSearchOptions) -> bool {
+fn untracked_text_path_allowed(
+    path: &str,
+    options: &search::TextSearchOptions,
+    globs: &search::CompiledTextGlobFilters,
+) -> bool {
     let classification = FileClassification::for_code_path(path);
     options.path_scope.matches(path)
         && options.search_scope.allows(&classification)
@@ -789,23 +793,7 @@ fn untracked_text_path_allowed(path: &str, options: &search::TextSearchOptions) 
             .language_filter
             .as_ref()
             .is_none_or(|language| language_for_path(path).as_ref() == Some(language))
-        && untracked_text_globs_allow(path, options)
-}
-
-fn untracked_text_globs_allow(path: &str, options: &search::TextSearchOptions) -> bool {
-    let include_matches = match options.glob.as_deref() {
-        Some(pattern) => search::text_glob_matcher(pattern)
-            .map(|glob| glob.is_match(path))
-            .unwrap_or(false),
-        None => true,
-    };
-    let exclude_matches = match options.exclude_glob.as_deref() {
-        Some(pattern) => search::text_glob_matcher(pattern)
-            .map(|glob| glob.is_match(path))
-            .unwrap_or(false),
-        None => false,
-    };
-    include_matches && !exclude_matches
+        && globs.matches(path)
 }
 
 fn whole_word_contains(haystack: &str, needle: &str) -> bool {
@@ -895,9 +883,12 @@ pub(crate) fn matching_untracked_paths_for_search_text(
     options: &search::TextSearchOptions,
     admit: &mut dyn FnMut(&str) -> Result<Option<String>, String>,
 ) -> Vec<String> {
+    let Ok(globs) = search::compile_text_glob_filters(options) else {
+        return Vec::new();
+    };
     untracked_paths_not_in_index(repo, live)
         .into_iter()
-        .filter(|path| untracked_text_path_allowed(path, options))
+        .filter(|path| untracked_text_path_allowed(path, options, &globs))
         .filter(|path| {
             admit(path).ok().flatten().is_some_and(|content| {
                 untracked_text_matches(&content, query, terms, is_regex, options)
@@ -1242,15 +1233,17 @@ mod tests {
             glob: Some("src/*.rs".to_string()),
             ..search::TextSearchOptions::for_current_code_search()
         };
-        assert!(untracked_text_globs_allow("src/a.rs", &options));
-        assert!(!untracked_text_globs_allow("src/x/y.rs", &options));
+        let globs = search::compile_text_glob_filters(&options).unwrap();
+        assert!(globs.matches("src/a.rs"));
+        assert!(!globs.matches("src/x/y.rs"));
         let any_depth = search::TextSearchOptions {
             glob: Some("*.rs".to_string()),
             exclude_glob: Some("/lib.rs".to_string()),
             ..search::TextSearchOptions::for_current_code_search()
         };
-        assert!(untracked_text_globs_allow("src/x/y.rs", &any_depth));
-        assert!(untracked_text_globs_allow("src/lib.rs", &any_depth));
-        assert!(!untracked_text_globs_allow("lib.rs", &any_depth));
+        let globs = search::compile_text_glob_filters(&any_depth).unwrap();
+        assert!(globs.matches("src/x/y.rs"));
+        assert!(globs.matches("src/lib.rs"));
+        assert!(!globs.matches("lib.rs"));
     }
 }

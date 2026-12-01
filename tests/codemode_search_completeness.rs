@@ -531,7 +531,13 @@ refs = find_references(name="greet_once", limit=50, max_per_file=50)
 #[test]
 fn star_dot_rs_equals_double_star_dot_rs() {
     let repo = tempfile::tempdir().unwrap();
-    for path in ["lib.rs", "src/a.rs", "src/x/y.rs", "web/app.ts"] {
+    for path in [
+        "lib.rs",
+        "src/a.rs",
+        "src/lib.rs",
+        "src/x/y.rs",
+        "web/app.ts",
+    ] {
         let path = repo.path().join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, "pub fn g() { let glob_probe = 1; }\n").unwrap();
@@ -542,10 +548,24 @@ fn star_dot_rs_equals_double_star_dot_rs() {
 def paths(rows):
     return sorted([row["path"] for row in rows])
 {"star": paths(search_text(query="glob_probe", glob="*.rs")),
- "double": paths(search_text(query="glob_probe", glob="**/*.rs"))}
+ "double": paths(search_text(query="glob_probe", glob="**/*.rs")),
+ "rooted": paths(search_text(query="glob_probe", glob="/lib.rs")),
+ "rooted_exclude": paths(search_text(query="glob_probe", glob="*.rs", exclude_glob="/lib.rs")),
+ "dir": paths(search_text(query="glob_probe", glob="src/"))}
 "#,
     );
-    let expected = json!(["lib.rs", "src/a.rs", "src/x/y.rs"]);
+    let expected = json!(["lib.rs", "src/a.rs", "src/lib.rs", "src/x/y.rs"]);
     assert_eq!(output["value"]["double"], expected, "{output}");
     assert_eq!(output["value"]["star"], expected, "{output}");
+    assert_eq!(output["value"]["rooted"], json!(["lib.rs"]), "{output}");
+    assert_eq!(
+        output["value"]["rooted_exclude"],
+        json!(["src/a.rs", "src/lib.rs", "src/x/y.rs"]),
+        "{output}"
+    );
+    assert_eq!(
+        output["value"]["dir"],
+        json!(["src/a.rs", "src/lib.rs", "src/x/y.rs"]),
+        "{output}"
+    );
 }
