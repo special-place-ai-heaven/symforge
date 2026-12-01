@@ -243,7 +243,7 @@ fn run_code_script(args: CodeRunArgs) -> anyhow::Result<MainExit> {
         execute_script(&req, backend)
     })?;
 
-    let exit = if outcome.status == ExecuteStatus::Ok {
+    let exit = if outcome.status == ExecuteStatus::Ok && !outcome.outcome_class().is_error() {
         MainExit::Success
     } else {
         MainExit::JsonCommandError

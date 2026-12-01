@@ -267,9 +267,27 @@ for i in range(50):
     assert_eq!(
         out.notes,
         vec![
-            "max_host_calls=5 reached: calls 6-50 (search_symbols x45) did not run and returned empty values; split the work across scripts."
+            "max_host_calls=5 reached: calls 6-50 (search_symbols x45) did not run and returned [] or an error dict; split the work across scripts."
                 .to_owned()
         ]
+    );
+}
+
+#[test]
+fn a_runaway_host_call_loop_stops_with_suspension_limit() {
+    let runner = CodeModeRunner::default();
+    let max = runner.limits().max_host_calls;
+    let code = format!(
+        "for i in range({}):\n    search_symbols(query=\"x\")\n",
+        max * 10
+    );
+    let out = runner.execute(&code, &mock_backend);
+    assert_eq!(out.status, ExecuteStatus::Error, "{out:?}");
+    assert_eq!(out.calls, max);
+    assert_eq!(
+        out.error.as_ref().map(|err| err.kind.as_str()),
+        Some("suspension_limit"),
+        "{out:?}"
     );
 }
 
@@ -377,7 +395,7 @@ r = find_references(name='x')
     );
     assert!(
         lean.contains(
-            "Completed calls (the script value was not built):
+            "Calls that ran (the script value was not built):
 call 1 search_symbols:"
         ),
         "{lean}"
@@ -955,7 +973,7 @@ fn notes_stop_at_ten_lines_and_each_line_is_capped() {
         let name = kw.get("name").and_then(Value::as_str).unwrap_or("");
         Err(CodeBackendError::refusal(
             "not_found",
-            format!("{name} {}", "x".repeat(400)),
+            format!("{name} {}; pass `path`", "x".repeat(400)),
         ))
     };
     let out = CodeModeRunner::default().execute(
@@ -968,6 +986,10 @@ fn notes_stop_at_ten_lines_and_each_line_is_capped() {
     assert!(
         out.notes[..10]
             .iter()
-            .all(|note| note.chars().count() == 243 && note.ends_with("..."))
+            .all(|note| note.chars().count() == 245
+                && note.contains("x ... x")
+                && note.ends_with("; pass `path`")),
+        "{:?}",
+        out.notes
     );
 }

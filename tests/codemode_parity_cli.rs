@@ -521,6 +521,35 @@ fn cli_q_supports_quote_free_key_value_args_for_windows_and_powershell() {
         serde_json::from_slice(&fail_script_out.stdout).expect("valid error json");
     assert_eq!(fail_parsed["status"], "error");
     assert_eq!(fail_parsed["error"]["exception_type"], "ZeroDivisionError");
+
+    let no_data_out = hidden_command(symforge_bin())
+        .args([
+            "code",
+            "run",
+            "-c",
+            r#"repo_map(detail="bogus")"#,
+            "--root",
+            repo.path().to_str().unwrap(),
+        ])
+        .env("SYMFORGE_NO_DAEMON", "1")
+        .env("SYMFORGE_HOME", isolated_home.path())
+        .output()
+        .expect("run symforge code run whose only call fails");
+    assert!(
+        !no_data_out.status.success(),
+        "a code run where no call returned data must exit non-zero"
+    );
+    assert!(no_data_out.stderr.is_empty());
+    let no_data_parsed: Value =
+        serde_json::from_slice(&no_data_out.stdout).expect("valid json stdout");
+    assert_eq!(no_data_parsed["status"], "ok");
+    assert!(
+        no_data_parsed["notes"][0]
+            .as_str()
+            .unwrap_or("")
+            .contains("invalid_request: "),
+        "got: {no_data_parsed}"
+    );
 }
 
 #[test]

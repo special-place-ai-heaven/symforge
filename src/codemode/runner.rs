@@ -72,6 +72,7 @@ pub fn execute_script(request: &ExecuteRequest, backend: &dyn CodeReadBackend) -
 
 const MAX_NOTE_LINES: usize = 10;
 const MAX_NOTE_CHARS: usize = 240;
+const NOTE_TAIL_CHARS: usize = 60;
 const READY_POLL: Duration = Duration::from_millis(200);
 const INDEX_LOADING: &str = "index_loading";
 const DAEMON_TRANSPORT: &str = "daemon_transport";
@@ -276,15 +277,21 @@ fn skipped_calls_note(max_host_calls: usize, skipped: &[CodeReadOp]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "max_host_calls={max_host_calls} reached: {range} ({ops}) did not run and returned empty values; split the work across scripts."
+        "max_host_calls={max_host_calls} reached: {range} ({ops}) did not run and returned [] or an error dict; split the work across scripts."
     )
 }
 
 fn cap_note(line: String) -> String {
-    match line.char_indices().nth(MAX_NOTE_CHARS) {
-        Some((cut, _)) => format!("{}...", &line[..cut]),
-        None => line,
+    let chars = line.chars().count();
+    if chars <= MAX_NOTE_CHARS {
+        return line;
     }
+    let head: String = line
+        .chars()
+        .take(MAX_NOTE_CHARS - NOTE_TAIL_CHARS)
+        .collect();
+    let tail: String = line.chars().skip(chars - NOTE_TAIL_CHARS).collect();
+    format!("{head} ... {tail}")
 }
 
 fn push_note_lines(text: &mut String, notes: &[String]) {
@@ -317,7 +324,7 @@ fn stopped_lean_text(outcome: &ExecuteOutcome, kept: &[(String, Value)]) -> Stri
         }
     }
     if !kept.is_empty() {
-        text.push_str("\nCompleted calls (the script value was not built):");
+        text.push_str("\nCalls that ran (the script value was not built):");
         for (label, value) in kept {
             text.push('\n');
             text.push_str(label);
@@ -451,12 +458,7 @@ fn execute_script_inner(
                     continue;
                 }
                 if suspension_steps > max_suspension_steps {
-                    let exc = MontyException::new(
-                        ExcType::RuntimeError,
-                        Some(format!(
-                            "sandbox suspension limit exceeded ({max_suspension_steps})"
-                        )),
-                    );
+                    let exc = suspension_limit_exception(max_suspension_steps);
                     match lookup.abort(
                         exc,
                         PrintWriter::CollectString(&mut stdout_buf, Some(max_print_bytes)),
@@ -509,8 +511,13 @@ fn execute_script_inner(
             }
             ReplProgress::FunctionCall(call) => {
                 suspension_steps += 1;
-                if started.elapsed() > max_wall_duration {
-                    let exc = wall_timeout_exception(max_wall_duration);
+                if started.elapsed() > max_wall_duration || suspension_steps > max_suspension_steps
+                {
+                    let exc = if suspension_steps > max_suspension_steps {
+                        suspension_limit_exception(max_suspension_steps)
+                    } else {
+                        wall_timeout_exception(max_wall_duration)
+                    };
                     match call.abort(
                         exc,
                         PrintWriter::CollectString(&mut stdout_buf, Some(max_print_bytes)),
@@ -747,12 +754,7 @@ fn execute_script_inner(
                     continue;
                 }
                 if suspension_steps > max_suspension_steps {
-                    let exc = MontyException::new(
-                        ExcType::RuntimeError,
-                        Some(format!(
-                            "sandbox suspension limit exceeded ({max_suspension_steps})"
-                        )),
-                    );
+                    let exc = suspension_limit_exception(max_suspension_steps);
                     match os_call.abort(
                         exc,
                         PrintWriter::CollectString(&mut stdout_buf, Some(max_print_bytes)),
@@ -834,6 +836,13 @@ fn wall_timeout_exception(max_wall: Duration) -> MontyException {
     )
 }
 
+fn suspension_limit_exception(max_steps: usize) -> MontyException {
+    MontyException::new(
+        ExcType::RuntimeError,
+        Some(format!("sandbox suspension limit exceeded ({max_steps})")),
+    )
+}
+
 fn classify_exception_kind(exc: &MontyException) -> &'static str {
     let ty = exc.exc_type().to_string();
     let msg = exc.message().unwrap_or("");
@@ -844,7 +853,6 @@ fn classify_exception_kind(exc: &MontyException) -> &'static str {
         "PermissionError" => "permission_denied",
         "SyntaxError" | "IndentationError" | "TabError" => "syntax_error",
         "NotImplementedError" => "unsupported_syntax",
-        "RuntimeError" if msg.contains("host call limit exceeded") => "host_call_limit",
         "RuntimeError" if msg.contains("suspension limit exceeded") => "suspension_limit",
         "TypeError" => "type_error",
         _ => "python_exception",

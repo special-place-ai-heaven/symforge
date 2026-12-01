@@ -15,6 +15,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::protocol::result_status::OutcomeClass;
+
 pub use backend::{
     CodeBackendError, CodeReadBackend, CodeReadCompleteness, CodeReadResult, DaemonCodeBackend,
     DaemonCodeQueryRequest, DaemonCodeQueryResponse, LocalCodeBackend, WithheldFileEntry,
@@ -185,4 +187,40 @@ pub struct ExecuteOutcome {
     pub failure_kinds: Vec<String>,
     #[serde(skip)]
     pub lean_text: Option<String>,
+}
+
+impl ExecuteOutcome {
+    #[must_use]
+    pub fn outcome_class(&self) -> OutcomeClass {
+        let recorded = self
+            .failure_kinds
+            .iter()
+            .map(|kind| failure_class(kind))
+            .max_by_key(|class| failure_rank(*class));
+        match self.status {
+            ExecuteStatus::Ok if self.calls > 0 && self.failed_calls >= self.calls => {
+                recorded.unwrap_or(OutcomeClass::InternalFailure)
+            }
+            ExecuteStatus::Ok => OutcomeClass::Found,
+            ExecuteStatus::Error => recorded.unwrap_or(OutcomeClass::InvalidRequest),
+        }
+    }
+}
+
+fn failure_class(kind: &str) -> OutcomeClass {
+    match kind {
+        "not_found" => OutcomeClass::NotFound,
+        "ambiguous_symbol" => OutcomeClass::Ambiguous,
+        "invalid_request" | "invalid_path" | "policy_withheld" => OutcomeClass::InvalidRequest,
+        _ => OutcomeClass::InternalFailure,
+    }
+}
+
+fn failure_rank(class: OutcomeClass) -> u8 {
+    match class {
+        OutcomeClass::InternalFailure => 3,
+        OutcomeClass::InvalidRequest => 2,
+        OutcomeClass::Ambiguous => 1,
+        _ => 0,
+    }
 }

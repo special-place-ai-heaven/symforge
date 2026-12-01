@@ -330,50 +330,10 @@ fn withheld_files_meaning() -> String {
     meaning
 }
 
-fn failure_class(kind: &str) -> OutcomeClass {
-    match kind {
-        "not_found" => OutcomeClass::NotFound,
-        "ambiguous_symbol" => OutcomeClass::Ambiguous,
-        "invalid_request" | "invalid_path" | "policy_withheld" => OutcomeClass::InvalidRequest,
-        _ => OutcomeClass::InternalFailure,
-    }
-}
-
-fn failure_rank(class: OutcomeClass) -> u8 {
-    match class {
-        OutcomeClass::InternalFailure => 3,
-        OutcomeClass::InvalidRequest => 2,
-        OutcomeClass::Ambiguous => 1,
-        _ => 0,
-    }
-}
-
 fn render_execute_call_result(
     mut outcome: crate::codemode::ExecuteOutcome,
 ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
-    let class = match outcome.status {
-        ExecuteStatus::Ok if outcome.calls > 0 && outcome.failed_calls >= outcome.calls => outcome
-            .failure_kinds
-            .iter()
-            .map(|kind| failure_class(kind))
-            .max_by_key(|class| failure_rank(*class))
-            .unwrap_or(OutcomeClass::InternalFailure),
-        ExecuteStatus::Ok => OutcomeClass::Found,
-        ExecuteStatus::Error => {
-            let msg = outcome
-                .error
-                .as_ref()
-                .map(|e| e.message.as_str())
-                .unwrap_or("");
-            if msg.contains("not_found:") {
-                OutcomeClass::NotFound
-            } else if msg.contains("ambiguous_symbol:") {
-                OutcomeClass::Ambiguous
-            } else {
-                OutcomeClass::InvalidRequest
-            }
-        }
-    };
+    let class = outcome.outcome_class();
     let text = if let Some(mut text) = outcome.lean_text.take() {
         if !outcome.notices.is_empty() {
             // Keep notices visible even in clients that display only the first text block.
@@ -430,7 +390,10 @@ mod tests {
             spill_path: None,
             total_bytes: None,
             error: None,
-            notes: vec![format!("call 1 search_symbols: {}: x", kinds[0])],
+            notes: kinds
+                .iter()
+                .map(|kind| format!("call 1 search_symbols: {kind}: x"))
+                .collect(),
             partial: None,
             failed_calls: failed,
             failure_kinds: kinds.iter().map(|kind| (*kind).to_owned()).collect(),
@@ -463,6 +426,23 @@ mod tests {
                 "[]",
                 "{kinds:?}"
             );
+        }
+        for (kinds, expected) in [
+            (&["index_loading"][..], "internal_failure"),
+            (&["not_found"][..], "not_found"),
+            (&[][..], "invalid_request"),
+        ] {
+            let mut outcome = outcome_with_failures(1, kinds.len(), kinds);
+            outcome.status = ExecuteStatus::Error;
+            outcome.value = None;
+            outcome.error = Some(crate::codemode::ExecuteErrorInfo {
+                kind: "python_exception".to_owned(),
+                exception_type: "KeyError".to_owned(),
+                message: "'callers'".to_owned(),
+                traceback: None,
+            });
+            let result = render_execute_call_result(outcome).unwrap();
+            assert_eq!(class_of(&result), expected, "stopped script {kinds:?}");
         }
     }
 
