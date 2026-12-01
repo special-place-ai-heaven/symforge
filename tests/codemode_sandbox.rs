@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use symforge::codemode::{
-    CODE_READ_OPS, CodeBackendError, CodeModeLimits, CodeModeRunner, CodeReadOp, ExecuteRequest,
-    ExecuteStatus, execute_script, render_idioms, render_stubs,
+    CODE_READ_OPS, CodeBackendError, CodeModeLimits, CodeModeRunner, CodeReadOp, ExecuteOutcome,
+    ExecuteRequest, ExecuteStatus, execute_script, render_idioms, render_stubs,
 };
 
 fn mock_backend(op: CodeReadOp, kwargs: Map<String, Value>) -> Result<Value, CodeBackendError> {
@@ -800,8 +800,9 @@ fn large_stdout_is_cut_at_whole_lines_and_notes_survive() {
         let out = execute_script(&cut_request(code, 2000, lean, temp.path()), &ghost_backend);
         assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
         assert_eq!(out.value, Some(json!("done")));
+        let room = if lean { 2000 - 4 - 9 } else { 2000 - 6 };
         assert!(
-            out.stdout.chars().count() <= 1000,
+            out.stdout.chars().count() > 1000 && out.stdout.chars().count() <= room,
             "{}",
             out.stdout.chars().count()
         );
@@ -825,6 +826,141 @@ fn large_stdout_is_cut_at_whole_lines_and_notes_survive() {
                 "\n\nNote: call 1 symbol_context: not_found: no symbol named ghost\nNote: stdout cut to fit 2000 chars: {shown} of 3000 lines shown."
             )), "{text}");
         }
+    }
+}
+
+fn value_note(out: &ExecuteOutcome) -> &str {
+    let found: Vec<&String> = out
+        .notes
+        .iter()
+        .filter(|n| n.starts_with("value cut to fit "))
+        .collect();
+    assert_eq!(found.len(), 1, "{:?}", out.notes);
+    found[0]
+}
+
+#[test]
+fn one_huge_row_has_its_string_cut_and_every_row_survives() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let code = "[{'name': 'a', 'source': 'x' * 40000}, {'name': 'b'}, {'name': 'c'}]";
+    for lean in [true, false] {
+        let out = execute_script(&cut_request(code, 32_000, lean, temp.path()), &mock_backend);
+        assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+        let rows = out.value.as_ref().and_then(Value::as_array).expect("rows");
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows[1], json!({"name": "b"}));
+        assert_eq!(rows[2], json!({"name": "c"}));
+        assert_eq!(rows[0]["name"], "a");
+        let source = rows[0]["source"].as_str().expect("source");
+        assert!(
+            source.len() > 20_000 && source.len() < 40_000,
+            "{}",
+            source.len()
+        );
+        assert_eq!(
+            value_note(&out),
+            format!(
+                "value cut to fit 32000 chars: [0].source: {} of 40000 chars shown; narrow with limit=, path_prefix= or slicing.",
+                source.len()
+            )
+        );
+    }
+}
+
+#[test]
+fn two_large_lists_are_never_emptied_and_the_note_names_each_cut() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let code = "{'defs': ['d' * 20 for i in range(3000)], 'refs': ['r' * 20 for i in range(3000)]}";
+    for lean in [true, false] {
+        let out = execute_script(&cut_request(code, 2000, lean, temp.path()), &mock_backend);
+        assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+        let value = out
+            .value
+            .as_ref()
+            .and_then(Value::as_object)
+            .expect("object");
+        for (key, list) in value {
+            let list = list.as_array().expect("list");
+            assert!(!list.is_empty(), "{key} was emptied: {value:?}");
+        }
+        let defs = value["defs"].as_array().expect("defs");
+        assert!(!value.contains_key("refs"), "{value:?}");
+        assert_eq!(
+            value_note(&out),
+            format!(
+                "value cut to fit 2000 chars: 1 of 2 entries shown, defs: {} of 3000 rows shown; narrow with limit=, path_prefix= or slicing.",
+                defs.len()
+            )
+        );
+    }
+}
+
+#[test]
+fn a_dict_of_many_small_lists_loses_trailing_keys_not_their_rows() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let code = "{'file_' + str(i): [i, i] for i in range(2000)}";
+    for lean in [true, false] {
+        let out = execute_script(&cut_request(code, 2000, lean, temp.path()), &mock_backend);
+        assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+        let value = out
+            .value
+            .as_ref()
+            .and_then(Value::as_object)
+            .expect("object");
+        assert!(value.len() > 10 && value.len() < 2000, "{}", value.len());
+        for (key, list) in value {
+            let i: i64 = key.trim_start_matches("file_").parse().expect("index");
+            assert_eq!(list, &json!([i, i]), "{key}");
+        }
+        assert_eq!(
+            value_note(&out),
+            format!(
+                "value cut to fit 2000 chars: {} of 2000 entries shown; narrow with limit=, path_prefix= or slicing.",
+                value.len()
+            )
+        );
+    }
+}
+
+#[test]
+fn a_cut_single_line_value_is_counted_in_chars() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    for lean in [true, false] {
+        let out = execute_script(
+            &cut_request("'x' * 5000", 2000, lean, temp.path()),
+            &mock_backend,
+        );
+        assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+        let kept = out.value.as_ref().and_then(Value::as_str).expect("string");
+        assert!(kept.len() > 1900 && kept.len() < 5000, "{}", kept.len());
+        assert_eq!(
+            out.notes,
+            vec![format!(
+                "value cut to fit 2000 chars: {} of 5000 chars shown; narrow with limit=, path_prefix= or slicing.",
+                kept.len()
+            )]
+        );
+    }
+}
+
+#[test]
+fn a_cut_single_line_stdout_is_counted_in_chars() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    for lean in [true, false] {
+        let out = execute_script(
+            &cut_request("print('y' * 5000)\n'done'", 2000, lean, temp.path()),
+            &mock_backend,
+        );
+        assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+        assert_eq!(out.value, Some(json!("done")));
+        let shown = out.stdout.chars().count();
+        assert!(shown > 1000 && shown < 2000, "{shown}");
+        assert_eq!(
+            out.notes,
+            vec![format!(
+                "stdout cut to fit 2000 chars: {shown} of 5001 chars shown."
+            )]
+        );
     }
 }
 
