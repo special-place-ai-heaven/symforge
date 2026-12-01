@@ -725,6 +725,42 @@ fn verify_snapshot_lineage_continuity(
     }
 }
 
+fn bind_snapshot_to_current_source(
+    snapshot: &mut IndexSnapshot,
+    project_root: &Path,
+) -> anyhow::Result<()> {
+    let (manifest_digest, content_digest) = verify_snapshot_content_integrity(snapshot)?;
+    let current = capture_snapshot_source_identity(
+        project_root,
+        snapshot.project_id.clone(),
+        manifest_digest,
+        content_digest,
+    )?;
+    if current == snapshot.source_identity {
+        return Ok(());
+    }
+    let recorded = &snapshot.source_identity;
+    if recorded.manifest_digest != current.manifest_digest
+        || recorded.indexed_content_digest != current.indexed_content_digest
+    {
+        anyhow::bail!("snapshot header digests disagree with its recomputed content");
+    }
+    verify_snapshot_lineage_continuity(snapshot, &current, project_root).map_err(|error| {
+        anyhow::anyhow!(
+            "snapshot source identity, source version, or repository fingerprint no longer matches: {error}"
+        )
+    })?;
+    info!(
+        recorded_commit = ?recorded.source_version.commit,
+        current_commit = ?current.source_version.commit,
+        recorded_working_tree = ?recorded.source_version.working_tree,
+        current_working_tree = ?current.source_version.working_tree,
+        "index snapshot from an earlier commit or tree state of this checkout rebound to the current source"
+    );
+    snapshot.source_identity = current;
+    Ok(())
+}
+
 fn encode_snapshot(snapshot: &IndexSnapshot) -> anyhow::Result<Vec<u8>> {
     let mut bytes = postcard::to_stdvec(snapshot)?;
     let checksum = crate::hash::digest(&bytes);
@@ -2250,7 +2286,7 @@ fn load_snapshot_with_dismissal_digest(
         return None;
     }
 
-    let snapshot: IndexSnapshot = match decode_snapshot(&bytes) {
+    let mut snapshot: IndexSnapshot = match decode_snapshot(&bytes) {
         Ok(s) => s,
         Err(e) => {
             warn!("failed to deserialize index snapshot (corrupt?): {e}");
@@ -2339,7 +2375,7 @@ fn load_snapshot_with_dismissal_digest(
         return None;
     }
 
-    if let Err(error) = verify_snapshot_source_identity(&snapshot, project_root) {
+    if let Err(error) = bind_snapshot_to_current_source(&mut snapshot, project_root) {
         warn!(
             detail = %error,
             "index snapshot source identity mismatch — refusing foreign or stale state"
@@ -10335,6 +10371,131 @@ mod tests {
         assert!(
             !tmp.path().join(".symforge/index.bin").exists(),
             "foreign state must be quarantined instead of reset in place"
+        );
+    }
+
+    fn commit_source_tree(root: &Path, message: &str) -> String {
+        let repo = git2::Repository::open(root).expect("open fixture repository");
+        let mut git_index = repo.index().expect("fixture index");
+        git_index
+            .add_all(["src"], git2::IndexAddOption::DEFAULT, None)
+            .expect("stage fixture sources");
+        git_index.write().expect("write fixture index");
+        let tree = repo
+            .find_tree(git_index.write_tree().expect("fixture tree"))
+            .expect("find fixture tree");
+        let sig = git2::Signature::now("t", "t@x").expect("fixture signature");
+        let parent = repo
+            .head()
+            .expect("fixture head")
+            .peel_to_commit()
+            .expect("fixture parent");
+        git_test_helpers::commit_head_with_retry(&repo, &sig, &sig, message, &tree, &[&parent])
+            .to_string()
+    }
+
+    fn committed_two_file_snapshot(root: &Path) {
+        init_repo_with_root_commit(root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/kept.rs"), b"pub fn kept() {}\n").unwrap();
+        std::fs::write(root.join("src/moved.rs"), b"pub fn before() {}\n").unwrap();
+        commit_source_tree(root, "sources");
+        let index = make_live_index_with_files(vec![
+            ("src/kept.rs", b"pub fn kept() {}\n"),
+            ("src/moved.rs", b"pub fn before() {}\n"),
+        ]);
+        serialize_index(&index, root).expect("serialize");
+    }
+
+    fn snapshot_quarantine_reasons(root: &Path) -> Vec<String> {
+        quarantine_files_with_extension(root, "json")
+            .iter()
+            .map(|path| {
+                let metadata: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                metadata["reason"].as_str().unwrap_or_default().to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_new_commit_in_the_same_checkout_rebinds_the_snapshot_and_reproves_each_file() {
+        use crate::index_lifecycle::snapshot::RestoreOutcome;
+
+        let tmp = TempDir::new().unwrap();
+        committed_two_file_snapshot(tmp.path());
+        std::fs::write(tmp.path().join("src/moved.rs"), b"pub fn after() {}\n").unwrap();
+        let moved_commit = commit_source_tree(tmp.path(), "move");
+
+        let snapshot = load_snapshot(tmp.path())
+            .expect("a new commit in the same checkout keeps the snapshot");
+
+        assert!(
+            snapshot_quarantine_reasons(tmp.path()).is_empty(),
+            "a rebound snapshot is not set aside"
+        );
+        assert_eq!(
+            snapshot.source_identity.source_version.commit.as_deref(),
+            Some(moved_commit.as_str())
+        );
+        assert_eq!(
+            snapshot.source_identity.source_version.working_tree,
+            WorkingTreeState::Clean
+        );
+        let proof = snapshot_store_restore_proof_for_test(&snapshot, tmp.path(), None);
+        assert_eq!(
+            proof.outcome,
+            Ok(RestoreOutcome::SeedRejected { unproven: 1 }),
+            "the unchanged file is proven against disk and only the changed file is not"
+        );
+        assert!(proof.rebuild_required);
+    }
+
+    #[test]
+    fn a_clean_tree_turning_dirty_keeps_the_snapshot() {
+        use crate::index_lifecycle::snapshot::RestoreOutcome;
+
+        let tmp = TempDir::new().unwrap();
+        committed_two_file_snapshot(tmp.path());
+        std::fs::write(tmp.path().join("notes.txt"), b"untracked\n").unwrap();
+
+        let snapshot = load_snapshot(tmp.path()).expect("a clean-to-dirty tree keeps the snapshot");
+
+        assert!(snapshot_quarantine_reasons(tmp.path()).is_empty());
+        assert_eq!(
+            snapshot.source_identity.source_version.working_tree,
+            WorkingTreeState::Dirty
+        );
+        let proof = snapshot_store_restore_proof_for_test(&snapshot, tmp.path(), None);
+        assert_eq!(proof.outcome, Ok(RestoreOutcome::Promoted { sources: 2 }));
+        assert!(!proof.rebuild_required);
+    }
+
+    #[test]
+    fn a_replaced_repository_or_another_checkout_is_still_refused() {
+        let tmp = TempDir::new().unwrap();
+        committed_two_file_snapshot(tmp.path());
+        let other_checkout = TempDir::new().unwrap();
+        copy_tree(tmp.path(), other_checkout.path());
+
+        std::fs::remove_dir_all(tmp.path().join(".git")).unwrap();
+        init_repo_with_root_commit(tmp.path());
+
+        assert!(
+            load_snapshot(tmp.path()).is_none(),
+            "a stored tip absent from the object database is not the same lineage"
+        );
+        assert_eq!(
+            snapshot_quarantine_reasons(tmp.path()),
+            vec!["source-identity-mismatch".to_string()]
+        );
+        assert!(
+            load_snapshot(other_checkout.path()).is_none(),
+            "a snapshot from another checkout path is never loaded"
+        );
+        assert_eq!(
+            snapshot_quarantine_reasons(other_checkout.path()),
+            vec!["project-id-mismatch".to_string()]
         );
     }
 
