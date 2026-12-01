@@ -64,6 +64,7 @@ pub struct HookInput {
     pub(crate) tool_input: Option<HookToolInput>,
     pub(crate) cwd: Option<String>,
     pub(crate) prompt: Option<String>,
+    pub(crate) session_id: Option<String>,
 }
 
 /// The `tool_input` field from the Claude Code hook event payload.
@@ -260,7 +261,7 @@ pub fn run_hook_with_input(
 /// isolated state ownership impossible.
 #[doc(hidden)]
 pub fn run_hook_with_input_at(
-    input: HookInput,
+    mut input: HookInput,
     subcommand: Option<&HookSubcommand>,
     control_state_dir: Option<ControlStateDir>,
 ) -> anyhow::Result<()> {
@@ -268,7 +269,8 @@ pub fn run_hook_with_input_at(
         return Ok(());
     }
     let verbose = is_hook_verbose();
-    let repo_root = std::env::current_dir().unwrap_or_default();
+    let session_folder = std::env::current_dir().unwrap_or_default();
+    let hook_session = input.session_id.take();
 
     // Resolve the effective subcommand: explicit takes priority; otherwise
     // derive from the stdin tool_name.
@@ -295,6 +297,41 @@ pub fn run_hook_with_input_at(
         return Ok(());
     }
 
+    let budget = network_budget(workflow);
+    let started = Instant::now();
+    let deadline = started + budget;
+    let daemon = DaemonView::new(deadline);
+
+    let file_project = match file_outside_folder(resolved.as_ref(), &input, &session_folder) {
+        Some(file) => match daemon.project_for_file(&file) {
+            Some(found) => Some(found),
+            None => {
+                if verbose {
+                    eprintln!(
+                        "[symforge-hook] the file is in no project the daemon lists — skipping"
+                    );
+                }
+                println!("{}", fail_open_json(event_name));
+                return Ok(());
+            }
+        },
+        None => None,
+    };
+    let repo_root = match &file_project {
+        Some(found) => {
+            if let Some(tool_input) = input.tool_input.as_mut() {
+                tool_input.file_path = Some(found.file.to_string_lossy().into_owned());
+            }
+            found.root.clone()
+        }
+        None => session_folder.clone(),
+    };
+    input.cwd = Some(repo_root.to_string_lossy().into_owned());
+    let origin = RowOrigin {
+        workflow,
+        hook_session: hook_session.as_deref(),
+    };
+
     // SF-TE-09: nothing worth asking (e.g. a regex Grep) — fail open with no
     // HTTP request and no adoption row; nothing was routed. Decided BEFORE
     // descriptor selection, whose daemon epoch probe is itself an HTTP GET.
@@ -306,9 +343,6 @@ pub fn run_hook_with_input_at(
         return Ok(());
     };
 
-    let budget = network_budget(workflow);
-    let started = Instant::now();
-    let deadline = started + budget;
     let repo_root_text = repo_root.to_string_lossy();
     let timing = || RequestTiming {
         elapsed_ms: started.elapsed().as_millis(),
@@ -375,7 +409,7 @@ pub fn run_hook_with_input_at(
             if verbose {
                 eprintln!("[symforge-hook] attempting daemon fallback...");
             }
-            match try_daemon_fallback(&repo_root, None, deadline) {
+            match try_daemon_fallback(&daemon, &repo_root, None) {
                 Ok(fallback) => {
                     if verbose {
                         eprintln!(
@@ -385,6 +419,16 @@ pub fn run_hook_with_input_at(
                     }
                     // Daemon has an active session — use its port and session id.
                     (fallback.daemon_port, Some(fallback.session_id), true)
+                }
+                Err(DaemonMiss::NoProject) => {
+                    if verbose {
+                        eprintln!(
+                            "[symforge-hook] the daemon lists no project for {} — skipping",
+                            repo_root.display()
+                        );
+                    }
+                    println!("{}", fail_open_json(event_name));
+                    return Ok(());
                 }
                 Err(miss) => {
                     if verbose {
@@ -399,7 +443,7 @@ pub fn run_hook_with_input_at(
                         eprintln!("[symforge-hook] outcome=NoSidecar reason=sidecar_port_missing");
                     }
                     record_hook_outcome_with_detail(
-                        workflow,
+                        origin,
                         HookOutcome::NoSidecar,
                         session_id.as_deref(),
                         row_lifetime(session_id.as_deref()),
@@ -436,14 +480,14 @@ pub fn run_hook_with_input_at(
     // another agent's `index_folder` answers 409, and the daemon fallback
     // below re-resolves the caller's project BY ROOT. Keep the daemon request
     // pinned too: a session can remain open while its active project changes.
-    let Some(query) = append_caller_root(query) else {
+    let Some(query) = append_caller_root(query, &repo_root) else {
         if verbose {
             eprintln!(
                 "[symforge-hook] project root is not valid UTF-8 — refusing enrichment authority and failing open"
             );
         }
         record_hook_outcome_with_detail(
-            workflow,
+            origin,
             HookOutcome::NoSidecar,
             effective_session_id.as_deref(),
             row_lifetime(effective_session_id.as_deref()),
@@ -571,7 +615,7 @@ pub fn run_hook_with_input_at(
                     let excluded_session_id = initial_endpoint_is_daemon
                         .then_some(effective_session_id.as_deref())
                         .flatten();
-                    try_daemon_fallback(&repo_root, excluded_session_id, deadline).map(|fallback| {
+                    try_daemon_fallback(&daemon, &repo_root, excluded_session_id).map(|fallback| {
                         let daemon_request_path = proxy_path(path, Some(&fallback.session_id));
                         if verbose {
                             eprintln!(
@@ -616,7 +660,7 @@ pub fn run_hook_with_input_at(
                 }
                 Ok((EnrichmentHttpResult::IndexNotReady, daemon_session_id)) => {
                     emit_live_refusal_fail_open(
-                        workflow,
+                        origin,
                         event_name,
                         Some(&daemon_session_id),
                         row_lifetime(Some(&daemon_session_id)),
@@ -628,7 +672,7 @@ pub fn run_hook_with_input_at(
                 }
                 Ok((EnrichmentHttpResult::RootConflict, daemon_session_id)) => {
                     emit_live_refusal_fail_open(
-                        workflow,
+                        origin,
                         event_name,
                         Some(&daemon_session_id),
                         row_lifetime(Some(&daemon_session_id)),
@@ -640,7 +684,7 @@ pub fn run_hook_with_input_at(
                 }
                 Ok((EnrichmentHttpResult::HttpFailure(status), daemon_session_id)) => {
                     emit_live_refusal_fail_open(
-                        workflow,
+                        origin,
                         event_name,
                         Some(&daemon_session_id),
                         row_lifetime(Some(&daemon_session_id)),
@@ -655,7 +699,7 @@ pub fn run_hook_with_input_at(
                     if initial_index_not_ready =>
                 {
                     emit_live_refusal_fail_open(
-                        workflow,
+                        origin,
                         event_name,
                         effective_session_id.as_deref(),
                         row_lifetime(effective_session_id.as_deref()),
@@ -670,7 +714,7 @@ pub fn run_hook_with_input_at(
                     if initial_root_conflict =>
                 {
                     emit_live_refusal_fail_open(
-                        workflow,
+                        origin,
                         event_name,
                         effective_session_id.as_deref(),
                         row_lifetime(effective_session_id.as_deref()),
@@ -685,7 +729,7 @@ pub fn run_hook_with_input_at(
                     if initial_http_status.is_some() =>
                 {
                     emit_live_refusal_fail_open(
-                        workflow,
+                        origin,
                         event_name,
                         effective_session_id.as_deref(),
                         row_lifetime(effective_session_id.as_deref()),
@@ -697,7 +741,7 @@ pub fn run_hook_with_input_at(
                 }
                 Ok((EnrichmentHttpResult::TimedOut, daemon_session_id)) => {
                     emit_live_refusal_fail_open(
-                        workflow,
+                        origin,
                         event_name,
                         Some(&daemon_session_id),
                         row_lifetime(Some(&daemon_session_id)),
@@ -709,7 +753,7 @@ pub fn run_hook_with_input_at(
                 }
                 Ok((EnrichmentHttpResult::Unavailable, _)) | Err(_) if initial_timed_out => {
                     emit_live_refusal_fail_open(
-                        workflow,
+                        origin,
                         event_name,
                         effective_session_id.as_deref(),
                         row_lifetime(effective_session_id.as_deref()),
@@ -730,7 +774,7 @@ pub fn run_hook_with_input_at(
                         maybe_emit_sidecar_hint(control_state_dir.as_ref());
                     }
                     record_hook_outcome_with_detail(
-                        workflow,
+                        origin,
                         HookOutcome::NoSidecar,
                         effective_session_id.as_deref(),
                         row_lifetime(effective_session_id.as_deref()),
@@ -755,17 +799,29 @@ pub fn run_hook_with_input_at(
 
     // Step 5/6 — output result JSON.
     record_hook_outcome(
-        workflow,
+        origin,
         outcome,
         outcome_session_id.as_deref(),
         row_lifetime(outcome_session_id.as_deref()),
     );
-    println!("{}", success_json(event_name, &body));
+    let foreign_project = file_project
+        .as_ref()
+        .filter(|found| !body.trim().is_empty() && !found.is_folder(&session_folder));
+    match foreign_project {
+        Some(found) => {
+            let context = format!(
+                "SymForge project: {} (not this session's folder)\n{body}",
+                found.root.display()
+            );
+            println!("{}", success_json(event_name, &context));
+        }
+        None => println!("{}", success_json(event_name, &body)),
+    }
     Ok(())
 }
 
 fn emit_live_refusal_fail_open(
-    workflow: HookWorkflow,
+    origin: RowOrigin<'_>,
     event_name: &str,
     session_id: Option<&str>,
     lifetime: Option<&str>,
@@ -779,7 +835,7 @@ fn emit_live_refusal_fail_open(
     }
     // SF-ADOPT-02: persist the refusal reason, not just the outcome lane.
     record_hook_outcome_with_detail(
-        workflow,
+        origin,
         HookOutcome::SidecarError,
         session_id,
         lifetime,
@@ -1102,13 +1158,27 @@ pub(crate) fn endpoint_for(
     }
 }
 
-/// Append the hook's repo root (its cwd, canonicalized) as `caller_root` so
+/// Append the call's project root (canonicalized) as `caller_root` so
 /// the sidecar's root guard can 409 a wrong-project answer (dogfood #6 /
 /// spec 012 FR-006b).
-fn append_caller_root(query: String) -> Option<String> {
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let root = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+fn append_caller_root(query: String, root: &Path) -> Option<String> {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     append_caller_root_for_path(query, &root)
+}
+
+fn file_outside_folder(
+    subcommand: Option<&HookSubcommand>,
+    input: &HookInput,
+    folder: &Path,
+) -> Option<PathBuf> {
+    match subcommand {
+        Some(HookSubcommand::Read) if is_windowed_read(input) => None,
+        Some(HookSubcommand::Read | HookSubcommand::Edit | HookSubcommand::Write) => {
+            let file = extract_file_path(input, "");
+            is_outside_workspace(&file, &folder.to_string_lossy()).then(|| PathBuf::from(file))
+        }
+        _ => None,
+    }
 }
 
 fn append_caller_root_for_path(query: String, root: &Path) -> Option<String> {
@@ -1216,28 +1286,52 @@ fn parse_tracked_workflow(raw: &str) -> Option<HookWorkflow> {
     }
 }
 
-fn record_hook_outcome(
+#[derive(Clone, Copy)]
+struct RowOrigin<'a> {
     workflow: HookWorkflow,
+    hook_session: Option<&'a str>,
+}
+
+fn record_hook_outcome(
+    origin: RowOrigin<'_>,
     outcome: HookOutcome,
     session_id: Option<&str>,
     lifetime: Option<&str>,
 ) {
-    record_hook_outcome_with_detail(workflow, outcome, session_id, lifetime, None);
+    record_hook_outcome_with_detail(origin, outcome, session_id, lifetime, None);
 }
 
 fn record_hook_outcome_at(
     control_state_dir: &ControlStateDir,
-    workflow: HookWorkflow,
+    origin: RowOrigin<'_>,
     outcome: HookOutcome,
     session_id: Option<&str>,
     lifetime: Option<&str>,
     detail: Option<&HookOutcomeDetail<'_>>,
 ) {
-    let Some(workflow_name) = tracked_workflow_name(workflow) else {
+    let Some(workflow_name) = tracked_workflow_name(origin.workflow) else {
         return;
     };
-    let row = adoption_row(session_id, lifetime, workflow_name, outcome.label(), detail);
+    let stamp = RowStamp {
+        at_ms: unix_millis_now(),
+        hook_session: origin.hook_session,
+    };
+    let row = adoption_row(
+        session_id,
+        lifetime,
+        workflow_name,
+        outcome.label(),
+        stamp,
+        detail,
+    );
     let _ = append_adoption_row(&adoption_log_path(control_state_dir), &row);
+}
+
+fn unix_millis_now() -> Option<u128> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|since_epoch| since_epoch.as_millis())
 }
 
 // ---------------------------------------------------------------------------
@@ -1253,38 +1347,116 @@ struct DaemonFallbackResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DaemonMiss {
     Unreachable,
+    NoProject,
     NotServed,
 }
 
+struct DaemonListing {
+    port: u16,
+    projects: Vec<DaemonProjectEntry>,
+}
+
+struct DaemonView {
+    deadline: Instant,
+    listing: std::cell::OnceCell<Result<DaemonListing, DaemonMiss>>,
+}
+
+impl DaemonView {
+    fn new(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            listing: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn listing(&self) -> Result<&DaemonListing, DaemonMiss> {
+        self.listing
+            .get_or_init(|| {
+                let port =
+                    crate::daemon::read_daemon_port_file().map_err(|_| DaemonMiss::Unreachable)?;
+                let projects_json = daemon_get(port, "/v1/projects", self.deadline)?;
+                let projects =
+                    serde_json::from_str(&projects_json).map_err(|_| DaemonMiss::NotServed)?;
+                Ok(DaemonListing { port, projects })
+            })
+            .as_ref()
+            .map_err(|miss| *miss)
+    }
+
+    fn project_for_file(&self, file: &Path) -> Option<FileProject> {
+        listed_project_for_file(&self.listing().ok()?.projects, file)
+    }
+}
+
+fn daemon_get(port: u16, path: &str, deadline: Instant) -> Result<String, DaemonMiss> {
+    let remaining = time_left(deadline).ok_or(DaemonMiss::NotServed)?;
+    match sync_http_response_with_timeout(port, path, String::new(), remaining) {
+        Ok(response) if (200..=299).contains(&response.status_code) => Ok(response.body),
+        Err(HttpError::ConnectFailed) => Err(DaemonMiss::Unreachable),
+        _ => Err(DaemonMiss::NotServed),
+    }
+}
+
+struct FileProject {
+    root: PathBuf,
+    file: PathBuf,
+}
+
+impl FileProject {
+    fn is_folder(&self, folder: &Path) -> bool {
+        canonical_match_key(&self.root) == canonical_match_key(folder)
+    }
+}
+
+fn canonical_match_key(path: &Path) -> String {
+    normalize_path_for_match(&dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+fn listed_project_for_file(projects: &[DaemonProjectEntry], file: &Path) -> Option<FileProject> {
+    let file = dunce::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let file_key = normalize_path_for_match(&file);
+    let (root_key, project) = projects
+        .iter()
+        .map(|project| {
+            let root_key = normalize_path_text_for_match(&project.canonical_root, cfg!(windows));
+            (root_key, project)
+        })
+        .filter(|(root_key, _)| {
+            !root_key.is_empty()
+                && file_key
+                    .strip_prefix(root_key.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .max_by_key(|(root_key, _)| root_key.len())?;
+    let in_nested_checkout = file
+        .ancestors()
+        .skip(1)
+        .take_while(|folder| normalize_path_for_match(folder) != root_key)
+        .any(|folder| folder.join(".git").exists());
+    (!in_nested_checkout).then(|| FileProject {
+        root: PathBuf::from(&project.canonical_root),
+        file,
+    })
+}
+
 fn try_daemon_fallback(
+    daemon: &DaemonView,
     repo_root: &Path,
     excluded_session_id: Option<&str>,
-    deadline: Instant,
 ) -> Result<DaemonFallbackResult, DaemonMiss> {
-    let daemon_port =
-        crate::daemon::read_daemon_port_file().map_err(|_| DaemonMiss::Unreachable)?;
-
-    let daemon_get = |path: &str| -> Result<String, DaemonMiss> {
-        let remaining = time_left(deadline).ok_or(DaemonMiss::NotServed)?;
-        match sync_http_response_with_timeout(daemon_port, path, String::new(), remaining) {
-            Ok(response) if (200..=299).contains(&response.status_code) => Ok(response.body),
-            Err(HttpError::ConnectFailed) => Err(DaemonMiss::Unreachable),
-            _ => Err(DaemonMiss::NotServed),
-        }
-    };
-
-    let projects_json = daemon_get("/v1/projects")?;
+    let listing = daemon.listing()?;
     let canon_root = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    let projects: Vec<DaemonProjectEntry> =
-        serde_json::from_str(&projects_json).map_err(|_| DaemonMiss::NotServed)?;
-    let matching = projects
+    let matching = listing
+        .projects
         .iter()
         .find(|project| daemon_project_matches_native_root(project, &canon_root))
-        .filter(|project| project.session_count > 0)
-        .ok_or(DaemonMiss::NotServed)?;
+        .ok_or(DaemonMiss::NoProject)?;
+    if matching.session_count == 0 {
+        return Err(DaemonMiss::NotServed);
+    }
 
     let sessions_path = format!("/v1/projects/{}/sessions", url_encode(&matching.project_id));
-    let sessions_json = daemon_get(&sessions_path)?;
+    let sessions_json = daemon_get(listing.port, &sessions_path, daemon.deadline)?;
     let sessions: Vec<DaemonSessionEntry> =
         serde_json::from_str(&sessions_json).map_err(|_| DaemonMiss::NotServed)?;
 
@@ -1302,7 +1474,7 @@ fn try_daemon_fallback(
         .ok_or(DaemonMiss::NotServed)?;
 
     Ok(DaemonFallbackResult {
-        daemon_port,
+        daemon_port: listing.port,
         session_id: session.session_id.trim().to_string(),
     })
 }
@@ -1722,7 +1894,7 @@ fn emit_no_sidecar_diagnostic(repo_root: &Path, port_file_path: &Path) {
 
 /// Record a hook outcome with optional structured detail for the adoption log.
 fn record_hook_outcome_with_detail(
-    workflow: HookWorkflow,
+    origin: RowOrigin<'_>,
     outcome: HookOutcome,
     session_id: Option<&str>,
     lifetime: Option<&str>,
@@ -1733,7 +1905,7 @@ fn record_hook_outcome_with_detail(
     };
     record_hook_outcome_at(
         &control_state_dir,
-        workflow,
+        origin,
         outcome,
         session_id,
         lifetime,
@@ -1745,17 +1917,34 @@ fn record_hook_outcome_with_detail(
 /// unbounded file. ponytail: one `.1` generation; rows older than that drop.
 const ADOPTION_LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
+const MAX_LOGGED_HOOK_SESSION_LEN: usize = 64;
+
+#[derive(Default, Clone, Copy)]
+struct RowStamp<'a> {
+    at_ms: Option<u128>,
+    hook_session: Option<&'a str>,
+}
+
+fn is_loggable_hook_session(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_LOGGED_HOOK_SESSION_LEN
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
 /// Build one adoption row, newline included.
 ///
 /// Format (tab-separated; columns after the third are `key=value`, so the
 /// loader reads them in any order and ignores unknown keys):
-///   session \t workflow \t outcome \t lifetime=X [\t reason=X [\t searched_path=X]
-///   [\t suggestion=X] \t project_root=X]
+///   session \t workflow \t outcome \t lifetime=X [\t ts=unix_ms] [\t hook_session=X]
+///   [\t reason=X [\t searched_path=X] [\t suggestion=X] \t project_root=X]
 fn adoption_row(
     session_id: Option<&str>,
     lifetime: Option<&str>,
     workflow_name: &str,
     outcome_label: &str,
+    stamp: RowStamp<'_>,
     detail: Option<&HookOutcomeDetail<'_>>,
 ) -> String {
     let session = session_id
@@ -1764,6 +1953,12 @@ fn adoption_row(
         .unwrap_or("-");
     let lifetime = lifetime.unwrap_or("-");
     let mut row = format!("{session}\t{workflow_name}\t{outcome_label}\tlifetime={lifetime}");
+    if let Some(at_ms) = stamp.at_ms {
+        row.push_str(&format!("\tts={at_ms}"));
+    }
+    if let Some(hook_session) = stamp.hook_session.filter(|id| is_loggable_hook_session(id)) {
+        row.push_str(&format!("\thook_session={hook_session}"));
+    }
     if let Some(d) = detail {
         row.push_str(&format!("\treason={}", d.reason));
         if let Some(path) = d.searched_path {
@@ -1870,6 +2065,7 @@ fn append_hook_adoption_event_with_detail(
         None,
         workflow_name,
         outcome_label,
+        RowStamp::default(),
         detail.as_ref(),
     );
     append_adoption_row(log_path, &row)
@@ -1884,7 +2080,14 @@ fn append_hook_adoption_event(
 ) -> std::io::Result<()> {
     append_adoption_row(
         log_path,
-        &adoption_row(session_id, None, workflow_name, outcome_label, None),
+        &adoption_row(
+            session_id,
+            None,
+            workflow_name,
+            outcome_label,
+            RowStamp::default(),
+            None,
+        ),
     )
 }
 
@@ -2832,7 +3035,14 @@ mod tests {
         let row = |session, workflow, outcome| {
             append_adoption_row(
                 &log_path,
-                &adoption_row(Some(session), Some(&lifetime), workflow, outcome, None),
+                &adoption_row(
+                    Some(session),
+                    Some(&lifetime),
+                    workflow,
+                    outcome,
+                    RowStamp::default(),
+                    None,
+                ),
             )
             .unwrap()
         };
@@ -2910,6 +3120,7 @@ mod tests {
                 Some(lifetime),
                 "source-read",
                 outcome,
+                RowStamp::default(),
                 None,
             );
             append_adoption_row(&log_path, &row).unwrap();
@@ -2940,7 +3151,14 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let log_path = tmp.path().join("hook-adoption.log");
         let row = |session, lifetime, outcome| {
-            adoption_row(Some(session), lifetime, "source-read", outcome, None)
+            adoption_row(
+                Some(session),
+                lifetime,
+                "source-read",
+                outcome,
+                RowStamp::default(),
+                None,
+            )
         };
         std::fs::write(
             rotated_adoption_log_path(&log_path),
@@ -2999,6 +3217,7 @@ mod tests {
                             Some("pid:1"),
                             "source-read",
                             "routed",
+                            RowStamp::default(),
                             None,
                         );
                         append_adoption_row(log_path, &line).unwrap();
@@ -3092,6 +3311,7 @@ mod tests {
                             Some("pid:1"),
                             "source-read",
                             "sidecar-error",
+                            RowStamp::default(),
                             Some(&detail),
                         );
                         append_adoption_row(log_path, &row).unwrap();
@@ -3108,6 +3328,173 @@ mod tests {
             assert!(columns[0].starts_with('w'), "torn row: {line:.80}");
             assert_eq!(columns[5].len(), "project_root=".len() + 2_000);
         }
+    }
+
+    fn row_column<'a>(row: &'a str, key: &str) -> Option<&'a str> {
+        row.trim_end()
+            .split('\t')
+            .find_map(|column| column.strip_prefix(key)?.strip_prefix('='))
+    }
+
+    #[test]
+    fn adoption_row_stamps_time_and_only_a_clean_claude_session_id() {
+        let input: HookInput =
+            serde_json::from_str(r#"{"tool_name":"Read","session_id":"probe"}"#).unwrap();
+        let now = unix_millis_now().unwrap();
+        let row = adoption_row(
+            Some("s"),
+            None,
+            "source-read",
+            "routed",
+            RowStamp {
+                at_ms: unix_millis_now(),
+                hook_session: input.session_id.as_deref(),
+            },
+            None,
+        );
+        let ts: u128 = row_column(&row, "ts").expect("ts column").parse().unwrap();
+        assert!(ts.abs_diff(now) <= 1_000, "ts={ts} now={now}");
+        assert_eq!(row_column(&row, "hook_session"), Some("probe"));
+        assert!(row.starts_with("s\tsource-read\trouted\tlifetime=-\t"));
+
+        let too_long = "a".repeat(MAX_LOGGED_HOOK_SESSION_LEN + 1);
+        for unclean in ["has\ttab", "new\nline", "a b", "", too_long.as_str()] {
+            let row = adoption_row(
+                Some("s"),
+                None,
+                "source-read",
+                "routed",
+                RowStamp {
+                    at_ms: None,
+                    hook_session: Some(unclean),
+                },
+                None,
+            );
+            assert!(
+                !row.contains("hook_session="),
+                "{unclean:?} must not be logged: {row:?}"
+            );
+            assert_eq!(row.matches('\n').count(), 1);
+        }
+        let longest = "a".repeat(MAX_LOGGED_HOOK_SESSION_LEN);
+        assert!(is_loggable_hook_session(&longest));
+    }
+
+    #[test]
+    fn adoption_loader_tallies_are_unchanged_by_stamp_columns() {
+        let tmp = TempDir::new().unwrap();
+        let plain_path = tmp.path().join("plain.log");
+        let stamped_path = tmp.path().join("stamped.log");
+        let detail = HookOutcomeDetail {
+            reason: "timeout",
+            endpoint: Some("/impact"),
+            timing: Some(RequestTiming {
+                elapsed_ms: 8_001,
+                budget_ms: 8_000,
+            }),
+            project_root: "/r",
+            ..HookOutcomeDetail::default()
+        };
+        let rows = [
+            ("s", Some("pid:7"), "source-read", "routed", None),
+            (
+                "s",
+                Some("pid:7"),
+                "post-edit-impact",
+                "sidecar-error",
+                Some(&detail),
+            ),
+            ("s", Some("-"), "repo-start", "no-sidecar", None),
+            ("other", Some("pid:7"), "prompt-context", "routed", None),
+        ];
+        for (session, lifetime, workflow, outcome, detail) in rows {
+            let plain = adoption_row(
+                Some(session),
+                lifetime,
+                workflow,
+                outcome,
+                RowStamp::default(),
+                detail,
+            );
+            let stamped = adoption_row(
+                Some(session),
+                lifetime,
+                workflow,
+                outcome,
+                RowStamp {
+                    at_ms: Some(1_764_590_400_000),
+                    hook_session: Some("claude-session-1"),
+                },
+                detail,
+            );
+            append_adoption_row(&plain_path, &plain).unwrap();
+            append_adoption_row(&stamped_path, &stamped).unwrap();
+        }
+        for (session, lifetime) in [(None, None), (Some("s"), None), (Some("s"), Some("pid:7"))] {
+            assert_eq!(
+                load_hook_adoption_snapshot_from_path(&stamped_path, session, lifetime).unwrap(),
+                load_hook_adoption_snapshot_from_path(&plain_path, session, lifetime).unwrap(),
+                "filters {session:?} {lifetime:?}"
+            );
+        }
+        assert!(
+            std::fs::read_to_string(&stamped_path)
+                .unwrap()
+                .contains("\tts=1764590400000\thook_session=claude-session-1\t")
+        );
+    }
+
+    fn listed(root: &Path) -> DaemonProjectEntry {
+        DaemonProjectEntry {
+            project_id: crate::daemon::project_key(root),
+            canonical_root: crate::paths::normalized_path_string(
+                &dunce::canonicalize(root).unwrap(),
+            ),
+            session_count: 1,
+        }
+    }
+
+    #[test]
+    fn a_file_belongs_to_the_longest_listed_root_unless_a_nested_checkout_intervenes() {
+        let tmp = TempDir::new().unwrap();
+        let outer = tmp.path().join("outer");
+        let inner = outer.join("libs").join("inner");
+        let unlisted_checkout = outer.join("worktrees").join("w");
+        for folder in [&outer, &inner, &unlisted_checkout] {
+            std::fs::create_dir_all(folder.join("src")).unwrap();
+            std::fs::create_dir_all(folder.join(".git")).unwrap();
+            std::fs::write(folder.join("src").join("a.rs"), "fn a() {}\n").unwrap();
+        }
+        std::fs::write(outer.join("top.rs"), "fn top() {}\n").unwrap();
+        let projects = [listed(&outer), listed(&inner)];
+        let key = |path: &Path| canonical_match_key(path);
+
+        let found = listed_project_for_file(&projects, &inner.join("src").join("a.rs")).unwrap();
+        assert_eq!(key(&found.root), key(&inner));
+        assert_eq!(key(&found.file), key(&inner.join("src").join("a.rs")));
+
+        let found = listed_project_for_file(&projects, &outer.join("top.rs")).unwrap();
+        assert_eq!(
+            key(&found.root),
+            key(&outer),
+            "the root's own .git counts for nothing"
+        );
+        assert!(found.is_folder(&outer));
+        assert!(!found.is_folder(&inner));
+
+        assert!(
+            listed_project_for_file(&projects, &unlisted_checkout.join("src").join("a.rs"))
+                .is_none(),
+            "a checkout nested inside a listed root is not that project"
+        );
+        assert!(listed_project_for_file(&projects, &tmp.path().join("elsewhere.rs")).is_none());
+        let sibling = tmp.path().join("outer-sibling");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(sibling.join("b.rs"), "fn b() {}\n").unwrap();
+        assert!(
+            listed_project_for_file(&projects, &sibling.join("b.rs")).is_none(),
+            "a shared name prefix is not containment"
+        );
     }
 
     // ---- Hook-adoption metric regression tests ----
@@ -3213,7 +3600,10 @@ mod tests {
         let control = ControlStateDir::new(tmp.path().join("control"));
         record_hook_outcome_at(
             &control,
-            HookWorkflow::SourceRead,
+            RowOrigin {
+                workflow: HookWorkflow::SourceRead,
+                hook_session: None,
+            },
             HookOutcome::Routed,
             Some("sess-wireup"),
             None,
@@ -3451,7 +3841,7 @@ mod tests {
                 ..Default::default()
             }),
             cwd: Some(cwd.to_string()),
-            prompt: None,
+            ..HookInput::default()
         }
     }
 }
