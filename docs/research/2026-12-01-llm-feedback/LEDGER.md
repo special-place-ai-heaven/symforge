@@ -96,7 +96,7 @@ This ledger tracks every finding from the 2026-12-01 review of SymForge, from re
 
 | Id | Item | State | Lane | Evidence or next step |
 |---|---|---|---|---|
-| IX-1 | Every publication copies the whole index (about 30 sites in src/live_index/store.rs), even when nothing changed | In flight | hook round-2 workflow | Stopgap: skip unchanged publications, copy-on-write maps (imbl); bench on a synthetic 2,000-file index |
+| IX-1 | Every publication copies the whole index (about 30 sites in src/live_index/store.rs), even when nothing changed | In flight | hook round-2 workflow | Skip publications that change nothing. The imbl map conversion is dropped on the advisor's advice: the readers it rewrites are replaced by IX-2 |
 | IX-2 | Choose today's best engine per layer | Open | — | Survey verdict: shared memory-mapped store with one writer for state, durability and sharing (LMDB through heed, SQLite WAL as the control); keep and fix trigram search and content-hash reuse; keep tree-sitter. Next: spike three backends behind CodeReadBackend and benchmark cold open, regex, edit commit, memory of four clients |
 | IX-3 | A session is bound to one folder; other folders get 409 root_conflict | Open | — | Route by the path a request names |
 | IX-4 | Worktrees of one repo never share an index | Open | — | Shared base per repository and commit, overlay per worktree |
@@ -109,12 +109,17 @@ This ledger tracks every finding from the 2026-12-01 review of SymForge, from re
 | IX-11 | Without a daemon, every symforge code run takes 7 to 13 s and about 450 MB before its first query, because each process rebuilds or decodes the whole index | Open | — | Target under 100 ms cold open; profile the phases of open_read_only first |
 | IX-12 | Regex search_text never uses the trigram index and scans every file | Open | — | Plan regex through trigram lookups; byte-identical results, p50 under 50 ms |
 | IX-13 | The base-plus-overlay view in src/live_index/view.rs is carried but found redundant by its own decision record | Open | — | Remove or repurpose as the per-process dirty-file patch |
+| IX-14 | A map fix measured at 36 s to 69 ms sits on local branches and is not on main | Open | — | Check whether newer work superseded it; land or drop with evidence |
+| IX-15 | Engine spike: every candidate on one benchmark, judged by code and measurement only | Open | — | Fixed-snapshot control, heed/LMDB, SQLite WAL, redb 5.x, fjall, Turso, own segments; text search: own trigram planner, xgrep-search, reflex-search, csearch-rs. Profile open_read_only and one publication first |
+| IX-16 | Remove the classic tool surface, the compact facade and the daemon relay once readers map the store | Open | — | Owner decision for the next major release; keep embed, symforge q, symforge code run, the read gate and the edit replay store |
+| IX-17 | No baseline for tokens per task | Open | — | Free scripted run on every pull request; paid three-arm run at each phase end (owner approves spend) |
 
 ## MCP surface (MCP)
 
 | Id | Item | State | Lane | Evidence or next step |
 |---|---|---|---|---|
-| MCP-1 | SymForge skills (SEP-2640) do not reach Claude Code | Parked | — | Server checked live and matches the spec. Cause is client-side: DISABLE_TELEMETRY in the user environment turns off the feature flags MCP skills need. Owner decides whether to unset it |
+| MCP-1 | SymForge skills (SEP-2640) do not reach Claude Code when telemetry is off | Open | — | Server matches the spec. Claude Code's docs say MCP skills need feature-flag fetching, which DISABLE_TELEMETRY turns off; confirm with /status or a debug log. The owner keeps telemetry off on purpose, so the skills must reach models another way: see MCP-7 |
+| MCP-7 | Deliver the same skills without relying on client feature flags | Open | — | One source of truth for the skill texts: served over MCP where the client allows it, written by init as filesystem skills (init already has an opt-in for one code-mode skill), and summarised in code_search output so a model learns the workflows from its first call |
 | MCP-2 | Skill texts are stale: they recommend group_by "symbol" (does nothing), and omit completeness notices, limits (timeout, 64 calls, spill past 32k characters, rows per file), symforge_edit apply and if_match | Open | — | Same advice also in src/cli/init.rs guidance; update with this batch |
 | MCP-3 | Tasks never declared on the code surface; the existing index_folder task uses a 5-minute lifetime and 1 s polling | Open | — | Declare on the code surface or remove; lifetime at least 1 h, polling 10 s |
 | MCP-4 | No in-call confirmation for large edits or huge index roots | Open | — | MCP Elicitation as an extra check; never replaces the operator gate on secret dismissals |
