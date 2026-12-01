@@ -74,7 +74,7 @@ pub struct DaemonCodeQueryRequest {
 /// Observed omissions from one row-producing call, separate from its script value.
 /// `omitted_rows` counts observed eligible rows clipped by limits, not withheld
 /// files. It is only a lower bound when `omitted_rows_inexact` is true.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeReadCompleteness {
     pub omitted_rows: usize,
     pub withheld_files: usize,
@@ -88,6 +88,27 @@ pub struct CodeReadCompleteness {
     /// Returned rows whose source was cut by a token budget.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub truncated_rows: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withheld_listed: Vec<WithheldFileEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WithheldFileEntry {
+    pub path: String,
+    pub reason: WithheldReason,
+    pub rule_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WithheldReason {
+    SensitivePath,
+    SensitiveContent,
+    ContentNotInspected,
+    Oversized,
+    UnverifiedSinceRestore,
+    ScopeExcluded,
+    Unclassified,
 }
 
 fn is_false(flag: &bool) -> bool {
@@ -100,10 +121,9 @@ fn is_zero(count: &usize) -> bool {
 
 impl CodeReadCompleteness {
     pub fn is_empty(&self) -> bool {
-        Self {
-            incompatible_grammar_files: 0,
-            ..*self
-        } == Self::default()
+        let mut probe = self.clone();
+        probe.incompatible_grammar_files = 0;
+        probe == Self::default()
     }
 }
 
@@ -431,7 +451,7 @@ fn execute_value_on_generation(
                 .map_err(CodeBackendError::invalid_args)?;
 
             completeness.omitted_rows = exec.result.overflow_count;
-            completeness.withheld_files = crate::live_index::search::count_code_mode_withheld(
+            let withheld_paths = crate::live_index::search::code_mode_withheld_in_scope(
                 &generation.live,
                 &crate::live_index::search::TextSearchOptions {
                     path_scope: exec.options.path_scope,
@@ -445,6 +465,7 @@ fn execute_value_on_generation(
                 false,
             )
             .map_err(|err| CodeBackendError::invalid_args(format!("{err:?}")))?;
+            note_withheld(completeness, generation, withheld_paths);
             let mut out = Vec::with_capacity(exec.result.hits.len());
             for hit in &exec.result.hits {
                 let tier = match hit.tier {
@@ -724,7 +745,7 @@ fn execute_value_on_generation(
                     }
                     admitted
                 });
-                completeness.withheld_files = refused.len();
+                note_withheld(completeness, generation, refused.iter().map(String::as_str));
                 completeness.omitted_rows = entries.len().saturating_sub(cap);
                 let rows: Vec<Value> = entries
                     .into_iter()
@@ -811,7 +832,11 @@ fn execute_value_on_generation(
                 refs.sort_by_key(|(_, r)| (r.line_range.0, r.byte_range.0));
                 selected.extend(refs.into_iter().take(keep));
             }
-            completeness.withheld_files = withheld.len();
+            note_withheld(
+                completeness,
+                generation,
+                withheld.iter().map(String::as_str),
+            );
             let view = live.build_find_references_view(
                 &selected,
                 limits.total_hits,
@@ -929,7 +954,11 @@ fn execute_value_on_generation(
                     }));
                 }
             }
-            completeness.withheld_files = withheld.len();
+            note_withheld(
+                completeness,
+                generation,
+                withheld.iter().map(String::as_str),
+            );
             Ok(Value::Array(out))
         }
 
@@ -1012,13 +1041,18 @@ fn execute_value_on_generation(
             if selected.iter().any(|s| s == "consumers") {
                 let deps = generation.live.capture_find_dependents_view(&norm_path);
                 completeness.omitted_rows += deps.files.len().saturating_sub(30);
-                completeness.withheld_files = withheld_reference_corpus(
-                    &generation.live,
-                    code_mode_withheld(generation),
-                    Some(file.language),
-                    Some(&norm_path),
-                )
-                .len();
+                note_withheld(
+                    completeness,
+                    generation,
+                    withheld_reference_corpus(
+                        &generation.live,
+                        code_mode_withheld(generation),
+                        Some(file.language),
+                        Some(&norm_path),
+                    )
+                    .iter()
+                    .map(String::as_str),
+                );
                 if !deps.files.is_empty() {
                     let consumer_paths: Vec<String> = deps
                         .files
@@ -1122,13 +1156,14 @@ fn execute_value_on_generation(
             let res = exec
                 .result
                 .map_err(|e| CodeBackendError::invalid_args(format!("{e:?}")))?;
-            completeness.withheld_files = crate::live_index::search::count_code_mode_withheld(
+            let withheld_paths = crate::live_index::search::code_mode_withheld_in_scope(
                 &generation.live,
                 &exec.options,
                 code_mode_withheld(generation),
                 exec.structural,
             )
             .map_err(|e| CodeBackendError::invalid_args(format!("{e:?}")))?;
+            note_withheld(completeness, generation, withheld_paths);
             completeness.unparsed_files = res.unparsed_files;
             completeness.omitted_rows_inexact = res.unparsed_files != 0;
             completeness.incompatible_grammar_files = exec.incompatible_grammar_files;
@@ -1538,7 +1573,11 @@ fn execute_value_on_generation(
                     } else {
                         Vec::new()
                     };
-                    completeness.withheld_files = withheld.len();
+                    note_withheld(
+                        completeness,
+                        generation,
+                        withheld.iter().map(String::as_str),
+                    );
                     Ok(json!({
                         "path": found.file_path,
                         "name": input.name,
@@ -2165,6 +2204,79 @@ fn withheld_reference_corpus(
         .collect()
 }
 
+fn note_withheld<'a>(
+    completeness: &mut CodeReadCompleteness,
+    generation: &PublishedGeneration,
+    paths: impl IntoIterator<Item = &'a str>,
+) {
+    let mut paths: Vec<&str> = paths.into_iter().collect();
+    paths.sort_unstable();
+    completeness.withheld_files = paths.len();
+    paths.truncate(crate::live_index::search::WITHHELD_PATHS_LISTED);
+    let live = &generation.live;
+    let dispositions: std::collections::HashMap<&str, &crate::domain::FileDisposition> =
+        code_mode_withheld(generation)
+            .manifest
+            .iter()
+            .filter_map(|&i| live.manifest_entries.get(i))
+            .filter_map(|entry| Some((entry.path.normalized_utf8.as_deref()?, &entry.disposition)))
+            .filter(|(path, _)| paths.contains(path))
+            .collect();
+    completeness.withheld_listed = paths
+        .into_iter()
+        .map(|path| withheld_entry(live, path, dispositions.get(path).copied()))
+        .collect();
+}
+
+fn withheld_entry(
+    live: &LiveIndex,
+    path: &str,
+    disposition: Option<&crate::domain::FileDisposition>,
+) -> WithheldFileEntry {
+    use crate::domain::{FileDisposition, HardSkipReason, MetadataOnlyReason};
+    let (reason, rule_ids) = match disposition {
+        Some(FileDisposition::MetadataOnly {
+            reason: MetadataOnlyReason::SensitivePath { rule_id },
+        }) => (WithheldReason::SensitivePath, vec![rule_id.clone()]),
+        Some(FileDisposition::MetadataOnly {
+            reason: MetadataOnlyReason::SensitiveContent { rule_ids, .. },
+        }) => {
+            let reason = if rule_ids
+                .iter()
+                .any(|id| id == crate::knowledge::INDETERMINATE_RULE_ID)
+            {
+                WithheldReason::ContentNotInspected
+            } else {
+                WithheldReason::SensitiveContent
+            };
+            (reason, rule_ids.clone())
+        }
+        Some(
+            FileDisposition::MetadataOnly {
+                reason: MetadataOnlyReason::OversizedData,
+            }
+            | FileDisposition::HardSkip {
+                reason: HardSkipReason::PerFileCeiling,
+            },
+        ) => (WithheldReason::Oversized, Vec::new()),
+        _ if live.unverified_since_restore(path).is_some() => {
+            (WithheldReason::UnverifiedSinceRestore, Vec::new())
+        }
+        _ => match crate::knowledge::sensitive_path_rule(path) {
+            Some(rule_id) => (WithheldReason::SensitivePath, vec![rule_id.to_string()]),
+            None if crate::discovery::path_is_hard_scope_excluded(Path::new(path)) => {
+                (WithheldReason::ScopeExcluded, Vec::new())
+            }
+            None => (WithheldReason::Unclassified, Vec::new()),
+        },
+    };
+    WithheldFileEntry {
+        path: path.to_string(),
+        reason,
+        rule_ids,
+    }
+}
+
 fn path_refused_without_catalog(live: &LiveIndex, path: &str) -> bool {
     live.unverified_since_restore(path).is_some()
         || crate::knowledge::sensitive_path_rule(path).is_some()
@@ -2460,9 +2572,7 @@ mod refusal_predicate_tests {
         );
     }
 
-    #[test]
-    fn bulk_search_refusal_agrees_with_the_read_gate_for_every_refusal_reason() {
-        let repo = tempfile::tempdir().unwrap();
+    fn every_refusal_reason_index(root: &Path) -> crate::live_index::SharedIndex {
         let key_marker = format!("// -----BEGIN {} KEY-----\n", "PRIVATE");
         let files = [
             ("src/lib.rs", "pub fn ok() {}\n"),
@@ -2474,11 +2584,11 @@ mod refusal_predicate_tests {
             ("docs/plain.md", "# plain\n"),
         ];
         for (path, body) in files {
-            let path = repo.path().join(path);
+            let path = root.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, body).unwrap();
         }
-        let shared = LiveIndex::load(repo.path()).unwrap();
+        let shared = LiveIndex::load(root).unwrap();
         let mut live = shared.write();
         live.snapshot_verify_state = SnapshotVerifyState::Completed(
             SnapshotVerifyReport::from_mismatched_paths(vec!["src/held.rs".to_string()])
@@ -2498,6 +2608,13 @@ mod refusal_predicate_tests {
             }
         }
         drop(live);
+        shared
+    }
+
+    #[test]
+    fn bulk_search_refusal_agrees_with_the_read_gate_for_every_refusal_reason() {
+        let repo = tempfile::tempdir().unwrap();
+        let shared = every_refusal_reason_index(repo.path());
         let generation = shared.published_generation();
         let live: &LiveIndex = &generation.live;
         let mut probes: std::collections::BTreeSet<String> = live
@@ -2538,6 +2655,66 @@ mod refusal_predicate_tests {
             assert!(refuse(refused), "{refused} must be refused");
         }
         assert!(!refuse("src/lib.rs"));
+    }
+
+    #[test]
+    fn search_notices_name_each_withheld_file_with_its_reason_and_rules() {
+        let repo = tempfile::tempdir().unwrap();
+        let shared = every_refusal_reason_index(repo.path());
+        {
+            let mut live = shared.write();
+            let mut entry = live
+                .manifest_entries
+                .iter()
+                .find(|entry| entry.path.normalized_utf8.as_deref() == Some("src/lib.rs"))
+                .unwrap()
+                .clone();
+            entry.path.normalized_utf8 = Some("src/huge.rs".to_string());
+            entry.path.public_id = "src/huge.rs".to_string();
+            entry.disposition = FileDisposition::HardSkip {
+                reason: crate::domain::HardSkipReason::PerFileCeiling,
+            };
+            live.manifest_entries.push(entry);
+        }
+        let generation = shared.published_generation();
+        let source_set = shared.published_source_set();
+        let mut kwargs = Map::new();
+        kwargs.insert("query".to_string(), json!("placeholder"));
+        let result = execute_op_on_generation(
+            CodeReadOp::SearchText,
+            kwargs,
+            &generation,
+            &source_set,
+            None,
+            "fixture",
+            &|_| {},
+        )
+        .unwrap();
+        let completeness = serde_json::to_value(&result.completeness).unwrap();
+        assert_eq!(
+            completeness["withheld_listed"],
+            json!([
+                {
+                    "path": ".env",
+                    "reason": "sensitive_path",
+                    "rule_ids": ["path.environment-credentials"],
+                },
+                {"path": "src/held.rs", "reason": "unverified_since_restore", "rule_ids": []},
+                {"path": "src/huge.rs", "reason": "oversized", "rule_ids": []},
+                {
+                    "path": "src/indeterminate.rs",
+                    "reason": "content_not_inspected",
+                    "rule_ids": [crate::knowledge::INDETERMINATE_RULE_ID],
+                },
+                {
+                    "path": "src/key.rs",
+                    "reason": "sensitive_content",
+                    "rule_ids": ["secret.private-key-envelope"],
+                },
+            ]),
+            "{completeness}"
+        );
+        assert_eq!(completeness["withheld_files"], 5, "{completeness}");
     }
 
     #[test]

@@ -163,6 +163,114 @@ async fn code_execute_lean_text_explains_withheld_files_when_it_reports_them() {
     );
 }
 
+fn withheld_listing_server() -> (TempDir, SymForgeServer) {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    let key_marker = format!("// -----BEGIN {} KEY-----\n", "PRIVATE");
+    std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+    std::fs::create_dir_all(root.join("lib")).expect("mkdir lib");
+    std::fs::write(
+        root.join("src/math.rs"),
+        "pub fn add_pair(a: i32, b: i32) -> i32 { a + b }\npub fn twice(a: i32) -> i32 { add_pair(a, a) }\n",
+    )
+    .expect("write math");
+    std::fs::write(root.join("lib/held.rs"), &key_marker).expect("write lib held");
+    for i in 0..11 {
+        std::fs::write(root.join(format!("src/held_{i:02}.rs")), &key_marker)
+            .expect("write src held");
+    }
+    let canonical = root.canonicalize().expect("canon");
+    let server = SymForgeServer::new(
+        LiveIndex::load(&canonical).expect("load index"),
+        "code-surface-withheld-listing-test".to_string(),
+        Arc::new(Mutex::new(WatcherInfo::default())),
+        Some(canonical),
+        None,
+    );
+    (dir, server)
+}
+
+const WITHHELD_LISTING_SCRIPT: &str = "a = search_text(query=\"add_pair\", path_prefix=\"lib\")\nb = find_references(name=\"add_pair\")\nlen(a) + len(b)";
+
+async fn withheld_listing_tail(server: &SymForgeServer) -> (Value, Value) {
+    let res = server
+        .dispatch_tool_result_for_tests("code_execute", json!({"code": WITHHELD_LISTING_SCRIPT}))
+        .await
+        .expect("code_execute");
+    let text = first_text_block(&res).to_owned();
+    assert_ne!(res.is_error, Some(true), "{text}");
+    let (_, tail) = text
+        .split_once("\n\nHost-call completeness: ")
+        .unwrap_or_else(|| panic!("missing completeness suffix: {text}"));
+    let tail: Value = serde_json::from_str(tail).expect("notices json");
+    (tail, code_execute_meta(&res).clone())
+}
+
+#[tokio::test]
+async fn code_execute_notices_list_in_scope_withheld_files_and_mirror_them_in_meta() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let (_dir, server) = withheld_listing_server();
+    let (tail, meta) = {
+        let _surface = stel_surface_env::set_symforge_surface("code");
+        withheld_listing_tail(&server).await
+    };
+    let notices = &tail["notices"];
+    let search = &notices[0];
+    assert_eq!(search["op"], "search_text", "{tail}");
+    assert_eq!(search["withheld_files"], 1, "{tail}");
+    assert_eq!(
+        search["withheld_listed"],
+        json!([{
+            "path": "lib/held.rs",
+            "reason": "sensitive_content",
+            "rule_ids": ["secret.private-key-envelope"],
+        }]),
+        "{tail}"
+    );
+    let refs = &notices[1];
+    assert_eq!(refs["op"], "find_references", "{tail}");
+    assert_eq!(refs["withheld_files"], 12, "{tail}");
+    let listed: Vec<&str> = refs["withheld_listed"]
+        .as_array()
+        .unwrap_or_else(|| panic!("find_references lists withheld files: {tail}"))
+        .iter()
+        .map(|entry| entry["path"].as_str().expect("listed path"))
+        .collect();
+    let mut expected = vec!["lib/held.rs".to_string()];
+    expected.extend((0..9).map(|i| format!("src/held_{i:02}.rs")));
+    assert_eq!(listed, expected, "{tail}");
+    assert_eq!(meta["notices"], tail["notices"], "{meta}");
+    let meaning = tail["withheld_files_meaning"]
+        .as_str()
+        .unwrap_or_else(|| panic!("meaning present: {tail}"));
+    for phrase in [
+        "withheld_listed",
+        "find_references",
+        "every withheld file in a language that could hold the reference",
+        "file_context or file_content",
+        "rule and line",
+    ] {
+        assert!(
+            meaning.contains(phrase),
+            "meaning lacks {phrase:?}: {meaning}"
+        );
+    }
+    assert!(
+        !meaning.contains("secret_remediate"),
+        "the code surface cannot call secret_remediate: {meaning}"
+    );
+
+    let (tail, _) = {
+        let _surface = stel_surface_env::set_symforge_surface("full");
+        withheld_listing_tail(&server).await
+    };
+    let meaning = tail["withheld_files_meaning"].as_str().unwrap_or_default();
+    assert!(
+        meaning.contains("secret_remediate"),
+        "the full surface names the remediation tool: {meaning}"
+    );
+}
+
 #[tokio::test]
 async fn code_execute_lean_text_keeps_completeness_notices_for_a_bare_count() {
     let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;

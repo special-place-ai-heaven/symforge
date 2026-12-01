@@ -243,14 +243,14 @@ impl CodeModeWithheld {
     }
 }
 
-/// Count refused files in the actual code-search scope, independently of hits.
-/// Manifest-only entries have no searchable bytes; this is not a match count.
-pub(crate) fn count_code_mode_withheld(
-    index: &LiveIndex,
+/// Refused files in the actual code-search scope, independently of hits.
+/// Manifest-only entries have no searchable bytes; this is not a match set.
+pub(crate) fn code_mode_withheld_in_scope<'a>(
+    index: &'a LiveIndex,
     options: &TextSearchOptions,
-    catalog: &CodeModeWithheld,
+    catalog: &'a CodeModeWithheld,
     structural: bool,
-) -> Result<usize, TextSearchError> {
+) -> Result<HashSet<&'a str>, TextSearchError> {
     let globs = compile_text_glob_filters(options)?;
     let path_in_scope = |path: &str| {
         options.path_scope.matches(path)
@@ -308,7 +308,7 @@ pub(crate) fn count_code_mode_withheld(
             withheld.insert(path.as_str());
         }
     }
-    Ok(withheld.len())
+    Ok(withheld)
 }
 
 pub(crate) const WITHHELD_PATHS_LISTED: usize = 10;

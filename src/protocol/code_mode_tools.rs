@@ -313,7 +313,17 @@ impl SymForgeServer {
     }
 }
 
-const WITHHELD_FILES_MEANING: &str = "files in this call's search scope that were not searched because they are withheld; they may or may not contain matches, and the number is not a count of files with more hits";
+const WITHHELD_FILES_MEANING: &str = "withheld_files counts files in this call's search scope that were not searched because they are withheld; they may or may not contain matches, and the number is not a count of files with more hits. For find_references, find_dependents, symbol_context and file_context consumers it counts every withheld file in a language that could hold the reference, because withheld content is never read. withheld_listed, where present, names the first 10 by path with reason and rule_ids. Search never returns hit lines inside a withheld file; a direct read (file_context or file_content) of a listed path reports the refusal with each finding's rule and line, never its bytes";
+
+const WITHHELD_FILES_REMEDIATION: &str = "; for a false positive, secret_remediate with action dismiss and the finding ids from that read previews a dismissal, and applying it needs operator approval";
+
+fn withheld_files_meaning() -> String {
+    let mut meaning = WITHHELD_FILES_MEANING.to_string();
+    if super::surface_probe::enforce_compact_surface("secret_remediate").is_ok() {
+        meaning.push_str(WITHHELD_FILES_REMEDIATION);
+    }
+    meaning
+}
 
 fn render_execute_call_result(
     mut outcome: crate::codemode::ExecuteOutcome,
@@ -350,7 +360,7 @@ fn render_execute_call_result(
                 .iter()
                 .any(|n| n.completeness.withheld_files > 0)
             {
-                suffix["withheld_files_meaning"] = serde_json::json!(WITHHELD_FILES_MEANING);
+                suffix["withheld_files_meaning"] = serde_json::json!(withheld_files_meaning());
             }
             text.push_str(&suffix.to_string());
         }
@@ -367,6 +377,7 @@ fn render_execute_call_result(
                 "calls": outcome.calls,
                 "duration_ms": outcome.duration_ms,
                 "output_bytes": outcome.output_bytes,
+                "notices": outcome.notices,
             }),
         );
     }

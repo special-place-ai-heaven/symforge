@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 
 pub use backend::{
     CodeBackendError, CodeReadBackend, CodeReadCompleteness, CodeReadResult, DaemonCodeBackend,
-    DaemonCodeQueryRequest, DaemonCodeQueryResponse, LocalCodeBackend, execute_op_on_generation,
+    DaemonCodeQueryRequest, DaemonCodeQueryResponse, LocalCodeBackend, WithheldFileEntry,
+    WithheldReason, execute_op_on_generation,
 };
 pub use catalog::{CODE_READ_OPS, CodeReadOp, render_idioms, render_stubs};
 pub use runner::{CodeModeRunner, execute_script};

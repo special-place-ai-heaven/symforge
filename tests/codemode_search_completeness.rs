@@ -53,9 +53,35 @@ fn run(repo: &TempDir, script: &str) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-fn notice(call: usize, op: &str, omitted_rows: usize, withheld_files: usize) -> Value {
-    json!({"call": call, "op": op, "omitted_rows": omitted_rows,
-           "withheld_files": withheld_files, "unparsed_files": 0})
+const RUST_SCOPE: &[&str] = &["src/withheld_fixture.rs"];
+const SYMBOL_SCOPE: &[&str] = &["src/withheld_fixture.rs", "src/withheld_language.py"];
+const RUST_CORPUS: &[&str] = &[
+    "other/withheld_outside.rs",
+    "src/tests/withheld_test.rs",
+    "src/vendor/withheld_vendor.rs",
+    "src/withheld_fixture.rs",
+];
+const CODE_CORPUS: &[&str] = &[
+    "other/withheld_outside.rs",
+    "src/tests/withheld_test.rs",
+    "src/vendor/withheld_vendor.rs",
+    "src/withheld_fixture.rs",
+    "src/withheld_language.py",
+];
+
+fn notice(call: usize, op: &str, omitted_rows: usize, withheld: &[&str]) -> Value {
+    let mut notice = json!({"call": call, "op": op, "omitted_rows": omitted_rows,
+           "withheld_files": withheld.len(), "unparsed_files": 0});
+    if !withheld.is_empty() {
+        notice["withheld_listed"] = withheld
+            .iter()
+            .map(|path| {
+                json!({"path": path, "reason": "sensitive_content",
+                       "rule_ids": ["secret.private-key-envelope"]})
+            })
+            .collect();
+    }
+    notice
 }
 
 #[test]
@@ -75,15 +101,15 @@ deps = find_dependents(path="src/target.rs", name="witness_target", limit=1, max
     assert_eq!(
         output["notices"],
         json!([
-            notice(1, "search_symbols", 2, 2),
-            notice(2, "find_references", 2, 5),
-            notice(3, "find_dependents", 2, 4),
+            notice(1, "search_symbols", 2, SYMBOL_SCOPE),
+            notice(2, "find_references", 2, CODE_CORPUS),
+            notice(3, "find_dependents", 2, RUST_CORPUS),
         ])
     );
 }
 
 #[test]
-fn empty_and_count_searches_report_scoped_catalog_withholding_without_paths() {
+fn empty_and_count_searches_report_scoped_catalog_withholding_without_rows() {
     let repo = fixture();
     let output = run(
         &repo,
@@ -100,11 +126,11 @@ counts = search_text(query="witness_marker", group_by="count", path_prefix="src"
     assert_eq!(
         output["notices"],
         json!([
-            notice(1, "search_text", 0, 1),
-            notice(2, "search_text", 1, 1),
+            notice(1, "search_text", 0, RUST_SCOPE),
+            notice(2, "search_text", 1, RUST_SCOPE),
         ])
     );
-    assert!(!output.to_string().contains("withheld_fixture.rs"));
+    assert!(!output["value"].to_string().contains("withheld_fixture.rs"));
 }
 
 #[test]
@@ -122,8 +148,8 @@ structural = search_text(query="target::witness_target()", structural=True, path
     assert_eq!(
         output["notices"],
         json!([
-            notice(1, "search_text", 2, 1),
-            notice(2, "search_text", 2, 1),
+            notice(1, "search_text", 2, RUST_SCOPE),
+            notice(2, "search_text", 2, RUST_SCOPE),
         ])
     );
 }
@@ -158,7 +184,10 @@ for row in wide:
         output["value"],
         json!({"dense": 19, "wide": 500, "wide_files": 10})
     );
-    assert_eq!(output["notices"], json!([notice(2, "search_text", 100, 0)]));
+    assert_eq!(
+        output["notices"],
+        json!([notice(2, "search_text", 100, &[])])
+    );
 }
 
 #[test]
@@ -184,8 +213,8 @@ counts = search_text(query="target::witness_target()", structural=True, group_by
         output["value"],
         json!([1, [{"path": "src/a.rs", "count": 2}]])
     );
-    let mut line_notice = notice(1, "search_text", 2, 1);
-    let mut count_notice = notice(2, "search_text", 1, 1);
+    let mut line_notice = notice(1, "search_text", 2, RUST_SCOPE);
+    let mut count_notice = notice(2, "search_text", 1, RUST_SCOPE);
     for item in [&mut line_notice, &mut count_notice] {
         item["unparsed_files"] = json!(1);
         item["omitted_rows_inexact"] = json!(true);
@@ -228,7 +257,7 @@ empty_counts = search_text(query="absent_target()", structural=True, language="r
     );
     let notices: Vec<Value> = (1..=4)
         .map(|call| {
-            let mut item = notice(call, "search_text", 0, 0);
+            let mut item = notice(call, "search_text", 0, &[]);
             item["unparsed_files"] = json!(1);
             item["omitted_rows_inexact"] = json!(true);
             item
@@ -253,7 +282,7 @@ fn get_symbol_token_cut_is_reported_after_projection() {
         r#"[b["source"] for b in get_symbol(path="src/a.rs", name="witness_a", max_tokens=5)]"#,
     );
     assert_eq!(output["value"].as_array().unwrap().len(), 1);
-    let mut expected = notice(1, "get_symbol", 0, 0);
+    let mut expected = notice(1, "get_symbol", 0, &[]);
     expected["truncated_rows"] = json!(1);
     assert_eq!(output["notices"], json!([expected]));
 }
@@ -340,13 +369,19 @@ fn scalar_and_bare_empty_list_both_keep_notices() {
         r#"search_text(query="no_fixture_match", path_prefix="src", language="rust")"#,
     );
     assert_eq!(empty["value"], json!([]));
-    assert_eq!(empty["notices"], json!([notice(1, "search_text", 0, 1)]));
+    assert_eq!(
+        empty["notices"],
+        json!([notice(1, "search_text", 0, RUST_SCOPE)])
+    );
     let scalar = run(
         &repo,
         r#"len(search_text(query="witness_marker", path_prefix="src", language="rust", limit=1))"#,
     );
     assert_eq!(scalar["value"], 1);
-    assert_eq!(scalar["notices"], json!([notice(1, "search_text", 2, 1)]));
+    assert_eq!(
+        scalar["notices"],
+        json!([notice(1, "search_text", 2, RUST_SCOPE)])
+    );
 }
 
 #[test]
@@ -365,12 +400,12 @@ deps = find_dependents(path="src/target.rs", name="no_fixture_match")
     assert_eq!(
         output["notices"],
         json!([
-            notice(1, "find_references", 0, 5),
-            notice(2, "find_references", 0, 5),
-            notice(3, "find_dependents", 0, 4),
+            notice(1, "find_references", 0, CODE_CORPUS),
+            notice(2, "find_references", 0, CODE_CORPUS),
+            notice(3, "find_dependents", 0, RUST_CORPUS),
         ])
     );
-    assert!(!output.to_string().contains("withheld_fixture.rs"));
+    assert!(!output["value"].to_string().contains("withheld_fixture.rs"));
 }
 
 #[test]
@@ -392,7 +427,10 @@ fn q_keeps_rows_and_reports_completeness_on_json_stdout() {
     assert!(output.status.success());
     let output: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(output["value"], json!([]));
-    assert_eq!(output["notices"], json!([notice(1, "search_text", 0, 1)]));
+    assert_eq!(
+        output["notices"],
+        json!([notice(1, "search_text", 0, RUST_SCOPE)])
+    );
 }
 
 #[test]

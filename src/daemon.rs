@@ -8748,6 +8748,7 @@ mod code_query_revision_tests {
                         omitted_rows_inexact: true,
                         incompatible_grammar_files: 1,
                         truncated_rows: 0,
+                        withheld_listed: Vec::new(),
                     }
                 };
                 assert_eq!(result.completeness, expected);
