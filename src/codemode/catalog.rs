@@ -542,7 +542,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
                 py_type: "int | None",
                 required: false,
                 default_repr: "None",
-                doc: "Max matches (or max files when group_by='count').",
+                doc: "Max match rows, default 50, clamped to 1..500 (with group_by='count': max files, default 200, clamped to 1..1000).",
             },
             ParamSpec {
                 name: "max_per_file",

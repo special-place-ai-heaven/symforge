@@ -121,12 +121,18 @@ fn search_text_compaction_query(query: Option<&str>, terms: Option<&[String]>) -
 fn maybe_compact_text_search_result(
     result: &mut Result<search::TextSearchResult, search::TextSearchError>,
     query: &str,
+    input: &super::search_contract::SearchTextInput,
 ) {
     if query.trim().is_empty() {
         return;
     }
     if let Ok(text) = result {
-        super::compression::compact_text_search_result(text, query);
+        super::compression::compact_text_search_result(
+            text,
+            query,
+            input.max_per_file,
+            input.limit,
+        );
     }
 }
 
@@ -321,7 +327,7 @@ pub(crate) fn execute_text_search(
     generation: &crate::live_index::PublishedGeneration,
     input: &super::search_contract::SearchTextInput,
 ) -> Result<TextSearchExecution, String> {
-    execute_text_search_inner(generation, input, None)
+    execute_text_search_inner(generation, input, None, true)
 }
 
 pub(crate) fn execute_text_search_for_code_mode(
@@ -333,13 +339,14 @@ pub(crate) fn execute_text_search_for_code_mode(
         (!input.include_vendor.unwrap_or(false) && crate::live_index::query::is_vendor_path(path))
             || refuse(path)
     };
-    execute_text_search_inner(generation, input, Some(&refuse))
+    execute_text_search_inner(generation, input, Some(&refuse), false)
 }
 
 fn execute_text_search_inner(
     generation: &crate::live_index::PublishedGeneration,
     input: &super::search_contract::SearchTextInput,
     refuse: Option<&dyn Fn(&str) -> bool>,
+    compact: bool,
 ) -> Result<TextSearchExecution, String> {
     use super::search_contract::search_text_options_from_input;
     let index = &generation.live;
@@ -409,8 +416,8 @@ fn execute_text_search_inner(
                 result
             }),
         );
-        if !count_mode {
-            maybe_compact_text_search_result(&mut result, pattern);
+        if compact && !count_mode {
+            maybe_compact_text_search_result(&mut result, pattern, input);
         }
         if include_body {
             attach_symbol_bodies(index, &mut result);
@@ -500,10 +507,10 @@ fn execute_text_search_inner(
             auto_corrected_regex = true;
         }
     }
-    if !auto_corrected_regex && !count_mode {
+    if compact && !auto_corrected_regex && !count_mode {
         let compaction =
             search_text_compaction_query(input.query.as_deref(), input.terms.as_deref());
-        maybe_compact_text_search_result(&mut result, &compaction);
+        maybe_compact_text_search_result(&mut result, &compaction, input);
     }
     if include_body {
         attach_symbol_bodies(index, &mut result);

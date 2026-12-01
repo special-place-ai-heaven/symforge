@@ -452,7 +452,16 @@ fn score_line_match(line_match: &TextLineMatch, query: &str) -> i32 {
 }
 
 /// Rank and cap search_text matches: preserve error-severity lines (US3).
-pub fn compact_text_search_result(result: &mut TextSearchResult, query: &str) {
+pub fn compact_text_search_result(
+    result: &mut TextSearchResult,
+    query: &str,
+    explicit_max_per_file: Option<u32>,
+    explicit_limit: Option<u32>,
+) {
+    let lines_per_file = explicit_max_per_file.map_or(SEARCH_LINES_PER_FILE, |cap| {
+        (cap as usize).max(SEARCH_LINES_PER_FILE)
+    });
+    let max_files = explicit_limit.map_or(SEARCH_MAX_FILES, |_| usize::MAX);
     let mut omitted = 0usize;
     let mut file_scores: Vec<(usize, i32)> = result
         .files
@@ -472,7 +481,7 @@ pub fn compact_text_search_result(result: &mut TextSearchResult, query: &str) {
 
     let keep_file_indices: std::collections::HashSet<usize> = file_scores
         .iter()
-        .take(SEARCH_MAX_FILES)
+        .take(max_files)
         .map(|(index, _)| *index)
         .collect();
 
@@ -482,7 +491,8 @@ pub fn compact_text_search_result(result: &mut TextSearchResult, query: &str) {
             omitted = omitted.saturating_add(file.matches.len());
             continue;
         }
-        omitted = omitted.saturating_add(cap_file_matches(&mut file.matches, query));
+        omitted =
+            omitted.saturating_add(cap_file_matches(&mut file.matches, query, lines_per_file));
         if !file.matches.is_empty() {
             kept_files.push(file);
         } else {
@@ -493,7 +503,7 @@ pub fn compact_text_search_result(result: &mut TextSearchResult, query: &str) {
     result.overflow_count = result.overflow_count.saturating_add(omitted);
 }
 
-fn cap_file_matches(matches: &mut Vec<TextLineMatch>, query: &str) -> usize {
+fn cap_file_matches(matches: &mut Vec<TextLineMatch>, query: &str, lines_per_file: usize) -> usize {
     if matches.is_empty() {
         return 0;
     }
@@ -522,7 +532,7 @@ fn cap_file_matches(matches: &mut Vec<TextLineMatch>, query: &str) -> usize {
         if is_error {
             continue;
         }
-        if non_error_kept >= SEARCH_LINES_PER_FILE {
+        if non_error_kept >= lines_per_file {
             break;
         }
         if !keep[index] {
@@ -795,7 +805,7 @@ mod tests {
             withheld_size_files: 0,
             unparsed_files: 0,
         };
-        compact_text_search_result(&mut result, "disk");
+        compact_text_search_result(&mut result, "disk", None, None);
         let lines: Vec<_> = result.files[0]
             .matches
             .iter()

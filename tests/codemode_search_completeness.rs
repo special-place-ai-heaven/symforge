@@ -129,6 +129,39 @@ structural = search_text(query="target::witness_target()", structural=True, path
 }
 
 #[test]
+fn search_text_rows_follow_the_script_caps_not_a_hidden_per_file_or_file_cap() {
+    let repo = tempfile::tempdir().unwrap();
+    fs::create_dir_all(repo.path().join("src")).unwrap();
+    let dense: String = (0..19)
+        .map(|i| format!("pub fn d{i}() {{ let dense_probe = {i}; }}\n"))
+        .collect();
+    fs::write(repo.path().join("src/dense.rs"), dense).unwrap();
+    for file in 0..12 {
+        let wide: String = (0..50)
+            .map(|i| format!("pub fn w{i}() {{ let wide_probe = {i}; }}\n"))
+            .collect();
+        fs::write(repo.path().join(format!("src/wide_{file:02}.rs")), wide).unwrap();
+    }
+    let output = run(
+        &repo,
+        r#"
+dense = search_text(query="dense_probe", path_prefix="src", max_per_file=80)
+wide = search_text(query="wide_probe", path_prefix="src", limit=500, max_per_file=50)
+paths = []
+for row in wide:
+    if row["path"] not in paths:
+        paths.append(row["path"])
+{"dense": len(dense), "wide": len(wide), "wide_files": len(paths)}
+"#,
+    );
+    assert_eq!(
+        output["value"],
+        json!({"dense": 19, "wide": 500, "wide_files": 10})
+    );
+    assert_eq!(output["notices"], json!([notice(2, "search_text", 100, 0)]));
+}
+
+#[test]
 fn structural_scan_cap_keeps_a_lower_bound_and_never_emits_partial_file_counts() {
     let repo = fixture();
     fs::write(
