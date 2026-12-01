@@ -531,7 +531,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
                 py_type: "str | None",
                 required: false,
                 default_repr: "None",
-                doc: "Repo-relative include glob, e.g. 'src/**/*.ts'.",
+                doc: "Repo-relative glob a file must match, e.g. 'src/**/*.ts'.",
             },
             ParamSpec {
                 name: "exclude_glob",
