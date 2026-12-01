@@ -1203,10 +1203,12 @@ impl CompiledTextGlobFilters {
         self.include
             .as_ref()
             .is_none_or(|include| include.is_match(path))
-            && self
-                .exclude
-                .as_ref()
-                .is_none_or(|exclude| !exclude.is_match(path))
+            && self.exclude.as_ref().is_none_or(|exclude| {
+                !exclude.is_match(path)
+                    && !path
+                        .rmatch_indices('/')
+                        .any(|(end, _)| exclude.is_match(&path[..end]))
+            })
     }
 }
 
@@ -2124,35 +2126,57 @@ fn compile_text_glob(
         return Ok(None);
     };
 
-    text_glob_matcher(pattern)
-        .map(Some)
-        .map_err(|error| TextSearchError::InvalidGlob {
-            field,
-            pattern: pattern.to_string(),
-            error: error.to_string(),
-        })
+    text_glob_matcher(pattern).map_err(|error| TextSearchError::InvalidGlob {
+        field,
+        pattern: pattern.to_string(),
+        error: error.to_string(),
+    })
 }
 
-pub(crate) fn text_glob_matcher(pattern: &str) -> Result<GlobMatcher, globset::Error> {
-    let pattern = pattern.replace('\\', "/");
+pub(crate) fn glob_separators_to_slash(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match (ch, chars.peek()) {
+            ('\\', Some('[' | ']' | '{' | '}' | '!' | '\\')) => {
+                out.push('\\');
+                out.extend(chars.next());
+            }
+            ('\\', _) => out.push('/'),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub(crate) fn text_glob_matcher(pattern: &str) -> Result<Option<GlobMatcher>, globset::Error> {
+    let pattern = glob_separators_to_slash(pattern);
     let pattern = pattern.strip_prefix("./").unwrap_or(&pattern);
     let (body, rooted) = match pattern.strip_prefix('/') {
         Some(rest) => (rest, true),
         None => (pattern, false),
     };
     let stem = body.trim_end_matches('/');
-    let directory = stem.len() != body.len();
-    let pattern = match (stem.is_empty(), rooted || stem.contains('/'), directory) {
-        (true, _, _) => "**".to_string(),
-        (false, true, false) => stem.to_string(),
-        (false, true, true) => format!("{stem}/**"),
-        (false, false, false) => format!("**/{stem}"),
-        (false, false, true) => format!("**/{stem}/**"),
+    if stem.is_empty() {
+        return Ok(None);
+    }
+    let base = if rooted || stem.contains('/') {
+        stem.to_string()
+    } else {
+        format!("**/{stem}")
     };
-    Ok(GlobBuilder::new(&pattern)
-        .literal_separator(true)
-        .build()?
-        .compile_matcher())
+    let pattern = if stem.len() == body.len() {
+        base
+    } else {
+        format!("{base}/**")
+    };
+    Ok(Some(
+        GlobBuilder::new(&pattern)
+            .literal_separator(true)
+            .backslash_escape(true)
+            .build()?
+            .compile_matcher(),
+    ))
 }
 
 fn compile_literal_whole_word_matcher(terms: &[String], case_sensitive: bool) -> regex::Regex {
@@ -5310,5 +5334,55 @@ mod tests {
     fn exclude_glob_without_slash_excludes_nested_files() {
         let found = glob_search_paths(&["app.ts", "web/x/b.ts", "src/a.rs"], None, Some("*.ts"));
         assert_eq!(found, vec!["src/a.rs"]);
+    }
+
+    #[test]
+    fn exclude_glob_naming_a_directory_drops_everything_under_it() {
+        let paths = [
+            "legacy/x.rs",
+            "a/legacy/y.rs",
+            "src/old/a.rs",
+            "src/old/deep/b.rs",
+            "src/main.rs",
+        ];
+        assert_eq!(
+            glob_search_paths(&paths, None, Some("legacy")),
+            vec!["src/main.rs", "src/old/a.rs", "src/old/deep/b.rs"]
+        );
+        assert_eq!(
+            glob_search_paths(&paths, None, Some("src/old")),
+            vec!["a/legacy/y.rs", "legacy/x.rs", "src/main.rs"]
+        );
+    }
+
+    #[test]
+    fn backslash_escapes_glob_brackets_and_still_separates_paths() {
+        let paths = [
+            "app/[id]/page.tsx",
+            "app/i/page.tsx",
+            "src/a.rs",
+            "src/x/b.rs",
+        ];
+        assert_eq!(
+            glob_search_paths(&paths, Some(r"app/\[id\]/*.tsx"), None),
+            vec!["app/[id]/page.tsx"]
+        );
+        assert_eq!(
+            glob_search_paths(&paths, Some(r"src\*.rs"), None),
+            vec!["src/a.rs"]
+        );
+    }
+
+    #[test]
+    fn exclude_glob_with_no_stem_filters_nothing() {
+        let paths = ["lib.rs", "src/a.rs"];
+        assert_eq!(
+            glob_search_paths(&paths, None, Some("/")),
+            vec!["lib.rs", "src/a.rs"]
+        );
+        assert_eq!(
+            glob_search_paths(&paths, None, Some("./")),
+            vec!["lib.rs", "src/a.rs"]
+        );
     }
 }

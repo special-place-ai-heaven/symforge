@@ -242,10 +242,8 @@ impl Scope {
         let prefix = scope_prefix(request.path_prefix.as_deref())?;
         let glob = match request.glob.as_deref().filter(|glob| !glob.is_empty()) {
             None => None,
-            Some(glob) => Some(
-                crate::live_index::search::text_glob_matcher(glob)
-                    .map_err(|error| refusal(format_args!("invalid `glob` '{glob}': {error}")))?,
-            ),
+            Some(glob) => crate::live_index::search::text_glob_matcher(glob)
+                .map_err(|error| refusal(format_args!("invalid `glob` '{glob}': {error}")))?,
         };
         if let Some(language) = language
             && crate::parsing::ast_grep::SgLang::from_language_id(&language, false).is_none()

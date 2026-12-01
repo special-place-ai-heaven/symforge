@@ -1246,4 +1246,30 @@ mod tests {
         assert!(globs.matches("src/lib.rs"));
         assert!(!globs.matches("lib.rs"));
     }
+
+    #[test]
+    fn untracked_sweep_admits_paths_by_the_glob_rule() {
+        let options = search::TextSearchOptions {
+            glob: Some("src/*.rs".to_string()),
+            ..search::TextSearchOptions::for_current_code_search()
+        };
+        let globs = search::compile_text_glob_filters(&options).unwrap();
+        assert!(untracked_text_path_allowed("src/a.rs", &options, &globs));
+        assert!(!untracked_text_path_allowed("src/x/y.rs", &options, &globs));
+        let directory = search::TextSearchOptions {
+            exclude_glob: Some("src/old".to_string()),
+            ..search::TextSearchOptions::for_current_code_search()
+        };
+        let globs = search::compile_text_glob_filters(&directory).unwrap();
+        assert!(!untracked_text_path_allowed(
+            "src/old/a.rs",
+            &directory,
+            &globs
+        ));
+        assert!(untracked_text_path_allowed(
+            "src/new/a.rs",
+            &directory,
+            &globs
+        ));
+    }
 }

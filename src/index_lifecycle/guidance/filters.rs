@@ -65,7 +65,19 @@ pub(crate) fn normalize_search_text_glob(input: Option<&str>) -> Option<String> 
     input
         .map(str::trim)
         .filter(|pattern| !pattern.is_empty())
-        .map(|pattern| pattern.replace('\\', "/"))
+        .map(search::glob_separators_to_slash)
+}
+
+pub(crate) fn negated_glob_as_exclude<'a>(
+    glob: Option<&'a str>,
+    exclude_glob: Option<&str>,
+) -> Option<&'a str> {
+    if exclude_glob.is_some_and(|exclude| !exclude.trim().is_empty()) {
+        return None;
+    }
+    glob.map(str::trim)
+        .and_then(|glob| glob.strip_prefix('!'))
+        .filter(|rest| !rest.is_empty())
 }
 
 /// Attempt to fix double-escaped regex character classes (e.g., `\\s` -> `\s`).

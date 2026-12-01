@@ -1269,6 +1269,16 @@ fn execute_value_on_generation(
         CodeReadOp::SearchText => {
             let mut input: crate::protocol::tools::SearchTextInput =
                 decode_op_args(op, kwargs, notes)?;
+            if let Some(negated) =
+                crate::index_lifecycle::guidance::filters::negated_glob_as_exclude(
+                    input.glob.as_deref(),
+                    input.exclude_glob.as_deref(),
+                )
+            {
+                notes.push(format!(
+                    "Treated glob \"!{negated}\" as exclude_glob \"{negated}\"."
+                ));
+            }
             if let Some(q) = input.query.as_deref()
                 && crate::knowledge::guard_query(q).is_err()
             {
@@ -3650,6 +3660,32 @@ mod refusal_predicate_tests {
         assert_eq!(lines, vec![8], "{usage:?}");
         assert_eq!(usage.completeness.omitted_rows, 1, "{usage:?}");
         assert!(!usage.completeness.omitted_rows_inexact, "{usage:?}");
+    }
+
+    #[test]
+    fn search_text_serves_a_negated_glob_as_an_exclude_with_one_note() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(repo.path().join("src/lib.rs"), "pub fn marker_fn() {}\n").unwrap();
+        std::fs::write(repo.path().join("src/main.py"), "marker_fn = 1\n").unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        let served = run_named_op(
+            &shared,
+            "search_text",
+            json!({"query": "marker_fn", "glob": "!*.py"}),
+        );
+        let paths: Vec<_> = served
+            .value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, vec!["src/lib.rs"], "{served:?}");
+        assert_eq!(
+            served.notes,
+            vec!["Treated glob \"!*.py\" as exclude_glob \"*.py\".".to_string()]
+        );
     }
 
     #[test]

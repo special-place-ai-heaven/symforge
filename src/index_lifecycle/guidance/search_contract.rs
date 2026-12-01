@@ -1,6 +1,9 @@
 //! Shared search request contracts and option defaults.
 
-use super::filters::{normalize_path_prefix, normalize_search_text_glob, parse_language_filter};
+use super::filters::{
+    negated_glob_as_exclude, normalize_path_prefix, normalize_search_text_glob,
+    parse_language_filter,
+};
 use super::serde_input::{lenient_bool, lenient_option_vec, lenient_u32, lenient_u64};
 use crate::live_index::search;
 use serde::{Deserialize, Serialize};
@@ -269,6 +272,11 @@ pub(crate) fn search_text_options_from_input(
     // requires scanning broadly first.  A low total_limit starves the
     // ranker — boost it so common terms still surface enough files.
     let total_limit = input.limit.unwrap_or(if is_ranked { 200 } else { 50 }) as usize;
+    let (glob, exclude_glob) =
+        match negated_glob_as_exclude(input.glob.as_deref(), input.exclude_glob.as_deref()) {
+            Some(negated) => (None, Some(negated)),
+            None => (input.glob.as_deref(), input.exclude_glob.as_deref()),
+        };
 
     Ok(search::TextSearchOptions {
         path_scope: normalize_path_prefix(input.path_prefix.as_deref()),
@@ -283,12 +291,35 @@ pub(crate) fn search_text_options_from_input(
         language_filter: parse_language_filter(input.language.as_deref())?,
         total_limit,
         max_per_file: input.max_per_file.unwrap_or(5) as usize,
-        glob: normalize_search_text_glob(input.glob.as_deref()),
-        exclude_glob: normalize_search_text_glob(input.exclude_glob.as_deref()),
+        glob: normalize_search_text_glob(glob),
+        exclude_glob: normalize_search_text_glob(exclude_glob),
         context: input.context.map(|context| context as usize),
         case_sensitive: input.case_sensitive,
         whole_word: input.whole_word.unwrap_or(false),
         ranked: is_ranked,
         churn_scores: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negated_glob_becomes_exclude_glob() {
+        let options = search_text_options_from_input(&SearchTextInput {
+            glob: Some("!*.test.ts".to_string()),
+            ..SearchTextInput::default()
+        })
+        .unwrap();
+        assert_eq!(options.glob, None);
+        assert_eq!(options.exclude_glob.as_deref(), Some("*.test.ts"));
+        let kept = search_text_options_from_input(&SearchTextInput {
+            glob: Some("!*.test.ts".to_string()),
+            exclude_glob: Some("*.md".to_string()),
+            ..SearchTextInput::default()
+        })
+        .unwrap();
+        assert_eq!(kept.exclude_glob.as_deref(), Some("*.md"));
+    }
 }
