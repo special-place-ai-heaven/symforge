@@ -403,9 +403,9 @@ call 1 search_symbols:"
 }
 
 #[test]
-fn a_stopped_script_says_when_its_stdout_was_cut() {
+fn a_stopped_script_cuts_its_stdout_at_whole_lines_with_one_note_and_no_spill() {
     let spill = tempfile::tempdir().unwrap();
-    let mut request = ExecuteRequest::new("print('x' * 2000)\n1/0");
+    let mut request = ExecuteRequest::new("for i in range(200):\n    print('line ' + str(i))\n1/0");
     request.limits = CodeModeLimits {
         lean_output: true,
         max_output_chars: 256,
@@ -415,26 +415,21 @@ fn a_stopped_script_says_when_its_stdout_was_cut() {
     let out = execute_script(&request, &mock_backend);
     assert_eq!(out.status, ExecuteStatus::Error, "{out:?}");
     assert_eq!(out.truncated, Some(true), "{out:?}");
-    let spill_path = out.spill_path.as_deref().expect("spill path");
+    assert_eq!(out.spill_path, None, "{out:?}");
+    assert_eq!(std::fs::read_dir(spill.path()).unwrap().count(), 0);
+    let shown = out.stdout.lines().count();
+    assert!(shown > 0 && shown < 200, "{shown}");
+    assert!(out.stdout.ends_with('\n'), "{:?}", out.stdout);
+    let note = format!("stdout cut to fit 256 chars: {shown} of 200 lines shown.");
+    assert_eq!(out.notes, vec![note.clone()]);
     let lean = out.lean_text.as_deref().expect("lean error text");
-    assert!(
-        lean.contains(&format!(
-            "stdout truncated ({} bytes); full output: {spill_path}",
-            out.output_bytes
-        )),
-        "{lean}"
-    );
+    assert!(lean.ends_with(&format!("\n\nNote: {note}")), "{lean}");
+    assert!(!lean.contains("stdout truncated"), "{lean}");
 
-    request.limits.allow_spill_files = false;
+    request.limits.lean_output = false;
     let out = execute_script(&request, &mock_backend);
-    let lean = out.lean_text.as_deref().expect("lean error text");
-    assert!(
-        lean.contains(&format!(
-            "stdout truncated ({} bytes); full output not saved",
-            out.output_bytes
-        )),
-        "{lean}"
-    );
+    assert_eq!(out.notes, vec![note]);
+    assert!(out.spill_path.is_some(), "{out:?}");
 }
 
 #[test]
@@ -687,6 +682,14 @@ fn lean_over_cap_keeps_whole_rows_and_one_cut_note() {
         data += 1;
     }
     assert!(data > 100 && data < 3000, "{data}");
+    let one_more = Value::Array((0..=data).map(uniform_row).collect());
+    assert!(
+        symforge::codemode::lean::render_lean(&one_more)
+            .chars()
+            .count()
+            > 32_000,
+        "{data} rows kept but one more would also fit"
+    );
     let cut: Vec<&String> = out
         .notes
         .iter()
@@ -829,6 +832,34 @@ fn large_stdout_is_cut_at_whole_lines_and_notes_survive() {
     }
 }
 
+#[test]
+fn large_stdout_and_large_value_share_the_budget() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let code = format!("for i in range(3000):\n    print('out line ' + str(i))\n{UNIFORM_ROWS}");
+    let out = execute_script(
+        &cut_request(&code, 32_000, true, temp.path()),
+        &mock_backend,
+    );
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+    let stdout = out.stdout.chars().count();
+    assert!(stdout <= 16_000 && stdout > 16_000 - 20, "{stdout}");
+    let rows = out.value.as_ref().and_then(Value::as_array).expect("rows");
+    let body = lean_body(out.lean_text.as_deref().expect("lean text"));
+    assert!(body.chars().count() <= 32_000, "{}", body.chars().count());
+    let one_more = Value::Array((0..=rows.len()).map(uniform_row).collect());
+    assert!(
+        symforge::codemode::lean::render_lean(&one_more)
+            .chars()
+            .count()
+            + "\nstdout:\n".len()
+            + stdout
+            > 32_000,
+        "{} rows kept but one more would also fit",
+        rows.len()
+    );
+    assert_eq!(out.notes.len(), 2, "{:?}", out.notes);
+}
+
 fn value_note(out: &ExecuteOutcome) -> &str {
     let found: Vec<&String> = out
         .notes
@@ -868,7 +899,7 @@ fn one_huge_row_has_its_string_cut_and_every_row_survives() {
 }
 
 #[test]
-fn two_large_lists_are_never_emptied_and_the_note_names_each_cut() {
+fn two_large_lists_keep_the_first_and_the_note_names_the_dropped_key() {
     let temp = tempfile::tempdir().expect("tempdir");
     let code = "{'defs': ['d' * 20 for i in range(3000)], 'refs': ['r' * 20 for i in range(3000)]}";
     for lean in [true, false] {

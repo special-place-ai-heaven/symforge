@@ -338,16 +338,6 @@ fn stopped_lean_text(outcome: &ExecuteOutcome, kept: &[(String, Value)]) -> Stri
         text.push_str("\nstdout:\n");
         text.push_str(&outcome.stdout);
     }
-    if outcome.truncated == Some(true) {
-        let saved = match &outcome.spill_path {
-            Some(path) => format!(": {path}"),
-            None => " not saved".to_owned(),
-        };
-        text.push_str(&format!(
-            "\nstdout truncated ({} bytes); full output{saved}",
-            outcome.output_bytes
-        ));
-    }
     push_note_lines(&mut text, &outcome.notes);
     text
 }
@@ -947,7 +937,7 @@ fn finalize_error_with_stdout(
         match bytes {
             Some(raw) => {
                 let len = raw.len();
-                let path = if limits.allow_spill_files {
+                let path = if limits.allow_spill_files && !limits.lean_output {
                     write_spill_bytes(&raw, spill_dir)
                 } else {
                     None
@@ -959,6 +949,9 @@ fn finalize_error_with_stdout(
     } else {
         (None, None)
     };
+    let notes = stdout_cut_note(&capped_stdout, &stdout_buf, limits.max_output_chars)
+        .into_iter()
+        .collect();
 
     ExecuteOutcome {
         status: ExecuteStatus::Error,
@@ -972,7 +965,7 @@ fn finalize_error_with_stdout(
         total_bytes,
         spill_path,
         error: Some(error_info),
-        notes: Vec::new(),
+        notes,
         partial: None,
         failed_calls: 0,
         failure_kinds: Vec::new(),
@@ -995,9 +988,10 @@ fn finalize_ok_outcome(
     let lean_text = limits
         .lean_output
         .then(|| render_lean_with_stdout(&value, &stdout_buf));
+    let stdout_buf_chars = stdout_buf.chars().count();
     let inline_chars = match &lean_text {
         Some(text) => text.chars().count(),
-        None => value_chars.saturating_add(stdout_buf.chars().count()),
+        None => value_chars.saturating_add(stdout_buf_chars),
     };
 
     if inline_chars <= limits.max_output_chars {
@@ -1051,23 +1045,12 @@ fn finalize_ok_outcome(
         None
     };
 
+    drop(lean_text);
     let max = limits.max_output_chars;
     let mut notes = Vec::new();
-    let value_room = if limits.lean_output {
-        let label = if stdout_buf.is_empty() {
-            0
-        } else {
-            LEAN_STDOUT_LABEL.len()
-        };
-        render_lean(&value).chars().count() + label
-    } else {
-        value_chars
-    };
+    let value_room = inline_chars.saturating_sub(stdout_buf_chars);
     let stdout = cut_lines(&stdout_buf, (max / 2).max(max.saturating_sub(value_room)));
-    let stdout_note = (stdout.len() < stdout_buf.len()).then(|| {
-        let (kept, total, unit) = text_shown(stdout, &stdout_buf);
-        format!("stdout cut to fit {max} chars: {kept} of {total} {unit} shown.")
-    });
+    let stdout_note = stdout_cut_note(stdout, &stdout_buf, max);
     let stdout = stdout.to_owned();
     let stdout_chars = stdout.chars().count();
     let fit = if limits.lean_output {
@@ -1151,6 +1134,13 @@ fn leading_text(text: &str, max_chars: usize) -> &str {
     } else {
         cut
     }
+}
+
+fn stdout_cut_note(kept: &str, original: &str, max: usize) -> Option<String> {
+    (kept.len() < original.len()).then(|| {
+        let (kept, total, unit) = text_shown(kept, original);
+        format!("stdout cut to fit {max} chars: {kept} of {total} {unit} shown.")
+    })
 }
 
 fn text_shown(kept: &str, original: &str) -> (usize, usize, &'static str) {
@@ -1367,7 +1357,7 @@ fn leading(node: &Value, room: usize, path: &mut Vec<Step>, found: &mut Vec<Show
             )
         }
         Value::String(text) => {
-            let (mut low, mut high) = (0usize, text.chars().count());
+            let (mut low, mut high) = (0usize, text.chars().count().min(room));
             while low < high {
                 let mid = low + (high - low).div_ceil(2);
                 if json_chars(leading_text(text, mid)) <= room {
