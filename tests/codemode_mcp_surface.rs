@@ -510,15 +510,95 @@ async fn code_execute_inlines_lean_text_when_only_the_json_form_is_over_the_cap(
 }
 
 #[tokio::test]
-async fn code_execute_errors_keep_the_json_outcome_text() {
+async fn code_execute_errors_render_lean_text_and_keep_json_on_request() {
     let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
     let (_dir, server) = build_server_fixture();
     let res = server
         .dispatch_tool_result_for_tests("code_execute", json!({"code": "1/0"}))
         .await
         .expect("code_execute");
+    assert!(
+        first_text_block(&res).starts_with("Script stopped: ZeroDivisionError"),
+        "{}",
+        first_text_block(&res)
+    );
+
+    let _json = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let res = server
+        .dispatch_tool_result_for_tests("code_execute", json!({"code": "1/0"}))
+        .await
+        .expect("code_execute");
     let parsed: Value = serde_json::from_str(first_text_block(&res)).expect("json error outcome");
     assert_eq!(parsed["status"], "error");
+}
+
+fn outcome_class(res: &rmcp::model::CallToolResult) -> &str {
+    res.meta
+        .as_ref()
+        .and_then(|m| m.0.get("symforge/result_status"))
+        .and_then(|status| status["outcome_class"].as_str())
+        .expect("result status in _meta")
+}
+
+#[tokio::test]
+async fn notes_follow_the_value_in_lean_text_and_mirror_in_meta() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let (_dir, server) = build_server_fixture();
+    let code = "hits = search_symbols(query='add_pair', limit=500)
+missing = symbol_context(name='ghost_fn_xyz')
+[h['name'] for h in hits]";
+    let res = server
+        .dispatch_tool_result_for_tests("code_execute", json!({"code": code}))
+        .await
+        .expect("code_execute");
+    assert_ne!(res.is_error, Some(true), "{}", first_text_block(&res));
+    assert_eq!(outcome_class(&res), "found");
+    let text = first_text_block(&res);
+    let body = text
+        .split_once(
+            "
+
+Host-call completeness: ",
+        )
+        .map_or(text, |(body, _)| body);
+    let (value, note_block) = body
+        .split_once(
+            "
+
+",
+        )
+        .expect("notes after the value");
+    assert_eq!(value, r#"["add_pair"]"#);
+    let lines: Vec<&str> = note_block.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            r#"Note: call 1 search_symbols: "limit" = 500 is above its maximum of 100; 100 was used."#,
+            "Note: call 2 symbol_context: not_found: Symbol 'ghost_fn_xyz' not found in index",
+        ]
+    );
+    let meta_notes: Vec<String> =
+        serde_json::from_value(code_execute_meta(&res)["notes"].clone()).expect("meta notes");
+    let shown: Vec<String> = lines
+        .iter()
+        .map(|line| line.trim_start_matches("Note: ").to_owned())
+        .collect();
+    assert_eq!(meta_notes, shown);
+}
+
+#[tokio::test]
+async fn all_calls_not_found_is_classed_not_found() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let (_dir, server) = build_server_fixture();
+    let res = server
+        .dispatch_tool_result_for_tests(
+            "code_execute",
+            json!({"code": "symbol_context(name='ghost_fn_xyz')"}),
+        )
+        .await
+        .expect("code_execute");
+    assert_ne!(res.is_error, Some(true), "{}", first_text_block(&res));
+    assert_eq!(outcome_class(&res), "not_found");
 }
 
 #[tokio::test]

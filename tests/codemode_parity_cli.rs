@@ -258,21 +258,109 @@ txt = search_text(query="QueryConfig")
     );
 
     // Secret-withholding parity: neither backend may disclose `.env` secret bytes.
-    assert_eq!(daemon_secret_outcome.status, ExecuteStatus::Error);
-    assert_eq!(local_secret_outcome.status, ExecuteStatus::Error);
-    let daemon_err = daemon_secret_outcome.error.unwrap();
-    let local_err = local_secret_outcome.error.unwrap();
-    assert!(
-        daemon_err.message.contains("policy_withheld")
-            && !daemon_err
-                .message
-                .contains("testfixturekey0123456789abcdef"),
-        "daemon leaked or missed policy refusal: {daemon_err:?}"
+    for outcome in [&daemon_secret_outcome, &local_secret_outcome] {
+        assert_eq!(outcome.status, ExecuteStatus::Ok, "{outcome:?}");
+        assert_eq!(
+            outcome.value.as_ref().unwrap()["error"],
+            "policy_withheld",
+            "{outcome:?}"
+        );
+        assert!(
+            outcome.notes.len() == 1
+                && outcome.notes[0].starts_with("call 1 file_content: policy_withheld: "),
+            "{outcome:?}"
+        );
+        let serialized = serde_json::to_string(outcome).unwrap();
+        assert!(
+            !serialized.contains("testfixturekey0123456789abcdef"),
+            "secret bytes leaked into the outcome"
+        );
+    }
+    assert_eq!(daemon_secret_outcome.value, local_secret_outcome.value);
+    assert_eq!(daemon_secret_outcome.notes, local_secret_outcome.notes);
+}
+
+const NOTE_SCRIPT: &str = "hits = search_symbols(query='compute_rank', limit=500)
+missing = symbol_context(name='ghost_fn_xyz')
+[h['name'] for h in hits]";
+
+#[test]
+fn daemon_and_local_lanes_return_identical_notes() {
+    let repo = build_fixture_repo();
+    let daemon_home = TempDir::new().expect("daemon home");
+    let control_state = ControlStateDir::new(daemon_home.path().to_path_buf());
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    let daemon_outcome = rt.block_on(async {
+        let loopback = std::net::Ipv4Addr::LOCALHOST.to_string();
+        let daemon = spawn_daemon_at(&loopback, &control_state)
+            .await
+            .expect("spawn isolated daemon");
+        let session = connect_existing_session_at(
+            repo.path(),
+            "notes-parity-test",
+            Some(std::process::id()),
+            &control_state,
+        )
+        .await
+        .expect("connect existing")
+        .expect("daemon should be found");
+        let handle = tokio::runtime::Handle::current();
+        let out = tokio::task::spawn_blocking(move || {
+            let backend = DaemonCodeBackend::new_ephemeral(handle, session, None);
+            let out = CodeModeRunner::default().execute(NOTE_SCRIPT, &backend);
+            backend.close_best_effort();
+            out
+        })
+        .await
+        .expect("join blocking");
+        let _ = daemon.shutdown_tx.send(());
+        out
+    });
+    let local_backend = LocalCodeBackend::open_read_only(repo.path()).expect("open local");
+    let local_outcome = CodeModeRunner::default().execute(NOTE_SCRIPT, &local_backend);
+
+    assert_eq!(local_outcome.status, ExecuteStatus::Ok, "{local_outcome:?}");
+    assert_eq!(
+        local_outcome.notes,
+        vec![
+            r#"call 1 search_symbols: "limit" = 500 is above its maximum of 100; 100 was used."#
+                .to_owned(),
+            "call 2 symbol_context: not_found: Symbol 'ghost_fn_xyz' not found in index".to_owned(),
+        ]
     );
-    assert!(
-        local_err.message.contains("policy_withheld")
-            && !local_err.message.contains("testfixturekey0123456789abcdef"),
-        "local leaked or missed policy refusal: {local_err:?}"
+    assert_eq!(daemon_outcome.value, local_outcome.value);
+    assert_eq!(daemon_outcome.notes, local_outcome.notes);
+}
+
+#[test]
+fn symforge_q_prints_notes_field() {
+    let repo = build_fixture_repo();
+    let isolated_home = TempDir::new().expect("isolated home");
+    let q_out = hidden_command(symforge_bin())
+        .args([
+            "q",
+            "search_symbols",
+            "-a",
+            "query=compute_rank",
+            "-a",
+            "limit=500",
+            "--root",
+            repo.path().to_str().unwrap(),
+        ])
+        .env("SYMFORGE_NO_DAEMON", "1")
+        .env("SYMFORGE_HOME", isolated_home.path())
+        .output()
+        .expect("run symforge q");
+    assert!(q_out.status.success(), "{q_out:?}");
+    let parsed: Value = serde_json::from_slice(&q_out.stdout).expect("valid json stdout");
+    assert_eq!(parsed["status"], "ok");
+    assert_eq!(
+        parsed["notes"],
+        json!([r#""limit" = 500 is above its maximum of 100; 100 was used."#])
     );
 }
 

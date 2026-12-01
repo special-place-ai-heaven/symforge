@@ -359,20 +359,21 @@ fn find_dependents_never_answers_an_unindexed_target_with_a_bare_empty_list() {
     let output = run(
         &repo,
         r#"
-try:
-    find_dependents(path="src/no_such_file.rs")
-    missing = "returned"
-except Exception as error:
-    missing = str(error)
+missing = find_dependents(path="src/no_such_file.rs")
 big = find_dependents(path="src/big.json")
 {"missing": missing, "big": big}
 "#,
     );
+    assert_eq!(output["value"]["missing"], json!([]), "{output}");
+    let notes = output["notes"]
+        .as_array()
+        .expect("notes for the missing target");
+    assert_eq!(notes.len(), 1, "{output}");
     assert!(
-        output["value"]["missing"]
+        notes[0]
             .as_str()
             .unwrap()
-            .contains("not_found"),
+            .starts_with("call 1 find_dependents: not_found: "),
         "{output}"
     );
     assert_eq!(output["value"]["big"], json!([]));

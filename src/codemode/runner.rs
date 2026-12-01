@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use super::backend::CodeReadBackend;
 use super::catalog::CodeReadOp;
-use super::lean::render_lean_with_stdout;
+use super::lean::{render_lean, render_lean_with_stdout};
 use super::value::{drop_json_iteratively, json_to_monty, kwargs_to_json_object, monty_to_json};
 use super::{CodeModeLimits, ExecuteErrorInfo, ExecuteOutcome, ExecuteRequest, ExecuteStatus};
 
@@ -61,16 +61,281 @@ impl CodeModeRunner {
 
 /// Executes one Python snippet inside a fresh, zero-egress `MontyRepl`.
 pub fn execute_script(request: &ExecuteRequest, backend: &dyn CodeReadBackend) -> ExecuteOutcome {
+    let limits = request.limits.clamped();
     let mut notices = Vec::new();
-    let mut outcome = execute_script_inner(request, backend, &mut notices);
+    let mut trail = Trail::new(limits.ready_wait);
+    let mut outcome = execute_script_inner(request, backend, &mut notices, &mut trail);
     outcome.notices = notices;
+    trail.finish(&mut outcome, &limits);
     outcome
+}
+
+const MAX_NOTE_LINES: usize = 10;
+const MAX_NOTE_CHARS: usize = 240;
+const READY_POLL: Duration = Duration::from_millis(200);
+const INDEX_LOADING: &str = "index_loading";
+const DAEMON_TRANSPORT: &str = "daemon_transport";
+
+struct CallNote {
+    call: usize,
+    op: CodeReadOp,
+    more: usize,
+    text: String,
+}
+
+struct Trail {
+    notes: Vec<CallNote>,
+    kept: Vec<(String, Value)>,
+    kept_bytes: usize,
+    skipped: Vec<CodeReadOp>,
+    failed_calls: usize,
+    first_failure_kind: Option<String>,
+    ready_wait: Duration,
+    ready_left: Duration,
+}
+
+impl Trail {
+    fn new(ready_wait: Duration) -> Self {
+        Self {
+            notes: Vec::new(),
+            kept: Vec::new(),
+            kept_bytes: 0,
+            skipped: Vec::new(),
+            failed_calls: 0,
+            first_failure_kind: None,
+            ready_wait,
+            ready_left: ready_wait,
+        }
+    }
+
+    fn note(&mut self, call: usize, op: CodeReadOp, text: String) {
+        if let Some(seen) = self.notes.iter_mut().find(|note| note.text == text) {
+            seen.more += 1;
+        } else {
+            self.notes.push(CallNote {
+                call,
+                op,
+                more: 0,
+                text,
+            });
+        }
+    }
+
+    fn keep(&mut self, call: usize, op: CodeReadOp, value: &Value, budget: usize) {
+        let left = budget.saturating_sub(self.kept_bytes);
+        let mut counter = ByteBudget { left };
+        let kept = if serde_json::to_writer(&mut counter, value).is_ok() {
+            self.kept_bytes += left - counter.left;
+            value.clone()
+        } else {
+            Value::String(match value {
+                Value::Array(rows) => format!("{} rows (not kept)", rows.len()),
+                _ => "value not kept: over the size budget".to_owned(),
+            })
+        };
+        self.kept
+            .push((format!("call {call} {}", op.as_str()), kept));
+    }
+
+    fn fail(
+        &mut self,
+        call: usize,
+        op: CodeReadOp,
+        kind: &str,
+        message: &str,
+        budget: usize,
+    ) -> Value {
+        self.failed_calls += 1;
+        self.first_failure_kind
+            .get_or_insert_with(|| kind.to_owned());
+        let text = match kind {
+            INDEX_LOADING if self.ready_wait.is_zero() => {
+                "index still loading; run the script again shortly (status shows progress)."
+                    .to_owned()
+            }
+            INDEX_LOADING => format!(
+                "index still loading after a {} wait; run the script again shortly (status shows progress).",
+                describe_wait(self.ready_wait)
+            ),
+            "index_degraded" => format!("{kind}: {message}; status shows details."),
+            _ => format!("{kind}: {message}"),
+        };
+        self.note(call, op, text);
+        let value = failure_value(op, kind, message);
+        self.keep(call, op, &value, budget);
+        value
+    }
+
+    fn finish(self, outcome: &mut ExecuteOutcome, limits: &CodeModeLimits) {
+        let mut lines: Vec<String> = self
+            .notes
+            .iter()
+            .take(MAX_NOTE_LINES)
+            .map(|note| {
+                let more = match note.more {
+                    0 => String::new(),
+                    1 => " (+1 more call)".to_owned(),
+                    n => format!(" (+{n} more calls)"),
+                };
+                format!(
+                    "call {} {}{more}: {}",
+                    note.call,
+                    note.op.as_str(),
+                    note.text
+                )
+            })
+            .collect();
+        if self.notes.len() > MAX_NOTE_LINES {
+            lines.push(format!("+{} more notes", self.notes.len() - MAX_NOTE_LINES));
+        }
+        if !self.skipped.is_empty() {
+            lines.push(skipped_calls_note(limits.max_host_calls, &self.skipped));
+        }
+        outcome.notes = lines.into_iter().map(cap_note).collect();
+        outcome.failed_calls = self.failed_calls;
+        outcome.first_failure_kind = self.first_failure_kind;
+        if outcome.status == ExecuteStatus::Error {
+            if limits.lean_output {
+                outcome.lean_text = Some(stopped_lean_text(outcome, &self.kept));
+            }
+            if !self.kept.is_empty() {
+                outcome.partial = Some(Value::Object(self.kept.into_iter().collect()));
+            }
+        } else {
+            for (_, value) in self.kept {
+                drop_json_iteratively(value);
+            }
+            if let Some(text) = outcome.lean_text.as_mut() {
+                push_note_lines(text, &outcome.notes);
+            }
+        }
+    }
+}
+
+struct ByteBudget {
+    left: usize,
+}
+
+impl Write for ByteBudget {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.left {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        self.left -= buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn describe_wait(wait: Duration) -> String {
+    if wait.subsec_millis() == 0 {
+        format!("{} s", wait.as_secs())
+    } else {
+        format!("{} ms", wait.as_millis())
+    }
+}
+
+fn failure_value(op: CodeReadOp, kind: &str, message: &str) -> Value {
+    if op.descriptor().return_type.starts_with("list[") {
+        json!([])
+    } else {
+        json!({"error": kind, "message": message})
+    }
+}
+
+fn value_result(value: &Value) -> ExtFunctionResult {
+    match json_to_monty(value) {
+        Ok(obj) => ExtFunctionResult::Return(obj),
+        Err(err) => ExtFunctionResult::Error(err.into_monty_exception(None)),
+    }
+}
+
+fn skipped_calls_note(max_host_calls: usize, skipped: &[CodeReadOp]) -> String {
+    let first = max_host_calls + 1;
+    let last = max_host_calls + skipped.len();
+    let range = if first == last {
+        format!("call {first}")
+    } else {
+        format!("calls {first}-{last}")
+    };
+    let mut counts: Vec<(CodeReadOp, usize)> = Vec::new();
+    for op in skipped {
+        match counts.iter_mut().find(|(seen, _)| seen == op) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((*op, 1)),
+        }
+    }
+    let ops = counts
+        .iter()
+        .map(|(op, count)| format!("{} x{count}", op.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "max_host_calls={max_host_calls} reached: {range} ({ops}) did not run and returned empty values; split the work across scripts."
+    )
+}
+
+fn cap_note(line: String) -> String {
+    match line.char_indices().nth(MAX_NOTE_CHARS) {
+        Some((cut, _)) => format!("{}...", &line[..cut]),
+        None => line,
+    }
+}
+
+fn push_note_lines(text: &mut String, notes: &[String]) {
+    if notes.is_empty() {
+        return;
+    }
+    text.push('\n');
+    for note in notes {
+        text.push_str("\nNote: ");
+        text.push_str(note);
+    }
+}
+
+fn stopped_lean_text(outcome: &ExecuteOutcome, kept: &[(String, Value)]) -> String {
+    let mut text = String::from("Script stopped");
+    if let Some(error) = &outcome.error {
+        let headline = format!("{}: {}", error.exception_type, error.message);
+        text.push_str(": ");
+        text.push_str(&headline);
+        if let Some(traceback) = &error.traceback {
+            let traceback = traceback.trim_end();
+            let traceback = traceback
+                .strip_suffix(headline.as_str())
+                .unwrap_or(traceback)
+                .trim_end();
+            if !traceback.is_empty() {
+                text.push('\n');
+                text.push_str(traceback);
+            }
+        }
+    }
+    if !kept.is_empty() {
+        text.push_str("\nCompleted calls (the script value was not built):");
+        for (label, value) in kept {
+            text.push('\n');
+            text.push_str(label);
+            text.push_str(":\n");
+            text.push_str(&render_lean(value));
+        }
+    }
+    if !outcome.stdout.is_empty() {
+        text.push_str("\nstdout:\n");
+        text.push_str(&outcome.stdout);
+    }
+    push_note_lines(&mut text, &outcome.notes);
+    text
 }
 
 fn execute_script_inner(
     request: &ExecuteRequest,
     backend: &dyn CodeReadBackend,
     notices: &mut Vec<super::CodeReadNotice>,
+    trail: &mut Trail,
 ) -> ExecuteOutcome {
     let started = Instant::now();
     let limits = request.limits.clamped();
@@ -253,34 +518,6 @@ fn execute_script_inner(
                     }
                     continue;
                 }
-                if host_calls >= limits.max_host_calls {
-                    let exc = MontyException::new(
-                        ExcType::RuntimeError,
-                        Some(format!(
-                            "host call limit exceeded: max_host_calls={} reached before calling '{}'",
-                            limits.max_host_calls, call.function_name
-                        )),
-                    );
-                    match call.abort(
-                        exc,
-                        PrintWriter::CollectString(&mut stdout_buf, Some(max_print_bytes)),
-                    ) {
-                        Ok(next) => progress = next,
-                        Err(err) => {
-                            return build_error_outcome(
-                                err,
-                                stdout_buf,
-                                host_calls,
-                                started.elapsed().as_millis() as u64,
-                                &limits,
-                                request.spill_dir.as_deref(),
-                                &notices[..],
-                            );
-                        }
-                    }
-                    continue;
-                }
-
                 let Some(op) = CodeReadOp::from_name(&call.function_name) else {
                     let result = ExtFunctionResult::NotFound(call.function_name.clone());
                     progress = match call.resume(
@@ -303,6 +540,36 @@ fn execute_script_inner(
                     continue;
                 };
 
+                if host_calls >= limits.max_host_calls {
+                    trail.skipped.push(op);
+                    let skipped = failure_value(
+                        op,
+                        "host_call_limit",
+                        &format!(
+                            "max_host_calls={} reached; this call did not run",
+                            limits.max_host_calls
+                        ),
+                    );
+                    progress = match call.resume(
+                        value_result(&skipped),
+                        PrintWriter::CollectString(&mut stdout_buf, Some(max_print_bytes)),
+                    ) {
+                        Ok(next) => next,
+                        Err(err) => {
+                            return build_error_outcome(
+                                err,
+                                stdout_buf,
+                                host_calls,
+                                started.elapsed().as_millis() as u64,
+                                &limits,
+                                request.spill_dir.as_deref(),
+                                &notices[..],
+                            );
+                        }
+                    };
+                    continue;
+                }
+
                 let sig_hint = op.signature_one_liner();
                 let ext_result = match kwargs_to_json_object(op.as_str(), &call.args) {
                     Err(arg_err) => {
@@ -310,12 +577,30 @@ fn execute_script_inner(
                     }
                     Ok(kwargs) => {
                         host_calls += 1;
+                        let call_no = host_calls;
                         let already_listed: std::collections::BTreeSet<String> = notices
                             .iter()
                             .flat_map(|notice| &notice.completeness.withheld_listed)
                             .map(|entry| entry.path.clone())
                             .collect();
-                        match backend.execute_op_with_completeness(op, kwargs, &already_listed) {
+                        let mut attempt = backend.execute_op_with_completeness(
+                            op,
+                            kwargs.clone(),
+                            &already_listed,
+                        );
+                        while matches!(&attempt, Err(err) if err.kind == INDEX_LOADING)
+                            && !trail.ready_left.is_zero()
+                        {
+                            let pause = trail.ready_left.min(READY_POLL);
+                            std::thread::sleep(pause);
+                            trail.ready_left -= pause;
+                            attempt = backend.execute_op_with_completeness(
+                                op,
+                                kwargs.clone(),
+                                &already_listed,
+                            );
+                        }
+                        match attempt {
                             Ok(mut result) => {
                                 result.withheld.retain(|meta| {
                                     !notices.iter().any(|notice| notice.withheld.contains(meta))
@@ -326,21 +611,41 @@ fn execute_script_inner(
                                     .retain(|entry| !already_listed.contains(&entry.path));
                                 if !result.completeness.is_empty() || !result.withheld.is_empty() {
                                     notices.push(super::CodeReadNotice {
-                                        call: host_calls,
+                                        call: call_no,
                                         op,
                                         completeness: result.completeness,
                                         withheld: result.withheld,
                                     });
                                 }
+                                for note in result.notes {
+                                    trail.note(call_no, op, note);
+                                }
                                 let val = result.value;
                                 let converted = json_to_monty(&val);
-                                drop_json_iteratively(val);
                                 match converted {
-                                    Ok(obj) => ExtFunctionResult::Return(obj),
+                                    Ok(obj) => {
+                                        trail.keep(call_no, op, &val, limits.max_output_chars);
+                                        drop_json_iteratively(val);
+                                        ExtFunctionResult::Return(obj)
+                                    }
                                     Err(val_err) => {
-                                        ExtFunctionResult::Error(val_err.into_monty_exception(None))
+                                        drop_json_iteratively(val);
+                                        let failed = trail.fail(
+                                            call_no,
+                                            op,
+                                            "output_conversion_error",
+                                            &val_err.to_string(),
+                                            limits.max_output_chars,
+                                        );
+                                        value_result(&failed)
                                     }
                                 }
+                            }
+                            Err(backend_err) if backend_err.kind == DAEMON_TRANSPORT => {
+                                ExtFunctionResult::Error(MontyException::new(
+                                    ExcType::RuntimeError,
+                                    Some(backend_err.to_string()),
+                                ))
                             }
                             Err(mut backend_err) => {
                                 backend_err.withheld.retain(|meta| {
@@ -348,16 +653,20 @@ fn execute_script_inner(
                                 });
                                 if !backend_err.withheld.is_empty() {
                                     notices.push(super::CodeReadNotice {
-                                        call: host_calls,
+                                        call: call_no,
                                         op,
                                         completeness: super::CodeReadCompleteness::default(),
                                         withheld: std::mem::take(&mut backend_err.withheld),
                                     });
                                 }
-                                ExtFunctionResult::Error(MontyException::new(
-                                    ExcType::RuntimeError,
-                                    Some(backend_err.to_string()),
-                                ))
+                                let failed = trail.fail(
+                                    call_no,
+                                    op,
+                                    &backend_err.kind,
+                                    &backend_err.message,
+                                    limits.max_output_chars,
+                                );
+                                value_result(&failed)
                             }
                         }
                     }
@@ -637,6 +946,10 @@ fn finalize_error_with_stdout(
         total_bytes,
         spill_path,
         error: Some(error_info),
+        notes: Vec::new(),
+        partial: None,
+        failed_calls: 0,
+        first_failure_kind: None,
         lean_text: None,
     }
 }
@@ -678,6 +991,10 @@ fn finalize_ok_outcome(
             spill_path: None,
             total_bytes: None,
             error: None,
+            notes: Vec::new(),
+            partial: None,
+            failed_calls: 0,
+            first_failure_kind: None,
             lean_text,
         };
     }
@@ -739,6 +1056,10 @@ fn finalize_ok_outcome(
         spill_path,
         total_bytes: Some(total_bytes),
         error: None,
+        notes: Vec::new(),
+        partial: None,
+        failed_calls: 0,
+        first_failure_kind: None,
         lean_text: None,
     }
 }

@@ -43,6 +43,10 @@ pub const MAX_HOST_CALLS_CEILING: usize = 256;
 pub const DEFAULT_MAX_OUTPUT_CHARS: usize = 32_000;
 /// Hard ceiling on inline UTF-8 characters (256 Ki chars).
 pub const MAX_OUTPUT_CHARS_CEILING: usize = 256 * 1024;
+/// Default time one execution may spend waiting for a loading index.
+pub const DEFAULT_READY_WAIT: Duration = Duration::from_secs(5);
+/// Hard ceiling on the per-execution index readiness wait.
+pub const READY_WAIT_CEILING: Duration = Duration::from_secs(10);
 
 /// Resource limits enforced on a single stateless `CodeModeRunner` invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +60,8 @@ pub struct CodeModeLimits {
     /// True for CLI and local stdio MCP; false on shared/HTTP MCP transports.
     pub allow_spill_files: bool,
     pub lean_output: bool,
+    /// Total time one execution may spend retrying calls while the index loads.
+    pub ready_wait: Duration,
 }
 
 impl Default for CodeModeLimits {
@@ -68,6 +74,7 @@ impl Default for CodeModeLimits {
             max_output_chars: DEFAULT_MAX_OUTPUT_CHARS,
             allow_spill_files: true,
             lean_output: false,
+            ready_wait: DEFAULT_READY_WAIT,
         }
     }
 }
@@ -90,6 +97,7 @@ impl CodeModeLimits {
             max_output_chars: self.max_output_chars.clamp(256, MAX_OUTPUT_CHARS_CEILING),
             allow_spill_files: self.allow_spill_files,
             lean_output: self.lean_output,
+            ready_wait: self.ready_wait.min(READY_WAIT_CEILING),
         }
     }
 }
@@ -163,6 +171,14 @@ pub struct ExecuteOutcome {
     pub total_bytes: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ExecuteErrorInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial: Option<serde_json::Value>,
+    #[serde(skip)]
+    pub failed_calls: usize,
+    #[serde(skip)]
+    pub first_failure_kind: Option<String>,
     #[serde(skip)]
     pub lean_text: Option<String>,
 }

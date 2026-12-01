@@ -400,6 +400,9 @@ pub fn run_query_cli(args: QueryCliArgs) -> anyhow::Result<MainExit> {
                 "value": result.value,
                 "duration_ms": duration_ms,
             });
+            if !result.notes.is_empty() {
+                payload["notes"] = json!(result.notes);
+            }
             if !result.completeness.is_empty() || !result.withheld.is_empty() {
                 payload["notices"] = json!([crate::codemode::CodeReadNotice {
                     call: 1,

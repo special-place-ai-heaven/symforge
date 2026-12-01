@@ -242,31 +242,226 @@ fn deep_recursion_is_capped_without_stack_overflow() {
 }
 
 #[test]
-fn host_call_budget_aborts_runaway_tool_loops() {
+fn calls_past_max_host_calls_return_empty_values_with_one_note() {
     let calls = AtomicUsize::new(0);
     let counting_backend = |_op: CodeReadOp, _kw: Map<String, Value>| {
         calls.fetch_add(1, Ordering::Relaxed);
-        Ok(json!([]))
+        Ok(json!([{"name": "x"}]))
     };
     let limits = CodeModeLimits {
         max_host_calls: 5,
         ..CodeModeLimits::default()
     };
     let runner = CodeModeRunner::new(limits);
-    // Even if script wraps in try/except, `call.abort` raises an uncatchable exception!
     let code = r#"
+got = []
 for i in range(50):
-    try:
-        search_symbols(query="x")
-    except Exception:
-        pass
+    got.append(len(search_symbols(query="x")))
+{"total": len(got), "nonempty": len([g for g in got if g])}
 "#;
     let out = runner.execute(code, &counting_backend);
-    assert_eq!(out.status, ExecuteStatus::Error);
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
     assert_eq!(out.calls, 5);
     assert_eq!(calls.load(Ordering::Relaxed), 5);
-    let err = out.error.expect("call limit error");
-    assert_eq!(err.kind, "host_call_limit");
+    assert_eq!(out.value, Some(json!({"total": 50, "nonempty": 5})));
+    assert_eq!(
+        out.notes,
+        vec![
+            "max_host_calls=5 reached: calls 6-50 (search_symbols x45) did not run and returned empty values; split the work across scripts."
+                .to_owned()
+        ]
+    );
+}
+
+fn ghost_backend(op: CodeReadOp, kwargs: Map<String, Value>) -> Result<Value, CodeBackendError> {
+    match op {
+        CodeReadOp::SymbolContext => Err(CodeBackendError::refusal(
+            "not_found",
+            "no symbol named ghost",
+        )),
+        CodeReadOp::FindDependents => {
+            Err(CodeBackendError::refusal("not_found", "no file nope.rs"))
+        }
+        _ => mock_backend(op, kwargs),
+    }
+}
+
+#[test]
+fn failed_call_returns_a_value_and_the_script_finishes() {
+    let runner = CodeModeRunner::default();
+    let out = runner.execute(
+        r#"
+a = search_symbols(query="x")
+b = symbol_context(name="ghost")
+c = find_references(name="x")
+{"a": len(a), "b": b, "c": len(c)}
+"#,
+        &ghost_backend,
+    );
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+    assert_eq!(out.calls, 3);
+    assert_eq!(
+        out.value,
+        Some(json!({
+            "a": 1,
+            "b": {"error": "not_found", "message": "no symbol named ghost"},
+            "c": 2
+        }))
+    );
+    assert_eq!(
+        out.notes,
+        vec!["call 2 symbol_context: not_found: no symbol named ghost".to_owned()]
+    );
+
+    let out = runner.execute(
+        "deps = find_dependents(path='nope.rs')
+{'deps': deps, 'n': len(deps)}",
+        &ghost_backend,
+    );
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+    assert_eq!(out.value, Some(json!({"deps": [], "n": 0})));
+    assert_eq!(
+        out.notes,
+        vec!["call 1 find_dependents: not_found: no file nope.rs".to_owned()]
+    );
+}
+
+#[test]
+fn daemon_transport_error_still_stops_the_script() {
+    let backend = |_op: CodeReadOp, _kw: Map<String, Value>| -> Result<Value, CodeBackendError> {
+        Err(CodeBackendError::refusal(
+            "daemon_transport",
+            "connection refused",
+        ))
+    };
+    let out = CodeModeRunner::default().execute(
+        "search_symbols(query='x')
+'after'",
+        &backend,
+    );
+    assert_eq!(out.status, ExecuteStatus::Error, "{out:?}");
+    let err = out.error.expect("transport error");
+    assert!(err.message.contains("daemon_transport:"), "{err:?}");
+}
+
+#[test]
+fn a_script_error_keeps_the_results_of_completed_calls() {
+    let runner = CodeModeRunner::new(CodeModeLimits {
+        lean_output: true,
+        ..CodeModeLimits::default()
+    });
+    let out = runner.execute(
+        "s = search_symbols(query='x')
+r = find_references(name='x')
+1/0",
+        &mock_backend,
+    );
+    assert_eq!(out.status, ExecuteStatus::Error, "{out:?}");
+    let partial = out.partial.as_ref().expect("partial results");
+    assert_eq!(
+        partial["call 1 search_symbols"],
+        mock_backend(
+            CodeReadOp::SearchSymbols,
+            json_kwargs(json!({"query": "x"}))
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        partial["call 2 find_references"],
+        mock_backend(CodeReadOp::FindReferences, Map::new()).unwrap()
+    );
+    let lean = out.lean_text.as_deref().expect("lean error text");
+    assert!(
+        lean.starts_with("Script stopped: ZeroDivisionError"),
+        "{lean}"
+    );
+    assert!(
+        lean.contains(
+            "Completed calls (the script value was not built):
+call 1 search_symbols:"
+        ),
+        "{lean}"
+    );
+}
+
+fn json_kwargs(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
+}
+
+#[test]
+fn index_loading_is_waited_out_within_one_execution_budget() {
+    let attempts = AtomicUsize::new(0);
+    let backend = |op: CodeReadOp, kw: Map<String, Value>| {
+        if attempts.fetch_add(1, Ordering::Relaxed) < 2 {
+            return Err(CodeBackendError::refusal(
+                "index_loading",
+                "index is still loading; retry shortly",
+            ));
+        }
+        mock_backend(op, kw)
+    };
+    let runner = CodeModeRunner::new(CodeModeLimits {
+        ready_wait: Duration::from_secs(2),
+        ..CodeModeLimits::default()
+    });
+    let out = runner.execute("len(search_symbols(query='x'))", &backend);
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+    assert_eq!(out.value, Some(json!(1)));
+    assert!(out.notes.is_empty(), "{:?}", out.notes);
+    assert_eq!(attempts.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn index_loading_past_the_wait_gives_values_and_one_note() {
+    let backend = |_op: CodeReadOp, _kw: Map<String, Value>| -> Result<Value, CodeBackendError> {
+        Err(CodeBackendError::refusal(
+            "index_loading",
+            "index is still loading; retry shortly",
+        ))
+    };
+    let runner = CodeModeRunner::new(CodeModeLimits {
+        ready_wait: Duration::from_millis(50),
+        ..CodeModeLimits::default()
+    });
+    let started = Instant::now();
+    let out = runner.execute(
+        "a = search_symbols(query='x')
+b = symbol_context(name='x')
+c = search_symbols(query='y')
+[a, b, c]",
+        &backend,
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+    assert_eq!(
+        out.notes,
+        vec![
+            "call 1 search_symbols (+2 more calls): index still loading after a 50 ms wait; run the script again shortly (status shows progress)."
+                .to_owned()
+        ]
+    );
+    assert_eq!(out.failed_calls, 3);
+    assert_eq!(out.first_failure_kind.as_deref(), Some("index_loading"));
+}
+
+#[test]
+fn the_same_note_repeats_once_with_a_call_count() {
+    let out = CodeModeRunner::default().execute(
+        "[symbol_context(name='ghost') for i in range(5)]",
+        &ghost_backend,
+    );
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+    assert_eq!(
+        out.notes,
+        vec!["call 1 symbol_context (+4 more calls): not_found: no symbol named ghost".to_owned()]
+    );
 }
 
 #[test]
@@ -312,6 +507,7 @@ impl symforge::codemode::CodeReadBackend for CappedBackend {
         Ok(symforge::codemode::CodeReadResult {
             value: mock_backend(op, kwargs)?,
             withheld: Vec::new(),
+            notes: Vec::new(),
             completeness: symforge::codemode::CodeReadCompleteness {
                 omitted_rows: 7,
                 ..Default::default()
@@ -607,14 +803,14 @@ fn local_backend_rejects_unknown_kwargs_and_invalid_enum_or_range_values() {
         let out = runner.execute(snippet, &backend);
         assert_eq!(
             out.status,
-            ExecuteStatus::Error,
-            "case `{label}` must be rejected, got {out:?}"
+            ExecuteStatus::Ok,
+            "case `{label}` must return a value, got {out:?}"
         );
-        let err = out.error.expect("error info");
+        assert_eq!(out.failed_calls, 1, "case `{label}`: {out:?}");
+        let note = out.notes.join("\n");
         assert!(
-            err.message.contains("invalid_request") && err.message.contains(expected_substr),
-            "case `{label}` expected `{expected_substr}` in `{}`",
-            err.message
+            note.contains("invalid_request: ") && note.contains(expected_substr),
+            "case `{label}` expected `{expected_substr}` in `{note}`"
         );
     }
 
@@ -622,11 +818,13 @@ fn local_backend_rejects_unknown_kwargs_and_invalid_enum_or_range_values() {
         r#"find_references(name="sample_target", file="src/lib.rs")"#,
         &backend,
     );
-    let message = out.error.expect("error info").message;
-    let signature = CodeReadOp::FindReferences.signature_one_liner();
+    assert_eq!(out.value, Some(json!([])));
     assert!(
-        message.contains(&signature),
-        "unknown-keyword refusal must end with the signature `{signature}`, got `{message}`"
+        out.notes.len() == 1
+            && out.notes[0].starts_with("call 1 find_references: invalid_request: ")
+            && out.notes[0].contains("\"file\""),
+        "unknown keyword must be reported in one note, got {:?}",
+        out.notes
     );
 }
 
@@ -702,4 +900,27 @@ fn local_backend_returns_numbered_source_windows_around_reference_and_text_hits(
             assert_eq!(&Value::Object(stripped), plain_row, "{two}");
         }
     }
+}
+
+#[test]
+fn notes_stop_at_ten_lines_and_each_line_is_capped() {
+    let backend = |_op: CodeReadOp, kw: Map<String, Value>| -> Result<Value, CodeBackendError> {
+        let name = kw.get("name").and_then(Value::as_str).unwrap_or("");
+        Err(CodeBackendError::refusal(
+            "not_found",
+            format!("{name} {}", "x".repeat(400)),
+        ))
+    };
+    let out = CodeModeRunner::default().execute(
+        "[symbol_context(name='s' + str(i)) for i in range(12)]",
+        &backend,
+    );
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+    assert_eq!(out.notes.len(), 11, "{:?}", out.notes);
+    assert_eq!(out.notes[10], "+2 more notes");
+    assert!(
+        out.notes[..10]
+            .iter()
+            .all(|note| note.chars().count() == 243 && note.ends_with("..."))
+    );
 }

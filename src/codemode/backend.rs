@@ -118,6 +118,7 @@ pub struct CodeReadResult {
     pub value: Value,
     pub completeness: CodeReadCompleteness,
     pub withheld: Vec<WithheldMeta>,
+    pub notes: Vec<String>,
 }
 
 /// Wire reply returned by `POST /v1/sessions/{session_id}/code-query`.
@@ -130,6 +131,8 @@ pub enum DaemonCodeQueryResponse {
         completeness: CodeReadCompleteness,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         withheld: Vec<WithheldMeta>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        notes: Vec<String>,
     },
     Error {
         error: CodeBackendError,
@@ -154,6 +157,7 @@ pub trait CodeReadBackend: Send + Sync {
             value,
             completeness: CodeReadCompleteness::default(),
             withheld: Vec::new(),
+            notes: Vec::new(),
         })
     }
 }
@@ -204,7 +208,9 @@ impl LocalCodeBackend {
         }
         let source_set = self.index.published_source_set();
         let generation = source_set.current_generation();
-        *slot = Some((Arc::clone(&generation), Arc::clone(&source_set)));
+        if generation.live.index_state() == IndexState::Ready {
+            *slot = Some((Arc::clone(&generation), Arc::clone(&source_set)));
+        }
         (generation, source_set)
     }
     /// Loads a repository root in-process without spawning a daemon:
@@ -356,6 +362,7 @@ pub fn execute_op_on_generation(
 ) -> Result<CodeReadResult, CodeBackendError> {
     let mut completeness = CodeReadCompleteness::default();
     let mut withheld = Vec::new();
+    let mut notes = Vec::new();
     let value = execute_value_on_generation(
         op,
         kwargs,
@@ -367,6 +374,7 @@ pub fn execute_op_on_generation(
         on_commitment_read,
         &mut completeness,
         &mut withheld,
+        &mut notes,
     )
     .map_err(|mut error| {
         for meta in std::mem::take(&mut withheld) {
@@ -380,6 +388,7 @@ pub fn execute_op_on_generation(
         value,
         completeness,
         withheld,
+        notes,
     })
 }
 
@@ -395,6 +404,7 @@ fn execute_value_on_generation(
     on_commitment_read: &dyn Fn(&str),
     completeness: &mut CodeReadCompleteness,
     withheld: &mut Vec<WithheldMeta>,
+    notes: &mut Vec<String>,
 ) -> Result<Value, CodeBackendError> {
     // Strip optional caller `project` if present after routing.
     kwargs.remove("project");
@@ -410,7 +420,9 @@ fn execute_value_on_generation(
         IndexState::Empty => {
             return Err(CodeBackendError::refusal(
                 "index_empty",
-                "index is empty; index the repository first",
+                crate::protocol::format::empty_index_recovery_hint(
+                    crate::protocol::surface_probe::SurfaceProfile::Code,
+                ),
             ));
         }
         IndexState::CircuitBreakerTripped { summary } => {
@@ -421,7 +433,7 @@ fn execute_value_on_generation(
         }
     }
 
-    validate_op_contract(op, &mut kwargs)?;
+    notes.extend(validate_op_contract(op, &mut kwargs)?);
 
     match op {
         CodeReadOp::SearchSymbols => {
@@ -2246,13 +2258,13 @@ fn push_symbol_group(
 fn validate_op_contract(
     op: CodeReadOp,
     kwargs: &mut Map<String, Value>,
-) -> Result<(), CodeBackendError> {
+) -> Result<Vec<String>, CodeBackendError> {
     let tool = protocol_tool_name(op);
-    if let Err(refusal) =
-        crate::index_lifecycle::guidance::argument_values::check_values(tool, kwargs)
-    {
-        return Err(CodeBackendError::invalid_args(refusal.text));
-    }
+    let notes = crate::index_lifecycle::guidance::argument_values::check_values(tool, kwargs)
+        .map_err(|refusal| CodeBackendError::invalid_args(refusal.text))?
+        .iter()
+        .map(|note| note.plain_sentence())
+        .collect();
     if matches!(op, CodeReadOp::FindReferences | CodeReadOp::SearchText)
         && let Some(refusal) = crate::index_lifecycle::guidance::argument_values::range_refusal(
             tool,
@@ -2267,7 +2279,7 @@ fn validate_op_contract(
     if let Err(refusal) = crate::protocol::tool_contract::apply_conditions(tool, kwargs) {
         return Err(CodeBackendError::invalid_args(refusal));
     }
-    Ok(())
+    Ok(notes)
 }
 
 const MAX_HIT_CONTEXT_LINES: u32 = 20;

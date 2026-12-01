@@ -369,8 +369,12 @@ pub(crate) struct CapNote {
 
 impl CapNote {
     fn sentence(&self) -> String {
+        format!("Note: {}", self.plain_sentence())
+    }
+
+    pub(crate) fn plain_sentence(&self) -> String {
         format!(
-            "Note: \"{}\" = {} is above its maximum of {}; {} was used.",
+            "\"{}\" = {} is above its maximum of {}; {} was used.",
             self.path,
             capped_key(&self.requested.to_string()),
             self.max,

@@ -334,6 +334,13 @@ fn render_execute_call_result(
     mut outcome: crate::codemode::ExecuteOutcome,
 ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
     let class = match outcome.status {
+        ExecuteStatus::Ok if outcome.calls > 0 && outcome.failed_calls >= outcome.calls => {
+            if outcome.first_failure_kind.as_deref() == Some("not_found") {
+                OutcomeClass::NotFound
+            } else {
+                OutcomeClass::EmptyResult
+            }
+        }
         ExecuteStatus::Ok => OutcomeClass::Found,
         ExecuteStatus::Error => {
             let msg = outcome
@@ -345,11 +352,6 @@ fn render_execute_call_result(
                 OutcomeClass::NotFound
             } else if msg.contains("ambiguous_symbol:") {
                 OutcomeClass::Ambiguous
-            } else if msg.contains("index_loading:")
-                || msg.contains("index_empty:")
-                || msg.contains("index_degraded:")
-            {
-                OutcomeClass::InternalFailure
             } else {
                 OutcomeClass::InvalidRequest
             }
@@ -376,15 +378,68 @@ fn render_execute_call_result(
     };
     let mut result = ResultStatus::new(class).into_call_tool_result(text);
     if let Some(meta) = result.meta.as_mut() {
-        meta.0.insert(
-            CODE_EXECUTE_META_KEY.to_string(),
-            serde_json::json!({
-                "calls": outcome.calls,
-                "duration_ms": outcome.duration_ms,
-                "output_bytes": outcome.output_bytes,
-                "notices": outcome.notices,
-            }),
-        );
+        let mut counters = serde_json::json!({
+            "calls": outcome.calls,
+            "duration_ms": outcome.duration_ms,
+            "output_bytes": outcome.output_bytes,
+            "notices": outcome.notices,
+        });
+        if !outcome.notes.is_empty() {
+            counters["notes"] = serde_json::json!(outcome.notes);
+        }
+        meta.0.insert(CODE_EXECUTE_META_KEY.to_string(), counters);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outcome_with_failures(
+        calls: usize,
+        failed: usize,
+        kind: &str,
+    ) -> crate::codemode::ExecuteOutcome {
+        crate::codemode::ExecuteOutcome {
+            status: ExecuteStatus::Ok,
+            value: Some(serde_json::json!([])),
+            stdout: String::new(),
+            calls,
+            notices: Vec::new(),
+            duration_ms: 0,
+            output_bytes: 2,
+            truncated: None,
+            spill_path: None,
+            total_bytes: None,
+            error: None,
+            notes: vec![format!("call 1 search_symbols: {kind}: x")],
+            partial: None,
+            failed_calls: failed,
+            first_failure_kind: Some(kind.to_owned()),
+            lean_text: Some("[]".to_owned()),
+        }
+    }
+
+    fn class_of(result: &rmcp::model::CallToolResult) -> serde_json::Value {
+        result.meta.as_ref().unwrap().0[super::super::result_status::RESULT_STATUS_META_KEY]
+            ["outcome_class"]
+            .clone()
+    }
+
+    #[test]
+    fn index_not_ready_is_not_an_internal_failure() {
+        let result =
+            render_execute_call_result(outcome_with_failures(2, 2, "index_loading")).unwrap();
+        assert_eq!(class_of(&result), "empty_result");
+        assert_ne!(result.is_error, Some(true));
+    }
+
+    #[test]
+    fn a_partly_failed_script_is_found_and_an_all_not_found_one_is_not_found() {
+        let result = render_execute_call_result(outcome_with_failures(2, 1, "not_found")).unwrap();
+        assert_eq!(class_of(&result), "found");
+        let result = render_execute_call_result(outcome_with_failures(2, 2, "not_found")).unwrap();
+        assert_eq!(class_of(&result), "not_found");
+    }
 }
