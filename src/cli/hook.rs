@@ -319,7 +319,7 @@ pub fn run_hook_with_input_at(
         Some(file)
             if is_outside_workspace(&file.to_string_lossy(), &session_folder.to_string_lossy()) =>
         {
-            match daemon.project_for_file(&file) {
+            match daemon.project_for_file(&file, deadline) {
                 Ok(Some(found)) => Some(found),
                 Err(DaemonMiss::NotServed) => {
                     if verbose {
@@ -334,7 +334,7 @@ pub fn run_hook_with_input_at(
                         None,
                         None,
                         Some(HookOutcomeDetail {
-                            reason: "daemon_list_unanswered",
+                            reason: "daemon_list_unusable",
                             timing: Some(RequestTiming {
                                 elapsed_ms: started.elapsed().as_millis(),
                                 budget_ms: budget.as_millis(),
@@ -357,9 +357,10 @@ pub fn run_hook_with_input_at(
                 }
             }
         }
-        Some(file) if in_nested_checkout(&file, &session_folder) => {
-            daemon.project_for_file(&file).ok().flatten()
-        }
+        Some(file) if in_nested_checkout(&file, &session_folder) => daemon
+            .project_for_file(&file, started + budget / 4)
+            .ok()
+            .flatten(),
         _ => None,
     };
     let mut repo_root = match &file_project {
@@ -576,7 +577,7 @@ pub fn run_hook_with_input_at(
     let first_deadline = if initial_endpoint_is_daemon {
         deadline
     } else {
-        started + budget / 2
+        Instant::now() + time_left(deadline).unwrap_or_default() / 2
     };
     let (body, outcome, outcome_session_id) = match sync_enrichment_http_get(
         port,
@@ -596,6 +597,7 @@ pub fn run_hook_with_input_at(
         | EnrichmentHttpResult::RootConflict
         | EnrichmentHttpResult::HttpFailure(_)
         | EnrichmentHttpResult::TimedOut
+        | EnrichmentHttpResult::NotSent
         | EnrichmentHttpResult::Unavailable) => {
             let initial_index_not_ready =
                 matches!(initial_failure, EnrichmentHttpResult::IndexNotReady);
@@ -606,6 +608,7 @@ pub fn run_hook_with_input_at(
                 _ => None,
             };
             let initial_timed_out = matches!(initial_failure, EnrichmentHttpResult::TimedOut);
+            let initial_not_sent = matches!(initial_failure, EnrichmentHttpResult::NotSent);
 
             // Before failing open, try routing the SAME enrichment request
             // through the daemon. A local sidecar may still be loading while a
@@ -649,6 +652,11 @@ pub fn run_hook_with_input_at(
                         "[symforge-hook] {path} got no answer after {} ms",
                         started.elapsed().as_millis()
                     );
+                } else if initial_not_sent {
+                    eprintln!(
+                        "[symforge-hook] {path} was not sent: the budget was spent after {} ms",
+                        started.elapsed().as_millis()
+                    );
                 } else {
                     // Probe only transport failures. A 503 already proves the
                     // sidecar is live and must never produce a restart hint.
@@ -677,33 +685,34 @@ pub fn run_hook_with_input_at(
                 }
             }
 
-            let daemon_enriched =
-                if initial_endpoint_is_daemon && (initial_index_not_ready || initial_timed_out) {
-                    Err(DaemonMiss::NotServed)
-                } else {
-                    let excluded_session_id = initial_endpoint_is_daemon
-                        .then_some(effective_session_id.as_deref())
-                        .flatten();
-                    try_daemon_fallback(&daemon, &repo_root, excluded_session_id).map(|fallback| {
-                        let daemon_request_path = proxy_path(path, Some(&fallback.session_id));
-                        if verbose {
-                            eprintln!(
-                                "[symforge-hook] daemon fallback (stale sidecar): \
+            let daemon_enriched = if initial_endpoint_is_daemon
+                && (initial_index_not_ready || initial_timed_out || initial_not_sent)
+            {
+                Err(DaemonMiss::NotServed)
+            } else {
+                let excluded_session_id = initial_endpoint_is_daemon
+                    .then_some(effective_session_id.as_deref())
+                    .flatten();
+                try_daemon_fallback(&daemon, &repo_root, excluded_session_id).map(|fallback| {
+                    let daemon_request_path = proxy_path(path, Some(&fallback.session_id));
+                    if verbose {
+                        eprintln!(
+                            "[symforge-hook] daemon fallback (stale sidecar): \
                                  port={}, session={}",
-                                fallback.daemon_port, fallback.session_id
-                            );
-                        }
-                        (
-                            sync_enrichment_http_get(
-                                fallback.daemon_port,
-                                &daemon_request_path,
-                                fallback_query,
-                                deadline,
-                            ),
-                            fallback.session_id,
-                        )
-                    })
-                };
+                            fallback.daemon_port, fallback.session_id
+                        );
+                    }
+                    (
+                        sync_enrichment_http_get(
+                            fallback.daemon_port,
+                            &daemon_request_path,
+                            fallback_query,
+                            deadline,
+                        ),
+                        fallback.session_id,
+                    )
+                })
+            };
             let daemon_unreachable = matches!(daemon_enriched, Err(DaemonMiss::Unreachable));
             let refusal =
                 |reason: &'static str, status: Option<u16>, timing: Option<RequestTiming>| {
@@ -763,7 +772,12 @@ pub fn run_hook_with_input_at(
                     );
                     return Ok(());
                 }
-                Ok((EnrichmentHttpResult::Unavailable | EnrichmentHttpResult::TimedOut, _))
+                Ok((
+                    EnrichmentHttpResult::Unavailable
+                    | EnrichmentHttpResult::NotSent
+                    | EnrichmentHttpResult::TimedOut,
+                    _,
+                ))
                 | Err(_)
                     if initial_index_not_ready =>
                 {
@@ -778,7 +792,12 @@ pub fn run_hook_with_input_at(
                     );
                     return Ok(());
                 }
-                Ok((EnrichmentHttpResult::Unavailable | EnrichmentHttpResult::TimedOut, _))
+                Ok((
+                    EnrichmentHttpResult::Unavailable
+                    | EnrichmentHttpResult::NotSent
+                    | EnrichmentHttpResult::TimedOut,
+                    _,
+                ))
                 | Err(_)
                     if initial_root_conflict =>
                 {
@@ -793,7 +812,12 @@ pub fn run_hook_with_input_at(
                     );
                     return Ok(());
                 }
-                Ok((EnrichmentHttpResult::Unavailable | EnrichmentHttpResult::TimedOut, _))
+                Ok((
+                    EnrichmentHttpResult::Unavailable
+                    | EnrichmentHttpResult::NotSent
+                    | EnrichmentHttpResult::TimedOut,
+                    _,
+                ))
                 | Err(_)
                     if initial_http_status.is_some() =>
                 {
@@ -820,7 +844,33 @@ pub fn run_hook_with_input_at(
                     );
                     return Ok(());
                 }
-                Ok((EnrichmentHttpResult::Unavailable, _)) | Err(_) if initial_timed_out => {
+                Ok((EnrichmentHttpResult::Unavailable | EnrichmentHttpResult::NotSent, _))
+                | Err(_)
+                    if initial_not_sent =>
+                {
+                    if verbose {
+                        eprintln!(
+                            "[symforge-hook] outcome=NoSidecar reason=budget_spent_before_request"
+                        );
+                    }
+                    record_hook_outcome_with_detail(
+                        origin,
+                        HookOutcome::NoSidecar,
+                        effective_session_id.as_deref(),
+                        row_lifetime(effective_session_id.as_deref()),
+                        Some(HookOutcomeDetail {
+                            reason: "budget_spent_before_request",
+                            project_root: &repo_root_text,
+                            ..HookOutcomeDetail::default()
+                        }),
+                    );
+                    println!("{}", fail_open_json(event_name));
+                    return Ok(());
+                }
+                Ok((EnrichmentHttpResult::Unavailable | EnrichmentHttpResult::NotSent, _))
+                | Err(_)
+                    if initial_timed_out =>
+                {
                     emit_live_refusal_fail_open(
                         origin,
                         event_name,
@@ -832,7 +882,8 @@ pub fn run_hook_with_input_at(
                     );
                     return Ok(());
                 }
-                Ok((EnrichmentHttpResult::Unavailable, _)) | Err(_) => {
+                Ok((EnrichmentHttpResult::Unavailable | EnrichmentHttpResult::NotSent, _))
+                | Err(_) => {
                     if verbose {
                         eprintln!(
                             "[symforge-hook] daemon fallback unavailable — \
@@ -1445,11 +1496,15 @@ impl DaemonView {
     }
 
     fn listing(&self) -> Result<&DaemonListing, DaemonMiss> {
+        self.listing_by(self.deadline)
+    }
+
+    fn listing_by(&self, deadline: Instant) -> Result<&DaemonListing, DaemonMiss> {
         self.listing
             .get_or_init(|| {
                 let port =
                     crate::daemon::read_daemon_port_file().map_err(|_| DaemonMiss::Unreachable)?;
-                let projects_json = daemon_get(port, "/v1/projects", self.deadline)?;
+                let projects_json = daemon_get(port, "/v1/projects", deadline)?;
                 let projects =
                     serde_json::from_str(&projects_json).map_err(|_| DaemonMiss::NotServed)?;
                 Ok(DaemonListing { port, projects })
@@ -1458,15 +1513,19 @@ impl DaemonView {
             .map_err(|miss| *miss)
     }
 
-    fn project_for_file(&self, file: &Path) -> Result<Option<FileProject>, DaemonMiss> {
-        Ok(listed_project_for_file(&self.listing()?.projects, file))
+    fn project_for_file(
+        &self,
+        file: &Path,
+        deadline: Instant,
+    ) -> Result<Option<FileProject>, DaemonMiss> {
+        Ok(listed_project_for_file(
+            &self.listing_by(deadline)?.projects,
+            file,
+        ))
     }
 
     fn project_enclosing_folder(&self, folder: &Path) -> Option<FileProject> {
-        if folder.join(".git").exists() {
-            return None;
-        }
-        self.project_for_file(folder).ok().flatten()
+        self.project_for_file(folder, self.deadline).ok().flatten()
     }
 }
 
@@ -1497,7 +1556,7 @@ fn canonical_match_key(path: &Path) -> String {
 fn listed_project_for_file(projects: &[DaemonProjectEntry], file: &Path) -> Option<FileProject> {
     let file = dunce::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     let file_key = normalize_path_for_match(&file);
-    let (root_key, project) = projects
+    let (_, project) = projects
         .iter()
         .map(|project| {
             let root_key = normalize_path_text_for_match(&project.canonical_root, cfg!(windows));
@@ -1510,12 +1569,7 @@ fn listed_project_for_file(projects: &[DaemonProjectEntry], file: &Path) -> Opti
                     .is_some_and(|rest| rest.starts_with('/'))
         })
         .max_by_key(|(root_key, _)| root_key.len())?;
-    let in_nested_checkout = file
-        .ancestors()
-        .skip(1)
-        .take_while(|folder| normalize_path_for_match(folder) != root_key)
-        .any(|folder| folder.join(".git").exists());
-    (!in_nested_checkout).then(|| FileProject {
+    Some(FileProject {
         root: PathBuf::from(&project.canonical_root),
         file,
     })
@@ -1596,6 +1650,7 @@ enum EnrichmentHttpResult {
     RootConflict,
     HttpFailure(u16),
     TimedOut,
+    NotSent,
     Unavailable,
 }
 
@@ -1806,7 +1861,7 @@ fn sync_enrichment_http_get(
     deadline: Instant,
 ) -> EnrichmentHttpResult {
     let Some(timeout) = time_left(deadline) else {
-        return EnrichmentHttpResult::TimedOut;
+        return EnrichmentHttpResult::NotSent;
     };
     match sync_http_response_with_timeout(port, path, query, timeout) {
         Ok(response) => classify_enrichment_response(response),
@@ -2559,6 +2614,22 @@ mod tests {
     fn unframed_open_http_response_respects_deadline() {
         let response = b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\npartial";
         assert!(fixture_http_response(response.to_vec(), true).is_err());
+    }
+
+    #[test]
+    fn a_request_with_no_time_left_is_not_sent_rather_than_timed_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        assert_eq!(
+            sync_enrichment_http_get(port, "/outline", String::new(), Instant::now()),
+            EnrichmentHttpResult::NotSent
+        );
+        assert!(
+            listener.accept().is_err(),
+            "a request with no time left never connects"
+        );
     }
 
     // --- parse_stdin_input ---
@@ -3545,7 +3616,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_belongs_to_the_longest_listed_root_unless_a_nested_checkout_intervenes() {
+    fn a_file_belongs_to_the_longest_listed_root_including_unlisted_nested_checkouts() {
         let tmp = TempDir::new().unwrap();
         let outer = tmp.path().join("outer");
         let inner = outer.join("libs").join("inner");
@@ -3572,11 +3643,9 @@ mod tests {
         assert!(found.is_folder(&outer));
         assert!(!found.is_folder(&inner));
 
-        assert!(
-            listed_project_for_file(&projects, &unlisted_checkout.join("src").join("a.rs"))
-                .is_none(),
-            "a checkout nested inside a listed root is not that project"
-        );
+        let found = listed_project_for_file(&projects, &unlisted_checkout.join("src").join("a.rs"))
+            .expect("the outer index covers an unlisted checkout nested in it");
+        assert_eq!(key(&found.root), key(&outer));
         assert!(listed_project_for_file(&projects, &tmp.path().join("elsewhere.rs")).is_none());
         let sibling = tmp.path().join("outer-sibling");
         std::fs::create_dir_all(&sibling).unwrap();
@@ -3607,17 +3676,17 @@ mod tests {
         let unanswered = DaemonView::new(Instant::now());
         assert!(unanswered.listing.set(Err(DaemonMiss::NotServed)).is_ok());
         assert!(matches!(
-            unanswered.project_for_file(&outer.join("top.rs")),
+            unanswered.project_for_file(&outer.join("top.rs"), Instant::now()),
             Err(DaemonMiss::NotServed)
         ));
 
         let answered = answered_view(vec![listed(&outer)]);
         assert!(matches!(
-            answered.project_for_file(&tmp.path().join("elsewhere.rs")),
+            answered.project_for_file(&tmp.path().join("elsewhere.rs"), Instant::now()),
             Ok(None)
         ));
         assert!(matches!(
-            answered.project_for_file(&outer.join("top.rs")),
+            answered.project_for_file(&outer.join("top.rs"), Instant::now()),
             Ok(Some(_))
         ));
     }
@@ -3645,8 +3714,9 @@ mod tests {
             "a subfolder belongs to its project"
         );
         assert!(
-            view.project_enclosing_folder(&own).is_none(),
-            "a folder that is its own checkout is not the outer project"
+            view.project_enclosing_folder(&own)
+                .is_some_and(|found| found.is_folder(&outer)),
+            "the outer index covers an unlisted checkout nested in it"
         );
 
         let nested_file = inner.join("src").join("a.rs");
@@ -3657,7 +3727,10 @@ mod tests {
             !in_nested_checkout(&nested_file, &inner),
             "the session folder's own .git counts for nothing"
         );
-        let found = view.project_for_file(&nested_file).unwrap().unwrap();
+        let found = view
+            .project_for_file(&nested_file, Instant::now())
+            .unwrap()
+            .unwrap();
         assert!(found.is_folder(&inner));
     }
 

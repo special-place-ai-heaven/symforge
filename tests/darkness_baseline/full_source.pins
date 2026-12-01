@@ -28,7 +28,7 @@ b7e5b6c2f64fc28f912b87ef7e899cc2996207dcf32694073062fdf2d90414ad  cli/code.rs
 
 1cec75f20525ff65c8be9715f49bcaa0cc98bb0beadd4857d8649bc8891b8d11  cli/harness_command.rs
 
-b93bddccfcc540249bea26210386c63448a70e38cc11802f1a6f3c8ea4208312  cli/hook.rs
+a99adf5bada34b7ff0518217f3b7fb628333ddef94979d2ec16bfd6fd52fffc4  cli/hook.rs
 
 b10cc5d3fd728f71e816445b937b51c7bf55ab1ff6d4c52e140cbe59cda076f1  cli/init.rs
 

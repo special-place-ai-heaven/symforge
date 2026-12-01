@@ -1205,10 +1205,14 @@ fn run_hook_foreground_edit_stops_at_the_short_budget() {
     );
     let columns = adoption_row_columns(&log, "\tpost-edit-impact\tsidecar-error");
     assert_eq!(adoption_column(&columns, "reason"), Some("timeout"));
-    assert_eq!(
-        adoption_column(&columns, "budget_ms"),
-        Some("150"),
-        "the row names the deadline the local sidecar request had: half of the 300 ms budget"
+    let budget_ms: u64 = adoption_column(&columns, "budget_ms")
+        .expect("timeout row carries budget_ms")
+        .parse()
+        .expect("budget_ms is a number");
+    assert!(
+        (150..=175).contains(&budget_ms),
+        "the row names the deadline the local sidecar request had: half of what was left of \
+         the 300 ms budget when it was sent; budget_ms={budget_ms}"
     );
     let elapsed_ms: u64 = adoption_column(&columns, "elapsed_ms")
         .expect("timeout row carries elapsed_ms")
@@ -1253,10 +1257,14 @@ fn run_hook_unanswered_read_reports_timeout_at_its_budget() {
         "an unanswered request is a timeout, not a missing sidecar; log:\n{log}"
     );
     assert_eq!(adoption_column(&columns, "endpoint"), Some("/outline"));
-    assert_eq!(
-        adoption_column(&columns, "budget_ms"),
-        Some("500"),
-        "the row names the deadline the local sidecar request had: half of the 1 s budget"
+    let budget_ms: u64 = adoption_column(&columns, "budget_ms")
+        .expect("timeout row carries budget_ms")
+        .parse()
+        .expect("budget_ms is a number");
+    assert!(
+        (500..=525).contains(&budget_ms),
+        "the row names the deadline the local sidecar request had: half of what was left of \
+         the 1 s budget when it was sent; budget_ms={budget_ms}"
     );
     let elapsed_ms: u64 = adoption_column(&columns, "elapsed_ms")
         .expect("timeout row carries elapsed_ms")
@@ -1449,6 +1457,14 @@ struct ProjectDaemon {
 
 impl ProjectDaemon {
     fn start(projects_json: String, sessions_json: String) -> Self {
+        Self::start_with_list_delay(projects_json, sessions_json, Duration::ZERO)
+    }
+
+    fn start_with_list_delay(
+        projects_json: String,
+        sessions_json: String,
+        list_delay: Duration,
+    ) -> Self {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1490,6 +1506,7 @@ impl ProjectDaemon {
                     let (status, body) = if route == "/health" {
                         ("200 OK", r#"{"project_count":1,"session_count":1,"daemon_version":"10.0.3","executable_path":"mock","auth_required":true,"pid":0}"#.to_string())
                     } else if route == "/v1/projects" {
+                        thread::sleep(list_delay);
                         ("200 OK", projects_json.clone())
                     } else if route.starts_with("/v1/projects/") && route.ends_with("/sessions") {
                         ("200 OK", sessions_json.clone())
@@ -1498,7 +1515,7 @@ impl ProjectDaemon {
                     } else {
                         ("404 Not Found", String::new())
                     };
-                    write_http_frame(&mut stream, status, &body);
+                    write_http_response(&mut stream, status, &body);
                     wait_for_mock_client_close(&mut stream);
                 }
                 requests
@@ -1675,15 +1692,226 @@ fn run_hook_read_in_no_listed_project_records_nothing() {
     assert_file_read_asks_only_for_the_project_list(project.path(), &file, session_folder.path());
 }
 
+fn sessions_for(root: &Path, session_id: &str) -> String {
+    serde_json::json!([
+        {"session_id": session_id, "project_id": project_id_for_mock(root), "last_seen_at_unix_secs": 1}
+    ])
+    .to_string()
+}
+
+fn assert_outline_asked(requests: &[String], session_id: &str, path: &str, caller_root: &Path) {
+    let prefix = format!("/v1/sessions/{session_id}/sidecar/outline?");
+    let outline = requests
+        .iter()
+        .find(|request| request.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("no outline request to {session_id}: {requests:?}"));
+    assert_eq!(query_value(outline, "path").as_deref(), Some(path));
+    let sent_root = query_value(outline, "caller_root").expect("caller_root is sent");
+    assert_eq!(
+        canonical_root_for_mock(Path::new(&sent_root)),
+        canonical_root_for_mock(caller_root)
+    );
+}
+
+fn hook_context(stdout: &str) -> String {
+    let parsed: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("hook output must be valid JSON");
+    parsed["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("additionalContext is a string")
+        .to_string()
+}
+
 #[test]
-fn run_hook_read_in_a_nested_checkout_is_not_attributed_to_the_outer_project() {
+fn run_hook_read_in_an_unlisted_checkout_nested_in_a_listed_project_uses_that_project() {
     let (project, session_folder, _) = file_project_fixture();
     let worktree = project.path().join("vendor").join("x");
     std::fs::create_dir_all(worktree.join("src")).expect("nested checkout src");
     std::fs::write(worktree.join(".git"), "gitdir: elsewhere\n").expect("nested .git file");
     let file = worktree.join("src").join("a.rs");
     std::fs::write(&file, "pub fn gamma() {}\n").expect("nested source file");
-    assert_file_read_asks_only_for_the_project_list(project.path(), &file, session_folder.path());
+    let daemon = ProjectDaemon::start(
+        serde_json::json!([listed_project(project.path(), 1)]).to_string(),
+        sessions_for(project.path(), "p-session"),
+    );
+    let home = TempDir::new().expect("control-state tempdir creation");
+    write_daemon_port(home.path(), daemon.port);
+
+    let (stdout, log, _) = run_hook_in_tempdir_with_env_and_stderr(
+        session_folder.path(),
+        &read_payload_for(&file, session_folder.path()),
+        &[("SYMFORGE_HOME", home.path().to_string_lossy().as_ref())],
+    );
+    let requests = daemon.finish();
+
+    assert_outline_asked(&requests, "p-session", "vendor/x/src/a.rs", project.path());
+    let context = hook_context(&stdout);
+    assert!(
+        context.starts_with(&format!(
+            "SymForge project: {} (not this session's folder)\n",
+            canonical_root_for_mock(project.path())
+        )) && context.contains(ENRICHED_MARKER),
+        "the listed project indexes the checkout nested in it; context:\n{context}"
+    );
+    assert!(
+        log.contains("p-session\tsource-read\tdaemon-fallback"),
+        "{log}"
+    );
+}
+
+#[test]
+fn run_hook_read_in_a_listed_checkout_inside_the_session_folder_routes_to_that_checkout() {
+    let outer = TempDir::new().expect("outer tempdir creation");
+    std::fs::create_dir_all(outer.path().join(".git")).expect("outer .git");
+    let inner = outer.path().join("libs").join("inner");
+    std::fs::create_dir_all(inner.join(".git")).expect("inner .git");
+    std::fs::create_dir_all(inner.join("src")).expect("inner src");
+    let file = inner.join("src").join("a.rs");
+    std::fs::write(&file, "pub fn delta() {}\n").expect("inner source file");
+    let daemon = ProjectDaemon::start(
+        serde_json::json!([listed_project(outer.path(), 1), listed_project(&inner, 1)]).to_string(),
+        sessions_for(&inner, "inner-session"),
+    );
+    let home = TempDir::new().expect("control-state tempdir creation");
+    write_daemon_port(home.path(), daemon.port);
+
+    let (stdout, log, _) = run_hook_in_tempdir_with_env_and_stderr(
+        outer.path(),
+        &read_payload_for(&file, outer.path()),
+        &[("SYMFORGE_HOME", home.path().to_string_lossy().as_ref())],
+    );
+    let requests = daemon.finish();
+
+    assert_outline_asked(&requests, "inner-session", "src/a.rs", &inner);
+    let context = hook_context(&stdout);
+    assert!(
+        context.starts_with(&format!(
+            "SymForge project: {} (not this session's folder)\n",
+            canonical_root_for_mock(&inner)
+        )) && context.contains(ENRICHED_MARKER),
+        "context:\n{context}"
+    );
+    assert!(
+        log.contains("inner-session\tsource-read\tdaemon-fallback"),
+        "{log}"
+    );
+}
+
+#[test]
+fn run_hook_read_from_a_session_subfolder_routes_to_the_enclosing_project() {
+    let outer = TempDir::new().expect("outer tempdir creation");
+    std::fs::create_dir_all(outer.path().join(".git")).expect("outer .git");
+    let frontend = outer.path().join("frontend");
+    std::fs::create_dir_all(&frontend).expect("frontend folder");
+    let file = frontend.join("app.ts");
+    std::fs::write(&file, "export const app = 1;\n").expect("frontend source file");
+    let daemon = ProjectDaemon::start(
+        serde_json::json!([listed_project(outer.path(), 1)]).to_string(),
+        sessions_for(outer.path(), "outer-session"),
+    );
+    let home = TempDir::new().expect("control-state tempdir creation");
+    write_daemon_port(home.path(), daemon.port);
+
+    let (stdout, log, _) = run_hook_in_tempdir_with_env_and_stderr(
+        &frontend,
+        &read_payload_for(&file, &frontend),
+        &[("SYMFORGE_HOME", home.path().to_string_lossy().as_ref())],
+    );
+    let requests = daemon.finish();
+
+    assert_outline_asked(&requests, "outer-session", "frontend/app.ts", outer.path());
+    assert!(hook_context(&stdout).contains(ENRICHED_MARKER), "{stdout}");
+    assert!(
+        log.contains("outer-session\tsource-read\tdaemon-fallback"),
+        "{log}"
+    );
+}
+
+const SLOW_PROJECT_LIST: Duration = Duration::from_millis(600);
+
+#[test]
+fn run_hook_slow_project_list_leaves_the_session_sidecar_its_share() {
+    let session_folder = TempDir::new().expect("session tempdir creation");
+    let inner = session_folder.path().join("libs").join("inner");
+    std::fs::create_dir_all(inner.join("src")).expect("nested checkout src");
+    std::fs::write(inner.join(".git"), "gitdir: elsewhere\n").expect("nested .git file");
+    let file = inner.join("src").join("a.rs");
+    std::fs::write(&file, "pub fn epsilon() {}\n").expect("nested source file");
+    let (sidecar_port, sidecar) = spawn_sidecar_answering_impact_after(Duration::ZERO);
+    let daemon =
+        ProjectDaemon::start_with_list_delay("[]".to_string(), "[]".to_string(), SLOW_PROJECT_LIST);
+    let home = TempDir::new().expect("control-state tempdir creation");
+    write_sidecar_descriptor(home.path(), session_folder.path(), sidecar_port);
+    write_daemon_port(home.path(), daemon.port);
+
+    let (stdout, log, _) = run_hook_subcommand_in_tempdir(
+        session_folder.path(),
+        &["--background"],
+        &read_payload_for(&file, session_folder.path()),
+        &[("SYMFORGE_HOME", home.path().to_string_lossy().as_ref())],
+    );
+
+    assert!(
+        hook_context(&stdout).contains(SLOW_IMPACT_MARKER),
+        "a slow project list must not take the session sidecar's time; log:\n{log}"
+    );
+    let request = sidecar.join().expect("session sidecar thread joins");
+    assert!(request.starts_with("GET /outline"), "{request}");
+    daemon.finish();
+}
+
+#[test]
+fn run_hook_slow_project_list_still_sends_the_project_request() {
+    let (project, session_folder, file) = file_project_fixture();
+    let (sidecar_port, sidecar) = spawn_sidecar_answering_impact_after(Duration::ZERO);
+    let daemon = ProjectDaemon::start_with_list_delay(
+        serde_json::json!([listed_project(project.path(), 0)]).to_string(),
+        "[]".to_string(),
+        SLOW_PROJECT_LIST,
+    );
+    let home = TempDir::new().expect("control-state tempdir creation");
+    write_sidecar_descriptor(home.path(), project.path(), sidecar_port);
+    write_daemon_port(home.path(), daemon.port);
+
+    let (stdout, log, _) = run_hook_subcommand_in_tempdir(
+        session_folder.path(),
+        &["--background"],
+        &read_payload_for(&file, session_folder.path()),
+        &[("SYMFORGE_HOME", home.path().to_string_lossy().as_ref())],
+    );
+
+    assert!(
+        hook_context(&stdout).contains(SLOW_IMPACT_MARKER),
+        "the project's sidecar must still be asked after a slow project list; log:\n{log}"
+    );
+    assert!(log.contains("\tsource-read\trouted"), "{log}");
+    let request = sidecar.join().expect("project sidecar thread joins");
+    assert!(request.starts_with("GET /outline"), "{request}");
+    daemon.finish();
+}
+
+#[test]
+fn run_hook_unusable_project_list_names_the_cause() {
+    let (_project, session_folder, file) = file_project_fixture();
+    let daemon = ProjectDaemon::start("not a project list".to_string(), "[]".to_string());
+    let home = TempDir::new().expect("control-state tempdir creation");
+    write_daemon_port(home.path(), daemon.port);
+
+    let (stdout, log, _) = run_hook_in_tempdir_with_env_and_stderr(
+        session_folder.path(),
+        &read_payload_for(&file, session_folder.path()),
+        &[("SYMFORGE_HOME", home.path().to_string_lossy().as_ref())],
+    );
+    let requests = daemon.finish();
+
+    assert_eq!(hook_context(&stdout), "");
+    assert_eq!(requests, ["/v1/projects"]);
+    let columns = adoption_row_columns(&log, "\tsource-read\tno-sidecar");
+    assert_eq!(
+        adoption_column(&columns, "reason"),
+        Some("daemon_list_unusable"),
+        "a daemon that answered with a list the hook cannot use is not a slow daemon; log:\n{log}"
+    );
 }
 
 #[test]
