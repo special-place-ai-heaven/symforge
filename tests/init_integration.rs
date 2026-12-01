@@ -768,7 +768,7 @@ fn test_reregistration_keeps_a_raised_hook_timeout_and_removes_the_pre_tool_hook
     let installed = serde_json::json!({"hooks": {
         "PostToolUse": [{
             "matcher": "Read|Edit|Write|Grep",
-            "hooks": [{"type": "command", "command": format!("{FAKE_BINARY} hook"), "timeout": 10}]
+            "hooks": [{"type": "command", "command": format!("{FAKE_BINARY} hook"), "timeout": 15}]
         }],
         "PreToolUse": [{
             "matcher": "Grep|Read|Glob|Edit",
@@ -787,9 +787,16 @@ fn test_reregistration_keeps_a_raised_hook_timeout_and_removes_the_pre_tool_hook
 
     let settings: serde_json::Value = serde_json::from_str(&read_text(&settings_path)).unwrap();
     assert_eq!(
-        settings["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"], 10,
+        settings["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"], 15,
         "a raised hook timeout must survive re-registration: {settings}"
     );
+    let post_handler = &settings["hooks"]["PostToolUse"][0]["hooks"][0];
+    assert_eq!(
+        post_handler["command"],
+        format!("{FAKE_BINARY} hook --background"),
+        "re-registration must replace the blocking entry with the background one: {settings}"
+    );
+    assert_eq!(post_handler["async"], true);
     assert!(
         settings["hooks"].get("PreToolUse").is_none(),
         "re-registration must remove the before-tool hook: {settings}"

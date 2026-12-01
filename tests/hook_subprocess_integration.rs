@@ -1114,9 +1114,10 @@ fn hint_marker_path(home: &Path) -> std::path::PathBuf {
     )
 }
 
-#[test]
-fn run_hook_slow_impact_answer_within_budget_is_routed() {
-    const IMPACT_MARKER: &str = "IMPACT_ANSWERED_AFTER_120_MS";
+const SLOW_IMPACT_MARKER: &str = "IMPACT_ANSWERED_AFTER_TWO_SECONDS";
+const EDIT_PAYLOAD: &str = r#"{"tool_name":"Edit","tool_input":{"file_path":"src/foo.rs"}}"#;
+
+fn spawn_sidecar_answering_impact_after(delay: Duration) -> (u16, thread::JoinHandle<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow sidecar listener");
     let port = listener.local_addr().expect("slow sidecar address").port();
     listener
@@ -1135,34 +1136,83 @@ fn run_hook_slow_impact_answer_within_budget_is_routed() {
             };
             let _ = stream.set_nonblocking(false);
             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-            if read_http_request(&mut stream).is_empty() {
+            let request = read_http_request(&mut stream);
+            if request.is_empty() {
                 continue;
             }
-            thread::sleep(Duration::from_millis(120));
-            write_http_frame(&mut stream, "200 OK", IMPACT_MARKER);
+            thread::sleep(delay);
+            write_http_response(&mut stream, "200 OK", SLOW_IMPACT_MARKER);
             wait_for_mock_client_close(&mut stream);
-            return;
+            return request;
         }
         panic!("hook never asked the slow sidecar for impact");
     });
+    (port, mock)
+}
 
+#[test]
+fn run_hook_background_edit_waits_for_a_slow_impact_answer() {
+    let (port, mock) = spawn_sidecar_answering_impact_after(Duration::from_secs(2));
     let tmp = TempDir::new().expect("tempdir creation");
     let home = TempDir::new().expect("control-state tempdir creation");
     write_sidecar_descriptor(home.path(), tmp.path(), port);
-    let (stdout, log) = run_hook_in_tempdir_with_env(
+    let (stdout, log, _) = run_hook_subcommand_in_tempdir(
         tmp.path(),
-        r#"{"tool_name":"Edit","tool_input":{"file_path":"src/foo.rs"}}"#,
+        &["--background"],
+        EDIT_PAYLOAD,
         &[("SYMFORGE_HOME", home.path().to_string_lossy().as_ref())],
     );
-    mock.join().expect("slow sidecar thread joins");
+    let request = mock.join().expect("slow sidecar thread joins");
 
     assert!(
-        stdout.contains(IMPACT_MARKER),
-        "an impact answer inside the after-edit budget must reach the agent; got:\n{stdout}"
+        request.starts_with("GET /impact"),
+        "the hook must ask for impact; got:\n{request}"
+    );
+    assert!(
+        stdout.contains(SLOW_IMPACT_MARKER),
+        "a background after-edit hook must wait for a slow impact answer; got:\n{stdout}"
     );
     assert!(
         log.contains("\tpost-edit-impact\trouted"),
         "a served impact answer is routed work; got:\n{log}"
+    );
+}
+
+#[test]
+fn run_hook_foreground_edit_stops_at_the_short_budget() {
+    let (port, mock) = spawn_sidecar_answering_impact_after(Duration::from_secs(2));
+    let tmp = TempDir::new().expect("tempdir creation");
+    let home = TempDir::new().expect("control-state tempdir creation");
+    write_sidecar_descriptor(home.path(), tmp.path(), port);
+    let started = Instant::now();
+    let (stdout, log, _) = run_hook_subcommand_in_tempdir(
+        tmp.path(),
+        &[],
+        EDIT_PAYLOAD,
+        &[("SYMFORGE_HOME", home.path().to_string_lossy().as_ref())],
+    );
+    let wall = started.elapsed();
+    mock.join().expect("slow sidecar thread joins");
+
+    assert!(
+        wall < Duration::from_secs(2),
+        "an entry without --background may block the tool call, so it must not wait for the \
+         slow answer; wall={wall:?}"
+    );
+    assert!(
+        !stdout.contains(SLOW_IMPACT_MARKER),
+        "the answer arrived after the hook stopped; got:\n{stdout}"
+    );
+    let columns = adoption_row_columns(&log, "\tpost-edit-impact\tsidecar-error");
+    assert_eq!(adoption_column(&columns, "reason"), Some("timeout"));
+    assert_eq!(adoption_column(&columns, "budget_ms"), Some("300"));
+    let elapsed_ms: u64 = adoption_column(&columns, "elapsed_ms")
+        .expect("timeout row carries elapsed_ms")
+        .parse()
+        .expect("elapsed_ms is a number");
+    assert!(
+        elapsed_ms <= 400,
+        "a foreground hook stops within its 300 ms budget; elapsed_ms={elapsed_ms}"
     );
 }
 
@@ -1179,8 +1229,9 @@ fn run_hook_unanswered_read_reports_timeout_at_its_budget() {
     write_daemon_port(home.path(), daemon_port);
 
     let started = Instant::now();
-    let (stdout, log, stderr) = run_hook_in_tempdir_with_env_and_stderr(
+    let (stdout, log, stderr) = run_hook_subcommand_in_tempdir(
         tmp.path(),
+        &["--background"],
         READ_PAYLOAD,
         &[("SYMFORGE_HOME", home.path().to_string_lossy().as_ref())],
     );
@@ -1232,9 +1283,9 @@ fn run_hook_refused_sidecar_without_daemon_prints_the_unreachable_hint_once() {
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
     let (_, log, first_stderr) =
-        run_hook_in_tempdir_with_env_and_stderr(tmp.path(), READ_PAYLOAD, &env);
+        run_hook_subcommand_in_tempdir(tmp.path(), &["--background"], READ_PAYLOAD, &env);
     let (_, _, second_stderr) =
-        run_hook_in_tempdir_with_env_and_stderr(tmp.path(), READ_PAYLOAD, &env);
+        run_hook_subcommand_in_tempdir(tmp.path(), &["--background"], READ_PAYLOAD, &env);
 
     let columns = adoption_row_columns(&log, "\tsource-read\tno-sidecar");
     assert_eq!(

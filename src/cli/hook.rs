@@ -32,10 +32,17 @@ fn process_control_state_dir() -> Option<ControlStateDir> {
 fn sidecar_descriptor_path(control_state_dir: &ControlStateDir) -> PathBuf {
     crate::paths::control_state_path(control_state_dir, "sidecar/sessions")
 }
-fn network_budget(workflow: HookWorkflow) -> Duration {
+const FOREGROUND_TOOL_BUDGET: Duration = Duration::from_millis(300);
+
+fn network_budget(workflow: HookWorkflow, background: bool) -> Duration {
     match workflow {
-        HookWorkflow::PostEditImpact => Duration::from_secs(8),
-        HookWorkflow::SourceRead | HookWorkflow::SourceSearch => Duration::from_secs(1),
+        HookWorkflow::PostEditImpact if background => Duration::from_secs(8),
+        HookWorkflow::SourceRead | HookWorkflow::SourceSearch if background => {
+            Duration::from_secs(1)
+        }
+        HookWorkflow::PostEditImpact | HookWorkflow::SourceRead | HookWorkflow::SourceSearch => {
+            FOREGROUND_TOOL_BUDGET
+        }
         HookWorkflow::RepoStart | HookWorkflow::PromptContext => Duration::from_millis(500),
         HookWorkflow::PassThrough => Duration::ZERO,
     }
@@ -238,10 +245,10 @@ impl HookAdoptionSnapshot {
 /// for manual testing: `symforge hook read`, `symforge hook edit`, etc.).
 ///
 /// Never returns an error — failures produce the fail-open empty JSON.
-pub fn run_hook(subcommand: Option<&HookSubcommand>) -> anyhow::Result<()> {
+pub fn run_hook(subcommand: Option<&HookSubcommand>, background: bool) -> anyhow::Result<()> {
     // Always read stdin so we have context for path/query extraction.
     // For explicit subcommands the payload may be empty or absent — that's fine.
-    run_hook_with_input(parse_stdin_input(), subcommand)
+    run_hook_with_input(parse_stdin_input(), subcommand, background)
 }
 
 /// `run_hook` with the stdin payload supplied by the caller instead of read
@@ -250,8 +257,9 @@ pub fn run_hook(subcommand: Option<&HookSubcommand>) -> anyhow::Result<()> {
 pub fn run_hook_with_input(
     input: HookInput,
     subcommand: Option<&HookSubcommand>,
+    background: bool,
 ) -> anyhow::Result<()> {
-    run_hook_with_input_at(input, subcommand, process_control_state_dir())
+    run_hook_with_input_at(input, subcommand, background, process_control_state_dir())
 }
 
 /// Run a hook against an explicitly resolved control-state owner.
@@ -263,6 +271,7 @@ pub fn run_hook_with_input(
 pub fn run_hook_with_input_at(
     mut input: HookInput,
     subcommand: Option<&HookSubcommand>,
+    background: bool,
     control_state_dir: Option<ControlStateDir>,
 ) -> anyhow::Result<()> {
     if matches!(subcommand, Some(HookSubcommand::PreTool)) {
@@ -297,7 +306,7 @@ pub fn run_hook_with_input_at(
         return Ok(());
     }
 
-    let budget = network_budget(workflow);
+    let budget = network_budget(workflow, background);
     let started = Instant::now();
     let deadline = started + budget;
     let daemon = DaemonView::new(deadline);
@@ -2614,26 +2623,27 @@ mod tests {
 
     #[test]
     fn network_budget_matches_each_tracked_workflow() {
-        assert_eq!(
-            network_budget(HookWorkflow::PostEditImpact),
-            Duration::from_secs(8)
-        );
-        assert_eq!(
-            network_budget(HookWorkflow::SourceRead),
-            Duration::from_secs(1)
-        );
-        assert_eq!(
-            network_budget(HookWorkflow::SourceSearch),
-            Duration::from_secs(1)
-        );
-        assert_eq!(
-            network_budget(HookWorkflow::RepoStart),
-            Duration::from_millis(500)
-        );
-        assert_eq!(
-            network_budget(HookWorkflow::PromptContext),
-            Duration::from_millis(500)
-        );
+        use HookWorkflow::{PostEditImpact, PromptContext, RepoStart, SourceRead, SourceSearch};
+        let ms = Duration::from_millis;
+        let cases = [
+            (PostEditImpact, true, ms(8000)),
+            (SourceRead, true, ms(1000)),
+            (SourceSearch, true, ms(1000)),
+            (PostEditImpact, false, ms(300)),
+            (SourceRead, false, ms(300)),
+            (SourceSearch, false, ms(300)),
+            (RepoStart, false, ms(500)),
+            (RepoStart, true, ms(500)),
+            (PromptContext, false, ms(500)),
+            (PromptContext, true, ms(500)),
+        ];
+        for (workflow, background, expected) in cases {
+            assert_eq!(
+                network_budget(workflow, background),
+                expected,
+                "{workflow:?} background={background}"
+            );
+        }
     }
 
     #[test]

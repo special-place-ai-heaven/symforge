@@ -105,6 +105,11 @@ pub enum Commands {
         #[arg(long, value_enum, global = true)]
         surface: Option<InitSurface>,
 
+        /// Set by init on the after-tool entry it writes with `async: true`; allows the longer
+        /// network budgets, which only a hook that cannot delay the tool call may spend.
+        #[arg(long, global = true)]
+        background: bool,
+
         #[command(subcommand)]
         subcommand: Option<HookSubcommand>,
     },
@@ -403,6 +408,22 @@ mod tests {
                 ..
             }) => {}
             _ => panic!("expected prompt-submit hook command"),
+        }
+    }
+
+    #[test]
+    fn test_hook_background_flag_parses_with_and_without_a_subcommand() {
+        for (args, expected) in [
+            (&["symforge", "hook"][..], false),
+            (&["symforge", "hook", "--background"][..], true),
+            (&["symforge", "hook", "edit", "--background"][..], true),
+        ] {
+            match Cli::parse_from(args).command {
+                Some(Commands::Hook { background, .. }) => {
+                    assert_eq!(background, expected, "{args:?}")
+                }
+                _ => panic!("expected hook command for {args:?}"),
+            }
         }
     }
 

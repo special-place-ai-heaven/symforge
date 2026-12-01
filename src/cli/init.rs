@@ -1961,7 +1961,7 @@ pub fn merge_symforge_hooks_for(settings: &mut Value, binary_path: &str, _surfac
 fn build_post_tool_use_entries(binary_path: &str) -> Vec<Value> {
     vec![json!({
         "matcher": "Read|Edit|Write|Grep",
-        "hooks": [{"type": "command", "command": format!("{binary_path} hook"), "timeout": 5, "async": true}]
+        "hooks": [{"type": "command", "command": format!("{binary_path} hook --background"), "timeout": 10, "async": true}]
     })]
 }
 
@@ -3894,7 +3894,7 @@ mod tests {
         let entry = &post[0];
         let cmd = entry["hooks"][0]["command"].as_str().unwrap();
         assert_eq!(
-            cmd, "/usr/local/bin/symforge hook",
+            cmd, "/usr/local/bin/symforge hook --background",
             "Single PostToolUse hook command must have no subcommand suffix"
         );
 
@@ -3917,7 +3917,10 @@ mod tests {
             Value::Bool(true),
             "the after-tool hook must never delay the tool call it follows: {post_handler}"
         );
-        assert_eq!(post_handler["timeout"], 5);
+        assert_eq!(
+            post_handler["timeout"], 10,
+            "the timeout must cover the 8 s background budget: {post_handler}"
+        );
         for event in ["SessionStart", "UserPromptSubmit"] {
             let handler = &result["hooks"][event][0]["hooks"][0];
             assert!(
@@ -3989,11 +3992,11 @@ mod tests {
     #[test]
     fn test_init_keeps_a_raised_hook_timeout_and_lifts_a_lower_one() {
         let raised = run_merge(json!({"hooks": {
-            "PostToolUse": [symforge_hook_entry("", 10)],
+            "PostToolUse": [symforge_hook_entry("", 15)],
             "SessionStart": [symforge_hook_entry(" session-start", 3)],
             "UserPromptSubmit": [symforge_hook_entry(" prompt-submit", 30)],
         }}));
-        assert_eq!(raised["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"], 10);
+        assert_eq!(raised["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"], 15);
         assert_eq!(raised["hooks"]["SessionStart"][0]["hooks"][0]["timeout"], 5);
         assert_eq!(
             raised["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
@@ -4001,7 +4004,10 @@ mod tests {
         );
 
         let lowered = run_merge(json!({"hooks": {"PostToolUse": [symforge_hook_entry("", 3)]}}));
-        assert_eq!(lowered["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"], 5);
+        assert_eq!(
+            lowered["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"],
+            10
+        );
     }
 
     #[test]
@@ -4106,7 +4112,7 @@ mod tests {
 
         let cmd = post[0]["hooks"][0]["command"].as_str().unwrap();
         assert_eq!(
-            cmd, "/usr/local/bin/symforge hook",
+            cmd, "/usr/local/bin/symforge hook --background",
             "migrated entry must use new no-subcommand command format"
         );
 

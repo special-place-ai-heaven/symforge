@@ -65,7 +65,11 @@ pub fn run_main(args: Vec<OsString>) -> anyhow::Result<MainExit> {
         Some(cli::Commands::Serve(args)) => return run_serve(args),
         Some(cli::Commands::Setup(args)) => cli::setup::run(args),
         Some(cli::Commands::Admin(args)) => cli::admin::run(args),
-        Some(cli::Commands::Hook { subcommand, .. }) => cli::hook::run_hook(subcommand.as_ref()),
+        Some(cli::Commands::Hook {
+            subcommand,
+            background,
+            ..
+        }) => cli::hook::run_hook(subcommand.as_ref(), background),
         Some(cli::Commands::Trust { subcommand }) => cli::trust::run_trust(&subcommand),
         Some(cli::Commands::Update { surface }) => cli::update::run_update(surface),
         Some(cli::Commands::Code(args)) => return cli::code::run_code_cli(args),
