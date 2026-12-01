@@ -1805,6 +1805,7 @@ fn write_snapshot(
         path = %final_path.display(),
         "index serialized to project data dir"
     );
+    prune_quarantined_snapshots(&snapshot_quarantine_dir(state_dir), None);
 
     Ok(SnapshotWriteReport {
         path: final_path,
@@ -1833,6 +1834,69 @@ fn quarantine_bad_snapshot(
     quarantine_bad_snapshot_locked(state_dir, snapshot_path, bytes, reason, detail)
 }
 
+const KEPT_QUARANTINED_SNAPSHOTS: usize = 2;
+
+fn snapshot_quarantine_dir(state_dir: &ProjectStateDir) -> PathBuf {
+    state_dir
+        .as_path()
+        .join("quarantine")
+        .join("index-snapshots")
+}
+
+fn quarantined_snapshot_stem(file_name: &str) -> Option<(u64, u32, &str)> {
+    let stem = file_name
+        .strip_suffix(".bin")
+        .or_else(|| file_name.strip_suffix(".json"))?;
+    let mut parts = stem.splitn(4, '-');
+    let seconds = parts
+        .next()
+        .filter(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))?;
+    let nanos = parts
+        .next()
+        .filter(|part| part.len() == 9 && part.bytes().all(|byte| byte.is_ascii_digit()))?;
+    parts
+        .next()
+        .filter(|part| part.len() == 16 && part.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
+    parts.next().filter(|reason| {
+        !reason.is_empty()
+            && reason
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })?;
+    Some((seconds.parse().ok()?, nanos.parse().ok()?, stem))
+}
+
+fn prune_quarantined_snapshots(dir: &Path, just_preserved: Option<&str>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut older: BTreeMap<(u64, u32, String), Vec<PathBuf>> = BTreeMap::new();
+    for path in entries.flatten().map(|entry| entry.path()) {
+        let Some((seconds, nanos, stem)) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(quarantined_snapshot_stem)
+        else {
+            continue;
+        };
+        if Some(stem) == just_preserved {
+            continue;
+        }
+        let key = (seconds, nanos, stem.to_owned());
+        older.entry(key).or_default().push(path);
+    }
+    let kept = KEPT_QUARANTINED_SNAPSHOTS - usize::from(just_preserved.is_some());
+    let excess = older.len().saturating_sub(kept);
+    for path in older.into_values().take(excess).flatten() {
+        if let Err(error) = std::fs::remove_file(&path) {
+            warn!(
+                path = %path.display(),
+                "failed to remove an older quarantined index snapshot: {error}"
+            );
+        }
+    }
+}
+
 fn quarantine_bad_snapshot_locked(
     state_dir: &ProjectStateDir,
     snapshot_path: &Path,
@@ -1840,10 +1904,7 @@ fn quarantine_bad_snapshot_locked(
     reason: &str,
     detail: String,
 ) -> anyhow::Result<PathBuf> {
-    let dir = state_dir
-        .as_path()
-        .join("quarantine")
-        .join("index-snapshots");
+    let dir = snapshot_quarantine_dir(state_dir);
     std::fs::create_dir_all(&dir).map_err(|error| {
         anyhow::anyhow!(
             "creating snapshot quarantine directory {}: {}",
@@ -1917,6 +1978,7 @@ fn quarantine_bad_snapshot_locked(
         ),
     }
 
+    prune_quarantined_snapshots(&dir, Some(&name));
     Ok(quarantine_path)
 }
 
@@ -11232,6 +11294,102 @@ mod tests {
         );
         assert!(result.exists(), "quarantine artifact written");
         assert!(!snapshot_path.exists(), "bad snapshot removed after lock");
+    }
+
+    fn plant_quarantined_snapshot_pairs(root: &Path, count: u64) -> PathBuf {
+        let dir = paths::resolve_index_snapshot_quarantine_dir(root);
+        std::fs::create_dir_all(&dir).expect("create snapshot quarantine");
+        for offset in 0..count {
+            let stem = format!(
+                "{}-000000007-{offset:016x}-version-mismatch",
+                1_000 + offset
+            );
+            std::fs::write(dir.join(format!("{stem}.bin")), b"old snapshot").unwrap();
+            std::fs::write(dir.join(format!("{stem}.json")), b"{}").unwrap();
+        }
+        dir
+    }
+
+    fn quarantined_snapshot_stems(dir: &Path) -> Vec<String> {
+        let mut stems: Vec<String> = std::fs::read_dir(dir)
+            .expect("read snapshot quarantine")
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                matches!(
+                    path.extension().and_then(|extension| extension.to_str()),
+                    Some("bin" | "json")
+                )
+            })
+            .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
+            .collect();
+        stems.sort();
+        stems.dedup();
+        stems
+    }
+
+    #[test]
+    fn quarantining_a_snapshot_keeps_only_the_two_newest_pairs() {
+        let tmp = TempDir::new().expect("create project");
+        let dir = plant_quarantined_snapshot_pairs(tmp.path(), 5);
+        std::fs::write(dir.join("notes.bin"), b"operator note").unwrap();
+        let migration = tmp
+            .path()
+            .join(".symforge")
+            .join("v11")
+            .join("quarantine")
+            .join("index-snapshots");
+        std::fs::create_dir_all(&migration).unwrap();
+        let migration_seed = migration.join("1000-000000007-0000000000000000-version-mismatch.bin");
+        std::fs::write(&migration_seed, b"seed").unwrap();
+        let active = tmp.path().join(".symforge").join(INDEX_FILENAME);
+        std::fs::write(&active, b"corrupt snapshot bytes").unwrap();
+
+        let preserved = quarantine_bad_snapshot(
+            tmp.path(),
+            &active,
+            b"corrupt snapshot bytes",
+            "deserialize-error",
+            "test detail".to_string(),
+        )
+        .expect("quarantine bad snapshot");
+
+        let newest = preserved
+            .file_stem()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            quarantined_snapshot_stems(&dir),
+            vec![
+                "1004-000000007-0000000000000004-version-mismatch".to_string(),
+                newest,
+                "notes".to_string(),
+            ],
+            "only the two newest quarantined pairs remain and unrelated files are untouched"
+        );
+        assert!(preserved.exists());
+        assert!(preserved.with_extension("json").exists());
+        assert!(
+            migration_seed.exists(),
+            "the migration quarantine is never pruned"
+        );
+    }
+
+    #[test]
+    fn a_successful_snapshot_write_prunes_the_quarantine_to_two_pairs() {
+        let tmp = TempDir::new().expect("create project");
+        let dir = plant_quarantined_snapshot_pairs(tmp.path(), 5);
+        let index = make_live_index_with_files(vec![("src/main.rs", b"fn main() {}\n")]);
+
+        serialize_index(&index, tmp.path()).expect("serialize");
+
+        assert_eq!(
+            quarantined_snapshot_stems(&dir),
+            vec![
+                "1003-000000007-0000000000000003-version-mismatch".to_string(),
+                "1004-000000007-0000000000000004-version-mismatch".to_string(),
+            ]
+        );
     }
 
     #[test]
