@@ -739,6 +739,11 @@ fn assignment_value_looks_like_credential(
 /// `<<FILL_IN:`. Resuming there would start the walk inside the literal, so the
 /// walk resumes past that literal's closing quote instead — and `None` (never
 /// exempt) when the line ends before the quote closes.
+///
+/// A quote at `capture_end` with no quote of the SAME kind just before the
+/// capture is not proof of a closing quote: on every path class the line is
+/// read to decide whether a literal is open there (see
+/// docs/solutions/secret-detector-code-false-positives.md).
 fn right_hand_side_continuation(
     bytes: &[u8],
     capture_start: usize,
@@ -750,24 +755,33 @@ fn right_hand_side_continuation(
         .and_then(|index| bytes.get(index).copied())
         .filter(|byte| matches!(byte, b'"' | b'\'' | b'`'));
     match (opener, bytes.get(capture_end).copied()) {
-        (Some(_), Some(b'"' | b'\'' | b'`')) => Some(capture_end + 1),
+        (Some(open), Some(close)) if open == close => Some(capture_end + 1),
+        (_, Some(b'"' | b'\'' | b'`')) => {
+            continuation_at_end_quote(bytes, capture_end, quote_parity.unwrap_or(false))
+        }
         (Some(quote), _) => {
             closing_delimiter_after(bytes, capture_end, quote).map(|close| close + 1)
-        }
-        (None, Some(b'"' | b'\'' | b'`')) => {
-            match literal_open_at(bytes, capture_end, quote_parity.unwrap_or(false)) {
-                Some(None) => Some(capture_end),
-                Some(Some(open)) => {
-                    let close = unescaped_delimiter_after(bytes, capture_end, open)?;
-                    (!span_fences_payload(&bytes[capture_end..close])).then_some(close + 1)
-                }
-                None => None,
-            }
         }
         (None, _) => quote_parity
             .and_then(|rust| enclosing_literal_end(bytes, capture_start, capture_end, rust))
             .unwrap_or(Some(capture_end)),
     }
+}
+
+fn continuation_at_end_quote(bytes: &[u8], capture_end: usize, rust: bool) -> Option<usize> {
+    let close = match literal_open_at(bytes, capture_end, rust) {
+        Some(None) => return Some(capture_end),
+        Some(Some(open)) => unescaped_delimiter_after(bytes, capture_end, open),
+        None => None,
+    };
+    let fence_end = close.unwrap_or_else(|| {
+        bytes[capture_end..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(bytes.len(), |offset| capture_end + offset)
+    });
+    (!span_fences_payload(&bytes[capture_end..fence_end]))
+        .then_some(close.map_or(fence_end, |close| close + 1))
 }
 
 fn unescaped_delimiter_after(bytes: &[u8], from: usize, delimiter: u8) -> Option<usize> {
@@ -2978,7 +2992,7 @@ mod tests {
                     "\", \"x",
                 ]
                 .concat(),
-                MxVerdict::Clean,
+                MxVerdict::Sensitive(1),
             ),
         ]
     }

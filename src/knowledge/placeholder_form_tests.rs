@@ -569,7 +569,7 @@ fn uri_password_controls_stay_withheld() {
         (
             "placeholder word on real host".to_string(),
             "deploy/app.yaml",
-            ["url: postgres://app:changeme@prod-db/app\n"].concat(),
+            ["url: postgres://app:", "change", "me", "@prod-db/app\n"].concat(),
             Verdict::Withheld,
         ),
         (
@@ -723,7 +723,7 @@ fn vendor_prefixed_fill_in_controls_stay_withheld() {
 #[test]
 fn placeholder_glued_to_an_opening_quote_stays_withheld() {
     let real = real();
-    let token = "API_TOKEN=";
+    let key = ["API_", "TOKEN="].concat();
     let forms = [
         ("dollar name", ["$TOKEN_PREFIX\"", &real, ")\""].concat()),
         ("braced name", ["${TOKEN_PREFIX}\"", &real, "\""].concat()),
@@ -740,7 +740,7 @@ fn placeholder_glued_to_an_opening_quote_stays_withheld() {
             rows.push((
                 format!("{form} {path}"),
                 path,
-                [lead, token, value, "\n"].concat(),
+                [lead, &key, value, "\n"].concat(),
                 Verdict::Withheld,
             ));
         }
@@ -781,14 +781,52 @@ fn placeholder_glued_to_an_opening_quote_stays_withheld() {
     rows.push((
         "glued literal inside a single-quoted command".to_string(),
         "src/compose.ts",
-        ["const cmd = '", token, "$TOKEN_PREFIX\"", &real, "\"';\n"].concat(),
+        ["const cmd = '", &key, "$TOKEN_PREFIX\"", &real, "\"';\n"].concat(),
         Verdict::Withheld,
     ));
     rows.push((
         "double quote inside an earlier single-quoted literal".to_string(),
         "deploy/run.sh",
-        ["echo 'say \"hi'; ", token, "$TOKEN_PREFIX\"", &real, "\"\n"].concat(),
+        ["echo 'say \"hi'; ", &key, "$TOKEN_PREFIX\"", &real, "\"\n"].concat(),
         Verdict::Withheld,
+    ));
+    let reference = ["\"", &key, "${API_", &upper, "}\""].concat();
+    rows.push((
+        "contraction before a quoted reference in markdown".to_string(),
+        "docs/setup.md",
+        ["Don't hardcode ", &reference, " in scripts.\n"].concat(),
+        Verdict::Clean,
+    ));
+    rows.push((
+        "contraction before a quoted reference in a shell comment".to_string(),
+        "deploy/run.sh",
+        ["# Don't hardcode ", &reference, " in scripts.\n"].concat(),
+        Verdict::Clean,
+    ));
+    let filler = "a".repeat(4097);
+    rows.push((
+        "glued literal past the line bound".to_string(),
+        "deploy/run.sh",
+        ["# ", &filler, " ", &key, "${TOKEN_PREFIX}\"", &real, "\"\n"].concat(),
+        Verdict::Withheld,
+    ));
+    rows.push((
+        "quoted reference past the line bound".to_string(),
+        "deploy/run.sh",
+        ["# ", &filler, " ", &key, "${TOKEN_PREFIX}\" here\n"].concat(),
+        Verdict::Clean,
+    ));
+    rows.push((
+        "mismatched quote after a quoted reference".to_string(),
+        "deploy/run.sh",
+        ["export ", &key, "\"${TOKEN_PREFIX}'", &real, "'\"\n"].concat(),
+        Verdict::Withheld,
+    ));
+    rows.push((
+        "apostrophe inside a quoted fill-in".to_string(),
+        "src/probe.js",
+        ["const api_", &upper, " = \"your-org's-key\";\n"].concat(),
+        Verdict::Clean,
     ));
     check(rows);
 }

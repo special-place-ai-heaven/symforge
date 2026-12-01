@@ -113,8 +113,11 @@ RV39). The state counts as ambiguous when:
 - the line runs past `QUOTE_PARITY_LINE_BOUND` (4096 bytes) before the capture.
 
 The fallback keeps apostrophes in prose and comments from becoming new findings
-(RV13 to RV15). Off relaxed paths, the version 7 continuation applies unchanged
-(RV11, RV12).
+(RV13 to RV15). Off relaxed paths, the version 7 continuation applies (RV11,
+RV12), except for a capture followed directly by a quote that no quote of the
+same kind opened: from policy 13, that case reads the line with
+`literal_open_at` on every path class (see "Where the leftover-text walk
+starts" below).
 
 ### Angle placeholders (`is_angle_placeholder`)
 
@@ -174,8 +177,17 @@ on the expansion it reads on to; nothing in `is_placeholder_only_expression` cal
 back into the new module. The pins are the tests in `src/knowledge/placeholder_form_tests.rs`; every
 admitted family there has a withheld control of the same shape.
 
-The secret policy version moved to 13. Verdicts moved one way: files policy 12
-withheld for the forms below are admitted under 13.
+The secret policy version moved to 13. Verdicts moved both ways. Files policy 12
+withheld for the forms below are admitted under 13. Files that policy 12
+admitted and 13 withholds hold one of these shapes, all listed under "Where the
+leftover-text walk starts":
+
+- a placeholder followed directly by a quoted literal of 8 or more payload bytes
+  (the glued literal);
+- an unquoted capture directly before such a literal (row X3);
+- a quote after the capture of another kind than the one before it, followed
+  by a quoted payload later in the expression (row X1);
+- a capture that opens a template literal which does not close on the line.
 
 ### Redaction markers (`is_redaction_marker`)
 
@@ -240,14 +252,30 @@ credential (F7). `YourAccessToken` stays withheld.
 ### Where the leftover-text walk starts
 
 `right_hand_side_continuation` steps over a quote at the end of the capture only
-when it closes a literal. A quote just before the capture is that evidence.
-Otherwise `literal_open_at` reads the line from its start, tracking the one literal
-that is open (a quote of another kind inside it is content, not a delimiter). With
-no literal open the quote opens a glued literal (`API_TOKEN=$TOKEN_PREFIX"..."`),
-and the walk starts on it so the fence test reads that literal. With a literal
-open, the walk resumes past that literal's closing delimiter, and the span up to it
-is fence-tested first; a literal that does not close on the line, or a line longer
-than `QUOTE_PARITY_LINE_BOUND`, leaves the capture not exempt. A capture that itself opens a literal which does not close on the line
+when it closes a literal. A quote of the same kind just before the capture is that
+evidence. Otherwise, on every path class, `literal_open_at` reads the line from its
+start, tracking the one literal that is open (a quote of another kind inside it is
+content, not a delimiter). With no literal open the quote opens a glued literal (a
+name reference followed at once by a quoted value, as in an env file), and the walk
+starts on it so the fence test reads that literal. With a literal open, the walk
+resumes past that literal's closing delimiter, and the span up to it is
+fence-tested first.
+
+When the open literal does not close on the line, or the line is longer than
+`QUOTE_PARITY_LINE_BOUND` so the quote state is unknown, the rest of the line is
+fence-tested and the walk resumes at the line end. An apostrophe in prose or a
+comment (`Don't`) opens a literal that never closes; refusing there withheld
+Markdown and shell comments that policy 12 admitted, which the fence test does not.
+
+A mismatched pair (a `"` before the capture, a `'` after it) is not a closed
+literal either, because the rule's quoted-value group accepts mixed quotes. It
+takes the `literal_open_at` path too. That moved row X1 in
+`comma_continuation_d1_matrix_pins` from clean to withheld: the D1 matrix
+(`specs/023-raw-read-admission-gate/MATRIX-D1.md`) records X1 as a leak that even
+the D4 mate check did not close, because the old step read the apostrophe as the
+closing quote and misaligned the walk past the quoted sibling.
+
+A capture that itself opens a literal which does not close on the line
 (a JS or TS template literal holding a marker, with the value on later lines) is
 not exempt either. This moved row X3 in `comma_continuation_d1_matrix_pins` from
 clean to withheld: it is exactly the glued-literal leak, and the count-based
