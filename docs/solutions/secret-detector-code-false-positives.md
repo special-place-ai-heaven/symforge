@@ -167,9 +167,11 @@ of six local repositories found 616 withheld files; 89% held only placeholder-li
 findings.
 
 The predicates live in `src/knowledge/placeholder_forms.rs`. They are called from
-`is_placeholder`, `is_placeholder_only_expression`, `is_placeholder_capture` and
+`is_placeholder`, `is_placeholder_capture`, `capture_is_placeholder` and
 `uri_credentials_are_placeholder`, so `scan_secret_bytes` and `scan_secret_spans`
-agree. The pins are the tests in `src/knowledge/placeholder_form_tests.rs`; every
+agree. `cut_expansion_is_placeholder` in turn calls `is_placeholder_only_expression`
+on the expansion it reads on to; nothing in `is_placeholder_only_expression` calls
+back into the new module. The pins are the tests in `src/knowledge/placeholder_form_tests.rs`; every
 admitted family there has a withheld control of the same shape.
 
 The secret policy version moved to 13. Verdicts moved one way: files policy 12
@@ -199,8 +201,13 @@ four-word phrase stays a passphrase), and a marker followed by a quoted literal.
   `src/protocol/tools.rs` pins that earlier ruling (H1); changing it is an owner
   decision.
 - `$NAME` with an upper-case name of 2 or more characters, and `$(name)` with a
-  one-case identifier, are references (`is_name_reference`). A lower-case `$name`,
-  `$(echo ...)` and a mixed-case command name stay withheld.
+  one-case identifier, are references (`is_name_reference`) when the name reads as
+  one: it contains key, secret, token, pass, pwd, auth or credential, or it is
+  `_`-joined segments of letters only. In JSON, TOML, plain YAML and Python, JS or
+  Rust string literals `$` does not expand, so the literal is the value; a random
+  name (`$` plus upper-case letters and digits, or one run of letters) stays
+  withheld on every path class. A lower-case `$name`, `$(echo ...)` and a
+  mixed-case command name stay withheld.
 
 ### Vendor-prefixed fill-ins (`is_prefixed_fill_in`)
 
@@ -213,21 +220,51 @@ word after `your`, a longer prefix segment, or a third prefix segment stay withh
 ### URL passwords (`uri_password_is_reference`)
 
 A password that is a `<word>` group (one-case letter words joined by `_` or `-`),
-`${NAME}`, `$NAME` or `$(name)` carries no literal, so it is admitted on any host.
+`${NAME}`, `$NAME` or `$(name)` carries no literal, so it is admitted on any host,
+provided the user half reads as a word (`uri_user_is_word_like`: no run of 16 or
+more letters and digits that mixes both). A literal token in the user position
+next to a variable password falls through to the check that both halves are
+placeholders.
 Word passwords such as `changeme` or `password` on a real host stay withheld (F7).
 
 ### Authorization headers
 
-`secret.authorization-header` now uses the shared placeholder check, so
-`Bearer YOUR_API_KEY` is admitted when nothing quoted follows it. `YourAccessToken`
-stays withheld.
+`secret.authorization-header` accepts only strict fill-ins (`is_fill_in`): `your`
+followed by 1 to 6 one-case words of letters only, with an optional vendor prefix
+of up to 2 short segments. So `Bearer YOUR_API_KEY` and `Bearer rr_your_api_key` are
+admitted when nothing quoted follows them. The older `your_` plus any letters and
+digits, and the fixed words (`changeme`, `placeholder`, `redacted`), are not
+accepted for this rule: a placeholder word sent to a real host is a real, weak
+credential (F7). `YourAccessToken` stays withheld.
+
+### Where the leftover-text walk starts
+
+`right_hand_side_continuation` steps over a quote at the end of the capture only
+when it closes a literal. A quote just before the capture is that evidence.
+Otherwise `literal_open_at` reads the line from its start, tracking the one literal
+that is open (a quote of another kind inside it is content, not a delimiter). With
+no literal open the quote opens a glued literal (`API_TOKEN=$TOKEN_PREFIX"..."`),
+and the walk starts on it so the fence test reads that literal. With a literal
+open, the walk resumes past that literal's closing delimiter, and the span up to it
+is fence-tested first; a literal that does not close on the line, or a line longer
+than `QUOTE_PARITY_LINE_BOUND`, leaves the capture not exempt. A capture that itself opens a literal which does not close on the line
+(a JS or TS template literal holding a marker, with the value on later lines) is
+not exempt either. This moved row X3 in `comma_continuation_d1_matrix_pins` from
+clean to withheld: it is exactly the glued-literal leak, and the count-based
+check avoids the never-quoted fixture cost that the deferred D4 mate check carried
+(`specs/023-raw-read-admission-gate/MATRIX-D1.md`), because there the literal is
+open on the same line and the step is still taken.
 
 ### Accepted costs (policy 13)
 
 - `your_` followed by any letters and digits was already a placeholder for
-  context-assignment; it now also covers Authorization headers.
+  context-assignment and stays one there.
 - A real passphrase written in brackets that contains a redaction word is admitted.
-- A real password that is `$` plus upper-case letters, digits and `_` is admitted.
+- A real password that is `$` plus a name holding a credential word, or `_`-joined
+  letter segments, is admitted.
+- A quoted fallback after a placeholder (`"$API_SECRET" if x else "<value>"`) is
+  fence-tested only when the fallback has no whitespace, `#` or quote inside;
+  this was already true for `${X}` and `[redacted]` and is not changed here.
 
 ### Not changed (policy 13)
 

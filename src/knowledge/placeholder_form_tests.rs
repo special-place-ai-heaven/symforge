@@ -719,3 +719,197 @@ fn vendor_prefixed_fill_in_controls_stay_withheld() {
     }
     check(rows);
 }
+
+#[test]
+fn placeholder_glued_to_an_opening_quote_stays_withheld() {
+    let real = real();
+    let token = "API_TOKEN=";
+    let forms = [
+        ("dollar name", ["$TOKEN_PREFIX\"", &real, ")\""].concat()),
+        ("braced name", ["${TOKEN_PREFIX}\"", &real, "\""].concat()),
+        ("command name", ["$(TOKEN_PREFIX)'", &real, "]'"].concat()),
+    ];
+    let mut rows = Vec::new();
+    for (form, value) in &forms {
+        for (path, lead) in [
+            (".env", ""),
+            ("deploy/run.sh", "export "),
+            ("Dockerfile", "ENV "),
+            ("docker-compose.yml", "      - "),
+        ] {
+            rows.push((
+                format!("{form} {path}"),
+                path,
+                [lead, token, value, "\n"].concat(),
+                Verdict::Withheld,
+            ));
+        }
+    }
+    let upper = secret_word().to_uppercase();
+    rows.push((
+        "reference closing an enclosing rust literal".to_string(),
+        "src/compose.rs",
+        ["let compose = \"API_", &upper, "=$API_", &upper, "\";\n"].concat(),
+        Verdict::Clean,
+    ));
+    rows.push((
+        "apostrophe inside an earlier literal".to_string(),
+        "src/compose.ts",
+        [
+            "const args = [\"it's set\", \"API_",
+            &upper,
+            "=$API_",
+            &upper,
+            "\"];\n",
+        ]
+        .concat(),
+        Verdict::Clean,
+    ));
+    rows.push((
+        "reference quoted inside a single-quoted command".to_string(),
+        "src/compose.ts",
+        [
+            "const cmd = 'echo \"API_",
+            &upper,
+            "=$API_",
+            &upper,
+            "\"';\n",
+        ]
+        .concat(),
+        Verdict::Clean,
+    ));
+    rows.push((
+        "glued literal inside a single-quoted command".to_string(),
+        "src/compose.ts",
+        ["const cmd = '", token, "$TOKEN_PREFIX\"", &real, "\"';\n"].concat(),
+        Verdict::Withheld,
+    ));
+    rows.push((
+        "double quote inside an earlier single-quoted literal".to_string(),
+        "deploy/run.sh",
+        ["echo 'say \"hi'; ", token, "$TOKEN_PREFIX\"", &real, "\"\n"].concat(),
+        Verdict::Withheld,
+    ));
+    check(rows);
+}
+
+#[test]
+fn dollar_names_that_do_not_read_as_references_stay_withheld() {
+    let random_upper = ["$K7Q2", "PZ9X", "W4M8"].concat();
+    let random_letters = ["$QZXW", "VKPL", "MRTB"].concat();
+    let mut rows = Vec::new();
+    for value in [&random_upper, &random_letters] {
+        rows.extend(in_every_language(value, value, Verdict::Withheld));
+        rows.push((
+            format!("{value} toml"),
+            "config/app.toml",
+            ["api_key = \"", value, "\"\n"].concat(),
+            Verdict::Withheld,
+        ));
+        rows.push((
+            format!("{value} uri"),
+            "deploy/app.yaml",
+            ["url: postgres://app:", value, "@prod-db/app\n"].concat(),
+            Verdict::Withheld,
+        ));
+    }
+    rows.push((
+        "command around random upper".to_string(),
+        "deploy/app.yaml",
+        ["api_key: \"$(", &random_upper[1..], ")\"\n"].concat(),
+        Verdict::Withheld,
+    ));
+    check(rows);
+}
+
+#[test]
+fn authorization_header_admits_only_strict_fill_ins() {
+    let real = real();
+    let header = ["Author", "ization: Bearer "].concat();
+    let rows = vec![
+        (
+            "your then real body".to_string(),
+            "docs/api.md",
+            [&header, "your_", &real, "\n"].concat(),
+            Verdict::Withheld,
+        ),
+        (
+            "placeholder word against a real host".to_string(),
+            "docs/api.md",
+            [
+                "curl -H \"",
+                &header,
+                "changeme\" https://api.prod-billing.net/v1\n",
+            ]
+            .concat(),
+            Verdict::Withheld,
+        ),
+        (
+            "dashed fill-in".to_string(),
+            "docs/api.md",
+            [&header, "your-api-key\n"].concat(),
+            Verdict::Clean,
+        ),
+    ];
+    check(rows);
+}
+
+#[test]
+fn uri_user_token_beside_a_variable_password_stays_withheld() {
+    let real = real();
+    let password = password_word().to_uppercase();
+    let rows = vec![
+        (
+            "real token as user".to_string(),
+            "deploy/app.yaml",
+            [
+                "url: https://",
+                &real,
+                ":$API_",
+                &password,
+                "@api.prod-billing.net/v1\n",
+            ]
+            .concat(),
+            Verdict::Withheld,
+        ),
+        (
+            "variable user and password".to_string(),
+            "deploy/app.yaml",
+            [
+                "url: postgres://${DB_USER}:${DB_",
+                &password,
+                "}@db.internal/app\n",
+            ]
+            .concat(),
+            Verdict::Clean,
+        ),
+    ];
+    check(rows);
+}
+
+#[test]
+fn marker_opening_an_unclosed_template_literal_stays_withheld() {
+    let real = real();
+    let rows = vec![
+        (
+            "typescript template spanning lines".to_string(),
+            "src/redact.ts",
+            ["const api", "Sec", "ret = `[hidden]\n", &real, "\n`;\n"].concat(),
+            Verdict::Withheld,
+        ),
+        (
+            "javascript template spanning lines".to_string(),
+            "src/redact.js",
+            [
+                "const api",
+                "Sec",
+                "ret = `***REDACTED***\n",
+                &real,
+                "\n`;\n",
+            ]
+            .concat(),
+            Verdict::Withheld,
+        ),
+    ];
+    check(rows);
+}

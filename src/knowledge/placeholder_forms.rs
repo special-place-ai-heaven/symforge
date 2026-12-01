@@ -18,6 +18,16 @@ const REDACTION_MARKER_MAX_WORD_LEN: usize = 16;
 const FILL_IN_PREFIX_MAX_SEGMENTS: usize = 2;
 const FILL_IN_PREFIX_MAX_SEGMENT_LEN: usize = 8;
 const FILL_IN_MAX_WORDS: usize = 6;
+const REFERENCE_NAME_WORDS: [&str; 7] = [
+    "key",
+    "secret",
+    "token",
+    "pass",
+    "pwd",
+    "auth",
+    "credential",
+];
+const URI_USER_TOKEN_RUN: usize = 16;
 
 pub(super) fn is_redaction_marker(value: &str) -> bool {
     let interior = match value
@@ -50,6 +60,14 @@ pub(super) fn is_redaction_marker(value: &str) -> bool {
 }
 
 pub(super) fn is_prefixed_fill_in(value: &str) -> bool {
+    fill_in_with_prefix(value, 1)
+}
+
+pub(super) fn is_fill_in(value: &[u8]) -> bool {
+    std::str::from_utf8(value).is_ok_and(|value| fill_in_with_prefix(value, 0))
+}
+
+fn fill_in_with_prefix(value: &str, min_prefix_segments: usize) -> bool {
     let segments: Vec<&str> = value.split(['_', '-']).collect();
     let Some(marker) = segments
         .iter()
@@ -58,7 +76,7 @@ pub(super) fn is_prefixed_fill_in(value: &str) -> bool {
         return false;
     };
     let (prefix, words) = (&segments[..marker], &segments[marker + 1..]);
-    (1..=FILL_IN_PREFIX_MAX_SEGMENTS).contains(&prefix.len())
+    (min_prefix_segments..=FILL_IN_PREFIX_MAX_SEGMENTS).contains(&prefix.len())
         && prefix.iter().all(|segment| {
             (1..=FILL_IN_PREFIX_MAX_SEGMENT_LEN).contains(&segment.len())
                 && segment.bytes().all(|byte| byte.is_ascii_alphanumeric())
@@ -76,12 +94,30 @@ pub(super) fn is_name_reference(value: &str) -> bool {
         .strip_prefix("$(")
         .and_then(|rest| rest.strip_suffix(')'))
     {
-        return is_one_case_identifier(name);
+        return is_one_case_identifier(name) && reads_as_reference_name(name);
     }
     value.strip_prefix('$').is_some_and(|name| {
         name.len() >= 2
             && name.starts_with(|character: char| character.is_ascii_uppercase())
             && is_one_case_identifier(name)
+            && reads_as_reference_name(name)
+    })
+}
+
+fn reads_as_reference_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    REFERENCE_NAME_WORDS.iter().any(|word| lower.contains(word))
+        || (name.contains('_')
+            && name.split('_').all(|segment| {
+                !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_alphabetic())
+            }))
+}
+
+pub(super) fn uri_user_is_word_like(user: &[u8]) -> bool {
+    !user.split(|byte| !byte.is_ascii_alphanumeric()).any(|run| {
+        run.len() >= URI_USER_TOKEN_RUN
+            && run.iter().any(u8::is_ascii_digit)
+            && run.iter().any(u8::is_ascii_alphabetic)
     })
 }
 

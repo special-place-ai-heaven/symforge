@@ -79,6 +79,7 @@ pub fn decode_searchable_text(bytes: &[u8]) -> Result<DecodedText<'_>, std::str:
 /// lookups admit previously withheld code, requiring admissions to be re-scouted.
 /// Bumped to 12: parser-owned YAML flow values and punctuation outside complete
 /// Markdown code spans admit markers that policy 11 mistook for credential text.
+/// Bumped to 13: see docs/solutions/secret-detector-code-false-positives.md.
 pub const SECRET_POLICY_VERSION: u32 = 13;
 pub const SECRET_SCAN_MAX_BYTES: usize = crate::domain::index::METADATA_ONLY_CODE_BYTES as usize;
 /// The one reserved rule id every [`DetectorFailure`] collapses onto. Public so
@@ -87,6 +88,7 @@ pub const SECRET_SCAN_MAX_BYTES: usize = crate::domain::index::METADATA_ONLY_COD
 pub const INDETERMINATE_RULE_ID: &str = "secret.detector.indeterminate";
 const CONTEXT_ASSIGNMENT_RULE_ID: &str = "secret.context-assignment";
 const URI_CREDENTIALS_RULE_ID: &str = "secret.uri-credentials";
+const AUTHORIZATION_RULE_ID: &str = "secret.authorization-header";
 /// Mirrors the `{8,}` payload floor inside that rule's pattern.
 const CONTEXT_ASSIGNMENT_MIN_PAYLOAD: usize = 8;
 /// Bytes of right-hand-side expression the exemption test will read. Five to six
@@ -289,16 +291,13 @@ pub fn scan_secret_spans(path: &str, bytes: &[u8]) -> SecretSpansScan {
                 continue;
             }
             if rule.placeholders_allowed
-                && (is_placeholder_capture(
+                && capture_is_placeholder(
+                    rule.id,
                     bytes,
                     secret.start()..secret.end(),
                     scan_path,
                     &source_syntax,
-                ) || is_angle_placeholder(
-                    bytes,
-                    secret.start(),
-                    relaxed.then_some(secret.end()),
-                ))
+                )
             {
                 if right_hand_side_continuation(
                     bytes,
@@ -375,7 +374,7 @@ fn compile_secret_rules() -> Result<Vec<SecretRule>, DetectorFailure> {
             false,
         ),
         (
-            "secret.authorization-header",
+            AUTHORIZATION_RULE_ID,
             &[b"authorization"],
             r"(?i)authorization[ \t]*[:=][ \t]*(?:bearer|basic)[ \t]+([A-Za-z0-9._~+/=-]{8,})",
             1,
@@ -489,6 +488,24 @@ fn is_placeholder(value: &[u8]) -> bool {
     ) || (has_placeholder_prefix(normalized.as_bytes())
         && is_placeholder_name(normalized.as_bytes()))
         || is_placeholder_only_expression(&normalized)
+}
+
+fn capture_is_placeholder(
+    rule_id: &str,
+    bytes: &[u8],
+    value_span: std::ops::Range<usize>,
+    scan_path: ScanPath,
+    syntax: &std::cell::OnceCell<AssignmentSyntax>,
+) -> bool {
+    if rule_id == AUTHORIZATION_RULE_ID {
+        return placeholder_forms::is_fill_in(&bytes[value_span]);
+    }
+    is_placeholder_capture(bytes, value_span.clone(), scan_path, syntax)
+        || is_angle_placeholder(
+            bytes,
+            value_span.start,
+            scan_path.relaxed.then_some(value_span.end),
+        )
 }
 
 fn is_placeholder_capture(
@@ -732,13 +749,23 @@ fn right_hand_side_continuation(
         .checked_sub(1)
         .and_then(|index| bytes.get(index).copied())
         .filter(|byte| matches!(byte, b'"' | b'\'' | b'`'));
-    match (opener, bytes.get(capture_end)) {
-        (_, Some(b'"' | b'\'' | b'`')) => Some(capture_end + 1),
+    match (opener, bytes.get(capture_end).copied()) {
+        (Some(_), Some(b'"' | b'\'' | b'`')) => Some(capture_end + 1),
         (Some(quote), _) => {
             closing_delimiter_after(bytes, capture_end, quote).map(|close| close + 1)
         }
+        (None, Some(b'"' | b'\'' | b'`')) => {
+            match literal_open_at(bytes, capture_end, quote_parity.unwrap_or(false)) {
+                Some(None) => Some(capture_end),
+                Some(Some(open)) => {
+                    let close = unescaped_delimiter_after(bytes, capture_end, open)?;
+                    (!span_fences_payload(&bytes[capture_end..close])).then_some(close + 1)
+                }
+                None => None,
+            }
+        }
         (None, _) => quote_parity
-            .and_then(|rust| enclosing_literal_end(bytes, capture_end, rust))
+            .and_then(|rust| enclosing_literal_end(bytes, capture_start, capture_end, rust))
             .unwrap_or(Some(capture_end)),
     }
 }
@@ -777,9 +804,16 @@ fn sole_open_delimiter(bytes: &[u8], at: usize, rust: bool) -> Option<u8> {
     }
 }
 
-fn enclosing_literal_end(bytes: &[u8], capture_end: usize, rust: bool) -> Option<Option<usize>> {
+fn enclosing_literal_end(
+    bytes: &[u8],
+    capture_start: usize,
+    capture_end: usize,
+    rust: bool,
+) -> Option<Option<usize>> {
     let delimiter = sole_open_delimiter(bytes, capture_end, rust)?;
-    let close = unescaped_delimiter_after(bytes, capture_end, delimiter)?;
+    let Some(close) = unescaped_delimiter_after(bytes, capture_end, delimiter) else {
+        return (bytes.get(capture_start) == Some(&delimiter)).then_some(None);
+    };
     if span_fences_payload(&bytes[capture_end..close]) {
         return Some(None);
     }
@@ -868,7 +902,14 @@ fn uri_credentials_are_placeholder(
     userinfo_end: usize,
 ) -> bool {
     let userinfo = &bytes[userinfo_start..userinfo_end];
-    if placeholder_forms::uri_password_is_reference(userinfo) {
+    let user_end = userinfo_start.saturating_sub(1);
+    let user_start = bytes[..user_end]
+        .iter()
+        .rposition(|byte| *byte == b'/')
+        .map_or(0, |index| index + 1);
+    if placeholder_forms::uri_password_is_reference(userinfo)
+        && placeholder_forms::uri_user_is_word_like(&bytes[user_start..user_end])
+    {
         return true;
     }
     let placeholder_userinfo = is_placeholder(userinfo)
@@ -1393,6 +1434,39 @@ fn proven_literal_end(
 /// comment, a raw-string hash count) reports "inside", which fails closed.
 fn match_is_inside_string_literal(bytes: &[u8], value_start: usize, rust: bool) -> bool {
     open_literal_delimiters(bytes, value_start, rust).contains(&true)
+}
+
+fn literal_open_at(bytes: &[u8], at: usize, rust: bool) -> Option<Option<u8>> {
+    let window_start = at.saturating_sub(QUOTE_PARITY_LINE_BOUND);
+    if window_start > 0 && !bytes[window_start..at].contains(&b'\n') {
+        return None;
+    }
+    let line_start = bytes[..at]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |index| index + 1);
+    let mut open = None;
+    let mut index = line_start;
+    while index < at {
+        let byte = bytes[index];
+        match (open, byte) {
+            (_, b'\\') => {
+                index += 2;
+                continue;
+            }
+            (None, b'\'')
+                if rust
+                    && bytes
+                        .get(index + 1)
+                        .is_some_and(|next| next.is_ascii_alphabetic() || *next == b'_')
+                    && bytes.get(index + 2) != Some(&b'\'') => {}
+            (None, b'"' | b'\'' | b'`') => open = Some(byte),
+            (Some(quote), _) if byte == quote => open = None,
+            _ => {}
+        }
+        index += 1;
+    }
+    Some(open)
 }
 
 fn open_literal_delimiters(bytes: &[u8], value_start: usize, rust: bool) -> [bool; 3] {
@@ -2025,16 +2099,13 @@ pub fn scan_secret_bytes(path: &str, bytes: &[u8]) -> SecretScan {
                 continue;
             }
             if rule.placeholders_allowed
-                && (is_placeholder_capture(
+                && capture_is_placeholder(
+                    rule.id,
                     bytes,
                     secret.start()..secret.end(),
                     scan_path,
                     &source_syntax,
-                ) || is_angle_placeholder(
-                    bytes,
-                    secret.start(),
-                    relaxed.then_some(secret.end()),
-                ))
+                )
             {
                 // The CAPTURE is a placeholder — but that exempts the capture,
                 // not the expression it sits in. A placeholder in one operand
@@ -2894,7 +2965,7 @@ mod tests {
                 "X3 js unquoted capture before fence",
                 "src/probe.js",
                 ["const ", &token, " = placeholder\"", &v, "\", \"x"].concat(),
-                MxVerdict::Clean,
+                MxVerdict::Sensitive(1),
             ),
             (
                 "X1 js apostrophe in placeholder literal",
