@@ -1997,8 +1997,9 @@ fn is_symforge_entry(entry: &Value) -> bool {
 
 /// Merge `new_entries` into the `event_key` array of the hooks object.
 ///
-/// Existing symforge entries (identified by `is_symforge_entry`) are filtered
-/// out before appending the fresh entries, which achieves idempotency.
+/// Existing symforge hooks are removed from their entries (an entry left with
+/// no hooks is dropped) before appending the fresh entries, which achieves
+/// idempotency without losing a user hook that shared an entry.
 fn merge_event_entries(
     hooks: &mut serde_json::Map<String, Value>,
     event_key: &str,
@@ -2009,16 +2010,14 @@ fn merge_event_entries(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let (installed, mut retained): (Vec<Value>, Vec<Value>) =
-        existing.into_iter().partition(is_symforge_entry);
-
-    let raised = installed
+    let raised = existing
         .iter()
         .filter_map(|entry| entry["hooks"].as_array())
         .flatten()
         .filter(|hook| is_symforge_hook(hook))
         .filter_map(|hook| hook["timeout"].as_u64())
         .max();
+    let mut retained = without_symforge_hooks(existing);
     if let Some(raised) = raised {
         for hook in new_entries
             .iter_mut()
@@ -2043,10 +2042,24 @@ fn remove_symforge_entries(hooks: &mut serde_json::Map<String, Value>, event_key
         return;
     };
     let before = entries.len();
-    entries.retain(|entry| !is_symforge_entry(entry));
+    *entries = without_symforge_hooks(std::mem::take(entries));
     if entries.is_empty() && before > 0 {
         hooks.remove(event_key);
     }
+}
+
+fn without_symforge_hooks(entries: Vec<Value>) -> Vec<Value> {
+    entries
+        .into_iter()
+        .filter_map(|mut entry| {
+            if !is_symforge_entry(&entry) {
+                return Some(entry);
+            }
+            let hooks = entry["hooks"].as_array_mut()?;
+            hooks.retain(|hook| !is_symforge_hook(hook));
+            (!hooks.is_empty()).then_some(entry)
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -3975,6 +3988,41 @@ mod tests {
             sync_hooks_into_settings_for(&settings_path, binary, InitSurface::Code).unwrap(),
             ConfigSync::Unchanged
         );
+    }
+
+    #[test]
+    fn test_init_keeps_user_hooks_that_share_an_entry_with_a_symforge_hook() {
+        let guard = json!({"type": "command", "command": "/some/other/guard", "timeout": 3});
+        let formatter = json!({"type": "command", "command": "/some/formatter", "timeout": 4});
+        let mut pre_tool = symforge_hook_entry(" pre-tool", 10);
+        pre_tool["matcher"] = json!("Read|Edit|Write|Grep");
+        pre_tool["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(guard.clone());
+        let mut post_tool = symforge_hook_entry(" --background", 10);
+        post_tool["matcher"] = json!("Read|Edit|Write|Grep");
+        post_tool["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, formatter.clone());
+
+        let result = run_merge(json!({"hooks": {
+            "PreToolUse": [pre_tool],
+            "PostToolUse": [post_tool],
+        }}));
+
+        assert_eq!(
+            result["hooks"]["PreToolUse"],
+            json!([{"matcher": "Read|Edit|Write|Grep", "hooks": [guard]}])
+        );
+        let post = result["hooks"]["PostToolUse"].as_array().unwrap();
+        assert_eq!(
+            post[0],
+            json!({"matcher": "Read|Edit|Write|Grep", "hooks": [formatter]})
+        );
+        assert_eq!(post.len(), 2, "{}", result["hooks"]);
+        assert!(is_symforge_entry(&post[1]));
     }
 
     #[test]
