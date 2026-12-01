@@ -251,10 +251,21 @@ impl PendingImpact {
     }
 }
 
+type ImpactFileKey = (PathBuf, String);
+
 #[derive(Debug, Default)]
 struct PendingImpacts {
     entries: Vec<PendingImpact>,
-    forgets: u64,
+    forgets: HashMap<ImpactFileKey, u64>,
+}
+
+impl PendingImpacts {
+    fn forgets_of(&self, root: &std::path::Path, path: &str) -> u64 {
+        self.forgets
+            .get(&(root.to_path_buf(), path.to_string()))
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -264,7 +275,7 @@ pub struct ImpactFollowUps {
 
 pub struct ClaimedImpacts {
     pub entries: Vec<PendingImpact>,
-    forgets_at_claim: u64,
+    forgets_at_claim: Vec<u64>,
 }
 
 impl ImpactFollowUps {
@@ -296,7 +307,10 @@ impl ImpactFollowUps {
         pending
             .entries
             .retain(|entry| entry.root != root || entry.path != path);
-        pending.forgets += 1;
+        *pending
+            .forgets
+            .entry((root.to_path_buf(), path.to_string()))
+            .or_default() += 1;
     }
 
     pub fn claim(&self, hook_session: &str, root: &std::path::Path) -> ClaimedImpacts {
@@ -308,15 +322,25 @@ impl ImpactFollowUps {
             .into_iter()
             .partition(|entry| entry.hook_session == hook_session && entry.root == root);
         pending.entries = kept;
+        let forgets_at_claim = entries
+            .iter()
+            .map(|entry: &PendingImpact| pending.forgets_of(&entry.root, &entry.path))
+            .collect();
         ClaimedImpacts {
             entries,
-            forgets_at_claim: pending.forgets,
+            forgets_at_claim,
         }
     }
 
     pub fn restore(&self, claimed: &ClaimedImpacts, entry: PendingImpact) {
         let mut pending = self.pending.lock();
-        if pending.forgets != claimed.forgets_at_claim
+        let forgets_at_claim = claimed
+            .entries
+            .iter()
+            .zip(&claimed.forgets_at_claim)
+            .find(|(held, _)| held.same_file(&entry))
+            .map(|(_, forgets)| *forgets);
+        if forgets_at_claim != Some(pending.forgets_of(&entry.root, &entry.path))
             || pending.entries.iter().any(|held| held.same_file(&entry))
         {
             return;
@@ -590,8 +614,17 @@ mod tests {
         assert_eq!(newer.entries[0].content_hash, "h2");
 
         follow_ups.forget(root, "src/b.rs");
+        follow_ups.forget(std::path::Path::new("other"), "src/a.rs");
         follow_ups.restore(&newer, newer.entries[0].clone());
+        let unrelated = follow_ups.claim("session-a", root);
+        assert_eq!(
+            unrelated.entries, newer.entries,
+            "an answer for another file must not drop this note"
+        );
+
+        follow_ups.forget(root, "src/a.rs");
+        follow_ups.restore(&unrelated, unrelated.entries[0].clone());
         assert!(follow_ups.claim("session-a", root).entries.is_empty());
-        assert_eq!(follow_ups.claim("session-b", root).entries.len(), 1);
+        assert_eq!(follow_ups.claim("session-b", root).entries.len(), 0);
     }
 }

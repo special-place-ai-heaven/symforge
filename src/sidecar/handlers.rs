@@ -830,9 +830,13 @@ fn delivered_impact_follow_ups(
             &mut cache,
             &mut hook_impact_refusal,
         );
-        let Ok(file_impact::PublishedImpact::Ready(render)) = answer else {
-            state.impact_follow_ups.restore(&claimed, entry);
-            continue;
+        let render = match answer {
+            Ok(file_impact::PublishedImpact::Ready(render)) => render,
+            Ok(file_impact::PublishedImpact::NoBaseline(_)) => continue,
+            _ => {
+                state.impact_follow_ups.restore(&claimed, entry);
+                continue;
+            }
         };
         let text = apply_impact_stats(state, HOOK_RENDER_OPTIONS, render).text;
         let heading = format!("── Impact: {} ──\n", entry.path);
@@ -921,7 +925,9 @@ async fn impact_hook_text(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .map_err(impact_status)?;
-        if let file_impact::PublishedImpact::Ready(render) = answer {
+        if let file_impact::PublishedImpact::Ready(render)
+        | file_impact::PublishedImpact::NoBaseline(render) = answer
+        {
             state.impact_follow_ups.forget(&root, &path);
             return Ok(apply_impact_stats(state, HOOK_RENDER_OPTIONS, render).text);
         }
@@ -3454,6 +3460,7 @@ mod tests {
     struct PendingEditProject {
         project: tempfile::TempDir,
         port: u16,
+        state: SidecarState,
     }
 
     async fn project_with_a_pending_edit(session: Option<&str>) -> PendingEditProject {
@@ -3482,7 +3489,11 @@ mod tests {
             "src/db.rs",
             shared.current_project_generation(),
         );
-        PendingEditProject { project, port }
+        PendingEditProject {
+            project,
+            port,
+            state,
+        }
     }
 
     async fn hook_outline_of_other(port: u16, session: &str) -> String {
@@ -3515,6 +3526,28 @@ mod tests {
         assert!(next.contains("[Added]   fn close"), "{next}");
         let after = hook_outline_of_other(pending.port, "session-a").await;
         assert!(!after.contains("Impact of your edit"), "{after}");
+        drop(pending.project);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hook_follow_up_says_nothing_when_another_reader_took_the_copy_from_before_the_edit() {
+        let pending = project_with_a_pending_edit(Some("session-a")).await;
+        let shared = pending.state.index.data_plane().clone();
+        let taken = shared.take_pre_update_snapshot_at_generation(
+            "src/db.rs",
+            shared.current_project_generation(),
+        );
+        assert!(
+            taken.is_some(),
+            "the publication kept a copy from before the edit"
+        );
+
+        let next = hook_outline_of_other(pending.port, "session-a").await;
+        assert!(
+            !next.contains("Impact of your edit"),
+            "without the copy from before the edit the change cannot be shown: {next}"
+        );
+        assert!(!next.contains("unchanged"), "{next}");
         drop(pending.project);
     }
 

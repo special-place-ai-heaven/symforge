@@ -384,6 +384,7 @@ pub(crate) fn observe_disk(abs_path: &Path) -> DiskObservation {
 
 pub(crate) enum PublishedImpact {
     Ready(ImpactRender),
+    NoBaseline(ImpactRender),
     NotYet,
 }
 
@@ -471,11 +472,20 @@ Status: temporarily unreadable — last-valid state retained"
             .ok_or(ImpactFailure::NotFound)?;
         (symbol_snapshots(file), file.content.clone())
     };
-    let content_identical = pre_update.is_none();
-    let (pre_symbols, pre_content) = match pre_update {
-        Some(pre) => pre_update_baseline(pre),
-        None => (post_symbols.clone(), Some(post_content.clone())),
+    let Some(pre) = pre_update else {
+        return render_edit_diff(
+            path,
+            post_symbols.clone(),
+            Some(post_content.clone()),
+            &published,
+            post_symbols,
+            post_content,
+            true,
+            cache,
+        )
+        .map(PublishedImpact::NoBaseline);
     };
+    let (pre_symbols, pre_content) = pre_update_baseline(pre);
     render_edit_diff(
         path,
         pre_symbols,
@@ -483,7 +493,7 @@ Status: temporarily unreadable — last-valid state retained"
         &published,
         post_symbols,
         post_content,
-        content_identical,
+        false,
         cache,
     )
     .map(PublishedImpact::Ready)
