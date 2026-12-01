@@ -35,6 +35,8 @@ ledger_events: 0
 project_root: {root}
 index_ready: true
 index_files: 1
+git_head: none (the project root is not a git repository)
+git_head_at_publication: none (no commit was recorded)
 ──
 project: {project}
 index_symbols: 1

@@ -223,6 +223,8 @@ pub struct StatusObservation<'a> {
     /// SF-DOG-04 headline label from the same published generation as
     /// `index_ready` and the counts.
     pub index_trust: &'static str,
+    pub index_stale_because: Option<String>,
+    pub git_head_lines: Vec<String>,
     pub index_files: usize,
     pub index_symbols: usize,
     pub ledger: &'a SessionLedger,
@@ -253,6 +255,7 @@ pub fn render_status_body(request: &StelStatusRequest, observed: StatusObservati
         observed.session_tokens,
     )
     .with_index_trust(observed.index_trust)
+    .with_index_detail(observed.index_stale_because, observed.git_head_lines)
     // US3/T029: surface the durable ledger subsystem state so
     // restart-survival is observable from `status`.
     .with_durable_ledger(durable_ledger_state(observed.store));

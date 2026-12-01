@@ -9125,6 +9125,16 @@ impl SymForgeServer {
                 index_ready: published.health.status
                     == crate::live_index::PublishedIndexStatus::Ready,
                 index_trust: crate::live_index::store::TrustHeadline::of(&published).label(),
+                index_stale_because:
+                    crate::index_lifecycle::guidance::health::stale_reasons_in_words(
+                        &published.freshness,
+                        &published.live.manifest_entries,
+                    ),
+                git_head_lines: crate::index_lifecycle::guidance::health::status_git_head_lines(
+                    self.capture_repo_root().as_deref(),
+                    &published,
+                )
+                .into(),
                 index_files: published.health.file_count,
                 index_symbols: published.health.symbol_count,
                 ledger: &ledger,
@@ -15287,6 +15297,8 @@ mod tests {
         project_root: {root}\n\
         index_ready: true\n\
         index_files: 1\n\
+        git_head: none (the project root is not a git repository)\n\
+        git_head_at_publication: none (no commit was recorded)\n\
         ──\n\
         project: {project}\n\
         index_symbols: 1\n\
@@ -15361,6 +15373,215 @@ mod tests {
             format!(
                 "{golden}\ncalibration_reset: cleared 0 sample(s) + active tuning (state -> deferred)"
             )
+        );
+    }
+
+    fn server_with_failed_observations(
+        root: &Path,
+        failures: &[(&str, crate::domain::FileDisposition)],
+    ) -> (SymForgeServer, crate::live_index::SharedIndex) {
+        let shared = crate::live_index::LiveIndex::load(root).expect("index");
+        for (path, disposition) in failures {
+            let scouted = shared
+                .scout_plan()
+                .expect("cold scout plan")
+                .entries
+                .iter()
+                .find(|entry| entry.path.normalized_utf8.as_deref() == Some(*path))
+                .expect("scouted file")
+                .clone();
+            assert!(
+                shared
+                    .publish_terminal_disposition_at_generation(
+                        path,
+                        scouted,
+                        disposition.clone(),
+                        shared.current_project_generation(),
+                        shared.published_state().generation,
+                    )
+                    .is_some(),
+                "{path} must publish"
+            );
+        }
+        let server = SymForgeServer::new(
+            shared.clone(),
+            "stale-detail".to_string(),
+            std::sync::Arc::new(parking_lot::Mutex::new(
+                crate::watcher::WatcherInfo::default(),
+            )),
+            Some(root.to_path_buf()),
+            None,
+        );
+        (server, shared)
+    }
+
+    fn write_stale_detail_fixture(root: &Path) {
+        for name in ["main", "locked", "moving"] {
+            fs::write(
+                root.join(format!("{name}.rs")),
+                format!("fn {name}() {{}}\n"),
+            )
+            .expect("source");
+        }
+    }
+
+    #[test]
+    fn status_explains_a_stale_trust_in_plain_words_for_each_reason() {
+        use crate::domain::FreshnessReason::*;
+        let repo = TempDir::new().expect("temp repo");
+        write_stale_detail_fixture(repo.path());
+        let (server, shared) = server_with_failed_observations(
+            repo.path(),
+            &[
+                (
+                    "locked.rs",
+                    crate::domain::FileDisposition::Unreadable {
+                        stage: crate::domain::AccessStage::FullRead,
+                        kind: crate::domain::AccessErrorKind::PermissionDenied,
+                    },
+                ),
+                (
+                    "moving.rs",
+                    crate::domain::FileDisposition::UnstableDuringRead,
+                ),
+            ],
+        );
+        let status = || server.render_stel_status_body(&crate::stel::StelStatusRequest::default());
+        let observed = status();
+        assert!(
+            observed.contains(
+                "index_trust: Ready (stale)\nindex_stale_because: 1 file could not be read and 1 \
+                 changed while being read; a reconcile sweep has not yet covered the whole tree \
+                 (full health has the detail)\n"
+            ),
+            "{observed}"
+        );
+        for (reasons, words) in [
+            (
+                vec![ReconciliationPending],
+                "a reconcile sweep has not yet covered the whole tree",
+            ),
+            (vec![WatcherUnavailable], "the file watcher is unavailable"),
+            (
+                vec![SnapshotVerificationFailed],
+                "snapshot verification failed",
+            ),
+            (
+                vec![DerivedPublicationPending],
+                "derived data publication is pending",
+            ),
+            (
+                vec![
+                    CatalogEntryCapacityExceeded,
+                    CatalogMetadataCapacityExceeded,
+                ],
+                "the catalog capacity was exceeded",
+            ),
+        ] {
+            shared.set_freshness_status(crate::domain::FreshnessStatus::Degraded {
+                last_valid_content_generation: 1,
+                reason_codes: reasons.clone(),
+            });
+            let body = status();
+            assert!(
+                body.contains(&format!(
+                    "\nindex_stale_because: {words} (full health has the detail)\n"
+                )),
+                "{reasons:?}: {body}"
+            );
+        }
+        shared.set_freshness_status(crate::domain::FreshnessStatus::Current);
+        let current = status();
+        assert!(!current.contains("index_stale_because"), "{current}");
+    }
+
+    #[tokio::test]
+    async fn full_health_names_files_that_changed_while_being_read() {
+        let repo = TempDir::new().expect("temp repo");
+        write_stale_detail_fixture(repo.path());
+        let (server, _shared) = server_with_failed_observations(
+            repo.path(),
+            &[(
+                "moving.rs",
+                crate::domain::FileDisposition::UnstableDuringRead,
+            )],
+        );
+        let full = server
+            .health(Parameters(super::HealthInput::default()))
+            .await;
+        assert!(
+            full.contains("\nFiles that changed while being read (1): moving.rs"),
+            "{full}"
+        );
+        assert!(!full.contains("Unreadable files ("), "{full}");
+    }
+
+    #[test]
+    fn status_reports_the_git_head_it_read_and_the_head_recorded_at_publication() {
+        let repo = TempDir::new().expect("temp repo");
+        fs::write(repo.path().join("lib.rs"), "pub fn answer() {}\n").expect("source");
+        let git = git2::Repository::init(repo.path()).expect("git init");
+        let signature = git2::Signature::now("t", "t@example.invalid").expect("signature");
+        let commit = |message: &str| {
+            let mut index = git.index().expect("git index");
+            index
+                .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+                .expect("stage");
+            index.write().expect("write index");
+            let tree = git
+                .find_tree(index.write_tree().expect("tree"))
+                .expect("tree");
+            let parent = git.head().ok().and_then(|head| head.peel_to_commit().ok());
+            git.commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                message,
+                &tree,
+                parent.as_ref().into_iter().collect::<Vec<_>>().as_slice(),
+            )
+            .expect("commit")
+        };
+        let first = commit("first");
+        let server = embed_parity_server(repo.path());
+        let generation = server
+            .index
+            .data_plane()
+            .published_generation()
+            .publication_generation;
+        let recorded = format!(
+            "\ngit_head_at_publication: {first} (recorded when generation {generation} was \
+             published)\n"
+        );
+        let body = server.render_stel_status_body(&crate::stel::StelStatusRequest::default());
+        assert!(
+            body.contains(&format!(
+                "\ngit_head: {first} (read by this status call; the index follows the working \
+                 tree, not a commit)\n"
+            )),
+            "{body}"
+        );
+        assert!(body.contains(&recorded), "{body}");
+
+        fs::write(repo.path().join("next.rs"), "pub fn next() {}\n").expect("source");
+        let second = commit("second");
+        let moved = server.render_stel_status_body(&crate::stel::StelStatusRequest::default());
+        assert!(
+            moved.contains(&format!("\ngit_head: {second} (")),
+            "{moved}"
+        );
+        assert!(moved.contains(&recorded), "{moved}");
+
+        let plain = TempDir::new().expect("non-git dir");
+        fs::write(plain.path().join("lib.rs"), "pub fn answer() {}\n").expect("source");
+        let plain_body = embed_parity_server(plain.path())
+            .render_stel_status_body(&crate::stel::StelStatusRequest::default());
+        assert!(
+            plain_body.contains(
+                "\ngit_head: none (the project root is not a git repository)\n\
+                 git_head_at_publication: none (no commit was recorded)\n"
+            ),
+            "{plain_body}"
         );
     }
 

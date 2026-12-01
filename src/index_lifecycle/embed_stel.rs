@@ -122,6 +122,16 @@ impl EmbeddedSourceHandle {
                 index_ready: published.health.status
                     == crate::live_index::PublishedIndexStatus::Ready,
                 index_trust: crate::live_index::store::TrustHeadline::of(&published).label(),
+                index_stale_because:
+                    crate::index_lifecycle::guidance::health::stale_reasons_in_words(
+                        &published.freshness,
+                        &published.live.manifest_entries,
+                    ),
+                git_head_lines: crate::index_lifecycle::guidance::health::status_git_head_lines(
+                    Some(&root),
+                    &published,
+                )
+                .into(),
                 index_files: published.health.file_count,
                 index_symbols: published.health.symbol_count,
                 ledger,

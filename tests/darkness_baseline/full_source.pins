@@ -210,7 +210,7 @@ cb81603481c9ec29010a03a0f156fde64255e8df040b2ebdbab6519ae234539f  index_lifecycl
 
 f205fdc0cb89cc5c2ceeb733f627888f2ac5199ad4d3a7d7d16964b97f47274a  index_lifecycle/embed_session.rs
 
-53a72a2e25ba8425a2b760dcc77f29a7455f731ec4f8f75b51e1f61913ecef96  index_lifecycle/embed_stel.rs
+c12606904804560dca0779321bedb76d1bfa46b371dd2690a52b637476097e56  index_lifecycle/embed_stel.rs
 
 2a81ab6694f8a078d2b1043fb8da995546b27552ff51d95a7343e553278473fb  index_lifecycle/embed_symbol.rs
 
@@ -256,7 +256,7 @@ b5cb134c71461b4e1946b80baaf8175ea4eba23f0325145d13e537b25fb9cc02  index_lifecycl
 
 7973759dbcb06ec38b0e8fc8046c85be6d6ac63f0d4c9f127fa49fdec9cae618  index_lifecycle/guidance/freshen.rs
 
-9e5ecd17ecd9b9b9699456bfdbae4840d627b9bbf48cf6e3bb0095a27758a3ea  index_lifecycle/guidance/health.rs
+88d6701972945755ff6eed9f69dc2b8ea0aba610052955771324715f2a6c81a0  index_lifecycle/guidance/health.rs
 
 1abb304ac628f7447070b90e9293cf7f372fb7f3a90f569737616b5ad68bdff2  index_lifecycle/guidance/impact.rs
 
@@ -582,7 +582,7 @@ bcc519ab243cc36c18e16e870fa4ceb62b1528d07744770ed8718a3436b0abfc  protocol/surfa
 
 71b2e138709a6c5b2c07f9990335eea66d9dd68885f61c6daa998a44b5af4b1c  protocol/tool_contract.rs
 
-95daa5a16cc23244a576fcb2504dc8a715e474e029d36057478189b173a1f947  protocol/tools.rs
+4d9a1b1f67443a89c98f12ccbca10ed2908c7a623c652226e377fa0aa00e9ed8  protocol/tools.rs
 
 ccaa0f8a3ff262982f65a97e4f41b0cdc5e73bb8b5cf6e0ccbac2139ae53ef0d  protocol/tools/tests/find_references.rs
 
@@ -616,7 +616,7 @@ e614f84fae033450f9949a13d90f911459ad55cc29d58ff9981d20d1e33d9dc5  server/mod.rs
 
 0edc6efe3917a718dd73bde560fa102f456de7dfe181bb47ef46093094b78d0f  sidecar/governor.rs
 
-a5d9a4e766d1982b01fd12d30f2f202d8f8afde2128a1bcd9b65de1c63001c13  sidecar/handlers.rs
+f1fc9e32142b661e98a74ebce7daac680ad39480cbd2cdb10fcd60546e655cb2  sidecar/handlers.rs
 
 3e18cea94f93b2515af6214b076afbed46b0938aae809a8d931f3a5034ba459c  sidecar/mod.rs
 
@@ -652,9 +652,9 @@ d9175ca0ab9f9a3afcb3d3f037b3ebfa116ff135908c9c382476fda420a38be6  stel/ledger.rs
 
 949ab66520973724b8032dc5a2b14a940d78748279812042baa72a54b786df61  stel/planner.rs
 
-085273a69e69d8a5d8700cb234ccf1b92720017caf7b91e754ff559635169e78  stel/runtime.rs
+cba264a37ee1f80060eecce5bc80fee073a22b432ee9ec507f0b078d95ac1050  stel/runtime.rs
 
-5b0202ef5d24b5af752d7d8d1ed12e18f2e01ab7d9979679012cdb4cb8de7c8a  stel/status.rs
+052e1bdd08778df61f9c2d43763323d7252beb121033fc39dfbfa69e3f7652ea  stel/status.rs
 
 f0c95f094109da5bfc9a9f5e30a0053baa943a854909eeedaf963cdfbcee06e2  stel/surface.rs
 

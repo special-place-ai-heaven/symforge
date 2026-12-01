@@ -414,27 +414,15 @@ pub(crate) fn sidecar_staleness_marker(
     let crate::domain::FreshnessStatus::Degraded { reason_codes, .. } = freshness else {
         return None;
     };
-    // Word each cause by what it means; only an observation failure has
-    // files for health to name.
-    let causes: Vec<&str> = reason_codes
+    let causes: Vec<String> = reason_codes
         .iter()
-        .map(|reason| match reason {
-            crate::domain::FreshnessReason::ObservationFailed => {
-                "some files could not be read or changed while being read (health names unreadable files)"
-            }
-            crate::domain::FreshnessReason::ReconciliationPending => {
-                "a reconcile sweep has not yet covered the whole tree"
-            }
-            crate::domain::FreshnessReason::WatcherUnavailable => "the file watcher is unavailable",
-            crate::domain::FreshnessReason::SnapshotVerificationFailed => {
-                "snapshot verification failed"
-            }
-            crate::domain::FreshnessReason::DerivedPublicationPending => {
-                "derived data publication is pending"
-            }
-            crate::domain::FreshnessReason::CatalogEntryCapacityExceeded
-            | crate::domain::FreshnessReason::CatalogMetadataCapacityExceeded => {
-                "the catalog capacity was exceeded"
+        .map(|reason| {
+            let words = crate::index_lifecycle::guidance::health::freshness_reason_words(*reason);
+            match reason {
+                crate::domain::FreshnessReason::ObservationFailed => {
+                    format!("{words} (full health names them)")
+                }
+                _ => words.to_string(),
             }
         })
         .collect();
@@ -2501,6 +2489,7 @@ mod tests {
             "hook text must lead with the staleness marker; got:\n{text}"
         );
         assert!(text.contains("could not be read"), "got:\n{text}");
+        assert!(text.contains("(full health names them)"), "got:\n{text}");
         assert!(
             text.contains("the SymForge file outline for src/foo.rs,"),
             "enrichment body must follow; got:\n{text}"
