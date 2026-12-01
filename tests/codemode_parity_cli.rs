@@ -530,7 +530,7 @@ fn cli_q_supports_quote_free_key_value_args_for_windows_and_powershell() {
             "code",
             "run",
             "-c",
-            r#"repo_map(detail="bogus")"#,
+            r#"find_references(name=" ")"#,
             "--root",
             repo.path().to_str().unwrap(),
         ])

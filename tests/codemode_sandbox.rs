@@ -809,7 +809,7 @@ fn spill_ring_evicts_oldest_files_beyond_32_and_respects_allow_spill_files_false
 }
 
 #[test]
-fn local_backend_rejects_invalid_enum_or_range_values() {
+fn local_backend_serves_unknown_kwargs_and_invalid_enum_or_range_values_with_notes() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir_all(dir.path().join("src")).unwrap();
     std::fs::write(
@@ -824,14 +824,24 @@ fn local_backend_rejects_invalid_enum_or_range_values() {
 
     for (label, snippet, expected_substr) in [
         (
+            "unknown_top_level_kwarg",
+            r#"search_symbols(query="sample", bogus=1)"#,
+            "Ignored \"bogus\": not an argument",
+        ),
+        (
+            "unknown_find_references_kwarg",
+            r#"find_references(name="sample_target", file="zz-secret")"#,
+            "Ignored \"file\": not an argument; valid arguments: ",
+        ),
+        (
             "invalid_repo_map_detail_enum",
-            r#"repo_map(detail="bogus")"#,
-            "Valid values: \"compact\", \"full\", \"tree\"",
+            r#"repo_map(detail="zz-secret")"#,
+            "not one of \"compact\", \"full\", \"tree\"",
         ),
         (
             "invalid_find_references_mode_enum",
-            r#"find_references(name="sample_target", mode="bogus")"#,
-            "Valid values: \"references\", \"implementations\"",
+            r#"find_references(name="sample_target", mode="zz-secret")"#,
+            "not one of \"references\", \"implementations\"",
         ),
         (
             "invalid_file_context_section",
@@ -839,19 +849,19 @@ fn local_backend_rejects_invalid_enum_or_range_values() {
             "\"outline\", \"imports\", \"consumers\"",
         ),
         (
-            "zero_limit_range_refusal",
+            "zero_limit_raised_to_minimum",
             r#"search_symbols(query="sample", limit=0)"#,
-            "Valid range: 1",
+            "\"limit\" = 0 is below its minimum of 1; 1 was used.",
         ),
         (
             "context_above_maximum_find_references",
             r#"find_references(name="sample_target", context=21)"#,
-            "\"context\" = 21. Valid range: 0 to 20.",
+            "\"context\" = 21 is above its maximum of 20; 20 was used.",
         ),
         (
             "context_above_maximum_search_text",
             r#"search_text(query="sample_target", context=21)"#,
-            "\"context\" = 21. Valid range: 0 to 20.",
+            "\"context\" = 21 is above its maximum of 20; 20 was used.",
         ),
     ] {
         let out = runner.execute(snippet, &backend);
@@ -860,11 +870,15 @@ fn local_backend_rejects_invalid_enum_or_range_values() {
             ExecuteStatus::Ok,
             "case `{label}` must return a value, got {out:?}"
         );
-        assert_eq!(out.failed_calls, 1, "case `{label}`: {out:?}");
+        assert_eq!(out.failed_calls, 0, "case `{label}`: {out:?}");
         let note = out.notes.join("\n");
         assert!(
-            note.contains("invalid_request: ") && note.contains(expected_substr),
+            out.notes.len() == 1 && note.contains(expected_substr),
             "case `{label}` expected `{expected_substr}` in `{note}`"
+        );
+        assert!(
+            !note.contains("zz-secret") && !note.contains("invalid_request"),
+            "case `{label}` must not echo a string value: `{note}`"
         );
     }
 }
@@ -1035,4 +1049,233 @@ fn unknown_nested_key_is_ignored() {
     assert!(value[0]["source"].as_str().is_some(), "{value}");
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(notes[0].contains("\"targets.0.zz\""), "{notes:?}");
+}
+
+#[test]
+fn limit_above_the_cap_is_used_at_the_cap_with_a_note() {
+    let (_dir, backend) = friction_backend();
+    let (value, notes) = served(&backend, r#"search_symbols(query="a", limit=500)"#);
+    assert!(value.as_array().expect("rows").len() <= 100);
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 search_symbols: "limit" = 500 is above its maximum of 100; 100 was used."#
+                .to_owned()
+        ]
+    );
+}
+
+#[test]
+fn context_above_20_uses_20() {
+    let (_dir, backend) = friction_backend();
+    for snippet in [
+        r#"search_text(query="sample_target", context=40)"#,
+        r#"find_references(name="sample_target", context=40)"#,
+    ] {
+        let (value, notes) = served(&backend, snippet);
+        assert!(value[0]["context"].as_str().is_some(), "{snippet}: {value}");
+        assert_eq!(notes.len(), 1, "{snippet}: {notes:?}");
+        assert!(
+            notes[0].ends_with(r#""context" = 40 is above its maximum of 20; 20 was used."#),
+            "{snippet}: {notes:?}"
+        );
+    }
+}
+
+#[test]
+fn zero_based_start_line_is_read_as_1() {
+    let (_dir, backend) = friction_backend();
+    let (value, notes) = served(
+        &backend,
+        r#"file_content(path="src/lib.rs", start_line=0, end_line=3)"#,
+    );
+    let content = value["content"].as_str().expect("content");
+    assert!(
+        content.contains("sample_target() -> usize")
+            && content.contains("pub trait Shape")
+            && !content.contains("pub struct Square"),
+        "{content}"
+    );
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 file_content: "start_line" = 0 is below its minimum of 1; 1 was used."#
+                .to_owned()
+        ]
+    );
+}
+
+#[test]
+fn search_text_limit_over_10000_is_capped_not_refused() {
+    let (_dir, backend) = friction_backend();
+    let (value, notes) = served(
+        &backend,
+        r#"search_text(query="sample_target", limit=20000)"#,
+    );
+    assert!(!value.as_array().expect("rows").is_empty());
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 search_text: "limit" = 20000 is above its maximum of 10000; 10000 was used."#
+                .to_owned()
+        ]
+    );
+}
+
+#[test]
+fn inspect_match_past_the_end_is_clamped_to_the_last_line() {
+    let (_dir, backend) = friction_backend();
+    let (value, notes) = served(&backend, r#"inspect_match(path="src/lib.rs", line=900)"#);
+    assert_eq!(value["line"], 5, "{value}");
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 inspect_match: "line" = 900 is past the end of src/lib.rs (5 lines); 5 was used."#
+                .to_owned()
+        ]
+    );
+}
+
+#[test]
+fn unknown_enum_value_uses_the_default_and_never_echoes_it() {
+    let (_dir, backend) = friction_backend();
+    let (default_map, _) = served(&backend, "repo_map()");
+    let (value, notes) = served(&backend, r#"repo_map(detail="secret-ish")"#);
+    assert_eq!(value, default_map);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].starts_with(
+            r#"call 1 repo_map: Ignored "detail": not one of "compact", "full", "tree""#
+        ) && !notes[0].contains("secret-ish"),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn path_beside_targets_is_ignored_with_one_note() {
+    let (_dir, backend) = friction_backend();
+    let (value, notes) = served(
+        &backend,
+        r#"get_symbol(path="src/lib.rs", name="caller_one", targets=[{"path": "src/lib.rs", "name": "sample_target"}])"#,
+    );
+    let rows = value.as_array().expect("rows");
+    assert_eq!(rows.len(), 1, "{value}");
+    assert_eq!(rows[0]["name"], "sample_target");
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 get_symbol: Ignored "path", "name": not used when "targets" is given."#
+                .to_owned()
+        ]
+    );
+}
+
+#[test]
+fn depth_with_detail_full_is_ignored_with_a_note() {
+    let (_dir, backend) = friction_backend();
+    let (full, _) = served(&backend, r#"repo_map(detail="full")"#);
+    let (value, notes) = served(&backend, r#"repo_map(detail="full", depth=3)"#);
+    assert_eq!(value, full);
+    assert_eq!(
+        notes,
+        vec![r#"call 1 repo_map: Ignored "depth": not used when detail is "full"."#.to_owned()]
+    );
+}
+
+#[test]
+fn file_context_unknown_section_is_dropped() {
+    let (_dir, backend) = friction_backend();
+    let (value, notes) = served(
+        &backend,
+        r#"file_context(path="src/lib.rs", sections=["git", "outline"])"#,
+    );
+    assert_eq!(value["selected_sections"], json!(["outline"]), "{value}");
+    assert!(
+        value["rendered"]
+            .as_str()
+            .is_some_and(|text| text.contains("sample_target")),
+        "{value}"
+    );
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].starts_with(r#"call 1 file_context: Ignored section "git": "#)
+            && notes[0].contains(r#""outline", "imports", "consumers""#),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn implementations_mode_ignores_context_with_a_note() {
+    let (_dir, backend) = friction_backend();
+    let (plain, _) = served(
+        &backend,
+        r#"find_references(name="Shape", mode="implementations")"#,
+    );
+    let (value, notes) = served(
+        &backend,
+        r#"find_references(name="Shape", mode="implementations", context=2)"#,
+    );
+    assert_eq!(value, plain);
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 find_references: Ignored "context": not used when mode is "implementations"."#
+                .to_owned()
+        ]
+    );
+}
+
+#[test]
+fn targets_over_the_cap_serve_the_first_ones() {
+    let (_dir, backend) = friction_backend();
+    let (value, notes) = served(
+        &backend,
+        r#"len(get_symbol(targets=[{"path": "src/lib.rs", "name": "sample_target"}] * 10001))"#,
+    );
+    assert_eq!(value, json!(10_000));
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 get_symbol: "targets" has 10001 entries, above its maximum of 10000; the first 10000 were served."#
+                .to_owned()
+        ]
+    );
+}
+
+#[test]
+fn empty_targets_list_is_treated_as_absent() {
+    let (_dir, backend) = friction_backend();
+    let (value, notes) = served(
+        &backend,
+        r#"get_symbol(path="src/lib.rs", name="sample_target", targets=[])"#,
+    );
+    assert_eq!(value[0]["name"], "sample_target", "{value}");
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+#[test]
+fn target_without_name_or_start_byte_is_a_refusal_row() {
+    let (_dir, backend) = friction_backend();
+    let (value, notes) = served(
+        &backend,
+        r#"get_symbol(targets=[{"path": "src/lib.rs"}, {"path": "src/lib.rs", "name": "sample_target"}])"#,
+    );
+    assert_eq!(value[0]["refusal"], "invalid_request", "{value}");
+    assert_eq!(value[1]["name"], "sample_target", "{value}");
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+#[test]
+fn blank_required_name_is_a_value_not_an_abort() {
+    let (_dir, backend) = friction_backend();
+    let out = CodeModeRunner::default().execute(r#"find_references(name=" ")"#, &backend);
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+    assert_eq!(out.value, Some(json!([])));
+    assert_eq!(out.notes.len(), 1, "{:?}", out.notes);
+    assert!(
+        out.notes[0].starts_with("call 1 find_references: invalid_request: ")
+            && out.notes[0].contains("\"name\""),
+        "{:?}",
+        out.notes
+    );
 }

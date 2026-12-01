@@ -203,12 +203,18 @@ fn symbol_and_raw_slice_report_returned_line_span_and_utf8_truncation() {
         {"path": path, "name": "tile", "symbol_line": 3},
         {"path": path, "start_byte": 1},
     ]);
-    let invalid = json!({"targets": targets, "max_tokens": 0});
-    let refusal = backend
-        .execute_op(CodeReadOp::GetSymbol, invalid.as_object().unwrap().clone())
-        .unwrap_err();
-    assert_eq!(refusal.kind, "invalid_request");
-    assert!(refusal.message.contains("max_tokens"), "{refusal}");
+    let below_minimum = json!({"targets": targets, "max_tokens": 0});
+    let raised = backend
+        .execute_op_with_completeness(
+            CodeReadOp::GetSymbol,
+            below_minimum.as_object().unwrap().clone(),
+            &std::collections::BTreeSet::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        raised.notes,
+        vec![r#""max_tokens" = 0 is below its minimum of 1; 1 was used."#.to_owned()]
+    );
 
     let rows = read(&backend, json!({"targets": targets}));
     assert_eq!(rows[0]["source"], source[1..].trim_end_matches('\n'));

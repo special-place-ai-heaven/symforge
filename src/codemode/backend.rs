@@ -502,20 +502,19 @@ fn execute_value_on_generation(
 
         CodeReadOp::GetSymbol => {
             let input: crate::protocol::tools::GetSymbolInput = decode_op_args(op, kwargs, notes)?;
+            let mut listed_targets = input.targets.filter(|list| !list.is_empty());
+            let cap = crate::index_lifecycle::guidance::read_contract::MAX_SYMBOL_TARGETS;
+            if let Some(list) = listed_targets.as_mut()
+                && list.len() > cap
+            {
+                notes.push(format!(
+                    "\"targets\" has {} entries, above its maximum of {cap}; the first {cap} were served.",
+                    list.len()
+                ));
+                list.truncate(cap);
+            }
             let targets: Vec<crate::protocol::tools::SymbolTarget> =
-                if let Some(list) = input.targets {
-                    if list.is_empty() {
-                        return Err(CodeBackendError::invalid_args(
-                            "targets must not be empty when provided",
-                        ));
-                    }
-                    let cap = crate::index_lifecycle::guidance::read_contract::MAX_SYMBOL_TARGETS;
-                    if list.len() > cap {
-                        return Err(CodeBackendError::invalid_args(format!(
-                            "targets length {} exceeds maximum of {cap}",
-                            list.len()
-                        )));
-                    }
+                if let Some(list) = listed_targets {
                     list
                 } else {
                     if input.name.trim().is_empty() {
@@ -705,9 +704,16 @@ fn execute_value_on_generation(
                         (sb as usize, end),
                     ));
                 } else {
-                    return Err(CodeBackendError::invalid_args(
-                        "each target requires `name` or `start_byte`",
-                    ));
+                    results.push(json!({
+                        "path": norm_path,
+                        "name": "",
+                        "kind": target.kind.unwrap_or_default(),
+                        "start_line": 0,
+                        "end_line": 0,
+                        "source": Value::Null,
+                        "refusal": "invalid_request",
+                        "withheld_reason": Value::Null,
+                    }));
                 }
             }
             completeness.truncated_rows = results
@@ -736,9 +742,10 @@ fn execute_value_on_generation(
                 |path: &str| input.include_tests == Some(false) && live.file_path_is_test(path);
             if input.mode.as_deref() == Some("implementations") {
                 if context > 0 {
-                    return Err(CodeBackendError::invalid_args(
-                        "context applies to mode='references' only",
-                    ));
+                    notes.push(
+                        "Ignored \"context\": not used when mode is \"implementations\"."
+                            .to_owned(),
+                    );
                 }
                 let cap = input.limit.unwrap_or(200).clamp(1, 500) as usize;
                 let impls = generation
@@ -994,15 +1001,23 @@ fn execute_value_on_generation(
                 .unwrap_or(false);
             let input: crate::protocol::tools::GetFileContextInput =
                 decode_op_args(op, kwargs, notes)?;
-            if let Some(secs) = crate::protocol::read_tools::visible_sections(&input.sections) {
-                for sec in &secs {
-                    if !matches!(sec.as_str(), "outline" | "imports" | "consumers") {
-                        return Err(CodeBackendError::invalid_args(
-                            "invalid_request: file_context sections in Code Mode must be chosen from: \"outline\", \"imports\", \"consumers\".",
+            let served_sections = crate::protocol::read_tools::visible_sections(&input.sections)
+                .map(|secs| {
+                    let (kept, dropped): (Vec<String>, Vec<String>) = secs
+                        .into_iter()
+                        .map(|sec| sec.to_ascii_lowercase())
+                        .partition(|sec| matches!(sec.as_str(), "outline" | "imports" | "consumers"));
+                    if !dropped.is_empty() {
+                        let named: Vec<String> =
+                            dropped.iter().map(|sec| format!("\"{sec}\"")).collect();
+                        notes.push(format!(
+                            "Ignored section {}: code mode serves \"outline\", \"imports\", \"consumers\".",
+                            named.join(", ")
                         ));
                     }
-                }
-            }
+                    kept
+                })
+                .filter(|kept| !kept.is_empty());
             let norm_path =
                 crate::index_lifecycle::guidance::read_gate::normalize_requested_path(&input.path);
             if let Some(refusal) = direct_read_refusal(&generation.live, &norm_path) {
@@ -1017,10 +1032,7 @@ fn execute_value_on_generation(
             let raw_tokens =
                 crate::stel::handler::estimate_tokens_from_bytes(file.content.len() as u64);
             // Build structured outline + imports + consumers directly from IndexedFile & LiveIndex
-            let selected: Vec<String> = crate::protocol::read_tools::visible_sections(
-                &input.sections,
-            )
-            .unwrap_or_else(|| {
+            let selected: Vec<String> = served_sections.unwrap_or_else(|| {
                 vec![
                     "outline".to_owned(),
                     "imports".to_owned(),
@@ -1669,12 +1681,42 @@ fn execute_value_on_generation(
             if let Some(refusal) = direct_read_refusal(&generation.live, &norm_path) {
                 return Err(refusal);
             }
-            match generation.live.capture_inspect_match_view(
+            let mut view = generation.live.capture_inspect_match_view(
                 &norm_path,
                 input.line,
                 input.context,
                 input.sibling_limit,
-            ) {
+            );
+            if let InspectMatchView::LineOutOfBounds {
+                path,
+                line,
+                total_lines,
+            } = &view
+                && let Ok(last) = u32::try_from(*total_lines)
+                && last > 0
+            {
+                let (used, sentence) = if *line == 0 {
+                    (
+                        1,
+                        "\"line\" = 0 is below its minimum of 1; 1 was used.".to_owned(),
+                    )
+                } else {
+                    (
+                        last,
+                        format!(
+                            "\"line\" = {line} is past the end of {path} ({total_lines} lines); {last} was used."
+                        ),
+                    )
+                };
+                notes.push(sentence);
+                view = generation.live.capture_inspect_match_view(
+                    &norm_path,
+                    used,
+                    input.context,
+                    input.sibling_limit,
+                );
+            }
+            match view {
                 InspectMatchView::Found(found) => {
                     on_commitment_read(&norm_path);
                     completeness.omitted_rows = found.siblings_overflow;
@@ -2271,22 +2313,26 @@ fn validate_op_contract(
     kwargs: &mut Map<String, Value>,
 ) -> Result<Vec<String>, CodeBackendError> {
     let tool = protocol_tool_name(op);
-    let notes = crate::index_lifecycle::guidance::argument_values::check_values(tool, kwargs)
-        .map_err(|refusal| CodeBackendError::invalid_args(refusal.text))?
-        .iter()
-        .map(|note| note.plain_sentence())
-        .collect();
+    let mut notes = crate::index_lifecycle::guidance::argument_values::settle_values(tool, kwargs)
+        .map_err(|refusal| CodeBackendError::invalid_args(refusal.text))?;
     if matches!(op, CodeReadOp::FindReferences | CodeReadOp::SearchText)
-        && let Some(refusal) = crate::index_lifecycle::guidance::argument_values::range_refusal(
-            tool,
-            "context",
-            0,
-            u64::from(MAX_HIT_CONTEXT_LINES),
-            kwargs,
-        )
+        && let Some(requested) = kwargs
+            .get("context")
+            .and_then(|value| {
+                crate::index_lifecycle::guidance::serde_input::lenient_u32(value.clone())
+                    .ok()
+                    .flatten()
+            })
+            .filter(|n| *n > MAX_HIT_CONTEXT_LINES)
     {
-        return Err(CodeBackendError::invalid_args(refusal));
+        kwargs.insert("context".to_owned(), Value::from(MAX_HIT_CONTEXT_LINES));
+        notes.push(format!(
+            "\"context\" = {requested} is above its maximum of {MAX_HIT_CONTEXT_LINES}; {MAX_HIT_CONTEXT_LINES} was used."
+        ));
     }
+    notes.extend(crate::protocol::tool_contract::drop_outside_mode(
+        tool, kwargs,
+    ));
     if let Err(refusal) = crate::protocol::tool_contract::apply_conditions(tool, kwargs) {
         return Err(CodeBackendError::invalid_args(refusal));
     }
@@ -3211,7 +3257,7 @@ mod refusal_predicate_tests {
     }
 
     #[test]
-    fn search_text_honours_every_listed_group_by_and_refuses_unknown_values_without_echoing() {
+    fn search_text_honours_every_listed_group_by_and_serves_unknown_values_without_echoing() {
         let repo = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(repo.path().join("src")).unwrap();
         std::fs::write(
@@ -3307,7 +3353,7 @@ mod refusal_predicate_tests {
         else {
             unreachable!()
         };
-        let err = execute_op_on_generation(
+        let unlisted = execute_op_on_generation(
             CodeReadOp::SearchText,
             kwargs,
             &BTreeSet::new(),
@@ -3317,13 +3363,14 @@ mod refusal_predicate_tests {
             "fixture",
             &|_| {},
         )
-        .unwrap_err();
-        assert_eq!(err.kind, "invalid_request", "{}", err.message);
-        assert!(err.message.contains("\"symbol\""), "{}", err.message);
+        .unwrap();
+        assert_eq!(unlisted.value, rows.value);
+        assert_eq!(unlisted.notes.len(), 1, "{:?}", unlisted.notes);
         assert!(
-            !err.message.contains("grp-unlisted-value"),
-            "{}",
-            err.message
+            unlisted.notes[0].contains("\"symbol\"")
+                && !unlisted.notes[0].contains("grp-unlisted-value"),
+            "{:?}",
+            unlisted.notes
         );
         let counted = run_named_op(
             &shared,

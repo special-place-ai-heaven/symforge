@@ -661,6 +661,70 @@ fn apply_rows(
     Ok(selected)
 }
 
+/// [`apply_conditions`]' second pass for a lane that serves instead of refusing (code
+/// mode): every argument given outside its mode is removed, judged against the call as
+/// sent, and each group of arguments removed for one reason returns one line.
+pub(crate) fn drop_outside_mode(tool: &str, args: &mut JsonObject) -> Vec<String> {
+    let Some(contract) = contract_for(tool) else {
+        return Vec::new();
+    };
+    let mut groups: Vec<(String, Vec<&'static str>)> = Vec::new();
+    for condition in contract.conditions {
+        if !is_given(args.get(condition.argument)) || holds(&condition.applies_when, args) {
+            continue;
+        }
+        let controller = controller_of(&condition.applies_when);
+        if current_value(args, controller) == ABSENT
+            && condition
+                .adaptive_with
+                .is_some_and(|other| is_given(args.get(other)))
+        {
+            continue;
+        }
+        let reason = outside_mode_reason(&condition.applies_when);
+        match groups.iter_mut().find(|(seen, _)| *seen == reason) {
+            Some((_, arguments)) => arguments.push(condition.argument),
+            None => groups.push((reason, vec![condition.argument])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(reason, arguments)| {
+            for argument in &arguments {
+                args.remove(*argument);
+            }
+            let named: Vec<String> = arguments.iter().map(|a| format!("\"{a}\"")).collect();
+            format!("Ignored {}: {reason}.", named.join(", "))
+        })
+        .collect()
+}
+
+fn outside_mode_reason(when: &When) -> String {
+    let listed = |values: &[&str]| {
+        values
+            .iter()
+            .map(|v| {
+                if *v == ABSENT {
+                    "omitted".to_string()
+                } else {
+                    format!("\"{v}\"")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" or ")
+    };
+    match when {
+        When::Equals(controller, values) => {
+            format!("used only when {controller} is {}", listed(values))
+        }
+        When::Unless(controller, values) => {
+            format!("not used when {controller} is {}", listed(values))
+        }
+        When::Absent(controller) => format!("not used when \"{controller}\" is given"),
+        When::Present(controller) => format!("used only with \"{controller}\""),
+    }
+}
+
 /// The valid top-level arguments of a tool: the properties of its published schema.
 fn schema_argument_names(tool: &rmcp::model::Tool) -> Vec<String> {
     tool.input_schema

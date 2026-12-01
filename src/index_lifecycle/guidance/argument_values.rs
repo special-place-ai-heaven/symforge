@@ -341,22 +341,149 @@ pub(crate) fn check_values(
     Ok(notes)
 }
 
+/// [`check_values`] for a lane that serves instead of refusing (code mode): a number
+/// outside its range is set to the nearest bound, a name outside its closed set is
+/// removed (an array element is dropped, so the handler's default applies), and each
+/// change returns one sentence. A string value is never echoed. Only a blank required
+/// name still refuses.
+pub(crate) fn settle_values(
+    tool: &str,
+    args: &mut Map<String, Value>,
+) -> Result<Vec<String>, ValueRefusal> {
+    if let Some(text) = blank_name_refusal(tool, args) {
+        return Err(ValueRefusal {
+            text,
+            closed_set: false,
+        });
+    }
+    let mut notes = Vec::new();
+    let mut removals: Vec<String> = Vec::new();
+    for row in ARGUMENT_VALUES.iter().filter(|row| row.tool == tool) {
+        if !applies(row.applies, args) {
+            continue;
+        }
+        if let Some((array, _)) = row.argument.split_once("[]") {
+            materialize_array(args, array);
+        }
+        for (path, value) in values_of(row.argument, args) {
+            match (row.accepts, judge(tool, &path, row.accepts, &value)) {
+                (_, Judged::Valid) => {}
+                (_, Judged::Capped(note)) => {
+                    set_number(args, &path, note.max);
+                    notes.push(note.plain_sentence());
+                }
+                (OneOf(values) | OneOfCaseless(values), Judged::Refused(_)) => {
+                    let outcome = if path.contains('.') {
+                        "it was dropped"
+                    } else {
+                        "the default was used"
+                    };
+                    notes.push(format!(
+                        "Ignored \"{path}\": not one of {}; {outcome}.",
+                        listed(values)
+                    ));
+                    removals.push(path);
+                }
+                (Range(min, max), Judged::Refused(_)) => {
+                    if let Some(number) = integer(tool, &path, &value) {
+                        let (used, sentence) = clamped(&path, number, min, max);
+                        set_number(args, &path, used);
+                        notes.push(sentence);
+                    }
+                }
+                (Capped(min, _), Judged::Refused(_)) => {
+                    if let Some(number) = integer(tool, &path, &value) {
+                        let (used, sentence) = clamped(&path, number, min, None);
+                        set_number(args, &path, used);
+                        notes.push(sentence);
+                    }
+                }
+            }
+        }
+    }
+    for path in removals.iter().rev() {
+        remove_at(args, path);
+    }
+    Ok(notes)
+}
+
+fn clamped(path: &str, number: u64, min: u64, max: Option<u64>) -> (u64, String) {
+    match max {
+        Some(max) if number > max => (
+            max,
+            CapNote {
+                path: path.to_string(),
+                requested: number,
+                max,
+            }
+            .plain_sentence(),
+        ),
+        _ => (
+            min,
+            format!(
+                "\"{path}\" = {} is below its minimum of {min}; {min} was used.",
+                capped_key(&number.to_string())
+            ),
+        ),
+    }
+}
+
+fn materialize_array(args: &mut Map<String, Value>, array: &str) {
+    if let Some(slot) = args.get_mut(array)
+        && !slot.is_array()
+        && let Some(items) = array_items(slot)
+    {
+        *slot = Value::Array(
+            items
+                .into_iter()
+                .map(|item| element_object(&item).map_or(item, Value::Object))
+                .collect(),
+        );
+    }
+}
+
+fn slot_at<'a>(args: &'a mut Map<String, Value>, path: &str) -> Option<&'a mut Value> {
+    let mut segments = path.split('.');
+    let mut current = args.get_mut(segments.next()?)?;
+    for segment in segments {
+        current = match current {
+            Value::Array(items) => items.get_mut(segment.parse::<usize>().ok()?)?,
+            Value::Object(map) => map.get_mut(segment)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+fn set_number(args: &mut Map<String, Value>, path: &str, number: u64) {
+    if let Some(slot) = slot_at(args, path) {
+        *slot = Value::from(number);
+    }
+}
+
+fn remove_at(args: &mut Map<String, Value>, path: &str) {
+    let Some((parent, last)) = path.rsplit_once('.') else {
+        args.remove(path);
+        return;
+    };
+    match slot_at(args, parent) {
+        Some(Value::Array(items)) => {
+            if let Ok(index) = last.parse::<usize>()
+                && index < items.len()
+            {
+                items.remove(index);
+            }
+        }
+        Some(Value::Object(map)) => {
+            map.remove(last);
+        }
+        _ => {}
+    }
+}
+
 /// [`check_values`]' refusal text only.
 pub(crate) fn value_refusal(tool: &str, args: &Map<String, Value>) -> Option<String> {
     check_values(tool, args).err().map(|refusal| refusal.text)
-}
-
-pub(crate) fn range_refusal(
-    tool: &str,
-    argument: &str,
-    min: u64,
-    max: u64,
-    args: &Map<String, Value>,
-) -> Option<String> {
-    match judge(tool, argument, Range(min, Some(max)), args.get(argument)?) {
-        Judged::Refused(text) => Some(text),
-        Judged::Valid | Judged::Capped(_) => None,
-    }
 }
 
 /// A capped value: the caller sent `requested` for `path`, the tool used `max`.
@@ -563,6 +690,34 @@ mod tests {
 
     fn refusal(tool: &str, args: Value) -> Option<String> {
         value_refusal(tool, args.as_object().expect("object"))
+    }
+
+    #[test]
+    fn settling_drops_unknown_elements_and_fields_and_clamps_numbers() {
+        let mut args = json!({
+            "sections": "[\"zz-one\", \"outline\", \"zz-two\"]",
+            "max_tokens": "0"
+        })
+        .as_object()
+        .cloned()
+        .expect("object");
+        let notes = settle_values("get_file_context", &mut args).expect("served");
+        assert_eq!(args["sections"], json!(["outline"]));
+        assert_eq!(args["max_tokens"], json!(1));
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert!(notes.iter().all(|note| !note.contains("zz-")), "{notes:?}");
+        assert!(notes[0].starts_with("Ignored \"sections.0\": not one of \"outline\""));
+
+        let mut args = json!({ "targets": [{ "path": "a.rs", "name": "x", "kind": "zz" }] })
+            .as_object()
+            .cloned()
+            .expect("object");
+        let notes = settle_values("get_symbol", &mut args).expect("served");
+        assert_eq!(args["targets"], json!([{ "path": "a.rs", "name": "x" }]));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+
+        let mut args = json!({ "name": " " }).as_object().cloned().expect("object");
+        assert!(settle_values("find_references", &mut args).is_err());
     }
 
     #[test]
