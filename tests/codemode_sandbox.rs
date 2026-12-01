@@ -888,11 +888,72 @@ fn two_large_lists_are_never_emptied_and_the_note_names_each_cut() {
         assert_eq!(
             value_note(&out),
             format!(
-                "value cut to fit 2000 chars: 1 of 2 entries shown, defs: {} of 3000 rows shown; narrow with limit=, path_prefix= or slicing.",
+                "value cut to fit 2000 chars: 1 of 2 entries shown (dropped refs), defs: {} of 3000 rows shown; narrow with limit=, path_prefix= or slicing.",
                 defs.len()
             )
         );
     }
+}
+
+fn inline_chars(out: &ExecuteOutcome) -> usize {
+    match &out.lean_text {
+        Some(text) => text.chars().count(),
+        None => serde_json::to_string(out.value.as_ref().expect("value"))
+            .unwrap()
+            .chars()
+            .count(),
+    }
+}
+
+#[test]
+fn a_small_overshoot_drops_trailing_rows_and_keeps_every_kept_row_whole() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let code = "[['src/live_index/search_' + str(1000 + i) + '.rs', i] for i in range(1000)]";
+    for lean in [true, false] {
+        let whole = execute_script(
+            &cut_request(code, 1_000_000, lean, temp.path()),
+            &mock_backend,
+        );
+        let max = inline_chars(&whole) - 15;
+        let out = execute_script(&cut_request(code, max, lean, temp.path()), &mock_backend);
+        assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+        let rows = out.value.as_ref().and_then(Value::as_array).expect("rows");
+        assert!(rows.len() >= 990 && rows.len() < 1000, "{}", rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(
+                row,
+                &json!([format!("src/live_index/search_{}.rs", 1000 + i), i]),
+                "row {i} was cut"
+            );
+        }
+        assert_eq!(
+            value_note(&out),
+            format!(
+                "value cut to fit {max} chars: {} of 1000 rows shown; narrow with limit=, path_prefix= or slicing.",
+                rows.len()
+            )
+        );
+    }
+}
+
+#[test]
+fn lean_cut_keeps_a_partial_string_when_its_json_size_overstates_its_lean_size() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let code =
+        "[{'name': 'a', 'source': '\"' * 3000}] + [{'name': 'row' + str(i)} for i in range(400)]";
+    let whole = execute_script(
+        &cut_request(code, 1_000_000, true, temp.path()),
+        &mock_backend,
+    );
+    let max = inline_chars(&whole) - 4000;
+    let out = execute_script(&cut_request(code, max, true, temp.path()), &mock_backend);
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+    let rows = out.value.as_ref().and_then(Value::as_array).expect("rows");
+    assert_eq!(rows[0]["name"], "a");
+    let source = rows[0]["source"].as_str().expect("source");
+    assert!(!source.is_empty(), "source was emptied: {:?}", out.notes);
+    let body = lean_body(out.lean_text.as_deref().expect("lean text"));
+    assert!(body.chars().count() <= max, "{}", body.chars().count());
 }
 
 #[test]
@@ -915,8 +976,14 @@ fn a_dict_of_many_small_lists_loses_trailing_keys_not_their_rows() {
         assert_eq!(
             value_note(&out),
             format!(
-                "value cut to fit 2000 chars: {} of 2000 entries shown; narrow with limit=, path_prefix= or slicing.",
-                value.len()
+                "value cut to fit 2000 chars: {} of 2000 entries shown (dropped {} +{} more); narrow with limit=, path_prefix= or slicing.",
+                value.len(),
+                {
+                    let mut keys: Vec<String> = (0..2000).map(|i| format!("file_{i}")).collect();
+                    keys.sort();
+                    keys.swap_remove(value.len())
+                },
+                2000 - value.len() - 1
             )
         );
     }

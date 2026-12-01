@@ -989,8 +989,6 @@ fn finalize_ok_outcome(
     spill_dir: Option<&Path>,
     notices: &[super::CodeReadNotice],
 ) -> ExecuteOutcome {
-    // Serialize `value` once to compact JSON, then drop the tree iteratively so we
-    // never serialize it a second time or risk stack overflow on Drop.
     let value_json_str = serde_json::to_string(&value).unwrap_or_else(|_| "null".to_owned());
     let value_chars = value_json_str.chars().count();
     let total_bytes = value_json_str.len().saturating_add(stdout_buf.len());
@@ -1178,6 +1176,7 @@ struct Shown {
     kept: usize,
     total: usize,
     unit: &'static str,
+    dropped: Option<String>,
 }
 
 impl Shown {
@@ -1193,7 +1192,13 @@ impl Shown {
                 Step::Index(index) => path.push_str(&format!("[{index}]")),
             }
         }
-        let shown = format!("{} of {} {} shown", self.kept, self.total, self.unit);
+        let mut shown = format!("{} of {} {} shown", self.kept, self.total, self.unit);
+        if let Some(key) = &self.dropped {
+            match self.total - self.kept - 1 {
+                0 => shown.push_str(&format!(" (dropped {key})")),
+                more => shown.push_str(&format!(" (dropped {key} +{more} more)")),
+            }
+        }
         if path.is_empty() {
             shown
         } else {
@@ -1221,7 +1226,7 @@ fn fit_value(mut value: Value, budget: usize, measure: &dyn Fn(&Value) -> usize)
         if size <= budget {
             break;
         }
-        let Some(path) = cut_target(&value, size - budget) else {
+        let Some(path) = cut_target(&value, size - budget, measure) else {
             break;
         };
         let Some(found) = cut_at(&mut value, &path, budget, measure) else {
@@ -1229,7 +1234,7 @@ fn fit_value(mut value: Value, budget: usize, measure: &dyn Fn(&Value) -> usize)
         };
         for shown in found {
             match cuts.iter_mut().find(|seen| seen.path == shown.path) {
-                Some(seen) => seen.kept = shown.kept,
+                Some(seen) => *seen = shown,
                 None => cuts.push(shown),
             }
         }
@@ -1238,18 +1243,42 @@ fn fit_value(mut value: Value, budget: usize, measure: &dyn Fn(&Value) -> usize)
     Fit { value, cuts }
 }
 
-fn cut_target(value: &Value, overshoot: usize) -> Option<Vec<Step>> {
-    let mut best: Option<(usize, usize, Vec<Step>)> = None;
-    sized_nodes(value, &mut Vec::new(), &mut |node, size, path| {
-        let deeper = best
-            .as_ref()
-            .is_none_or(|(depth, seen, _)| (path.len(), size) > (*depth, *seen));
-        if deeper && size >= overshoot.saturating_add(2) && splittable(node) {
-            best = Some((path.len(), size, path.to_vec()));
+fn cut_target(
+    value: &Value,
+    overshoot: usize,
+    measure: &dyn Fn(&Value) -> usize,
+) -> Option<Vec<Step>> {
+    let mut path = Vec::new();
+    let mut node = value;
+    let mut size = measure(value);
+    while let Some((step, child, child_size)) = bulk_child(node, measure) {
+        if child_size * 2 <= size || child_size < overshoot.saturating_add(2) || !cuttable(child) {
+            break;
         }
-    });
-    best.map(|(_, _, path)| path)
-        .or_else(|| cuttable(value).then(Vec::new))
+        path.push(step);
+        node = child;
+        size = child_size;
+    }
+    cuttable(node).then_some(path)
+}
+
+fn bulk_child<'a>(
+    node: &'a Value,
+    measure: &dyn Fn(&Value) -> usize,
+) -> Option<(Step, &'a Value, usize)> {
+    match node {
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (Step::Index(index), item, measure(item)))
+            .max_by_key(|(_, _, size)| *size),
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, item)| (key, item, measure(item)))
+            .max_by_key(|(_, _, size)| *size)
+            .map(|(key, item, size)| (Step::Key(key.clone()), item, size)),
+        _ => None,
+    }
 }
 
 fn cuttable(node: &Value) -> bool {
@@ -1259,45 +1288,6 @@ fn cuttable(node: &Value) -> bool {
         Value::String(text) => !text.is_empty(),
         _ => false,
     }
-}
-
-fn splittable(node: &Value) -> bool {
-    match node {
-        Value::Object(map) => map
-            .values()
-            .any(|item| matches!(item, Value::Array(_) | Value::Object(_))),
-        other => cuttable(other),
-    }
-}
-
-fn sized_nodes(
-    node: &Value,
-    path: &mut Vec<Step>,
-    seen: &mut dyn FnMut(&Value, usize, &[Step]),
-) -> usize {
-    let size = match node {
-        Value::Array(items) => {
-            let mut size = 2 + items.len().saturating_sub(1);
-            for (index, item) in items.iter().enumerate() {
-                path.push(Step::Index(index));
-                size += sized_nodes(item, path, seen);
-                path.pop();
-            }
-            size
-        }
-        Value::Object(map) => {
-            let mut size = 2 + map.len().saturating_sub(1);
-            for (key, item) in map {
-                path.push(Step::Key(key.clone()));
-                size += json_chars(key) + 1 + sized_nodes(item, path, seen);
-                path.pop();
-            }
-            size
-        }
-        other => json_chars(other),
-    };
-    seen(node, size, path);
-    size
 }
 
 fn slot<'a>(mut node: &'a Value, path: &[Step]) -> Option<&'a Value> {
@@ -1394,6 +1384,7 @@ fn leading(node: &Value, room: usize, path: &mut Vec<Step>, found: &mut Vec<Show
                     kept: kept_units,
                     total,
                     unit,
+                    dropped: None,
                 });
             }
             Value::String(kept.to_owned())
@@ -1409,10 +1400,12 @@ fn leading_children<'a>(
     path: &mut Vec<Step>,
     found: &mut Vec<Shown>,
 ) -> Vec<(Step, Value)> {
+    let mut children = children;
     let mut kept = Vec::new();
     let mut nested = Vec::new();
+    let mut first_dropped = None;
     let mut used = 2;
-    for (step, overhead, item) in children {
+    while let Some((step, overhead, item)) = children.next() {
         let need = usize::from(!kept.is_empty()) + overhead + json_chars(item);
         if used + need <= room {
             used += need;
@@ -1424,6 +1417,9 @@ fn leading_children<'a>(
             let partial = leading(item, room - used - overhead, path, &mut nested);
             path.pop();
             kept.push((step, partial));
+            first_dropped = children.next().map(|(step, _, _)| step);
+        } else {
+            first_dropped = Some(step);
         }
         break;
     }
@@ -1433,6 +1429,10 @@ fn leading_children<'a>(
             kept: kept.len(),
             total,
             unit,
+            dropped: first_dropped.and_then(|step| match step {
+                Step::Key(key) => Some(key),
+                Step::Index(_) => None,
+            }),
         });
     }
     found.append(&mut nested);
