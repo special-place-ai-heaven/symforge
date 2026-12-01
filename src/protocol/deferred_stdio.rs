@@ -217,10 +217,7 @@ impl DeferredStdioServer {
         if !self.shell.tool_router.has_route(request.name.as_ref()) {
             let tools = self.shell.tool_router.list_all();
             let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
-            let message = match crate::index_lifecycle::guidance::request_refusal::did_you_mean(
-                request.name.as_ref(),
-                &names,
-            ) {
+            let message = match super::tool_contract::did_you_mean(request.name.as_ref(), &names) {
                 Some(near) => format!("tool '{}' not found; did you mean '{near}'?", request.name),
                 None => "tool not found".to_owned(),
             };

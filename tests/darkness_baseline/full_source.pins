@@ -522,7 +522,7 @@ bc8d1476b40645adcdbcaebc40602d9808bc099b6e0b4c13311feef9a12f1f75  protocol/code_
 
 c0e9d9801b08df63b39366eb24fb8d0c69ee329f796c7a8c2c468b088b8785cd  protocol/conventions.rs
 
-561086753a6919767dc5d8a28585940fad94534aeb34e97308edd9ae872e5835  protocol/deferred_stdio.rs
+1a3c73c3dd19fce2287bc30173208d7faad89fb374e0cf9ac0b72ae9ac847e14  protocol/deferred_stdio.rs
 
 b73b1db13aacc0392db5c7b8076afab1632fa8a5577c255caeb37b4127486c04  protocol/edit.rs
 
@@ -580,7 +580,7 @@ d2782dbb49499a2c51a1720fd1b1224a900cede435fdadd1ca8c51028e7d1dc7  protocol/skill
 
 61db11ee728c6b4a7c691802f8fe2cb21abd9e9498fa458ed8f0c7f9a542f446  protocol/surface_probe.rs
 
-12844df17fa04da46f7bda96250acc4a7abb2c56de70d49d606cef443596df05  protocol/tool_contract.rs
+58f44946a36b5d7380bbb59ed4ad1d1d639c881f0edc0005e8da172ff62b5dc8  protocol/tool_contract.rs
 
 424c576a37332f6c02af8aa26910079597b388faaf238fc66f9d94812f0e5b7e  protocol/tools.rs
 

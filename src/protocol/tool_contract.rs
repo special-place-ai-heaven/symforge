@@ -32,8 +32,8 @@ use serde_json::Value;
 
 pub(crate) use crate::index_lifecycle::guidance::argument_values::value_refusal;
 pub(crate) use crate::index_lifecycle::guidance::request_refusal::{
-    ABSENT, ModeSelection, StrictError, When, decode_strict, from_value_noting, note_keys_of,
-    unknown_arguments_refusal,
+    ABSENT, ModeSelection, StrictError, When, decode_strict, did_you_mean, from_value_noting,
+    note_keys_of, unknown_arguments_refusal,
 };
 use crate::index_lifecycle::guidance::request_refusal::{
     condition_refusal, conflicting_selection_refusal, current_value, literal, normalized,
