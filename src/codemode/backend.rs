@@ -2193,6 +2193,15 @@ fn validate_op_contract(
     kwargs: &mut Map<String, Value>,
 ) -> Result<(), CodeBackendError> {
     let tool = protocol_tool_name(op);
+    if op == CodeReadOp::SearchText
+        && kwargs
+            .get("group_by")
+            .is_some_and(|group| !group.is_null() && group.as_str() != Some("count"))
+    {
+        return Err(CodeBackendError::invalid_args(
+            "group_by in code mode accepts only 'count' (exact per-file totals as list[TextCountHit]); omit it to get list[TextHit] rows and group them by path or enclosing_symbol in the script.",
+        ));
+    }
     if let Err(refusal) =
         crate::index_lifecycle::guidance::argument_values::check_values(tool, kwargs)
     {
@@ -3085,5 +3094,45 @@ mod refusal_predicate_tests {
                 .as_deref()
                 == Some("src/lib.rs")
         }));
+    }
+
+    #[test]
+    fn search_text_refuses_a_group_by_other_than_count_without_echoing_it() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(repo.path().join("src/lib.rs"), "pub fn marker_fn() {}\n").unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        for value in ["symbol", "names", "grp-unlisted-value"] {
+            let Value::Object(kwargs) = json!({"query": "marker_fn", "group_by": value}) else {
+                unreachable!()
+            };
+            let err = execute_op_on_generation(
+                CodeReadOp::SearchText,
+                kwargs,
+                &shared.published_generation(),
+                &shared.published_source_set(),
+                None,
+                "fixture",
+                &|_| {},
+            )
+            .unwrap_err();
+            assert_eq!(err.kind, "invalid_request", "{value}: {}", err.message);
+            assert!(
+                err.message.contains("group_by") && err.message.contains("'count'"),
+                "{value}: {}",
+                err.message
+            );
+            assert!(
+                !err.message.contains("grp-unlisted-value"),
+                "a refused group_by value must not be echoed: {}",
+                err.message
+            );
+        }
+        let counted = run_named_op(
+            &shared,
+            "search_text",
+            json!({"query": "marker_fn", "group_by": "count"}),
+        );
+        assert_eq!(counted.value, json!([{"path": "src/lib.rs", "count": 1}]));
     }
 }

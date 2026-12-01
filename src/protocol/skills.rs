@@ -60,7 +60,7 @@ Use SymForge's zero-egress Python sandbox (`code_execute`) to chain multiple rea
    - End the script with a compact dict/list expression containing only the distilled facts you need.
 3. **Prefer structural summaries before raw source**:
    - File orientation: `file_context(path=...)`
-   - Text search grouped by symbol: `search_text(query=..., group_by=\"symbol\")`
+   - Text search with each hit's enclosing symbol: `search_text(query=...)` (rows carry `enclosing_symbol`; `group_by=\"count\"` gives per-file totals)
    - Exact symbol source: `get_symbol(path=..., name=...)`
    - Enclosing callers & callees: `symbol_context(name=..., path=...)`
    - Blast radius & uncommitted diffs: `detect_impact(...)`, `what_changed()`, `diff_symbols()`
@@ -151,7 +151,7 @@ Pinpoint root causes without reading unrelated files into context.
 1. **Check recent workspace deltas & prior rulings**:
    - Run `what_changed()`, `diff_symbols()`, and `search_knowledge(query=...)` inside `code_execute` to surface modified symbols and recorded architectural invariants.
 2. **Walk the failing call path backward**:
-   - Locate the symptom symbol (`search_symbols` or `search_text(query=..., group_by=\"symbol\")`), read its body (`get_symbol(path=..., name=...)`), and inspect callers (`symbol_context(name=..., path=...)`) to trace bad inputs to their origin.
+   - Locate the symptom symbol (`search_symbols`, or `search_text(query=...)` whose rows carry `enclosing_symbol`), read its body (`get_symbol(path=..., name=...)`), and inspect callers (`symbol_context(name=..., path=...)`) to trace bad inputs to their origin.
 3. **Fix at the shared root cause**:
    - Check all sibling callers of the faulty helper before patching so every caller benefits and no caller relying on old error text silently breaks.
 ",
@@ -411,6 +411,13 @@ mod tests {
                 assert!(
                     !file.body.contains("validate_file_syntax"),
                     "{} must not instruct Code Mode callers to invoke gated validate_file_syntax",
+                    entry.uri
+                );
+                assert!(
+                    file.body
+                        .match_indices("group_by=")
+                        .all(|(at, _)| file.body[at..].starts_with("group_by=\"count\"")),
+                    "{} must pass code-mode search_text only group_by=\"count\"",
                     entry.uri
                 );
             }

@@ -3724,7 +3724,7 @@ refs = find_references(name="parse_config")
 |---|---|
 | Repo overview | `repo_map` (`detail="compact"` first on large repos) |
 | Before reading a file | `file_context` — outline/imports/consumers; `file_content` only when exact text is needed |
-| Before grepping | `search_text(group_by="symbol")` |
+| Before grepping | `search_text` (rows carry `enclosing_symbol`; `group_by="count"` for per-file totals) |
 | Find a function/class/type | `search_symbols`; exact source via `get_symbol` |
 | Callers / usage | `find_references`, `find_dependents`; deep dive via `symbol_context` |
 | Editing a symbol | `symforge_edit` (a tool, not `code_execute`) |
@@ -6131,6 +6131,11 @@ url = 'http://127.0.0.1:9/mcp'
             assert!(code.contains(name), "code block must name {name}: {code}");
         }
         assert!(!code.contains("get_repo_map") && !code.contains("both live"));
+        assert!(
+            code.match_indices("group_by=")
+                .all(|(at, _)| code[at..].starts_with("group_by=\"count\"")),
+            "code-mode search_text accepts only group_by=\"count\": {code}"
+        );
 
         let full = guidance_block(InitSurface::Full);
         assert!(full.contains("Direct tools:") && !full.contains("both live"));
