@@ -278,6 +278,7 @@ static CODE_MODE_VALUES: &[ValueRow] = &[
     row("search_text", "limit", Range(1, Some(1000))).only_if("group_by", "count"),
     row("search_text", "context", Capped(0, 20)).unless("group_by", "count"),
     row("find_references", "context", Capped(0, 20)).unless("mode", "implementations"),
+    row("withheld_files", "limit", Capped(1, 200)),
 ];
 
 fn code_mode_rows(tool: &str) -> impl Iterator<Item = &'static ValueRow> {

@@ -331,3 +331,74 @@ plain = symbol_context(path="src/lib.rs", name="small")
     );
     assert_eq!(output.get("notices"), None, "{output}");
 }
+
+fn notes_of(output: &Value) -> Vec<String> {
+    output["notes"]
+        .as_array()
+        .map(|notes| {
+            notes
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn cap_repo() -> TempDir {
+    repo_with(&[(
+        "src/lib.rs",
+        "pub fn needle_fn() { let needle = 1; }\n".to_owned(),
+    )])
+}
+
+#[test]
+fn search_text_row_cap_is_noted() {
+    let output = run(
+        &cap_repo(),
+        r#"len(search_text(query="needle", limit=800))"#,
+    );
+    assert_eq!(
+        notes_of(&output),
+        vec![r#"call 1 search_text: "limit" = 800 is above its maximum of 500; 500 was used."#],
+        "{output}"
+    );
+}
+
+#[test]
+fn search_text_count_cap_is_noted() {
+    let output = run(
+        &cap_repo(),
+        r#"len(search_text(query="needle", group_by="count", limit=5000))"#,
+    );
+    assert_eq!(
+        notes_of(&output),
+        vec![r#"call 1 search_text: "limit" = 5000 is above its maximum of 1000; 1000 was used."#],
+        "{output}"
+    );
+}
+
+#[test]
+fn withheld_files_limit_cap_is_noted() {
+    let output = run(&cap_repo(), r#"withheld_files(limit=500)["total"]"#);
+    assert_eq!(output["value"], 0, "{output}");
+    assert_eq!(
+        notes_of(&output),
+        vec![r#"call 1 withheld_files: "limit" = 500 is above its maximum of 200; 200 was used."#],
+        "{output}"
+    );
+}
+
+#[test]
+fn table_capped_limit_reaches_the_cli_outcome_notes() {
+    let output = run(
+        &cap_repo(),
+        r#"len(search_symbols(query="needle", limit=500))"#,
+    );
+    assert_eq!(output["value"], 1, "{output}");
+    assert_eq!(
+        notes_of(&output),
+        vec![r#"call 1 search_symbols: "limit" = 500 is above its maximum of 100; 100 was used."#],
+        "{output}"
+    );
+}
