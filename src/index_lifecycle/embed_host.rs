@@ -366,12 +366,14 @@ pub(crate) fn checkpoint(
             .source_response_envelope()
             .ok_or_else(|| HostRefusal::new(HostRefusalKind::SourceUnavailable))?;
         let verified = crate::live_index::persist::load_snapshot(&snapshot.root, &placement)
-            .is_some_and(|loaded| {
-                loaded.manifest.digest == expected.manifest_digest
-                    && loaded.source_identity.source_id == expected.source.source_id
-                    && loaded.source_identity.repository_id == expected.source.repository_id
-                    && loaded.source_identity.source_version == expected.source_version
-            });
+            .is_some()
+            && crate::live_index::persist::read_written_snapshot(&snapshot.root, &placement)
+                .is_some_and(|written| {
+                    written.manifest.digest == expected.manifest_digest
+                        && written.source_identity.source_id == expected.source.source_id
+                        && written.source_identity.repository_id == expected.source.repository_id
+                        && written.source_identity.source_version == expected.source_version
+                });
         if !verified {
             receipt.outcome = HostCheckpointOutcome::VerificationFailed;
             receipt.proof = None;

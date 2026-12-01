@@ -755,8 +755,11 @@ fn bind_snapshot_to_current_source(
         current_commit = ?current.source_version.commit,
         recorded_working_tree = ?recorded.source_version.working_tree,
         current_working_tree = ?current.source_version.working_tree,
-        "index snapshot from an earlier commit or tree state of this checkout rebound to the current source"
+        "index snapshot from another commit or tree state of this checkout rebound to the current source"
     );
+    if recorded.source_version.commit != current.source_version.commit {
+        snapshot.code_signals.temporal = super::git_temporal::GitTemporalIndex::pending();
+    }
     snapshot.source_identity = current;
     Ok(())
 }
@@ -2243,6 +2246,15 @@ pub(crate) fn load_snapshot_with_admitted_dismissals(
     })
 }
 
+#[cfg(any(test, feature = "embed"))]
+pub(crate) fn read_written_snapshot(
+    project_root: &Path,
+    state_placement: &StatePlacement,
+) -> Option<IndexSnapshot> {
+    let (state_dir, _) = resolved_snapshot_state(project_root, state_placement).ok()?;
+    decode_snapshot(&std::fs::read(state_dir.as_path().join(INDEX_FILENAME)).ok()?).ok()
+}
+
 fn load_snapshot_with_dismissal_digest(
     project_root: &Path,
     state_placement: &StatePlacement,
@@ -2606,6 +2618,7 @@ fn prove_snapshot_entry_on_disk(
 pub(crate) struct SnapshotRestoreProof {
     pub outcome: Result<RestoreOutcome, SnapshotRefusal>,
     pub rebuild_required: bool,
+    pub unproven_paths: Vec<String>,
 }
 
 fn run_snapshot_store_restore_proof(
@@ -2668,6 +2681,7 @@ fn run_snapshot_store_restore_proof_with(
             SnapshotRestoreProof {
                 outcome: Ok(RestoreOutcome::SeedRejected { unproven }),
                 rebuild_required: unproven > 0,
+                unproven_paths: snapshot.files.keys().cloned().collect(),
             },
             false,
         );
@@ -2698,6 +2712,7 @@ fn run_snapshot_store_restore_proof_with(
         proven
     };
     let read_refused = std::cell::Cell::new(false);
+    let rejected_paths = std::cell::RefCell::new(Vec::new());
     let mut store = SnapshotStore::new();
     let outcome = store.restore(
         seed,
@@ -2710,7 +2725,7 @@ fn run_snapshot_store_restore_proof_with(
             let Some(file) = files.get(path.as_str()) else {
                 return false;
             };
-            snapshot_entry_stamp(&file.content_hash) == stamp
+            let proven = snapshot_entry_stamp(&file.content_hash) == stamp
                 && match proofs.get_or_init(&prove_all).get(path.as_str()) {
                     Some(RestoreFileProof::Matches) => true,
                     Some(RestoreFileProof::Refused) => {
@@ -2718,10 +2733,23 @@ fn run_snapshot_store_restore_proof_with(
                         false
                     }
                     Some(RestoreFileProof::Differs) | None => false,
-                }
+                };
+            if !proven {
+                rejected_paths.borrow_mut().push(path.clone());
+            }
+            proven
         },
     );
     let rebuild_required = store.rebuild_required() || outcome.is_err();
+    let unproven_paths = match &outcome {
+        Ok(RestoreOutcome::Promoted { .. }) => Vec::new(),
+        Ok(RestoreOutcome::SeedRejected { unproven })
+            if *unproven == rejected_paths.borrow().len() =>
+        {
+            rejected_paths.into_inner()
+        }
+        _ => files.keys().cloned().collect(),
+    };
     for line in store.diagnostics() {
         info!("snapshot restore proof: {line}");
     }
@@ -2742,13 +2770,15 @@ fn run_snapshot_store_restore_proof_with(
         warn!(
             outcome = ?outcome,
             promoted_sources = store.current().len(),
-            "snapshot restore proof latched rebuild fallback; hydrated seed kept for background_verify"
+            unproven = unproven_paths.len(),
+            "snapshot restore proof found rows that do not match disk; background verify re-reads them"
         );
     }
     (
         SnapshotRestoreProof {
             outcome,
             rebuild_required,
+            unproven_paths,
         },
         read_refused.get(),
     )
@@ -2988,6 +3018,7 @@ fn hydrate_snapshot_with_proof(
         callable_values,
         ..
     } = snapshot;
+    let restore_unproven_paths = proof.unproven_paths;
     let manifest_entries = manifest.entries;
     let mut files: HashMap<String, Arc<IndexedFile>> = HashMap::with_capacity(snapshot_files.len());
 
@@ -3063,6 +3094,7 @@ fn hydrate_snapshot_with_proof(
         // A snapshot-restored index serves a real project; record its root so a
         // project switch invalidates it the same way a freshly loaded one does.
         indexed_root: Some(normalize_root(project_root)),
+        restore_unproven_paths,
     };
     let phase = Instant::now();
     match callable_values.map(|section| section.adopt(&index.files)) {
@@ -3189,7 +3221,7 @@ fn stat_check_files_from_view_with(
             verify_view
                 .terminal_catalog_paths
                 .iter()
-                .map(String::as_str),
+                .map(|(path, _)| path.as_str()),
         )
         .collect();
 
@@ -3218,20 +3250,43 @@ fn stat_check_files_from_view_with(
     let mut observation_error = None;
     let mut observed_individually = 0usize;
 
+    let rows: Vec<(&str, u64, Option<u64>, bool)> = verify_view
+        .files
+        .iter()
+        .map(|file| {
+            let stored_mtime = snapshot_mtimes
+                .get(&file.relative_path)
+                .copied()
+                .unwrap_or(0);
+            (
+                file.relative_path.as_str(),
+                file.byte_len,
+                Some(stored_mtime),
+                file.restore_unproven,
+            )
+        })
+        .chain(
+            verify_view
+                .terminal_catalog_paths
+                .iter()
+                .map(|(path, size)| (path.as_str(), *size, None, false)),
+        )
+        .collect();
+
     let phase = Instant::now();
-    for chunk in verify_view.files.chunks(SNAPSHOT_VERIFY_STOP_EVERY) {
+    for chunk in rows.chunks(SNAPSHOT_VERIFY_STOP_EVERY) {
         if stop() {
             return None;
         }
         let from_walk: Vec<Option<(u64, u64)>> = chunk
             .iter()
-            .map(|file| walk_observed.get(&file.relative_path).copied())
+            .map(|(path, ..)| walk_observed.get(*path).copied())
             .collect();
         let pending: Vec<&str> = chunk
             .iter()
             .zip(&from_walk)
             .filter(|(_, walked)| walked.is_none())
-            .map(|(file, _)| file.relative_path.as_str())
+            .map(|((path, ..), _)| *path)
             .collect();
         observed_individually += pending.len();
         let mut fetched = if pending.is_empty() {
@@ -3240,7 +3295,7 @@ fn stat_check_files_from_view_with(
             observe(&pending)
         }
         .into_iter();
-        for (file, walked) in chunk.iter().zip(from_walk) {
+        for (&(path, size, stored_mtime, restore_unproven), walked) in chunk.iter().zip(from_walk) {
             let Some(observed) = walked
                 .map(|metadata| Ok(Some(metadata)))
                 .or_else(|| fetched.next())
@@ -3249,31 +3304,29 @@ fn stat_check_files_from_view_with(
             };
             match observed {
                 Ok(Some((on_disk_size, on_disk_mtime))) => {
-                    let stored_mtime = snapshot_mtimes
-                        .get(&file.relative_path)
-                        .copied()
-                        .unwrap_or(0);
-
-                    if on_disk_size != file.byte_len || on_disk_mtime != stored_mtime {
-                        changed.push(file.relative_path.clone());
+                    if restore_unproven
+                        || on_disk_size != size
+                        || stored_mtime.is_some_and(|stored| stored != on_disk_mtime)
+                    {
+                        changed.push(path.to_string());
                     }
                 }
                 Ok(None) => {
-                    deleted.push(file.relative_path.clone());
+                    deleted.push(path.to_string());
                 }
                 Err(error) => {
-                    changed.push(file.relative_path.clone());
+                    changed.push(path.to_string());
                     observation_error.get_or_insert(error);
                 }
             }
         }
     }
     info!(
-        "snapshot verify: stat pass checked {} files in {:?} ({} observed individually, {} taken from the discovery walk)",
-        verify_view.files.len(),
+        "snapshot verify: stat pass checked {} files and catalog-only entries in {:?} ({} observed individually, {} taken from the discovery walk)",
+        rows.len(),
         phase.elapsed(),
         observed_individually,
-        verify_view.files.len() - observed_individually
+        rows.len() - observed_individually
     );
 
     let new_files = discovered_files
@@ -3798,6 +3851,7 @@ struct VerifyFileView {
     relative_path: String,
     byte_len: u64,
     content_hash: String,
+    restore_unproven: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3806,10 +3860,15 @@ struct VerifyIndexView {
     /// Paths accounted for by terminal catalog dispositions (metadata-only /
     /// hard-skip). They hold no resident row, but must not be rediscovered as
     /// "new" on every restore.
-    terminal_catalog_paths: Vec<String>,
+    terminal_catalog_paths: Vec<(String, u64)>,
 }
 
 fn capture_verify_view(index: &LiveIndex) -> VerifyIndexView {
+    let restore_unproven: HashSet<&str> = index
+        .restore_unproven_paths
+        .iter()
+        .map(String::as_str)
+        .collect();
     let mut files: Vec<VerifyFileView> = index
         .files
         .iter()
@@ -3817,10 +3876,11 @@ fn capture_verify_view(index: &LiveIndex) -> VerifyIndexView {
             relative_path: path.clone(),
             byte_len: file.byte_len,
             content_hash: file.content_hash.clone(),
+            restore_unproven: restore_unproven.contains(path.as_str()),
         })
         .collect();
     files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-    let mut terminal_catalog_paths: Vec<String> = index
+    let mut terminal_catalog_paths: Vec<(String, u64)> = index
         .manifest_entries
         .iter()
         .filter(|entry| {
@@ -3830,12 +3890,15 @@ fn capture_verify_view(index: &LiveIndex) -> VerifyIndexView {
             )
         })
         .map(|entry| {
-            entry
-                .path
-                .normalized_utf8
-                .as_deref()
-                .unwrap_or(entry.path.public_id.as_str())
-                .to_string()
+            (
+                entry
+                    .path
+                    .normalized_utf8
+                    .as_deref()
+                    .unwrap_or(entry.path.public_id.as_str())
+                    .to_string(),
+                entry.size,
+            )
         })
         .collect();
     terminal_catalog_paths.sort();
@@ -5429,6 +5492,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         index.rebuild_reverse_index();
         index.rebuild_path_indices();
@@ -9274,13 +9338,12 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let file_path = tmp.path().join("src").join("main.rs");
         std::fs::create_dir_all(file_path.parent().unwrap()).unwrap();
-        std::fs::write(&file_path, b"fn alt1() {}\n").unwrap();
-        let disk_mtime = std::fs::metadata(&file_path)
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0);
+        std::fs::write(&file_path, b"fn main() {}\n").unwrap();
+        let modified = std::fs::metadata(&file_path).unwrap().modified().unwrap();
+        let disk_mtime = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
 
         let mut index = make_live_index_with_files(vec![("src/main.rs", b"fn main() {}\n")]);
         index.files.insert(
@@ -9297,6 +9360,13 @@ mod tests {
             .collect::<HashMap<_, _>>();
         let loaded = snapshot_to_live_index(snapshot, tmp.path());
         let shared = crate::live_index::SharedIndexHandle::shared(loaded);
+        std::fs::write(&file_path, b"fn alt1() {}\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file_path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
 
         background_verify(
             shared.clone(),
@@ -9580,6 +9650,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         index.rebuild_reverse_index();
         index.rebuild_path_indices();
@@ -9767,6 +9838,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         before.rebuild_reverse_index();
         before.rebuild_path_indices();
@@ -10509,6 +10581,141 @@ mod tests {
     }
 
     #[test]
+    fn a_new_commit_hands_back_restored_history_signals_as_pending() {
+        use crate::live_index::git_temporal::{GitTemporalIndex, GitTemporalState};
+
+        let tmp = TempDir::new().unwrap();
+        committed_two_file_snapshot(tmp.path());
+        let mut snapshot = load_snapshot(tmp.path()).expect("snapshot at the recorded commit");
+        snapshot.code_signals.temporal = GitTemporalIndex {
+            state: GitTemporalState::Ready,
+            ..GitTemporalIndex::pending()
+        };
+        std::fs::write(tmp.path().join("src/moved.rs"), b"pub fn after() {}\n").unwrap();
+        commit_source_tree(tmp.path(), "move");
+
+        bind_snapshot_to_current_source(&mut snapshot, tmp.path()).expect("same checkout rebinds");
+
+        assert_eq!(
+            snapshot.code_signals.temporal.state,
+            GitTemporalState::Pending,
+            "history taken at the recorded commit is not served as ready at another commit"
+        );
+    }
+
+    #[test]
+    fn a_tree_turning_dirty_keeps_ready_history_signals() {
+        use crate::live_index::git_temporal::{GitTemporalIndex, GitTemporalState};
+
+        let tmp = TempDir::new().unwrap();
+        committed_two_file_snapshot(tmp.path());
+        let mut snapshot = load_snapshot(tmp.path()).expect("snapshot at the recorded commit");
+        snapshot.code_signals.temporal = GitTemporalIndex {
+            state: GitTemporalState::Ready,
+            ..GitTemporalIndex::pending()
+        };
+        std::fs::write(tmp.path().join("notes.txt"), b"untracked\n").unwrap();
+
+        bind_snapshot_to_current_source(&mut snapshot, tmp.path()).expect("same checkout rebinds");
+
+        assert_eq!(
+            snapshot.source_identity.source_version.working_tree,
+            WorkingTreeState::Dirty
+        );
+        assert_eq!(
+            snapshot.code_signals.temporal.state,
+            GitTemporalState::Ready
+        );
+    }
+
+    #[test]
+    fn the_written_snapshot_keeps_the_version_it_was_written_with_after_a_new_commit() {
+        let tmp = TempDir::new().unwrap();
+        committed_two_file_snapshot(tmp.path());
+        let written_commit = load_snapshot(tmp.path())
+            .expect("snapshot at the recorded commit")
+            .source_identity
+            .source_version
+            .commit;
+        std::fs::write(tmp.path().join("src/moved.rs"), b"pub fn after() {}\n").unwrap();
+        commit_source_tree(tmp.path(), "move");
+
+        let written = read_written_snapshot(tmp.path(), &project_local_placement(tmp.path()))
+            .expect("the written snapshot decodes");
+
+        assert_eq!(
+            written.source_identity.source_version.commit,
+            written_commit
+        );
+        assert_ne!(
+            load_snapshot(tmp.path())
+                .expect("rebound snapshot")
+                .source_identity
+                .source_version
+                .commit,
+            written_commit,
+            "loading rebinds to the checkout, so it cannot vouch for what was written"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_verify_rereads_a_file_the_restore_hash_pass_found_changed() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        let bodies: Vec<(String, String)> = (0..20)
+            .map(|n| {
+                (
+                    format!("src/f{n:02}.rs"),
+                    format!("pub fn f{n:02}a() {{}}\n"),
+                )
+            })
+            .collect();
+        for (path, body) in &bodies {
+            std::fs::write(tmp.path().join(path), body).unwrap();
+        }
+        let index = make_live_index_with_files(
+            bodies
+                .iter()
+                .map(|(path, body)| (path.as_str(), body.as_bytes()))
+                .collect(),
+        );
+        serialize_index(&index, tmp.path()).expect("serialize");
+        let changed = tmp.path().join("src/f05.rs");
+        let modified = std::fs::metadata(&changed).unwrap().modified().unwrap();
+        std::fs::write(&changed, b"pub fn f05b() {}\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&changed)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+
+        let snapshot = load_snapshot(tmp.path()).expect("snapshot");
+        let snapshot_mtimes = snapshot
+            .files
+            .iter()
+            .map(|(path, file)| (path.clone(), file.mtime_secs))
+            .collect::<HashMap<_, _>>();
+        let shared = crate::live_index::SharedIndexHandle::shared(snapshot_to_live_index(
+            snapshot,
+            tmp.path(),
+        ));
+        background_verify(
+            shared.clone(),
+            tmp.path().to_path_buf(),
+            snapshot_mtimes,
+            verify_observer(tmp.path()),
+        )
+        .await;
+
+        assert_eq!(
+            shared.read().files.get("src/f05.rs").unwrap().content,
+            b"pub fn f05b() {}\n".to_vec(),
+            "a row the restore hash pass proved stale is re-read even when size and mtime agree"
+        );
+    }
+
+    #[test]
     fn manifest_publication_snapshot_and_response_envelope_preserve_source_version() {
         let tmp = TempDir::new().unwrap();
         init_repo_with_root_commit(tmp.path());
@@ -10895,6 +11102,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         index.rebuild_reverse_index();
         index.rebuild_path_indices();
@@ -10965,6 +11173,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         index.rebuild_reverse_index();
         index.rebuild_path_indices();
@@ -11002,6 +11211,42 @@ mod tests {
             result.new_files.contains(&"new.rs".to_string()),
             "new file should be detected"
         );
+    }
+
+    #[test]
+    fn stat_check_reports_changed_and_deleted_terminal_catalog_entries() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("kept.bin"), vec![0u8; 16]).unwrap();
+        std::fs::write(tmp.path().join("grown.bin"), vec![0u8; 48]).unwrap();
+        let mut index = make_live_index_with_files(vec![]);
+        index.manifest_entries = ["gone.bin", "grown.bin", "kept.bin"]
+            .into_iter()
+            .map(|path| CatalogEntry {
+                path: CatalogPath {
+                    public_id: path.to_string(),
+                    normalized_utf8: Some(path.to_string()),
+                },
+                size: 16,
+                language: None,
+                classification: crate::domain::FileClassification::for_code_path(path),
+                disposition: FileDisposition::HardSkip {
+                    reason: HardSkipReason::PerFileCeiling,
+                },
+                content_hash: None,
+            })
+            .collect();
+
+        let result = stat_check_files_from_view(
+            &capture_verify_view(&index),
+            &HashMap::new(),
+            tmp.path(),
+            &|| false,
+        )
+        .unwrap();
+
+        assert_eq!(result.changed, vec!["grown.bin".to_string()]);
+        assert_eq!(result.deleted, vec!["gone.bin".to_string()]);
+        assert!(result.new_files.is_empty(), "{:?}", result.new_files);
     }
 
     /// Terminal catalog rows (metadata-only / hard-skip) hold no resident file
@@ -11229,6 +11474,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         index.rebuild_reverse_index();
         index.rebuild_path_indices();
@@ -11294,6 +11540,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         index.rebuild_reverse_index();
         index.rebuild_path_indices();

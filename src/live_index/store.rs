@@ -2390,6 +2390,7 @@ pub struct LiveIndex {
     /// across `\\?\` prefixes, trailing separators, and separator/case
     /// differences. See `SymForgeServer::ensure_local_index`.
     pub(crate) indexed_root: Option<PathBuf>,
+    pub(crate) restore_unproven_paths: Vec<String>,
 }
 
 /// Lightweight snapshot of a symbol for pre-update diffing in `analyze_file_impact`.
@@ -7505,6 +7506,7 @@ impl LiveIndex {
             // Record the normalized root this fresh index was built from so a
             // later project switch invalidates it (root-mismatch reload).
             indexed_root: Some(normalize_root(root)),
+            restore_unproven_paths: Vec::new(),
         };
         let phase = Instant::now();
         index.rebuild_reverse_index();
@@ -7569,6 +7571,7 @@ impl LiveIndex {
             // is therefore a mismatch, which is the desired behaviour (the next
             // local fallback reloads from the current root).
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         }
     }
 
@@ -7603,6 +7606,7 @@ impl LiveIndex {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         index.rebuild_reverse_index();
         index.rebuild_path_indices();
@@ -7938,6 +7942,7 @@ impl LiveIndex {
         self.manifest_entries = data.manifest_entries;
         self.coupling_store = data.coupling_store;
         self.indexed_root = Some(data.indexed_root);
+        self.restore_unproven_paths = Vec::new();
     }
 
     fn from_reload_data(data: ReloadData) -> Self {
@@ -11523,6 +11528,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         }
     }
 

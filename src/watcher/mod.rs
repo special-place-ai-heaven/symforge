@@ -4227,6 +4227,7 @@ mod tests {
                 coupling_store: None,
                 local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
                 indexed_root: None,
+                restore_unproven_paths: Vec::new(),
             };
             index.update_file(rel_path.to_string(), indexed);
             crate::live_index::SharedIndexHandle::shared(index)
@@ -4306,6 +4307,7 @@ mod tests {
                 coupling_store: None,
                 local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
                 indexed_root: None,
+                restore_unproven_paths: Vec::new(),
             };
             crate::live_index::SharedIndexHandle::shared(index)
         };
@@ -4446,6 +4448,7 @@ mod tests {
                 coupling_store: None,
                 local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
                 indexed_root: None,
+                restore_unproven_paths: Vec::new(),
             };
             crate::live_index::SharedIndexHandle::shared(index)
         };
@@ -4605,6 +4608,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
 
         // SymForge's own gitignored state dir must never be indexed, even though
@@ -4904,6 +4908,7 @@ mod tests {
                 coupling_store: None,
                 local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
                 indexed_root: None,
+                restore_unproven_paths: Vec::new(),
             };
             index.update_file(rel_path.to_string(), indexed);
             crate::live_index::SharedIndexHandle::shared(index)
@@ -4950,6 +4955,7 @@ mod tests {
                 coupling_store: None,
                 local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
                 indexed_root: None,
+                restore_unproven_paths: Vec::new(),
             };
             crate::live_index::SharedIndexHandle::shared(index)
         };
