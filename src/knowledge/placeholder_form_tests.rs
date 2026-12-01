@@ -726,7 +726,7 @@ fn placeholder_glued_to_an_opening_quote_stays_withheld() {
     let key = ["API_", "TOKEN="].concat();
     let forms = [
         ("dollar name", ["$TOKEN_PREFIX\"", &real, ")\""].concat()),
-        ("braced name", ["${TOKEN_PREFIX}\"", &real, "\""].concat()),
+        ("braced name", ["${TOKEN_PREFIX}\"", &real, ")\""].concat()),
         ("command name", ["$(TOKEN_PREFIX)'", &real, "]'"].concat()),
     ];
     let mut rows = Vec::new();
@@ -949,5 +949,106 @@ fn marker_opening_an_unclosed_template_literal_stays_withheld() {
             Verdict::Withheld,
         ),
     ];
+    check(rows);
+}
+
+#[test]
+fn placeholder_closing_an_earlier_line_literal_is_admitted() {
+    let real = real();
+    let api = ["API_", "KEY"].concat();
+    let token = ["TO", "KEN"].concat();
+    let first = [&api, "=${", &api, "}\n"].concat();
+    let last = [&token, "=${", &token, "}"].concat();
+    let rows = vec![
+        (
+            "python triple-quoted template".to_string(),
+            "src/env_template.py",
+            ["ENV = \"\"\"", &first, &last, "\"\"\"\nprint(ENV)\n"].concat(),
+            Verdict::Clean,
+        ),
+        (
+            "python triple-quoted template inside a call".to_string(),
+            "src/env_template.py",
+            ["render(\"\"\"", &first, &last, "\"\"\")\n"].concat(),
+            Verdict::Clean,
+        ),
+        (
+            "javascript backslash-continued string".to_string(),
+            "src/env.js",
+            [
+                "const env = \"",
+                &api,
+                "=${",
+                &api,
+                "} \\\n",
+                &last,
+                "\";\n",
+            ]
+            .concat(),
+            Verdict::Clean,
+        ),
+        (
+            "shell multi-line double-quoted assignment".to_string(),
+            "deploy/env.sh",
+            [
+                "export ENV_BLOCK=\"",
+                &api,
+                "=$",
+                &api,
+                "\n",
+                &token,
+                "=$",
+                &token,
+                "\"\nprintenv ENV_BLOCK\n",
+            ]
+            .concat(),
+            Verdict::Clean,
+        ),
+        (
+            "yaml double-quoted scalar".to_string(),
+            "deploy/app.yaml",
+            ["env: \"", &first, "  ", &last, "\"\nname: app\n"].concat(),
+            Verdict::Clean,
+        ),
+        (
+            "python template with a glued payload".to_string(),
+            "src/env_template.py",
+            [
+                "ENV = \"\"\"",
+                &first,
+                &last,
+                "\"",
+                &real,
+                "\"\n\"\"\"\nprint(ENV)\n",
+            ]
+            .concat(),
+            Verdict::Withheld,
+        ),
+        (
+            "python template closed then a quoted payload".to_string(),
+            "src/env_template.py",
+            ["ENV = \"\"\"", &first, &last, "\"\"\" + \"", &real, "\"\n"].concat(),
+            Verdict::Withheld,
+        ),
+    ];
+    check(rows);
+}
+
+#[test]
+fn lifetimes_at_a_config_like_rust_path_do_not_open_literals() {
+    let upper = ["TO", "KEN"].concat();
+    let rows = vec![(
+        "reference closing a literal between lifetimes".to_string(),
+        "src/config.rs",
+        [
+            "fn pick<'a>(m: &'a Env) -> &'a str { m.get(\"API_",
+            &upper,
+            "=$API_",
+            &upper,
+            "\").or(m.get(\"fallbackname\")).as_ref::<'a>() }\n",
+        ]
+        .concat(),
+        Verdict::Clean,
+    )];
     check(rows);
 }

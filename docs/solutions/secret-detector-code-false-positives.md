@@ -178,16 +178,21 @@ back into the new module. The pins are the tests in `src/knowledge/placeholder_f
 admitted family there has a withheld control of the same shape.
 
 The secret policy version moved to 13. Verdicts moved both ways. Files policy 12
-withheld for the forms below are admitted under 13. Files that policy 12
-admitted and 13 withholds hold one of these shapes, all listed under "Where the
-leftover-text walk starts":
+withheld for the forms below are admitted under 13; that direction was measured
+by a census. The other direction was not: the shapes known to move from admitted
+under 12 to withheld under 13 were found from the rows of
+`comma_continuation_d1_matrix_pins` and the tests in
+`src/knowledge/placeholder_form_tests.rs`, and are explained under "Where the
+leftover-text walk starts". There may be others.
 
 - a placeholder followed directly by a quoted literal of 8 or more payload bytes
   (the glued literal);
 - an unquoted capture directly before such a literal (row X3);
 - a quote after the capture of another kind than the one before it, followed
   by a quoted payload later in the expression (row X1);
-- a capture that opens a template literal which does not close on the line.
+- a capture that opens a template literal which does not close on the line;
+- a placeholder that closes a literal opened on an earlier line, followed on the
+  same line by another literal of the same quote kind (`$TOKEN", "other"`).
 
 ### Redaction markers (`is_redaction_marker`)
 
@@ -255,9 +260,22 @@ credential (F7). `YourAccessToken` stays withheld.
 when it closes a literal. A quote of the same kind just before the capture is that
 evidence. Otherwise, on every path class, `literal_open_at` reads the line from its
 start, tracking the one literal that is open (a quote of another kind inside it is
-content, not a delimiter). With no literal open the quote opens a glued literal (a
-name reference followed at once by a quoted value, as in an env file), and the walk
-starts on it so the fence test reads that literal. With a literal open, the walk
+content, not a delimiter). The line is read with the file's real language, so in
+Rust a lifetime (`&'a str`) does not open a literal on config-like paths either.
+
+With no literal open, the quote opens a glued literal (a name reference followed at
+once by a quoted value, as in an env file) only when a quote of the same kind
+closes a non-empty literal after it on the same line. Then the walk starts on it so
+the fence test reads that literal. This moved row X3 in
+`comma_continuation_d1_matrix_pins` from clean to withheld: it is exactly the
+glued-literal leak. Otherwise the quote closes a literal opened on an earlier line
+(a triple-quoted template ending in `TOKEN=${TOKEN}"""`, a backslash-continued
+string, a multi-line shell or YAML double-quoted value), and the walk resumes one
+byte past it, as policy 12 did (`placeholder_closing_an_earlier_line_literal_is_admitted`).
+`literal_open_at` cannot see such a literal, because it reads only the current
+line. The cost of that reading is the last shape in the list above: a closer
+followed by a sibling literal of the same kind is read as a glued literal and
+fence-tested, which can withhold. With a literal open, the walk
 resumes past that literal's closing delimiter, and the span up to it is
 fence-tested first.
 
@@ -277,11 +295,10 @@ closing quote and misaligned the walk past the quoted sibling.
 
 A capture that itself opens a literal which does not close on the line
 (a JS or TS template literal holding a marker, with the value on later lines) is
-not exempt either. This moved row X3 in `comma_continuation_d1_matrix_pins` from
-clean to withheld: it is exactly the glued-literal leak, and the count-based
-check avoids the never-quoted fixture cost that the deferred D4 mate check carried
-(`specs/023-raw-read-admission-gate/MATRIX-D1.md`), because there the literal is
-open on the same line and the step is still taken.
+not exempt either (`marker_opening_an_unclosed_template_literal_stays_withheld`).
+Because `literal_open_at` reads only the current line, it avoids the never-quoted
+fixture cost that the deferred D4 mate check carried
+(`specs/023-raw-read-admission-gate/MATRIX-D1.md`).
 
 ### Accepted costs (policy 13)
 

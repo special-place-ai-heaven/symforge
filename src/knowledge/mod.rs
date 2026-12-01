@@ -299,15 +299,11 @@ pub fn scan_secret_spans(path: &str, bytes: &[u8]) -> SecretSpansScan {
                     &source_syntax,
                 )
             {
-                if right_hand_side_continuation(
-                    bytes,
-                    secret.start(),
-                    secret.end(),
-                    relaxed.then_some(rust),
-                )
-                .is_some_and(|from| {
-                    !expression_carries_quoted_payload(bytes, from, false, scan_path)
-                }) {
+                if right_hand_side_continuation(bytes, secret.start(), secret.end(), rust, relaxed)
+                    .is_some_and(|from| {
+                        !expression_carries_quoted_payload(bytes, from, false, scan_path)
+                    })
+                {
                     continue;
                 }
             } else if (rule.id == CONTEXT_ASSIGNMENT_RULE_ID
@@ -718,7 +714,8 @@ fn assignment_value_looks_like_credential(
                 bytes,
                 value_start,
                 value_start + value.len(),
-                scan_path.relaxed.then_some(scan_path.rust),
+                scan_path.rust,
+                scan_path.relaxed,
             )
             .is_none_or(|from| expression_carries_quoted_payload(bytes, from, false, scan_path));
     }
@@ -748,7 +745,8 @@ fn right_hand_side_continuation(
     bytes: &[u8],
     capture_start: usize,
     capture_end: usize,
-    quote_parity: Option<bool>,
+    rust: bool,
+    relaxed: bool,
 ) -> Option<usize> {
     let opener = capture_start
         .checked_sub(1)
@@ -756,21 +754,24 @@ fn right_hand_side_continuation(
         .filter(|byte| matches!(byte, b'"' | b'\'' | b'`'));
     match (opener, bytes.get(capture_end).copied()) {
         (Some(open), Some(close)) if open == close => Some(capture_end + 1),
-        (_, Some(b'"' | b'\'' | b'`')) => {
-            continuation_at_end_quote(bytes, capture_end, quote_parity.unwrap_or(false))
-        }
+        (_, Some(b'"' | b'\'' | b'`')) => continuation_at_end_quote(bytes, capture_end, rust),
         (Some(quote), _) => {
             closing_delimiter_after(bytes, capture_end, quote).map(|close| close + 1)
         }
-        (None, _) => quote_parity
-            .and_then(|rust| enclosing_literal_end(bytes, capture_start, capture_end, rust))
+        (None, _) => relaxed
+            .then(|| enclosing_literal_end(bytes, capture_start, capture_end, rust))
+            .flatten()
             .unwrap_or(Some(capture_end)),
     }
 }
 
 fn continuation_at_end_quote(bytes: &[u8], capture_end: usize, rust: bool) -> Option<usize> {
     let close = match literal_open_at(bytes, capture_end, rust) {
-        Some(None) => return Some(capture_end),
+        Some(None) => {
+            let glued = unescaped_delimiter_after(bytes, capture_end + 1, bytes[capture_end])
+                .is_some_and(|partner| partner > capture_end + 1);
+            return Some(if glued { capture_end } else { capture_end + 1 });
+        }
         Some(Some(open)) => unescaped_delimiter_after(bytes, capture_end, open),
         None => None,
     };
@@ -2128,15 +2129,11 @@ pub fn scan_secret_bytes(path: &str, bytes: &[u8]) -> SecretScan {
                 // outside the literal this capture closed. Same withdrawal test
                 // the code-expression exemption answers to, applied at the one
                 // boundary both exemptions pass through.
-                if right_hand_side_continuation(
-                    bytes,
-                    secret.start(),
-                    secret.end(),
-                    relaxed.then_some(rust),
-                )
-                .is_some_and(|from| {
-                    !expression_carries_quoted_payload(bytes, from, false, scan_path)
-                }) {
+                if right_hand_side_continuation(bytes, secret.start(), secret.end(), rust, relaxed)
+                    .is_some_and(|from| {
+                        !expression_carries_quoted_payload(bytes, from, false, scan_path)
+                    })
+                {
                     continue;
                 }
             } else if (rule.id == CONTEXT_ASSIGNMENT_RULE_ID
