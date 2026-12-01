@@ -1001,6 +1001,51 @@ pub struct ArtifactExportReport {
     pub compressed_bytes: usize,
     pub content_hash: String,
     pub git_visibility: ArtifactGitVisibility,
+    pub withheld_files: usize,
+    pub withheld_listed: Vec<crate::live_index::search::WithheldFileEntry>,
+}
+
+impl ArtifactExportReport {
+    pub fn receipt_line(&self) -> String {
+        let mut line = format!(
+            "Artifact exported: {} ({} bytes compressed from {} for {} file(s)); git_visibility={}
+Withheld files: {}",
+            self.path.display(),
+            self.compressed_bytes,
+            self.raw_bytes,
+            self.files,
+            self.git_visibility.as_str(),
+            self.withheld_files
+        );
+        if self.withheld_listed.is_empty() {
+            return line;
+        }
+        let listed: Vec<String> = self
+            .withheld_listed
+            .iter()
+            .map(|entry| {
+                let reason = serde_json::to_value(entry.reason)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                if entry.rule_ids.is_empty() {
+                    format!("{} [{reason}]", entry.path)
+                } else {
+                    format!("{} [{reason}: {}]", entry.path, entry.rule_ids.join(", "))
+                }
+            })
+            .collect();
+        line.push_str(&format!(
+            ", held from search; first {} by path: {}",
+            listed.len(),
+            listed.join("; ")
+        ));
+        let unlisted = self.withheld_files.saturating_sub(listed.len());
+        if unlisted > 0 {
+            line.push_str(&format!(" ({unlisted} more not listed)"));
+        }
+        line
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1160,6 +1205,13 @@ pub fn export_artifact(
     let (snapshot, raw, compressed) = build_compressed_snapshot(index, project_root)?;
     let file_count = snapshot.files.len();
     let content_hash = crate::hash::digest_hex(&raw);
+    let mut withheld_listed = crate::live_index::search::withheld_catalog_entries(
+        index,
+        &crate::live_index::search::build_code_mode_withheld(index),
+        |_| true,
+    );
+    let withheld_files = withheld_listed.len();
+    withheld_listed.truncate(crate::live_index::search::WITHHELD_PATHS_LISTED);
 
     let dir = paths::ensure_symforge_dir(project_root)?;
     let final_path = dir.join(ARTIFACT_FILENAME);
@@ -1174,6 +1226,7 @@ pub fn export_artifact(
         "raw_bytes": raw.len(),
         "compressed_bytes": compressed.len(),
         "files": file_count,
+        "withheld_files": withheld_files,
     });
     crate::idempotency::write_bytes_atomic(&metadata_path, &serde_json::to_vec_pretty(&metadata)?)
         .map_err(|e| {
@@ -1201,6 +1254,8 @@ pub fn export_artifact(
         compressed_bytes: compressed.len(),
         content_hash,
         git_visibility,
+        withheld_files,
+        withheld_listed,
     })
 }
 

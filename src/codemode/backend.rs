@@ -92,24 +92,7 @@ pub struct CodeReadCompleteness {
     pub withheld_listed: Vec<WithheldFileEntry>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WithheldFileEntry {
-    pub path: String,
-    pub reason: WithheldReason,
-    pub rule_ids: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WithheldReason {
-    SensitivePath,
-    SensitiveContent,
-    ContentNotInspected,
-    Oversized,
-    UnverifiedSinceRestore,
-    ScopeExcluded,
-    Unclassified,
-}
+pub use crate::live_index::search::{WithheldFileEntry, WithheldReason};
 
 fn is_false(flag: &bool) -> bool {
     !*flag
@@ -2134,29 +2117,11 @@ fn withheld_catalog_entries(
     generation: &PublishedGeneration,
     keep: impl Fn(&str) -> bool,
 ) -> Vec<WithheldFileEntry> {
-    let live = &generation.live;
-    let catalog = code_mode_withheld(generation);
-    let mut held: std::collections::BTreeMap<&str, Option<&crate::domain::FileDisposition>> =
-        catalog
-            .manifest
-            .iter()
-            .filter_map(|&i| live.manifest_entries.get(i))
-            .filter_map(|entry| {
-                Some((
-                    entry.path.normalized_utf8.as_deref()?,
-                    Some(&entry.disposition),
-                ))
-            })
-            .filter(|(path, _)| keep(path))
-            .collect();
-    for (path, _) in &catalog.refused_files {
-        if keep(path) {
-            held.entry(path.as_str()).or_insert(None);
-        }
-    }
-    held.into_iter()
-        .map(|(path, disposition)| withheld_entry(live, path, disposition))
-        .collect()
+    crate::live_index::search::withheld_catalog_entries(
+        &generation.live,
+        code_mode_withheld(generation),
+        keep,
+    )
 }
 
 fn with_withheld_reasons(generation: &PublishedGeneration, mut rows: Value) -> Value {
@@ -2349,133 +2314,10 @@ fn note_withheld<'a>(
             .collect();
     completeness.withheld_listed = paths
         .into_iter()
-        .map(|path| withheld_entry(live, path, dispositions.get(path).copied()))
+        .map(|path| {
+            crate::live_index::search::withheld_entry(live, path, dispositions.get(path).copied())
+        })
         .collect();
-}
-
-fn withheld_entry(
-    live: &LiveIndex,
-    path: &str,
-    disposition: Option<&crate::domain::FileDisposition>,
-) -> WithheldFileEntry {
-    use crate::domain::{FileDisposition, HardSkipReason, MetadataOnlyReason};
-    let (reason, rule_ids) = match disposition {
-        Some(FileDisposition::MetadataOnly {
-            reason: MetadataOnlyReason::SensitivePath { rule_id },
-        }) => (WithheldReason::SensitivePath, vec![rule_id.clone()]),
-        Some(FileDisposition::MetadataOnly {
-            reason: MetadataOnlyReason::SensitiveContent { rule_ids, .. },
-        }) => {
-            let reason = if rule_ids
-                .iter()
-                .any(|id| id == crate::knowledge::INDETERMINATE_RULE_ID)
-            {
-                WithheldReason::ContentNotInspected
-            } else {
-                WithheldReason::SensitiveContent
-            };
-            (reason, rule_ids.clone())
-        }
-        Some(
-            FileDisposition::MetadataOnly {
-                reason: MetadataOnlyReason::OversizedData,
-            }
-            | FileDisposition::HardSkip {
-                reason: HardSkipReason::PerFileCeiling,
-            },
-        ) => (WithheldReason::Oversized, Vec::new()),
-        _ if live.unverified_since_restore(path).is_some() => {
-            (WithheldReason::UnverifiedSinceRestore, Vec::new())
-        }
-        _ => match crate::knowledge::sensitive_path_rule(path) {
-            Some(rule_id) => (WithheldReason::SensitivePath, vec![rule_id.to_string()]),
-            None if crate::discovery::path_is_hard_scope_excluded(Path::new(path)) => {
-                (WithheldReason::ScopeExcluded, Vec::new())
-            }
-            None => (WithheldReason::Unclassified, Vec::new()),
-        },
-    };
-    WithheldFileEntry {
-        path: path.to_string(),
-        reason,
-        rule_ids,
-    }
-}
-
-fn path_refused_without_catalog(live: &LiveIndex, path: &str) -> bool {
-    live.unverified_since_restore(path).is_some()
-        || crate::knowledge::sensitive_path_rule(path).is_some()
-        || crate::discovery::path_is_hard_scope_excluded(Path::new(path))
-}
-
-// Bulk equivalent of the read gate's path, manifest and restore checks.
-// Index the sensitive dispositions once: the single-file lookup scans the manifest.
-fn build_code_mode_withheld(live: &LiveIndex) -> crate::live_index::search::CodeModeWithheld {
-    let sensitive = live.capture_sensitive_admission_paths();
-    let rule = |path: &str| sensitive.contains(path) || path_refused_without_catalog(live, path);
-    let refused_entries =
-        crate::live_index::store::ordered_parallel_map(&live.manifest_entries, |entry| {
-            entry
-                .path
-                .normalized_utf8
-                .as_deref()
-                .is_some_and(|path| rule(&normalized_path(path)))
-        });
-    let mut catalog = crate::live_index::search::CodeModeWithheld::default();
-    let mut refused_targets = std::collections::HashMap::new();
-    for ((i, entry), refused) in live
-        .manifest_entries
-        .iter()
-        .enumerate()
-        .zip(refused_entries)
-    {
-        let Some(path) = entry.path.normalized_utf8.as_deref() else {
-            continue;
-        };
-        let path = normalized_path(path).into_owned();
-        if refused || crate::live_index::search::catalog_content_is_withheld(&entry.disposition) {
-            catalog.manifest.push(i);
-        }
-        if refused {
-            if let crate::domain::FileDisposition::Indexed { targets, .. } = &entry.disposition {
-                refused_targets.insert(path.clone(), *targets);
-            }
-            catalog.refused.insert(path.clone());
-        }
-        catalog.known.insert(path);
-    }
-    for (key, _) in live.all_files() {
-        let path = normalized_path(key);
-        let refused = if catalog.known.contains(path.as_ref()) {
-            catalog.refused.contains(path.as_ref())
-        } else {
-            let refused = rule(&path);
-            if refused {
-                catalog.refused.insert(path.to_string());
-            }
-            catalog.known.insert(path.to_string());
-            refused
-        };
-        if refused {
-            catalog
-                .refused_files
-                .push((key.clone(), refused_targets.get(path.as_ref()).copied()));
-        }
-    }
-    catalog
-}
-
-fn normalized_path(path: &str) -> std::borrow::Cow<'_, str> {
-    if path.contains('\\')
-        || path.starts_with("./")
-        || path.starts_with('/')
-        || path.ends_with('/')
-        || path.trim().len() != path.len()
-    {
-        std::borrow::Cow::Owned(crate::live_index::query::normalize_path_query(path))
-    } else {
-        std::borrow::Cow::Borrowed(path)
-    }
 }
 
 fn code_mode_withheld(
@@ -2483,7 +2325,7 @@ fn code_mode_withheld(
 ) -> &crate::live_index::search::CodeModeWithheld {
     generation
         .code_mode_withheld
-        .get_or_init(|| build_code_mode_withheld(&generation.live))
+        .get_or_init(|| crate::live_index::search::build_code_mode_withheld(&generation.live))
 }
 
 fn search_refusal_predicate(generation: &PublishedGeneration) -> impl Fn(&str) -> bool + '_ {
@@ -2491,7 +2333,7 @@ fn search_refusal_predicate(generation: &PublishedGeneration) -> impl Fn(&str) -
     let live = &*generation.live;
     move |path| {
         catalog.known_refusal(path).unwrap_or_else(|| {
-            path_refused_without_catalog(
+            crate::live_index::search::path_refused_without_catalog(
                 live,
                 &crate::live_index::query::normalize_path_query(path),
             )

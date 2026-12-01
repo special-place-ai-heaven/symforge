@@ -5313,14 +5313,8 @@ impl SymForgeServer {
                     );
                 }
                 if let Some(artifact) = artifact_report {
-                    message.push_str(&format!(
-                        "\nArtifact exported: {} ({} bytes compressed from {} for {} file(s)); git_visibility={}",
-                        artifact.path.display(),
-                        artifact.compressed_bytes,
-                        artifact.raw_bytes,
-                        artifact.files,
-                        artifact.git_visibility.as_str()
-                    ));
+                    message.push('\n');
+                    message.push_str(&artifact.receipt_line());
                 }
                 message
             }

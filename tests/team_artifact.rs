@@ -166,3 +166,114 @@ fn team_artifact_corrupt_quarantines_without_partial_serve() {
         "corrupt artifact should be quarantined under .symforge/quarantine/artifacts/"
     );
 }
+
+#[test]
+fn team_artifact_export_names_withheld_files_and_metadata_counts_them_only() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    write_fixture(root);
+    let key_marker = format!("// -----BEGIN {} KEY-----\n", "PRIVATE");
+    for i in 0..11 {
+        fs::write(root.join(format!("src/held_{i:02}.rs")), &key_marker).expect("write held");
+    }
+    fs::write(root.join(".env"), "NAME=placeholder\n").expect("write env");
+    let (binding, placement) = bound_state(root);
+
+    let shared = LiveIndex::load(root).expect("load index");
+    let report = {
+        let index = shared.read();
+        persist::export_artifact(
+            &index,
+            &binding.canonical_root,
+            binding.access_mode,
+            &placement,
+            &symforge::domain::CapabilityStatus::Available,
+        )
+        .expect("export artifact")
+    };
+
+    assert_eq!(report.withheld_files, 12);
+    let listed: Vec<(&str, Vec<&str>)> = report
+        .withheld_listed
+        .iter()
+        .map(|entry| {
+            (
+                entry.path.as_str(),
+                entry.rule_ids.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    let mut expected = vec![(".env".to_string(), vec!["path.environment-credentials"])];
+    expected.extend((0..9).map(|i| {
+        (
+            format!("src/held_{i:02}.rs"),
+            vec!["secret.private-key-envelope"],
+        )
+    }));
+    let expected: Vec<(&str, Vec<&str>)> = expected
+        .iter()
+        .map(|(path, rules)| (path.as_str(), rules.clone()))
+        .collect();
+    assert_eq!(listed, expected);
+
+    let receipt = report.receipt_line();
+    for phrase in [
+        "Withheld files: 12",
+        ".env [sensitive_path: path.environment-credentials]",
+        "src/held_00.rs [sensitive_content: secret.private-key-envelope]",
+        "src/held_08.rs",
+        "2 more not listed",
+    ] {
+        assert!(
+            receipt.contains(phrase),
+            "receipt lacks {phrase:?}: {receipt}"
+        );
+    }
+    assert!(!receipt.contains("src/held_09.rs"), "{receipt}");
+    assert!(
+        !receipt.contains("BEGIN") && !receipt.contains("placeholder") && !receipt.contains("line"),
+        "{receipt}"
+    );
+
+    let metadata_text = fs::read_to_string(
+        root.join(".symforge")
+            .join(persist::ARTIFACT_METADATA_FILENAME),
+    )
+    .expect("read artifact metadata");
+    let metadata: serde_json::Value =
+        serde_json::from_str(&metadata_text).expect("artifact metadata json");
+    assert_eq!(metadata["withheld_files"], 12, "{metadata_text}");
+    for leak in ["src/held", ".env", "secret.", "path.", "line"] {
+        assert!(
+            !metadata_text.contains(leak),
+            "metadata must carry the count only, found {leak:?}: {metadata_text}"
+        );
+    }
+}
+
+#[test]
+fn team_artifact_export_reports_zero_withheld_files_plainly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    write_fixture(root);
+    let (binding, placement) = bound_state(root);
+    let shared = LiveIndex::load(root).expect("load index");
+    let report = {
+        let index = shared.read();
+        persist::export_artifact(
+            &index,
+            &binding.canonical_root,
+            binding.access_mode,
+            &placement,
+            &symforge::domain::CapabilityStatus::Available,
+        )
+        .expect("export artifact")
+    };
+    assert_eq!(report.withheld_files, 0);
+    assert!(report.withheld_listed.is_empty());
+    assert!(
+        report.receipt_line().ends_with("Withheld files: 0"),
+        "{}",
+        report.receipt_line()
+    );
+}
