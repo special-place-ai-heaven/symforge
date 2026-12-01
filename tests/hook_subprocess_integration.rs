@@ -1117,7 +1117,10 @@ fn hint_marker_path(home: &Path) -> std::path::PathBuf {
 const SLOW_IMPACT_MARKER: &str = "IMPACT_ANSWERED_AFTER_TWO_SECONDS";
 const EDIT_PAYLOAD: &str = r#"{"tool_name":"Edit","tool_input":{"file_path":"src/foo.rs"}}"#;
 
-fn spawn_sidecar_answering_impact_after(delay: Duration) -> (u16, thread::JoinHandle<String>) {
+fn spawn_sidecar_answering_impact_after(
+    delay: Duration,
+    status: &'static str,
+) -> (u16, thread::JoinHandle<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow sidecar listener");
     let port = listener.local_addr().expect("slow sidecar address").port();
     listener
@@ -1141,7 +1144,7 @@ fn spawn_sidecar_answering_impact_after(delay: Duration) -> (u16, thread::JoinHa
                 continue;
             }
             thread::sleep(delay);
-            write_http_response(&mut stream, "200 OK", SLOW_IMPACT_MARKER);
+            write_http_response(&mut stream, status, SLOW_IMPACT_MARKER);
             wait_for_mock_client_close(&mut stream);
             return request;
         }
@@ -1152,7 +1155,7 @@ fn spawn_sidecar_answering_impact_after(delay: Duration) -> (u16, thread::JoinHa
 
 #[test]
 fn run_hook_background_edit_waits_for_a_slow_impact_answer() {
-    let (port, mock) = spawn_sidecar_answering_impact_after(Duration::from_secs(2));
+    let (port, mock) = spawn_sidecar_answering_impact_after(Duration::from_secs(2), "200 OK");
     let tmp = TempDir::new().expect("tempdir creation");
     let home = TempDir::new().expect("control-state tempdir creation");
     write_sidecar_descriptor(home.path(), tmp.path(), port);
@@ -1179,8 +1182,37 @@ fn run_hook_background_edit_waits_for_a_slow_impact_answer() {
 }
 
 #[test]
+fn run_hook_pending_impact_records_the_wait_and_fails_open() {
+    let (port, mock) = spawn_sidecar_answering_impact_after(Duration::ZERO, "202 Accepted");
+    let tmp = TempDir::new().expect("tempdir creation");
+    let home = TempDir::new().expect("control-state tempdir creation");
+    write_sidecar_descriptor(home.path(), tmp.path(), port);
+    let (stdout, log, _) = run_hook_subcommand_in_tempdir(
+        tmp.path(),
+        &["--background"],
+        r#"{"tool_name":"Edit","session_id":"claude-session-7","tool_input":{"file_path":"src/foo.rs"}}"#,
+        &[("SYMFORGE_HOME", home.path().to_string_lossy().as_ref())],
+    );
+    let request = mock.join().expect("pending sidecar thread joins");
+
+    assert!(
+        request.starts_with("GET /impact") && request.contains("&hook_session=claude-session-7"),
+        "the hook names its Claude Code session so the follow-up reaches it; got:\n{request}"
+    );
+    assert!(
+        stdout.contains(r#""additionalContext":"""#) && !stdout.contains(SLOW_IMPACT_MARKER),
+        "a pending answer adds no context; got:\n{stdout}"
+    );
+    let columns = adoption_row_columns(&log, "\tpost-edit-impact\trouted");
+    assert_eq!(adoption_column(&columns, "reason"), Some("impact_pending"));
+    assert_eq!(adoption_column(&columns, "endpoint"), Some("/impact"));
+    assert!(adoption_column(&columns, "elapsed_ms").is_some(), "{log}");
+    assert!(adoption_column(&columns, "budget_ms").is_some(), "{log}");
+}
+
+#[test]
 fn run_hook_foreground_edit_stops_at_the_short_budget() {
-    let (port, mock) = spawn_sidecar_answering_impact_after(Duration::from_secs(2));
+    let (port, mock) = spawn_sidecar_answering_impact_after(Duration::from_secs(2), "200 OK");
     let tmp = TempDir::new().expect("tempdir creation");
     let home = TempDir::new().expect("control-state tempdir creation");
     write_sidecar_descriptor(home.path(), tmp.path(), port);
@@ -1837,7 +1869,7 @@ fn run_hook_slow_project_list_leaves_the_session_sidecar_its_share() {
     std::fs::write(inner.join(".git"), "gitdir: elsewhere\n").expect("nested .git file");
     let file = inner.join("src").join("a.rs");
     std::fs::write(&file, "pub fn epsilon() {}\n").expect("nested source file");
-    let (sidecar_port, sidecar) = spawn_sidecar_answering_impact_after(Duration::ZERO);
+    let (sidecar_port, sidecar) = spawn_sidecar_answering_impact_after(Duration::ZERO, "200 OK");
     let daemon =
         ProjectDaemon::start_with_list_delay("[]".to_string(), "[]".to_string(), SLOW_PROJECT_LIST);
     let home = TempDir::new().expect("control-state tempdir creation");
@@ -1863,7 +1895,7 @@ fn run_hook_slow_project_list_leaves_the_session_sidecar_its_share() {
 #[test]
 fn run_hook_slow_project_list_still_sends_the_project_request() {
     let (project, session_folder, file) = file_project_fixture();
-    let (sidecar_port, sidecar) = spawn_sidecar_answering_impact_after(Duration::ZERO);
+    let (sidecar_port, sidecar) = spawn_sidecar_answering_impact_after(Duration::ZERO, "200 OK");
     let daemon = ProjectDaemon::start_with_list_delay(
         serde_json::json!([listed_project(project.path(), 0)]).to_string(),
         "[]".to_string(),

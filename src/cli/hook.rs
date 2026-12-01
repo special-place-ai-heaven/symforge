@@ -570,6 +570,7 @@ pub fn run_hook_with_input_at(
         println!("{}", fail_open_json(event_name));
         return Ok(());
     };
+    let query = append_hook_session(query, hook_session.as_deref());
     // Keep a copy so the stale-sidecar daemon fallback can re-issue the same
     // root-pinned enrichment request — the first HTTP call consumes `query`.
     let fallback_query = query.clone();
@@ -1359,6 +1360,13 @@ fn in_nested_checkout(file: &Path, folder: &Path) -> bool {
             .skip(1)
             .take_while(|dir| *dir != folder.as_path())
             .any(|dir| dir.join(".git").exists())
+}
+
+fn append_hook_session(query: String, hook_session: Option<&str>) -> String {
+    match hook_session.filter(|id| is_loggable_hook_session(id)) {
+        Some(id) => format!("{query}&hook_session={id}"),
+        None => query,
+    }
 }
 
 fn append_caller_root_for_path(query: String, root: &Path) -> Option<String> {

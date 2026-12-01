@@ -74,6 +74,12 @@ pub struct PromptContextParams {
     pub text: String,
 }
 
+#[derive(Clone, Default, Deserialize)]
+pub struct HookScope {
+    #[serde(default)]
+    pub hook_session: Option<String>,
+}
+
 struct PromptFileHint {
     path: String,
     line_hint_alias: Option<String>,
@@ -617,10 +623,21 @@ pub async fn outline_handler(
     State(state): State<SidecarState>,
     Query(params): Query<OutlineParams>,
 ) -> Result<String, StatusCode> {
+    hook_outline_handler(State(state), Query(params), Query(HookScope::default())).await
+}
+
+pub async fn hook_outline_handler(
+    State(state): State<SidecarState>,
+    Query(params): Query<OutlineParams>,
+    Query(scope): Query<HookScope>,
+) -> Result<String, StatusCode> {
     let fence = require_queryable_sidecar_index(&state)?;
     let result = outline_hook_text(&state, &params, &fence);
     let published = capture_queryable_sidecar_generation(&state, &fence)?;
-    with_impact_follow_ups(&state, &fence, with_staleness_marker(&published, result))
+    with_staleness_marker(
+        &published,
+        with_impact_follow_ups(&state, &fence, &scope, result),
+    )
 }
 
 /// Workflow adapter for source-code reads/orientation.
@@ -738,12 +755,23 @@ pub async fn impact_handler(
     State(state): State<SidecarState>,
     Query(params): Query<ImpactParams>,
 ) -> Result<String, StatusCode> {
+    hook_impact_handler(State(state), Query(params), Query(HookScope::default())).await
+}
+
+pub async fn hook_impact_handler(
+    State(state): State<SidecarState>,
+    Query(params): Query<ImpactParams>,
+    Query(scope): Query<HookScope>,
+) -> Result<String, StatusCode> {
     let fence = require_queryable_sidecar_index(&state)?;
     let published = capture_queryable_sidecar_generation(&state, &fence)?;
-    let result = impact_hook_text(&state, &params, &fence).await;
+    let result = impact_hook_text(&state, &params, &fence, &scope).await;
     let result =
         finish_impact_response_at_fence(&state, &fence, with_withheld_note(&state, result));
-    with_impact_follow_ups(&state, &fence, with_staleness_marker(&published, result))
+    with_staleness_marker(
+        &published,
+        with_impact_follow_ups(&state, &fence, &scope, result),
+    )
 }
 
 const HOOK_IMPACT_DEFAULT_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
@@ -752,10 +780,14 @@ const HOOK_IMPACT_MAX_BUDGET: std::time::Duration = std::time::Duration::from_se
 fn with_impact_follow_ups(
     state: &SidecarState,
     fence: &SidecarQueryFence,
+    scope: &HookScope,
     result: Result<String, StatusCode>,
 ) -> Result<String, StatusCode> {
     let text = result?;
-    let mut notes = delivered_impact_follow_ups(state, fence);
+    let Some(hook_session) = scope.hook_session.as_deref() else {
+        return Ok(text);
+    };
+    let mut notes = delivered_impact_follow_ups(state, fence, hook_session);
     if notes.is_empty() {
         return Ok(text);
     }
@@ -765,14 +797,20 @@ fn with_impact_follow_ups(
     Ok(notes.join("\n\n"))
 }
 
-fn delivered_impact_follow_ups(state: &SidecarState, fence: &SidecarQueryFence) -> Vec<String> {
-    let pending = state.impact_follow_ups.live();
-    if pending.is_empty() {
+fn delivered_impact_follow_ups(
+    state: &SidecarState,
+    fence: &SidecarQueryFence,
+    hook_session: &str,
+) -> Vec<String> {
+    let claimed = state
+        .impact_follow_ups
+        .claim(hook_session, &fence.indexed_root);
+    if claimed.entries.is_empty() {
         return Vec::new();
     }
     let shared = state.index.data_plane().clone();
     let mut notes = Vec::new();
-    for entry in pending {
+    for entry in claimed.entries.iter().cloned() {
         let disk = file_impact::DiskObservation::Content {
             hash: entry.content_hash.clone(),
             byte_len: entry.byte_len,
@@ -792,13 +830,14 @@ fn delivered_impact_follow_ups(state: &SidecarState, fence: &SidecarQueryFence) 
             &mut cache,
             &mut hook_impact_refusal,
         );
-        if let Ok(file_impact::PublishedImpact::Ready(render)) = answer {
-            state.impact_follow_ups.delivered(&entry);
-            let text = apply_impact_stats(state, HOOK_RENDER_OPTIONS, render).text;
-            let heading = format!("── Impact: {} ──\n", entry.path);
-            let body = text.strip_prefix(&heading).unwrap_or(&text);
-            notes.push(format!("Impact of your edit to {}: {body}", entry.path));
-        }
+        let Ok(file_impact::PublishedImpact::Ready(render)) = answer else {
+            state.impact_follow_ups.restore(&claimed, entry);
+            continue;
+        };
+        let text = apply_impact_stats(state, HOOK_RENDER_OPTIONS, render).text;
+        let heading = format!("── Impact: {} ──\n", entry.path);
+        let body = text.strip_prefix(&heading).unwrap_or(&text);
+        notes.push(format!("Impact of your edit to {}: {body}", entry.path));
     }
     notes
 }
@@ -840,6 +879,7 @@ async fn impact_hook_text(
     state: &SidecarState,
     params: &ImpactParams,
     fence: &SidecarQueryFence,
+    scope: &HookScope,
 ) -> Result<String, StatusCode> {
     let root = fence.indexed_root.clone();
     let path = impact_request_path(&root, &params.path)?;
@@ -882,7 +922,7 @@ async fn impact_hook_text(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .map_err(impact_status)?;
         if let file_impact::PublishedImpact::Ready(render) = answer {
-            state.impact_follow_ups.forget(&path);
+            state.impact_follow_ups.forget(&root, &path);
             return Ok(apply_impact_stats(state, HOOK_RENDER_OPTIONS, render).text);
         }
         if !admission_started {
@@ -906,10 +946,17 @@ async fn impact_hook_text(
                 Ok(Ok(()))
             );
         if !published {
-            if let file_impact::DiskObservation::Content { hash, byte_len } = disk.as_ref() {
-                state
-                    .impact_follow_ups
-                    .record(&path, hash, *byte_len, new_file);
+            if let (Some(hook_session), file_impact::DiskObservation::Content { hash, byte_len }) =
+                (scope.hook_session.as_deref(), disk.as_ref())
+            {
+                state.impact_follow_ups.record(
+                    hook_session,
+                    &root,
+                    &path,
+                    hash,
+                    *byte_len,
+                    new_file,
+                );
             }
             return Err(StatusCode::ACCEPTED);
         }
@@ -1116,13 +1163,20 @@ pub async fn symbol_context_handler(
     State(state): State<SidecarState>,
     Query(params): Query<SymbolContextParams>,
 ) -> Result<String, StatusCode> {
+    hook_symbol_context_handler(State(state), Query(params), Query(HookScope::default())).await
+}
+
+pub async fn hook_symbol_context_handler(
+    State(state): State<SidecarState>,
+    Query(params): Query<SymbolContextParams>,
+    Query(scope): Query<HookScope>,
+) -> Result<String, StatusCode> {
     let fence = require_queryable_sidecar_index(&state)?;
     let result = symbol_context_hook_text(&state, &params, &fence);
     let published = capture_queryable_sidecar_generation(&state, &fence)?;
-    with_impact_follow_ups(
-        &state,
-        &fence,
-        with_staleness_marker(&published, with_withheld_note(&state, result)),
+    with_staleness_marker(
+        &published,
+        with_impact_follow_ups(&state, &fence, &scope, with_withheld_note(&state, result)),
     )
 }
 
@@ -1281,13 +1335,20 @@ pub async fn prompt_context_handler(
     State(state): State<SidecarState>,
     Query(params): Query<PromptContextParams>,
 ) -> Result<String, StatusCode> {
+    hook_prompt_context_handler(State(state), Query(params), Query(HookScope::default())).await
+}
+
+pub async fn hook_prompt_context_handler(
+    State(state): State<SidecarState>,
+    Query(params): Query<PromptContextParams>,
+    Query(scope): Query<HookScope>,
+) -> Result<String, StatusCode> {
     let fence = require_queryable_sidecar_index(&state)?;
     let result = prompt_context_hook_text(&state, &params, &fence).await;
     let published = capture_queryable_sidecar_generation(&state, &fence)?;
-    with_impact_follow_ups(
-        &state,
-        &fence,
-        with_staleness_marker(&published, with_withheld_note(&state, result)),
+    with_staleness_marker(
+        &published,
+        with_impact_follow_ups(&state, &fence, &scope, with_withheld_note(&state, result)),
     )
 }
 
@@ -3370,8 +3431,32 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn hook_impact_answers_pending_and_the_next_hook_answer_carries_the_edit_once() {
+    async fn serve_hook_routes(state: SidecarState) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = crate::sidecar::router::build_router(state, "127.0.0.1", None);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        port
+    }
+
+    async fn hook_get(port: u16, path_and_query: &str) -> (u16, String) {
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://127.0.0.1:{port}{path_and_query}"))
+            .send()
+            .await
+            .unwrap();
+        (response.status().as_u16(), response.text().await.unwrap())
+    }
+
+    struct PendingEditProject {
+        project: tempfile::TempDir,
+        port: u16,
+    }
+
+    async fn project_with_a_pending_edit(session: Option<&str>) -> PendingEditProject {
         let project = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(project.path().join("src")).unwrap();
         let source = project.path().join("src/db.rs");
@@ -3379,45 +3464,88 @@ mod tests {
         std::fs::write(project.path().join("src/other.rs"), "pub fn other() {}\n").unwrap();
         let state = loaded_state(project.path());
         let shared = state.index.data_plane().clone();
-        let generation = shared.current_project_generation();
+        let port = serve_hook_routes(state.clone()).await;
         std::fs::write(&source, "pub fn connect() {}\npub fn close() {}\n").unwrap();
         let mut publications = shared.subscribe_publications();
-
-        let answer = impact_handler(
-            State(state.clone()),
-            Query(ImpactParams {
-                path: "src/db.rs".to_string(),
-                new_file: None,
-                budget_ms: Some(0),
-            }),
+        let session = session.map_or(String::new(), |id| format!("&hook_session={id}"));
+        let (status, _) = hook_get(
+            port,
+            &format!("/impact?path=src/db.rs&budget_ms=0{session}"),
         )
         .await;
-        assert_eq!(answer, Err(StatusCode::ACCEPTED));
-
+        assert_eq!(status, 202, "the edit is not published yet");
         tokio::time::timeout(std::time::Duration::from_secs(5), publications.changed())
             .await
             .expect("the pending answer starts publishing the edit")
             .expect("publication signal");
-        let _ = shared.peek_pre_update_snapshot_at_generation("src/db.rs", generation);
+        let _ = shared.peek_pre_update_snapshot_at_generation(
+            "src/db.rs",
+            shared.current_project_generation(),
+        );
+        PendingEditProject { project, port }
+    }
 
-        let outline = |state: SidecarState| {
-            outline_handler(
-                State(state),
-                Query(OutlineParams {
-                    path: "src/other.rs".to_string(),
-                    max_tokens: None,
-                    sections: None,
-                }),
-            )
-        };
-        let next = outline(state.clone()).await.expect("outline answer");
+    async fn hook_outline_of_other(port: u16, session: &str) -> String {
+        let (status, body) = hook_get(
+            port,
+            &format!("/outline?path=src/other.rs&hook_session={session}"),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        body
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hook_follow_up_reaches_only_the_session_that_made_the_edit_and_only_once() {
+        let pending = project_with_a_pending_edit(Some("session-a")).await;
+
+        let other_session = hook_outline_of_other(pending.port, "session-b").await;
+        assert!(
+            !other_session.contains("Impact of your edit"),
+            "a different Claude Code session did not make this edit: {other_session}"
+        );
+        let (_, unscoped) = hook_get(pending.port, "/outline?path=src/other.rs").await;
+        assert!(!unscoped.contains("Impact of your edit"), "{unscoped}");
+
+        let next = hook_outline_of_other(pending.port, "session-a").await;
         assert!(
             next.starts_with("Impact of your edit to src/db.rs: "),
             "{next}"
         );
         assert!(next.contains("[Added]   fn close"), "{next}");
-        let after = outline(state.clone()).await.expect("outline answer");
+        let after = hook_outline_of_other(pending.port, "session-a").await;
         assert!(!after.contains("Impact of your edit"), "{after}");
+        drop(pending.project);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hook_impact_without_a_hook_session_records_no_follow_up() {
+        let pending = project_with_a_pending_edit(None).await;
+
+        let next = hook_outline_of_other(pending.port, "session-a").await;
+        assert!(!next.contains("Impact of your edit"), "{next}");
+        drop(pending.project);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn hook_follow_up_is_delivered_once_to_answers_that_run_at_the_same_time() {
+        let pending = project_with_a_pending_edit(Some("session-a")).await;
+
+        let tasks: Vec<_> = (0..16)
+            .map(|_| tokio::spawn(hook_outline_of_other(pending.port, "session-a")))
+            .collect();
+        let mut answers = Vec::new();
+        for task in tasks {
+            answers.push(task.await.unwrap());
+        }
+
+        let notes: Vec<&String> = answers
+            .iter()
+            .filter(|answer| answer.contains("Impact of your edit"))
+            .collect();
+        assert_eq!(notes.len(), 1, "{answers:#?}");
+        assert!(notes[0].contains("[Added]   fn close"), "{}", notes[0]);
+        drop(pending.project);
     }
 
     #[tokio::test]

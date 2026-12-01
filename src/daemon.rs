@@ -6878,15 +6878,19 @@ async fn sidecar_outline_handler(
         .session_runtime(&session_id)
         .ok_or(StatusCode::NOT_FOUND)?;
     guard_session_caller_root(&runtime, uri.query())?;
+    let scope = crate::sidecar::handlers::HookScope {
+        hook_session: crate::sidecar::handlers::query_param(uri.query(), "hook_session"),
+    };
     let sidecar = sidecar_state_for_runtime(&runtime);
     state
         .governor
         .execute("sidecar/outline", async move {
             let handle = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
-                handle.block_on(crate::sidecar::handlers::outline_handler(
+                handle.block_on(crate::sidecar::handlers::hook_outline_handler(
                     State(sidecar),
                     Query(params),
+                    Query(scope),
                 ))
             })
             .await
@@ -6908,15 +6912,19 @@ async fn sidecar_impact_handler(
         .session_runtime(&session_id)
         .ok_or(StatusCode::NOT_FOUND)?;
     guard_session_caller_root(&runtime, uri.query())?;
+    let scope = crate::sidecar::handlers::HookScope {
+        hook_session: crate::sidecar::handlers::query_param(uri.query(), "hook_session"),
+    };
     let sidecar = sidecar_state_for_runtime(&runtime);
     state
         .governor
         .execute("sidecar/impact", async move {
             let handle = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
-                handle.block_on(crate::sidecar::handlers::impact_handler(
+                handle.block_on(crate::sidecar::handlers::hook_impact_handler(
                     State(sidecar),
                     Query(params),
+                    Query(scope),
                 ))
             })
             .await
@@ -6938,15 +6946,19 @@ async fn sidecar_symbol_context_handler(
         .session_runtime(&session_id)
         .ok_or(StatusCode::NOT_FOUND)?;
     guard_session_caller_root(&runtime, uri.query())?;
+    let scope = crate::sidecar::handlers::HookScope {
+        hook_session: crate::sidecar::handlers::query_param(uri.query(), "hook_session"),
+    };
     let sidecar = sidecar_state_for_runtime(&runtime);
     state
         .governor
         .execute("sidecar/symbol-context", async move {
             let handle = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
-                handle.block_on(crate::sidecar::handlers::symbol_context_handler(
+                handle.block_on(crate::sidecar::handlers::hook_symbol_context_handler(
                     State(sidecar),
                     Query(params),
+                    Query(scope),
                 ))
             })
             .await
@@ -6994,15 +7006,19 @@ async fn sidecar_prompt_context_handler(
         .session_runtime(&session_id)
         .ok_or(StatusCode::NOT_FOUND)?;
     guard_session_caller_root(&runtime, uri.query())?;
+    let scope = crate::sidecar::handlers::HookScope {
+        hook_session: crate::sidecar::handlers::query_param(uri.query(), "hook_session"),
+    };
     let sidecar = sidecar_state_for_runtime(&runtime);
     state
         .governor
         .execute("sidecar/prompt-context", async move {
             let handle = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
-                handle.block_on(crate::sidecar::handlers::prompt_context_handler(
+                handle.block_on(crate::sidecar::handlers::hook_prompt_context_handler(
                     State(sidecar),
                     Query(params),
+                    Query(scope),
                 ))
             })
             .await

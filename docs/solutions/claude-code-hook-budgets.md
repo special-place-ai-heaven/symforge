@@ -64,11 +64,21 @@ and publishes nothing itself on this path:
   for the next publication, signalled by `subscribe_publications` on the
   index, until the budget runs out.
 - The budget ran out: it answers 202 with an empty body. The hook records
-  `reason=impact_pending` with `elapsed_ms` and adds no context. The daemon
-  keeps the path and the hash it read for that session (at most 32 entries,
-  10 minutes each). The next hook answer for the same session (outline,
-  impact, symbol context or prompt context) whose index has published those
-  bytes starts with `Impact of your edit to <path>: ...`, once.
+  `reason=impact_pending` with `elapsed_ms` and adds no context. Every hook
+  request carries the Claude Code session id (`hook_session`), and the daemon
+  keeps the path and the hash it read under that session id and the project
+  root (at most 32 entries, 10 minutes each). A request without a session id
+  keeps nothing. The next hook answer for the same Claude Code session and
+  project (outline, impact, symbol context or prompt context) whose index has
+  published those bytes starts with `Impact of your edit to <path>: ...`,
+  once. Other sessions on the same checkout never see it.
+- One answer claims a note before rendering it, so two hook answers running at
+  the same time cannot both carry it. A note whose bytes are not published yet
+  goes back on the list unless a newer edit to that file replaced it.
+- A note leaves the list when an answer carries it, not when the hook reads
+  that answer. If that answer reaches the hook after its deadline, the hook
+  drops it and the note is lost; nothing retries it. A degraded index still
+  puts its staleness marker first, above any note.
 
 The MCP `analyze_file_impact` tool keeps its own path: it re-reads the file
 and publishes it under the impact lock, so it answers whether or not the

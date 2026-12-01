@@ -234,6 +234,8 @@ const IMPACT_FOLLOW_UP_LIMIT: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingImpact {
+    pub hook_session: String,
+    pub root: PathBuf,
     pub path: String,
     pub content_hash: String,
     pub byte_len: u64,
@@ -241,40 +243,93 @@ pub struct PendingImpact {
     recorded_at: std::time::Instant,
 }
 
+impl PendingImpact {
+    fn same_file(&self, other: &PendingImpact) -> bool {
+        self.hook_session == other.hook_session
+            && self.root == other.root
+            && self.path == other.path
+    }
+}
+
+#[derive(Debug, Default)]
+struct PendingImpacts {
+    entries: Vec<PendingImpact>,
+    forgets: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct ImpactFollowUps {
-    pending: Mutex<Vec<PendingImpact>>,
+    pending: Mutex<PendingImpacts>,
+}
+
+pub struct ClaimedImpacts {
+    pub entries: Vec<PendingImpact>,
+    forgets_at_claim: u64,
 }
 
 impl ImpactFollowUps {
-    pub fn record(&self, path: &str, content_hash: &str, byte_len: u64, new_file: bool) {
-        let mut pending = self.pending.lock();
-        pending.retain(|entry| entry.path != path);
-        if pending.len() >= IMPACT_FOLLOW_UP_LIMIT {
-            pending.remove(0);
-        }
-        pending.push(PendingImpact {
+    pub fn record(
+        &self,
+        hook_session: &str,
+        root: &std::path::Path,
+        path: &str,
+        content_hash: &str,
+        byte_len: u64,
+        new_file: bool,
+    ) {
+        let entry = PendingImpact {
+            hook_session: hook_session.to_string(),
+            root: root.to_path_buf(),
             path: path.to_string(),
             content_hash: content_hash.to_string(),
             byte_len,
             new_file,
             recorded_at: std::time::Instant::now(),
-        });
-    }
-
-    pub fn forget(&self, path: &str) {
-        self.pending.lock().retain(|entry| entry.path != path);
-    }
-
-    pub fn live(&self) -> Vec<PendingImpact> {
+        };
         let mut pending = self.pending.lock();
-        pending.retain(|entry| entry.recorded_at.elapsed() < IMPACT_FOLLOW_UP_TTL);
-        pending.clone()
+        pending.entries.retain(|held| !held.same_file(&entry));
+        push_bounded(&mut pending.entries, entry);
     }
 
-    pub fn delivered(&self, delivered: &PendingImpact) {
-        self.pending.lock().retain(|entry| entry != delivered);
+    pub fn forget(&self, root: &std::path::Path, path: &str) {
+        let mut pending = self.pending.lock();
+        pending
+            .entries
+            .retain(|entry| entry.root != root || entry.path != path);
+        pending.forgets += 1;
     }
+
+    pub fn claim(&self, hook_session: &str, root: &std::path::Path) -> ClaimedImpacts {
+        let mut pending = self.pending.lock();
+        pending
+            .entries
+            .retain(|entry| entry.recorded_at.elapsed() < IMPACT_FOLLOW_UP_TTL);
+        let (entries, kept) = std::mem::take(&mut pending.entries)
+            .into_iter()
+            .partition(|entry| entry.hook_session == hook_session && entry.root == root);
+        pending.entries = kept;
+        ClaimedImpacts {
+            entries,
+            forgets_at_claim: pending.forgets,
+        }
+    }
+
+    pub fn restore(&self, claimed: &ClaimedImpacts, entry: PendingImpact) {
+        let mut pending = self.pending.lock();
+        if pending.forgets != claimed.forgets_at_claim
+            || pending.entries.iter().any(|held| held.same_file(&entry))
+        {
+            return;
+        }
+        push_bounded(&mut pending.entries, entry);
+    }
+}
+
+fn push_bounded(entries: &mut Vec<PendingImpact>, entry: PendingImpact) {
+    if entries.len() >= IMPACT_FOLLOW_UP_LIMIT {
+        entries.remove(0);
+    }
+    entries.push(entry);
 }
 
 // ---------------------------------------------------------------------------
@@ -505,5 +560,38 @@ mod tests {
 
         // Clone must work (derived Clone)
         let _cloned = state.clone();
+    }
+
+    #[test]
+    fn a_follow_up_is_handed_to_one_answer_and_returns_only_while_nothing_replaced_it() {
+        let root = std::path::Path::new("project");
+        let follow_ups = ImpactFollowUps::default();
+        follow_ups.record("session-a", root, "src/a.rs", "h1", 1, false);
+        follow_ups.record("session-b", root, "src/a.rs", "h1", 1, false);
+
+        let first = follow_ups.claim("session-a", root);
+        assert_eq!(first.entries.len(), 1);
+        assert!(follow_ups.claim("session-a", root).entries.is_empty());
+        assert!(
+            follow_ups
+                .claim("session-a", std::path::Path::new("other"))
+                .entries
+                .is_empty()
+        );
+
+        follow_ups.restore(&first, first.entries[0].clone());
+        let second = follow_ups.claim("session-a", root);
+        assert_eq!(second.entries, first.entries);
+
+        follow_ups.record("session-a", root, "src/a.rs", "h2", 2, false);
+        follow_ups.restore(&second, second.entries[0].clone());
+        let newer = follow_ups.claim("session-a", root);
+        assert_eq!(newer.entries.len(), 1);
+        assert_eq!(newer.entries[0].content_hash, "h2");
+
+        follow_ups.forget(root, "src/b.rs");
+        follow_ups.restore(&newer, newer.entries[0].clone());
+        assert!(follow_ups.claim("session-a", root).entries.is_empty());
+        assert_eq!(follow_ups.claim("session-b", root).entries.len(), 1);
     }
 }
