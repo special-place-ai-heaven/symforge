@@ -835,8 +835,15 @@ fn placeholder_glued_to_an_opening_quote_stays_withheld() {
 fn dollar_names_that_do_not_read_as_references_stay_withheld() {
     let random_upper = ["$K7Q2", "PZ9X", "W4M8"].concat();
     let random_letters = ["$QZXW", "VKPL", "MRTB"].concat();
+    let random_with_pwd = ["$K7Q2", "PWD", "Z9XW4M8"].concat();
+    let random_with_key = ["$Q8", "KEY", "7ZP4W2M"].concat();
     let mut rows = Vec::new();
-    for value in [&random_upper, &random_letters] {
+    for value in [
+        &random_upper,
+        &random_letters,
+        &random_with_pwd,
+        &random_with_key,
+    ] {
         rows.extend(in_every_language(value, value, Verdict::Withheld));
         rows.push((
             format!("{value} toml"),

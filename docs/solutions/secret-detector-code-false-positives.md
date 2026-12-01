@@ -219,8 +219,10 @@ four-word phrase stays a passphrase), and a marker followed by a quoted literal.
   decision.
 - `$NAME` with an upper-case name of 2 or more characters, and `$(name)` with a
   one-case identifier, are references (`is_name_reference`) when the name reads as
-  one: it contains key, secret, token, pass, pwd, auth or credential, or it is
-  `_`-joined segments of letters only. In JSON, TOML, plain YAML and Python, JS or
+  one: one of its `_`-separated parts is letters only and contains key, secret,
+  token, pass, pwd, auth or credential, or it is `_`-joined segments of letters
+  only. A credential word inside a run that also holds digits does not count, so
+  `$K7Q2PWDZ9XW4M8` stays withheld. In JSON, TOML, plain YAML and Python, JS or
   Rust string literals `$` does not expand, so the literal is the value; a random
   name (`$` plus upper-case letters and digits, or one run of letters) stays
   withheld on every path class. A lower-case `$name`, `$(echo ...)` and a

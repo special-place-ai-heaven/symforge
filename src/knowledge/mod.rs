@@ -905,12 +905,6 @@ fn is_angle_placeholder(bytes: &[u8], start: usize, code_capture_end: Option<usi
         || is_placeholder(interior)
 }
 
-/// uri-credentials exemption: the URI documents a SHAPE rather than carrying a
-/// credential. BOTH halves must be placeholders: the userinfo password (`pass`,
-/// `password`, `pw`, `secret`, all `x`, or a generic placeholder), whole-capture
-/// only, AND the host (`host`, `localhost`, `example.*`, `<...>`, `${...}`). A
-/// placeholder-looking password on a real host (`admin:changeme@prod-db`) is a
-/// real, if weak, credential and stays flagged.
 fn uri_credentials_are_placeholder(
     bytes: &[u8],
     userinfo_start: usize,
@@ -2969,9 +2963,6 @@ mod tests {
                 [&apikey, " = [\"placeholder\", \"", &v, "\"]"].concat(),
                 MxVerdict::Sensitive(1),
             ),
-            // Parity addendum (beyond spec §6, sizes the C1/C2 backstop and
-            // what the D4 mate check would close): unquoted capture before a
-            // fence; apostrophe inside a double-quoted placeholder literal.
             (
                 "X3 js unquoted capture before fence",
                 "src/probe.js",

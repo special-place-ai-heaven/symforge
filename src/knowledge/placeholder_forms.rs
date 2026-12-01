@@ -105,12 +105,14 @@ pub(super) fn is_name_reference(value: &str) -> bool {
 }
 
 fn reads_as_reference_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    REFERENCE_NAME_WORDS.iter().any(|word| lower.contains(word))
-        || (name.contains('_')
-            && name.split('_').all(|segment| {
-                !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_alphabetic())
-            }))
+    name.split('_').any(|segment| {
+        let lower = segment.to_ascii_lowercase();
+        segment.bytes().all(|byte| byte.is_ascii_alphabetic())
+            && REFERENCE_NAME_WORDS.iter().any(|word| lower.contains(word))
+    }) || (name.contains('_')
+        && name.split('_').all(|segment| {
+            !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_alphabetic())
+        }))
 }
 
 pub(super) fn uri_user_is_word_like(user: &[u8]) -> bool {
