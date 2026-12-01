@@ -663,21 +663,28 @@ fn apply_rows(
 
 /// [`apply_conditions`]' second pass for a lane that serves instead of refusing (code
 /// mode): every argument given outside its mode is removed, judged against the call as
-/// sent, and each group of arguments removed for one reason returns one line.
+/// sent, and each group of arguments removed for one reason returns one line. An argument
+/// that selects its mode when the caller chose none is left for [`apply_conditions`].
 pub(crate) fn drop_outside_mode(tool: &str, args: &mut JsonObject) -> Vec<String> {
-    let Some(contract) = contract_for(tool) else {
-        return Vec::new();
-    };
+    match contract_for(tool) {
+        Some(contract) => drop_rows(contract.conditions, args),
+        None => Vec::new(),
+    }
+}
+
+fn drop_rows(rows: &[Condition], args: &mut JsonObject) -> Vec<String> {
     let mut groups: Vec<(String, Vec<&'static str>)> = Vec::new();
-    for condition in contract.conditions {
+    for condition in rows {
         if !is_given(args.get(condition.argument)) || holds(&condition.applies_when, args) {
             continue;
         }
         let controller = controller_of(&condition.applies_when);
-        if current_value(args, controller) == ABSENT
-            && condition
-                .adaptive_with
-                .is_some_and(|other| is_given(args.get(other)))
+        let controller_absent = current_value(args, controller) == ABSENT;
+        if controller_absent
+            && (condition.on_mismatch == SelectMode
+                || condition
+                    .adaptive_with
+                    .is_some_and(|other| is_given(args.get(other))))
         {
             continue;
         }
@@ -1118,6 +1125,32 @@ mod tests {
             run(serde_json::json!({ "max_files": 5, "max_tokens": 100, "depth": 2 }));
         assert!(result.unwrap().is_empty());
         assert!(!args.contains_key("detail"));
+    }
+
+    #[test]
+    fn serving_lane_leaves_a_selecting_argument_for_mode_selection() {
+        const ROWS: &[Condition] = &[Condition {
+            argument: "limit",
+            applies_when: When::Equals("flag", &["true"]),
+            on_mismatch: OnMismatch::SelectMode,
+            adaptive_with: None,
+        }];
+        let mut args: JsonObject =
+            serde_json::from_value(serde_json::json!({ "limit": 5 })).unwrap();
+        assert!(drop_rows(ROWS, &mut args).is_empty());
+        assert_eq!(args["limit"], 5);
+        assert_eq!(
+            apply_rows("synthetic", ROWS, &mut args).unwrap()[0].argument,
+            "limit"
+        );
+
+        let mut args: JsonObject =
+            serde_json::from_value(serde_json::json!({ "limit": 5, "flag": "false" })).unwrap();
+        assert_eq!(
+            drop_rows(ROWS, &mut args),
+            vec!["Ignored \"limit\": used only when flag is \"true\".".to_owned()]
+        );
+        assert!(!args.contains_key("limit"));
     }
 
     /// The published description of every conditioned argument names the argument that

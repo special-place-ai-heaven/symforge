@@ -213,10 +213,11 @@ fn symbol_and_raw_slice_report_returned_line_span_and_utf8_truncation() {
         .unwrap();
     assert_eq!(
         raised.notes,
-        vec![r#""max_tokens" = 0 is below its minimum of 1; 1 was used."#.to_owned()]
+        vec![r#""max_tokens" = 0 is below its minimum of 1; the default was used."#.to_owned()]
     );
 
     let rows = read(&backend, json!({"targets": targets}));
+    assert_eq!(raised.value, rows);
     assert_eq!(rows[0]["source"], source[1..].trim_end_matches('\n'));
     assert_eq!(rows[1]["source"], &source[1..]);
     assert_eq!(rows[0]["symbol_line"], 3);

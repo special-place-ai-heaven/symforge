@@ -264,6 +264,38 @@ pub(crate) static ARGUMENT_VALUES: &[ValueRow] = &[
     row("batch_rename", "symbol_line", POSITIVE),
 ];
 
+pub(crate) const CODE_FILE_CONTEXT_SECTIONS: &[&str] = &["outline", "imports", "consumers"];
+
+static CODE_MODE_VALUES: &[ValueRow] = &[
+    row(
+        "get_file_context",
+        "sections[]",
+        OneOfCaseless(CODE_FILE_CONTEXT_SECTIONS),
+    ),
+    row("search_text", "limit", Range(1, Some(500))).unless("group_by", "count"),
+    row("search_text", "limit", Range(1, Some(1000))).only_if("group_by", "count"),
+    row("search_text", "context", Capped(0, 20)).unless("group_by", "count"),
+    row("find_references", "context", Capped(0, 20)).unless("mode", "implementations"),
+];
+
+fn code_mode_rows(tool: &str) -> impl Iterator<Item = &'static ValueRow> {
+    let replaced = |row: &ValueRow| {
+        CODE_MODE_VALUES
+            .iter()
+            .any(|own| own.tool == row.tool && own.argument == row.argument)
+    };
+    ARGUMENT_VALUES
+        .iter()
+        .filter(move |row| row.tool == tool && !replaced(row))
+        .chain(CODE_MODE_VALUES.iter().filter(move |row| row.tool == tool))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SettledNote {
+    pub argument: String,
+    pub text: String,
+}
+
 /// A required string argument whose empty (or blank) value names nothing: refused, unless
 /// `unless` is given (the call then selects by that argument instead). `defaulted`: the
 /// decoder fills an absent value with `""`, so absence is judged here too; otherwise an
@@ -341,15 +373,16 @@ pub(crate) fn check_values(
     Ok(notes)
 }
 
-/// [`check_values`] for a lane that serves instead of refusing (code mode): a number
-/// outside its range is set to the nearest bound, a name outside its closed set is
-/// removed (an array element is dropped, so the handler's default applies), and each
-/// change returns one sentence. A string value is never echoed. Only a blank required
-/// name still refuses.
+/// [`check_values`] for a lane that serves instead of refusing (code mode), judged by code
+/// mode's own limits: a number outside its range is set to the nearest bound, a
+/// `max_tokens` below its minimum and a name outside its closed set are removed (an array
+/// element is dropped, so the handler's default applies), and each change returns one
+/// sentence (one for all the elements one argument drops). A string value is never echoed.
+/// Only a blank required name still refuses.
 pub(crate) fn settle_values(
     tool: &str,
     args: &mut Map<String, Value>,
-) -> Result<Vec<String>, ValueRefusal> {
+) -> Result<Vec<SettledNote>, ValueRefusal> {
     if let Some(text) = blank_name_refusal(tool, args) {
         return Err(ValueRefusal {
             text,
@@ -358,53 +391,86 @@ pub(crate) fn settle_values(
     }
     let mut notes = Vec::new();
     let mut removals: Vec<String> = Vec::new();
-    for row in ARGUMENT_VALUES.iter().filter(|row| row.tool == tool) {
+    for row in code_mode_rows(tool) {
         if !applies(row.applies, args) {
             continue;
         }
         if let Some((array, _)) = row.argument.split_once("[]") {
             materialize_array(args, array);
         }
+        let mut dropped: Vec<String> = Vec::new();
         for (path, value) in values_of(row.argument, args) {
-            match (row.accepts, judge(tool, &path, row.accepts, &value)) {
-                (_, Judged::Valid) => {}
+            let text = match (row.accepts, judge(tool, &path, row.accepts, &value)) {
+                (_, Judged::Valid) => continue,
                 (_, Judged::Capped(note)) => {
                     set_number(args, &path, note.max);
-                    notes.push(note.plain_sentence());
+                    note.plain_sentence()
+                }
+                (OneOf(_) | OneOfCaseless(_), Judged::Refused(_)) if path.contains('.') => {
+                    dropped.push(path);
+                    continue;
                 }
                 (OneOf(values) | OneOfCaseless(values), Judged::Refused(_)) => {
-                    let outcome = if path.contains('.') {
-                        "it was dropped"
-                    } else {
-                        "the default was used"
-                    };
-                    notes.push(format!(
-                        "Ignored \"{path}\": not one of {}; {outcome}.",
+                    removals.push(path.clone());
+                    format!(
+                        "Ignored \"{path}\": not one of {}; the default was used.",
                         listed(values)
-                    ));
-                    removals.push(path);
+                    )
                 }
-                (Range(min, max), Judged::Refused(_)) => {
-                    if let Some(number) = integer(tool, &path, &value) {
+                (Range(min, _) | Capped(min, _), Judged::Refused(_)) => {
+                    let Some(number) = integer(tool, &path, &value) else {
+                        continue;
+                    };
+                    if number < min && row.argument == "max_tokens" {
+                        removals.push(path.clone());
+                        format!(
+                            "\"{path}\" = {} is below its minimum of {min}; the default was used.",
+                            capped_key(&number.to_string())
+                        )
+                    } else {
+                        let max = if let Range(_, max) = row.accepts {
+                            max
+                        } else {
+                            None
+                        };
                         let (used, sentence) = clamped(&path, number, min, max);
                         set_number(args, &path, used);
-                        notes.push(sentence);
+                        sentence
                     }
                 }
-                (Capped(min, _), Judged::Refused(_)) => {
-                    if let Some(number) = integer(tool, &path, &value) {
-                        let (used, sentence) = clamped(&path, number, min, None);
-                        set_number(args, &path, used);
-                        notes.push(sentence);
-                    }
-                }
-            }
+            };
+            notes.push(SettledNote {
+                argument: top_level(&path),
+                text,
+            });
+        }
+        if let (Some(first), OneOf(values) | OneOfCaseless(values)) = (dropped.first(), row.accepts)
+        {
+            let paths: Vec<&str> = dropped.iter().map(String::as_str).collect();
+            let outcome = if paths.len() == 1 {
+                "it was dropped"
+            } else {
+                "they were dropped"
+            };
+            notes.push(SettledNote {
+                argument: top_level(first),
+                text: format!(
+                    "Ignored {}: not one of {}; {outcome}.",
+                    listed(&paths),
+                    listed(values)
+                ),
+            });
+            removals.extend(dropped);
         }
     }
     for path in removals.iter().rev() {
         remove_at(args, path);
     }
     Ok(notes)
+}
+
+fn top_level(path: &str) -> String {
+    path.split('.').next().unwrap_or(path).to_owned()
 }
 
 fn clamped(path: &str, number: u64, min: u64, max: Option<u64>) -> (u64, String) {
@@ -703,10 +769,17 @@ mod tests {
         .expect("object");
         let notes = settle_values("get_file_context", &mut args).expect("served");
         assert_eq!(args["sections"], json!(["outline"]));
-        assert_eq!(args["max_tokens"], json!(1));
-        assert_eq!(notes.len(), 3, "{notes:?}");
-        assert!(notes.iter().all(|note| !note.contains("zz-")), "{notes:?}");
-        assert!(notes[0].starts_with("Ignored \"sections.0\": not one of \"outline\""));
+        assert!(!args.contains_key("max_tokens"), "{args:?}");
+        let texts: Vec<&str> = notes.iter().map(|note| note.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "\"max_tokens\" = 0 is below its minimum of 1; the default was used.",
+                "Ignored \"sections.0\", \"sections.2\": not one of \"outline\", \"imports\", \
+                 \"consumers\"; they were dropped.",
+            ]
+        );
+        assert_eq!(notes[1].argument, "sections");
 
         let mut args = json!({ "targets": [{ "path": "a.rs", "name": "x", "kind": "zz" }] })
             .as_object()

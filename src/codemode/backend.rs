@@ -614,7 +614,8 @@ fn execute_value_on_generation(
             };
 
             let mut results = Vec::with_capacity(targets.len());
-            for target in targets {
+            let mut unselected: Vec<String> = Vec::new();
+            for (index, target) in targets.into_iter().enumerate() {
                 let norm_path =
                     crate::index_lifecycle::guidance::read_gate::normalize_requested_path(
                         &target.path,
@@ -704,6 +705,7 @@ fn execute_value_on_generation(
                         (sb as usize, end),
                     ));
                 } else {
+                    unselected.push(format!("\"targets.{index}\""));
                     results.push(json!({
                         "path": norm_path,
                         "name": "",
@@ -715,6 +717,17 @@ fn execute_value_on_generation(
                         "withheld_reason": Value::Null,
                     }));
                 }
+            }
+            if !unselected.is_empty() {
+                let (verb, rows) = if unselected.len() == 1 {
+                    ("needs", "a refusal row")
+                } else {
+                    ("need", "refusal rows")
+                };
+                notes.push(format!(
+                    "{} {verb} \"name\" or \"start_byte\"; returned {rows}.",
+                    unselected.join(", ")
+                ));
             }
             completeness.truncated_rows = results
                 .iter()
@@ -741,12 +754,6 @@ fn execute_value_on_generation(
             let out_of_scope =
                 |path: &str| input.include_tests == Some(false) && live.file_path_is_test(path);
             if input.mode.as_deref() == Some("implementations") {
-                if context > 0 {
-                    notes.push(
-                        "Ignored \"context\": not used when mode is \"implementations\"."
-                            .to_owned(),
-                    );
-                }
                 let cap = input.limit.unwrap_or(200).clamp(1, 500) as usize;
                 let impls = generation
                     .live
@@ -1003,19 +1010,9 @@ fn execute_value_on_generation(
                 decode_op_args(op, kwargs, notes)?;
             let served_sections = crate::protocol::read_tools::visible_sections(&input.sections)
                 .map(|secs| {
-                    let (kept, dropped): (Vec<String>, Vec<String>) = secs
-                        .into_iter()
+                    secs.into_iter()
                         .map(|sec| sec.to_ascii_lowercase())
-                        .partition(|sec| matches!(sec.as_str(), "outline" | "imports" | "consumers"));
-                    if !dropped.is_empty() {
-                        let named: Vec<String> =
-                            dropped.iter().map(|sec| format!("\"{sec}\"")).collect();
-                        notes.push(format!(
-                            "Ignored section {}: code mode serves \"outline\", \"imports\", \"consumers\".",
-                            named.join(", ")
-                        ));
-                    }
-                    kept
+                        .collect::<Vec<_>>()
                 })
                 .filter(|kept| !kept.is_empty());
             let norm_path =
@@ -2313,33 +2310,40 @@ fn validate_op_contract(
     kwargs: &mut Map<String, Value>,
 ) -> Result<Vec<String>, CodeBackendError> {
     let tool = protocol_tool_name(op);
-    let mut notes = crate::index_lifecycle::guidance::argument_values::settle_values(tool, kwargs)
+    let settled = crate::index_lifecycle::guidance::argument_values::settle_values(tool, kwargs)
         .map_err(|refusal| CodeBackendError::invalid_args(refusal.text))?;
-    if matches!(op, CodeReadOp::FindReferences | CodeReadOp::SearchText)
-        && let Some(requested) = kwargs
-            .get("context")
-            .and_then(|value| {
-                crate::index_lifecycle::guidance::serde_input::lenient_u32(value.clone())
-                    .ok()
-                    .flatten()
-            })
-            .filter(|n| *n > MAX_HIT_CONTEXT_LINES)
-    {
-        kwargs.insert("context".to_owned(), Value::from(MAX_HIT_CONTEXT_LINES));
-        notes.push(format!(
-            "\"context\" = {requested} is above its maximum of {MAX_HIT_CONTEXT_LINES}; {MAX_HIT_CONTEXT_LINES} was used."
-        ));
-    }
-    notes.extend(crate::protocol::tool_contract::drop_outside_mode(
-        tool, kwargs,
-    ));
+    let unused_context = drop_unused_context(op, kwargs);
+    let before: Vec<String> = kwargs.keys().cloned().collect();
+    let dropped = crate::protocol::tool_contract::drop_outside_mode(tool, kwargs);
+    let mut notes: Vec<String> = settled
+        .into_iter()
+        .filter(|note| kwargs.contains_key(&note.argument) || !before.contains(&note.argument))
+        .map(|note| note.text)
+        .collect();
+    notes.extend(unused_context);
+    notes.extend(dropped);
     if let Err(refusal) = crate::protocol::tool_contract::apply_conditions(tool, kwargs) {
         return Err(CodeBackendError::invalid_args(refusal));
     }
     Ok(notes)
 }
 
-const MAX_HIT_CONTEXT_LINES: u32 = 20;
+fn drop_unused_context(op: CodeReadOp, kwargs: &mut Map<String, Value>) -> Option<String> {
+    let (controller, mode) = match op {
+        CodeReadOp::FindReferences => ("mode", "implementations"),
+        CodeReadOp::SearchText => ("group_by", "count"),
+        _ => return None,
+    };
+    if kwargs.get(controller).and_then(Value::as_str) != Some(mode) {
+        return None;
+    }
+    let given = kwargs.remove("context")?;
+    let no_op = matches!(
+        crate::index_lifecycle::guidance::serde_input::lenient_u32(given),
+        Ok(None | Some(0))
+    );
+    (!no_op).then(|| format!("Ignored \"context\": not used when {controller} is \"{mode}\"."))
+}
 
 fn take_hit_context(kwargs: &mut Map<String, Value>) -> Result<usize, CodeBackendError> {
     kwargs
@@ -2371,28 +2375,40 @@ fn decode_op_args<T: serde::de::DeserializeOwned>(
     let valid: Vec<&str> = op.descriptor().params.iter().map(|p| p.name).collect();
     match decode_noting_unknown::<T>(Value::Object(kwargs)) {
         Ok((decoded, unknown)) => {
-            notes.extend(unknown.iter().map(|key| {
-                let path = key.path();
-                let shown = capped_key(&path);
-                match key.0.as_slice() {
+            let mut unmatched: Vec<String> = Vec::new();
+            for key in &unknown {
+                let shown = capped_key(&key.path());
+                notes.push(match key.0.as_slice() {
                     [top] => match did_you_mean(top, &valid) {
                         Some(near) => {
                             format!(
                                 "Ignored \"{shown}\": not an argument; did you mean \"{near}\"?"
                             )
                         }
-                        None => format!(
-                            "Ignored \"{shown}\": not an argument; valid arguments: {}.",
-                            valid.join(", ")
-                        ),
+                        None => {
+                            unmatched.push(format!("\"{shown}\""));
+                            continue;
+                        }
                     },
                     [parent, ..] => format!(
                         "Ignored \"{shown}\": not a field of \"{}\".",
                         capped_key(parent)
                     ),
                     [] => format!("Ignored \"{shown}\": not an argument."),
-                }
-            }));
+                });
+            }
+            if !unmatched.is_empty() {
+                let kind = if unmatched.len() == 1 {
+                    "not an argument"
+                } else {
+                    "not arguments"
+                };
+                notes.push(format!(
+                    "Ignored {}: {kind}; valid arguments: {}.",
+                    unmatched.join(", "),
+                    valid.join(", ")
+                ));
+            }
             Ok(decoded)
         }
         Err(StrictError::Unknown(unknown)) => {

@@ -1116,9 +1116,98 @@ fn search_text_limit_over_10000_is_capped_not_refused() {
     assert_eq!(
         notes,
         vec![
-            r#"call 1 search_text: "limit" = 20000 is above its maximum of 10000; 10000 was used."#
+            r#"call 1 search_text: "limit" = 20000 is above its maximum of 500; 500 was used."#
                 .to_owned()
         ]
+    );
+}
+
+#[test]
+fn an_argument_dropped_for_its_mode_gets_only_the_ignored_note() {
+    let (_dir, backend) = friction_backend();
+    for (snippet, expected) in [
+        (
+            r#"get_symbol(symbol_line=0, targets=[{"path": "src/lib.rs", "name": "sample_target"}])"#,
+            r#"call 1 get_symbol: Ignored "symbol_line": not used when "targets" is given."#,
+        ),
+        (
+            r#"find_references(name="Shape", mode="implementations", context=40)"#,
+            r#"call 1 find_references: Ignored "context": not used when mode is "implementations"."#,
+        ),
+    ] {
+        let (_value, notes) = served(&backend, snippet);
+        assert_eq!(notes, vec![expected.to_owned()], "{snippet}");
+    }
+}
+
+#[test]
+fn count_grouping_serves_context_with_a_note() {
+    let (_dir, backend) = friction_backend();
+    let (plain, _) = served(
+        &backend,
+        r#"search_text(query="sample_target", group_by="count")"#,
+    );
+    let (value, notes) = served(
+        &backend,
+        r#"search_text(query="sample_target", group_by="count", context=2)"#,
+    );
+    assert_eq!(value, plain);
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 search_text: Ignored "context": not used when group_by is "count"."#
+                .to_owned()
+        ]
+    );
+}
+
+#[test]
+fn unknown_arguments_without_a_near_name_share_one_note() {
+    let (_dir, backend) = friction_backend();
+    let (_value, notes) = served(
+        &backend,
+        r#"find_references(name="sample_target", zzzzzz=1, yyyyyy=2)"#,
+    );
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].starts_with(
+            r#"call 1 find_references: Ignored "yyyyyy", "zzzzzz": not arguments; valid arguments: "#
+        ),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn glob_and_exclude_glob_narrow_search_text() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/alpha.rs"), "pub fn glob_probe() {}\n").unwrap();
+    std::fs::write(dir.path().join("src/beta.rs"), "pub fn glob_probe_b() {}\n").unwrap();
+    let backend =
+        symforge::codemode::LocalCodeBackend::open_read_only(dir.path()).expect("open backend");
+    let paths = |snippet: &str| -> Vec<String> {
+        let (value, notes) = served(&backend, snippet);
+        assert!(notes.is_empty(), "{snippet}: {notes:?}");
+        let mut paths: Vec<String> = value
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|row| row["path"].as_str().expect("path").to_owned())
+            .collect();
+        paths.dedup();
+        paths
+    };
+    assert_eq!(
+        paths(r#"search_text(query="glob_probe")"#),
+        vec!["src/alpha.rs", "src/beta.rs"]
+    );
+    assert_eq!(
+        paths(r#"search_text(query="glob_probe", glob="src/a*.rs")"#),
+        vec!["src/alpha.rs"]
+    );
+    assert_eq!(
+        paths(r#"search_text(query="glob_probe", exclude_glob="src/a*.rs")"#),
+        vec!["src/beta.rs"]
     );
 }
 
@@ -1196,11 +1285,23 @@ fn file_context_unknown_section_is_dropped() {
             .is_some_and(|text| text.contains("sample_target")),
         "{value}"
     );
-    assert_eq!(notes.len(), 1, "{notes:?}");
-    assert!(
-        notes[0].starts_with(r#"call 1 file_context: Ignored section "git": "#)
-            && notes[0].contains(r#""outline", "imports", "consumers""#),
-        "{notes:?}"
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 file_context: Ignored "sections.0": not one of "outline", "imports", "consumers"; it was dropped."#
+                .to_owned()
+        ]
+    );
+    let (_value, notes) = served(
+        &backend,
+        r#"file_context(path="src/lib.rs", sections=["bogus", "git", "outline"])"#,
+    );
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 file_context: Ignored "sections.0", "sections.1": not one of "outline", "imports", "consumers"; they were dropped."#
+                .to_owned()
+        ]
     );
 }
 
@@ -1262,7 +1363,13 @@ fn target_without_name_or_start_byte_is_a_refusal_row() {
     );
     assert_eq!(value[0]["refusal"], "invalid_request", "{value}");
     assert_eq!(value[1]["name"], "sample_target", "{value}");
-    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 get_symbol: "targets.0" needs "name" or "start_byte"; returned a refusal row."#
+                .to_owned()
+        ]
+    );
 }
 
 #[test]
