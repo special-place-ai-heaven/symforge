@@ -386,11 +386,11 @@ len(a) + len(b)",
         notices[0]["withheld_listed"][0]["path"], "lib/held.rs",
         "{tail}"
     );
-    assert_eq!(notices[1]["call"], 2, "{tail}");
-    assert_eq!(notices[1]["withheld_files"], 1, "{tail}");
-    assert!(
-        notices[1].get("withheld_listed").is_none(),
-        "the second notice must not repeat lib/held.rs: {tail}"
+    assert_eq!(notices[0]["more_calls"], 1, "{tail}");
+    assert_eq!(
+        notices.as_array().map(Vec::len),
+        Some(1),
+        "the repeated call folds into the notice that listed lib/held.rs: {tail}"
     );
     assert_eq!(meta["notices"], tail["notices"], "{meta}");
 }

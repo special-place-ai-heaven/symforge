@@ -439,6 +439,7 @@ fn execute_script_inner(
         .max_suspensions(limits.max_host_calls.saturating_mul(4).max(64));
 
     let tracker = ResourceTracker::new(resource_limits);
+    let mut notice_args = Vec::new();
     let os_policy = OsPolicy {
         sleep: SleepMode::Zero,
         ..OsPolicy::default()
@@ -751,11 +752,13 @@ fn execute_script_inner(
                                     .retain(|entry| !already_listed.contains(&entry.path));
                                 if !result.completeness.is_empty() || !result.withheld.is_empty() {
                                     let seen = notices.iter_mut().find(|notice| {
-                                        notice.op == op
-                                            && result.withheld.is_empty()
-                                            && notice.withheld.is_empty()
+                                        let repeated = notice_args.iter().any(|(call, args)| {
+                                            *call == notice.call && *args == kwargs
+                                        });
+                                        let same = if repeated
                                             && result.completeness.withheld_listed.is_empty()
-                                            && super::CodeReadCompleteness {
+                                        {
+                                            super::CodeReadCompleteness {
                                                 omitted_rows: notice.completeness.omitted_rows,
                                                 withheld_listed: notice
                                                     .completeness
@@ -763,6 +766,14 @@ fn execute_script_inner(
                                                     .clone(),
                                                 ..result.completeness.clone()
                                             } == notice.completeness
+                                        } else {
+                                            result.completeness.omitted_rows == 0
+                                                && notice.completeness == result.completeness
+                                        };
+                                        notice.op == op
+                                            && result.withheld.is_empty()
+                                            && notice.withheld.is_empty()
+                                            && same
                                     });
                                     match seen {
                                         Some(seen) => {
@@ -770,13 +781,16 @@ fn execute_script_inner(
                                                 result.completeness.omitted_rows;
                                             seen.more_calls += 1;
                                         }
-                                        None => notices.push(super::CodeReadNotice {
-                                            call: call_no,
-                                            op,
-                                            completeness: result.completeness,
-                                            withheld: result.withheld,
-                                            more_calls: 0,
-                                        }),
+                                        None => {
+                                            notice_args.push((call_no, kwargs.clone()));
+                                            notices.push(super::CodeReadNotice {
+                                                call: call_no,
+                                                op,
+                                                completeness: result.completeness,
+                                                withheld: result.withheld,
+                                                more_calls: 0,
+                                            });
+                                        }
                                     }
                                 }
                                 for note in result.notes {

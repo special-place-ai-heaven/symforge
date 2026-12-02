@@ -132,7 +132,11 @@ imports = file_context(path="src/many_imports.rs", sections=["imports"])
         .iter()
         .map(|n| json!([n["call"], n["omitted_rows"], n["more_calls"]]))
         .collect();
-    assert_eq!(rows, vec![json!([1, 2, 1])], "{output}");
+    assert_eq!(
+        rows,
+        vec![json!([1, 1, null]), json!([2, 1, null])],
+        "{output}"
+    );
 }
 
 #[test]
@@ -229,11 +233,12 @@ deep = detect_impact(depth=9)
     );
     assert_eq!(output["value"], json!([200, 200]), "{output}");
     let notices = output["notices"].as_array().unwrap();
-    assert_eq!(notices.len(), 1, "{output}");
-    assert_eq!(notices[0]["omitted_rows"], 2, "{output}");
-    assert_eq!(notices[0]["more_calls"], 1, "{output}");
-    assert_eq!(notices[0]["withheld_files"], 1, "{output}");
-    assert!(notices[0].get("omitted_rows_inexact").is_none(), "{output}");
+    assert_eq!(notices.len(), 2, "{output}");
+    for notice in notices {
+        assert_eq!(notice["omitted_rows"], 1, "{output}");
+        assert_eq!(notice["withheld_files"], 1, "{output}");
+        assert!(notice.get("omitted_rows_inexact").is_none(), "{output}");
+    }
     assert_eq!(
         notes_of(&output),
         vec![r#"call 2 detect_impact: "depth" = 9 is above its maximum of 5; 5 was used."#],
