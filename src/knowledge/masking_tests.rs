@@ -1032,3 +1032,19 @@ fn env_keys_that_only_contain_a_credential_word_rank_low() {
     );
     assert_eq!(tier("deploy/.env", &real), ["likely", "likely", "likely"]);
 }
+
+#[test]
+fn merged_mask_shape_counts_the_whole_masked_run() {
+    let text = format!(
+        "DATABASE_URL=\"postgres://admin:{}@db.internal.corp/app\"\n",
+        synthetic(99, 20)
+    );
+    let masks = compute_masks(None, "deploy/.env", text.as_bytes());
+    assert_eq!(masks.len(), 1, "{masks:?}");
+    let run = masks[0].end - masks[0].start;
+    assert!(
+        masks[0].shape.starts_with(&format!("{run}-char ")),
+        "{run} masked bytes but shape {}",
+        masks[0].shape
+    );
+}

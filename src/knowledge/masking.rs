@@ -120,7 +120,7 @@ fn masks_with(
                 })
             }),
     );
-    merge(masks)
+    merge(bytes, masks)
 }
 
 pub fn apply_masks(bytes: &[u8], masks: &[MaskSpan]) -> Vec<u8> {
@@ -166,7 +166,7 @@ pub fn mask_strict(text: &str) -> Option<String> {
     if masks.is_empty() {
         return None;
     }
-    String::from_utf8(apply_masks(bytes, &merge(masks))).ok()
+    String::from_utf8(apply_masks(bytes, &merge(bytes, masks))).ok()
 }
 
 pub fn widen_to_value_bounds(bytes: &[u8], capture: Range<usize>, rule_id: &str) -> Range<usize> {
@@ -318,7 +318,7 @@ fn rule_strength(rule_id: &str) -> u8 {
     }
 }
 
-fn merge(mut masks: Vec<MaskSpan>) -> Vec<MaskSpan> {
+fn merge(bytes: &[u8], mut masks: Vec<MaskSpan>) -> Vec<MaskSpan> {
     masks.sort_by_key(|mask| (mask.start, mask.end));
     let mut merged: Vec<MaskSpan> = Vec::with_capacity(masks.len());
     for mask in masks {
@@ -332,8 +332,10 @@ fn merge(mut masks: Vec<MaskSpan>) -> Vec<MaskSpan> {
                         last.finding_id = mask.finding_id.or(last.finding_id.take());
                     }
                     last.rule_id = mask.rule_id;
-                    last.shape = mask.shape;
                 }
+                last.shape = bytes
+                    .get(last.start..last.end)
+                    .map_or_else(String::new, |run| describe_secret_shape(run, &last.rule_id));
             }
             _ => merged.push(mask),
         }
@@ -416,7 +418,7 @@ fn name_rule_masks(rule_id: &str, bytes: &[u8]) -> Vec<MaskSpan> {
         }
         masks.push(value_mask(bytes, value, rule_id, number));
     }
-    merge(masks)
+    merge(bytes, masks)
 }
 
 fn open_quote_close(bytes: &[u8], value: &Range<usize>) -> Option<usize> {

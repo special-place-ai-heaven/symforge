@@ -463,7 +463,7 @@ The `WARNING:` headline counts `provider` and `likely` only. A repository whose
 masked values are all `low` gets no headline.
 
 When a name rule and a content rule cover the same value, the content rule
-names it (rule id, shape, tier), the name-shaped key of the file secret by name
+names it (rule id, tier) and the shape describes the whole merged run of `*`, the name-shaped key of the file secret by name
 stays its key, and the finding id stays `None`, so a `.env` URL password on a
 real host ranks `likely`. The listing offers a finding id only when the masked
 value is the detector's own capture: a literal found later in the expression
