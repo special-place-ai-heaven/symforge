@@ -14,6 +14,21 @@ SessionStart and UserPromptSubmit.
 | After Edit/Write (impact) | 300 ms | 8 s |
 | SessionStart, UserPromptSubmit | 500 ms | 500 ms |
 
+## Session start on a cold start
+
+Claude Code starts the SessionStart hook beside the MCP server of the same
+session, so on a cold start the hook used to find no server and the first
+session got no repo map. Before its 500 ms budget starts, the session-start
+hook now waits up to 2 s (`wait_for_starting_server` in `src/cli/hook.rs`),
+checking every 100 ms, until a session descriptor for the folder exists or
+the daemon serves the folder or the project enclosing it. Measured on a
+debug build with a fresh 5-file repository and no daemon running: the
+descriptor appeared after 0.4-1.2 s, and the hook answered with the map in
+0.4-0.6 s. Limit: in a folder no SymForge server will ever serve, each
+session start pays the whole 2 s wait, which stays inside the 5 s entry
+timeout `symforge init` writes. A server still indexing answers with the
+indexing notice, not the map.
+
 ## How a budget is split
 
 - When the hook has to ask the daemon which project holds a file, that

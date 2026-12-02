@@ -364,6 +364,70 @@ fn run_hook_session_start_while_indexing_injects_the_initial_indexing_notice() {
 }
 
 #[test]
+fn run_hook_session_start_waits_for_a_server_that_is_still_starting() {
+    const MAP_MARKER: &str = "repo-map-from-a-server-that-started-late";
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock sidecar listener");
+    let port = listener
+        .local_addr()
+        .expect("mock sidecar local_addr")
+        .port();
+    let mock = thread::spawn(move || serve_mock_http_response(listener, "200 OK", MAP_MARKER));
+
+    let tmp = TempDir::new().expect("tempdir creation");
+    let home = TempDir::new().expect("control-state tempdir creation");
+    let late_descriptor = {
+        let home = home.path().to_path_buf();
+        let root = tmp.path().to_path_buf();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(600));
+            write_sidecar_descriptor(&home, &root, port);
+        })
+    };
+
+    let (stdout, log, _stderr) = run_hook_subcommand_in_tempdir(
+        tmp.path(),
+        &["session-start"],
+        r#"{"session_id":"cold-start"}"#,
+        &[("SYMFORGE_HOME", home.path().to_string_lossy().as_ref())],
+    );
+    late_descriptor.join().expect("descriptor writer joins");
+    mock.join().expect("mock sidecar thread joins");
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("hook output must be valid JSON");
+    assert_eq!(
+        parsed["hookSpecificOutput"]["additionalContext"], MAP_MARKER,
+        "the first session gets its map once the server is up; log:\n{log}"
+    );
+    assert!(log.contains("\trepo-start\trouted"), "{log}");
+    assert!(!log.contains("sidecar_port_missing"), "{log}");
+}
+
+#[test]
+fn run_hook_session_start_without_any_server_gives_up_inside_the_hook_budget() {
+    let tmp = TempDir::new().expect("tempdir creation");
+    let home = TempDir::new().expect("control-state tempdir creation");
+    let started = Instant::now();
+
+    let (stdout, _, _) = run_hook_subcommand_in_tempdir(
+        tmp.path(),
+        &["session-start"],
+        r#"{"session_id":"no-server"}"#,
+        &[("SYMFORGE_HOME", home.path().to_string_lossy().as_ref())],
+    );
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("hook output must be valid JSON");
+    assert_eq!(parsed["hookSpecificOutput"]["additionalContext"], "");
+    assert!(
+        started.elapsed() < Duration::from_millis(4_000),
+        "the session-start entry allows 5 s; took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
 fn run_hook_index_not_ready_fails_open_as_sidecar_error() {
     const PARTIAL_MARKER: &str = "partial-index-context-must-not-escape";
 

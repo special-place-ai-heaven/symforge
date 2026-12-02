@@ -307,6 +307,9 @@ pub fn run_hook_with_input_at(
         return Ok(());
     }
 
+    if workflow == HookWorkflow::RepoStart {
+        wait_for_starting_server(control_state_dir.as_ref(), &session_folder);
+    }
     let budget = network_budget(workflow, background);
     let started = Instant::now();
     let deadline = started + budget;
@@ -1638,6 +1641,38 @@ fn listed_project_for_file(projects: &[DaemonProjectEntry], file: &Path) -> Opti
         root: PathBuf::from(&project.canonical_root),
         file,
     })
+}
+
+const SERVER_START_WAIT: Duration = Duration::from_secs(2);
+
+const SERVER_START_POLL: Duration = Duration::from_millis(100);
+
+/// Session start runs beside the MCP server that Claude Code launches for the
+/// same session, so on a cold start no server serves the folder yet. Wait up
+/// to [`SERVER_START_WAIT`] until a session descriptor for the folder exists
+/// or the daemon serves the folder or the project enclosing it, then let the
+/// normal budget start.
+fn wait_for_starting_server(control_state_dir: Option<&ControlStateDir>, folder: &Path) {
+    let Some(state_dir) = control_state_dir else {
+        return;
+    };
+    let until = Instant::now() + SERVER_START_WAIT;
+    loop {
+        if read_sidecar_endpoint(state_dir, folder).is_ok() {
+            return;
+        }
+        let Some(left) = time_left(until) else {
+            return;
+        };
+        let daemon = DaemonView::new(Instant::now() + left.min(SERVER_START_POLL * 2));
+        let root = daemon
+            .project_enclosing_folder(folder)
+            .map_or_else(|| folder.to_path_buf(), |project| project.root);
+        if try_daemon_fallback(&daemon, &root, None).is_ok() {
+            return;
+        }
+        std::thread::sleep(SERVER_START_POLL.min(time_left(until).unwrap_or_default()));
+    }
 }
 
 fn try_daemon_fallback(
