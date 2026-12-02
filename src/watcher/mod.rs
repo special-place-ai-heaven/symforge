@@ -1120,13 +1120,13 @@ pub(crate) fn process_events(
 
     let mut pending_paths: Vec<_> = pending_paths
         .into_values()
-        .map(|pending| {
-            let definitely_missing = matches!(
-                std::fs::symlink_metadata(&pending.absolute_path),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound
-            );
-            (definitely_missing, pending)
-        })
+        .filter_map(
+            |pending| match std::fs::symlink_metadata(&pending.absolute_path) {
+                Ok(metadata) if metadata.is_dir() => None,
+                Ok(_) => Some((false, pending)),
+                Err(error) => Some((error.kind() == std::io::ErrorKind::NotFound, pending)),
+            },
+        )
         .collect();
     pending_paths.sort_by_cached_key(|(definitely_missing, pending)| {
         (
@@ -4673,6 +4673,56 @@ mod tests {
         assert!(
             index.get_file("src/target/mod.rs").is_some(),
             "a nested source dir named target is ordinary source, as in the walk"
+        );
+    }
+
+    #[test]
+    fn process_events_on_a_directory_leave_a_fresh_index_current() {
+        use crate::live_index::store::LiveIndex;
+
+        let dir = tempfile::TempDir::new().expect("root");
+        std::fs::create_dir_all(dir.path().join("src")).expect("src dir");
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn seed() {}\n").expect("seed");
+        let shared = LiveIndex::load(dir.path()).expect("cold load");
+        assert_eq!(
+            *shared.published_generation().freshness,
+            crate::domain::FreshnessStatus::Current
+        );
+        let authority =
+            crate::live_index::index_lifecycle::activation::project_source_authority(dir.path());
+        let observer = authority.register_observer();
+        let expected_gen = shared.current_project_generation();
+        let watcher_info = Arc::new(Mutex::new(WatcherInfo::default()));
+        let mut trackers = HashMap::new();
+
+        let events = vec![DebouncedEvent {
+            event: notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+                .add_path(dir.path().join("src")),
+            time: Instant::now(),
+        }];
+        process_events(
+            events,
+            dir.path(),
+            &shared,
+            &mut trackers,
+            &watcher_info,
+            &|| false,
+            expected_gen,
+            observer,
+        );
+
+        assert_eq!(
+            *shared.published_generation().freshness,
+            crate::domain::FreshnessStatus::Current,
+            "a change event on a directory names no unreadable file"
+        );
+        assert!(
+            !shared.read().manifest_entries.iter().any(|entry| entry
+                .path
+                .normalized_utf8
+                .as_deref()
+                == Some("src")),
+            "a directory is not a catalogued file"
         );
     }
 
