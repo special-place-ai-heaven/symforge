@@ -470,6 +470,76 @@ for i in range(70):
 }
 
 #[test]
+fn cut_calls_with_different_arguments_fold_into_one_notice() {
+    let repo = repo_with(&[
+        ("src/runner_a.rs", "pub fn a() {}\n".to_owned()),
+        ("src/runner_b.rs", "pub fn b() {}\n".to_owned()),
+        ("src/runner_c.rs", "pub fn c() {}\n".to_owned()),
+    ]);
+    let notice_rows = |output: &Value| -> Vec<Value> {
+        output["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| {
+                json!([
+                    n["call"],
+                    n["op"],
+                    n["omitted_rows"],
+                    n["omitted_rows_each"],
+                    n["more_calls"]
+                ])
+            })
+            .collect()
+    };
+    let output = run(
+        &repo,
+        r#"
+queries = ["runner", "unner", "runne", "runn", "unne", "nner", "src/runner", "runner_", "src/run", "src/r"]
+[len(search_files(query=q, limit=1)) for q in queries]
+"#,
+    );
+    assert_eq!(
+        output["value"],
+        json!([1, 1, 1, 1, 1, 1, 1, 1, 1, 1]),
+        "{output}"
+    );
+    assert_eq!(
+        notice_rows(&output),
+        vec![json!([1, "search_files", 2, true, 9])],
+        "{output}"
+    );
+    let mixed = repo_with(&[
+        ("src/runner_a.rs", "pub fn a() {}\n".to_owned()),
+        ("src/runner_b.rs", "pub fn b() {}\n".to_owned()),
+        ("src/runner_c.rs", "pub fn c() {}\n".to_owned()),
+        ("src/walker_a.rs", "pub fn d() {}\n".to_owned()),
+        ("src/walker_b.rs", "pub fn e() {}\n".to_owned()),
+    ]);
+    let output = run(
+        &mixed,
+        r#"[len(search_files(query=q, limit=1)) for q in ["runner", "walker", "runner"]]"#,
+    );
+    assert_eq!(
+        notice_rows(&output),
+        vec![json!([1, "search_files", 5, null, 2])],
+        "{output}"
+    );
+    let output = run(
+        &repo,
+        r#"[len(search_files(query="runner", limit=1)), len(search_files(query="runner", limit=2))]"#,
+    );
+    assert_eq!(
+        notice_rows(&output),
+        vec![
+            json!([1, "search_files", 2, null, null]),
+            json!([2, "search_files", 1, null, null])
+        ],
+        "{output}"
+    );
+}
+
+#[test]
 fn table_capped_limit_reaches_the_cli_outcome_notes() {
     let output = run(
         &cap_repo(),

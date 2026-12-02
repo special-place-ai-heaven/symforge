@@ -332,16 +332,22 @@ picks = search_files(query="pick", limit=1)
     assert_eq!(value["callers"], 100);
     assert_eq!(value["callees"], 20);
     assert_eq!(value["picks"], 1);
+    let callers_cut = value["total"].as_u64().unwrap() - 100;
     let contexts = notices_for(&output, "symbol_context");
-    assert_eq!(contexts.len(), 2, "{output}");
-    assert_eq!(
-        contexts[0]["omitted_rows"].as_u64().unwrap(),
-        value["total"].as_u64().unwrap() - 100
-    );
+    assert_eq!(contexts.len(), 1, "{output}");
+    assert_eq!(contexts[0]["more_calls"], 1, "{output}");
+    assert!(contexts[0].get("omitted_rows_each").is_none(), "{output}");
     assert!(
-        contexts[1]["omitted_rows"].as_u64().unwrap() >= 1,
+        contexts[0]["omitted_rows"].as_u64().unwrap() > callers_cut,
         "{output}"
     );
+    let alone = run(
+        &repo,
+        r#"len(symbol_context(path="src/target.rs", name="witness_target")["callers"])"#,
+    );
+    let contexts = notices_for(&alone, "symbol_context");
+    assert_eq!(contexts.len(), 1, "{alone}");
+    assert_eq!(contexts[0]["omitted_rows"].as_u64().unwrap(), callers_cut);
     let files = notices_for(&output, "search_files");
     assert_eq!(files.len(), 1, "{output}");
     assert_eq!(files[0]["omitted_rows"], 1);

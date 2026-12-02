@@ -15,7 +15,7 @@ use monty_types::{
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::value::RawValue;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::backend::CodeReadBackend;
 use super::catalog::CodeReadOp;
@@ -365,6 +365,16 @@ fn missed_kind(op: CodeReadOp, result: &super::CodeReadResult) -> Option<&'stati
         }
         _ => None,
     }
+}
+
+const SUBJECT_ARGS: [&str; 5] = ["query", "terms", "name", "path", "line"];
+
+fn same_request_shape(earlier: &Map<String, Value>, now: &Map<String, Value>) -> bool {
+    earlier.len() == now.len()
+        && earlier.iter().all(|(key, value)| {
+            now.get(key)
+                .is_some_and(|other| SUBJECT_ARGS.contains(&key.as_str()) || other == value)
+        })
 }
 
 fn skipped_calls_note(max_host_calls: usize, skipped: &[CodeReadOp]) -> String {
@@ -786,10 +796,11 @@ fn execute_script_inner(
                                     .retain(|entry| !already_listed.contains(&entry.path));
                                 if !result.completeness.is_empty() || !result.withheld.is_empty() {
                                     let seen = notices.iter_mut().find(|notice| {
-                                        let repeated = notice_args.iter().any(|(call, args)| {
-                                            *call == notice.call && *args == kwargs
+                                        let same_shape = notice_args.iter().any(|(call, args)| {
+                                            *call == notice.call
+                                                && same_request_shape(args, &kwargs)
                                         });
-                                        let same = if repeated
+                                        let same = if same_shape
                                             && result.completeness.withheld_listed.is_empty()
                                         {
                                             super::CodeReadCompleteness {
@@ -811,12 +822,23 @@ fn execute_script_inner(
                                     });
                                     match seen {
                                         Some(seen) => {
-                                            seen.completeness.omitted_rows = seen
-                                                .completeness
-                                                .omitted_rows
-                                                .max(result.completeness.omitted_rows);
+                                            let omitted = result.completeness.omitted_rows;
+                                            let uniform = (seen.omitted_rows_each
+                                                || seen.more_calls == 0)
+                                                && seen.completeness.omitted_rows == omitted;
+                                            if !uniform {
+                                                let before = if seen.omitted_rows_each {
+                                                    seen.completeness
+                                                        .omitted_rows
+                                                        .saturating_mul(seen.more_calls + 1)
+                                                } else {
+                                                    seen.completeness.omitted_rows
+                                                };
+                                                seen.completeness.omitted_rows =
+                                                    before.saturating_add(omitted);
+                                            }
                                             seen.omitted_rows_each =
-                                                seen.completeness.omitted_rows > 0;
+                                                uniform && seen.completeness.omitted_rows > 0;
                                             seen.more_calls += 1;
                                         }
                                         None => {
