@@ -1,16 +1,26 @@
 use super::INDETERMINATE_RULE_ID;
+use super::mask_gate::words;
 use super::masking::{MaskSpan, classify_finding_path};
 
 const HEADLINE_EXAMPLES: usize = 3;
 const HEADER_ROWS: usize = 5;
+const FINDINGS_ROUTE: &str = "Full list: secret_findings() through code_execute, or `symforge code \
+                              run -c \"secret_findings()\"` in a shell.";
 const CREDENTIAL_WORDS: &[&str] = &[
     "PASS",
+    "PASSWORD",
+    "PASSWD",
+    "PASSPHRASE",
     "PWD",
     "SECRET",
+    "SECRETS",
     "TOKEN",
+    "TOKENS",
     "KEY",
-    "AUTH",
+    "KEYS",
+    "APIKEY",
     "CREDENTIAL",
+    "CREDENTIALS",
     "PRIVATE",
     "SALT",
     "SIGNATURE",
@@ -40,19 +50,26 @@ impl MaskTier {
 }
 
 pub fn mask_tier(relative_path: &str, mask: &MaskSpan) -> MaskTier {
+    if mask.rule_id == "secret.provider-token" {
+        return MaskTier::Provider;
+    }
     if !classify_finding_path(relative_path).holds_real_values() {
         return MaskTier::Low;
     }
     if matches!(
         mask.rule_id.as_str(),
-        "secret.provider-token" | "secret.private-key-envelope" | "path.private-key-material"
+        "secret.private-key-envelope" | "path.private-key-material"
     ) {
         return MaskTier::Provider;
     }
-    let names_credential = mask.key_name.as_deref().is_some_and(|key| {
-        let key = key.to_ascii_uppercase();
-        CREDENTIAL_WORDS.iter().any(|word| key.contains(word))
-    });
+    let names_credential = !mask.plain_setting
+        && mask.key_name.as_deref().is_some_and(|key| {
+            words(key.as_bytes()).any(|part| {
+                CREDENTIAL_WORDS
+                    .iter()
+                    .any(|word| part.eq_ignore_ascii_case(word.as_bytes()))
+            })
+        });
     if !mask.rule_id.starts_with("path.") || names_credential {
         MaskTier::Likely
     } else {
@@ -126,8 +143,7 @@ pub fn secrets_headline<'a>(
         lines.push(format!(
             "WARNING: hardcoded secret values in {} ({}): {kinds}. Every answer shows each value \
              as '*' of the same length and edits write the real value back. Most likely real \
-             first: {examples}. Full list in code mode: secret_findings(). Move them out of the \
-             code.",
+             first: {examples}. {FINDINGS_ROUTE} Move them out of the code.",
             counted(top_files.len(), "file", "files"),
             counted(top.len(), "value", "values"),
         ));
@@ -135,7 +151,7 @@ pub fn secrets_headline<'a>(
     if unscanned > 0 {
         lines.push(format!(
             "WARNING: the secret detector failed on {}; their whole content is shown as '*'. \
-             Full list in code mode: secret_findings().",
+             {FINDINGS_ROUTE}",
             counted(unscanned, "file", "files"),
         ));
     }
@@ -143,7 +159,8 @@ pub fn secrets_headline<'a>(
         lines.push(format!(
             "Also shown as '*': {} less likely to be real (values on test, fixture, example, \
              docs or i18n paths, and values of files secret by name whose key names no password, \
-             token or key). secret_findings() lists them.",
+             token or key or whose value is a number, a switch or a URL without a password). \
+             secret_findings() lists them.",
             counted(tiers[2], "value", "values"),
         ));
     }

@@ -443,12 +443,21 @@ checked by structure only.
 
 ### Tiers
 
-- `provider`: a provider token or private key on a Source or Config path.
+- `provider`: a provider token on any path, or a private key on a Source or
+  Config path. A provider token passes a checksum or structure check that a
+  made-up example fails, so one pasted into a README or a test still heads the
+  status.
 - `likely`: a generic finding on a Source or Config path, or a value of a file
-  secret by name whose key names a password, token, key, secret or similar.
-- `low`: any masked value on a test, fixture, example, docs or i18n path (only
-  provider tokens, private keys and values of files secret by name are masked
-  there), and the other values of files secret by name.
+  secret by name whose key names a credential. The key is split at `_`, `-`,
+  `.` and camelCase humps, and one whole part must be a credential word (pass,
+  password, passwd, passphrase, pwd, secret, secrets, token, tokens, key, keys,
+  apikey, credential, credentials, private, salt, signature). `NEXTAUTH_URL`,
+  `KEYCLOAK_REALM`, `AUTHOR` and `MONKEY_PATCH` name none. A value that is a
+  number, a switch word (`yes`, `no`, `on`, `off`, `enabled`, `disabled`) or a
+  URL with no `user@` part and no query string stays `low` whatever its key, so
+  `TOKEN_TTL_SECONDS=3600` and `PASSWORD_MIN_LENGTH=12` add no headline.
+- `low`: private keys and values of files secret by name on a test, fixture,
+  example, docs or i18n path, and the other values of files secret by name.
 
 The `WARNING:` headline counts `provider` and `likely` only. A repository whose
 masked values are all `low` gets no headline.
@@ -477,6 +486,9 @@ the password.
   checksum.
 - `this_repo_has_no_likely_real_findings` walks this repository and expects no
   `provider` or `likely` finding.
+- `generic_findings_ignored_in_test_fixture_example_docs_i18n_paths` now expects
+  a checksum-valid token on a docs, fixture, example or bench path to rank
+  `provider` and head the status; private keys there stay `low`.
 
 ### Accepted costs (step 2)
 
@@ -487,8 +499,11 @@ the password.
   characters with entropy of at least 3.5 bits, so a short passphrase or a
   letters-only password (`CorrectHorseBattery`) is not masked.
 - Any generic finding in a test, fixture, example, docs or i18n path is not
-  masked or listed, even when it is real. Provider tokens and private keys there
-  are masked and listed as `low`.
+  masked or listed, even when it is real. Private keys there are masked and
+  listed as `low`; provider tokens there are masked and listed as `provider`.
+- In a file secret by name, an all-digit password or one under a key whose only
+  credential hint is `AUTH` (`BASIC_AUTH`) ranks `low`. It is still masked and
+  listed; only the headline leaves it out.
 - A fallback literal the detector itself does not flag (for example one holding
   a space or `#`) is not masked; masking follows the detector and never adds
   findings of its own.

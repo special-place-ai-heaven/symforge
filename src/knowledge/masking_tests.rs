@@ -192,6 +192,7 @@ fn apply_keeps_length_and_line_breaks() {
         key_name: None,
         shape: String::new(),
         finding_id: None,
+        plain_setting: false,
     }];
     assert_eq!(apply_masks(bytes, &masks), b"a*\r\n**\n*f".to_vec());
 }
@@ -620,7 +621,7 @@ fn generic_findings_ignored_in_test_fixture_example_docs_i18n_paths() {
         "examples/a.py",
         "benches/data.rs",
     ] {
-        assert_eq!(tier(path, &provider), ["low"], "{path}");
+        assert_eq!(tier(path, &provider), ["provider"], "{path}");
         assert_eq!(tier(path, &key), ["low"], "{path}");
     }
     assert_eq!(tier("src/a.py", &provider), ["provider"]);
@@ -630,8 +631,17 @@ fn generic_findings_ignored_in_test_fixture_example_docs_i18n_paths() {
     assert_eq!(tier("deploy/.env", &env), ["likely"]);
     let masks = compute_masks(None, "docs/setup.md", provider.as_bytes());
     assert_eq!(masks.len(), 1);
+    let headline = secrets_headline([("docs/setup.md", masks.as_slice())].into_iter())
+        .expect("a checksum-valid token in docs heads the status");
+    assert!(
+        headline.starts_with(
+            "WARNING: hardcoded secret values in 1 file (1 value): 1 provider token or private key."
+        ),
+        "{headline}"
+    );
+    let key_masks = compute_masks(None, "docs/setup.md", key.as_bytes());
     assert_eq!(
-        secrets_headline([("docs/setup.md", masks.as_slice())].into_iter()),
+        secrets_headline([("docs/setup.md", key_masks.as_slice())].into_iter()),
         None
     );
 }
@@ -852,10 +862,15 @@ fn tiers_put_likely_real_values_first_and_headline_counts_only_them() {
     );
     assert!(headline.contains("first: src/a.py:1"), "{headline}");
     assert!(
+        headline.contains("`symforge code run -c \"secret_findings()\"` in a shell"),
+        "{headline}"
+    );
+    assert!(
         headline.contains(
             "Also shown as '*': 1 value less likely to be real (values on test, fixture, \
              example, docs or i18n paths, and values of files secret by name whose key names \
-             no password, token or key)"
+             no password, token or key or whose value is a number, a switch or a URL without a \
+             password)"
         ),
         "{headline}"
     );
@@ -979,4 +994,41 @@ fn quoted_fallback_holding_separators_is_masked_whole() {
     let text = format!("{} = os.getenv(\"PW\", \"{value}\")\n", pw());
     assert_no_window(&masked("src/x.py", &text), &value);
     assert_eq!(tier("src/x.py", &text), ["likely"]);
+}
+
+#[test]
+fn env_keys_that_only_contain_a_credential_word_rank_low() {
+    let text = [
+        "NEXTAUTH_URL=https://app.corp.example-free.io",
+        "TOKEN_TTL_SECONDS=3600",
+        "KEYCLOAK_REALM=production",
+        "PASSWORD_MIN_LENGTH=12",
+        "AUTHOR=jane",
+        "MONKEY_PATCH=1",
+        "AUTH_TOKEN_URL=https://auth.corp.example-free.io/oauth",
+        "FEATURE_KEY_ENABLED=yes",
+        "",
+    ]
+    .join("\n");
+    let masks = compute_masks(None, "deploy/.env", text.as_bytes());
+    assert_eq!(masks.len(), 8, "{masks:?}");
+    for mask in &masks {
+        assert_eq!(
+            mask_tier("deploy/.env", mask),
+            MaskTier::Low,
+            "{:?}",
+            mask.key_name
+        );
+    }
+    assert_eq!(
+        secrets_headline([("deploy/.env", masks.as_slice())].into_iter()),
+        None
+    );
+    let real = format!(
+        "DB_PASSWORD={}\napiKey={}\nSESSION_SECRET={}\n",
+        synthetic(96, 20),
+        synthetic(97, 20),
+        synthetic(98, 20)
+    );
+    assert_eq!(tier("deploy/.env", &real), ["likely", "likely", "likely"]);
 }

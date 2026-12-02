@@ -13,6 +13,7 @@ const ALTERNATING_MIN_LEN: usize = 8;
 const ENTROPY_MIN_LEN: usize = 20;
 const ENTROPY_MIN_BITS: f64 = 3.5;
 const SEQUENCE_RUN: usize = 6;
+const SWITCH_WORDS: &[&[u8]] = &[b"yes", b"no", b"on", b"off", b"enabled", b"disabled"];
 const DICTIONARY_PASSWORDS: &[&[u8]] = &[b"pass", b"password", b"passwd", b"pw", b"pwd", b"secret"];
 const SELF_NAMING_WORDS: &[&str] = &[
     "token",
@@ -264,6 +265,26 @@ fn is_assignment_separator(window: &[u8], at: usize) -> bool {
     }
 }
 
+pub(super) fn is_plain_setting(value: &[u8]) -> bool {
+    let value = trim_quotes(value);
+    let numeric = value.iter().any(u8::is_ascii_digit)
+        && value
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || *byte == b'.');
+    let switch = SWITCH_WORDS
+        .iter()
+        .any(|word| value.eq_ignore_ascii_case(word));
+    let plain_url = value
+        .windows(3)
+        .position(|part| part == b"://")
+        .is_some_and(|at| {
+            let rest = &value[at + 3..];
+            let authority = rest.split(|byte| *byte == b'/').next().unwrap_or_default();
+            !authority.contains(&b'@') && !rest.contains(&b'?')
+        });
+    numeric || switch || plain_url
+}
+
 pub(super) fn line_breaks(bytes: &[u8]) -> u32 {
     u32::try_from(bytes.iter().filter(|byte| **byte == b'\n').count()).unwrap_or(u32::MAX)
 }
@@ -326,7 +347,7 @@ fn without_interpolations(value: &[u8]) -> Vec<u8> {
     literal
 }
 
-fn words(value: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(super) fn words(value: &[u8]) -> impl Iterator<Item = &[u8]> {
     value
         .split(|byte| !byte.is_ascii_alphanumeric())
         .filter(|segment| !segment.is_empty())

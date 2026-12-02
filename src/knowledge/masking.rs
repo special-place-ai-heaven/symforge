@@ -10,7 +10,7 @@ use super::{
 pub const MASK_BYTE: u8 = b'*';
 
 pub use super::mask_gate::{PathClass, classify_finding_path};
-use super::mask_gate::{is_repetitive, kept_values, line_breaks};
+use super::mask_gate::{is_plain_setting, is_repetitive, kept_values, line_breaks};
 pub use super::mask_report::{
     MaskTier, line_span_note, mask_tier, masked_values_header, secrets_headline,
     with_masked_values_header, with_secrets_headline,
@@ -32,6 +32,8 @@ pub struct MaskSpan {
     pub shape: String,
     #[serde(default)]
     pub finding_id: Option<String>,
+    #[serde(default)]
+    pub plain_setting: bool,
 }
 
 pub fn compute_masks(root: Option<&Path>, relative_path: &str, bytes: &[u8]) -> Vec<MaskSpan> {
@@ -157,6 +159,7 @@ pub fn mask_strict(text: &str) -> Option<String> {
                 key_name: None,
                 shape: String::new(),
                 finding_id: None,
+                plain_setting: false,
             }
         })
         .collect();
@@ -256,6 +259,7 @@ fn value_mask(bytes: &[u8], range: Range<usize>, rule_id: &str, line: u32) -> Ma
         key_name,
         shape,
         finding_id: None,
+        plain_setting: is_plain_setting(&bytes[range]),
     }
 }
 
@@ -321,6 +325,7 @@ fn merge(mut masks: Vec<MaskSpan>) -> Vec<MaskSpan> {
         match merged.last_mut() {
             Some(last) if mask.start <= last.end => {
                 last.end = last.end.max(mask.end);
+                last.plain_setting &= mask.plain_setting;
                 if rule_strength(&mask.rule_id) > rule_strength(&last.rule_id) {
                     last.key_name = last.key_name.take().or(mask.key_name);
                     if super::STRICT_RULE_IDS.contains(&mask.rule_id.as_str()) {
@@ -348,6 +353,7 @@ pub(super) fn whole_file_mask(bytes: &[u8]) -> Vec<MaskSpan> {
         key_name: None,
         shape: DETECTOR_UNAVAILABLE_NOTE.to_string(),
         finding_id: None,
+        plain_setting: false,
     }]
 }
 
@@ -506,6 +512,7 @@ fn key_material_masks(rule_id: &str, bytes: &[u8]) -> Vec<MaskSpan> {
                 key_name: None,
                 shape: String::new(),
                 finding_id: None,
+                plain_setting: false,
             }),
         }
     }
