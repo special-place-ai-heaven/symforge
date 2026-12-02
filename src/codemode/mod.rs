@@ -155,6 +155,12 @@ pub struct CodeReadNotice {
     pub completeness: CodeReadCompleteness,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub withheld: Vec<crate::protocol::withheld::WithheldMeta>,
+    #[serde(default, skip_serializing_if = "no_more_calls")]
+    pub more_calls: usize,
+}
+
+fn no_more_calls(count: &usize) -> bool {
+    *count == 0
 }
 
 /// Structured JSON outcome of one `CodeModeRunner` execution.

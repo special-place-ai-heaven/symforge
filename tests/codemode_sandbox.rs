@@ -2252,6 +2252,27 @@ fn get_symbol_fills_its_slots_with_readable_definitions_first() {
 }
 
 #[test]
+fn identical_notices_of_repeated_calls_fold_into_one_with_a_count() {
+    let canary = "synthetic-canary-".repeat(5);
+    let refused = format!("password = \"{canary}\"\ntarget = 1\n");
+    let (_dir, backend) = repo_backend(&[
+        ("a.py", refused.as_str()),
+        ("p/b.py", "def target():\n    return 1\n"),
+    ]);
+    let out = CodeModeRunner::default().execute(
+        r#"[len(search_text(query="target")) for _ in range(5)]"#,
+        &backend,
+    );
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+    let notices = serde_json::to_value(&out.notices).unwrap();
+    assert_eq!(out.notices.len(), 2, "{notices}");
+    assert_eq!(notices[0].get("more_calls"), None, "{notices}");
+    assert_eq!(notices[1]["call"], 2, "{notices}");
+    assert_eq!(notices[1]["more_calls"], 3, "{notices}");
+    assert!(!notices.to_string().contains(&canary), "{notices}");
+}
+
+#[test]
 fn not_found_near_matches_skip_a_sensitive_name() {
     let canary = ["runtime", "-", "canary", "-", "segment"].concat();
     let (_dir, backend) = repo_backend(&[("docs/a.md", &format!("# token {canary}\n\ntext\n"))]);

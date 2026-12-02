@@ -723,12 +723,22 @@ fn execute_script_inner(
                                     .withheld_listed
                                     .retain(|entry| !already_listed.contains(&entry.path));
                                 if !result.completeness.is_empty() || !result.withheld.is_empty() {
-                                    notices.push(super::CodeReadNotice {
-                                        call: call_no,
-                                        op,
-                                        completeness: result.completeness,
-                                        withheld: result.withheld,
+                                    let seen = notices.iter_mut().find(|notice| {
+                                        notice.op == op
+                                            && result.withheld.is_empty()
+                                            && notice.withheld.is_empty()
+                                            && notice.completeness == result.completeness
                                     });
+                                    match seen {
+                                        Some(seen) => seen.more_calls += 1,
+                                        None => notices.push(super::CodeReadNotice {
+                                            call: call_no,
+                                            op,
+                                            completeness: result.completeness,
+                                            withheld: result.withheld,
+                                            more_calls: 0,
+                                        }),
+                                    }
                                 }
                                 for note in result.notes {
                                     trail.note(call_no, op, note);
@@ -770,6 +780,7 @@ fn execute_script_inner(
                                         op,
                                         completeness: super::CodeReadCompleteness::default(),
                                         withheld: std::mem::take(&mut backend_err.withheld),
+                                        more_calls: 0,
                                     });
                                 }
                                 for note in std::mem::take(&mut backend_err.notes) {

@@ -275,15 +275,11 @@ empty_counts = search_text(query="absent_target()", structural=True, language="r
             "empty_counts": [],
         })
     );
-    let notices: Vec<Value> = (1..=4)
-        .map(|call| {
-            let mut item = notice(call, "search_text", 0, &[]);
-            item["unparsed_files"] = json!(1);
-            item["omitted_rows_inexact"] = json!(true);
-            item
-        })
-        .collect();
-    assert_eq!(output["notices"], json!(notices));
+    let mut item = notice(1, "search_text", 0, &[]);
+    item["unparsed_files"] = json!(1);
+    item["omitted_rows_inexact"] = json!(true);
+    item["more_calls"] = json!(3);
+    assert_eq!(output["notices"], json!([item]));
     assert!(!output.to_string().contains("unfinished"));
 }
 

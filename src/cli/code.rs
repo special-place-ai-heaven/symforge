@@ -409,6 +409,7 @@ pub fn run_query_cli(args: QueryCliArgs) -> anyhow::Result<MainExit> {
                     op,
                     completeness: result.completeness,
                     withheld: result.withheld,
+                    more_calls: 0,
                 }]);
             }
             (payload, MainExit::Success)
