@@ -327,19 +327,20 @@ pub(crate) fn execute_text_search(
     generation: &crate::live_index::PublishedGeneration,
     input: &super::search_contract::SearchTextInput,
 ) -> Result<TextSearchExecution, String> {
-    execute_text_search_inner(generation, input, None, true)
+    execute_text_search_inner(generation, input, None, true, search::SearchScope::Code)
 }
 
 pub(crate) fn execute_text_search_for_code_mode(
     generation: &crate::live_index::PublishedGeneration,
     input: &super::search_contract::SearchTextInput,
     refuse: &dyn Fn(&str) -> bool,
+    scope: search::SearchScope,
 ) -> Result<TextSearchExecution, String> {
     let refuse = |path: &str| {
         (!input.include_vendor.unwrap_or(false) && crate::live_index::query::is_vendor_path(path))
             || refuse(path)
     };
-    execute_text_search_inner(generation, input, Some(&refuse), false)
+    execute_text_search_inner(generation, input, Some(&refuse), false, scope)
 }
 
 fn execute_text_search_inner(
@@ -347,10 +348,12 @@ fn execute_text_search_inner(
     input: &super::search_contract::SearchTextInput,
     refuse: Option<&dyn Fn(&str) -> bool>,
     compact: bool,
+    scope: search::SearchScope,
 ) -> Result<TextSearchExecution, String> {
     use super::search_contract::search_text_options_from_input;
     let index = &generation.live;
     let mut options = search_text_options_from_input(input)?;
+    options.search_scope = scope;
     let count_mode = input.group_by.as_deref() == Some(GROUP_BY_COUNT);
     let include_body = input.include_body.unwrap_or(false);
     if include_body && (input.group_by.as_deref() != Some("symbol") || input.context.is_some()) {

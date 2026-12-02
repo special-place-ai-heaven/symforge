@@ -2460,6 +2460,43 @@ fn get_symbol_serves_readable_definitions_and_never_the_withheld_file() {
 }
 
 #[test]
+fn a_text_search_with_no_code_match_serves_text_files_with_a_note() {
+    let (_dir, backend) = repo_backend(&[
+        ("src/lib.rs", "pub fn sample() {}\n"),
+        ("CLAUDE.md", "# Rules\n\n## Documentation hygiene\n"),
+        ("templates/shape.rs.in", "fn template_marker() {}\n"),
+    ]);
+    let out = CodeModeRunner::default().execute(
+        r#"[
+    [row["path"] for row in search_text(query="Documentation hygiene")],
+    [row["path"] for row in search_text(query="Documentation hygiene", path_prefix="CLAUDE.md")],
+    [row["path"] for row in search_text(query="template_marker")],
+    [row["path"] for row in search_text(query="sample")],
+]"#,
+        &backend,
+    );
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+    assert_eq!(
+        out.value,
+        Some(json!([
+            ["CLAUDE.md"],
+            ["CLAUDE.md"],
+            ["templates/shape.rs.in"],
+            ["src/lib.rs"]
+        ])),
+        "{out:?}"
+    );
+    assert_eq!(
+        out.notes,
+        vec![
+            "call 1 search_text (+2 more calls): No code matched; these rows come from text files (docs, templates), which search_text searches when code has no match."
+                .to_owned()
+        ],
+        "{out:?}"
+    );
+}
+
+#[test]
 fn identical_notices_of_repeated_calls_fold_into_one_with_a_count() {
     let canary = "synthetic-canary-".repeat(5);
     let refused = format!("password = \"{canary}\"\ntarget = 1\n");

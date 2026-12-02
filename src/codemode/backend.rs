@@ -1329,10 +1329,21 @@ fn execute_value_on_generation(
                 input.max_per_file = Some(u32::MAX);
             }
             let refused = search_refusal_predicate(generation);
-            let exec = crate::index_lifecycle::guidance::search::execute_text_search_for_code_mode(
-                generation, &input, &refused,
-            )
-            .map_err(CodeBackendError::invalid_args)?;
+            let search_in = |scope| {
+                crate::index_lifecycle::guidance::search::execute_text_search_for_code_mode(
+                    generation, &input, &refused, scope,
+                )
+                .map_err(CodeBackendError::invalid_args)
+            };
+            let no_rows = |exec: &crate::index_lifecycle::guidance::search::TextSearchExecution| matches!(&exec.result, Ok(found) if found.files.iter().all(|file| file.matches.is_empty()));
+            let mut exec = search_in(crate::live_index::search::SearchScope::Code)?;
+            if !exec.structural && no_rows(&exec) {
+                let text = search_in(crate::live_index::search::SearchScope::Text)?;
+                if !no_rows(&text) {
+                    notes.push(TEXT_FILES_SERVED.to_owned());
+                    exec = text;
+                }
+            }
             let res = exec.result.map_err(|e| match e {
                 crate::live_index::search::TextSearchError::EmptyQueryOrTerms => {
                     needs_argument(op, "query")
@@ -2836,6 +2847,8 @@ fn within_integer_type<T: serde::de::DeserializeOwned>(
         name, number, 0, max,
     ))
 }
+
+const TEXT_FILES_SERVED: &str = "No code matched; these rows come from text files (docs, templates), which search_text searches when code has no match.";
 
 fn needs_argument(op: CodeReadOp, name: &str) -> CodeBackendError {
     CodeBackendError::invalid_args(format!(
