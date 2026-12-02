@@ -4028,6 +4028,62 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_impact_handler_keeps_the_re_export_of_a_removed_symbol() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(
+            tmp.path().join("src/shapes.rs"),
+            "pub fn area() -> u32 {\n    1\n}\n\npub fn side() -> u32 {\n    2\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("src/lib.rs"),
+            "pub use crate::shapes::area;\n",
+        )
+        .unwrap();
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        assert!(
+            shared
+                .read()
+                .get_file("src/lib.rs")
+                .is_some_and(|file| file.references.iter().any(|reference| {
+                    reference.name == "area" && reference.kind == ReferenceKind::Import
+                })),
+            "the fixture must index the re-export as an import of area"
+        );
+        std::fs::write(
+            tmp.path().join("src/shapes.rs"),
+            "pub fn side() -> u32 {\n    2\n}\n",
+        )
+        .unwrap();
+        let state = SidecarState {
+            index: crate::live_index::index_lifecycle::activation::ProjectRuntimeHandle::bind(
+                shared,
+            ),
+            token_stats: TokenStats::new(),
+            repo_root: Some(tmp.path().to_path_buf()),
+            symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
+        };
+
+        let result = impact_handler(
+            State(state),
+            Query(ImpactParams {
+                path: "src/shapes.rs".to_string(),
+                new_file: None,
+                budget_ms: Some(5_000),
+            }),
+        )
+        .await
+        .expect("handler returns Ok");
+
+        assert!(
+            result.contains("Callers of area():\n    src/lib.rs  line 1 (import)"),
+            "the re-export of a removed function stops compiling; got:\n{result}"
+        );
+    }
+
     /// A single missing-file observation retains the last-valid index record;
     /// the watcher retry/reconciliation path owns confirmed deletion.
     #[tokio::test]

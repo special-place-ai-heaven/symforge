@@ -962,13 +962,16 @@ fn render_edit_diff(
         // types is rare, and carrying parent_type through SymbolSnapshot would
         // widen the schema for a corner case. Revisit if the false positive
         // surfaces in real usage.
-        let impacted: Vec<&SymbolSnapshot> =
-            changed.iter().chain(removed.iter()).copied().collect();
+        let impacted: Vec<(&SymbolSnapshot, bool)> = changed
+            .iter()
+            .map(|sym| (*sym, false))
+            .chain(removed.iter().map(|sym| (*sym, true)))
+            .collect();
         if !impacted.is_empty() {
             let guard = post_generation.live.as_ref();
             let post_file = guard.get_file(path);
             let mut callers_lines: Vec<String> = Vec::new();
-            for sym in &impacted {
+            for (sym, is_removed) in &impacted {
                 // Derive the parent impl/class type for this symbol, if any.
                 // Look the symbol up in the POST-edit file by name+byte_range so
                 // overloaded names do not confuse the walker.
@@ -990,20 +993,23 @@ fn render_edit_diff(
                     });
 
                 let callers = guard.find_references_for_name(&sym.name, None, false);
-                let external: Vec<_> = callers
+                let is_import = |kind| kind == crate::domain::ReferenceKind::Import;
+                let mut external: Vec<_> = callers
                     .iter()
-                    .filter(|(fp, r)| *fp != path && r.kind != crate::domain::ReferenceKind::Import)
+                    .filter(|(fp, r)| *fp != path && (*is_removed || !is_import(r.kind)))
                     .filter(|(fp, _)| match &type_files {
                         Some(tf) => tf.contains(*fp),
                         None => true,
                     })
-                    .take(5)
                     .collect();
+                external.sort_by_key(|(_, r)| is_import(r.kind));
+                external.truncate(5);
                 if !external.is_empty() {
                     callers_lines.push(format!("  Callers of {}():", sym.name));
                     for (caller_file, r) in &external {
+                        let note = if is_import(r.kind) { " (import)" } else { "" };
                         callers_lines.push(format!(
-                            "    {}  line {}",
+                            "    {}  line {}{note}",
                             caller_file,
                             r.line_range.0 + 1
                         ));
