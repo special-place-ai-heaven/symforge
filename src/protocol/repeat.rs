@@ -450,20 +450,20 @@ pub struct ServeObservation(Observation);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Observation {
-    Observed(ObservedServe),
+    Observed(Box<ObservedServe>),
     Unobserved(UnobservedReason),
 }
 
 impl ServeObservation {
     #[cfg(test)]
     pub(crate) fn observed_for_test(serve: ObservedServe) -> Self {
-        Self(Observation::Observed(serve))
+        Self(Observation::Observed(Box::new(serve)))
     }
 
     #[cfg(test)]
     fn observed_serve(&self) -> Option<&ObservedServe> {
         match &self.0 {
-            Observation::Observed(serve) => Some(serve),
+            Observation::Observed(serve) => Some(serve.as_ref()),
             Observation::Unobserved(_) => None,
         }
     }
@@ -514,11 +514,11 @@ impl ServeObservation {
             Some(OutcomeClass::InternalFailure) => {
                 Observation::Unobserved(UnobservedReason::InternalFailure)
             }
-            Some(_) => Observation::Observed(observed()),
+            Some(_) => Observation::Observed(Box::new(observed())),
             None if result.is_error == Some(true) => {
                 Observation::Unobserved(UnobservedReason::ErrorWithoutOutcomeClass)
             }
-            None => Observation::Observed(observed()),
+            None => Observation::Observed(Box::new(observed())),
         })
     }
 }
@@ -575,7 +575,7 @@ impl RepeatTracker {
             return None;
         }
         let current = match observation.0 {
-            Observation::Observed(current) => current,
+            Observation::Observed(current) => *current,
             Observation::Unobserved(_) => {
                 self.runs.remove(&key);
                 return None;
@@ -678,6 +678,7 @@ mod tests {
             load_source: "memory".to_string(),
             index_files: 3,
             index_symbols: 4,
+            secrets_warning: None,
         }
     }
 

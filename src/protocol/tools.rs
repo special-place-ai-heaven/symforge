@@ -5126,6 +5126,7 @@ impl SymForgeServer {
             worktree_misuse: Ok(self.worktree_misuse.current_window_count()),
             trailing,
         };
+        super::result_status::record_secrets_warning(generation.live.secrets_headline());
         format::render_health_report(&inputs, quarantine_window, &process)
     }
 
@@ -5559,6 +5560,7 @@ impl SymForgeServer {
             load_source,
             index_files: published.file_count,
             index_symbols: published.symbol_count,
+            secrets_warning: None,
         })
     }
 
@@ -9312,6 +9314,7 @@ impl SymForgeServer {
         // override (T033 / FR-009) and the durable-ledger line (US3/T029) in
         // the same order for every host.
         let headline = published.live.secrets_headline();
+        super::result_status::record_secrets_warning(headline.clone());
         let body = crate::stel::runtime::render_status_body(
             request,
             crate::stel::runtime::StatusObservation {
@@ -10162,6 +10165,7 @@ mod tests {
             load_source: "home-seed".to_string(),
             index_files: 2,
             index_symbols: 3,
+            secrets_warning: None,
         };
         let requests = [
             crate::stel::StelRequest {

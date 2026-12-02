@@ -6124,6 +6124,7 @@ fn project_evidence_for_publication(
         load_source: generation.live.load_source().label().to_string(),
         index_files: generation.health.file_count,
         index_symbols: generation.health.symbol_count,
+        secrets_warning: None,
     }
 }
 
@@ -6735,6 +6736,7 @@ async fn code_query_handler(
                     load_source: generation.live.load_source().label().to_string(),
                     index_files: generation.health.file_count,
                     index_symbols: generation.health.symbol_count,
+                    secrets_warning: None,
                 };
                 let server = &runtime.server;
                 let res = crate::codemode::execute_op_on_generation(

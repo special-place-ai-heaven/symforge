@@ -147,21 +147,9 @@ fn root_text(root: &Path) -> String {
     }
 }
 
-fn project() -> TempDir {
-    let root = TempDir::new().unwrap();
-    std::fs::write(root.path().join("lib.rs"), "pub fn sample() {}\n").unwrap();
-    root
-}
-
-#[test]
-fn singleton_daemon_inventory_has_the_same_project_evidence_as_full_status() {
-    let home = TempDir::new().unwrap();
-    let root_dir = project();
-    let root = dunce::canonicalize(root_dir.path()).unwrap();
-    // Own the daemon process and use its isolated control state. Starting it
-    // explicitly prevents a detached subprocess outliving the test.
+fn start_daemon(root: &Path, home: &Path) -> Process {
     let mut daemon = Process(
-        command(&root, home.path())
+        command(root, home)
             .arg("daemon")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -169,7 +157,6 @@ fn singleton_daemon_inventory_has_the_same_project_evidence_as_full_status() {
             .expect("start daemon"),
     );
     let port_file = home
-        .path()
         .join("daemon")
         .join(format!("daemon.{}.port", std::env::consts::OS));
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -181,6 +168,21 @@ fn singleton_daemon_inventory_has_the_same_project_evidence_as_full_status() {
         assert!(Instant::now() < deadline, "daemon did not publish its port");
         std::thread::sleep(Duration::from_millis(25));
     }
+    daemon
+}
+
+fn project() -> TempDir {
+    let root = TempDir::new().unwrap();
+    std::fs::write(root.path().join("lib.rs"), "pub fn sample() {}\n").unwrap();
+    root
+}
+
+#[test]
+fn singleton_daemon_inventory_has_the_same_project_evidence_as_full_status() {
+    let home = TempDir::new().unwrap();
+    let root_dir = project();
+    let root = dunce::canonicalize(root_dir.path()).unwrap();
+    let _daemon = start_daemon(&root, home.path());
     for order in [["projects", "full"], ["full", "projects"]] {
         let mut client = Client::start(&root, home.path(), true, true);
         let first = client.status(order[0]);
@@ -266,4 +268,42 @@ fn local_status_call_order_preserves_bound_and_unbound_evidence() {
             }
         }
     }
+}
+
+#[test]
+fn structured_status_and_health_carry_the_secrets_warning_locally_and_through_the_daemon() {
+    let home = TempDir::new().unwrap();
+    let root_dir = project();
+    let value = ["Qm7XkR2v", "Tz9WbN4p", "Ls8HdJ3c"].concat();
+    std::fs::write(
+        root_dir.path().join(".env"),
+        format!("{}={value}\n", ["DB_PASS", "WORD"].concat()),
+    )
+    .unwrap();
+    let root = dunce::canonicalize(root_dir.path()).unwrap();
+    let check = |client: &mut Client, lane: &str| {
+        let status = client.status("full");
+        let health = client.call("health", json!({}));
+        for result in [status, health] {
+            assert_eq!(result["isError"], false, "{lane}: {result}");
+            assert_eq!(
+                &result["structuredContent"],
+                evidence(&result),
+                "{lane}: {result}"
+            );
+            let warning = result["structuredContent"]["secrets_warning"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{lane}: no secrets_warning: {result}"));
+            assert!(
+                warning.starts_with("WARNING: hardcoded secret values in 1 file (1 value)"),
+                "{lane}: {warning}"
+            );
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(warning), "{lane}: {text}");
+            assert!(!result.to_string().contains(&value), "{lane}");
+        }
+    };
+    check(&mut Client::start(&root, home.path(), false, true), "local");
+    let _daemon = start_daemon(&root, home.path());
+    check(&mut Client::start(&root, home.path(), true, true), "daemon");
 }
