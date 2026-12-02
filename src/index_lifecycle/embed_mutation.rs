@@ -899,6 +899,11 @@ impl EmbeddedSourceHandle {
                     )
                     .map_err(|_| EditError::Edit(EditErrorKind::ReplayUnavailable))?
                     .ok_or(EditError::Edit(EditErrorKind::ReplayUnavailable))?;
+                let current = crate::knowledge::masking::mask_text(
+                    Some(snapshot.root.as_path()),
+                    &guard.path,
+                    current,
+                );
                 if !record.matches_post_image(&current) {
                     return Err(EditError::Edit(EditErrorKind::ReplayConflict));
                 }
@@ -937,6 +942,16 @@ impl EmbeddedSourceHandle {
                 return Err(EditError::Edit(EditErrorKind::FileNotAdmitted));
             }
         };
+        if let Err(error) = crate::edit_safety::atomic_write::restore_masked_runs(
+            &snapshot.root,
+            &path,
+            &prepared.new_content,
+        ) {
+            let _ = replay.release_not_started(&lease);
+            return Err(EditError::Edit(EditErrorKind::MaskedValueRefused {
+                message: error.to_string(),
+            }));
+        }
         if replay.mark_started(&lease).is_err() {
             let _ = replay.release_not_started(&lease);
             return Err(EditError::Edit(EditErrorKind::ReplayUnavailable));
@@ -984,7 +999,11 @@ impl EmbeddedSourceHandle {
                 let outcome = match ReplayOutcome::from_response_and_post_image(
                     OutcomeKind::Applied,
                     b"applied",
-                    &prepared.new_content,
+                    &crate::knowledge::masking::mask_text(
+                        Some(snapshot.root.as_path()),
+                        &guard.path,
+                        prepared.new_content.clone(),
+                    ),
                 ) {
                     Ok(outcome) => outcome,
                     Err(_) => {

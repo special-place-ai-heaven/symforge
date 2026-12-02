@@ -512,3 +512,80 @@ the password.
 - A `.txt` file is judged as a source path, not as docs, so a credential value
   in `notes.txt` is still masked and listed as `likely`; `.txt` files that are
   only prose pay for that with the rare masked value.
+
+## Writes, the team artifact and the local snapshot (masking, step 3)
+
+What a write, an export and a snapshot do with a masked value. The rules that
+decide what is masked are unchanged from step 2; the secret policy version
+stays 13 and the snapshot format stays 14.
+
+### Writes
+
+Every write path puts the real value back where the edit kept a masked run and
+refuses one that cuts, copies or moves it (`src/knowledge/mask_restore.rs`,
+described in `secret-values-masked-in-output.md`). Step 3 closes the embedded
+lanes, which used to report a successful edit of a file with a masked value as
+`WriteUncertain`:
+
+- The embedded single-symbol edits (`apply_replace`, `apply_insert`,
+  `apply_delete`, `apply_edit_within`) and the embedded batches check the new
+  text before they start: a cut, copied or moved run returns
+  `EditErrorKind::MaskedValueRefused { message }` with the same text MCP prints
+  (path, line, column, key name and what to change), and nothing is written or
+  marked uncertain. The host maps it to `InvalidRequest` with the message and
+  `edit_kind` `MaskedValueRefused`.
+- The replay record of an embedded edit keeps the digest of the masked view of
+  the file after the write, not of its real bytes, and a replay compares the
+  masked view of the file on disk with it. A replay of an edit on a file with a
+  masked value therefore replays instead of reporting a conflict, and the
+  record never holds a digest of a secret.
+- `ReplayOutcome` refuses a post-image only when the masker would hide
+  something in it (`post_image_holds_a_value`). The old check ran the detector
+  without the step 2 rules, so it read a run of `*` as a credential value and
+  refused every edit of a masked file after the bytes were already on disk.
+- The disk-write leaf (`atomic_write_file` and both batch writers) keeps its own
+  check, so a staged image that still holds a run of `*` where a masked value
+  was never reaches disk on any lane
+  (`disk_write_leaf_refuses_unspliced_marker_run`).
+
+What the refusal observes: the file on disk at the moment of the check and the
+masks computed from it. When the file changes between the check and the write,
+the write's own check runs again; on the embedded lanes that late refusal still
+reports `WriteUncertain` or `WriteConflict`, and nothing is written.
+
+### The team artifact
+
+`index.bin.zst` holds masked bytes, a trigram index rebuilt from them, and the
+content hash of the masked bytes, so no window of a value and no trigram of one
+is in the file (`team_artifact_holds_no_value_in_content_symbols_or_trigrams`).
+A file that was masked is stored with modification time 0. A restore therefore
+sees it as changed and reads it again from disk before the index answers with
+it, so search, the masked-value listing and the headline cover it, and an edit
+is never built on the artifact's copy. Before this change only the 10 % spot
+check could catch such a file, so on a larger repository a restore on the
+machine that exported the artifact kept serving the artifact's masked copy as
+if it were the file (`artifact_restored_masked_file_is_reread_before_any_edit`).
+
+### The local snapshot
+
+`.symforge/index.bin` keeps the real bytes and their masks, as the working tree
+itself does. Before it is written, SymForge creates `.symforge/.gitignore` when
+the file is missing. It ignores everything in the folder except itself, the team
+artifact (`index.bin.zst`, `artifact.json`) and the dismissal store
+(`secret-dismissals.json`), so the snapshot, its temporary files and the
+quarantine folder cannot be committed by accident even in a repository whose
+root `.gitignore` does not ignore `.symforge/`. An existing
+`.symforge/.gitignore` is left as it is. When the file cannot be created the
+snapshot is not written and the error says why; the index is rebuilt from the
+source on the next start, so nothing is lost
+(`local_snapshot_keeps_real_content_and_masks_and_is_git_ignored`).
+
+### Accepted costs (step 3)
+
+- A masked file restored from the team artifact is read again from disk on
+  every restore from that artifact, even when it has not changed.
+- A file whose modification time reads as 0 on disk cannot be told apart from
+  that marker; such a file keeps the artifact's masked copy until it changes.
+  Writes are still safe, because they read the file on disk.
+- An existing `.symforge/.gitignore` that does not ignore `index.bin` is not
+  corrected; SymForge only creates the file when it is missing.

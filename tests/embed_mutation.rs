@@ -343,3 +343,88 @@ fn cancelled_before_write_leaves_source_unchanged() {
     assert!(matches!(refused, EditError::Edit(EditErrorKind::Cancelled)));
     assert_eq!(fs::read(&path).expect("read after cancellation"), original);
 }
+
+fn masked_probe(repository: &std::path::Path) -> (std::path::PathBuf, String, String) {
+    git2::Repository::init(repository).expect("initialize repository");
+    fs::create_dir_all(repository.join("src")).expect("create source directory");
+    let path = repository.join("src/probe.py");
+    let value = ["Qz7Xk", "R2vTm", "9WbN4", "pLs8H", "dJ3cY", "w6Ft"].concat();
+    let key = ["api", "_key"].concat();
+    fs::write(
+        &path,
+        format!("def probe():\n    {key} = \"{value}\"\n    return {key}\n"),
+    )
+    .expect("write source");
+    (path, value, key)
+}
+
+#[test]
+fn embedded_edit_keeps_a_masked_value_and_refuses_a_cut_run() {
+    let repository = tempfile::tempdir().expect("temporary repository");
+    let (path, value, key) = masked_probe(repository.path());
+    let runtime = ProcessIndexRuntime::acquire().expect("acquire runtime");
+    let handle = runtime
+        .open_embedded_source(EmbeddedSourceSpec::current_worktree(
+            repository.path().to_path_buf(),
+        ))
+        .expect("open source");
+    wait_current(&handle, 0);
+    let authority = EditApplyAuthority::for_source_root(
+        fs::canonicalize(repository.path()).expect("canonical root"),
+        "fixture-room/masked".to_string(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("host authority");
+    let target = EditTarget {
+        path: "src/probe.py".to_string(),
+        name: "probe".to_string(),
+        kind: None,
+        symbol_line: None,
+    };
+    let plan = handle.edit_plan(&target).expect("plan probe");
+    let request = EditWithinRequest {
+        guard: plan.guard.clone(),
+        old_text: format!("return {key}"),
+        new_text: format!("return {key}.strip()"),
+        replace_all: false,
+        occurrence: None,
+        near_line: None,
+    };
+    let applied = handle
+        .apply_edit_within(&request, &authority, "fixture-masked-keep")
+        .expect("an edit that keeps the masked run applies");
+    assert!(!applied.replayed);
+    let disk = fs::read_to_string(&path).expect("edited source");
+    assert!(disk.contains(&format!("{key} = \"{value}\"")));
+    assert!(disk.contains(".strip()"));
+    assert!(!disk.contains("****"));
+
+    wait_current(&handle, plan.guard.source_version());
+    assert!(
+        handle
+            .apply_edit_within(&request, &authority, "fixture-masked-keep")
+            .expect("the kept edit replays")
+            .replayed
+    );
+    let plan = handle.edit_plan(&target).expect("plan probe again");
+    let request = EditWithinRequest {
+        guard: plan.guard.clone(),
+        old_text: format!("\"{}", "*".repeat(10)),
+        new_text: "\"abc".to_string(),
+        replace_all: false,
+        occurrence: None,
+        near_line: None,
+    };
+    let refused = handle
+        .apply_edit_within(&request, &authority, "fixture-masked-cut")
+        .expect_err("a cut masked run never reaches disk");
+    let rendered = format!("{refused:?}");
+    assert!(!rendered.contains(&value[..8]), "{rendered}");
+    assert_eq!(fs::read_to_string(&path).expect("unchanged source"), disk);
+    let EditError::Edit(EditErrorKind::MaskedValueRefused { message }) = &refused else {
+        panic!("expected the masked value refusal, got {rendered}");
+    };
+    assert!(message.contains("src/probe.py:2:"), "{message}");
+    assert!(message.contains(&key), "{message}");
+    assert!(message.contains("Nothing was written"), "{message}");
+}

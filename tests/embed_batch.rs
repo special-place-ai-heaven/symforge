@@ -474,3 +474,75 @@ fn delete_cleanup_refuses_batch_when_it_shifts_another_anchor() {
         original.as_bytes()
     );
 }
+
+#[test]
+fn embedded_batch_keeps_a_masked_value_and_refuses_a_cut_run() {
+    let repository = tempfile::tempdir().expect("temporary repository");
+    git2::Repository::init(repository.path()).expect("initialize repository");
+    fs::create_dir_all(repository.path().join("src")).expect("create source directory");
+    let path = repository.path().join("src/probe.py");
+    let value = ["Qz7Xk", "R2vTm", "9WbN4", "pLs8H", "dJ3cY", "w6Ft"].concat();
+    let key = ["api", "_key"].concat();
+    fs::write(
+        &path,
+        format!("def probe():\n    {key} = \"{value}\"\n    return {key}\n"),
+    )
+    .expect("write source");
+    let runtime = ProcessIndexRuntime::acquire().expect("acquire runtime");
+    let handle = runtime
+        .open_embedded_source(EmbeddedSourceSpec::current_worktree(
+            repository.path().to_path_buf(),
+        ))
+        .expect("open source");
+    wait_current(&handle, 0);
+    let authority = EditApplyAuthority::for_source_root(
+        fs::canonicalize(repository.path()).expect("canonical root"),
+        "fixture-room/batch-masked".to_string(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("host authority");
+    let target = EditTarget {
+        path: "src/probe.py".to_string(),
+        name: "probe".to_string(),
+        kind: None,
+        symbol_line: None,
+    };
+    let stars = "*".repeat(value.len());
+    let plan = handle.edit_plan(&target).expect("plan probe");
+    let request = BatchEditRequest {
+        actions: vec![BatchEditAction::Replace(ReplaceRequest {
+            guard: plan.guard.clone(),
+            new_body: format!("def probe():\n    {key} = \"{stars}\"\n    return {key}.strip()"),
+        })],
+    };
+    handle
+        .apply_batch_edit(&request, &authority, "fixture-batch-masked-keep")
+        .expect("a batch that keeps the masked run applies");
+    let disk = fs::read_to_string(&path).expect("edited source");
+    assert!(disk.contains(&format!("{key} = \"{value}\"")));
+    assert!(disk.contains(".strip()"));
+    assert!(!disk.contains("****"));
+
+    wait_current(&handle, plan.guard.source_version());
+    let plan = handle.edit_plan(&target).expect("plan probe again");
+    let request = BatchEditRequest {
+        actions: vec![BatchEditAction::Replace(ReplaceRequest {
+            guard: plan.guard.clone(),
+            new_body: format!(
+                "def probe():\n    {key} = \"abc{}\"\n    return {key}.strip()",
+                &stars[3..]
+            ),
+        })],
+    };
+    let refused = handle
+        .apply_batch_edit(&request, &authority, "fixture-batch-masked-cut")
+        .expect_err("a cut masked run never reaches disk");
+    let rendered = format!("{refused:?}");
+    assert!(!rendered.contains(&value[..8]), "{rendered}");
+    assert_eq!(fs::read_to_string(&path).expect("unchanged source"), disk);
+    let EditError::Edit(EditErrorKind::MaskedValueRefused { message }) = &refused else {
+        panic!("expected the masked value refusal, got {rendered}");
+    };
+    assert!(message.contains("src/probe.py:2:"), "{message}");
+    assert!(message.contains("Nothing was written"), "{message}");
+}

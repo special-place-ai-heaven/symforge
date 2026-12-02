@@ -218,6 +218,10 @@ pub struct ReplayOutcome {
     post_image_digest: String,
 }
 
+fn post_image_holds_a_value(post_image: &[u8]) -> bool {
+    !crate::knowledge::masking::compute_masks(None, "replay-post-image", post_image).is_empty()
+}
+
 impl ReplayOutcome {
     /// Build an outcome from response and post-image bytes. Response length is
     /// capped at 64 KiB; both buffers are secret-scanned here. Prefer
@@ -233,10 +237,7 @@ impl ReplayOutcome {
                 crate::knowledge::scan_secret_bytes("replay-response", response),
                 crate::knowledge::SecretScan::Clean
             )
-            || !matches!(
-                crate::knowledge::scan_secret_bytes("replay-post-image", post_image),
-                crate::knowledge::SecretScan::Clean
-            )
+            || post_image_holds_a_value(post_image)
         {
             return Err(ReplayError::UnsafeOutcome);
         }
@@ -266,10 +267,7 @@ impl ReplayOutcome {
                 .bytes()
                 .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
             || post_image.len() > MAX_RESPONSE_BYTES
-            || !matches!(
-                crate::knowledge::scan_secret_bytes("replay-post-image", post_image),
-                crate::knowledge::SecretScan::Clean
-            )
+            || post_image_holds_a_value(post_image)
         {
             return Err(ReplayError::UnsafeOutcome);
         }

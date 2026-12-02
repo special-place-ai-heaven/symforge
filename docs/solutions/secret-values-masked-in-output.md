@@ -38,7 +38,8 @@ file is indexed with its real content and only the flagged values are hidden.
 - Every MCP tool answer also passes `mask_strict`, which masks provider tokens
   and private keys found in free text (for example a query echoed back).
 - The team artifact (`export_artifact`) is built from masked bytes only and its
-  trigrams are rebuilt from them.
+  trigrams are rebuilt from them. A masked file is stored with modification
+  time 0, so a restore reads it again from disk before answering with it.
 
 ## Edits over masked values
 
@@ -112,13 +113,11 @@ a repository is free of secrets.
 ## Known limits
 
 - The local snapshot `.symforge/index.bin` stores the real bytes beside their
-  masks, so a restore can search real values without re-reading every file. It
-  lives in `/.symforge/`, which `symforge init` adds to `.gitignore`; only the
-  team artifact is meant to be committed, and it is masked. The snapshot writer
-  does not check that the ignore rule is in place, so a repository where it was
-  refused or removed could commit real values. Upgrade path: check the rule
-  before writing, and when it is missing store masked bytes and re-read flagged
-  files from disk on restore.
+  masks, so a restore can search real values without re-reading every file.
+  Before writing it, SymForge creates `.symforge/.gitignore` when it is missing,
+  which ignores everything there except itself, the team artifact and the
+  dismissal store. An existing `.symforge/.gitignore` is kept as it is, so one
+  that does not ignore `index.bin` could still let real values be committed.
 - Search runs over real bytes, so a series of regex searches could confirm a
   value one character at a time. The value never appears in an answer.
 - Line pairing inside a changed block is by order. When one line is deleted and
@@ -128,5 +127,6 @@ a repository is free of secrets.
   replaced, so only paired and moved lines keep their values there.
 - On the full MCP surface there is no listing call; the headline carries the
   first three findings and names the code mode call for the rest.
-- The embedded edit lane records the replay post-image digest of the masked text
-  it wrote, so a replay compares that digest, not the real bytes.
+- The embedded edit lane records the replay post-image digest of the masked view
+  of the file it wrote, and a replay compares the masked view of the file on
+  disk with it, never the real bytes.

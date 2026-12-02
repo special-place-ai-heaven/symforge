@@ -1088,11 +1088,19 @@ fn build_compressed_snapshot(
 ) -> anyhow::Result<(IndexSnapshot, Vec<u8>, Vec<u8>)> {
     let canonical_root = dunce::canonicalize(project_root)?;
     let project_id = crate::discovery::project_id_for_canonical_root(&canonical_root);
-    let snapshot = build_snapshot(
-        masked_artifact_input(capture_snapshot_build_input(index)),
-        project_root,
-        project_id,
-    )?;
+    let input = capture_snapshot_build_input(index);
+    let masked: Vec<String> = input
+        .files
+        .iter()
+        .filter(|(_, file)| file.secrets.is_some())
+        .map(|(path, _)| path.clone())
+        .collect();
+    let mut snapshot = build_snapshot(masked_artifact_input(input), project_root, project_id)?;
+    for path in &masked {
+        if let Some(file) = snapshot.files.get_mut(path) {
+            file.mtime_secs = 0;
+        }
+    }
     let raw = encode_snapshot(&snapshot)?;
     let compressed = zstd::encode_all(raw.as_slice(), ARTIFACT_BEST_ZSTD_LEVEL)?;
     Ok((snapshot, raw, compressed))
@@ -1727,6 +1735,36 @@ fn try_quarantine_bad_artifact(
     }
 }
 
+const STATE_DIR_GITIGNORE: &[u8] =
+    b"*\n!.gitignore\n!index.bin.zst\n!artifact.json\n!secret-dismissals.json\n";
+
+fn ensure_state_dir_gitignore(dir: &Path) -> anyhow::Result<()> {
+    let path = dir.join(".gitignore");
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(error) => {
+            return Err(anyhow::anyhow!(
+                "writing {} so the local snapshot, which holds real file bytes, stays out of git: {error}",
+                path.display()
+            ));
+        }
+    };
+    let written = std::io::Write::write_all(&mut file, STATE_DIR_GITIGNORE);
+    drop(file);
+    written.map_err(|error| {
+        let _ = std::fs::remove_file(&path);
+        anyhow::anyhow!(
+            "writing {} so the local snapshot, which holds real file bytes, stays out of git: {error}",
+            path.display()
+        )
+    })
+}
+
 fn write_snapshot(
     snapshot: IndexSnapshot,
     state_dir: &ProjectStateDir,
@@ -1807,6 +1845,7 @@ fn write_snapshot(
     let dir = final_path
         .parent()
         .expect("snapshot path must have a parent directory");
+    ensure_state_dir_gitignore(dir)?;
 
     // Durable write: named tmp, fsync, rename (Unix parent-dir fsync).
     let tmp_path = next_snapshot_temp_path(dir);
@@ -10187,6 +10226,155 @@ mod tests {
         let file = restored.files.get("notes.txt").unwrap();
         assert!(!holds(&file.content));
         assert_eq!(file.real_bytes(), payload.as_bytes());
+    }
+
+    fn masked_note_fixture(root: &Path, seed: &str) -> (String, String) {
+        let value = ["Qz7Xk", "R2vTm", "9WbN4", seed, "pLs8H", "dJ3cY"].concat();
+        let payload = format!("{} = \"{}\"\nplain = 1\n", ["API", "_KEY"].concat(), value);
+        std::fs::write(root.join("app.py"), payload.as_bytes()).unwrap();
+        (value, payload)
+    }
+
+    #[test]
+    fn team_artifact_holds_no_value_in_content_symbols_or_trigrams() {
+        let tmp = TempDir::new().unwrap();
+        let (value, payload) = masked_note_fixture(tmp.path(), "trig");
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let index = shared.read();
+        assert!(!index.get_file("app.py").unwrap().masks().is_empty());
+        let raw =
+            decompress_artifact_bytes(&compress_snapshot(&index, tmp.path()).unwrap()).unwrap();
+        for window in value.as_bytes().windows(4) {
+            assert!(
+                !raw.windows(4).any(|candidate| candidate == window),
+                "the team artifact holds a 4-byte window of the value"
+            );
+        }
+        let snapshot = decode_snapshot(&raw).unwrap();
+        let file = &snapshot.files["app.py"];
+        assert_eq!(file.content.len(), payload.len());
+        assert!(file.masks.is_empty());
+        let keys: std::collections::HashSet<u32> = snapshot
+            .trigrams
+            .postings
+            .iter()
+            .map(|(key, _)| *key)
+            .collect();
+        for gram in value.to_ascii_lowercase().as_bytes().windows(3) {
+            let key = u32::from(gram[0]) | (u32::from(gram[1]) << 8) | (u32::from(gram[2]) << 16);
+            assert!(
+                !keys.contains(&key),
+                "the team artifact trigram set holds a trigram of the value"
+            );
+        }
+    }
+
+    #[test]
+    fn artifact_restored_masked_file_is_reread_before_any_edit() {
+        let tmp = TempDir::new().unwrap();
+        let (value, payload) = masked_note_fixture(tmp.path(), "seed");
+        for i in 0..30 {
+            std::fs::write(
+                tmp.path().join(format!("a{i:02}.py")),
+                format!("def a{i}():\n    return {i}\n"),
+            )
+            .unwrap();
+        }
+        {
+            let fresh = LiveIndex::load(tmp.path()).unwrap();
+            export_artifact_legacy(&fresh.read(), tmp.path()).unwrap();
+        }
+        let _ = std::fs::remove_file(tmp.path().join(".symforge").join("index.bin"));
+        let snapshot = load_snapshot(tmp.path()).expect("import team artifact");
+        let mtimes: HashMap<String, u64> = snapshot
+            .files
+            .iter()
+            .map(|(path, file)| (path.clone(), file.mtime_secs))
+            .collect();
+        let shared = crate::live_index::SharedIndexHandle::shared(snapshot_to_live_index(
+            snapshot,
+            tmp.path(),
+        ));
+        block_on_background_verify_for_test(shared.clone(), tmp.path(), mtimes);
+        let served = {
+            let index = shared.read();
+            let file = index
+                .get_file("app.py")
+                .expect("the masked file is served after verify");
+            assert!(
+                file.real_bytes() == payload.as_bytes(),
+                "a file restored masked from the team artifact must be re-read from disk"
+            );
+            assert!(!file.masks().is_empty());
+            assert!(
+                !value
+                    .as_bytes()
+                    .windows(4)
+                    .any(|w| file.content.windows(4).any(|c| c == w))
+            );
+            file.content.clone()
+        };
+        let mut edited = served;
+        edited.extend_from_slice(b"plain = 2\n");
+        crate::edit_safety::atomic_write::atomic_write_file(
+            tmp.path(),
+            None,
+            &tmp.path().join("app.py"),
+            &edited,
+        )
+        .expect("an edit on the served image keeps the masked run");
+        let disk = std::fs::read(tmp.path().join("app.py")).unwrap();
+        assert!(disk.starts_with(payload.as_bytes()));
+        assert!(!disk.contains(&b'*'));
+    }
+
+    #[test]
+    fn local_snapshot_keeps_real_content_and_masks_and_is_git_ignored() {
+        let tmp = TempDir::new().unwrap();
+        init_repo_with_root_commit(tmp.path());
+        let (_value, payload) = masked_note_fixture(tmp.path(), "local");
+        {
+            let shared = LiveIndex::load(tmp.path()).unwrap();
+            serialize_index(&shared.read(), tmp.path()).unwrap();
+        }
+        let snapshot = load_snapshot(tmp.path()).expect("local snapshot");
+        let file = &snapshot.files["app.py"];
+        assert_eq!(file.content, payload.as_bytes());
+        assert!(!file.masks.is_empty());
+        let repository = git2::Repository::open(tmp.path()).unwrap();
+        let ignored = |relative: &str| {
+            repository
+                .status_should_ignore(Path::new(relative))
+                .unwrap()
+        };
+        assert!(ignored(".symforge/index.bin"));
+        assert!(ignored(".symforge/index.bin.tmp"));
+        assert!(ignored(".symforge/quarantine/index-snapshots/old.bin"));
+        assert!(!ignored(".symforge/.gitignore"));
+        assert!(!ignored(".symforge/index.bin.zst"));
+        assert!(!ignored(".symforge/artifact.json"));
+        assert!(!ignored(".symforge/secret-dismissals.json"));
+    }
+
+    #[test]
+    fn local_snapshot_keeps_an_existing_state_dir_gitignore() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join(".symforge");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".gitignore"), b"own rules\n").unwrap();
+        masked_note_fixture(tmp.path(), "keep");
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        serialize_index(&shared.read(), tmp.path()).unwrap();
+        assert_eq!(
+            std::fs::read(dir.join(".gitignore")).unwrap(),
+            b"own rules\n"
+        );
+    }
+
+    #[test]
+    fn snapshot_format_moved_for_masks_and_secret_policy_stays_13() {
+        assert_eq!(CURRENT_VERSION, 14);
+        assert_eq!(crate::knowledge::SECRET_POLICY_VERSION, 13);
     }
 
     #[test]

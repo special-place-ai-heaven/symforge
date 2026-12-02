@@ -1116,6 +1116,14 @@ impl EmbeddedSourceHandle {
                 return Err(EditError::Edit(error));
             }
         };
+        if let Err(message) =
+            crate::edit_safety::batch_commit::refuse_unrestorable_masked_runs(&staged)
+        {
+            let _ = replay.release_not_started(&lease);
+            return Err(EditError::Edit(EditErrorKind::MaskedValueRefused {
+                message,
+            }));
+        }
         if authority.cancel.load(Ordering::Acquire) {
             let _ = replay.release_not_started(&lease);
             return Err(EditError::Edit(EditErrorKind::Cancelled));
@@ -1507,6 +1515,14 @@ impl EmbeddedSourceHandle {
                 .map(|action| action.guard().path.clone())
                 .unwrap_or_default(),
         };
+        if let Err(message) =
+            crate::edit_safety::batch_commit::refuse_unrestorable_masked_runs(&staged)
+        {
+            let _ = replay.release_not_started(&lease);
+            return Err(EditError::Edit(EditErrorKind::MaskedValueRefused {
+                message,
+            }));
+        }
         if authority.cancel.load(Ordering::Acquire) {
             let _ = replay.release_not_started(&lease);
             return Err(EditError::Edit(EditErrorKind::Cancelled));

@@ -282,6 +282,19 @@ impl BatchIo for ProtocolBatchIo<'_> {
     }
 }
 
+#[cfg(feature = "embed")]
+pub(crate) fn refuse_unrestorable_masked_runs(images: &[StagedImage]) -> Result<(), String> {
+    images.iter().try_for_each(|image| {
+        super::atomic_write::restore_masked_runs(
+            &staged_root(image),
+            &image.absolute,
+            &image.replacement,
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+    })
+}
+
 fn staged_root(image: &StagedImage) -> PathBuf {
     image
         .absolute
@@ -503,6 +516,53 @@ mod tests {
                 .expect("canonical root")
                 .join("a-new-dir")
                 .join("a-new-file")
+        );
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn disk_write_leaf_refuses_unspliced_marker_run() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let value = ["Qz7Xk", "R2vTm", "9WbN4", "pLs8H", "dJ3cY", "w6Ft"].concat();
+        let key = ["api", "_key"].concat();
+        let real = format!("{key} = \"{value}\"\nx = 1\n");
+        let absolute = root.path().join("app.py");
+        std::fs::write(&absolute, &real).expect("write source");
+        let masked = format!("{key} = \"{}\"\nx = 1\n", "*".repeat(value.len()));
+        let staged = |replacement: String| StagedImage {
+            relative: PathBuf::from("app.py"),
+            absolute: absolute.clone(),
+            original: Some(masked.clone().into_bytes()),
+            replacement: replacement.into_bytes(),
+            owner_only: false,
+        };
+        let mut io = ProtocolBatchIo {
+            repo_root: root.path(),
+            project_state_dir: None,
+        };
+        let cut = format!("{key} = \"abc{}\"\nx = 2\n", "*".repeat(value.len() - 3));
+        let error = commit_staged(&[staged(cut)], &mut io, None)
+            .expect_err("a cut masked run never reaches disk");
+        match error {
+            BatchAbort::WriteFailed {
+                reason,
+                restored: 0,
+                ref uncertain,
+                ..
+            } if uncertain.is_empty() => {
+                assert!(reason.contains("app.py:1"), "{reason}");
+                assert!(reason.contains("Nothing was written"), "{reason}");
+                assert!(!reason.contains(&value[..8]), "{reason}");
+            }
+            other => panic!("unexpected abort: {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&absolute).unwrap(), real);
+
+        let kept = format!("{key} = \"{}\"\nx = 2\n", "*".repeat(value.len()));
+        commit_staged(&[staged(kept)], &mut io, None).expect("a kept masked run commits");
+        assert_eq!(
+            std::fs::read_to_string(&absolute).unwrap(),
+            format!("{key} = \"{value}\"\nx = 2\n")
         );
     }
 }

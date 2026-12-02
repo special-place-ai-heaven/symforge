@@ -560,6 +560,121 @@ async fn edits_keep_masked_values_and_write_the_real_ones() {
     assert!(!disk.contains(&stars), "{disk:?}");
 }
 
+fn probe_fixture(seed: u64) -> (TempDir, String, String) {
+    let root = TempDir::new().unwrap();
+    let value = synthetic(seed, 30);
+    let ak = ["api", "_key"].concat();
+    write(
+        root.path(),
+        "src/probe.py",
+        &format!(
+            "def probe():\n    {ak} = \"{value}\"\n    return {ak}\n\n\ndef other():\n    return 1\n"
+        ),
+    );
+    (root, value, ak)
+}
+
+fn disk_probe(root: &Path) -> String {
+    std::fs::read_to_string(root.join("src/probe.py")).unwrap()
+}
+
+#[tokio::test]
+async fn edit_keeping_masked_run_in_place_writes_real_value() {
+    let (root, value, ak) = probe_fixture(41);
+    let server = server_for(root.path());
+    let steps = [
+        (
+            "edit_within_symbol",
+            json!({"path": "src/probe.py", "name": "probe", "old_text": format!("return {ak}"), "new_text": format!("return {ak}.strip()"), "dry_run": false}),
+            format!("return {ak}.strip()"),
+        ),
+        (
+            "batch_edit",
+            json!({"edits": [{"path": "src/probe.py", "name": "probe", "operation": {"type": "edit_within", "old_text": ".strip()", "new_text": ".lower()"}}], "dry_run": false}),
+            format!("return {ak}.lower()"),
+        ),
+        (
+            "insert_symbol",
+            json!({"path": "src/probe.py", "name": "probe", "content": "def added():\n    return 3\n", "dry_run": false}),
+            "def added():".to_string(),
+        ),
+        (
+            "delete_symbol",
+            json!({"path": "src/probe.py", "name": "other", "dry_run": false}),
+            "def probe():".to_string(),
+        ),
+    ];
+    for (tool, params, expected) in steps {
+        let text = mcp_text(&server, tool, params).await;
+        assert_no_window(&text, &value);
+        let disk = disk_probe(root.path());
+        assert!(
+            disk.contains(&format!("{ak} = \"{value}\"")),
+            "{tool} must write the real value back: {text}"
+        );
+        assert!(disk.contains(&expected), "{tool} did not apply: {text}");
+        assert!(!disk.contains("****"), "{tool} wrote a marker run");
+    }
+    assert!(!disk_probe(root.path()).contains("def other"));
+}
+
+#[tokio::test]
+async fn edit_replacing_masked_value_with_env_lookup_writes_as_given() {
+    let (root, value, ak) = probe_fixture(42);
+    let server = server_for(root.path());
+    let stars = "*".repeat(30);
+    let text = mcp_text(
+        &server,
+        "edit_within_symbol",
+        json!({"path": "src/probe.py", "name": "probe", "old_text": format!("\"{stars}\""), "new_text": "os.environ[\"API_KEY\"]", "dry_run": false}),
+    )
+    .await;
+    assert_no_window(&text, &value);
+    let disk = disk_probe(root.path());
+    assert!(
+        disk.contains(&format!("{ak} = os.environ[\"API_KEY\"]")),
+        "{text}"
+    );
+    assert_no_window(&disk, &value);
+    let listed = run(root.path(), "secret_findings(path_prefix=\"src/probe.py\")");
+    assert!(rows(&listed).is_empty(), "{listed}");
+}
+
+#[tokio::test]
+async fn moved_duplicated_or_partial_run_is_refused_with_exact_instruction() {
+    let (root, value, ak) = probe_fixture(43);
+    let original = disk_probe(root.path());
+    let server = server_for(root.path());
+    let stars = "*".repeat(30);
+    let cases = [
+        (
+            format!("    return {ak}"),
+            format!("    copy = \"{stars}\"\n    return {ak}"),
+            "src/probe.py:3:",
+        ),
+        (
+            format!("\"{}", &stars[..10]),
+            "\"abc".to_string(),
+            "src/probe.py:2:",
+        ),
+    ];
+    for (old_text, new_text, location) in cases {
+        let text = mcp_text(
+            &server,
+            "edit_within_symbol",
+            json!({"path": "src/probe.py", "name": "probe", "old_text": old_text, "new_text": new_text, "dry_run": false}),
+        )
+        .await;
+        assert_no_window(&text, &value);
+        assert!(text.contains(location), "{text}");
+        assert!(text.contains(&format!("from line 2")), "{text}");
+        assert!(text.contains(&ak), "{text}");
+        assert!(text.contains("Keep that run whole"), "{text}");
+        assert!(text.contains("Nothing was written"), "{text}");
+        assert_eq!(disk_probe(root.path()), original);
+    }
+}
+
 #[test]
 fn secret_findings_lists_every_masked_value_without_its_content() {
     let root = TempDir::new().unwrap();
