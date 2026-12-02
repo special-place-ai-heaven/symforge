@@ -843,13 +843,19 @@ fn execute_value_on_generation(
                             "enclosing_line": enc_line,
                             "caller_kind": enc_kind,
                         });
+                        let mut window = (ref_line.line_number, ref_line.line_number);
                         if context > 0 {
                             row["context"] = Value::String(numbered_window(
                                 hit.context_lines
                                     .iter()
                                     .map(|l| (l.line_number as usize, l.text.as_str())),
                             ));
+                            for line in &hit.context_lines {
+                                window.0 = window.0.min(line.line_number);
+                                window.1 = window.1.max(line.line_number);
+                            }
                         }
+                        attach_masked_note(&mut row, live, &file.file_path, window);
                         out.push(row);
                     }
                 }
@@ -913,13 +919,20 @@ fn execute_value_on_generation(
                 };
                 completeness.omitted_rows += lines.len() - keep;
                 for line in lines.into_iter().take(keep) {
-                    out.push(json!({
+                    let mut row = json!({
                         "path": file.file_path,
                         "line": line.line_number,
                         "kind": line.kind,
                         "name": line.name,
                         "text": line.line_content,
-                    }));
+                    });
+                    attach_masked_note(
+                        &mut row,
+                        live,
+                        &file.file_path,
+                        (line.line_number, line.line_number),
+                    );
+                    out.push(row);
                 }
             }
             completeness.withheld_files = withheld.len();
@@ -1167,6 +1180,14 @@ fn execute_value_on_generation(
                         "preview": m.line,
                         "enclosing_symbol": m.enclosing_symbol.map(|s| s.name),
                     });
+                    let line = u32::try_from(m.line_number).unwrap_or(u32::MAX);
+                    let reach = input.context.unwrap_or(0);
+                    attach_masked_note(
+                        &mut row,
+                        &generation.live,
+                        &file.path,
+                        (line.saturating_sub(reach), line.saturating_add(reach)),
+                    );
                     if let Some(n) = input.context.filter(|n| *n > 0) {
                         row["context"] = Value::String(numbered_window(
                             file.rendered_lines
@@ -2190,6 +2211,19 @@ fn take_hit_context(kwargs: &mut Map<String, Value>) -> Result<usize, CodeBacken
         )
         .map(|n| n.unwrap_or(0) as usize)
         .map_err(|e| CodeBackendError::invalid_args(e.to_string()))
+}
+
+fn attach_masked_note(row: &mut Value, live: &LiveIndex, path: &str, lines: (u32, u32)) {
+    if let Some(note) = live.get_file(path).and_then(|file| {
+        crate::knowledge::masking::masked_values_header(
+            path,
+            &file.content,
+            file.masks(),
+            Some(lines),
+        )
+    }) {
+        row["masked_secrets"] = json!(note);
+    }
 }
 
 fn numbered_window<'a>(lines: impl Iterator<Item = (usize, &'a str)>) -> String {

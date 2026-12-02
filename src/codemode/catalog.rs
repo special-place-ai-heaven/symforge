@@ -321,7 +321,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
             },
         ],
         return_type: "list[RefHit]",
-        typed_dicts: "class RefHit(TypedDict):\n    path: str\n    line: int\n    text: str\n    enclosing_symbol: str | None\n    enclosing_line: int | None\n    caller_kind: str | None\n    context: NotRequired[str]",
+        typed_dicts: "class RefHit(TypedDict):\n    path: str\n    line: int\n    text: str\n    enclosing_symbol: str | None\n    enclosing_line: int | None\n    caller_kind: str | None\n    context: NotRequired[str]\n    masked_secrets: NotRequired[str]  # present when the shown lines hold secret values shown as '*'",
         keywords: &[
             "references",
             "callers",
@@ -369,7 +369,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
             },
         ],
         return_type: "list[DependentHit]",
-        typed_dicts: "class DependentHit(TypedDict):\n    path: str\n    line: int\n    kind: str\n    name: str\n    text: str",
+        typed_dicts: "class DependentHit(TypedDict):\n    path: str\n    line: int\n    kind: str\n    name: str\n    text: str\n    masked_secrets: NotRequired[str]  # present when the shown lines hold secret values shown as '*'",
         keywords: &[
             "dependents",
             "imports",
@@ -563,7 +563,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
             },
         ],
         return_type: "list[TextHit] | list[TextCountHit]",
-        typed_dicts: "class TextHit(TypedDict):\n    path: str\n    line: int\n    preview: str\n    enclosing_symbol: str | None\n    context: NotRequired[str]\n\nclass TextCountHit(TypedDict):\n    path: str\n    count: int",
+        typed_dicts: "class TextHit(TypedDict):\n    path: str\n    line: int\n    preview: str\n    enclosing_symbol: str | None\n    context: NotRequired[str]\n    masked_secrets: NotRequired[str]  # present when the shown lines hold secret values shown as '*'\n\nclass TextCountHit(TypedDict):\n    path: str\n    count: int",
         keywords: &[
             "grep", "text", "search", "regex", "pattern", "ast", "literal", "code",
         ],

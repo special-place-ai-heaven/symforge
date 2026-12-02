@@ -841,6 +841,7 @@ async fn every_read_of_a_masked_value_names_it_ahead_of_the_rows() {
             text.contains(&format!("src/probe.py:2 {ak}")),
             "{tool} {params}: {text}"
         );
+        assert_warning_before_rows(&text, &value);
         assert_no_window(&text, &value);
     }
     let text = mcp_text(
@@ -855,7 +856,59 @@ async fn every_read_of_a_masked_value_names_it_ahead_of_the_rows() {
         .await;
     assert!(text.contains("src/user.py"), "{text}");
     assert!(text.contains(&format!("src/user.py:2 {ak}")), "{text}");
+    assert_warning_before_rows(&text, &import_value);
     assert_no_window(&text, &import_value);
+
+    let output = run(
+        root.path(),
+        "[find_references(name=\"check\", context=1), find_dependents(path=\"src/probe.py\"), search_text(query=\"check\", path_prefix=\"src/probe.py\", context=1), search_text(query=\"probe\", path_prefix=\"src/user.py\"), find_references(name=\"check\")]",
+    );
+    assert_no_window(&output.to_string(), &value);
+    assert_no_window(&output.to_string(), &import_value);
+    let row = |call: usize, path: &str, line: u64| {
+        output["value"][call]
+            .as_array()
+            .unwrap_or_else(|| panic!("call {call}: {output}"))
+            .iter()
+            .find(|row| row["path"] == path && row["line"] == line)
+            .unwrap_or_else(|| panic!("call {call} {path}:{line}: {output}"))
+            .clone()
+    };
+    let note = |row: &Value| {
+        row["masked_secrets"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let probe = format!("src/probe.py:2 {ak}");
+    let user = format!("src/user.py:2 {ak}");
+    assert!(
+        note(&row(0, "src/probe.py", 3)).contains(&probe),
+        "{output}"
+    );
+    assert!(note(&row(1, "src/user.py", 2)).contains(&user), "{output}");
+    assert!(
+        note(&row(2, "src/probe.py", 3)).contains(&probe),
+        "{output}"
+    );
+    assert!(note(&row(3, "src/user.py", 2)).contains(&user), "{output}");
+    assert!(
+        row(4, "src/probe.py", 3).get("masked_secrets").is_none(),
+        "{output}"
+    );
+}
+
+fn assert_warning_before_rows(text: &str, value: &str) {
+    let warning = text
+        .find("masked secret values")
+        .unwrap_or_else(|| panic!("no masked-values warning: {text}"));
+    let row = text
+        .find(&"*".repeat(value.len()))
+        .unwrap_or_else(|| panic!("no masked row: {text}"));
+    assert!(
+        warning < row,
+        "the warning must come before the rows: {text}"
+    );
 }
 
 fn pem(seed: u64) -> (String, String) {
