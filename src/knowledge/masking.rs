@@ -15,7 +15,9 @@ pub use super::mask_report::{
     MaskTier, line_span_note, mask_tier, masked_values_header, secrets_headline,
     with_masked_values_header, with_secrets_headline,
 };
-pub use super::mask_restore::{MaskedRunRefusal, masked_image_eq, restore_masked_runs};
+pub use super::mask_restore::{
+    MaskedRunRefusal, holds_mask_run, masked_image_eq, restore_masked_runs,
+};
 
 const PRIVATE_KEY_RULE_ID: &str = "secret.private-key-envelope";
 pub(super) const URI_CREDENTIALS_RULE_ID: &str = "secret.uri-credentials";

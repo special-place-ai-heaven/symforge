@@ -1048,3 +1048,139 @@ fn merged_mask_shape_counts_the_whole_masked_run() {
         masks[0].shape
     );
 }
+
+fn sibling_worktree(
+    seed: u64,
+) -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    String,
+    String,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = tmp.path().join("main");
+    let worktree = tmp.path().join("feature");
+    std::fs::create_dir_all(main.join("src")).unwrap();
+    std::fs::create_dir_all(worktree.join("src")).unwrap();
+    let value = synthetic(seed, 28);
+    let key = ["api", "_key"].concat();
+    let target = worktree.join("src/app.py");
+    std::fs::write(&target, format!("{key} = \"{value}\"\nx = 1\n")).unwrap();
+    (tmp, main, target, key, value)
+}
+
+fn write_rerouted(
+    main: &std::path::Path,
+    target: &std::path::Path,
+    text: &str,
+) -> std::io::Result<()> {
+    crate::edit_safety::atomic_write::atomic_write_file_expected(
+        main,
+        None,
+        target,
+        Some(std::path::Path::new("src/app.py")),
+        text.as_bytes(),
+        None,
+    )
+    .map(|_| ())
+}
+
+fn guarded_rerouted(
+    main: &std::path::Path,
+    target: &std::path::Path,
+    base: &str,
+    text: &str,
+) -> crate::edit_safety::atomic_write::GuardedWriteOutcome {
+    crate::edit_safety::atomic_write::guarded_atomic_write_file_expected(
+        main,
+        None,
+        target,
+        Some(std::path::Path::new("src/app.py")),
+        base.as_bytes(),
+        text.as_bytes(),
+        Some("guard"),
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn rerouted_write_keeps_the_real_value_on_disk() {
+    let (_tmp, main, target, key, value) = sibling_worktree(50);
+    let stars = "*".repeat(28);
+    write_rerouted(&main, &target, &format!("{key} = \"{stars}\"\nx = 2\n"))
+        .expect("a rerouted write that keeps the masked run is written");
+    let disk = std::fs::read_to_string(&target).unwrap();
+    assert!(!disk.contains("****"), "a masked run reached disk: {disk}");
+    assert_eq!(disk, format!("{key} = \"{value}\"\nx = 2\n"));
+}
+
+#[test]
+fn rerouted_guarded_write_accepts_the_masked_base_and_keeps_the_value() {
+    let (_tmp, main, target, key, value) = sibling_worktree(51);
+    let stars = "*".repeat(28);
+    let image = |x: u32| format!("{key} = \"{stars}\"\nx = {x}\n");
+    let outcome = guarded_rerouted(&main, &target, &image(1), &image(2));
+    assert!(
+        matches!(
+            outcome,
+            crate::edit_safety::atomic_write::GuardedWriteOutcome::Written(_)
+        ),
+        "the masked worktree image is the caller's real base"
+    );
+    let disk = std::fs::read_to_string(&target).unwrap();
+    assert!(!disk.contains("****"), "a masked run reached disk: {disk}");
+    assert_eq!(disk, format!("{key} = \"{value}\"\nx = 2\n"));
+}
+
+#[test]
+fn write_outside_the_root_without_its_relative_path_refuses_a_masked_run() {
+    let (_tmp, main, target, key, _value) = sibling_worktree(52);
+    let original = std::fs::read_to_string(&target).unwrap();
+    let stars = "*".repeat(28);
+    let error = crate::edit_safety::atomic_write::atomic_write_file(
+        &main,
+        None,
+        &target,
+        format!("{key} = \"{stars}\"\nx = 2\n").as_bytes(),
+    )
+    .expect_err("a run that cannot be restored never reaches disk");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+}
+
+#[test]
+fn deleting_one_of_two_identical_masked_lines_is_refused() {
+    let (first, second) = (synthetic(53, 20), synthetic(54, 20));
+    let text = format!("MODE=prod\nDB_PASSWORD={first}\nDB_PASSWORD={second}\n");
+    let (root, path) = env_fixture(&text);
+    let image = served(root.path(), &path);
+    let lines: Vec<&str> = image.lines().collect();
+    assert_eq!(lines[1], lines[2], "{image}");
+    let kept = format!("{}\n{}\n", lines[0], lines[2]);
+    let error = write(root.path(), &path, &kept)
+        .expect_err("the result cannot show which of the two values stays");
+    let message = error.to_string();
+    assert!(message.contains("deploy.env:2:"), "{message}");
+    assert!(message.contains("lines 2 and 3"), "{message}");
+    assert!(message.contains("Nothing was written"), "{message}");
+    assert_no_window(&message, &first);
+    assert_no_window(&message, &second);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+}
+
+#[test]
+fn deleting_a_masked_line_whose_twin_is_fenced_by_a_kept_line_keeps_the_twin() {
+    let (first, second) = (synthetic(55, 20), synthetic(56, 20));
+    let text = format!("DB_PASSWORD={first}\nMODE=prod\nDB_PASSWORD={second}\n");
+    let (root, path) = env_fixture(&text);
+    let image = served(root.path(), &path);
+    let lines: Vec<&str> = image.lines().collect();
+    write(root.path(), &path, &format!("{}\n{}\n", lines[1], lines[2]))
+        .expect("the kept line shows which value stays");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("MODE=prod\nDB_PASSWORD={second}\n")
+    );
+}

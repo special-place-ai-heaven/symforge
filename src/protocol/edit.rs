@@ -41,9 +41,11 @@ pub(crate) use crate::edit_safety::structural::{
 #[cfg(test)]
 pub(crate) use crate::edit_safety::atomic_write::install_write_interleave_hook;
 pub(crate) use crate::edit_safety::atomic_write::{
-    AtomicWriteReport, GuardedWriteOutcome, atomic_write_file, format_tee_snapshot_suffix,
-    guarded_atomic_write_file,
+    AtomicWriteReport, GuardedWriteOutcome, atomic_write_file_expected, format_tee_snapshot_suffix,
+    guarded_atomic_write_file_expected,
 };
+#[cfg(test)]
+pub(crate) use crate::edit_safety::atomic_write::{atomic_write_file, guarded_atomic_write_file};
 use crate::index_lifecycle::guidance::edit_body::append_response_suffix_to_first_summary;
 
 fn commit_protocol_batch_images(

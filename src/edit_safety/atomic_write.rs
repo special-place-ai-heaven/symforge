@@ -20,26 +20,72 @@ fn authority_refused(
     std::io::Error::other(format!("source mutation authority refused: {refusal:?}"))
 }
 
-fn relative_for_masks(repo_root: &Path, path: &Path) -> Option<String> {
+fn mask_scope(repo_root: &Path, path: &Path, relative: Option<&Path>) -> Option<(PathBuf, String)> {
+    let normalized = |relative: &Path| relative.to_string_lossy().replace('\\', "/");
+    let relative: Option<PathBuf> = relative.map(|relative| {
+        relative
+            .components()
+            .filter(|part| !matches!(part, std::path::Component::CurDir))
+            .collect()
+    });
+    if let Some(relative) =
+        relative.filter(|relative| relative.is_relative() && path.ends_with(relative))
+        && let Some(root) = path.ancestors().nth(relative.components().count())
+    {
+        return Some((root.to_path_buf(), normalized(&relative)));
+    }
     path.strip_prefix(repo_root)
         .ok()
-        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+        .map(|relative| (repo_root.to_path_buf(), normalized(relative)))
+}
+
+fn unrestorable<'a>(
+    content: &'a [u8],
+    message: String,
+) -> std::io::Result<std::borrow::Cow<'a, [u8]>> {
+    if crate::knowledge::masking::holds_mask_run(content) {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            message,
+        ))
+    } else {
+        Ok(std::borrow::Cow::Borrowed(content))
+    }
 }
 
 pub(crate) fn restore_masked_runs<'a>(
     repo_root: &Path,
     path: &Path,
+    relative: Option<&Path>,
     content: &'a [u8],
 ) -> std::io::Result<std::borrow::Cow<'a, [u8]>> {
     let borrowed = std::borrow::Cow::Borrowed(content);
-    let Some(relative) = relative_for_masks(repo_root, path) else {
-        return Ok(borrowed);
+    let Some((root, relative)) = mask_scope(repo_root, path, relative) else {
+        return unrestorable(
+            content,
+            format!(
+                "{}: the new text holds a run of '*' that may stand for a masked secret value, \
+                 and this file lies outside the project root, so the real value cannot be put \
+                 back. Nothing was written. Replace the run with the text you mean.",
+                path.display()
+            ),
+        );
     };
-    let Ok(current) = std::fs::read(path) else {
-        return Ok(borrowed);
+    let current = match crate::index_lifecycle::guidance::read_gate::read_regular_file(path) {
+        Ok(current) => current,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(borrowed),
+        Err(error) => {
+            return unrestorable(
+                content,
+                format!(
+                    "{relative}: the new text holds a run of '*' that may stand for a masked \
+                     secret value, and the file could not be read as a regular file ({error}) \
+                     to put the real value back. Nothing was written."
+                ),
+            );
+        }
     };
-    let masks =
-        crate::knowledge::masking::compute_restore_masks(Some(repo_root), &relative, &current);
+    let masks = crate::knowledge::masking::compute_restore_masks(Some(&root), &relative, &current);
     if masks.is_empty() {
         return Ok(borrowed);
     }
@@ -56,32 +102,35 @@ pub(crate) fn restore_masked_runs<'a>(
 pub(crate) fn base_matches_disk(
     repo_root: &Path,
     path: &Path,
+    relative: Option<&Path>,
     on_disk: &[u8],
     base: &[u8],
 ) -> bool {
     on_disk == base
-        || relative_for_masks(repo_root, path).is_some_and(|relative| {
-            crate::knowledge::masking::masked_image_eq(Some(repo_root), &relative, on_disk, base)
+        || mask_scope(repo_root, path, relative).is_some_and(|(root, relative)| {
+            crate::knowledge::masking::masked_image_eq(Some(&root), &relative, on_disk, base)
         })
 }
 
+#[cfg(test)]
 pub(crate) fn atomic_write_file(
     repo_root: &Path,
     project_state_dir: Option<&crate::domain::ProjectStateDir>,
     path: &Path,
     content: &[u8],
 ) -> std::io::Result<AtomicWriteReport> {
-    atomic_write_file_expected(repo_root, project_state_dir, path, content, None)
+    atomic_write_file_expected(repo_root, project_state_dir, path, None, content, None)
 }
 
 pub(crate) fn atomic_write_file_expected(
     repo_root: &Path,
     project_state_dir: Option<&crate::domain::ProjectStateDir>,
     path: &Path,
+    relative: Option<&Path>,
     content: &[u8],
     expected_publication: Option<crate::lifecycle_identity::PublicationIdentity>,
 ) -> std::io::Result<AtomicWriteReport> {
-    let content = &*restore_masked_runs(repo_root, path, content)?;
+    let content = &*restore_masked_runs(repo_root, path, relative, content)?;
     // The tee snapshot is a ProjectStateDir state write and stays permit-free
     // per the frozen writers-category assertion; only the repository-source
     // byte write below carries mutation authority.
@@ -272,6 +321,7 @@ pub(crate) fn lock_for_path(key: &Path) -> std::sync::Arc<std::sync::Mutex<()>> 
 /// multi-agent workflow — every writer funnels through the same in-process
 /// server — the clobber is closed on every surface (in-process facade, daemon,
 /// serve). The residual is the external-editor case only.
+#[cfg(test)]
 pub(crate) fn guarded_atomic_write_file(
     repo_root: &Path,
     project_state_dir: Option<&crate::domain::ProjectStateDir>,
@@ -284,6 +334,7 @@ pub(crate) fn guarded_atomic_write_file(
         repo_root,
         project_state_dir,
         path,
+        None,
         base,
         new_content,
         if_match,
@@ -291,10 +342,12 @@ pub(crate) fn guarded_atomic_write_file(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn guarded_atomic_write_file_expected(
     repo_root: &Path,
     project_state_dir: Option<&crate::domain::ProjectStateDir>,
     path: &Path,
+    relative: Option<&Path>,
     base: &[u8],
     new_content: &[u8],
     if_match: Option<&str>,
@@ -332,7 +385,7 @@ pub(crate) fn guarded_atomic_write_file_expected(
         // Re-read via the pinned (canonical) path so we compare the same file
         // we are about to write.
         let on_disk = std::fs::read(&pinned)?;
-        if !base_matches_disk(repo_root, path, &on_disk, base) {
+        if !base_matches_disk(repo_root, path, relative, &on_disk, base) {
             return Ok(GuardedWriteOutcome::Rejected);
         }
     }
@@ -341,6 +394,7 @@ pub(crate) fn guarded_atomic_write_file_expected(
         repo_root,
         project_state_dir,
         path,
+        relative,
         new_content,
         expected_publication,
     )

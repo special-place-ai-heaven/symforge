@@ -264,6 +264,7 @@ impl BatchIo for ProtocolBatchIo<'_> {
                 super::atomic_write::base_matches_disk(
                     self.repo_root,
                     &image.absolute,
+                    Some(image.relative.as_path()),
                     &bytes,
                     expected,
                 )
@@ -272,11 +273,13 @@ impl BatchIo for ProtocolBatchIo<'_> {
     }
 
     fn write(&mut self, image: &StagedImage, bytes: &[u8]) -> Result<Self::Report, String> {
-        super::atomic_write::atomic_write_file(
+        super::atomic_write::atomic_write_file_expected(
             self.repo_root,
             self.project_state_dir,
             &image.absolute,
+            Some(image.relative.as_path()),
             bytes,
+            None,
         )
         .map_err(|error| error.to_string())
     }
@@ -288,6 +291,7 @@ pub(crate) fn refuse_unrestorable_masked_runs(images: &[StagedImage]) -> Result<
         super::atomic_write::restore_masked_runs(
             &staged_root(image),
             &image.absolute,
+            Some(image.relative.as_path()),
             &image.replacement,
         )
         .map(|_| ())
@@ -351,21 +355,27 @@ impl BatchIo for EmbeddedBatchIo {
             .map_err(|_| "batch_source_image_unavailable".to_string())?;
         Ok(exact
             || expected.is_some_and(|expected| {
-                std::fs::read(&image.absolute).is_ok_and(|on_disk| {
-                    super::atomic_write::base_matches_disk(
-                        &staged_root(image),
-                        &image.absolute,
-                        &on_disk,
-                        expected,
-                    )
-                })
+                crate::index_lifecycle::guidance::read_gate::read_regular_file(&image.absolute)
+                    .is_ok_and(|on_disk| {
+                        super::atomic_write::base_matches_disk(
+                            &staged_root(image),
+                            &image.absolute,
+                            Some(image.relative.as_path()),
+                            &on_disk,
+                            expected,
+                        )
+                    })
             }))
     }
 
     fn write(&mut self, image: &StagedImage, bytes: &[u8]) -> Result<Self::Report, String> {
-        let bytes =
-            &*super::atomic_write::restore_masked_runs(&staged_root(image), &image.absolute, bytes)
-                .map_err(|error| error.to_string())?;
+        let bytes = &*super::atomic_write::restore_masked_runs(
+            &staged_root(image),
+            &image.absolute,
+            Some(image.relative.as_path()),
+            bytes,
+        )
+        .map_err(|error| error.to_string())?;
         let tee = self.tee.as_ref().map(|tee| {
             tee.snapshot(&image.absolute)
                 .unwrap_or_else(|err| super::tee::TeeSnapshot::Warning {

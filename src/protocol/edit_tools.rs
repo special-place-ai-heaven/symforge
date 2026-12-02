@@ -1220,13 +1220,15 @@ impl SymForgeServer {
         // byte-identical to the target or freshly re-read FROM the target, so
         // base and disk are the same file's bytes — line-ending differences
         // between worktree and index never enter this compare.
-        let write_report = match edit::guarded_atomic_write_file(
+        let write_report = match edit::guarded_atomic_write_file_expected(
             &repo_root,
             project_state.as_ref(),
             &resolved_path,
+            Some(std::path::Path::new(&params.0.path)),
             &file.content,
             &new_content,
             params.0.if_match.as_deref(),
+            None,
         ) {
             Ok(edit::GuardedWriteOutcome::Written(report)) => report,
             Ok(edit::GuardedWriteOutcome::Rejected) => {
@@ -1522,11 +1524,13 @@ impl SymForgeServer {
                 impact: None,
             });
         }
-        let write_report = match edit::atomic_write_file(
+        let write_report = match edit::atomic_write_file_expected(
             &repo_root,
             project_state.as_ref(),
             &resolved_path,
+            Some(std::path::Path::new(&params.0.path)),
             &new_content,
+            None,
         ) {
             Ok(report) => report,
             Err(e) => {
@@ -1759,11 +1763,13 @@ impl SymForgeServer {
             });
         }
         let deleted_bytes = (sym.byte_range.1 - sym.byte_range.0) as usize;
-        let write_report = match edit::atomic_write_file(
+        let write_report = match edit::atomic_write_file_expected(
             &repo_root,
             project_state.as_ref(),
             &resolved_path,
+            Some(std::path::Path::new(&params.0.path)),
             &new_content,
+            None,
         ) {
             Ok(report) => report,
             Err(e) => {
@@ -2034,11 +2040,13 @@ impl SymForgeServer {
             });
         }
         let old_sym_bytes = sym_end - sym_start;
-        let write_report = match edit::atomic_write_file(
+        let write_report = match edit::atomic_write_file_expected(
             &repo_root,
             project_state.as_ref(),
             &resolved_path,
+            Some(std::path::Path::new(&params.0.path)),
             &new_content,
+            None,
         ) {
             Ok(report) => report,
             Err(e) => {

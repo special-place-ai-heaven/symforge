@@ -15,6 +15,13 @@ pub struct MaskedRunRefusal {
     pub key_name: Option<String>,
     pub shape: String,
     pub copied: bool,
+    pub twin_line: Option<u32>,
+}
+
+pub fn holds_mask_run(bytes: &[u8]) -> bool {
+    bytes
+        .windows(LOOSE_RUN_MIN_BYTES)
+        .any(|window| window.iter().all(|byte| *byte == MASK_BYTE))
 }
 
 impl MaskedRunRefusal {
@@ -23,6 +30,19 @@ impl MaskedRunRefusal {
             .key_name
             .as_deref()
             .map_or(String::new(), |key| format!(" {key}"));
+        if let Some(twin) = self.twin_line {
+            return format!(
+                "{relative_path}:{}:{}: lines {} and {} show the same masked text{key} ({}) but \
+                 hold different values, and the new text keeps only one of them, so the value \
+                 to keep cannot be told apart. Change other text on the line you keep first, so \
+                 the two lines differ, then remove the other line. Nothing was written.",
+                self.new_line,
+                self.column,
+                self.mask_line.min(twin),
+                self.mask_line.max(twin),
+                self.shape
+            );
+        }
         let what = if self.copied {
             "copies the masked secret value"
         } else {
@@ -319,6 +339,55 @@ impl Restorer<'_> {
         }
     }
 
+    fn real_line(&self, index: usize) -> &[u8] {
+        &self.current[self.old_lines[index].clone()]
+    }
+
+    fn twin_refusal(
+        &self,
+        kept: &[(usize, usize)],
+        equal_olds: &[usize],
+        deleted: &[usize],
+    ) -> Option<MaskedRunRefusal> {
+        let open_on = |line: usize| {
+            self.segments
+                .iter()
+                .zip(&self.restored)
+                .any(|(segment, done)| segment.line == line && !done)
+        };
+        for &(old, new) in kept {
+            let Some(segment) = self
+                .segments
+                .iter()
+                .zip(&self.restored)
+                .find(|(segment, done)| segment.line == old && **done)
+                .map(|(segment, _)| segment)
+            else {
+                continue;
+            };
+            let twin = deleted.iter().copied().find(|gone| {
+                let (low, high) = (old.min(*gone), old.max(*gone));
+                open_on(*gone)
+                    && self.old_line(*gone) == self.old_line(old)
+                    && self.real_line(*gone) != self.real_line(old)
+                    && !equal_olds.iter().any(|line| low < *line && *line < high)
+            });
+            if let Some(twin) = twin {
+                let mask = &self.masks[segment.mask];
+                return Some(MaskedRunRefusal {
+                    new_line: u32::try_from(new + 1).unwrap_or(u32::MAX),
+                    column: u32::try_from(segment.cols.start + 1).unwrap_or(u32::MAX),
+                    mask_line: u32::try_from(old + 1).unwrap_or(mask.line),
+                    key_name: mask.key_name.clone(),
+                    shape: mask.shape.clone(),
+                    copied: false,
+                    twin_line: Some(u32::try_from(twin + 1).unwrap_or(u32::MAX)),
+                });
+            }
+        }
+        None
+    }
+
     fn open_segments(&self) -> Vec<&Segment> {
         self.segments
             .iter()
@@ -378,6 +447,7 @@ impl Restorer<'_> {
             key_name: mask.key_name.clone(),
             shape: mask.shape.clone(),
             copied,
+            twin_line: None,
         }
     }
 }
@@ -408,6 +478,7 @@ pub fn restore_masked_runs(
         filled: HashMap::new(),
     };
     let (mut deleted, mut inserted, mut pairs) = (Vec::new(), Vec::new(), Vec::new());
+    let mut equal = Vec::new();
     let mut hunk: (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
     let mut close = |hunk: &mut (Vec<usize>, Vec<usize>), pairs: &mut Vec<(usize, usize)>| {
         let shared = hunk.0.len().min(hunk.1.len());
@@ -420,6 +491,7 @@ pub fn restore_masked_runs(
             Op::Equal(old, new) => {
                 close(&mut hunk, &mut pairs);
                 restorer.restore_equal(old, new);
+                equal.push((old, new));
             }
             Op::Delete(old) => hunk.0.push(old),
             Op::Insert(new) => hunk.1.push(new),
@@ -430,6 +502,11 @@ pub fn restore_masked_runs(
         restorer.restore_paired(*old, *new);
     }
     restorer.restore_moved(&deleted, &inserted);
+    let equal_olds: Vec<usize> = equal.iter().map(|(old, _)| *old).collect();
+    let kept: Vec<(usize, usize)> = equal.iter().chain(&pairs).copied().collect();
+    if let Some(refusal) = restorer.twin_refusal(&kept, &equal_olds, &deleted) {
+        return Err(refusal);
+    }
     let mut literal: HashMap<usize, usize> = HashMap::new();
     for old in pairs
         .iter()

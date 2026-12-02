@@ -46,6 +46,12 @@ file is indexed with its real content and only the flagged values are hidden.
 `src/edit_safety/atomic_write.rs` reads the file on disk before every write and
 computes its masks with dismissals ignored and both the relative and absolute
 path rule (`compute_restore_masks`), a superset of every mask any lane served.
+Every edit lane passes the project-relative path it was asked to edit, and the
+mask root is the target path with that relative path removed, so a write
+rerouted into a sibling worktree restores from that worktree's file. When no
+root can be found, or the file cannot be read as a regular file (it is not
+followed through a link), a new text holding a run of 4 or more `*` is refused
+and nothing is written; a missing file has nothing to restore.
 `src/knowledge/mask_restore.rs` then ties each masked run to its own position:
 it compares the served image line by line with the new text (a longest common
 subsequence over lines, after the common head and tail):
@@ -58,6 +64,10 @@ subsequence over lines, after the common head and tail):
   order and length of `*` runs, so renaming the key, adding `export` or editing
   text after the value keeps the value;
 - a line moved whole keeps its values when exactly one deleted line matches it;
+- when two lines show the same masked text but hold different values and the
+  new text keeps one and deletes the other with no kept line between them, the
+  result cannot show which value stays, so the write is refused with both line
+  numbers; changing other text on the line to keep first makes them differ;
 - a run replaced by other text is written as given.
 
 The write is refused, with the path, the line, the column and an exact
