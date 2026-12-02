@@ -814,8 +814,10 @@ fn execute_script_inner(
                                     });
                                     match seen {
                                         Some(seen) => {
-                                            seen.completeness.omitted_rows +=
-                                                result.completeness.omitted_rows;
+                                            seen.completeness.omitted_rows = seen
+                                                .completeness
+                                                .omitted_rows
+                                                .max(result.completeness.omitted_rows);
                                             seen.more_calls += 1;
                                         }
                                         None => {

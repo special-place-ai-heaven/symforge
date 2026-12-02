@@ -432,7 +432,7 @@ fn search_files_serves_the_rows_its_limit_and_cap_note_name() {
 }
 
 #[test]
-fn repeated_cut_calls_fold_into_one_notice_that_sums_their_omitted_rows() {
+fn repeated_cut_calls_fold_into_one_notice_that_keeps_one_calls_omitted_rows() {
     let repo = repo_with(&[
         ("src/runner_a.rs", "pub fn a() {}\n".to_owned()),
         ("src/runner_b.rs", "pub fn b() {}\n".to_owned()),
@@ -454,7 +454,7 @@ for i in range(70):
         .iter()
         .map(|n| json!([n["call"], n["op"], n["omitted_rows"], n["more_calls"]]))
         .collect();
-    assert_eq!(rows, vec![json!([1, "search_files", 128, 63])], "{output}");
+    assert_eq!(rows, vec![json!([1, "search_files", 2, 63])], "{output}");
 }
 
 #[test]
