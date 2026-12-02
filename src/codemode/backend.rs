@@ -2848,15 +2848,18 @@ fn decode_dropping_unreadable<T: serde::de::DeserializeOwned>(
                 continue;
             }
             kwargs.remove(&name);
-            let reason = match err {
-                _ if !fits(py_type, &value) => format!("not {}", py_type_phrase(py_type)),
-                _ if integer_of(&value).is_some_and(|n| n < 0)
-                    && !takes::<T>(&base, &name, json!(-1)) =>
-                {
-                    "below its minimum of 0".to_owned()
+            let reason = if !fits(py_type, &value) {
+                format!("not {}", py_type_phrase(py_type))
+            } else if let Some(min) = integer_of(&value)
+                .filter(|n| *n < 0)
+                .and_then(|n| lowest_integer::<T>(&base, &name, n))
+            {
+                format!("below its minimum of {min}")
+            } else {
+                match err {
+                    StrictError::Decode(err) => redact_values(&err.to_string()),
+                    StrictError::Unknown(unknown) => redact_values(&unknown.to_string()),
                 }
-                StrictError::Decode(err) => redact_values(&err.to_string()),
-                StrictError::Unknown(unknown) => redact_values(&unknown.to_string()),
             };
             dropped.push((name, reason));
         }
@@ -2922,6 +2925,34 @@ fn integer_of(value: &Value) -> Option<i128> {
     }
 }
 
+fn lowest_integer<T: serde::de::DeserializeOwned>(
+    base: &Map<String, Value>,
+    name: &str,
+    number: i128,
+) -> Option<i64> {
+    let decodes =
+        |bound: i128| i64::try_from(bound).is_ok_and(|bound| takes::<T>(base, name, json!(bound)));
+    let (mut rejected, mut accepted) = (number.max(i128::from(i64::MIN)), 0i128);
+    if !decodes(accepted) {
+        return None;
+    }
+    if decodes(rejected) {
+        if rejected == number {
+            return None;
+        }
+        accepted = rejected;
+    }
+    while accepted - rejected > 1 {
+        let middle = rejected + (accepted - rejected) / 2;
+        if decodes(middle) {
+            accepted = middle;
+        } else {
+            rejected = middle;
+        }
+    }
+    i64::try_from(accepted).ok()
+}
+
 fn within_integer_type<T: serde::de::DeserializeOwned>(
     base: &Map<String, Value>,
     name: &str,
@@ -2933,10 +2964,17 @@ fn within_integer_type<T: serde::de::DeserializeOwned>(
     let max = if number < 0 {
         (negative_to_zero && !takes::<T>(base, name, json!(-1)) && decodes(0))
             .then_some(u64::MAX)?
-    } else if let Ok(requested) = u64::try_from(number) {
+    } else {
+        let requested = u64::try_from(number).unwrap_or(u64::MAX);
         let (mut accepted, mut rejected) = (0u64, requested);
-        if !decodes(accepted) || decodes(rejected) {
+        if !decodes(accepted) {
             return None;
+        }
+        if decodes(rejected) {
+            if i128::from(requested) == number {
+                return None;
+            }
+            accepted = rejected;
         }
         while rejected - accepted > 1 {
             let middle = accepted + (rejected - accepted) / 2;
@@ -2947,8 +2985,6 @@ fn within_integer_type<T: serde::de::DeserializeOwned>(
             }
         }
         accepted
-    } else {
-        decodes(u64::MAX).then_some(u64::MAX)?
     };
     Some(crate::index_lifecycle::guidance::argument_values::clamped(
         name, number, 0, max,
@@ -3002,7 +3038,7 @@ fn fits(py_type: &str, value: &Value) -> bool {
                 || value.is_u64()
                 || value
                     .as_str()
-                    .is_some_and(|s| s.trim().parse::<i64>().is_ok())
+                    .is_some_and(|s| s.trim().parse::<i128>().is_ok())
         }
         "bool" => value.is_boolean(),
         "list[str]" => value

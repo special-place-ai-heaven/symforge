@@ -1744,6 +1744,29 @@ fn a_negative_optional_integer_falls_back_to_its_default() {
     );
     let notes = noted(&backend, r#"what_changed(since="-99999999999999999999")"#);
     assert!(!format!("{notes:?}").contains("minimum of 0"), "{notes:?}");
+    assert!(
+        notes.contains(
+            &r#"call 1 what_changed: Ignored "since": below its minimum of -9223372036854775808; the default was used."#
+                .to_owned()
+        ),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn an_integer_above_u64_is_capped_not_dropped() {
+    let (_dir, backend) = friction_backend();
+    let notes = noted(
+        &backend,
+        r#"inspect_match(path="src/lib.rs", line=1, context=10**20)"#,
+    );
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 inspect_match: "context" = 100000000000000000000 is above its maximum of 4294967295; 4294967295 was used."#
+                .to_owned()
+        ]
+    );
 }
 
 #[test]
