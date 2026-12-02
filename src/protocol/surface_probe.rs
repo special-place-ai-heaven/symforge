@@ -307,6 +307,20 @@ pub fn enforce_compact_surface(tool_name: &str) -> Result<(), rmcp::ErrorData> {
     Ok(())
 }
 
+pub(crate) fn route_outside_code_mode(tool_name: &str) -> Option<&'static str> {
+    match tool_name {
+        "replace_symbol_body"
+        | "edit_within_symbol"
+        | "insert_symbol"
+        | "delete_symbol"
+        | "batch_edit"
+        | "batch_insert"
+        | "batch_rename" => Some("edit with symforge_edit"),
+        "health" | "health_compact" => Some("call status"),
+        _ => None,
+    }
+}
+
 fn code_surface_refusal(tool_name: &str) -> String {
     let route = if let Some(op) = crate::codemode::CodeReadOp::from_cli_name(tool_name) {
         let descriptor = op.descriptor();
@@ -326,19 +340,8 @@ fn code_surface_refusal(tool_name: &str) -> String {
                 |arg| format!("{}({arg}=...)", descriptor.name),
             );
         format!("call {call} inside code_execute")
-    } else if matches!(
-        tool_name,
-        "replace_symbol_body"
-            | "edit_within_symbol"
-            | "insert_symbol"
-            | "delete_symbol"
-            | "batch_edit"
-            | "batch_insert"
-            | "batch_rename"
-    ) {
-        "edit with symforge_edit".to_owned()
-    } else if matches!(tool_name, "health" | "health_compact") {
-        "call status".to_owned()
+    } else if let Some(route) = route_outside_code_mode(tool_name) {
+        route.to_owned()
     } else {
         "discover stubs with code_search and run queries in code_execute".to_owned()
     };

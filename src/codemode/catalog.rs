@@ -1129,7 +1129,7 @@ pub fn render_idioms() -> String {
 - **Direct read refusals**: `notices[].withheld` carries sanitized finding IDs, rules, line ranges, shapes, and available actions for scoped `secret_remediate` previews, even when the script discards the result. Identical metadata is reported once per execution. `symforge q` errors carry it in `error.withheld`. Source bytes remain withheld.\n\
 \n\
 ## Sandbox rules & resource caps\n\
-1. **Keyword arguments ONLY**: Every host function requires `fn(key=value)` — positional arguments raise `TypeError`.\n\
+1. **Keyword arguments**: Call `fn(key=value)`; positional arguments bind in signature order with a note, and more than the function takes raise `TypeError`.\n\
 2. **Final expression = JSON `value`**: The last top-level expression of the script becomes `\"value\"` in stdout JSON (`print(...)` goes to `\"stdout\"`).\n\
 3. **Pure-Rust Monty subset**: List/dict comprehensions, `for`/`if`/`while`, `def`, slicing, `json`, `re`, `math` work normally. Avoid `yield` generators, `del`, `open()`, `os.*`, network I/O, or third-party imports (zero-egress sandbox raises `PermissionError` / `ModuleNotFoundError`).\n\
 4. **Bounds**: 10s feed CPU/wall budget (30s ceiling), 64 MiB heap (256 MiB ceiling), 150 recursion depth, 64 host calls (later calls do not run, return [] or an error dict and add one note; past about 8x that many calls and lookups the script stops with suspension_limit), 32,000 inline chars (a larger output is cut where its bulk is, keeping whole rows where it can, with one note naming each cut; JSON output also writes a lossless spill file reported in `spill_path`).\n\

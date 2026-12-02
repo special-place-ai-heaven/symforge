@@ -86,6 +86,7 @@ struct CallNote {
 
 struct Trail {
     notes: Vec<CallNote>,
+    loose: Vec<String>,
     kept: Vec<(String, Value)>,
     kept_bytes: usize,
     skipped: Vec<CodeReadOp>,
@@ -99,6 +100,7 @@ impl Trail {
     fn new(ready_wait: Duration) -> Self {
         Self {
             notes: Vec::new(),
+            loose: Vec::new(),
             kept: Vec::new(),
             kept_bytes: 0,
             skipped: Vec::new(),
@@ -192,6 +194,7 @@ impl Trail {
         if self.notes.len() > MAX_NOTE_LINES {
             lines.push(format!("+{} more notes", self.notes.len() - MAX_NOTE_LINES));
         }
+        lines.extend(self.loose);
         if !self.skipped.is_empty() {
             lines.push(skipped_calls_note(limits.max_host_calls, &self.skipped));
         }
@@ -241,6 +244,50 @@ fn describe_wait(wait: Duration) -> String {
     } else {
         format!("{} ms", wait.as_millis())
     }
+}
+
+enum Callable {
+    Op(CodeReadOp),
+    Alias(CodeReadOp),
+    Outside(String),
+}
+
+fn callable(name: &str) -> Option<Callable> {
+    if let Some(op) = CodeReadOp::from_name(name) {
+        return Some(Callable::Op(op));
+    }
+    if let Some(op) = CodeReadOp::from_cli_name(name) {
+        return Some(Callable::Alias(op));
+    }
+    let known = crate::cli::init::SYMFORGE_TOOL_NAMES
+        .iter()
+        .any(|tool| tool.strip_prefix("mcp__symforge__") == Some(name));
+    known.then(|| {
+        Callable::Outside(
+            match crate::protocol::surface_probe::route_outside_code_mode(name) {
+                Some(route) => {
+                    format!("{name} is not a code-mode function; {route} outside code_execute.")
+                }
+                None => format!(
+                    "{name} is not a code-mode function; code_search lists the functions code_execute has."
+                ),
+            },
+        )
+    })
+}
+
+fn near_name_error(name: &str) -> Option<MontyException> {
+    let names: Vec<&'static str> = super::catalog::CODE_READ_OPS
+        .iter()
+        .map(|desc| desc.name)
+        .collect();
+    let near = crate::index_lifecycle::guidance::request_refusal::did_you_mean(name, &names)?;
+    Some(MontyException::new(
+        ExcType::NameError,
+        Some(format!(
+            "name '{name}' is not defined; the code function is {near}"
+        )),
+    ))
 }
 
 fn failure_value(op: CodeReadOp, kind: &str, message: &str) -> Value {
@@ -471,16 +518,23 @@ fn execute_script_inner(
                     continue;
                 }
 
-                let answer = if lookup.object_id().is_none() {
-                    if let Some(op) = CodeReadOp::from_name(&lookup.name) {
+                let unbound = lookup.object_id().is_none();
+                let answer = match unbound.then(|| callable(&lookup.name)).flatten() {
+                    Some(Callable::Op(op) | Callable::Alias(op)) => {
                         let doc =
                             format!("{}\n{}", op.signature_one_liner(), op.descriptor().summary);
-                        NameLookupResult::Value(MontyObject::function(op.as_str(), Some(doc)))
-                    } else {
-                        NameLookupResult::Undefined
+                        NameLookupResult::Value(MontyObject::function(
+                            lookup.name.clone(),
+                            Some(doc),
+                        ))
                     }
-                } else {
-                    NameLookupResult::Undefined
+                    Some(Callable::Outside(message)) => NameLookupResult::Value(
+                        MontyObject::function(lookup.name.clone(), Some(message)),
+                    ),
+                    None => match near_name_error(&lookup.name).filter(|_| unbound) {
+                        Some(exc) => NameLookupResult::Error(exc),
+                        None => NameLookupResult::Undefined,
+                    },
                 };
 
                 progress = match lookup.resume(
@@ -529,8 +583,38 @@ fn execute_script_inner(
                     }
                     continue;
                 }
-                let Some(op) = CodeReadOp::from_name(&call.function_name) else {
-                    let result = ExtFunctionResult::NotFound(call.function_name.clone());
+                let callee = callable(&call.function_name);
+                if let Some(Callable::Outside(message)) = &callee {
+                    if !trail.loose.contains(message) {
+                        trail.loose.push(message.clone());
+                    }
+                    let value = json!({"error": "not_available", "message": message});
+                    progress = match call.resume(
+                        value_result(&value),
+                        PrintWriter::CollectString(&mut stdout_buf, Some(max_print_bytes)),
+                    ) {
+                        Ok(next) => next,
+                        Err(err) => {
+                            return build_error_outcome(
+                                err,
+                                stdout_buf,
+                                host_calls,
+                                started.elapsed().as_millis() as u64,
+                                &limits,
+                                request.spill_dir.as_deref(),
+                                &notices[..],
+                            );
+                        }
+                    };
+                    continue;
+                }
+                let alias =
+                    matches!(callee, Some(Callable::Alias(_))).then(|| call.function_name.clone());
+                let Some(Callable::Op(op) | Callable::Alias(op)) = callee else {
+                    let result = match near_name_error(&call.function_name) {
+                        Some(exc) => ExtFunctionResult::Error(exc),
+                        None => ExtFunctionResult::NotFound(call.function_name.clone()),
+                    };
                     progress = match call.resume(
                         result,
                         PrintWriter::CollectString(&mut stdout_buf, Some(max_print_bytes)),
@@ -582,13 +666,31 @@ fn execute_script_inner(
                 }
 
                 let sig_hint = op.signature_one_liner();
-                let ext_result = match kwargs_to_json_object(op.as_str(), &call.args) {
+                let params: Vec<&'static str> =
+                    op.descriptor().params.iter().map(|p| p.name).collect();
+                let ext_result = match kwargs_to_json_object(op.as_str(), &params, &call.args) {
                     Err(arg_err) => {
                         ExtFunctionResult::Error(arg_err.into_monty_exception(Some(&sig_hint)))
                     }
-                    Ok(kwargs) => {
+                    Ok((kwargs, bound)) => {
                         host_calls += 1;
                         let call_no = host_calls;
+                        if let Some(alias) = &alias {
+                            trail.note(
+                                call_no,
+                                op,
+                                format!("{alias} is {} in code mode.", op.as_str()),
+                            );
+                        }
+                        if !bound.is_empty() {
+                            let names: Vec<String> =
+                                bound.iter().map(|name| format!("\"{name}\"")).collect();
+                            trail.note(
+                                call_no,
+                                op,
+                                format!("Bound positional arguments to {}.", names.join(", ")),
+                            );
+                        }
                         let already_listed: std::collections::BTreeSet<String> = notices
                             .iter()
                             .flat_map(|notice| &notice.completeness.withheld_listed)

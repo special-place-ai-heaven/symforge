@@ -11,11 +11,28 @@ pub const MAX_VALUE_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueError {
-    DepthExceeded { max_depth: usize },
-    SizeExceeded { max_bytes: usize, observed: usize },
-    PositionalArgsNotAllowed { function: String, count: usize },
-    NonStringKeyword { function: String },
-    UnsupportedInput { detail: String },
+    DepthExceeded {
+        max_depth: usize,
+    },
+    SizeExceeded {
+        max_bytes: usize,
+        observed: usize,
+    },
+    PositionalArgsNotAllowed {
+        function: String,
+        count: usize,
+        max: usize,
+    },
+    DuplicateArgument {
+        function: String,
+        name: &'static str,
+    },
+    NonStringKeyword {
+        function: String,
+    },
+    UnsupportedInput {
+        detail: String,
+    },
 }
 
 impl std::fmt::Display for ValueError {
@@ -31,10 +48,17 @@ impl std::fmt::Display for ValueError {
                 f,
                 "value payload size exceeded limit ({observed} bytes > {max_bytes} bytes)"
             ),
-            Self::PositionalArgsNotAllowed { function, count } => write!(
+            Self::PositionalArgsNotAllowed {
+                function,
+                count,
+                max,
+            } => write!(
                 f,
-                "{function}() accepts keyword arguments only ({count} positional argument(s) given)"
+                "{function}() takes at most {max} positional argument(s) ({count} positional argument(s) given); pass them as keywords"
             ),
+            Self::DuplicateArgument { function, name } => {
+                write!(f, "{function}() got multiple values for \"{name}\"")
+            }
             Self::NonStringKeyword { function } => {
                 write!(f, "{function}() keyword names must be strings")
             }
@@ -49,7 +73,9 @@ impl ValueError {
     #[must_use]
     pub fn into_monty_exception(self, signature_hint: Option<&str>) -> MontyException {
         match self {
-            Self::PositionalArgsNotAllowed { .. } | Self::NonStringKeyword { .. } => {
+            Self::PositionalArgsNotAllowed { .. }
+            | Self::DuplicateArgument { .. }
+            | Self::NonStringKeyword { .. } => {
                 let msg = match signature_hint {
                     Some(sig) => format!("{self}; signature: {sig}"),
                     None => self.to_string(),
@@ -66,16 +92,19 @@ impl ValueError {
     }
 }
 
-/// Converts keyword-only `CallArgs` into a JSON object for `CodeReadBackend`.
+/// Converts `CallArgs` into a JSON object for `CodeReadBackend`, binding positional
+/// arguments to `params` in order; returns the names bound by position.
 pub fn kwargs_to_json_object(
     function: &str,
+    params: &[&'static str],
     args: &CallArgs,
-) -> Result<Map<String, Value>, ValueError> {
+) -> Result<(Map<String, Value>, Vec<&'static str>), ValueError> {
     let pos_count = args.args().len();
-    if pos_count > 0 {
+    if pos_count > params.len() {
         return Err(ValueError::PositionalArgsNotAllowed {
             function: function.to_owned(),
             count: pos_count,
+            max: params.len(),
         });
     }
     let mut used_bytes = 0usize;
@@ -90,7 +119,19 @@ pub fn kwargs_to_json_object(
         let json_val = object_ref_to_json(v, 1, &mut used_bytes)?;
         map.insert(key.to_owned(), json_val);
     }
-    Ok(map)
+    let mut bound = Vec::with_capacity(pos_count);
+    for (name, value) in params.iter().zip(args.args()) {
+        if map.contains_key(*name) {
+            return Err(ValueError::DuplicateArgument {
+                function: function.to_owned(),
+                name,
+            });
+        }
+        let json_val = object_ref_to_json(value, 1, &mut used_bytes)?;
+        map.insert((*name).to_owned(), json_val);
+        bound.push(*name);
+    }
+    Ok((map, bound))
 }
 
 /// Converts a sandbox `MontyObject` result into a JSON `Value` with bounded depth and size.

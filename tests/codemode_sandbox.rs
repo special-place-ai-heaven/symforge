@@ -128,7 +128,8 @@ fn rendered_idioms_example_runs_in_monty() {
 #[test]
 fn positional_arguments_raise_type_error_with_signature_hint() {
     let runner = CodeModeRunner::default();
-    let out = runner.execute(r#"search_symbols("foo")"#, &mock_backend);
+    let many = vec!["\"x\""; 40].join(", ");
+    let out = runner.execute(&format!("search_symbols({many})"), &mock_backend);
     assert_eq!(out.status, ExecuteStatus::Error);
     assert_eq!(
         out.calls, 0,
@@ -138,11 +139,71 @@ fn positional_arguments_raise_type_error_with_signature_hint() {
     assert_eq!(err.kind, "type_error");
     assert_eq!(err.exception_type, "TypeError");
     assert!(
-        err.message.contains("keyword arguments only")
-            && err.message.contains("def search_symbols(*,"),
+        err.message.contains("40 positional") && err.message.contains("def search_symbols(*,"),
         "got message: {}",
         err.message
     );
+}
+
+#[test]
+fn positional_arguments_that_fit_bind_in_signature_order_with_a_note() {
+    let (_dir, backend) = friction_backend();
+    let (value, notes) = served(&backend, r#"search_text("sample_target")"#);
+    assert!(!value.as_array().expect("rows").is_empty(), "{value}");
+    assert_eq!(
+        notes,
+        vec![r#"call 1 search_text: Bound positional arguments to "query"."#.to_owned()]
+    );
+    let out = CodeModeRunner::default()
+        .execute(r#"search_text("sample_target", query="other")"#, &backend);
+    let err = out.error.expect("error payload");
+    assert_eq!(err.exception_type, "TypeError");
+    assert!(err.message.contains("\"query\""), "{}", err.message);
+}
+
+#[test]
+fn a_tool_that_is_not_a_code_function_answers_with_a_value_and_names_the_route() {
+    let (_dir, backend) = friction_backend();
+    let out = CodeModeRunner::default().execute(
+        r#"
+a = search_text(query="sample_target")
+h = health()
+c = get_file_context(path="src/lib.rs")
+[len(a) > 0, h["error"], "outline" in str(c) or len(str(c)) > 0]
+"#,
+        &backend,
+    );
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+    assert_eq!(
+        out.value,
+        Some(json!([true, "not_available", true])),
+        "{out:?}"
+    );
+    assert_eq!(
+        out.notes,
+        vec![
+            "call 2 file_context: get_file_context is file_context in code mode.".to_owned(),
+            "health is not a code-mode function; call status outside code_execute.".to_owned(),
+        ],
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_misspelt_function_names_the_nearest_code_function_and_keeps_earlier_results() {
+    let (_dir, backend) = friction_backend();
+    let out = CodeModeRunner::default().execute(
+        r#"
+a = search_text(query="sample_target")
+serch_text(query="x")
+"#,
+        &backend,
+    );
+    assert_eq!(out.status, ExecuteStatus::Error, "{out:?}");
+    let err = out.error.as_ref().expect("error payload");
+    assert_eq!(err.exception_type, "NameError");
+    assert!(err.message.contains("search_text"), "{}", err.message);
+    assert!(out.partial.is_some(), "{out:?}");
 }
 
 #[test]
