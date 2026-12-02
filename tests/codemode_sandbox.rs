@@ -596,7 +596,7 @@ c = search_symbols(query='y')
     assert_eq!(
         out.notes,
         vec![
-            "call 1 search_symbols (+2 more calls): index still loading after this script waited 50 ms in total; run the script again shortly (status shows progress)."
+            "call 1 search_symbols (+2 more calls, also symbol_context): index still loading after this script waited 50 ms in total; run the script again shortly (status shows progress)."
                 .to_owned()
         ]
     );
@@ -1655,6 +1655,23 @@ fn an_integer_out_of_its_field_range_is_noted_with_the_range_reason_not_its_type
     assert!(
         !format!("{:?}", out.notes).contains("expected u"),
         "{out:?}"
+    );
+}
+
+#[test]
+fn a_note_folded_across_functions_names_each_function() {
+    let (_dir, backend) = friction_backend();
+    let (_value, notes) = served(
+        &backend,
+        r#"[search_text("sample_target"), search_symbols("sample_target"), search_text("sample")]"#,
+    );
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 search_text (+2 more calls, also search_symbols): Bound positional arguments to "query"."#
+                .to_owned(),
+        ],
+        "{notes:?}"
     );
 }
 

@@ -83,6 +83,7 @@ struct CallNote {
     call: usize,
     op: CodeReadOp,
     more: usize,
+    others: Vec<CodeReadOp>,
     text: String,
 }
 
@@ -129,11 +130,15 @@ impl Trail {
     fn note(&mut self, call: usize, op: CodeReadOp, text: String) {
         if let Some(seen) = self.notes.iter_mut().find(|note| note.text == text) {
             seen.more += 1;
+            if seen.op != op && !seen.others.contains(&op) {
+                seen.others.push(op);
+            }
         } else {
             self.notes.push(CallNote {
                 call,
                 op,
                 more: 0,
+                others: Vec::new(),
                 text,
             });
         }
@@ -192,10 +197,18 @@ impl Trail {
             .iter()
             .take(MAX_NOTE_LINES)
             .map(|note| {
-                let more = match note.more {
-                    0 => String::new(),
-                    1 => " (+1 more call)".to_owned(),
-                    n => format!(" (+{n} more calls)"),
+                let also = note
+                    .others
+                    .iter()
+                    .map(|op| op.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let more = match (note.more, also.is_empty()) {
+                    (0, _) => String::new(),
+                    (1, true) => " (+1 more call)".to_owned(),
+                    (1, false) => format!(" (+1 more call, also {also})"),
+                    (n, true) => format!(" (+{n} more calls)"),
+                    (n, false) => format!(" (+{n} more calls, also {also})"),
                 };
                 format!(
                     "call {} {}{more}: {}",
