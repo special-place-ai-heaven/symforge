@@ -576,6 +576,9 @@ fn execute_value_on_generation(
                         }
                         let mut locations = definitions;
                         locations.dedup();
+                        locations.sort_by_cached_key(|(path, _)| {
+                            direct_read_refusal(&generation.live, path).is_some()
+                        });
                         locations
                             .into_iter()
                             .take(SHOWN_DEFINITIONS)
@@ -3143,6 +3146,38 @@ mod refusal_predicate_tests {
             .as_ref()
             .map(|pair| Arc::clone(&pair.0));
         assert!(pinned.is_some_and(|pinned| Arc::ptr_eq(&pinned, &ready)));
+    }
+
+    #[test]
+    fn get_symbol_without_path_fills_its_slots_with_readable_definitions_first() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("held.rs"), "pub fn cb() {}\n").unwrap();
+        std::fs::create_dir_all(repo.path().join("p")).unwrap();
+        for name in ["b", "c", "d", "e", "f"] {
+            std::fs::write(repo.path().join(format!("p/{name}.rs")), "pub fn cb() {}\n").unwrap();
+        }
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        shared.write().snapshot_verify_state = SnapshotVerifyState::Completed(
+            SnapshotVerifyReport::from_mismatched_paths(vec!["held.rs".to_string()])
+                .with_unverified(std::collections::BTreeMap::from([(
+                    "held.rs".to_string(),
+                    "it could not be read".to_string(),
+                )])),
+        );
+        let rows = run_named_op(&shared, "get_symbol", json!({"name": "cb"}));
+        let paths: Vec<&str> = rows
+            .value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            paths,
+            ["p/b.rs", "p/c.rs", "p/d.rs", "p/e.rs", "p/f.rs"],
+            "{}",
+            rows.value
+        );
     }
 
     fn every_refusal_reason_index(root: &Path) -> crate::live_index::SharedIndex {
