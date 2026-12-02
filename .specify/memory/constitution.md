@@ -123,7 +123,7 @@ optional diligence.
 - Documentation read by tests is code: before restructuring any doc, grep
   `tests/` for phrases it pins.
 - Evidence lives under `docs/reviews/`; durable decisions and lessons go to
-  agentmemory with the `[symforge]` content prefix.
+  EverOS (`project=SYMFORGE`, content prefix `[SYMFORGE][<AGENT>][<ID>][<TYPE>][<STATUS>]`).
 
 ## Governance
 
