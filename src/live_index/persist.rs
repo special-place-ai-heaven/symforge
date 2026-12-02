@@ -365,17 +365,27 @@ impl SnapshotResetReport {
 // ── Public API ─────────────────────────────────────────────────────────────────
 
 fn masked_artifact_input(mut input: SnapshotBuildInput) -> SnapshotBuildInput {
-    let mut masked_any = false;
-    for file in input.files.values_mut() {
+    let mut masked_hashes = HashMap::new();
+    for (path, file) in &mut input.files {
         if file.secrets.is_some() {
             let mut masked = file.as_ref().clone();
             masked.secrets = None;
             masked.content_hash = crate::hash::digest_hex(&masked.content);
+            masked_hashes.insert(path.as_str(), masked.content_hash.clone());
             *file = Arc::new(masked);
-            masked_any = true;
         }
     }
-    if masked_any {
+    if !masked_hashes.is_empty() {
+        for entry in &mut input.manifest_entries {
+            if let Some(hash) = entry
+                .path
+                .normalized_utf8
+                .as_deref()
+                .and_then(|path| masked_hashes.get(path))
+            {
+                entry.content_hash = Some(hash.clone());
+            }
+        }
         input.trigrams =
             super::trigram::TrigramIndex::build_from_files(&input.files).to_persisted();
     }
@@ -10267,6 +10277,38 @@ mod tests {
                 "the team artifact trigram set holds a trigram of the value"
             );
         }
+    }
+
+    #[test]
+    fn team_artifact_omits_original_digest_of_a_masked_file() {
+        let tmp = TempDir::new().unwrap();
+        let (_, payload) = masked_note_fixture(tmp.path(), "hash");
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let index = shared.read();
+        let live = index.get_file("app.py").unwrap();
+        assert!(!live.masks().is_empty());
+        let raw =
+            decompress_artifact_bytes(&compress_snapshot(&index, tmp.path()).unwrap()).unwrap();
+        let digest = crate::hash::digest(payload.as_bytes());
+        let hex_digest = crate::hash::digest_hex(payload.as_bytes());
+        assert!(
+            !raw.windows(digest.len()).any(|window| window == digest)
+                && !raw
+                    .windows(hex_digest.len())
+                    .any(|window| window == hex_digest.as_bytes()),
+            "team artifact contains the original digest of a masked file"
+        );
+        let snapshot = decode_snapshot(&raw).unwrap();
+        let catalog = snapshot
+            .manifest
+            .entries
+            .iter()
+            .find(|entry| entry.path.normalized_utf8.as_deref() == Some("app.py"))
+            .unwrap();
+        assert_eq!(
+            catalog.content_hash.as_deref(),
+            Some(crate::hash::digest_hex(&live.content).as_str())
+        );
     }
 
     #[test]
