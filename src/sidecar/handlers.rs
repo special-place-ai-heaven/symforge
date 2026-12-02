@@ -410,34 +410,11 @@ fn published_sidecar_index_is_queryable(
 /// degraded-but-queryable index, naming the reasons the gate observed.
 pub(crate) fn sidecar_staleness_marker(
     freshness: &crate::domain::FreshnessStatus,
+    entries: &[crate::domain::CatalogEntry],
 ) -> Option<String> {
-    let crate::domain::FreshnessStatus::Degraded { reason_codes, .. } = freshness else {
-        return None;
-    };
-    // Word each cause by what it means; only an observation failure has
-    // files for health to name.
-    let causes: Vec<&str> = reason_codes
-        .iter()
-        .map(|reason| match reason {
-            crate::domain::FreshnessReason::ObservationFailed => {
-                "some files could not be read or changed while being read (health names unreadable files)"
-            }
-            crate::domain::FreshnessReason::ReconciliationPending => {
-                "a reconcile sweep has not yet covered the whole tree"
-            }
-            crate::domain::FreshnessReason::WatcherUnavailable => "the file watcher is unavailable",
-            crate::domain::FreshnessReason::SnapshotVerificationFailed => {
-                "snapshot verification failed"
-            }
-            crate::domain::FreshnessReason::DerivedPublicationPending => {
-                "derived data publication is pending"
-            }
-            crate::domain::FreshnessReason::CatalogEntryCapacityExceeded
-            | crate::domain::FreshnessReason::CatalogMetadataCapacityExceeded => {
-                "the catalog capacity was exceeded"
-            }
-        })
-        .collect();
+    use crate::index_lifecycle::guidance::health;
+    let pointer = format!("{} names them", health::FULL_SURFACE_HEALTH_TOOL);
+    let causes = health::stale_reason_parts(freshness, entries, Some(&pointer))?;
     Some(format!(
         "[symforge: index may be stale — {}]",
         causes.join("; ")
@@ -774,12 +751,15 @@ fn with_staleness_marker(
     published: &crate::live_index::PublishedGeneration,
     result: Result<String, StatusCode>,
 ) -> Result<String, StatusCode> {
-    result.map(
-        |text| match sidecar_staleness_marker(published.freshness.as_ref()) {
+    result.map(|text| {
+        match sidecar_staleness_marker(
+            published.freshness.as_ref(),
+            &published.live.manifest_entries,
+        ) {
             Some(marker) if !text.is_empty() => format!("{marker}\n{text}"),
             _ => text,
-        },
-    )
+        }
+    })
 }
 
 fn finish_impact_response_at_fence(
@@ -2449,12 +2429,33 @@ mod tests {
         .await
         .expect("Ready index with one unreadable file must answer 200");
         assert!(
-            text.starts_with("[symforge: index may be stale"),
+            text.starts_with(
+                "[symforge: index may be stale \u{2014} 1 file could not be read (the `health` \
+                 tool on the full surface names them)"
+            ),
             "got:\n{text}"
         );
         assert!(
             text.contains("the SymForge file outline for main.rs,"),
             "got:\n{text}"
+        );
+    }
+
+    #[test]
+    fn staleness_marker_names_each_reason_once() {
+        let marker = sidecar_staleness_marker(
+            &crate::domain::FreshnessStatus::Degraded {
+                last_valid_content_generation: 0,
+                reason_codes: vec![
+                    crate::domain::FreshnessReason::CatalogEntryCapacityExceeded,
+                    crate::domain::FreshnessReason::CatalogMetadataCapacityExceeded,
+                ],
+            },
+            &[],
+        );
+        assert_eq!(
+            marker.as_deref(),
+            Some("[symforge: index may be stale \u{2014} the catalog capacity was exceeded]")
         );
     }
 
@@ -2500,7 +2501,14 @@ mod tests {
             text.starts_with("[symforge: index may be stale"),
             "hook text must lead with the staleness marker; got:\n{text}"
         );
-        assert!(text.contains("could not be read"), "got:\n{text}");
+        assert!(
+            text.starts_with(
+                "[symforge: index may be stale \u{2014} some files could not be read or changed \
+                 while being read; a reconcile sweep has not yet covered the whole tree]\n"
+            ),
+            "got:\n{text}"
+        );
+        assert!(!text.contains("health"), "got:\n{text}");
         assert!(
             text.contains("the SymForge file outline for src/foo.rs,"),
             "enrichment body must follow; got:\n{text}"
@@ -3487,7 +3495,7 @@ mod tests {
             .await
             .unwrap();
         assert!(result.contains("src/main.rs"), "should contain the file");
-        assert!(result.contains("line 5"), "should show line number");
+        assert!(result.contains("line 6"), "should show line number");
         assert!(
             result.contains("whole-file read") || result.contains("windowed read"),
             "should have footer: {result}"
@@ -3501,7 +3509,7 @@ mod tests {
             "got: {result}"
         );
         assert!(
-            result.contains("Evidence: symbol token `process` anchored at src/main.rs:5"),
+            result.contains("Evidence: symbol token `process` anchored at src/main.rs:6"),
             "got: {result}"
         );
     }
@@ -3515,6 +3523,7 @@ mod tests {
             "src/a.rs",
             vec![],
             vec![
+                make_reference("target", ReferenceKind::Call, 1),
                 make_reference("target", ReferenceKind::Call, 1),
                 make_reference("target", ReferenceKind::Call, 2),
                 make_reference("target", ReferenceKind::Call, 3),
@@ -3544,7 +3553,7 @@ mod tests {
             .unwrap();
         assert!(
             result.contains(
-                "Evidence: symbol token `target` anchored at src/a.rs:1, src/a.rs:2, src/a.rs:3 (+3 more files)"
+                "Evidence: symbol token `target` anchored at src/a.rs:2, src/a.rs:3, src/a.rs:4 (+3 more files)"
             ),
             "evidence must flag caller files the anchor cap left unnamed; got: {result}"
         );
@@ -3555,6 +3564,102 @@ mod tests {
                 "body must list {file}; got: {result}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_symbol_context_anchors_lead_with_definition_and_skip_repeated_lines() {
+        let project = tempfile::tempdir().unwrap();
+        let mut settings: Vec<String> = (1..=12).map(|n| format!("# note {n}")).collect();
+        settings.push("API_LIMIT = 5".to_string());
+        settings.extend((14..=39).map(|n| format!("# note {n}")));
+        settings.extend(
+            [
+                "class Limiter:",
+                "    def cap(self):",
+                "        return max(API_LIMIT, 1)",
+                "",
+                "def build():",
+                "    return make(Limiter)",
+            ]
+            .map(str::to_string),
+        );
+        std::fs::create_dir_all(project.path().join("web")).unwrap();
+        std::fs::create_dir_all(project.path().join("tests")).unwrap();
+        std::fs::write(
+            project.path().join("web/settings.py"),
+            settings.join("\n") + "\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.path().join("tests/test_settings.py"),
+            "from web.settings import API_LIMIT, Limiter\n\n\ndef test_limit():\n    assert pick(API_LIMIT, API_LIMIT) == same(Limiter, Limiter)\ndef test_again():\n    assert pick(API_LIMIT)\n",
+        )
+        .unwrap();
+        let state = SidecarState {
+            index: crate::live_index::index_lifecycle::activation::ProjectRuntimeHandle::bind(
+                LiveIndex::load(project.path()).unwrap(),
+            ),
+            token_stats: TokenStats::new(),
+            repo_root: None,
+            symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+        };
+
+        for (name, anchors) in [
+            (
+                "API_LIMIT",
+                "web/settings.py:42, tests/test_settings.py:1, tests/test_settings.py:5",
+            ),
+            (
+                "Limiter",
+                "web/settings.py:40 (definition), web/settings.py:45, tests/test_settings.py:1",
+            ),
+        ] {
+            let params = SymbolContextParams {
+                name: name.to_string(),
+                file: None,
+                path: None,
+                symbol_kind: None,
+                symbol_line: None,
+            };
+            let result = symbol_context_handler(State(state.clone()), Query(params))
+                .await
+                .unwrap();
+            assert!(
+                result.contains(&format!(
+                    "Evidence: symbol token `{name}` anchored at {anchors}\n"
+                )),
+                "anchors must be 1-based, unique per line, and lead with a known definition; got: {result}"
+            );
+        }
+
+        let unreferenced = symbol_context_handler(
+            State(state.clone()),
+            Query(SymbolContextParams {
+                name: "build".to_string(),
+                file: None,
+                path: None,
+                symbol_kind: None,
+                symbol_line: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            unreferenced.contains(
+                "Evidence: symbol token `build` defined at web/settings.py:44 with no indexed reference anchors\n"
+            ),
+            "a defined but unreferenced symbol names its definition and no anchors; got: {unreferenced}"
+        );
+        assert!(
+            unreferenced.contains(
+                "No references found in the index (only dynamic/external usage, if any).\n"
+            ),
+            "a symbol the index shows defined must not be called possibly not a symbol; got: {unreferenced}"
+        );
+        assert!(
+            !unreferenced.contains("not a symbol"),
+            "got: {unreferenced}"
+        );
     }
 
     #[tokio::test]
@@ -3584,14 +3689,16 @@ mod tests {
         let result = symbol_context_handler(State(state), Query(params))
             .await
             .unwrap();
-        // Should show at most 10 matches (either via our cap-at-10 note, or via budget truncation).
-        // Count the number of "line 1" occurrences to verify we don't show more than 10.
-        let match_count = result.matches("line 1").count();
+        let match_count = result.matches("line 2").count();
         assert!(
-            match_count <= 10,
-            "should show at most 10 matches, got {}: {}",
+            (1..=10).contains(&match_count),
+            "should show between 1 and 10 one-based rows, got {}: {}",
             match_count,
             result
+        );
+        assert!(
+            result.contains(".rs:2 (+7 more files)\n"),
+            "the cap keeps exactly 10 reference files; got: {result}"
         );
         // Should indicate there are more matches (via "showing" or "truncated").
         assert!(

@@ -1180,7 +1180,7 @@ pub(crate) fn capture_trace_symbol_view(
 
 /// Whether any indexed file defines the selected symbol (name, plus kind and
 /// line when given), by the same selector every exact lane resolves with.
-// ponytail: linear scan over files, only on the empty-answer path; a name index if it grows hot.
+// ponytail: linear scan over every file's symbols, as unique_definition_line also runs on every repo-wide call; a per-publication name index if hook latency shows it.
 pub(crate) fn symbol_defined_anywhere(
     index: &crate::live_index::LiveIndex,
     name: &str,
@@ -1194,6 +1194,79 @@ pub(crate) fn symbol_defined_anywhere(
             SymbolSelectorMatch::NotFound
         )
     })
+}
+
+fn unique_definition_line<'a>(
+    index: &'a crate::live_index::LiveIndex,
+    name: &str,
+    symbol_kind: Option<&str>,
+    symbol_line: Option<u32>,
+) -> Option<(&'a str, u32)> {
+    let mut definitions = index.all_files().flat_map(|(path, file)| {
+        file.symbols
+            .iter()
+            .filter(move |symbol| {
+                symbol.name == name
+                    && symbol_kind.is_none_or(|kind| {
+                        crate::live_index::search::symbol_kind_filter_matches(kind, &symbol.kind)
+                    })
+                    && symbol_line.is_none_or(|line| symbol.line_range.0 + 1 == line)
+            })
+            .map(move |symbol| (path.as_str(), symbol.line_range.0 + 1))
+    });
+    let first = definitions.next()?;
+    definitions.next().is_none().then_some(first)
+}
+
+const MAX_EVIDENCE_ANCHORS: usize = 3;
+
+type ReferenceRows = std::collections::HashMap<String, Vec<(u32, String, Option<String>)>>;
+
+fn reference_evidence_anchors(
+    index: &crate::live_index::LiveIndex,
+    files: &[String],
+    map: &ReferenceRows,
+    definition: Option<(&str, u32)>,
+) -> (Vec<String>, usize) {
+    let mut anchors: Vec<String> = Vec::new();
+    let mut anchored_lines: std::collections::HashSet<(&str, u32)> =
+        std::collections::HashSet::new();
+    if let Some((path, line)) = definition {
+        anchors.push(format!("{path}:{line} (definition)"));
+        anchored_lines.insert((path, line));
+    }
+    let mut ordered: Vec<&String> = files.iter().collect();
+    ordered.sort_by_cached_key(|file| {
+        (
+            definition.is_none_or(|(path, _)| path != file.as_str()),
+            index.file_path_is_test(file),
+        )
+    });
+    let mut anchored_files = 0usize;
+    for file in ordered {
+        if anchors.len() >= MAX_EVIDENCE_ANCHORS {
+            break;
+        }
+        let mut lines: Vec<u32> = map[file].iter().map(|(line, _, _)| *line).collect();
+        lines.sort_unstable();
+        let mut covered = false;
+        for line in lines {
+            if anchored_lines.contains(&(file.as_str(), line)) {
+                covered = true;
+                continue;
+            }
+            if anchors.len() >= MAX_EVIDENCE_ANCHORS {
+                break;
+            }
+            anchors.push(format!("{file}:{line}"));
+            anchored_lines.insert((file.as_str(), line));
+            covered = true;
+        }
+        if covered {
+            anchored_files += 1;
+        }
+    }
+    (anchors, anchored_files)
 }
 
 pub(crate) struct SymbolContextSelector<'a> {
@@ -1258,7 +1331,7 @@ pub(crate) fn symbol_context_references(
         });
 
         map.entry(file_path.to_string()).or_default().push((
-            reference.line_range.0,
+            reference.line_range.0 + 1,
             format!("{}", reference.kind),
             enclosing,
         ));
@@ -1314,30 +1387,13 @@ pub(crate) fn symbol_context_references(
     let mut files: Vec<String> = map.keys().cloned().collect();
     files.sort();
 
-    let mut evidence_anchors: Vec<String> = Vec::new();
-    // Files that contributed at least one anchor. The 3-anchor cap can exhaust
-    // on the first file(s); the evidence line must then say how many reference
-    // files it left unnamed instead of silently undercounting usage sites.
-    let mut anchored_files = 0usize;
-    for file in &files {
-        // safe: `files` is built from `map.keys()` immediately above; lookup cannot miss.
-        let refs = map.get(file).unwrap();
-        let mut sorted_refs = refs.clone();
-        sorted_refs.sort_by_key(|(line, _, _)| *line);
-        let before = evidence_anchors.len();
-        for (line, _, _) in &sorted_refs {
-            if evidence_anchors.len() >= 3 {
-                break;
-            }
-            evidence_anchors.push(format!("{file}:{line}"));
-        }
-        if evidence_anchors.len() > before {
-            anchored_files += 1;
-        }
-        if evidence_anchors.len() >= 3 {
-            break;
-        }
-    }
+    let definition = if params.path.is_none() && params.file.is_none() {
+        unique_definition_line(guard, params.name, params.symbol_kind, params.symbol_line)
+    } else {
+        None
+    };
+    let (evidence_anchors, anchored_files) =
+        reference_evidence_anchors(guard, &files, &map, definition);
 
     let mut body_lines: Vec<String> = Vec::new();
 
@@ -1360,8 +1416,12 @@ pub(crate) fn symbol_context_references(
         // Dogfood #8 (2026-07-06): hooks feed this into prompt context on
         // every Grep, so a zero-hit report must cost one line.
         body_lines.push(
-            "No references found in the index (not a symbol, or only dynamic/external usage)."
-                .to_string(),
+            if definition.is_some() {
+                "No references found in the index (only dynamic/external usage, if any)."
+            } else {
+                "No references found in the index (not a symbol, or only dynamic/external usage)."
+            }
+            .to_string(),
         );
     }
 
@@ -1406,11 +1466,17 @@ pub(crate) fn symbol_context_references(
         }
     } else if let Some(file) = params.file {
         format!("file filter `{file}` for symbol `{}`", params.name)
-    } else if evidence_anchors.is_empty() {
-        format!(
-            "symbol token `{}` with no indexed reference anchors",
-            params.name
-        )
+    } else if files.is_empty() {
+        match definition {
+            Some((path, line)) => format!(
+                "symbol token `{}` defined at {path}:{line} with no indexed reference anchors",
+                params.name
+            ),
+            None => format!(
+                "symbol token `{}` with no indexed reference anchors",
+                params.name
+            ),
+        }
     } else {
         let more_files = files.len().saturating_sub(anchored_files);
         if more_files > 0 {

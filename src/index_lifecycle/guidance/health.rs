@@ -1106,6 +1106,144 @@ pub(crate) fn manifest_coverage_digest(manifest: Option<&RepositoryManifest>) ->
     }
 }
 
+pub(crate) fn freshness_reason_words(reason: crate::domain::FreshnessReason) -> &'static str {
+    use crate::domain::FreshnessReason;
+    match reason {
+        FreshnessReason::ObservationFailed => {
+            "some files could not be read or changed while being read"
+        }
+        FreshnessReason::ReconciliationPending => {
+            "a reconcile sweep has not yet covered the whole tree"
+        }
+        FreshnessReason::WatcherUnavailable => "the file watcher is unavailable",
+        FreshnessReason::SnapshotVerificationFailed => "snapshot verification failed",
+        FreshnessReason::DerivedPublicationPending => "derived data publication is pending",
+        FreshnessReason::CatalogEntryCapacityExceeded
+        | FreshnessReason::CatalogMetadataCapacityExceeded => "the catalog capacity was exceeded",
+    }
+}
+
+pub(crate) fn observation_failure_words(entries: &[CatalogEntry]) -> Option<String> {
+    let count = |unstable: bool| {
+        entries
+            .iter()
+            .filter(|entry| match entry.disposition {
+                FileDisposition::Unreadable { .. } => !unstable,
+                FileDisposition::UnstableDuringRead => unstable,
+                _ => false,
+            })
+            .count()
+    };
+    let files = |count: usize| match count {
+        1 => "1 file".to_string(),
+        count => format!("{count} files"),
+    };
+    match (count(false), count(true)) {
+        (0, 0) => None,
+        (unreadable, 0) => Some(format!("{} could not be read", files(unreadable))),
+        (0, unstable) => Some(format!("{} changed while being read", files(unstable))),
+        (unreadable, unstable) => Some(format!(
+            "{} could not be read and {unstable} changed while being read",
+            files(unreadable)
+        )),
+    }
+}
+
+pub(crate) const FULL_SURFACE_HEALTH_TOOL: &str = "the `health` tool on the full surface";
+
+pub(crate) fn stale_reason_parts(
+    freshness: &FreshnessStatus,
+    entries: &[CatalogEntry],
+    counted_pointer: Option<&str>,
+) -> Option<Vec<String>> {
+    let FreshnessStatus::Degraded { reason_codes, .. } = freshness else {
+        return None;
+    };
+    let observation_failed = crate::domain::FreshnessReason::ObservationFailed;
+    let counted = reason_codes
+        .contains(&observation_failed)
+        .then(|| observation_failure_words(entries))
+        .flatten()
+        .map(|counted| match counted_pointer {
+            Some(pointer) => format!("{counted} ({pointer})"),
+            None => counted,
+        });
+    let mut parts: Vec<String> = Vec::new();
+    for reason in reason_codes {
+        let words = match (reason, &counted) {
+            (reason, Some(counted)) if *reason == observation_failed => counted.clone(),
+            (other, _) => freshness_reason_words(*other).to_string(),
+        };
+        if !parts.contains(&words) {
+            parts.push(words);
+        }
+    }
+    if parts.is_empty() {
+        parts.push("no reason was recorded".to_string());
+    }
+    Some(parts)
+}
+
+pub(crate) fn stale_reasons_in_words(
+    freshness: &FreshnessStatus,
+    entries: &[CatalogEntry],
+) -> Option<String> {
+    let parts = stale_reason_parts(freshness, entries, None)?;
+    Some(format!(
+        "{} ({FULL_SURFACE_HEALTH_TOOL} has the detail)",
+        parts.join("; ")
+    ))
+}
+
+pub(crate) fn status_git_head_lines(
+    published: &crate::live_index::PublishedGeneration,
+) -> [String; 2] {
+    let now = match published
+        .live
+        .indexed_root
+        .as_deref()
+        .map(git2::Repository::open)
+    {
+        None => "unknown (no indexed project root is published)".to_string(),
+        Some(Err(error)) if error.code() == git2::ErrorCode::NotFound => {
+            "none (no git repository at the project root; parent folders were not searched)"
+                .to_string()
+        }
+        Some(Err(error)) => format!(
+            "unknown (the repository could not be opened: {})",
+            error.message()
+        ),
+        Some(Ok(repository)) => match repository.head() {
+            Ok(head) => match head.target() {
+                Some(commit) => format!(
+                    "{commit} (read by this status call; the index follows the working tree, not \
+                     a commit)"
+                ),
+                None => "unknown (HEAD names no commit)".to_string(),
+            },
+            Err(error) if error.code() == git2::ErrorCode::UnbornBranch => {
+                "none (no commit yet)".to_string()
+            }
+            Err(error) => format!("unknown (HEAD could not be read: {})", error.message()),
+        },
+    };
+    let recorded = match published.source_version.as_deref() {
+        None => "unknown (no source version was published)".to_string(),
+        Some(version) => match &version.commit {
+            Some(commit) => format!(
+                "{commit} (the commit carried by published generation {}, read at the index's \
+                 last source capture, not by this call)",
+                published.publication_generation
+            ),
+            None => "none (no commit was recorded)".to_string(),
+        },
+    };
+    [
+        format!("git_head: {now}"),
+        format!("git_head_at_publication: {recorded}"),
+    ]
+}
+
 pub(crate) fn freshness_label(freshness: &FreshnessStatus) -> String {
     match freshness {
         FreshnessStatus::Current => "current".to_string(),
@@ -1361,6 +1499,38 @@ pub(crate) fn render_unreadable_files_line(
     Some(line)
 }
 
+pub(crate) fn render_unstable_files_line(entries: &[CatalogEntry]) -> Option<String> {
+    const MAX_NAMED: usize = 20;
+    let unstable: Vec<&str> = entries
+        .iter()
+        .filter(|entry| matches!(entry.disposition, FileDisposition::UnstableDuringRead))
+        .map(|entry| {
+            entry
+                .path
+                .normalized_utf8
+                .as_deref()
+                .unwrap_or(entry.path.public_id.as_str())
+        })
+        .collect();
+    if unstable.is_empty() {
+        return None;
+    }
+    let mut line = format!(
+        "Files that changed while being read ({}): {}",
+        unstable.len(),
+        unstable
+            .iter()
+            .take(MAX_NAMED)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    if unstable.len() > MAX_NAMED {
+        line.push_str(&format!(" (+{} more)", unstable.len() - MAX_NAMED));
+    }
+    Some(line)
+}
+
 /// One source-set entry line. Uses [`manifest_coverage_digest`] so the current
 /// source renders identically here and in the primary manifest line.
 pub(crate) fn render_source_entry_line(
@@ -1515,6 +1685,10 @@ pub fn format_repository_knowledge_health(
             settled_unreadable,
             generation.live.indexed_root.as_deref(),
         ) {
+            section.push('\n');
+            section.push_str(&line);
+        }
+        if let Some(line) = render_unstable_files_line(&manifest.entries) {
             section.push('\n');
             section.push_str(&line);
         }
@@ -2661,5 +2835,37 @@ mod withheld_files_section_tests {
             render_withheld_files_section(&entries[3..], QuarantineWindow::default()).is_none(),
             "no withheld files, no section"
         );
+    }
+}
+
+#[cfg(test)]
+mod stale_reason_words_tests {
+    use super::*;
+    use crate::domain::FreshnessReason;
+
+    fn degraded(reason_codes: Vec<FreshnessReason>) -> FreshnessStatus {
+        FreshnessStatus::Degraded {
+            last_valid_content_generation: 1,
+            reason_codes,
+        }
+    }
+
+    #[test]
+    fn stale_words_fall_back_when_no_failed_file_was_observed() {
+        assert_eq!(
+            stale_reasons_in_words(&degraded(vec![FreshnessReason::ObservationFailed]), &[])
+                .as_deref(),
+            Some(
+                "some files could not be read or changed while being read (the `health` tool on \
+                 the full surface has the detail)"
+            )
+        );
+        assert_eq!(
+            stale_reasons_in_words(&degraded(Vec::new()), &[]).as_deref(),
+            Some("no reason was recorded (the `health` tool on the full surface has the detail)")
+        );
+        for fresh in [FreshnessStatus::Current, FreshnessStatus::Verifying] {
+            assert_eq!(stale_reasons_in_words(&fresh, &[]), None, "{fresh:?}");
+        }
     }
 }

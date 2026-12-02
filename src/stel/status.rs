@@ -87,6 +87,8 @@ pub struct StelStatusContext<'a> {
     /// `Ready`, so a ready-but-stale index never reads as just `index_ready:
     /// true`. `None` only for contexts that render no index lines.
     pub index_trust: Option<&'static str>,
+    pub index_stale_because: Option<String>,
+    pub git_head_lines: Vec<String>,
     pub index_files: usize,
     pub index_symbols: usize,
     pub ledger_events: usize,
@@ -163,6 +165,8 @@ impl<'a> StelStatusContext<'a> {
             project_root,
             index_ready,
             index_trust: None,
+            index_stale_because: None,
+            git_head_lines: Vec::new(),
             index_files,
             index_symbols,
             ledger_events: ledger.len(),
@@ -180,6 +184,16 @@ impl<'a> StelStatusContext<'a> {
     /// Attach the headline trust label observed with the index counts.
     pub fn with_index_trust(mut self, label: &'static str) -> Self {
         self.index_trust = Some(label);
+        self
+    }
+
+    pub fn with_index_detail(
+        mut self,
+        stale_because: Option<String>,
+        git_head_lines: Vec<String>,
+    ) -> Self {
+        self.index_stale_because = stale_because;
+        self.git_head_lines = git_head_lines;
         self
     }
 
@@ -402,9 +416,16 @@ fn format_compact_status(ctx: &StelStatusContext<'_>) -> String {
             ctx.project_root.as_deref().unwrap_or("(unbound)")
         ),
         format!("index_ready: {}", ctx.index_ready),
-        format!("index_files: {}", ctx.index_files),
-        "──".to_string(),
     ];
+    if let Some(trust) = ctx.index_trust_qualifier() {
+        lines.push(format!("index_trust: {trust}"));
+        if let Some(reason) = &ctx.index_stale_because {
+            lines.push(format!("index_stale_because: {reason}"));
+        }
+    }
+    lines.push(format!("index_files: {}", ctx.index_files));
+    lines.extend(ctx.git_head_lines.iter().cloned());
+    lines.push("──".to_string());
     // SF-TE-05: on the core profile more tools exist than are listed.
     // A static fact of the profile label, not a runtime observation.
     if ctx.surface == "core" {
@@ -414,10 +435,6 @@ fn format_compact_status(ctx: &StelStatusContext<'_>) -> String {
              SYMFORGE_SURFACE=full"
                 .to_string(),
         );
-    }
-    if let Some(trust) = ctx.index_trust_qualifier() {
-        let at = lines.len() - 2;
-        lines.insert(at, format!("index_trust: {trust}"));
     }
     // Honest cross-process disclosure: when the surface served on this
     // connection (`ctx.surface`) differs from the daemon process's own env,
@@ -494,6 +511,8 @@ mod tests {
             project_root: Some("E:/project/symforge-test".to_string()),
             index_ready: true,
             index_trust: Some("Ready"),
+            index_stale_because: None,
+            git_head_lines: Vec::new(),
             index_files: 12,
             index_symbols: 48,
             ledger_events: 2,
