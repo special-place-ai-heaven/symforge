@@ -964,3 +964,19 @@ fn header_names_masks_by_line_range_including_multi_line_values() {
     assert!(masked_values_header("src/k.py", &content, &masks, Some((1, 1))).is_none());
     assert!(line_span_note(&content, &masks, 4).is_some());
 }
+
+#[test]
+fn quoted_fallback_holding_separators_is_masked_whole() {
+    let value = format!(
+        "{}={};{},{}({})::<{}",
+        synthetic(90, 6),
+        synthetic(91, 5),
+        synthetic(92, 5),
+        synthetic(93, 4),
+        synthetic(94, 4),
+        synthetic(95, 4)
+    );
+    let text = format!("{} = os.getenv(\"PW\", \"{value}\")\n", pw());
+    assert_no_window(&masked("src/x.py", &text), &value);
+    assert_eq!(tier("src/x.py", &text), ["likely"]);
+}

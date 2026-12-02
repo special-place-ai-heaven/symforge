@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use super::masking::{
-    URI_CREDENTIALS_RULE_ID, is_quote, trim_quotes, trim_range, value_is_visible,
+    URI_CREDENTIALS_RULE_ID, is_quote, trim_quotes, trim_range, unescaped, value_is_visible,
 };
 use super::{AUTHORIZATION_RULE_ID, CONTEXT_ASSIGNMENT_RULE_ID};
 
@@ -142,7 +142,7 @@ pub(super) fn kept_values(
         }
         CONTEXT_ASSIGNMENT_RULE_ID | AUTHORIZATION_RULE_ID => trailing_values(bytes, value)
             .into_iter()
-            .filter(|later| value_looks_random(&bytes[later.clone()], key, false))
+            .filter(|later| value_looks_random(&bytes[later.clone()], key, true))
             .collect(),
         URI_CREDENTIALS_RULE_ID if !uri_credentials_are_real(bytes, value.clone()) => Vec::new(),
         _ => vec![value],
@@ -203,15 +203,6 @@ fn trailing_values(bytes: &[u8], value: Range<usize>) -> Vec<Range<usize>> {
         .saturating_add(super::CONTEXT_ASSIGNMENT_SCAN_BOUND)
         .min(bytes.len());
     let window = &bytes[from..end];
-    let separator =
-        |at: usize| matches!(window[at], b'=' | b':') && is_assignment_separator(window, at);
-    let in_run = |at: usize| {
-        let byte = window[at];
-        !byte.is_ascii_whitespace()
-            && !is_quote(byte)
-            && !matches!(byte, b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b';')
-            && !separator(at)
-    };
     let mut values = Vec::new();
     let mut depth = bytes[value]
         .iter()
@@ -224,11 +215,24 @@ fn trailing_values(bytes: &[u8], value: Range<usize>) -> Vec<Range<usize>> {
         .max(0);
     let mut at = 0;
     while at < window.len() {
-        if window[at] == b'\'' && window.get(at + 2) == Some(&b'\'') {
-            at += 3;
-            continue;
-        }
         match window[at] {
+            quote if is_quote(quote) => {
+                let line_end = window[at..]
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .map_or(window.len(), |offset| at + offset);
+                if let Some(close) = unescaped(window, at + 1, line_end, quote) {
+                    let literal = at + 1..close;
+                    if !literal.is_empty()
+                        && !window[literal.clone()]
+                            .windows(3)
+                            .any(|part| part == b"://")
+                    {
+                        values.push(from + literal.start..from + literal.end);
+                    }
+                    at = close;
+                }
+            }
             b';' => break,
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => {
@@ -240,22 +244,7 @@ fn trailing_values(bytes: &[u8], value: Range<usize>) -> Vec<Range<usize>> {
             b'\n' if depth <= 0 && !super::line_break_continues_expression(window, at, true) => {
                 break;
             }
-            _ if separator(at) => break,
-            _ if in_run(at) => {
-                let start = at;
-                while at < window.len() && in_run(at) {
-                    at += 1;
-                }
-                let quoted = start
-                    .checked_sub(1)
-                    .map(|before| window[before])
-                    .filter(|byte| is_quote(*byte))
-                    .is_some_and(|quote| window.get(at) == Some(&quote));
-                if quoted && !window[start..at].windows(3).any(|part| part == b"://") {
-                    values.push(from + start..from + at);
-                }
-                continue;
-            }
+            b'=' | b':' if is_assignment_separator(window, at) => break,
             _ => {}
         }
         at += 1;

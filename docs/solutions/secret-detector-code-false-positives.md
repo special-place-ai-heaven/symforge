@@ -399,11 +399,16 @@ and documentation.
   `refresh-token-value`), or starts with an environment or config lookup
   (`os.environ`, `process.env`, `getenv(`, `settings.` and similar).
 - When the detector's own capture is not random but the finding stands, the
-  rest of the same expression is searched for a random value directly between
-  quotes (`trailing_values`): up to 512 bytes, across line breaks only inside
-  open brackets or after a continuation operator, and never past `;`, a closed
-  outer bracket or the next `=` or `:` assignment. This finds the literal in
-  `fetch().unwrap_or("...")` and in a call whose argument sits on the next line.
+  rest of the same expression is searched for a random quoted literal
+  (`trailing_values`): up to 512 bytes, across line breaks only inside open
+  brackets or after a continuation operator, and never past `;`, a closed outer
+  bracket or the next `=` or `:` assignment. Each literal is read whole, from its
+  opening quote to the matching unescaped closing quote on the same line, so a
+  `=`, `;`, `,`, bracket or `::` inside the literal is part of the value and
+  never a stop, and the literal is judged as a quoted literal (code punctuation
+  in it does not make it code). This finds the literal in
+  `fetch().unwrap_or("...")`, in `os.getenv("PW", "...")` whatever the fallback
+  holds, and in a call whose argument sits on the next line.
 - A shell default `${NAME:-value}` is judged, and masked, by its default.
 - **URL passwords** are masked only when the password is a literal (not a
   placeholder, template, reference or the words pass, password, passwd, pw,
@@ -484,6 +489,9 @@ the password.
 - Any generic finding in a test, fixture, example, docs or i18n path is not
   masked or listed, even when it is real. Provider tokens and private keys there
   are masked and listed as `low`.
+- A fallback literal the detector itself does not flag (for example one holding
+  a space or `#`) is not masked; masking follows the detector and never adds
+  findings of its own.
 - A value after a different key on the same line or in the next statement is
   not found by the trailing search; it needs its own finding.
 - A `.txt` file is judged as a source path, not as docs, so a credential value

@@ -218,7 +218,7 @@ fn is_left_delimiter(byte: u8) -> bool {
         || matches!(byte, b'=' | b':' | b',' | b'(' | b'[' | b'{' | b'<' | b'>')
 }
 
-fn unescaped(bytes: &[u8], from: usize, to: usize, quote: u8) -> Option<usize> {
+pub(super) fn unescaped(bytes: &[u8], from: usize, to: usize, quote: u8) -> Option<usize> {
     let mut at = from;
     while at < to {
         match bytes[at] {
