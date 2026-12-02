@@ -18022,6 +18022,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_search_files_keeps_its_row_cap_of_50() {
+        let files = (0..120)
+            .map(|index| make_file(&format!("src/m{index:03}.rs"), b"fn a() {}", vec![]))
+            .collect();
+        let server = make_server(make_live_index_ready(files));
+        let result = server
+            .search_files(Parameters(super::SearchFilesInput {
+                limit: Some(80),
+                ..search_files_input("rs")
+            }))
+            .await;
+        let rows = result
+            .lines()
+            .filter(|line| line.starts_with("  src/m"))
+            .count();
+        assert_eq!(rows, 50, "got: {result}");
+        assert!(result.contains("70 more omitted"), "got: {result}");
+    }
+
+    #[tokio::test]
     async fn test_search_files_path_prefix_scopes_results() {
         let server = make_server(make_live_index_ready(vec![
             make_file("src/protocol/tools.rs", b"fn a() {}", vec![]),

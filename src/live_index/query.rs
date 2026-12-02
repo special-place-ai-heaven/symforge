@@ -2520,7 +2520,7 @@ impl LiveIndex {
         path_scope: &PathScope,
         include_tests: bool,
     ) -> SearchFilesView {
-        let limit = limit.clamp(1, 50);
+        let limit = limit.clamp(1, 100);
         let normalized_query = normalize_path_query(query);
         if normalized_query.is_empty() {
             return SearchFilesView::EmptyQuery;

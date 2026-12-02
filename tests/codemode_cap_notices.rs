@@ -406,6 +406,28 @@ fn search_files_limit_reaches_the_backend_maximum_before_its_cap_note() {
 }
 
 #[test]
+fn search_files_serves_the_rows_its_limit_and_cap_note_name() {
+    let files: Vec<(String, String)> = (0..150)
+        .map(|index| (format!("src/m{index:03}.rs"), "pub fn f() {}\n".to_owned()))
+        .collect();
+    let files: Vec<(&str, String)> = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.clone()))
+        .collect();
+    let repo = repo_with(&files);
+    let output = run(&repo, r#"len(search_files(query="rs", limit=80))"#);
+    assert_eq!(output["value"], 80, "{output}");
+    assert_eq!(notes_of(&output), Vec::<String>::new(), "{output}");
+    let output = run(&repo, r#"len(search_files(query="rs", limit=150))"#);
+    assert_eq!(output["value"], 100, "{output}");
+    assert_eq!(
+        notes_of(&output),
+        vec![r#"call 1 search_files: "limit" = 150 is above its maximum of 100; 100 was used."#],
+        "{output}"
+    );
+}
+
+#[test]
 fn table_capped_limit_reaches_the_cli_outcome_notes() {
     let output = run(
         &cap_repo(),

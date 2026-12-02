@@ -2292,7 +2292,7 @@ fn search_files(
 ) -> Result<QueryOutput, QueryRefusalKind> {
     let found = live.capture_search_files_view_with_test_filter(
         query,
-        budget.rows,
+        budget.rows.min(50),
         None,
         None,
         true,
