@@ -3030,6 +3030,7 @@ fn hydrate_snapshot_with_proof(
         "warm restore: path indices rebuilt in {:?}",
         phase.elapsed()
     );
+    index.mask_shared_values(None);
 
     (index, code_signals.into_published())
 }
@@ -10203,6 +10204,35 @@ mod tests {
         let payload = format!("{} = \"{}\"\nplain = 1\n", ["API", "_KEY"].concat(), value);
         std::fs::write(root.join("app.py"), payload.as_bytes()).unwrap();
         (value, payload)
+    }
+
+    #[test]
+    fn team_artifact_and_restore_mask_a_value_repeated_in_another_file() {
+        let tmp = TempDir::new().unwrap();
+        let (value, _) = masked_note_fixture(tmp.path(), "twin");
+        let other = format!("EXPECTED = \"{value}\"\n");
+        std::fs::write(tmp.path().join("other.py"), other.as_bytes()).unwrap();
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let index = shared.read();
+        serialize_index(&index, tmp.path()).unwrap();
+        let raw =
+            decompress_artifact_bytes(&compress_snapshot(&index, tmp.path()).unwrap()).unwrap();
+        for window in value.as_bytes().windows(4) {
+            assert!(
+                !raw.windows(4).any(|candidate| candidate == window),
+                "the team artifact holds a 4-byte window of the value"
+            );
+        }
+        let snapshot = load_snapshot(tmp.path()).expect("local snapshot must remain loadable");
+        let restored = snapshot_to_live_index(snapshot, tmp.path());
+        let file = restored.files.get("other.py").unwrap();
+        assert_eq!(file.real_bytes(), other.as_bytes());
+        assert!(
+            !file
+                .content
+                .windows(value.len())
+                .any(|window| window == value.as_bytes())
+        );
     }
 
     #[test]

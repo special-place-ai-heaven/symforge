@@ -231,7 +231,7 @@ fn finalize_missing_file(
 /// component of the relative path. Both come from the same watcher event (or
 /// freshen-on-read call), so the suffix relationship holds by construction;
 /// `None` only if the relative path is deeper than the absolute one.
-fn project_root_from_paths(abs_path: &Path, relative_path: &str) -> Option<PathBuf> {
+pub(crate) fn project_root_from_paths(abs_path: &Path, relative_path: &str) -> Option<PathBuf> {
     let depth = relative_depth(Path::new(relative_path));
     abs_path.ancestors().nth(depth).map(|p| p.to_path_buf())
 }

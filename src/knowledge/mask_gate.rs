@@ -301,6 +301,18 @@ pub(super) fn line_breaks(bytes: &[u8]) -> u32 {
     u32::try_from(bytes.iter().filter(|byte| **byte == b'\n').count()).unwrap_or(u32::MAX)
 }
 
+pub(super) fn is_hunted_literal(value: &[u8], key: Option<&str>) -> bool {
+    value.len() >= SHORT_RANDOM_MIN_LEN
+        && !value_is_visible(value)
+        && !DICTIONARY_PASSWORDS
+            .iter()
+            .any(|word| value.eq_ignore_ascii_case(word))
+        && !has_sequence(value)
+        && !names_itself(value)
+        && !is_code_reference(value)
+        && !key.is_some_and(|key| key.as_bytes().eq_ignore_ascii_case(value))
+}
+
 pub(super) fn value_looks_random(value: &[u8], key: Option<&str>, string_literal: bool) -> bool {
     let value = trim_quotes(value);
     if value_is_visible(value) {

@@ -50,6 +50,16 @@ impl MaskTier {
     }
 }
 
+pub(super) fn names_credential(key: Option<&str>) -> bool {
+    key.is_some_and(|key| {
+        words(key.as_bytes()).any(|part| {
+            CREDENTIAL_WORDS
+                .iter()
+                .any(|word| part.eq_ignore_ascii_case(word.as_bytes()))
+        })
+    })
+}
+
 pub fn mask_tier(relative_path: &str, mask: &MaskSpan) -> MaskTier {
     if mask.rule_id == "secret.provider-token" {
         return MaskTier::Provider;
@@ -63,14 +73,7 @@ pub fn mask_tier(relative_path: &str, mask: &MaskSpan) -> MaskTier {
     ) {
         return MaskTier::Provider;
     }
-    let names_credential = !mask.plain_setting
-        && mask.key_name.as_deref().is_some_and(|key| {
-            words(key.as_bytes()).any(|part| {
-                CREDENTIAL_WORDS
-                    .iter()
-                    .any(|word| part.eq_ignore_ascii_case(word.as_bytes()))
-            })
-        });
+    let names_credential = !mask.plain_setting && names_credential(mask.key_name.as_deref());
     if !mask.rule_id.starts_with("path.") || names_credential {
         MaskTier::Likely
     } else {

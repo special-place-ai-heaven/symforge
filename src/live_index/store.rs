@@ -1245,6 +1245,14 @@ impl IndexedFile {
         parse: impl FnOnce(&[u8]) -> FileProcessingResult,
     ) -> Self {
         let masks = crate::knowledge::masking::compute_masks(root, relative_path, &real);
+        Self::from_masked_parse(real, masks, parse)
+    }
+
+    fn from_masked_parse(
+        real: Vec<u8>,
+        masks: Vec<crate::knowledge::masking::MaskSpan>,
+        parse: impl FnOnce(&[u8]) -> FileProcessingResult,
+    ) -> Self {
         if masks.is_empty() {
             return Self::from_parse_result(parse(&real), real);
         }
@@ -1266,6 +1274,19 @@ impl IndexedFile {
 
     pub fn masks(&self) -> &[crate::knowledge::masking::MaskSpan] {
         self.secrets.as_ref().map_or(&[], |secrets| &secrets.masks)
+    }
+
+    pub(crate) fn with_masks(&self, masks: Vec<crate::knowledge::masking::MaskSpan>) -> Self {
+        let (language, classification) = (self.language, self.classification);
+        Self::from_masked_parse(self.real_bytes().to_vec(), masks, |bytes| {
+            crate::parsing::process_file_with_classification(
+                &self.relative_path,
+                bytes,
+                language,
+                classification,
+            )
+        })
+        .with_mtime(self.mtime_secs)
     }
 
     /// Set the mtime recorded at index time. Call after `from_parse_result` for
@@ -7554,6 +7575,7 @@ impl LiveIndex {
         let phase = Instant::now();
         index.rebuild_reverse_index();
         index.rebuild_path_indices();
+        index.mask_shared_values(None);
         let derived_elapsed = phase.elapsed();
 
         // The honest number: everything from scout to queryable-in-memory.
@@ -7983,6 +8005,7 @@ impl LiveIndex {
         self.manifest_entries = data.manifest_entries;
         self.coupling_store = data.coupling_store;
         self.indexed_root = Some(data.indexed_root);
+        self.mask_shared_values(None);
     }
 
     fn from_reload_data(data: ReloadData) -> Self {
@@ -8022,6 +8045,17 @@ impl LiveIndex {
     /// a snapshot-verify batch on a large repository.
     fn update_file_with_manifest(&mut self, path: String, file: IndexedFile, manifest: bool) {
         self.release_unverified(&path);
+        let manifest_entry = manifest.then(|| self.derived_manifest_entry(&path, &file));
+        self.replace_row(path.clone(), file, manifest_entry);
+        self.mask_shared_values(Some(&path));
+    }
+
+    fn replace_row(
+        &mut self,
+        path: String,
+        file: IndexedFile,
+        manifest_entry: Option<CatalogEntry>,
+    ) {
         // Capture old reference names BEFORE replacing the file, so we can
         // clean up stale reverse index entries after the insert.
         let old_ref_names: Vec<String> = self
@@ -8030,7 +8064,6 @@ impl LiveIndex {
             .map(|f| f.references.iter().map(|r| r.name.clone()).collect())
             .unwrap_or_default();
         let had_existing = !old_ref_names.is_empty() || self.files.contains_key(&path);
-        let manifest_entry = manifest.then(|| self.derived_manifest_entry(&path, &file));
         let callable_facts = super::callable_values::file_facts(&file);
 
         // SAFETY: Insert the new file into the primary store FIRST.
@@ -8078,6 +8111,43 @@ impl LiveIndex {
         self.insert_path_indices_for_path(&path);
         self.is_empty = false;
         self.loaded_at_system = SystemTime::now();
+    }
+
+    pub(crate) fn mask_shared_values(&mut self, changed: Option<&str>) {
+        let Some(root) = self.indexed_root.clone() else {
+            return;
+        };
+        let fresh = match changed {
+            Some(path) => match self.files.get_key_value(path) {
+                Some((path, file)) => crate::knowledge::mask_values::register_masked_values(
+                    &root,
+                    [(path.as_str(), file.real_bytes(), file.masks())],
+                ),
+                None => return,
+            },
+            None => crate::knowledge::mask_values::register_masked_values(
+                &root,
+                self.files
+                    .iter()
+                    .filter(|(_, file)| !file.masks().is_empty())
+                    .map(|(path, file)| (path.as_str(), file.real_bytes(), file.masks())),
+            ),
+        };
+        let candidates: std::collections::BTreeSet<String> = fresh
+            .iter()
+            .flat_map(|value| self.trigram_index.search(value, &self.files))
+            .collect();
+        for path in candidates {
+            let Some(file) = self.files.get(&path) else {
+                continue;
+            };
+            let masks =
+                crate::knowledge::masking::compute_masks(Some(&root), &path, file.real_bytes());
+            if masks.as_slice() != file.masks() {
+                let remasked = file.with_masks(masks);
+                self.replace_row(path, remasked, None);
+            }
+        }
     }
 
     /// The catalog entry `update_file` writes for `file`, keeping the routing
@@ -12920,6 +12990,241 @@ mod tests {
             !serialized
                 .windows(canary.len())
                 .any(|window| window == canary.as_bytes())
+        );
+    }
+
+    fn shared_value(seed: &str) -> String {
+        ["Qz7Xk", "R2vTm", "9WbN4", seed, "pLs8H", "dJ3cY"].concat()
+    }
+
+    fn holds_value(bytes: &[u8], value: &str) -> bool {
+        bytes
+            .windows(value.len())
+            .any(|window| window == value.as_bytes())
+    }
+
+    fn admitted(root: &Path, path: &str, text: &str) -> IndexedFile {
+        IndexedFile::from_admitted_bytes(Some(root), path, text.as_bytes().to_vec(), |bytes| {
+            crate::parsing::process_file(path, bytes, LanguageId::Python)
+        })
+    }
+
+    #[test]
+    fn a_masked_value_is_masked_in_every_file_that_repeats_it() {
+        let tmp = TempDir::new().unwrap();
+        let value = shared_value("load");
+        let key = ["API", "_KEY"].concat();
+        write_file(tmp.path(), "src/app.py", &format!("{key} = \"{value}\"\n"));
+        write_file(
+            tmp.path(),
+            "src/other.py",
+            &format!("EXPECTED = \"{value}\"\n"),
+        );
+
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let index = shared.read();
+        let other = index.get_file("src/other.py").unwrap();
+        assert!(!holds_value(&other.content, &value));
+        assert_eq!(other.content.len(), other.real_bytes().len());
+        let masks = other.masks();
+        assert_eq!(masks.len(), 1, "{masks:?}");
+        assert_eq!(masks[0].line, 1);
+        assert!(
+            masks[0].shape.starts_with("same value as src/app.py:1, "),
+            "{masks:?}"
+        );
+    }
+
+    #[test]
+    fn a_masked_value_reaches_files_indexed_before_and_after_it() {
+        let tmp = TempDir::new().unwrap();
+        let value = shared_value("late");
+        let key = ["API", "_KEY"].concat();
+        write_file(
+            tmp.path(),
+            "src/before.py",
+            &format!("EXPECTED = \"{value}\"\n"),
+        );
+        write_file(tmp.path(), "src/plain.py", "x = 1\n");
+
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        assert!(holds_value(
+            &shared.read().get_file("src/before.py").unwrap().content,
+            &value
+        ));
+        let app = format!("{key} = \"{value}\"\n");
+        write_file(tmp.path(), "src/app.py", &app);
+        shared.update_file(
+            "src/app.py".to_string(),
+            admitted(tmp.path(), "src/app.py", &app),
+        );
+        let after = format!("assert token == \"{value}\"\n");
+        write_file(tmp.path(), "src/after.py", &after);
+        shared.update_file(
+            "src/after.py".to_string(),
+            admitted(tmp.path(), "src/after.py", &after),
+        );
+
+        let index = shared.read();
+        for path in ["src/app.py", "src/before.py", "src/after.py"] {
+            let file = index.get_file(path).unwrap();
+            assert!(
+                !holds_value(&file.content, &value),
+                "{path} serves the value"
+            );
+            assert!(
+                holds_value(file.real_bytes(), &value),
+                "{path} lost its real bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_masked_for_a_repeated_value_is_parsed_from_its_masked_bytes() {
+        let tmp = TempDir::new().unwrap();
+        let value = shared_value("pars");
+        let key = ["API", "_KEY"].concat();
+        write_file(tmp.path(), "src/app.py", &format!("{key} = \"{value}\"\n"));
+        write_file(
+            tmp.path(),
+            "notes/rotate.md",
+            &format!("# Rotate {value}\n\nBody text.\n"),
+        );
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let index = shared.read();
+        let notes = index.get_file("notes/rotate.md").unwrap();
+        assert!(!holds_value(&notes.content, &value));
+        let names: Vec<&str> = notes.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(
+            names.iter().all(|name| !name.contains(&value)),
+            "a symbol name keeps the value"
+        );
+        assert!(
+            names.iter().any(|name| name.contains("*****")),
+            "the heading symbol comes from the masked bytes: {} symbols",
+            names.len()
+        );
+    }
+
+    #[test]
+    fn a_human_chosen_password_from_a_secret_by_name_file_is_masked_where_it_repeats() {
+        let tmp = TempDir::new().unwrap();
+        let password = ["correct", "horse", "battery"].concat();
+        write_file(tmp.path(), ".env", &format!("DB_PASSWORD={password}\n"));
+        let compose = format!(
+            "services:\n  db:\n    environment:\n      POSTGRES_PASSWORD: {password}\n      BACKUP_NAME: {password}_backup\n"
+        );
+        write_file(tmp.path(), "docker-compose.yml", &compose);
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let index = shared.read();
+        let served = String::from_utf8(
+            index
+                .get_file("docker-compose.yml")
+                .unwrap()
+                .content
+                .clone(),
+        )
+        .unwrap();
+        assert!(
+            served.contains(&format!(
+                "POSTGRES_PASSWORD: {}\n",
+                "*".repeat(password.len())
+            )),
+            "the repeated password is served"
+        );
+        assert!(
+            served.contains(&format!("BACKUP_NAME: {password}_backup\n")),
+            "a longer word that only contains the password is masked"
+        );
+    }
+
+    #[test]
+    fn a_plain_or_short_value_in_a_secret_by_name_file_is_not_hunted_elsewhere() {
+        let tmp = TempDir::new().unwrap();
+        write_file(
+            tmp.path(),
+            ".env",
+            "APP_ENV=production-eu\nDB_USER=deploy7\n",
+        );
+        let app = "region = \"production-eu\"\nuser = \"deploy7\"\n";
+        write_file(tmp.path(), "src/app.py", app);
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let index = shared.read();
+        assert!(!index.get_file(".env").unwrap().masks().is_empty());
+        let file = index.get_file("src/app.py").unwrap();
+        assert!(file.masks().is_empty(), "{:?}", file.masks());
+        assert_eq!(file.content, app.as_bytes());
+    }
+
+    #[test]
+    fn a_masked_value_moved_out_of_its_credential_line_stays_masked() {
+        let tmp = TempDir::new().unwrap();
+        let value = shared_value("move");
+        let key = ["API", "_KEY"].concat();
+        write_file(
+            tmp.path(),
+            "src/app.py",
+            &format!("{key} = \"{value}\"\nx = 1\n"),
+        );
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        assert!(
+            !shared
+                .read()
+                .get_file("src/app.py")
+                .unwrap()
+                .masks()
+                .is_empty()
+        );
+
+        let moved = format!("client = Client(\"{value}\")\nx = 1\n");
+        write_file(tmp.path(), "src/app.py", &moved);
+        shared.update_file(
+            "src/app.py".to_string(),
+            admitted(tmp.path(), "src/app.py", &moved),
+        );
+
+        let index = shared.read();
+        let file = index.get_file("src/app.py").unwrap();
+        assert!(!holds_value(&file.content, &value));
+        assert_eq!(file.real_bytes(), moved.as_bytes());
+        assert_eq!(file.masks()[0].key_name.as_deref(), Some(key.as_str()));
+    }
+
+    #[test]
+    fn an_edit_keeping_a_masked_twin_run_writes_the_real_value_back() {
+        let tmp = TempDir::new().unwrap();
+        let value = shared_value("edit");
+        let key = ["API", "_KEY"].concat();
+        write_file(tmp.path(), "src/app.py", &format!("{key} = \"{value}\"\n"));
+        write_file(
+            tmp.path(),
+            "src/other.py",
+            &format!("EXPECTED = \"{value}\"\nx = 1\n"),
+        );
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let served = String::from_utf8(
+            shared
+                .read()
+                .get_file("src/other.py")
+                .unwrap()
+                .content
+                .clone(),
+        )
+        .unwrap();
+        assert!(!served.contains(&value));
+
+        let edited = served.replace("x = 1", "x = 2");
+        let path = tmp.path().join("src/other.py");
+        crate::edit_safety::atomic_write::atomic_write_file(
+            tmp.path(),
+            None,
+            &path,
+            edited.as_bytes(),
+        )
+        .expect("a kept masked run is written back");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("EXPECTED = \"{value}\"\nx = 2\n")
         );
     }
 

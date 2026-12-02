@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 
-use super::masking::{MASK_BYTE, MaskSpan, apply_masks, compute_restore_masks};
+use super::masking::{
+    MASK_BYTE, MaskSpan, apply_masks, compute_detected_masks, compute_restore_masks,
+};
 
 const LOOSE_RUN_MIN_BYTES: usize = 4;
 const LCS_MAX_CELLS: usize = 4_000_000;
@@ -17,6 +19,7 @@ pub struct MaskedRunRefusal {
     pub copied: bool,
     pub twin_line: Option<u32>,
     pub literal_hint: bool,
+    pub undetected: bool,
 }
 
 pub fn holds_mask_run(bytes: &[u8]) -> bool {
@@ -31,6 +34,17 @@ impl MaskedRunRefusal {
             .key_name
             .as_deref()
             .map_or(String::new(), |key| format!(" {key}"));
+        if self.undetected {
+            return format!(
+                "{relative_path}:{}:{}: this edit keeps the masked secret value{key} from line {} \
+                 ({}), but the new line no longer names it as a credential, so after the write \
+                 SymForge would no longer recognize it and would show it in plain text. Keep a \
+                 credential key name on that line (one with KEY, TOKEN, SECRET or PASSWORD in \
+                 it), or replace the whole run of '*' with new text, for example an environment \
+                 variable lookup. Nothing was written.",
+                self.new_line, self.column, self.mask_line, self.shape
+            );
+        }
         if let Some(twin) = self.twin_line {
             return format!(
                 "{relative_path}:{}:{}: lines {} and {} show the same masked text{key} ({}) but \
@@ -66,6 +80,65 @@ impl MaskedRunRefusal {
             self.new_line, self.column, self.mask_line, self.shape
         )
     }
+}
+
+fn covered(spans: &[MaskSpan], range: &Range<usize>) -> bool {
+    spans
+        .iter()
+        .any(|mask| mask.start <= range.start && range.end <= mask.end)
+}
+
+fn starts_of<'a>(haystack: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+    haystack
+        .windows(needle.len())
+        .enumerate()
+        .filter(move |(_, window)| *window == needle)
+        .map(|(at, _)| at)
+}
+
+pub fn undetected_restore(
+    root: Option<&Path>,
+    relative_path: &str,
+    current: &[u8],
+    masks: &[MaskSpan],
+    given: &[u8],
+    restored: &[u8],
+) -> Option<MaskedRunRefusal> {
+    let before = compute_detected_masks(root, relative_path, current);
+    let after = compute_detected_masks(root, relative_path, restored);
+    for mask in masks {
+        let range = mask.start.min(current.len())..mask.end.min(current.len());
+        if range.is_empty() || !covered(&before, &range) {
+            continue;
+        }
+        let value = &current[range];
+        let written = starts_of(given, value).count();
+        let mut exposed =
+            starts_of(restored, value).filter(|at| !covered(&after, &(*at..*at + value.len())));
+        let Some(first) = exposed.nth(written) else {
+            continue;
+        };
+        let line_start = restored[..first]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |at| at + 1);
+        let line = restored[..first]
+            .iter()
+            .filter(|byte| **byte == b'\n')
+            .count();
+        return Some(MaskedRunRefusal {
+            new_line: u32::try_from(line + 1).unwrap_or(u32::MAX),
+            column: u32::try_from(first - line_start + 1).unwrap_or(u32::MAX),
+            mask_line: mask.line,
+            key_name: mask.key_name.clone(),
+            shape: mask.shape.clone(),
+            copied: false,
+            twin_line: None,
+            literal_hint: false,
+            undetected: true,
+        });
+    }
+    None
 }
 
 pub fn masked_image_eq(
@@ -392,6 +465,7 @@ impl Restorer<'_> {
                     copied: false,
                     twin_line: Some(u32::try_from(twin + 1).unwrap_or(u32::MAX)),
                     literal_hint: false,
+                    undetected: false,
                 });
             }
         }
@@ -459,6 +533,7 @@ impl Restorer<'_> {
             copied,
             twin_line: None,
             literal_hint: false,
+            undetected: false,
         }
     }
 }

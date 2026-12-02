@@ -1229,3 +1229,136 @@ fn a_shorter_literal_star_default_that_replaces_a_masked_value_gets_a_next_step(
     assert_no_window(&message, &value);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
 }
+
+#[test]
+fn every_occurrence_of_a_masked_value_in_the_file_is_masked() {
+    let value = synthetic(70, 32);
+    let key = ["API", "_KEY"].concat();
+    let text = format!(
+        "{key} = \"{value}\"\n\ndef check(v):\n    return v == \"{value}\"\nprefix = '{value}tail'\n"
+    );
+    let out = masked("src/app.py", &text);
+    assert_no_window(&out, &value);
+    assert_eq!(out.len(), text.len());
+    assert!(out.contains("tail'\n"), "{out}");
+    let masks = compute_masks(None, "src/app.py", text.as_bytes());
+    let twin = masks
+        .iter()
+        .find(|mask| mask.line == 4)
+        .unwrap_or_else(|| panic!("the twin line carries a mask: {masks:?}"));
+    assert_eq!(twin.key_name.as_deref(), Some(key.as_str()));
+    assert!(
+        twin.shape.starts_with("same value as src/app.py:1, "),
+        "{twin:?}"
+    );
+}
+
+#[test]
+fn commented_values_in_a_secret_by_name_file_are_masked() {
+    let (current, old, previous, legacy) = (
+        synthetic(71, 24),
+        synthetic(72, 24),
+        synthetic(73, 24),
+        synthetic(74, 24),
+    );
+    let text = format!(
+        "API_TOKEN={current}\n# OLD_VALUE={old}\n#PREVIOUS={previous}\n; LEGACY = {legacy}\n# Note: rotate these monthly\n# header\n"
+    );
+    let out = masked("deploy/.env", &text);
+    for value in [&current, &old, &previous, &legacy] {
+        assert_no_window(&out, value);
+    }
+    assert!(
+        out.contains(&format!("# OLD_VALUE={}\n", "*".repeat(24))),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("#PREVIOUS={}\n", "*".repeat(24))),
+        "{out}"
+    );
+    assert!(out.contains("# Note: rotate these monthly\n"), "{out}");
+    assert!(out.contains("# header\n"), "{out}");
+    let masks = compute_masks(None, "deploy/.env", text.as_bytes());
+    assert_eq!(
+        masks
+            .iter()
+            .map(|mask| (mask.line, mask.key_name.clone()))
+            .collect::<Vec<_>>(),
+        vec![
+            (1, Some("API_TOKEN".to_string())),
+            (2, Some("OLD_VALUE".to_string())),
+            (3, Some("PREVIOUS".to_string())),
+            (4, Some("LEGACY".to_string())),
+        ]
+    );
+}
+
+#[test]
+fn array_elements_in_a_secret_by_name_file_are_masked() {
+    let (first, second) = (synthetic(75, 30), synthetic(76, 30));
+    let text = format!(
+        "{{\n  \"outputs\": {{\n    \"keys\": [\n      \"{first}\",\n      \"{second}\"\n    ]\n  }}\n}}\n"
+    );
+    let out = masked("state/prod.tfstate", &text);
+    assert_no_window(&out, &first);
+    assert_no_window(&out, &second);
+    assert_eq!(out.len(), text.len());
+    assert!(out.contains("    ]\n  }\n}\n"), "{out}");
+}
+
+#[test]
+fn yaml_block_scalars_in_a_secret_by_name_file_are_masked() {
+    let (first, second) = (synthetic(77, 40), synthetic(78, 40));
+    let text = format!(
+        "users:\n- name: admin\n  user:\n    client-key-data: |\n      {first}\n\n      {second}\n    token: >-\n      {second}{first}\n    username: admin\n"
+    );
+    let out = masked(".kube/config", &text);
+    assert_no_window(&out, &first);
+    assert_no_window(&out, &second);
+    assert_eq!(out.len(), text.len());
+    assert!(out.contains("    client-key-data: |\n"), "{out}");
+    assert!(out.contains("    username: *****\n"), "{out}");
+    let masks = compute_masks(None, ".kube/config", text.as_bytes());
+    assert!(masks.iter().any(|mask| mask.line == 5), "{masks:?}");
+}
+
+#[test]
+fn a_rename_that_drops_the_credential_key_name_is_refused_with_the_way_out() {
+    let stars = "*".repeat(28);
+    for (seed, line) in [
+        (82, format!("label = \"{stars}\"")),
+        (83, format!("# \"{stars}\"")),
+    ] {
+        let (root, path, key, value) = write_fixture(seed);
+        let original = std::fs::read_to_string(&path).unwrap();
+        let error = write(root.path(), &path, &format!("{line}\nx = 1\n"))
+            .expect_err("a kept value the new line no longer names must not reach disk");
+        let message = error.to_string();
+        assert!(message.contains("app.py:1"), "{message}");
+        assert!(message.contains(&key), "{message}");
+        assert!(
+            message.contains("no longer names it as a credential"),
+            "{message}"
+        );
+        assert!(message.contains("environment variable"), "{message}");
+        assert_no_window(&message, &value);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+}
+
+#[test]
+fn a_rename_to_another_credential_key_name_writes_the_value_back() {
+    let (root, path, _key, value) = write_fixture(84);
+    let renamed = ["service", "_token"].concat();
+    let stars = "*".repeat(28);
+    write(
+        root.path(),
+        &path,
+        &format!("{renamed} = \"{stars}\"\nx = 1\n"),
+    )
+    .expect("a value still named as a credential is written back");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{renamed} = \"{value}\"\nx = 1\n")
+    );
+}

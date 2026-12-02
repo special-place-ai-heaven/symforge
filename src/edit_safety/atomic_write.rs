@@ -90,7 +90,20 @@ pub(crate) fn restore_masked_runs<'a>(
         return Ok(borrowed);
     }
     match crate::knowledge::masking::restore_masked_runs(&current, &masks, content) {
-        Ok(Some(restored)) => Ok(std::borrow::Cow::Owned(restored)),
+        Ok(Some(restored)) => match crate::knowledge::masking::undetected_restore(
+            Some(&root),
+            &relative,
+            &current,
+            &masks,
+            content,
+            &restored,
+        ) {
+            Some(refusal) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                refusal.render(&relative),
+            )),
+            None => Ok(std::borrow::Cow::Owned(restored)),
+        },
         Ok(None) => Ok(borrowed),
         Err(refusal) => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
