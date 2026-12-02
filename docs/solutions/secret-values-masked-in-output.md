@@ -32,9 +32,12 @@ file is indexed with its real content and only the flagged values are hidden.
   `get_file_content`, `get_symbol`, byte slices, `inspect_match` and
   `get_symbol_context` start with one `── masked secret values ... ──` line
   listing `path:line KEY (shape)` for each value in the lines shown
-  (`masked_values_header`); in code mode `file_content` and `get_symbol` rows
-  carry the same text in a `masked_secrets` field. The line is printed only when
-  a masked value lies in the shown range, and only on a successful read.
+  (`masked_values_header`); in code mode `file_content`, `get_symbol`,
+  `find_references`, `find_dependents` and `search_text` rows carry the same
+  text in a `masked_secrets` field, judged per row over the lines that row shows
+  (its line, or its context window). The line is printed only when a masked
+  value lies in the shown range, and only on a successful read. Past five values
+  it ends `; N more (secret_findings lists them all)`.
 - Every MCP tool answer also passes `mask_strict`, which masks provider tokens
   and private keys found in free text (for example a query echoed back).
 - The team artifact (`export_artifact`) is built from masked bytes only and its
@@ -115,7 +118,19 @@ that matches neither is still rejected as a concurrent change.
   name, and for a literal found later in the expression the detector matched
   (`fetch().unwrap_or("...")`), whose finding the detector placed on the code
   before it. `total` and `files` count every finding in scope after the
-  tier filter; `omitted_rows` counts the rows the limit cut.
+  tier filter; `omitted_rows` counts the rows the limit cut. `path_prefix` is
+  read like any requested path (backslashes, a leading `./`, a trailing `/`);
+  when no indexed file lies under it, `next_step` says so instead of reporting
+  the scope clean. `next_step` advises per kind of row: values in code are moved
+  out (`secret_remediate` previews it), while rows in files secret by name
+  (`sensitive_path_rule`: `.env`, key and credential files, infrastructure
+  state) are told to keep the file out of git (`git rm --cached`), since the
+  file already is where such values live. Files a completed snapshot verify
+  still withholds are left out of the listing and the headline, as every other
+  read leaves them out, and `next_step` counts them. The MCP text marks a cut
+  `unscanned_files` list `(first K)`, and an unreadable dismissal store is
+  reported as unread now, with the listing reflecting the store as read when
+  each file was indexed.
 - `status`, `health`, `health_compact` and the session-start repo map start with
   a `WARNING:` line when the current publication holds `provider` or `likely`
   values: the count per kind and the first three as `path:line KEY (shape)`, so
@@ -125,6 +140,11 @@ that matches neither is still rejected as a concurrent change.
   says why they rank low. When the publication holds only `low` values there is
   no headline at all: a test key or a docs example token does not add a line to
   every status call.
+- MCP clients that show the model only `structuredContent` would lose that
+  headline, so `status` and `health` also put it on the project evidence as
+  `secrets_warning` (`record_secrets_warning`), which `structuredContent`
+  copies and the daemon receipt header carries to the proxy. The field is
+  absent when there is no headline.
 
 What the headline observes: the masks attached to the files of the publication
 that answered the call. It is computed on every call, never cached. When no index

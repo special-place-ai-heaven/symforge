@@ -992,6 +992,21 @@ fn header_names_masks_by_line_range_including_multi_line_values() {
 }
 
 #[test]
+fn a_cut_header_says_where_the_rest_is_listed() {
+    let text: String = (0..7)
+        .map(|seed| format!("{} = \"{}\"\n", pw(), synthetic(200 + seed, 24)))
+        .collect();
+    let masks = compute_masks(None, "src/many.py", text.as_bytes());
+    assert_eq!(masks.len(), 7);
+    let content = apply_masks(text.as_bytes(), &masks);
+    let header = masked_values_header("src/many.py", &content, &masks, None).unwrap();
+    assert!(
+        header.contains("; 2 more (secret_findings lists them all) ──"),
+        "{header}"
+    );
+}
+
+#[test]
 fn quoted_fallback_holding_separators_is_masked_whole() {
     let value = format!(
         "{}={};{},{}({})::<{}",

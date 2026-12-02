@@ -250,7 +250,7 @@ fn header_listing(shown: Vec<String>) -> Option<String> {
         .collect::<Vec<_>>()
         .join("; ");
     if more > 0 {
-        listed.push_str(&format!("; {more} more"));
+        listed.push_str(&format!("; {more} more (secret_findings lists them all)"));
     }
     Some(format!(
         "── masked secret values, shown as '*' of the same length; edits keep them: {listed} ──"

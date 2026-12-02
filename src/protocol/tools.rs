@@ -128,12 +128,17 @@ fn render_secret_findings(report: &serde_json::Value) -> String {
             .into_iter()
             .flatten()
             .filter_map(|path| path.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
+            .collect::<Vec<_>>();
+        let partial = if (listed.len() as u64) < count("unscanned_count") {
+            format!(" (first {})", listed.len())
+        } else {
+            String::new()
+        };
         lines.push(format!(
             "The secret detector could not scan {} file(s); their whole content is shown as '*' \
-             and they are not counted above: {listed}",
+             and they are not counted above{partial}: {}",
             count("unscanned_count"),
+            listed.join(", "),
         ));
     }
     lines.push(match report["dismissed"].as_u64() {
@@ -142,7 +147,8 @@ fn render_secret_findings(report: &serde_json::Value) -> String {
              listed."
         ),
         None => "Dismissal records on file: unknown (the dismissal store \
-                 .symforge/secret-dismissals.json could not be read, so every finding is listed)."
+                 .symforge/secret-dismissals.json could not be read now; the listing reflects \
+                 the store as read when each file was indexed)."
             .to_string(),
     });
     lines.push(format!(
@@ -1933,6 +1939,35 @@ fn typed_class(outcome: Option<ReadOutcome>) -> OutcomeClass {
 #[test]
 fn typed_class_without_a_recorded_outcome_fails_closed() {
     assert_eq!(typed_class(None), OutcomeClass::InternalFailure);
+}
+
+#[cfg(test)]
+#[test]
+fn a_cut_unscanned_list_says_it_is_partial_and_an_unread_store_says_when_it_was_read() {
+    let report = serde_json::json!({
+        "total": 0,
+        "unscanned_count": 3,
+        "unscanned_files": ["a.py", "b.py"],
+        "dismissed": null,
+        "next_step": "x",
+    });
+    let text = render_secret_findings(&report);
+    assert!(
+        text.contains(
+            "could not scan 3 file(s); their whole content is shown as '*' and they \
+                       are not counted above (first 2): a.py, b.py"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("so every finding is listed"), "{text}");
+    assert!(text.contains("could not be read now"), "{text}");
+    let whole = serde_json::json!({
+        "unscanned_count": 2,
+        "unscanned_files": ["a.py", "b.py"],
+        "dismissed": 0,
+    });
+    let text = render_secret_findings(&whole);
+    assert!(text.contains("above: a.py, b.py"), "{text}");
 }
 
 /// A `get_symbol` batch: found when any target was served; otherwise the

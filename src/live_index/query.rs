@@ -2105,23 +2105,42 @@ impl LiveIndex {
         self.files.iter().map(|(path, file)| (path, file.as_ref()))
     }
 
+    fn secret_scope_files(
+        &self,
+        path_prefix: Option<&str>,
+    ) -> impl Iterator<Item = (&String, &IndexedFile)> + '_ {
+        let prefix = path_prefix
+            .map(normalize_path_query)
+            .filter(|prefix| !prefix.is_empty());
+        self.all_files().filter(move |(path, _)| {
+            prefix.as_deref().is_none_or(|prefix| {
+                path.as_str() == prefix
+                    || path
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+        })
+    }
+
+    /// Indexed files under `path_prefix`, and how many of them a completed
+    /// snapshot verify still withholds.
+    pub fn secret_scope(&self, path_prefix: Option<&str>) -> (usize, usize) {
+        self.secret_scope_files(path_prefix)
+            .fold((0, 0), |(files, unverified), (path, _)| {
+                (
+                    files + 1,
+                    unverified + usize::from(self.unverified_since_restore(path).is_some()),
+                )
+            })
+    }
+
     pub fn secret_findings(
         &self,
         path_prefix: Option<&str>,
     ) -> Vec<(&str, &crate::knowledge::masking::MaskSpan)> {
-        let prefix = path_prefix
-            .map(|prefix| prefix.trim().trim_matches('/'))
-            .filter(|prefix| !prefix.is_empty());
         let mut rows: Vec<_> = self
-            .all_files()
-            .filter(|(path, _)| {
-                prefix.is_none_or(|prefix| {
-                    path.as_str() == prefix
-                        || path
-                            .strip_prefix(prefix)
-                            .is_some_and(|rest| rest.starts_with('/'))
-                })
-            })
+            .secret_scope_files(path_prefix)
+            .filter(|(path, _)| self.unverified_since_restore(path).is_none())
             .flat_map(|(path, file)| file.masks().iter().map(move |mask| (path.as_str(), mask)))
             .collect();
         rows.sort_by_cached_key(|(path, mask)| {
@@ -2138,6 +2157,7 @@ impl LiveIndex {
         crate::knowledge::masking::secrets_headline(
             self.files
                 .iter()
+                .filter(|(path, _)| self.unverified_since_restore(path).is_none())
                 .map(|(path, file)| (path.as_str(), file.masks())),
         )
     }

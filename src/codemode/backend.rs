@@ -2052,25 +2052,59 @@ const SECRET_FINDINGS_DEFAULT_LIMIT: u32 = 100;
 const SECRET_FINDINGS_MAX_LIMIT: u32 = 1000;
 const SECRET_FINDINGS_UNNAMED: &str = "(unnamed)";
 const SECRET_FINDINGS_NEXT_STEP: &str = "Move each value out of the code into an environment variable or a secret store and read it from there; secret_remediate with a row's id previews that change for you (action \"externalize\"). A value checked and found harmless can be dismissed by the operator.";
+const SECRET_BY_NAME_NEXT_STEP: &str = "Rows in files secret by name (.env files, key and credential files, infrastructure state) need no move: the file itself is where such values live. Make sure git ignores the file; if git already tracks it, take it out of git with git rm --cached <path> and keep the file local.";
 const SECRET_FINDINGS_NONE: &str = "No masked secret values in the indexed files in scope.";
 
-fn secret_findings_next_step(listed: usize, below: usize, unscanned: usize) -> String {
-    if listed > 0 {
-        SECRET_FINDINGS_NEXT_STEP.to_string()
-    } else if below > 0 {
+struct SecretFindingsCounts<'a> {
+    listed: usize,
+    by_name: usize,
+    below: usize,
+    unscanned: usize,
+    scope_files: usize,
+    unverified: usize,
+    prefix: Option<&'a str>,
+}
+
+fn secret_findings_next_step(counts: &SecretFindingsCounts<'_>) -> String {
+    let mut step = if counts.listed > 0 {
+        let mut parts = Vec::new();
+        if counts.listed > counts.by_name {
+            parts.push(SECRET_FINDINGS_NEXT_STEP);
+        }
+        if counts.by_name > 0 {
+            parts.push(SECRET_BY_NAME_NEXT_STEP);
+        }
+        parts.join(" ")
+    } else if let Some(prefix) = counts.prefix.filter(|_| counts.scope_files == 0) {
         format!(
-            "{below} less likely masked value(s) in scope were left out by min_tier; call \
-             secret_findings() without min_tier to list them."
+            "No indexed file is under {prefix}, so nothing was checked. Give path_prefix as a \
+             file or folder relative to the repository root, such as src or src/config.py."
         )
-    } else if unscanned > 0 {
+    } else if counts.below > 0 {
+        format!(
+            "{} less likely masked value(s) in scope were left out by min_tier; call \
+             secret_findings() without min_tier to list them.",
+            counts.below
+        )
+    } else if counts.unscanned > 0 {
         format!(
             "No masked secret values in the scanned files in scope, but the secret detector could \
-             not scan {unscanned} file(s) listed in unscanned_files: their whole content is shown \
-             as '*' and no value in them was checked. Check those files by hand outside SymForge."
+             not scan {} file(s) listed in unscanned_files: their whole content is shown \
+             as '*' and no value in them was checked. Check those files by hand outside SymForge.",
+            counts.unscanned
         )
     } else {
         SECRET_FINDINGS_NONE.to_string()
+    };
+    if counts.unverified > 0 {
+        step.push_str(&format!(
+            " {} file(s) in scope restored from the index snapshot are not verified since the \
+             snapshot restore and were left out; they are listed again once a re-read verifies \
+             them.",
+            counts.unverified
+        ));
     }
+    step
 }
 
 #[derive(Debug, Default, Deserialize, Serialize, schemars::JsonSchema)]
@@ -2101,7 +2135,9 @@ pub fn secret_findings_report(
             )
         })?,
     };
-    let found = live.secret_findings(input.path_prefix.as_deref());
+    let prefix = input.path_prefix.as_deref();
+    let (scope_files, unverified) = live.secret_scope(prefix);
+    let found = live.secret_findings(prefix);
     let unscanned: std::collections::BTreeSet<&str> = found
         .iter()
         .filter(|(_, mask)| mask.rule_id == crate::knowledge::INDETERMINATE_RULE_ID)
@@ -2147,7 +2183,18 @@ pub fn secret_findings_report(
         "unscanned_count": unscanned.len(),
         "unscanned_files": unscanned.iter().take(limit).collect::<Vec<_>>(),
         "dismissed": dismissed,
-        "next_step": secret_findings_next_step(rows.len(), below.len(), unscanned.len()),
+        "next_step": secret_findings_next_step(&SecretFindingsCounts {
+            listed: rows.len(),
+            by_name: rows
+                .iter()
+                .filter(|(path, _, _)| crate::knowledge::sensitive_path_rule(path).is_some())
+                .count(),
+            below: below.len(),
+            unscanned: unscanned.len(),
+            scope_files,
+            unverified,
+            prefix: prefix.map(str::trim).filter(|prefix| !prefix.is_empty()),
+        }),
     }))
 }
 
@@ -2807,5 +2854,78 @@ mod secret_findings_report_tests {
         let next = only["next_step"].as_str().unwrap();
         assert_ne!(next, SECRET_FINDINGS_NONE, "{only}");
         assert!(next.contains("could not scan"), "{only}");
+    }
+
+    fn report_in(shared: &crate::live_index::SharedIndex, prefix: &str) -> Value {
+        let input = SecretFindingsInput {
+            path_prefix: Some(prefix.to_string()),
+            ..SecretFindingsInput::default()
+        };
+        secret_findings_report(&shared.read(), None, &input).unwrap()
+    }
+
+    #[test]
+    fn a_prefix_is_read_like_a_requested_path_and_one_matching_nothing_says_so() {
+        let shared = index_with(&[("src/config/app.py", "secret.context-assignment")]);
+        for prefix in ["src\\config", "./src", "src/config/", " src "] {
+            let scoped = report_in(&shared, prefix);
+            assert_eq!(scoped["total"], 1, "{prefix}: {scoped}");
+        }
+        let typo = report_in(&shared, "scr");
+        assert_eq!(typo["total"], 0, "{typo}");
+        let next = typo["next_step"].as_str().unwrap();
+        assert_ne!(next, SECRET_FINDINGS_NONE, "{typo}");
+        assert!(next.starts_with("No indexed file is under scr"), "{typo}");
+    }
+
+    #[test]
+    fn files_secret_by_name_are_told_to_stay_out_of_git_not_to_move_their_values() {
+        let shared = index_with(&[
+            (".env", "path.environment-credentials"),
+            ("src/app.py", "secret.context-assignment"),
+        ]);
+        let both = report(&shared, None);
+        let next = both["next_step"].as_str().unwrap();
+        assert!(next.contains("secret_remediate"), "{both}");
+        assert!(next.contains("git rm --cached"), "{both}");
+
+        let env = report_in(&shared, ".env");
+        assert_eq!(env["total"], 1, "{env}");
+        let next = env["next_step"].as_str().unwrap();
+        assert!(!next.contains("secret_remediate"), "{env}");
+        assert!(next.contains("git rm --cached"), "{env}");
+    }
+
+    #[test]
+    fn restored_files_the_verify_withheld_stay_out_of_the_listing_and_the_headline() {
+        use crate::live_index::store::{SnapshotVerifyReport, SnapshotVerifyState};
+        let shared = index_with(&[
+            ("src/held.py", "secret.context-assignment"),
+            ("src/app.py", "secret.context-assignment"),
+        ]);
+        shared.write().snapshot_verify_state = SnapshotVerifyState::Completed(
+            SnapshotVerifyReport::from_mismatched_paths(vec!["src/held.py".to_string()])
+                .with_unverified(std::collections::BTreeMap::from([(
+                    "src/held.py".to_string(),
+                    "it could not be read".to_string(),
+                )])),
+        );
+        let all = report(&shared, None);
+        assert_eq!(all["total"], 1, "{all}");
+        assert_eq!(all["findings"][0]["path"], "src/app.py", "{all}");
+        let headline = shared
+            .read()
+            .secrets_headline()
+            .expect("src/app.py is listed");
+        assert!(!headline.contains("src/held.py"), "{headline}");
+
+        let held = report_in(&shared, "src/held.py");
+        assert_eq!(held["total"], 0, "{held}");
+        let next = held["next_step"].as_str().unwrap();
+        assert_ne!(next, SECRET_FINDINGS_NONE, "{held}");
+        assert!(
+            next.contains("not verified since the snapshot restore"),
+            "{held}"
+        );
     }
 }
