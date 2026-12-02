@@ -1716,6 +1716,19 @@ fn an_integer_out_of_its_field_range_is_noted_with_the_range_reason_not_its_type
 }
 
 #[test]
+fn a_negative_line_on_an_empty_file_never_claims_a_minimum_of_zero() {
+    let (_dir, backend) =
+        repo_backend(&[("src/lib.rs", "pub fn sample() {}\n"), ("src/empty.rs", "")]);
+    let notes = noted(&backend, r#"inspect_match(path="src/empty.rs", line=-1)"#);
+    assert!(!format!("{notes:?}").contains("minimum of 0"), "{notes:?}");
+    assert_eq!(
+        notes.first().map(String::as_str),
+        Some(r#"call 1 inspect_match: "line" = -1 is below its minimum of 1; 1 was used."#),
+        "{notes:?}"
+    );
+}
+
+#[test]
 fn a_negative_optional_integer_falls_back_to_its_default() {
     let (_dir, backend) = friction_backend();
     let (_value, notes) = served(
@@ -2583,6 +2596,29 @@ fn a_text_search_with_no_code_match_serves_text_files_with_a_note() {
 }
 
 #[test]
+fn a_literal_search_whose_only_match_is_in_a_test_file_serves_it_with_a_note() {
+    let (_dir, backend) = repo_backend(&[
+        ("src/lib.rs", "pub fn sample() {}\n"),
+        ("tests/x.rs", "fn only_in_tests_marker() {}\n"),
+    ]);
+    let (value, notes) = served(
+        &backend,
+        r#"[row["path"] for row in search_text(query="only_in_tests_marker")]"#,
+    );
+    assert_eq!(value, json!(["tests/x.rs"]));
+    assert_eq!(
+        notes,
+        vec![
+            "call 1 search_text: No rows outside tests, generated and vendored files; these rows come from them."
+                .to_owned()
+        ]
+    );
+    let (value, notes) = served(&backend, r#"search_text(query="no_such_marker_anywhere")"#);
+    assert_eq!(value, json!([]));
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+#[test]
 fn a_text_file_fallback_still_counts_the_withheld_code_files() {
     let canary = "synthetic-canary-".repeat(5);
     let refused = format!("password = \"{canary}\"\nhygiene = 1\n");
@@ -2623,7 +2659,7 @@ fn a_code_search_with_rows_notes_text_files_that_also_match() {
     assert_eq!(
         notes,
         vec![
-            "call 1 search_text: Text files also match, e.g. CLAUDE.md; select them with path_prefix or glob."
+            "call 1 search_text: Text files (docs, templates) also match; select them with path_prefix or glob."
                 .to_owned()
         ]
     );

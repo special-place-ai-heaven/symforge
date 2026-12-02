@@ -1329,9 +1329,9 @@ fn execute_value_on_generation(
                 input.max_per_file = Some(u32::MAX);
             }
             let refused = search_refusal_predicate(generation);
-            let search_in = |scope| {
+            let search_in = |input: &crate::protocol::tools::SearchTextInput, scope| {
                 crate::index_lifecycle::guidance::search::execute_text_search_for_code_mode(
-                    generation, &input, &refused, scope,
+                    generation, input, &refused, scope,
                 )
                 .map_err(CodeBackendError::invalid_args)
             };
@@ -1346,27 +1346,43 @@ fn execute_value_on_generation(
                 )
                 .map_err(|e| CodeBackendError::invalid_args(format!("{e:?}")))
             };
-            let mut exec = search_in(crate::live_index::search::SearchScope::Code)?;
+            let mut exec = search_in(&input, crate::live_index::search::SearchScope::Code)?;
             let mut code_scope = None;
             if !exec.structural && no_rows(&exec) {
-                let text = search_in(crate::live_index::search::SearchScope::Text)?;
+                let text = search_in(&input, crate::live_index::search::SearchScope::Text)?;
                 if !no_rows(&text) {
                     notes.push(text_files_served(exec.options.noise_policy.include_tests));
                     let unparsed = exec.result.as_ref().map_or(0, |found| found.unparsed_files);
                     code_scope = Some((withheld_in(&exec.options, exec.structural)?, unparsed));
                     exec = text;
+                } else if exec.result.is_ok()
+                    && !matches!(
+                        exec.options.noise_policy,
+                        crate::live_index::search::NoisePolicy {
+                            include_tests: true,
+                            include_generated: true,
+                            include_vendor: true,
+                            ..
+                        }
+                    )
+                {
+                    input.include_tests = Some(true);
+                    input.include_generated = Some(true);
+                    input.include_vendor = Some(true);
+                    let wide = search_in(&input, crate::live_index::search::SearchScope::Code)?;
+                    if !no_rows(&wide) {
+                        notes.push(SKIPPED_CLASSES_SERVED.to_owned());
+                        exec = wide;
+                    }
                 }
             } else if !exec.structural
                 && input.group_by.as_deref() != Some("count")
                 && exec.result.is_ok()
-                && let Ok(text) = search_in(crate::live_index::search::SearchScope::Text)
+                && let Ok(text) = search_in(&input, crate::live_index::search::SearchScope::Text)
                 && let Ok(found) = &text.result
-                && let Some(file) = found.files.iter().find(|file| !file.matches.is_empty())
+                && found.files.iter().any(|file| !file.matches.is_empty())
             {
-                notes.push(format!(
-                    "Text files also match, e.g. {}; select them with path_prefix or glob.",
-                    file.path
-                ));
+                notes.push(TEXT_FILES_ALSO_MATCH.to_owned());
             }
             let res = exec.result.map_err(|e| match e {
                 crate::live_index::search::TextSearchError::EmptyQueryOrTerms => {
@@ -1929,6 +1945,19 @@ fn execute_value_on_generation(
 
         CodeReadOp::InspectMatch => {
             let requested_line = kwargs.get("line").and_then(integer_of);
+            let line_cap = requested_line
+                .filter(|line| *line < 1 || *line > i128::from(u32::MAX))
+                .map(|line| {
+                    crate::index_lifecycle::guidance::argument_values::clamped(
+                        "line",
+                        line,
+                        1,
+                        u64::from(u32::MAX),
+                    )
+                });
+            if let Some((used, _)) = &line_cap {
+                kwargs.insert("line".to_owned(), json!(used));
+            }
             let input: crate::protocol::tools::InspectMatchInput =
                 decode_op_args(op, kwargs, notes)?;
             let norm_path =
@@ -1949,29 +1978,20 @@ fn execute_value_on_generation(
             } = &view
                 && let Ok(last) = u32::try_from(*total_lines)
                 && last > 0
+                && *line > last
             {
                 let shown = requested_line.unwrap_or(i128::from(*line));
-                let (used, sentence) = if *line == 0 {
-                    (
-                        1,
-                        format!("\"line\" = {shown} is below its minimum of 1; 1 was used."),
-                    )
-                } else {
-                    (
-                        last,
-                        format!(
-                            "\"line\" = {shown} is past the end of {path} ({total_lines} lines); {last} was used."
-                        ),
-                    )
-                };
-                notes.retain(|note| !note.starts_with("\"line\" = "));
-                notes.push(sentence);
+                notes.push(format!(
+                    "\"line\" = {shown} is past the end of {path} ({total_lines} lines); {last} was used."
+                ));
                 view = generation.live.capture_inspect_match_view(
                     &norm_path,
-                    used,
+                    last,
                     input.context,
                     input.sibling_limit,
                 );
+            } else if let Some((_, sentence)) = line_cap {
+                notes.push(sentence);
             }
             match view {
                 InspectMatchView::Found(found) => {
@@ -2934,6 +2954,12 @@ fn within_integer_type<T: serde::de::DeserializeOwned>(
         name, number, 0, max,
     ))
 }
+
+const TEXT_FILES_ALSO_MATCH: &str =
+    "Text files (docs, templates) also match; select them with path_prefix or glob.";
+
+const SKIPPED_CLASSES_SERVED: &str =
+    "No rows outside tests, generated and vendored files; these rows come from them.";
 
 fn text_files_served(tests_searched: bool) -> String {
     let skipped = if tests_searched {
