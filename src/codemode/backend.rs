@@ -2651,7 +2651,7 @@ fn decode_op_args_and_drops<T: serde::de::DeserializeOwned>(
     let absent: Vec<&str> = valid
         .iter()
         .copied()
-        .filter(|name| !given.contains(name) || dropped.iter().any(|(param, _)| param == name))
+        .filter(|name| !given.contains(name) || dropped.iter().any(|(param, _)| param == *name))
         .collect();
     match outcome {
         Ok((decoded, unknown)) => {
@@ -2719,7 +2719,7 @@ type StrictDecode<T> = Result<
     crate::index_lifecycle::guidance::request_refusal::StrictError,
 >;
 
-type DroppedArgument = (&'static str, String);
+type DroppedArgument = (String, String);
 
 fn decode_dropping_unreadable<T: serde::de::DeserializeOwned>(
     op: CodeReadOp,
@@ -2746,15 +2746,28 @@ fn decode_dropping_unreadable<T: serde::de::DeserializeOwned>(
     if let Some(name) = missing(error) {
         return Err(needs_argument(op, &name));
     }
-    let optional: Vec<&'static crate::codemode::catalog::ParamSpec> = params
-        .iter()
-        .filter(|p| !p.required && kwargs.contains_key(p.name))
+    let optional: Vec<(String, &'static str)> = kwargs
+        .keys()
+        .filter_map(|key| match params.iter().find(|p| p.name == key) {
+            Some(param) if param.required => None,
+            Some(param) => Some((key.clone(), param.py_type)),
+            None => Some((key.clone(), "")),
+        })
         .collect();
     let mut base = kwargs.clone();
-    for param in &optional {
-        base.remove(param.name);
+    for (name, _) in &optional {
+        base.remove(name);
     }
-    match decode_noting_unknown::<T>(Value::Object(base.clone())) {
+    let base_outcome = match decode_noting_unknown::<T>(Value::Object(base.clone())) {
+        Err(base_error) => {
+            if let Some(name) = missing(&base_error) {
+                return Err(needs_argument(op, &name));
+            }
+            cap_required_integers::<T>(op, &mut base, &mut kwargs, notes)
+        }
+        decoded => decoded,
+    };
+    match base_outcome {
         Ok((_, unknown)) => {
             for key in &unknown {
                 if let [top] = key.0.as_slice() {
@@ -2762,10 +2775,7 @@ fn decode_dropping_unreadable<T: serde::de::DeserializeOwned>(
                 }
             }
         }
-        Err(base_error) => {
-            if let Some(name) = missing(&base_error) {
-                return Err(needs_argument(op, &name));
-            }
+        Err(_) => {
             if let Some(param) = params
                 .iter()
                 .find(|p| p.required && kwargs.get(p.name).is_some_and(|v| !fits(p.py_type, v)))
@@ -2781,54 +2791,102 @@ fn decode_dropping_unreadable<T: serde::de::DeserializeOwned>(
         }
     }
     let mut dropped = Vec::new();
-    for param in optional {
-        let Some(value) = kwargs.get(param.name).cloned() else {
+    for (name, py_type) in optional {
+        let Some(value) = kwargs.get(&name).cloned() else {
             continue;
         };
-        let mut trial = base.clone();
-        trial.insert(param.name.to_owned(), value.clone());
-        if let Err(err) = decode_noting_unknown::<T>(Value::Object(trial)) {
-            if let Some((used, sentence)) = within_integer_type::<T>(&base, param.name, &value) {
-                kwargs.insert(param.name.to_owned(), json!(used));
+        if let Err(err) = decode_noting_unknown::<T>(Value::Object(with(&base, &name, &value))) {
+            if let Some((used, sentence)) = within_integer_type::<T>(&base, &name, &value, false) {
+                kwargs.insert(name, json!(used));
                 notes.push(sentence);
                 continue;
             }
-            kwargs.remove(param.name);
+            kwargs.remove(&name);
             let reason = match err {
-                _ if !fits(param.py_type, &value) => {
-                    format!("not {}", py_type_phrase(param.py_type))
+                _ if !fits(py_type, &value) => format!("not {}", py_type_phrase(py_type)),
+                _ if integer_of(&value).is_some_and(|n| n < 0)
+                    && !takes::<T>(&base, &name, json!(-1)) =>
+                {
+                    "below its minimum of 0".to_owned()
                 }
                 StrictError::Decode(err) => redact_values(&err.to_string()),
                 StrictError::Unknown(unknown) => redact_values(&unknown.to_string()),
             };
-            dropped.push((param.name, reason));
+            dropped.push((name, reason));
         }
     }
     Ok((decode_noting_unknown::<T>(Value::Object(kwargs)), dropped))
 }
 
-fn within_integer_type<T: serde::de::DeserializeOwned>(
+fn cap_required_integers<T: serde::de::DeserializeOwned>(
+    op: CodeReadOp,
+    base: &mut Map<String, Value>,
+    kwargs: &mut Map<String, Value>,
+    notes: &mut Vec<String>,
+) -> StrictDecode<T> {
+    let mut trial = base.clone();
+    let mut capped = Vec::new();
+    for param in op.descriptor().params.iter().filter(|p| p.required) {
+        if let Some(value) = trial.get(param.name).cloned()
+            && let Some((used, sentence)) =
+                within_integer_type::<T>(&trial, param.name, &value, true)
+        {
+            trial.insert(param.name.to_owned(), json!(used));
+            capped.push((param.name, used, sentence));
+        }
+    }
+    let outcome = crate::index_lifecycle::guidance::request_refusal::decode_noting_unknown::<T>(
+        Value::Object(trial.clone()),
+    );
+    if outcome.is_ok() {
+        for (name, used, sentence) in capped {
+            kwargs.insert(name.to_owned(), json!(used));
+            notes.push(sentence);
+        }
+        *base = trial;
+    }
+    outcome
+}
+
+fn with(base: &Map<String, Value>, name: &str, value: &Value) -> Map<String, Value> {
+    let mut trial = base.clone();
+    trial.insert(name.to_owned(), value.clone());
+    trial
+}
+
+fn takes<T: serde::de::DeserializeOwned>(
     base: &Map<String, Value>,
     name: &str,
-    value: &Value,
-) -> Option<(u64, String)> {
-    use crate::index_lifecycle::guidance::request_refusal::decode_noting_unknown;
+    value: Value,
+) -> bool {
+    crate::index_lifecycle::guidance::request_refusal::decode_noting_unknown::<T>(Value::Object(
+        with(base, name, &value),
+    ))
+    .is_ok()
+}
 
-    let number = match value {
+fn integer_of(value: &Value) -> Option<i128> {
+    match value {
         Value::Number(number) => number
             .as_i64()
             .map(i128::from)
             .or_else(|| number.as_u64().map(i128::from)),
         Value::String(text) => text.trim().parse::<i128>().ok(),
         _ => None,
-    }?;
-    let decodes = |bound: u64| {
-        let mut trial = base.clone();
-        trial.insert(name.to_owned(), json!(bound));
-        decode_noting_unknown::<T>(Value::Object(trial)).is_ok()
-    };
+    }
+}
+
+fn within_integer_type<T: serde::de::DeserializeOwned>(
+    base: &Map<String, Value>,
+    name: &str,
+    value: &Value,
+    negative_to_zero: bool,
+) -> Option<(u64, String)> {
+    let number = integer_of(value)?;
+    let decodes = |bound: u64| takes::<T>(base, name, json!(bound));
     let max = if number < 0 {
-        decodes(0).then_some(u64::MAX)?
+        (negative_to_zero && !takes::<T>(base, name, json!(-1)) && decodes(0))
+            .then_some(u64::MAX)?
     } else {
         [
             u64::MAX,

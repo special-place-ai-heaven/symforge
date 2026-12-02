@@ -1686,6 +1686,43 @@ fn an_integer_out_of_its_field_range_is_noted_with_the_range_reason_not_its_type
         !format!("{:?}", out.notes).contains("expected u"),
         "{out:?}"
     );
+    let (value, notes) = served(
+        &backend,
+        r#"inspect_match(path="src/lib.rs", line=99999999999)"#,
+    );
+    assert!(value.get("excerpt").is_some(), "{value}");
+    assert_eq!(
+        notes.first().map(String::as_str),
+        Some(
+            r#"call 1 inspect_match: "line" = 99999999999 is above its maximum of 4294967295; 4294967295 was used."#
+        ),
+        "{notes:?}"
+    );
+    let (value, notes) = served(&backend, r#"inspect_match(path="src/lib.rs", line=-1)"#);
+    assert!(value.get("excerpt").is_some(), "{value}");
+    assert_eq!(
+        notes.first().map(String::as_str),
+        Some(r#"call 1 inspect_match: "line" = -1 is below its minimum of 0; 0 was used."#),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn a_negative_optional_integer_falls_back_to_its_default() {
+    let (_dir, backend) = friction_backend();
+    let (_value, notes) = served(
+        &backend,
+        r#"inspect_match(path="src/lib.rs", line=1, sibling_limit=-1)"#,
+    );
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 inspect_match: Ignored "sibling_limit": below its minimum of 0; the default was used."#
+                .to_owned()
+        ]
+    );
+    let notes = noted(&backend, r#"what_changed(since="-99999999999999999999")"#);
+    assert!(!format!("{notes:?}").contains("minimum of 0"), "{notes:?}");
 }
 
 #[test]
