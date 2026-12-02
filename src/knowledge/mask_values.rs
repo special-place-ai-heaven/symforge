@@ -55,10 +55,11 @@ fn shareable(bytes: &[u8], mask: &MaskSpan) -> Option<(Range<usize>, bool)> {
     let key = mask.key_name.as_deref();
     let structural =
         !mask.rule_id.starts_with("path.") || mask.rule_id == "path.private-key-material";
-    if structural || value_looks_random(value, key, true) {
+    if value_looks_random(value, key, true) {
         return Some((range, false));
     }
-    (names_credential(key) && is_hunted_literal(value, key)).then_some((range, true))
+    (structural || (names_credential(key) && is_hunted_literal(value, key)))
+        .then_some((range, true))
 }
 
 fn known_value(path: &str, bytes: &[u8], mask: &MaskSpan) -> Option<KnownValue> {

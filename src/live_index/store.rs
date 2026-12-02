@@ -13139,6 +13139,38 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_url_password_is_masked_where_it_repeats_as_a_whole_word_only() {
+        let tmp = TempDir::new().unwrap();
+        let password = ["sun", "flowers"].concat();
+        write_file(
+            tmp.path(),
+            "tests/fixtures/conf.py",
+            &format!("url = \"postgres://admin:{password}@db.internal.corp/app\"\n"),
+        );
+        let garden = format!("{password}_planted = 3\nlabel = \"{password}\"\n");
+        write_file(tmp.path(), "src/garden.py", &garden);
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let index = shared.read();
+        assert!(
+            !index
+                .get_file("tests/fixtures/conf.py")
+                .unwrap()
+                .masks()
+                .is_empty()
+        );
+        let served =
+            String::from_utf8(index.get_file("src/garden.py").unwrap().content.clone()).unwrap();
+        assert!(
+            served.starts_with(&format!("{password}_planted = 3\n")),
+            "an identifier that contains the password is masked"
+        );
+        assert!(
+            served.ends_with(&format!("label = \"{}\"\n", "*".repeat(password.len()))),
+            "the repeated password is served"
+        );
+    }
+
+    #[test]
     fn a_plain_or_short_value_in_a_secret_by_name_file_is_not_hunted_elsewhere() {
         let tmp = TempDir::new().unwrap();
         write_file(

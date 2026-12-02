@@ -291,7 +291,11 @@ fn value_mask(bytes: &[u8], range: Range<usize>, rule_id: &str, line: u32) -> Ma
     let shape = describe_secret_shape(&bytes[range.clone()], rule_id);
     let (start, key_name) = match key_before(bytes, range.start) {
         Some(key) if !looks_like_name(&bytes[key.clone()]) => (
-            key.start,
+            if rule_id == URI_CREDENTIALS_RULE_ID {
+                range.start
+            } else {
+                key.start
+            },
             key_before(bytes, key.start).and_then(|outer| name_of(&bytes[outer])),
         ),
         Some(key) => (range.start, name_of(&bytes[key])),

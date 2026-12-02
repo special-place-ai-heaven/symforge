@@ -1368,7 +1368,7 @@ fn a_rename_to_another_credential_key_name_writes_the_value_back() {
 fn a_test_name_prefix_outside_a_test_runner_does_not_hide_a_finding() {
     let value = synthetic(85, 24);
     let rust = format!("let {} = \"{value}\";\n", pw());
-    assert_eq!(tier("src/bin/test_install_upgrade.rs", &rust), ["likely"]);
+    assert_eq!(tier("src/bin/test_seed_loader.rs", &rust), ["likely"]);
     let shell = format!("{}=\"{value}\"\n", ["DB_PASS", "WORD"].concat());
     assert_eq!(tier("scripts/test_deploy.sh", &shell), ["likely"]);
     let python = format!("{} = \"{value}\"\n", pw());
