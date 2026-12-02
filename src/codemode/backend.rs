@@ -1340,7 +1340,7 @@ fn execute_value_on_generation(
             if !exec.structural && no_rows(&exec) {
                 let text = search_in(crate::live_index::search::SearchScope::Text)?;
                 if !no_rows(&text) {
-                    notes.push(TEXT_FILES_SERVED.to_owned());
+                    notes.push(text_files_served(exec.options.noise_policy.include_tests));
                     exec = text;
                 }
             }
@@ -2906,7 +2906,14 @@ fn within_integer_type<T: serde::de::DeserializeOwned>(
     ))
 }
 
-const TEXT_FILES_SERVED: &str = "No code matched; these rows come from text files (docs, templates), which search_text searches when code has no match.";
+fn text_files_served(tests_searched: bool) -> String {
+    let skipped = if tests_searched {
+        ""
+    } else {
+        " (test files skipped; include_tests=True searches them)"
+    };
+    format!("No code rows in scope{skipped}; these rows come from text files (docs, templates).")
+}
 
 fn needs_argument(op: CodeReadOp, name: &str) -> CodeBackendError {
     CodeBackendError::invalid_args(format!(

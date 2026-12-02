@@ -526,7 +526,8 @@ fn execute_text_search_inner(
         })
         .flatten();
     // FR-029: a code search with no match still says what the documentation holds.
-    let hidden_documentation = (!count_mode
+    let hidden_documentation = (compact
+        && !count_mode
         && matches!(&result, Ok(found) if found.files.is_empty()))
     .then(|| hidden_documentation_matches(&options, |opts| run(effective_query.as_deref(), opts)))
     .flatten();

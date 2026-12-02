@@ -2556,10 +2556,21 @@ fn a_text_search_with_no_code_match_serves_text_files_with_a_note() {
     assert_eq!(
         out.notes,
         vec![
-            "call 1 search_text (+2 more calls): No code matched; these rows come from text files (docs, templates), which search_text searches when code has no match."
+            "call 1 search_text (+2 more calls): No code rows in scope (test files skipped; include_tests=True searches them); these rows come from text files (docs, templates)."
                 .to_owned()
         ],
         "{out:?}"
+    );
+    let (_value, notes) = served(
+        &backend,
+        r#"search_text(query="Documentation hygiene", include_tests=True)"#,
+    );
+    assert_eq!(
+        notes,
+        vec![
+            "call 1 search_text: No code rows in scope; these rows come from text files (docs, templates)."
+                .to_owned()
+        ]
     );
 }
 
