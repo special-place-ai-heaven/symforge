@@ -16,6 +16,7 @@ pub struct MaskedRunRefusal {
     pub shape: String,
     pub copied: bool,
     pub twin_line: Option<u32>,
+    pub literal_hint: bool,
 }
 
 pub fn holds_mask_run(bytes: &[u8]) -> bool {
@@ -45,15 +46,23 @@ impl MaskedRunRefusal {
         }
         let what = if self.copied {
             "copies the masked secret value"
+        } else if self.literal_hint {
+            "holds a run of '*' that may be part of the masked secret value"
         } else {
             "keeps only part of the masked secret value, or moves it off its line,"
+        };
+        let literal = if self.literal_hint {
+            " If this run of '*' is literal text you mean to write, write it as fewer than four \
+             '*' or with another character."
+        } else {
+            ""
         };
         format!(
             "{relative_path}:{}:{}: the new text {what}{key} from line {} ({}). A run of '*' that \
              masks a secret is written back as the real value when the whole run stays on its \
              line, even if other text on that line or around it changes. Keep that run whole \
              on its line, or replace the whole run with new text, for example an environment \
-             variable lookup. Nothing was written.",
+             variable lookup.{literal} Nothing was written.",
             self.new_line, self.column, self.mask_line, self.shape
         )
     }
@@ -382,6 +391,7 @@ impl Restorer<'_> {
                     shape: mask.shape.clone(),
                     copied: false,
                     twin_line: Some(u32::try_from(twin + 1).unwrap_or(u32::MAX)),
+                    literal_hint: false,
                 });
             }
         }
@@ -448,6 +458,7 @@ impl Restorer<'_> {
             shape: mask.shape.clone(),
             copied,
             twin_line: None,
+            literal_hint: false,
         }
     }
 }
@@ -544,7 +555,9 @@ pub fn restore_masked_runs(
                 continue;
             }
             if let Some((segment, copied)) = restorer.loose_leftover(&run) {
-                return Err(restorer.refusal(new_line, &run, segment, copied));
+                let mut refusal = restorer.refusal(new_line, &run, segment, copied);
+                refusal.literal_hint = !copied && segment.cols.len() != run.len();
+                return Err(refusal);
             }
         }
     }

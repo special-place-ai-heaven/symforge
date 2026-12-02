@@ -1184,3 +1184,22 @@ fn deleting_a_masked_line_whose_twin_is_fenced_by_a_kept_line_keeps_the_twin() {
         format!("MODE=prod\nDB_PASSWORD={second}\n")
     );
 }
+
+#[test]
+fn a_shorter_literal_star_default_that_replaces_a_masked_value_gets_a_next_step() {
+    let (root, path, key, value) = write_fixture(61);
+    let original = std::fs::read_to_string(&path).unwrap();
+    let error = write(
+        root.path(),
+        &path,
+        &format!("{key} = os.environ.get(\"APP_KEY\", \"********\")\nx = 1\n"),
+    )
+    .expect_err("an unrestored value with a new run of '*' stays refused");
+    let message = error.to_string();
+    assert!(message.contains("literal"), "{message}");
+    assert!(message.contains("fewer than four '*'"), "{message}");
+    assert!(!message.contains("keeps only part"), "{message}");
+    assert!(message.contains("Nothing was written"), "{message}");
+    assert_no_window(&message, &value);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+}
