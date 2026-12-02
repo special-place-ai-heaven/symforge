@@ -3034,7 +3034,8 @@ fn within_integer_type<T: serde::de::DeserializeOwned>(
 const TEXT_FILES_ALSO_MATCH: &str =
     "Text files (docs, templates) also match; select them with path_prefix or glob.";
 
-const TEXT_FILES_IN_SELECTION_ALSO_MATCH: &str = "Text files (docs, templates) in this selection also match; a glob on their extension selects them.";
+const TEXT_FILES_IN_SELECTION_ALSO_MATCH: &str =
+    "Text files (docs, templates) in this selection also match; a glob naming them selects them.";
 
 const SKIPPED_CLASSES_SERVED: &str =
     "No rows outside tests, generated and vendored files; these rows come from them.";

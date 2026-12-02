@@ -2655,6 +2655,37 @@ fn a_text_file_fallback_still_counts_the_withheld_code_files() {
 }
 
 #[test]
+fn a_widened_text_file_fallback_still_counts_the_withheld_code_files() {
+    let canary = "synthetic-canary-".repeat(5);
+    let refused = format!("password = \"{canary}\"\nforbidden_path_marker = 1\n");
+    let (_dir, backend) = repo_backend(&[
+        ("a.py", refused.as_str()),
+        ("src/lib.rs", "pub fn sample() {}\n"),
+        (
+            "tests/fixtures/t/path_absent.rs.in",
+            "use x;\n\nfn forbidden_path_marker() {}\n",
+        ),
+    ]);
+    let out = CodeModeRunner::default().execute(
+        r#"[row["path"] for row in search_text(query="forbidden_path_marker")]"#,
+        &backend,
+    );
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+    assert_eq!(
+        out.value,
+        Some(json!(["tests/fixtures/t/path_absent.rs.in"])),
+        "{out:?}"
+    );
+    let notices = serde_json::to_value(&out.notices).unwrap();
+    assert_eq!(notices[0]["withheld_files"], 1, "{notices}");
+    assert_eq!(
+        notices[0]["withheld_listed"][0]["path"], "a.py",
+        "{notices}"
+    );
+    assert!(!notices.to_string().contains(&canary), "{notices}");
+}
+
+#[test]
 fn a_code_search_with_rows_notes_text_files_that_also_match() {
     let (_dir, backend) = repo_backend(&[
         (
@@ -2759,7 +2790,7 @@ fn the_text_files_note_skips_rows_already_served_and_selections_already_made() {
     assert_eq!(
         notes,
         vec![
-            "call 1 search_text: Text files (docs, templates) in this selection also match; a glob on their extension selects them."
+            "call 1 search_text: Text files (docs, templates) in this selection also match; a glob naming them selects them."
                 .to_owned()
         ]
     );
