@@ -409,6 +409,7 @@ pub fn run_query_cli(args: QueryCliArgs) -> anyhow::Result<MainExit> {
                     op,
                     completeness: result.completeness,
                     withheld: result.withheld,
+                    omitted_rows_each: false,
                     more_calls: 0,
                 }]);
             }

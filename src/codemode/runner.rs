@@ -776,10 +776,7 @@ fn execute_script_inner(
                         }
                         match attempt {
                             Ok(mut result) => {
-                                if let Some(kind) = missed_kind(op, &result) {
-                                    trail.missed_calls += 1;
-                                    trail.count_kind(kind);
-                                }
+                                let missed = missed_kind(op, &result);
                                 result.withheld.retain(|meta| {
                                     !notices.iter().any(|notice| notice.withheld.contains(meta))
                                 });
@@ -818,6 +815,8 @@ fn execute_script_inner(
                                                 .completeness
                                                 .omitted_rows
                                                 .max(result.completeness.omitted_rows);
+                                            seen.omitted_rows_each =
+                                                seen.completeness.omitted_rows > 0;
                                             seen.more_calls += 1;
                                         }
                                         None => {
@@ -827,6 +826,7 @@ fn execute_script_inner(
                                                 op,
                                                 completeness: result.completeness,
                                                 withheld: result.withheld,
+                                                omitted_rows_each: false,
                                                 more_calls: 0,
                                             });
                                         }
@@ -839,6 +839,10 @@ fn execute_script_inner(
                                 let converted = json_to_monty(&val);
                                 match converted {
                                     Ok(obj) => {
+                                        if let Some(kind) = missed {
+                                            trail.missed_calls += 1;
+                                            trail.count_kind(kind);
+                                        }
                                         trail.keep(call_no, op, &val, limits.max_output_chars);
                                         drop_json_iteratively(val);
                                         ExtFunctionResult::Return(obj)
@@ -872,6 +876,7 @@ fn execute_script_inner(
                                         op,
                                         completeness: super::CodeReadCompleteness::default(),
                                         withheld: std::mem::take(&mut backend_err.withheld),
+                                        omitted_rows_each: false,
                                         more_calls: 0,
                                     });
                                 }

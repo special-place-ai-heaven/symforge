@@ -452,9 +452,21 @@ for i in range(70):
         .as_array()
         .unwrap()
         .iter()
-        .map(|n| json!([n["call"], n["op"], n["omitted_rows"], n["more_calls"]]))
+        .map(|n| {
+            json!([
+                n["call"],
+                n["op"],
+                n["omitted_rows"],
+                n["omitted_rows_each"],
+                n["more_calls"]
+            ])
+        })
         .collect();
-    assert_eq!(rows, vec![json!([1, "search_files", 2, 63])], "{output}");
+    assert_eq!(
+        rows,
+        vec![json!([1, "search_files", 2, true, 63])],
+        "{output}"
+    );
 }
 
 #[test]

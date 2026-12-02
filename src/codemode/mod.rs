@@ -155,6 +155,8 @@ pub struct CodeReadNotice {
     pub completeness: CodeReadCompleteness,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub withheld: Vec<crate::protocol::withheld::WithheldMeta>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub omitted_rows_each: bool,
     #[serde(default, skip_serializing_if = "no_more_calls")]
     pub more_calls: usize,
 }
@@ -204,11 +206,20 @@ impl ExecuteOutcome {
             ExecuteStatus::Ok
                 if self.calls > 0 && self.failed_calls + self.missed_calls >= self.calls =>
             {
+                let all_failed = self.failed_calls >= self.calls;
                 self.failure_kinds
                     .iter()
                     .map(|kind| failure_class(kind))
+                    .filter(|class| {
+                        all_failed
+                            || matches!(class, OutcomeClass::NotFound | OutcomeClass::EmptyResult)
+                    })
                     .max_by_key(|class| failure_rank(*class))
-                    .unwrap_or(OutcomeClass::InternalFailure)
+                    .unwrap_or(if all_failed {
+                        OutcomeClass::InternalFailure
+                    } else {
+                        OutcomeClass::EmptyResult
+                    })
             }
             ExecuteStatus::Ok => OutcomeClass::Found,
             ExecuteStatus::Error

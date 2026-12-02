@@ -1645,6 +1645,12 @@ fn a_script_whose_every_call_missed_is_not_reported_found() {
     assert_eq!(out.outcome_class(), OutcomeClass::Found, "{out:?}");
     let out = CodeModeRunner::default().execute(r#"search_text(query="qqzzxx_absent")"#, &backend);
     assert_eq!(out.outcome_class(), OutcomeClass::EmptyResult, "{out:?}");
+    let out = CodeModeRunner::default().execute(
+        r#"[search_text(query="qqzzxx_absent"), inspect_match(path="src/lib.rs")]"#,
+        &backend,
+    );
+    assert_eq!(out.failed_calls, 1, "{out:?}");
+    assert_eq!(out.outcome_class(), OutcomeClass::EmptyResult, "{out:?}");
 
     let (_empty, backend) = repo_backend(&[]);
     let out = CodeModeRunner::default().execute(
