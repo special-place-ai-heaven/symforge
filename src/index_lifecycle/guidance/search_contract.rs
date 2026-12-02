@@ -102,9 +102,9 @@ pub struct SearchTextInput {
     /// Default false -- personal sidecars rarely answer code questions.
     #[serde(default, deserialize_with = "lenient_bool")]
     pub include_personal_tooling: Option<bool>,
-    /// Optional repo-relative include glob, for example `src/**/*.ts`; a glob with no `/` matches at any depth, like `rg -g`.
+    /// Include glob, e.g. `src/**/*.ts`; without `/` it matches at any depth, like `rg -g`.
     pub glob: Option<String>,
-    /// Optional repo-relative exclude glob, for example `*.spec.ts`; a glob with no `/` matches at any depth, like `rg -g`.
+    /// Exclude glob, same form, e.g. `*.spec.ts`.
     pub exclude_glob: Option<String>,
     /// Optional symmetric number of surrounding lines to render around each match.
     #[serde(default, deserialize_with = "lenient_u32")]
