@@ -1631,6 +1631,36 @@ fn a_script_whose_only_call_is_outside_code_mode_is_not_reported_found() {
 }
 
 #[test]
+fn a_script_whose_every_call_missed_is_not_reported_found() {
+    use symforge::protocol::result_status::OutcomeClass;
+
+    let (_dir, backend) = friction_backend();
+    let out = CodeModeRunner::default().execute(r#"get_symbol(name="qqzzxx_absent")"#, &backend);
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+    assert_eq!(out.outcome_class(), OutcomeClass::NotFound, "{out:?}");
+    let out = CodeModeRunner::default().execute(
+        r#"[get_symbol(name="qqzzxx_absent"), search_text(query="sample_target")]"#,
+        &backend,
+    );
+    assert_eq!(out.outcome_class(), OutcomeClass::Found, "{out:?}");
+    let out = CodeModeRunner::default().execute(r#"search_text(query="qqzzxx_absent")"#, &backend);
+    assert_eq!(out.outcome_class(), OutcomeClass::EmptyResult, "{out:?}");
+
+    let (_empty, backend) = repo_backend(&[]);
+    let out = CodeModeRunner::default().execute(
+        r#"[search_symbols(query="main"), search_text(query="main"), repo_map()]"#,
+        &backend,
+    );
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+    assert_eq!(out.outcome_class(), OutcomeClass::EmptyResult, "{out:?}");
+    let out = CodeModeRunner::default().execute(
+        r#"[search_symbols(query="main"), get_symbol(name="main"), file_content(path="x.rs"), repo_map()]"#,
+        &backend,
+    );
+    assert_eq!(out.outcome_class(), OutcomeClass::NotFound, "{out:?}");
+}
+
+#[test]
 fn an_integer_out_of_its_field_range_is_noted_with_the_range_reason_not_its_type() {
     let (_dir, backend) = friction_backend();
     let out = CodeModeRunner::default().execute("detect_impact(depth=300)", &backend);

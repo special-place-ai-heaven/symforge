@@ -190,6 +190,8 @@ pub struct ExecuteOutcome {
     #[serde(skip)]
     pub failed_calls: usize,
     #[serde(skip)]
+    pub missed_calls: usize,
+    #[serde(skip)]
     pub failure_kinds: Vec<String>,
     #[serde(skip)]
     pub lean_text: Option<String>,
@@ -199,12 +201,15 @@ impl ExecuteOutcome {
     #[must_use]
     pub fn outcome_class(&self) -> OutcomeClass {
         match self.status {
-            ExecuteStatus::Ok if self.calls > 0 && self.failed_calls >= self.calls => self
-                .failure_kinds
-                .iter()
-                .map(|kind| failure_class(kind))
-                .max_by_key(|class| failure_rank(*class))
-                .unwrap_or(OutcomeClass::InternalFailure),
+            ExecuteStatus::Ok
+                if self.calls > 0 && self.failed_calls + self.missed_calls >= self.calls =>
+            {
+                self.failure_kinds
+                    .iter()
+                    .map(|kind| failure_class(kind))
+                    .max_by_key(|class| failure_rank(*class))
+                    .unwrap_or(OutcomeClass::InternalFailure)
+            }
             ExecuteStatus::Ok => OutcomeClass::Found,
             ExecuteStatus::Error
                 if self
@@ -222,6 +227,7 @@ impl ExecuteOutcome {
 fn failure_class(kind: &str) -> OutcomeClass {
     match kind {
         "not_found" => OutcomeClass::NotFound,
+        runner::EMPTY_RESULT => OutcomeClass::EmptyResult,
         "ambiguous_symbol" => OutcomeClass::Ambiguous,
         "invalid_request" | "invalid_path" | "policy_withheld" | runner::NOT_AVAILABLE => {
             OutcomeClass::InvalidRequest
@@ -232,9 +238,10 @@ fn failure_class(kind: &str) -> OutcomeClass {
 
 fn failure_rank(class: OutcomeClass) -> u8 {
     match class {
-        OutcomeClass::InternalFailure => 3,
-        OutcomeClass::InvalidRequest => 2,
-        OutcomeClass::Ambiguous => 1,
+        OutcomeClass::InternalFailure => 4,
+        OutcomeClass::InvalidRequest => 3,
+        OutcomeClass::Ambiguous => 2,
+        OutcomeClass::NotFound => 1,
         _ => 0,
     }
 }

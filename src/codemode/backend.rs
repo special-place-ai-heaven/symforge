@@ -3010,7 +3010,7 @@ fn check_secret_or_scope_refusal(live: &LiveIndex, norm_path: &str) -> Option<St
 
 const SHOWN_DEFINITIONS: usize = 5;
 
-const NO_FILES_INDEXED: &str = "the index holds no files for this root";
+pub(crate) const NO_FILES_INDEXED: &str = "the index holds no files for this root";
 
 type DefinitionsNote = (String, usize, Option<(String, bool)>);
 const NEAR_MATCHES: usize = 3;

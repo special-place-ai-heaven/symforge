@@ -396,6 +396,7 @@ mod tests {
                 .collect(),
             partial: None,
             failed_calls: failed,
+            missed_calls: 0,
             failure_kinds: kinds.iter().map(|kind| (*kind).to_owned()).collect(),
             lean_text: Some("[]".to_owned()),
         }

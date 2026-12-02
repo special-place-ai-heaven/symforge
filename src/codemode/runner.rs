@@ -75,6 +75,7 @@ const MAX_NOTE_CHARS: usize = 240;
 const NOTE_TAIL_CHARS: usize = 60;
 const READY_POLL: Duration = Duration::from_millis(200);
 const INDEX_LOADING: &str = "index_loading";
+pub(crate) const EMPTY_RESULT: &str = "empty_result";
 pub(crate) const NOT_AVAILABLE: &str = "not_available";
 pub(crate) const DAEMON_TRANSPORT: &str = "daemon_transport";
 const DAEMON_TRANSPORT_PREFIX: &str = "daemon_transport: ";
@@ -95,6 +96,7 @@ struct Trail {
     skipped: Vec<CodeReadOp>,
     outside_calls: usize,
     failed_calls: usize,
+    missed_calls: usize,
     failure_kinds: Vec<String>,
     ready_wait: Duration,
     ready_left: Duration,
@@ -110,6 +112,7 @@ impl Trail {
             skipped: Vec::new(),
             outside_calls: 0,
             failed_calls: 0,
+            missed_calls: 0,
             failure_kinds: Vec::new(),
             ready_wait,
             ready_left: ready_wait,
@@ -160,6 +163,17 @@ impl Trail {
             .push((format!("call {call} {}", op.as_str()), kept));
     }
 
+    fn count_failure(&mut self, kind: &str) {
+        self.failed_calls += 1;
+        self.count_kind(kind);
+    }
+
+    fn count_kind(&mut self, kind: &str) {
+        if !self.failure_kinds.iter().any(|seen| seen == kind) {
+            self.failure_kinds.push(kind.to_owned());
+        }
+    }
+
     fn fail(
         &mut self,
         call: usize,
@@ -168,10 +182,7 @@ impl Trail {
         message: &str,
         budget: usize,
     ) -> Value {
-        self.failed_calls += 1;
-        if !self.failure_kinds.iter().any(|seen| seen == kind) {
-            self.failure_kinds.push(kind.to_owned());
-        }
+        self.count_failure(kind);
         let text = match kind {
             INDEX_LOADING if self.ready_wait.is_zero() => {
                 "index still loading; run the script again shortly (status shows progress)."
@@ -230,6 +241,7 @@ impl Trail {
         outcome.notes = lines.into_iter().map(cap_note).collect();
         outcome.calls += self.outside_calls;
         outcome.failed_calls = self.failed_calls;
+        outcome.missed_calls = self.missed_calls;
         outcome.failure_kinds = self.failure_kinds;
         if outcome.status == ExecuteStatus::Error {
             if limits.lean_output {
@@ -331,6 +343,27 @@ fn value_result(value: &Value) -> ExtFunctionResult {
     match json_to_monty(value) {
         Ok(obj) => ExtFunctionResult::Return(obj),
         Err(err) => ExtFunctionResult::Error(err.into_monty_exception(None)),
+    }
+}
+
+fn missed_kind(op: CodeReadOp, result: &super::CodeReadResult) -> Option<&'static str> {
+    match &result.value {
+        Value::Array(rows)
+            if op == CodeReadOp::GetSymbol
+                && !rows.is_empty()
+                && rows.iter().all(|row| row["refusal"] == "not_found") =>
+        {
+            Some("not_found")
+        }
+        Value::Array(rows) if rows.is_empty() => Some(EMPTY_RESULT),
+        _ if result
+            .notes
+            .iter()
+            .any(|note| note.starts_with(super::backend::NO_FILES_INDEXED)) =>
+        {
+            Some(EMPTY_RESULT)
+        }
+        _ => None,
     }
 }
 
@@ -743,6 +776,10 @@ fn execute_script_inner(
                         }
                         match attempt {
                             Ok(mut result) => {
+                                if let Some(kind) = missed_kind(op, &result) {
+                                    trail.missed_calls += 1;
+                                    trail.count_kind(kind);
+                                }
                                 result.withheld.retain(|meta| {
                                     !notices.iter().any(|notice| notice.withheld.contains(meta))
                                 });
@@ -1135,6 +1172,7 @@ fn finalize_error_with_stdout(
         notes,
         partial: None,
         failed_calls: 0,
+        missed_calls: 0,
         failure_kinds: Vec::new(),
         lean_text: None,
     }
@@ -1177,6 +1215,7 @@ fn finalize_ok_outcome(
             notes: Vec::new(),
             partial: None,
             failed_calls: 0,
+            missed_calls: 0,
             failure_kinds: Vec::new(),
             lean_text,
         };
@@ -1257,6 +1296,7 @@ fn finalize_ok_outcome(
         notes,
         partial: None,
         failed_calls: 0,
+        missed_calls: 0,
         failure_kinds: Vec::new(),
         lean_text,
     }
