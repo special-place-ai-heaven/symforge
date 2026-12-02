@@ -451,6 +451,13 @@ fn execute_value_on_generation(
         }
     }
 
+    for param in op.descriptor().params {
+        if param.py_type.starts_with("list[dict]")
+            && let Some(lone) = kwargs.get_mut(param.name).filter(|v| v.is_object())
+        {
+            *lone = Value::Array(vec![lone.take()]);
+        }
+    }
     notes.extend(validate_op_contract(op, &mut kwargs)?);
 
     match op {
@@ -519,7 +526,18 @@ fn execute_value_on_generation(
         }
 
         CodeReadOp::GetSymbol => {
-            let input: crate::protocol::tools::GetSymbolInput = decode_op_args(op, kwargs, notes)?;
+            let (input, dropped): (crate::protocol::tools::GetSymbolInput, _) =
+                decode_op_args_and_drops(op, kwargs, notes)?;
+            if input.name.trim().is_empty()
+                && input.targets.as_ref().is_none_or(Vec::is_empty)
+                && let Some((name, reason)) = dropped.iter().find(|(name, _)| *name == "targets")
+            {
+                return Err(CodeBackendError::invalid_args(format!(
+                    "\"{name}\" could not be read: {reason}. Signature: {}",
+                    op.signature_one_liner()
+                )));
+            }
+            notes.extend(dropped_notes(dropped));
             let mut owned_note: Option<DefinitionsNote> = None;
             let mut listed_targets = input.targets.filter(|list| !list.is_empty());
             let cap = crate::index_lifecycle::guidance::read_contract::MAX_SYMBOL_TARGETS;
@@ -2592,6 +2610,22 @@ fn decode_op_args<T: serde::de::DeserializeOwned>(
     kwargs: Map<String, Value>,
     notes: &mut Vec<String>,
 ) -> Result<T, CodeBackendError> {
+    let (decoded, dropped) = decode_op_args_and_drops(op, kwargs, notes)?;
+    notes.extend(dropped_notes(dropped));
+    Ok(decoded)
+}
+
+fn dropped_notes(dropped: Vec<DroppedArgument>) -> impl Iterator<Item = String> {
+    dropped
+        .into_iter()
+        .map(|(name, reason)| format!("Ignored \"{name}\": {reason}; the default was used."))
+}
+
+fn decode_op_args_and_drops<T: serde::de::DeserializeOwned>(
+    op: CodeReadOp,
+    kwargs: Map<String, Value>,
+    notes: &mut Vec<String>,
+) -> Result<(T, Vec<DroppedArgument>), CodeBackendError> {
     use crate::index_lifecycle::guidance::request_refusal::{
         StrictError, capped_key, did_you_mean, unknown_arguments_refusal,
     };
@@ -2644,10 +2678,7 @@ fn decode_op_args<T: serde::de::DeserializeOwned>(
                     valid.join(", ")
                 ));
             }
-            notes.extend(dropped.into_iter().map(|(name, reason)| {
-                format!("Ignored \"{name}\": {reason}; the default was used.")
-            }));
-            Ok(decoded)
+            Ok((decoded, dropped))
         }
         Err(StrictError::Unknown(unknown)) => {
             let valid: Vec<String> = valid.iter().map(|name| (*name).to_owned()).collect();
@@ -2711,22 +2742,31 @@ fn decode_dropping_unreadable<T: serde::de::DeserializeOwned>(
     for param in &optional {
         base.remove(param.name);
     }
-    if let Err(base_error) = decode_noting_unknown::<T>(Value::Object(base.clone())) {
-        if let Some(name) = missing(&base_error) {
-            return Err(needs_argument(op, &name));
+    match decode_noting_unknown::<T>(Value::Object(base.clone())) {
+        Ok((_, unknown)) => {
+            for key in &unknown {
+                if let [top] = key.0.as_slice() {
+                    base.remove(top);
+                }
+            }
         }
-        if let Some(param) = params
-            .iter()
-            .find(|p| p.required && kwargs.get(p.name).is_some_and(|v| !fits(p.py_type, v)))
-        {
-            return Err(CodeBackendError::invalid_args(format!(
-                "\"{}\" is not {}. Signature: {}",
-                param.name,
-                py_type_phrase(param.py_type),
-                op.signature_one_liner()
-            )));
+        Err(base_error) => {
+            if let Some(name) = missing(&base_error) {
+                return Err(needs_argument(op, &name));
+            }
+            if let Some(param) = params
+                .iter()
+                .find(|p| p.required && kwargs.get(p.name).is_some_and(|v| !fits(p.py_type, v)))
+            {
+                return Err(CodeBackendError::invalid_args(format!(
+                    "\"{}\" is not {}. Signature: {}",
+                    param.name,
+                    py_type_phrase(param.py_type),
+                    op.signature_one_liner()
+                )));
+            }
+            return Ok((outcome, Vec::new()));
         }
-        return Ok((outcome, Vec::new()));
     }
     let mut dropped = Vec::new();
     for param in optional {
@@ -2735,12 +2775,14 @@ fn decode_dropping_unreadable<T: serde::de::DeserializeOwned>(
         };
         let mut trial = base.clone();
         trial.insert(param.name.to_owned(), value.clone());
-        if let Err(StrictError::Decode(err)) = decode_noting_unknown::<T>(Value::Object(trial)) {
+        if let Err(err) = decode_noting_unknown::<T>(Value::Object(trial)) {
             kwargs.remove(param.name);
-            let reason = if fits(param.py_type, &value) {
-                redact_values(&err.to_string())
-            } else {
-                format!("not {}", py_type_phrase(param.py_type))
+            let reason = match err {
+                _ if !fits(param.py_type, &value) => {
+                    format!("not {}", py_type_phrase(param.py_type))
+                }
+                StrictError::Decode(err) => redact_values(&err.to_string()),
+                StrictError::Unknown(unknown) => redact_values(&unknown.to_string()),
             };
             dropped.push((param.name, reason));
         }
@@ -2776,7 +2818,8 @@ fn fits(py_type: &str, value: &Value) -> bool {
     match py_type.split(" | ").next().unwrap_or(py_type) {
         "str" => value.is_string(),
         "int" => {
-            value.is_number()
+            value.is_i64()
+                || value.is_u64()
                 || value
                     .as_str()
                     .is_some_and(|s| s.trim().parse::<i64>().is_ok())

@@ -18,7 +18,7 @@ pub enum ValueError {
         max_bytes: usize,
         observed: usize,
     },
-    PositionalArgsNotAllowed {
+    TooManyPositionalArgs {
         function: String,
         count: usize,
         max: usize,
@@ -48,7 +48,7 @@ impl std::fmt::Display for ValueError {
                 f,
                 "value payload size exceeded limit ({observed} bytes > {max_bytes} bytes)"
             ),
-            Self::PositionalArgsNotAllowed {
+            Self::TooManyPositionalArgs {
                 function,
                 count,
                 max,
@@ -73,7 +73,7 @@ impl ValueError {
     #[must_use]
     pub fn into_monty_exception(self, signature_hint: Option<&str>) -> MontyException {
         match self {
-            Self::PositionalArgsNotAllowed { .. }
+            Self::TooManyPositionalArgs { .. }
             | Self::DuplicateArgument { .. }
             | Self::NonStringKeyword { .. } => {
                 let msg = match signature_hint {
@@ -101,7 +101,7 @@ pub fn kwargs_to_json_object(
 ) -> Result<(Map<String, Value>, Vec<&'static str>), ValueError> {
     let pos_count = args.args().len();
     if pos_count > params.len() {
-        return Err(ValueError::PositionalArgsNotAllowed {
+        return Err(ValueError::TooManyPositionalArgs {
             function: function.to_owned(),
             count: pos_count,
             max: params.len(),

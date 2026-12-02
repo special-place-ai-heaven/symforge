@@ -75,6 +75,7 @@ const MAX_NOTE_CHARS: usize = 240;
 const NOTE_TAIL_CHARS: usize = 60;
 const READY_POLL: Duration = Duration::from_millis(200);
 const INDEX_LOADING: &str = "index_loading";
+pub(crate) const NOT_AVAILABLE: &str = "not_available";
 pub(crate) const DAEMON_TRANSPORT: &str = "daemon_transport";
 const DAEMON_TRANSPORT_PREFIX: &str = "daemon_transport: ";
 
@@ -91,6 +92,7 @@ struct Trail {
     kept: Vec<(String, Value)>,
     kept_bytes: usize,
     skipped: Vec<CodeReadOp>,
+    outside_calls: usize,
     failed_calls: usize,
     failure_kinds: Vec<String>,
     ready_wait: Duration,
@@ -105,10 +107,22 @@ impl Trail {
             kept: Vec::new(),
             kept_bytes: 0,
             skipped: Vec::new(),
+            outside_calls: 0,
             failed_calls: 0,
             failure_kinds: Vec::new(),
             ready_wait,
             ready_left: ready_wait,
+        }
+    }
+
+    fn fail_outside(&mut self, message: &str) {
+        self.outside_calls += 1;
+        self.failed_calls += 1;
+        if !self.failure_kinds.iter().any(|seen| seen == NOT_AVAILABLE) {
+            self.failure_kinds.push(NOT_AVAILABLE.to_owned());
+        }
+        if !self.loose.iter().any(|seen| seen == message) {
+            self.loose.push(message.to_owned());
         }
     }
 
@@ -201,6 +215,7 @@ impl Trail {
         }
         lines.extend(execution);
         outcome.notes = lines.into_iter().map(cap_note).collect();
+        outcome.calls += self.outside_calls;
         outcome.failed_calls = self.failed_calls;
         outcome.failure_kinds = self.failure_kinds;
         if outcome.status == ExecuteStatus::Error {
@@ -586,10 +601,8 @@ fn execute_script_inner(
                 }
                 let callee = callable(&call.function_name);
                 if let Some(Callable::Outside(message)) = &callee {
-                    if !trail.loose.contains(message) {
-                        trail.loose.push(message.clone());
-                    }
-                    let value = json!({"error": "not_available", "message": message});
+                    trail.fail_outside(message);
+                    let value = json!({"error": NOT_AVAILABLE, "message": message});
                     progress = match call.resume(
                         value_result(&value),
                         PrintWriter::CollectString(&mut stdout_buf, Some(max_print_bytes)),

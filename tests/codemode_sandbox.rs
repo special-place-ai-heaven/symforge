@@ -1491,18 +1491,61 @@ fn unknown_argument_is_ignored_with_a_did_you_mean_note() {
 #[test]
 fn an_unreadable_optional_argument_is_dropped_with_a_note_naming_it() {
     let (_dir, backend) = friction_backend();
-    let (value, notes) = served(
-        &backend,
-        r#"search_text(query="sample_target", limit="abc")"#,
-    );
-    assert!(!value.as_array().expect("rows").is_empty(), "{value}");
-    assert_eq!(
-        notes,
-        vec![
-            r#"call 1 search_text: Ignored "limit": not an integer; the default was used."#
-                .to_owned()
-        ]
-    );
+    for limit in [r#""abc""#, "2.7"] {
+        let (value, notes) = served(
+            &backend,
+            &format!(r#"search_text(query="sample_target", limit={limit})"#),
+        );
+        assert!(!value.as_array().expect("rows").is_empty(), "{value}");
+        assert_eq!(
+            notes,
+            vec![
+                r#"call 1 search_text: Ignored "limit": not an integer; the default was used."#
+                    .to_owned()
+            ],
+            "{limit}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_key_that_sorts_before_a_wrong_type_still_leaves_the_call_served() {
+    let (_dir, backend) = friction_backend();
+    for (snippet, unknown, dropped) in [
+        (
+            r#"search_text(query="sample_target", ignore_case=True, limit="all")"#,
+            "ignore_case",
+            "limit",
+        ),
+        (
+            r#"search_text(aaa=1, query="sample_target", limit=[1])"#,
+            "aaa",
+            "limit",
+        ),
+        (
+            r#"search_text(query="sample_target", max_per_file="x", limt=3)"#,
+            "limt",
+            "max_per_file",
+        ),
+    ] {
+        let (value, notes) = served(&backend, snippet);
+        assert!(
+            !value.as_array().expect("rows").is_empty(),
+            "{snippet}: {value}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains(&format!("Ignored \"{unknown}\": not an argument"))),
+            "{snippet}: {notes:?}"
+        );
+        assert!(
+            notes.iter().any(|note| note.contains(&format!(
+                "Ignored \"{dropped}\": not an integer; the default was used."
+            ))),
+            "{snippet}: {notes:?}"
+        );
+    }
 }
 
 #[test]
@@ -1544,19 +1587,47 @@ fn two_unreadable_optional_arguments_with_the_same_error_are_both_dropped() {
 }
 
 #[test]
-fn a_list_of_dicts_with_a_bad_entry_is_noted_with_the_decoder_reason() {
+fn a_list_of_dicts_with_a_bad_entry_is_refused_with_the_decoder_reason() {
     let (_dir, backend) = friction_backend();
     let out = CodeModeRunner::default().execute(
         r#"get_symbol(targets=[{"name": "sample_target"}])"#,
         &backend,
     );
-    let note = out
-        .notes
-        .iter()
-        .find(|note| note.contains(r#"Ignored "targets""#))
-        .unwrap_or_else(|| panic!("a note for targets: {out:?}"));
+    assert_eq!(out.failed_calls, 1, "{out:?}");
+    assert_eq!(out.notes.len(), 1, "{out:?}");
+    let note = &out.notes[0];
+    assert!(note.contains(r#""targets""#), "{note}");
     assert!(note.contains("missing field `path`"), "{note}");
-    assert!(!note.contains("not a list"), "{note}");
+    assert!(!note.contains("the default was used"), "{note}");
+    assert!(!note.contains("requires `name`"), "{note}");
+}
+
+#[test]
+fn a_lone_dict_for_a_list_of_dicts_is_read_as_a_one_entry_list() {
+    let (_dir, backend) = friction_backend();
+    let (value, notes) = served(
+        &backend,
+        r#"get_symbol(targets={"path": "src/lib.rs", "name": "sample_target"})"#,
+    );
+    assert!(
+        value.to_string().contains("pub fn sample_target"),
+        "{value}"
+    );
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+#[test]
+fn a_script_whose_only_call_is_outside_code_mode_is_not_reported_found() {
+    let (_dir, backend) = friction_backend();
+    let out = CodeModeRunner::default().execute("health()", &backend);
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+    assert_eq!(out.calls, 1, "{out:?}");
+    assert_eq!(out.failed_calls, 1, "{out:?}");
+    assert_eq!(
+        out.outcome_class(),
+        symforge::protocol::result_status::OutcomeClass::InvalidRequest,
+        "{out:?}"
+    );
 }
 
 #[test]
@@ -2332,7 +2403,7 @@ fn symbol_context_in_several_files_also_counts_the_chosen_file() {
 }
 
 #[test]
-fn get_symbol_fills_its_slots_with_readable_definitions_first() {
+fn get_symbol_serves_readable_definitions_and_never_the_withheld_file() {
     let canary = "synthetic-canary-".repeat(5);
     let refused = format!("password = \"{canary}\"\n\ndef callback():\n    return 42\n");
     let (_dir, backend) = repo_backend(&[

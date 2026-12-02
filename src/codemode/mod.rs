@@ -223,7 +223,9 @@ fn failure_class(kind: &str) -> OutcomeClass {
     match kind {
         "not_found" => OutcomeClass::NotFound,
         "ambiguous_symbol" => OutcomeClass::Ambiguous,
-        "invalid_request" | "invalid_path" | "policy_withheld" => OutcomeClass::InvalidRequest,
+        "invalid_request" | "invalid_path" | "policy_withheld" | runner::NOT_AVAILABLE => {
+            OutcomeClass::InvalidRequest
+        }
         _ => OutcomeClass::InternalFailure,
     }
 }
