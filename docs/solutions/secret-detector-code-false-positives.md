@@ -613,14 +613,24 @@ stays 13 and the snapshot format stays 14.
 - Rows are sorted most likely real first (tier, then path, then position).
   `min_tier` keeps rows at least that likely; `below_min_tier` counts the rows
   it left out, so a filtered listing never looks complete when it is not.
+- A file the detector could not scan (rule `secret.detector.indeterminate`,
+  masked whole) is not a row and is not counted in `total` or any tier. It is
+  counted in `unscanned_count` and named in `unscanned_files` (up to `limit`
+  paths); the MCP text names them on their own line. The headline counts the
+  same files the same way ("the secret detector failed on N files").
 - The report ends with `dismissed`, the number of records in
-  `.symforge/secret-dismissals.json` (checked false alarms, not listed), and
-  `next_step`: move each value to an environment variable or secret store, or
-  preview that change with `secret_remediate` and a row's id. When the
-  dismissal store cannot be read, `dismissed` is `None` and the MCP text says
-  so; it never reports 0 in that case. When nothing is masked in scope, the
-  next step says only that no masked values are in the indexed files in scope;
-  it does not claim the repository holds no secrets.
+  `.symforge/secret-dismissals.json` for the whole repo, and `next_step`. The
+  MCP text words it "Dismissal records on file (whole repo): N; findings they
+  match are not listed." When the dismissal store cannot be read, `dismissed`
+  is `None` and the MCP text says so; it never reports 0 in that case.
+- `next_step` is chosen from what the report observed, in this order: rows
+  listed, move each value to an environment variable or secret store, or
+  preview that change with `secret_remediate` and a row's id; no rows but
+  values left out by `min_tier`, call `secret_findings()` without `min_tier`
+  to list them; no rows and no filtered values but unscanned files, those
+  files were not checked; nothing at all, no masked values are in the indexed
+  files in scope. The last one does not claim the repository holds no
+  secrets, and a filtered or partly unscanned scope never gets it.
 - The MCP text form puts one row per line, for example
   `provider src/app.py:1 tk - 40-char mixed alnum+symbol (secret.provider-token) [source path] id=wf_...`.
 - The full surface now advertises 41 tools. Its tool list measured 64,037
@@ -648,7 +658,16 @@ search rows keep the per-line note in the preview.
 What the line observes: the masks of the indexed file at the lines the result
 renders. A file the index cannot return at render time adds nothing to the
 line; the rows themselves are still masked, because they come from the masked
-content.
+content. With `group_by="symbol"` the lines are the enclosing symbol bodies
+the result prints (`include_body=true`), not the hit lines, because that mode
+prints no hit line. A value that spans several shown lines (a private key
+body) is named once, at its first shown line.
+
+`find_references` (full form, not `compact`) leads with the same line over
+the lines it prints: the context lines of the hits within `limit` and
+`max_per_file`, the caller declaration headers, and the target definition
+headers. `find_dependents` (text form) does the same over the dependent lines
+it prints. The compact forms print no source text and carry no line.
 
 ### Wording that no longer points at withholding
 
@@ -673,6 +692,13 @@ content.
 ### Accepted costs (step 4)
 
 - Every session on the full surface pays for one more tool in its tool list.
-- The `dismissed` count is the number of records in the store, not the number
-  of findings each record still hides; a record for a line that has since
-  changed is still counted although its value is masked and listed again.
+- The `dismissed` count is the number of records in the store for the whole
+  repo, not the number of findings each record still hides in the requested
+  `path_prefix`; a record for a line that has since changed is still counted
+  although its value is masked and listed again. The MCP wording says "whole
+  repo" and does not claim the records hide findings in scope.
+- `mermaid`/`dot` output of `find_dependents` (file names only) and the diff
+  outputs (`what_changed`, `diff_symbols`) carry no masked-values line.
+  `diff_symbols` reads both sides through the admission gate and prints symbol
+  names and signatures; whether a signature it prints can hold a masked value
+  was not checked.

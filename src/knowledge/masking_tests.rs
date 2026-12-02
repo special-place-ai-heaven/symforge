@@ -978,6 +978,17 @@ fn header_names_masks_by_line_range_including_multi_line_values() {
     assert!(header.contains("src/k.py:4"), "{header}");
     assert!(masked_values_header("src/k.py", &content, &masks, Some((1, 1))).is_none());
     assert!(line_span_note(&content, &masks, 4).is_some());
+
+    let listed = masked_values_header_for_lines([(
+        "src/k.py",
+        content.as_slice(),
+        masks.as_slice(),
+        vec![2, 3, 4, 5],
+    )])
+    .expect("the key body is named");
+    assert_eq!(listed.matches("src/k.py:").count(), masks.len(), "{listed}");
+    assert!(listed.contains("src/k.py:2"), "{listed}");
+    assert!(!listed.contains("src/k.py:3"), "{listed}");
 }
 
 #[test]

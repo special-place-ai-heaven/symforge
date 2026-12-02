@@ -784,7 +784,13 @@ async fn every_read_of_a_masked_value_names_it_ahead_of_the_rows() {
     write(
         root.path(),
         "src/probe.py",
-        &format!("def probe():\n    {ak} = \"{value}\"\n    return {ak}\n"),
+        &format!("def probe():\n    {ak} = \"{value}\"\n    return check({ak})\n"),
+    );
+    let import_value = synthetic(42, 30);
+    write(
+        root.path(),
+        "src/user.py",
+        &format!("from probe import probe\nprobe(); {ak} = \"{import_value}\"\n"),
     );
     write(
         root.path(),
@@ -793,7 +799,7 @@ async fn every_read_of_a_masked_value_names_it_ahead_of_the_rows() {
     );
     let output = run(
         root.path(),
-        "[file_content(path=\"src/probe.py\"), get_symbol(path=\"src/probe.py\", name=\"probe\"), secret_findings(min_tier=\"likely\"), secret_findings()]",
+        "[file_content(path=\"src/probe.py\"), get_symbol(path=\"src/probe.py\", name=\"probe\"), secret_findings(min_tier=\"likely\"), secret_findings(), secret_findings(min_tier=\"provider\")]",
     );
     assert_no_window(&output.to_string(), &value);
     let note = output["value"][0]["masked_secrets"]
@@ -802,9 +808,15 @@ async fn every_read_of_a_masked_value_names_it_ahead_of_the_rows() {
     assert!(note.contains(&format!("src/probe.py:2 {ak}")), "{output}");
     let symbol = output["value"][1].to_string();
     assert!(symbol.contains(&format!("src/probe.py:2 {ak}")), "{symbol}");
-    assert_eq!(output["value"][2]["total"], 2, "{output}");
-    assert_eq!(output["value"][3]["total"], 3, "{output}");
-    assert_eq!(output["value"][3]["findings"][2]["tier"], "low");
+    assert_eq!(output["value"][2]["total"], 3, "{output}");
+    assert_eq!(output["value"][3]["total"], 4, "{output}");
+    assert_eq!(output["value"][3]["findings"][3]["tier"], "low");
+    let filtered = &output["value"][4];
+    assert_eq!(filtered["total"], 0, "{output}");
+    assert_eq!(filtered["below_min_tier"], 4, "{output}");
+    let next = filtered["next_step"].as_str().unwrap_or_default();
+    assert!(next.contains("min_tier"), "{output}");
+    assert!(!next.starts_with("No masked secret values"), "{output}");
 
     let server = server_for(root.path());
     for (tool, params) in [
@@ -818,6 +830,11 @@ async fn every_read_of_a_masked_value_names_it_ahead_of_the_rows() {
             json!({"path": "src/probe.py", "name": "probe"}),
         ),
         ("get_symbol_context", json!({"name": "probe"})),
+        (
+            "search_text",
+            json!({"query": "check", "path_prefix": "src/probe.py", "group_by": "symbol", "include_body": true}),
+        ),
+        ("find_references", json!({"name": "check"})),
     ] {
         let text = mcp_text(&server, tool, params.clone()).await;
         assert!(
@@ -833,6 +850,12 @@ async fn every_read_of_a_masked_value_names_it_ahead_of_the_rows() {
     )
     .await;
     assert!(!text.contains("masked secret values"), "{text}");
+    let text = server
+        .dispatch_tool_for_tests("find_dependents", json!({"path": "src/probe.py"}))
+        .await;
+    assert!(text.contains("src/user.py"), "{text}");
+    assert!(text.contains(&format!("src/user.py:2 {ak}")), "{text}");
+    assert_no_window(&text, &import_value);
 }
 
 fn pem(seed: u64) -> (String, String) {
@@ -957,7 +980,7 @@ async fn secret_findings_lists_sorted_by_tier_without_values() {
     assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{text}");
     assert!(text.contains("(unnamed)"), "{text}");
     assert!(
-        text.contains("Dismissed as checked false alarms: 1"),
+        text.contains("Dismissal records on file (whole repo): 1"),
         "{text}"
     );
     assert!(text.contains("secret_remediate"), "{text}");
@@ -1030,6 +1053,8 @@ async fn masked_results_lead_with_named_warning() {
     let named = text
         .find(&format!("src/probe.py:2 {ak} ("))
         .unwrap_or_else(|| panic!("search must name the masked value first: {text}"));
-    let row = text.find("  2:").unwrap_or(usize::MAX);
+    let row = text
+        .find("> 2:")
+        .unwrap_or_else(|| panic!("the hit row must be rendered: {text}"));
     assert!(named < row, "{text}");
 }

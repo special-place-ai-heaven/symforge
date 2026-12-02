@@ -224,13 +224,14 @@ pub fn masked_values_header(
 pub fn masked_values_header_for_lines<'a>(
     files: impl IntoIterator<Item = (&'a str, &'a [u8], &'a [MaskSpan], Vec<u32>)>,
 ) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
     let mut shown: Vec<String> = Vec::new();
-    for (path, content, masks, lines) in files {
+    for (path, content, masks, mut lines) in files {
+        lines.sort_unstable();
         for line in lines {
             for (mask, line) in overlapping(content, masks, line, line) {
-                let row = describe(path, mask, line);
-                if !shown.contains(&row) {
-                    shown.push(row);
+                if seen.insert((path, mask.start)) {
+                    shown.push(describe(path, mask, line));
                 }
             }
         }

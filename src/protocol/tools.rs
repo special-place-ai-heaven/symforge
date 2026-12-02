@@ -122,9 +122,26 @@ fn render_secret_findings(report: &serde_json::Value) -> String {
             count("below_min_tier")
         ));
     }
+    if count("unscanned_count") > 0 {
+        let listed = report["unscanned_files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|path| path.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!(
+            "The secret detector could not scan {} file(s); their whole content is shown as '*' \
+             and they are not counted above: {listed}",
+            count("unscanned_count"),
+        ));
+    }
     lines.push(match report["dismissed"].as_u64() {
-        Some(dismissed) => format!("Dismissed as checked false alarms: {dismissed} (not listed)."),
-        None => "Dismissed as checked false alarms: unknown (the dismissal store \
+        Some(dismissed) => format!(
+            "Dismissal records on file (whole repo): {dismissed}; findings they match are not \
+             listed."
+        ),
+        None => "Dismissal records on file: unknown (the dismissal store \
                  .symforge/secret-dismissals.json could not be read, so every finding is listed)."
             .to_string(),
     });
@@ -135,39 +152,55 @@ fn render_secret_findings(report: &serde_json::Value) -> String {
     lines.join("\n")
 }
 
+fn masked_shown_lines_header<'a>(
+    live: &'a crate::live_index::LiveIndex,
+    shown: impl IntoIterator<Item = (&'a str, Vec<u32>)>,
+) -> Option<String> {
+    crate::knowledge::masking::masked_values_header_for_lines(shown.into_iter().filter_map(
+        |(path, lines)| {
+            let file = live.get_file(path)?;
+            (!file.masks().is_empty()).then(|| (path, file.content.as_slice(), file.masks(), lines))
+        },
+    ))
+}
+
 fn masked_search_values_header(
     live: &crate::live_index::LiveIndex,
     result: &crate::live_index::search::TextSearchResult,
+    group_by: Option<&str>,
 ) -> Option<String> {
     use crate::live_index::search::TextDisplayLine;
-    crate::knowledge::masking::masked_values_header_for_lines(result.files.iter().filter_map(
-        |found| {
-            let file = live.get_file(&found.path)?;
-            if file.masks().is_empty() {
-                return None;
-            }
-            let lines = match &found.rendered_lines {
-                Some(rendered) => rendered
+    let to_line = |line: usize| u32::try_from(line).unwrap_or(u32::MAX);
+    masked_shown_lines_header(
+        live,
+        result.files.iter().map(|found| {
+            let lines = match (&found.rendered_lines, group_by) {
+                (Some(rendered), _) => rendered
                     .iter()
                     .filter_map(|line| match line {
-                        TextDisplayLine::Line(line) => Some(line.line_number),
+                        TextDisplayLine::Line(line) => Some(to_line(line.line_number)),
                         TextDisplayLine::Separator => None,
                     })
-                    .collect::<Vec<_>>(),
-                None => found.matches.iter().map(|hit| hit.line_number).collect(),
+                    .collect(),
+                (None, Some("symbol")) => found
+                    .matches
+                    .iter()
+                    .filter_map(|hit| hit.enclosing_symbol.as_ref())
+                    .filter(|symbol| symbol.body.is_some())
+                    .flat_map(|symbol| {
+                        symbol.line_range.0.saturating_add(1)
+                            ..=symbol.line_range.1.saturating_add(1)
+                    })
+                    .collect(),
+                (None, _) => found
+                    .matches
+                    .iter()
+                    .map(|hit| to_line(hit.line_number))
+                    .collect(),
             };
-            let lines = lines
-                .into_iter()
-                .map(|line| u32::try_from(line).unwrap_or(u32::MAX))
-                .collect();
-            Some((
-                found.path.as_str(),
-                file.content.as_slice(),
-                file.masks(),
-                lines,
-            ))
-        },
-    ))
+            (found.path.as_str(), lines)
+        }),
+    )
 }
 
 fn statused_tool_result(
@@ -4235,7 +4268,11 @@ impl SymForgeServer {
             );
             if let Ok(result) = &execution.result {
                 output = crate::knowledge::masking::with_masked_values_header(
-                    masked_search_values_header(&generation.live, result),
+                    masked_search_values_header(
+                        &generation.live,
+                        result,
+                        input.group_by.as_deref(),
+                    ),
                     output,
                 );
             }
@@ -7605,6 +7642,17 @@ impl SymForgeServer {
                     Some(envelope) => format!("{envelope}\n\n{output}"),
                     None => output,
                 };
+                let result = if input.compact.unwrap_or(false) {
+                    result
+                } else {
+                    crate::knowledge::masking::with_masked_values_header(
+                        masked_shown_lines_header(
+                            &generation.live,
+                            format::find_references_shown_lines(&view, &limits),
+                        ),
+                        result,
+                    )
+                };
                 let result = with_withheld_note(&generation.live, None, result);
                 // A provisional render is never shown: no retrievable handle.
                 let (result, truncated) = if check.is_provisional() {
@@ -7725,7 +7773,22 @@ impl SymForgeServer {
                 _ => with_withheld_note(
                     &generation.live,
                     None,
-                    format::find_dependents_result_view(&view, &input.path, &limits),
+                    crate::knowledge::masking::with_masked_values_header(
+                        masked_shown_lines_header(
+                            &generation.live,
+                            view.files.iter().take(limits.max_files).map(|file| {
+                                (
+                                    file.file_path.as_str(),
+                                    file.lines
+                                        .iter()
+                                        .take(limits.max_per_file)
+                                        .map(|line| line.line_number)
+                                        .collect(),
+                                )
+                            }),
+                        ),
+                        format::find_dependents_result_view(&view, &input.path, &limits),
+                    ),
                 ),
             };
             let cited = crate::index_lifecycle::guidance::freshen::cited_paths(

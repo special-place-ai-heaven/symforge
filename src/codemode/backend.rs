@@ -2033,6 +2033,25 @@ const SECRET_FINDINGS_UNNAMED: &str = "(unnamed)";
 const SECRET_FINDINGS_NEXT_STEP: &str = "Move each value out of the code into an environment variable or a secret store and read it from there; secret_remediate with a row's id previews that change for you (action \"externalize\"). A value checked and found harmless can be dismissed by the operator.";
 const SECRET_FINDINGS_NONE: &str = "No masked secret values in the indexed files in scope.";
 
+fn secret_findings_next_step(listed: usize, below: usize, unscanned: usize) -> String {
+    if listed > 0 {
+        SECRET_FINDINGS_NEXT_STEP.to_string()
+    } else if below > 0 {
+        format!(
+            "{below} less likely masked value(s) in scope were left out by min_tier; call \
+             secret_findings() without min_tier to list them."
+        )
+    } else if unscanned > 0 {
+        format!(
+            "No masked secret values in the scanned files in scope, but the secret detector could \
+             not scan {unscanned} file(s) listed in unscanned_files: their whole content is shown \
+             as '*' and no value in them was checked. Check those files by hand outside SymForge."
+        )
+    } else {
+        SECRET_FINDINGS_NONE.to_string()
+    }
+}
+
 #[derive(Debug, Default, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct SecretFindingsInput {
     /// Relative file or folder.
@@ -2061,9 +2080,15 @@ pub fn secret_findings_report(
             )
         })?,
     };
-    let (rows, below): (Vec<_>, Vec<_>) = live
-        .secret_findings(input.path_prefix.as_deref())
+    let found = live.secret_findings(input.path_prefix.as_deref());
+    let unscanned: std::collections::BTreeSet<&str> = found
+        .iter()
+        .filter(|(_, mask)| mask.rule_id == crate::knowledge::INDETERMINATE_RULE_ID)
+        .map(|(path, _)| *path)
+        .collect();
+    let (rows, below): (Vec<_>, Vec<_>) = found
         .into_iter()
+        .filter(|(path, _)| !unscanned.contains(path))
         .map(|(path, mask)| (path, mask, mask_tier(path, mask)))
         .partition(|(_, _, tier)| *tier <= floor);
     let limit = input
@@ -2098,8 +2123,10 @@ pub fn secret_findings_report(
         "findings": findings,
         "omitted_rows": rows.len().saturating_sub(limit),
         "below_min_tier": below.len(),
+        "unscanned_count": unscanned.len(),
+        "unscanned_files": unscanned.iter().take(limit).collect::<Vec<_>>(),
         "dismissed": dismissed,
-        "next_step": if rows.is_empty() { SECRET_FINDINGS_NONE } else { SECRET_FINDINGS_NEXT_STEP },
+        "next_step": secret_findings_next_step(rows.len(), below.len(), unscanned.len()),
     }))
 }
 
@@ -2664,5 +2691,87 @@ mod refusal_predicate_tests {
         assert!(!Arc::ptr_eq(&first, &second));
         assert!(search_refusal_predicate(&second)("src/later.rs"));
         assert!(!search_refusal_predicate(&first)("src/later.rs"));
+    }
+}
+
+#[cfg(test)]
+mod secret_findings_report_tests {
+    use super::*;
+    use crate::knowledge::masking::MaskSpan;
+    use crate::live_index::store::FileSecrets;
+
+    fn mask(rule_id: &str, end: usize) -> MaskSpan {
+        MaskSpan {
+            start: 0,
+            end,
+            rule_id: rule_id.to_string(),
+            line: 1,
+            key_name: Some("api_key".to_string()),
+            shape: "8 chars".to_string(),
+            finding_id: None,
+            plain_setting: false,
+        }
+    }
+
+    fn index_with(files: &[(&str, &str)]) -> crate::live_index::SharedIndex {
+        let repo = tempfile::tempdir().unwrap();
+        for (path, _) in files {
+            let path = repo.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "value = 1\n").unwrap();
+        }
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        {
+            let mut live = shared.write();
+            for (path, rule_id) in files {
+                let mut file = (**live.files.get(*path).unwrap()).clone();
+                file.secrets = Some(Box::new(FileSecrets {
+                    unmasked: file.content.clone().into_boxed_slice(),
+                    masks: vec![mask(rule_id, file.content.len())].into_boxed_slice(),
+                }));
+                live.files.insert(path.to_string(), Arc::new(file));
+            }
+        }
+        shared
+    }
+
+    fn report(shared: &crate::live_index::SharedIndex, min_tier: Option<&str>) -> Value {
+        let input = SecretFindingsInput {
+            min_tier: min_tier.map(str::to_string),
+            ..SecretFindingsInput::default()
+        };
+        secret_findings_report(&shared.read(), None, &input).unwrap()
+    }
+
+    #[test]
+    fn a_filtered_listing_never_reports_the_scope_clean() {
+        let shared = index_with(&[("src/app.py", "secret.context-assignment")]);
+        let filtered = report(&shared, Some("provider"));
+        assert_eq!(filtered["total"], 0, "{filtered}");
+        assert_eq!(filtered["below_min_tier"], 1, "{filtered}");
+        let next = filtered["next_step"].as_str().unwrap();
+        assert_ne!(next, SECRET_FINDINGS_NONE, "{filtered}");
+        assert!(next.contains("min_tier"), "{filtered}");
+        assert!(next.contains("secret_findings()"), "{filtered}");
+    }
+
+    #[test]
+    fn files_the_detector_could_not_scan_are_not_counted_as_secrets() {
+        let shared = index_with(&[
+            ("src/app.py", "secret.context-assignment"),
+            ("src/unsure.py", crate::knowledge::INDETERMINATE_RULE_ID),
+        ]);
+        let all = report(&shared, None);
+        assert_eq!(all["total"], 1, "{all}");
+        assert_eq!(all["findings"][0]["path"], "src/app.py", "{all}");
+        assert_eq!(all["unscanned_count"], 1, "{all}");
+        assert_eq!(all["unscanned_files"], json!(["src/unsure.py"]), "{all}");
+
+        let only = index_with(&[("src/unsure.py", crate::knowledge::INDETERMINATE_RULE_ID)]);
+        let only = report(&only, None);
+        assert_eq!(only["total"], 0, "{only}");
+        let next = only["next_step"].as_str().unwrap();
+        assert_ne!(next, SECRET_FINDINGS_NONE, "{only}");
+        assert!(next.contains("could not scan"), "{only}");
     }
 }
