@@ -280,7 +280,11 @@ static CODE_MODE_VALUES: &[ValueRow] = &[
     row("find_references", "context", Capped(0, 20)).unless("mode", "implementations"),
     row("withheld_files", "limit", Capped(1, 200)),
     row("search_files", "limit", Capped(1, 100)),
-    row("detect_impact", "depth", Capped(0, 5)),
+    row(
+        "detect_impact",
+        "depth",
+        Capped(0, super::impact::DETECT_IMPACT_MAX_DEPTH as u64),
+    ),
 ];
 
 fn code_mode_rows(tool: &str) -> impl Iterator<Item = &'static ValueRow> {
