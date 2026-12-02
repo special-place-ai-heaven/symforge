@@ -1647,11 +1647,6 @@ const SERVER_START_WAIT: Duration = Duration::from_secs(2);
 
 const SERVER_START_POLL: Duration = Duration::from_millis(100);
 
-/// Session start runs beside the MCP server that Claude Code launches for the
-/// same session, so on a cold start no server serves the folder yet. Wait up
-/// to [`SERVER_START_WAIT`] until a session descriptor for the folder exists
-/// or the daemon serves the folder or the project enclosing it, then let the
-/// normal budget start.
 fn wait_for_starting_server(control_state_dir: Option<&ControlStateDir>, folder: &Path) {
     let Some(state_dir) = control_state_dir else {
         return;
@@ -2146,10 +2141,6 @@ const MISSING_SERVER_MARKERS: &str = "hook-missing-server";
 
 const MISSING_SERVER_MARKER_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Whether this Claude Code session still owes its one `sidecar_port_missing`
-/// row. A session id is claimed with a `create_new` marker file, so later
-/// calls of the same session record nothing. Without a loggable session id,
-/// or when the marker cannot be written, the row is recorded.
 fn first_missing_server_row(hook_session: Option<&str>) -> bool {
     let (Some(state_dir), Some(session)) = (
         process_control_state_dir(),

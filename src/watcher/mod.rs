@@ -4726,6 +4726,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_reconcile_sweep_drops_a_directory_catalogued_as_an_unreadable_file() {
+        use crate::live_index::store::LiveIndex;
+
+        let dir = tempfile::TempDir::new().expect("root");
+        std::fs::create_dir_all(dir.path().join("src")).expect("src dir");
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn seed() {}\n").expect("seed");
+        let shared = LiveIndex::load(dir.path()).expect("cold load");
+        read_and_index_observed(
+            "src",
+            &dir.path().join("src"),
+            &shared,
+            None,
+            shared.current_project_generation(),
+        );
+        assert!(matches!(
+            *shared.published_generation().freshness,
+            crate::domain::FreshnessStatus::Degraded { .. }
+        ));
+
+        reconcile_stale_files(dir.path(), &shared);
+
+        assert_eq!(
+            *shared.published_generation().freshness,
+            crate::domain::FreshnessStatus::Current,
+            "a sweep that finds a directory where an unreadable file was catalogued heals it"
+        );
+    }
+
     /// Test-only: the incarnation current for `root` at call time — the
     /// sweep-argument twin of persist.rs's `verify_observer`.
     fn sweep_observer(root: &Path) -> crate::live_index::index_lifecycle::observer::ObserverId {

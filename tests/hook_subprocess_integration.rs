@@ -1959,6 +1959,40 @@ fn run_hook_read_from_a_session_subfolder_routes_to_the_enclosing_project() {
     );
 }
 
+#[test]
+fn run_hook_session_start_in_a_served_subfolder_does_not_wait_for_a_descriptor() {
+    let outer = TempDir::new().expect("outer tempdir creation");
+    std::fs::create_dir_all(outer.path().join(".git")).expect("outer .git");
+    let frontend = outer.path().join("frontend");
+    std::fs::create_dir_all(&frontend).expect("frontend folder");
+    let daemon = ProjectDaemon::start(
+        serde_json::json!([listed_project(outer.path(), 1)]).to_string(),
+        sessions_for(outer.path(), "outer-session"),
+    );
+    let home = TempDir::new().expect("control-state tempdir creation");
+    write_daemon_port(home.path(), daemon.port);
+    let started = Instant::now();
+
+    let (stdout, log, _) = run_hook_subcommand_in_tempdir(
+        &frontend,
+        &["session-start"],
+        r#"{"session_id":"warm-subfolder"}"#,
+        &[("SYMFORGE_HOME", home.path().to_string_lossy().as_ref())],
+    );
+    let elapsed = started.elapsed();
+    daemon.finish();
+
+    assert!(hook_context(&stdout).contains(ENRICHED_MARKER), "{stdout}");
+    assert!(
+        log.contains("outer-session\trepo-start\tdaemon-fallback"),
+        "{log}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1_500),
+        "a folder the daemon already serves must not wait for a descriptor; took {elapsed:?}"
+    );
+}
+
 const SLOW_PROJECT_LIST: Duration = Duration::from_millis(600);
 
 #[test]
