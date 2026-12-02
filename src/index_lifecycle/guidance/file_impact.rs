@@ -992,7 +992,7 @@ fn render_edit_diff(
                 let callers = guard.find_references_for_name(&sym.name, None, false);
                 let external: Vec<_> = callers
                     .iter()
-                    .filter(|(fp, _)| *fp != path)
+                    .filter(|(fp, r)| *fp != path && r.kind != crate::domain::ReferenceKind::Import)
                     .filter(|(fp, _)| match &type_files {
                         Some(tf) => tf.contains(*fp),
                         None => true,

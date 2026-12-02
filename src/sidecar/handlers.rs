@@ -3968,6 +3968,66 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_impact_handler_callers_leave_out_import_lines() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(
+            tmp.path().join("src/shapes.rs"),
+            "pub fn area() -> u32 {\n    1\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("src/report.rs"),
+            "use crate::shapes::area;\n\npub fn total() -> u32 {\n    area() + 1\n}\n",
+        )
+        .unwrap();
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        assert!(
+            shared
+                .read()
+                .get_file("src/report.rs")
+                .is_some_and(|file| file.references.iter().any(|reference| {
+                    reference.name == "area" && reference.kind == ReferenceKind::Import
+                })),
+            "the fixture must index the use line as an import of area"
+        );
+        std::fs::write(
+            tmp.path().join("src/shapes.rs"),
+            "pub fn area() -> u32 {\n    2 + 3\n}\n",
+        )
+        .unwrap();
+        let state = SidecarState {
+            index: crate::live_index::index_lifecycle::activation::ProjectRuntimeHandle::bind(
+                shared,
+            ),
+            token_stats: TokenStats::new(),
+            repo_root: Some(tmp.path().to_path_buf()),
+            symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
+        };
+
+        let result = impact_handler(
+            State(state),
+            Query(ImpactParams {
+                path: "src/shapes.rs".to_string(),
+                new_file: None,
+                budget_ms: Some(5_000),
+            }),
+        )
+        .await
+        .expect("handler returns Ok");
+
+        assert!(
+            result.contains("Callers of area():\n    src/report.rs  line 4"),
+            "the call site stays in the list; got:\n{result}"
+        );
+        assert!(
+            !result.contains("src/report.rs  line 1"),
+            "a use line imports the name and calls nothing; got:\n{result}"
+        );
+    }
+
     /// A single missing-file observation retains the last-valid index record;
     /// the watcher retry/reconciliation path owns confirmed deletion.
     #[tokio::test]

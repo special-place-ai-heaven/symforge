@@ -246,7 +246,7 @@ ecce3cf57d4d37647abd7b9d6044d373d1984666d95ca3375fd276b7c7857de4  index_lifecycl
 
 31a1d63209d902e658444687e45dd0f9b610cc2a6f97ec2b5694e703ec83bd6c  index_lifecycle/guidance/explore.rs
 
-5427dbab76df27b4471fbca5f2e3079ef9114d9e265724bcee337dfc8c66b93a  index_lifecycle/guidance/file_impact.rs
+55f0da019ffc8bc2f5c6f52235e6b31bfc7e8284a3028180f112df0db976bdad  index_lifecycle/guidance/file_impact.rs
 
 a793e1b869b4d067f66745d68eee9f4b61778396a2598651e0906b80e9735413  index_lifecycle/guidance/file_read.rs
 
@@ -616,7 +616,7 @@ e614f84fae033450f9949a13d90f911459ad55cc29d58ff9981d20d1e33d9dc5  server/mod.rs
 
 0edc6efe3917a718dd73bde560fa102f456de7dfe181bb47ef46093094b78d0f  sidecar/governor.rs
 
-e635d1b07cc14bbb3e5fe64d490625f9357e6f658f79bcd927f99481132dd5c5  sidecar/handlers.rs
+02ecbb889c0a5d6e6d1df68e2087606aeb01d0c0a43aff57b831d4c8c443c064  sidecar/handlers.rs
 
 fa7f30d49e44e1f47de9acb92c532a5d2bc70457b8ebf88194be698bb2dfe84b  sidecar/mod.rs
 
