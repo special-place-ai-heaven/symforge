@@ -2880,7 +2880,7 @@ fn decode_dropping_unreadable<T: serde::de::DeserializeOwned>(
         if let Err(err) = decode_noting_unknown::<T>(Value::Object(with(&base, &name, &value))) {
             if let Some((used, sentence)) = within_integer_type::<T>(&base, &name, &value, false) {
                 kwargs.insert(name, json!(used));
-                notes.push(sentence);
+                notes.extend(sentence);
                 continue;
             }
             kwargs.remove(&name);
@@ -2926,7 +2926,7 @@ fn cap_required_integers<T: serde::de::DeserializeOwned>(
     if outcome.is_ok() {
         for (name, used, sentence) in capped {
             kwargs.insert(name.to_owned(), json!(used));
-            notes.push(sentence);
+            notes.extend(sentence);
         }
         *base = trial;
     }
@@ -2994,7 +2994,7 @@ fn within_integer_type<T: serde::de::DeserializeOwned>(
     name: &str,
     value: &Value,
     negative_to_zero: bool,
-) -> Option<(u64, String)> {
+) -> Option<(u64, Option<String>)> {
     let number = integer_of(value)?;
     let decodes = |bound: u64| takes::<T>(base, name, json!(bound));
     let max = if number < 0 {
@@ -3022,8 +3022,12 @@ fn within_integer_type<T: serde::de::DeserializeOwned>(
         }
         accepted
     };
-    Some(crate::index_lifecycle::guidance::argument_values::clamped(
-        name, number, 0, max,
+    let (used, sentence) =
+        crate::index_lifecycle::guidance::argument_values::clamped(name, number, 0, max);
+    Some((
+        used,
+        (number < 0 || max < crate::index_lifecycle::guidance::argument_values::BEYOND_ANY_INDEX)
+            .then_some(sentence),
     ))
 }
 
@@ -4524,6 +4528,12 @@ mod integer_cap_tests {
     }
 
     #[derive(serde::Deserialize)]
+    struct Wide {
+        #[allow(dead_code)]
+        n: u32,
+    }
+
+    #[derive(serde::Deserialize)]
     struct UpToThousand {
         #[allow(dead_code)]
         #[serde(deserialize_with = "at_most_thousand")]
@@ -4546,15 +4556,19 @@ mod integer_cap_tests {
             within_integer_type::<Byte>(&Map::new(), "n", &json!(300), false),
             Some((
                 255,
-                "\"n\" = 300 is above its maximum of 255; 255 was used.".to_owned()
+                Some("\"n\" = 300 is above its maximum of 255; 255 was used.".to_owned())
             ))
         );
         assert_eq!(
             within_integer_type::<UpToThousand>(&Map::new(), "n", &json!(50000), false),
             Some((
                 1000,
-                "\"n\" = 50000 is above its maximum of 1000; 1000 was used.".to_owned()
+                Some("\"n\" = 50000 is above its maximum of 1000; 1000 was used.".to_owned())
             ))
+        );
+        assert_eq!(
+            within_integer_type::<Wide>(&Map::new(), "n", &json!(99_999_999_999u64), false),
+            Some((u64::from(u32::MAX), None))
         );
     }
 }

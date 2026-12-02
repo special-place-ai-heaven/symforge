@@ -450,6 +450,9 @@ pub(crate) fn settle_values(
                         .unwrap_or_else(|| field_max(tool, &path));
                         let (used, sentence) = clamped(&path, number, min, max);
                         set_number(args, &path, used);
+                        if number > i128::from(max) && max >= BEYOND_ANY_INDEX {
+                            continue;
+                        }
                         sentence
                     }
                 }
@@ -488,6 +491,8 @@ pub(crate) fn settle_values(
 fn top_level(path: &str) -> String {
     path.split('.').next().unwrap_or(path).to_owned()
 }
+
+pub(crate) const BEYOND_ANY_INDEX: u64 = u32::MAX as u64;
 
 pub(crate) fn clamped(path: &str, number: i128, min: u64, max: u64) -> (u64, String) {
     let (used, side) = if number > i128::from(max) {

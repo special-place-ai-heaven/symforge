@@ -1677,21 +1677,15 @@ fn an_integer_out_of_its_field_range_is_noted_with_the_range_reason_not_its_type
         ),
         "{out:?}"
     );
-    let out = CodeModeRunner::default().execute(
-        r#"inspect_match(path="src/lib.rs", line=1, context=99999999999)"#,
+    let (value, notes) = served(
         &backend,
+        r#"inspect_match(path="src/lib.rs", line=1, context=99999999999)"#,
     );
-    assert!(
-        out.notes.contains(
-            &r#"call 1 inspect_match: "context" = 99999999999 is above its maximum of 4294967295; 4294967295 was used."#
-                .to_owned()
-        ),
-        "{out:?}"
-    );
-    assert!(
-        !format!("{:?}", out.notes).contains("expected u"),
-        "{out:?}"
-    );
+    assert!(value.get("excerpt").is_some(), "{value}");
+    assert!(notes.is_empty(), "{notes:?}");
+    let (value, notes) = served(&backend, r#"what_changed(since=999999999999999999999999)"#);
+    assert_eq!(value["paths"], json!([]), "{value}");
+    assert!(notes.is_empty(), "{notes:?}");
     let (value, notes) = served(
         &backend,
         r#"inspect_match(path="src/lib.rs", line=99999999999)"#,
@@ -1756,17 +1750,12 @@ fn a_negative_optional_integer_falls_back_to_its_default() {
 #[test]
 fn an_integer_above_u64_is_capped_not_dropped() {
     let (_dir, backend) = friction_backend();
-    let notes = noted(
+    let (value, notes) = served(
         &backend,
         r#"inspect_match(path="src/lib.rs", line=1, context=10**20)"#,
     );
-    assert_eq!(
-        notes,
-        vec![
-            r#"call 1 inspect_match: "context" = 100000000000000000000 is above its maximum of 4294967295; 4294967295 was used."#
-                .to_owned()
-        ]
-    );
+    assert!(value.get("excerpt").is_some(), "{value}");
+    assert!(notes.is_empty(), "{notes:?}");
 }
 
 #[test]
@@ -1989,17 +1978,17 @@ fn numbers_outside_the_field_type_are_set_to_the_nearest_bound() {
                 .to_owned()
         ]
     );
-    let notes = noted(
+    let (value, notes) = served(
         &backend,
         r#"file_content(path="src/lib.rs", start_line=99999999999)"#,
     );
-    assert_eq!(
-        notes.first().map(String::as_str),
-        Some(
-            r#"call 1 file_content: "start_line" = 99999999999 is above its maximum of 4294967295; 4294967295 was used."#
-        ),
-        "{notes:?}"
+    assert!(
+        value["content"]
+            .as_str()
+            .is_some_and(|content| content.contains("exceeds file length")),
+        "{value}"
     );
+    assert!(notes.is_empty(), "{notes:?}");
 }
 
 #[test]
