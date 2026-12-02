@@ -132,19 +132,19 @@ pub fn secrets_headline<'a>(
             counted(top.len(), "value", "values"),
         ));
     }
-    if tiers[2] > 0 {
-        lines.push(format!(
-            "Also shown as '*': {} less likely to be real (provider tokens or private keys in \
-             test, fixture, example or docs paths, and values of files secret by name whose key \
-             names no password, token or key). secret_findings() lists them.",
-            counted(tiers[2], "value", "values"),
-        ));
-    }
     if unscanned > 0 {
         lines.push(format!(
             "WARNING: the secret detector failed on {}; their whole content is shown as '*'. \
              Full list in code mode: secret_findings().",
             counted(unscanned, "file", "files"),
+        ));
+    }
+    if tiers[2] > 0 && !lines.is_empty() {
+        lines.push(format!(
+            "Also shown as '*': {} less likely to be real (values on test, fixture, example, \
+             docs or i18n paths, and values of files secret by name whose key names no password, \
+             token or key). secret_findings() lists them.",
+            counted(tiers[2], "value", "values"),
         ));
     }
     (!lines.is_empty()).then(|| lines.join("\n"))

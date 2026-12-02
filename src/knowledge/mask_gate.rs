@@ -100,15 +100,13 @@ pub fn classify_finding_path(relative_path: &str) -> PathClass {
         || super::is_safe_template_basename(basename)
     {
         PathClass::Example
-    } else if under(&[
-        "i18n",
-        "l10n",
-        "locale",
-        "locales",
-        "lang",
-        "langs",
-        "translations",
-    ]) || matches!(extension, "po" | "pot")
+    } else if under(&["i18n", "l10n", "locale", "locales", "translations"])
+        || (under(&["lang", "langs"])
+            && matches!(
+                extension,
+                "json" | "yaml" | "yml" | "po" | "properties" | "strings"
+            ))
+        || matches!(extension, "po" | "pot")
     {
         PathClass::I18n
     } else if under(&["doc", "docs", "documentation"]) {
@@ -138,17 +136,42 @@ pub(super) fn kept_values(
     match rule_id {
         _ if !class.holds_real_values() && is_generic_rule(rule_id) => Vec::new(),
         CONTEXT_ASSIGNMENT_RULE_ID | AUTHORIZATION_RULE_ID
-            if value_looks_random(&bytes[value.clone()], key) =>
+            if value_looks_random(&bytes[value.clone()], key, is_string_literal(bytes, &value)) =>
         {
             vec![value]
         }
         CONTEXT_ASSIGNMENT_RULE_ID | AUTHORIZATION_RULE_ID => trailing_values(bytes, value)
             .into_iter()
-            .filter(|later| value_looks_random(&bytes[later.clone()], key))
+            .filter(|later| value_looks_random(&bytes[later.clone()], key, false))
             .collect(),
         URI_CREDENTIALS_RULE_ID if !uri_credentials_are_real(bytes, value.clone()) => Vec::new(),
         _ => vec![value],
     }
+}
+
+fn is_string_literal(bytes: &[u8], value: &Range<usize>) -> bool {
+    let Some(open) = value.start.checked_sub(1) else {
+        return false;
+    };
+    let quote = bytes[open];
+    if !matches!(quote, b'"' | b'\'') || bytes.get(value.end) != Some(&quote) {
+        return false;
+    }
+    let line_start = bytes[..open]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |at| at + 1);
+    let mut quotes_before = 0_usize;
+    let mut at = line_start;
+    while at < open {
+        match bytes[at] {
+            b'\\' => at += 1,
+            byte if byte == quote => quotes_before += 1,
+            _ => {}
+        }
+        at += 1;
+    }
+    quotes_before.is_multiple_of(2)
 }
 
 fn shell_default(bytes: &[u8], value: &Range<usize>) -> Option<Range<usize>> {
@@ -256,7 +279,7 @@ pub(super) fn line_breaks(bytes: &[u8]) -> u32 {
     u32::try_from(bytes.iter().filter(|byte| **byte == b'\n').count()).unwrap_or(u32::MAX)
 }
 
-pub(super) fn value_looks_random(value: &[u8], key: Option<&str>) -> bool {
+pub(super) fn value_looks_random(value: &[u8], key: Option<&str>, string_literal: bool) -> bool {
     let value = trim_quotes(value);
     if value_is_visible(value) {
         return false;
@@ -266,7 +289,7 @@ pub(super) fn value_looks_random(value: &[u8], key: Option<&str>) -> bool {
     if value.len() < SHORT_RANDOM_MIN_LEN
         || is_code_reference(value)
         || has_sequence(value)
-        || is_code_call(value)
+        || (!string_literal && is_code_call(value))
         || names_itself(value)
         || key.is_some_and(|key| key.as_bytes().eq_ignore_ascii_case(value))
     {
@@ -437,7 +460,8 @@ fn host_is_local_or_reserved(host: &str) -> bool {
         || ["example.com", "example.org", "example.net"]
             .iter()
             .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
-        || [".local", ".localhost", ".example", ".test", ".invalid"]
+        || (host.ends_with(".local") && !host.ends_with(".cluster.local"))
+        || [".localhost", ".example", ".test", ".invalid"]
             .iter()
             .any(|suffix| host.ends_with(suffix))
 }

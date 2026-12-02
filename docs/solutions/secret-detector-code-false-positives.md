@@ -358,8 +358,11 @@ checksum fails. The secret policy version stays 13. The code is in
 - **Example**: an `example`, `examples`, `sample`, `samples`, `demo` or `demos`
   folder, `.example` or `.sample` in the file name, or a safe template name
   (`.env.example`, `config.template`).
-- **I18n**: an `i18n`, `l10n`, `locale`, `locales`, `lang`, `langs` or
-  `translations` folder, or a `.po` or `.pot` file.
+- **I18n**: an `i18n`, `l10n`, `locale`, `locales` or `translations` folder,
+  a `.json`, `.yaml`, `.yml`, `.po`, `.properties` or `.strings` file under a
+  `lang` or `langs` folder, or a `.po` or `.pot` file. Other files under `lang`
+  stay source, because `src/lang/` in a code repository usually holds language
+  modules, not translations.
 - **Docs**: a `doc`, `docs` or `documentation` folder, or a `.md`, `.markdown`,
   `.rst` or `.adoc` file that is not config-like.
 - **Config**: a config-like path (above) or a `.toml`, `.yaml`, `.yml`, `.json`,
@@ -389,7 +392,9 @@ and documentation.
   `{{ x }}`, `%(x)s`, `$X`), an `<angle fill-in>` without digits, one character
   repeated or two alternating (8 or more), contains a run of 6 or more
   ascending or descending characters (`abcdef`, `123456`), equals its key name,
-  is code (`name(`, `>(`, `name<` or `::`), names itself (only words and numbers, one of
+  is code (`name(`, `>(`, `name<` or `::`) while not itself a quoted literal
+  (a value directly between a matching pair of `"` or `'`, where the opening
+  quote is not the closer of an earlier string on the line), names itself (only words and numbers, one of
   them token, secret, password, pass, pwd, key, credential or auth, as in
   `refresh-token-value`), or starts with an environment or config lookup
   (`os.environ`, `process.env`, `getenv(`, `settings.` and similar).
@@ -404,7 +409,8 @@ and documentation.
   placeholder, template, reference or the words pass, password, passwd, pw,
   pwd or secret) and the host is not loopback, `localhost`, `0.0.0.0`, `[::1]`,
   `example.com`, `example.org`, `example.net` or a subdomain of them, or a
-  `.local`, `.localhost`, `.example`, `.test` or `.invalid` name.
+  `.local`, `.localhost`, `.example`, `.test` or `.invalid` name. Kubernetes
+  in-cluster names (`.cluster.local`) are real hosts.
 - **Files secret by name** still mask every value. A value now stays visible
   when it is a placeholder, a template, an `<angle fill-in>`, one character
   repeated or two alternating, or equal to its key.
@@ -435,10 +441,23 @@ checked by structure only.
 - `provider`: a provider token or private key on a Source or Config path.
 - `likely`: a generic finding on a Source or Config path, or a value of a file
   secret by name whose key names a password, token, key, secret or similar.
-- `low`: a provider token or private key on any other path, and the other
-  values of files secret by name.
+- `low`: any masked value on a test, fixture, example, docs or i18n path (only
+  provider tokens, private keys and values of files secret by name are masked
+  there), and the other values of files secret by name.
 
-The `WARNING:` headline counts `provider` and `likely` only.
+The `WARNING:` headline counts `provider` and `likely` only. A repository whose
+masked values are all `low` gets no headline.
+
+When a name rule and a content rule cover the same value, the content rule
+names it (rule id, shape, tier), the name-shaped key of the file secret by name
+stays its key, and the finding id stays `None`, so a `.env` URL password on a
+real host ranks `likely`. The listing offers a finding id only when the masked
+value is the detector's own capture: a literal found later in the expression
+has `None`, because `secret_remediate` replaces the capture.
+
+A key walk stops at `=`, so on an unquoted `KEY=scheme://user:pw@host` line the
+key stays visible and is the row's key name; the URL's user part is masked with
+the password.
 
 ### Pins that moved
 

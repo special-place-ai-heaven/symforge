@@ -78,23 +78,31 @@ that matches neither is still rejected as a concurrent change.
   private key, in a source or config path), `likely` (a credential value in a
   source or config path that passed the randomness check, a URL password on a
   real host, or a value of a file secret by name whose key names a password,
-  token, key, secret or similar), and `low` (a provider token or private key in a
-  test, fixture, example, docs or i18n path, and the other values of files
-  secret by name, such as a port). How the tiers and path classes are decided is
+  token, key, secret or similar), and `low` (a value in a test, fixture,
+  example, docs or i18n path, and the other values of files secret by name, such
+  as a port). Where two findings cover the same value, the rule that ranks it
+  higher names it: a URL password inside a quoted value of a `.env` file ranks
+  `likely` like the same URL in a YAML file. How the tiers and path classes are decided is
   in `secret-detector-code-false-positives.md`, "Confidence tiers and path
   classes".
 - `secret_findings(path_prefix=None, limit=None, min_tier=None)` in code mode
   lists path, line, tier, rule id, key name and shape for every masked value,
   most likely real first, never the value. `min_tier` keeps rows at least that
-  likely to be real. `total` and `files` count every finding in scope after the
+  likely to be real. `id` is the `secret_remediate` finding id, or `None` when
+  externalizing would not replace exactly the masked value: in a file secret by
+  name, and for a literal found later in the expression the detector matched
+  (`fetch().unwrap_or("...")`), whose finding the detector placed on the code
+  before it. `total` and `files` count every finding in scope after the
   tier filter; `omitted_rows` counts the rows the limit cut.
 - `status`, `health`, `health_compact` and the session-start repo map start with
   a `WARNING:` line when the current publication holds `provider` or `likely`
   values: the count per kind and the first three as `path:line KEY (shape)`, so
   the reader can act without another call; the full list is named as the code
-  mode call. `low` values get one plain `Also shown as '*'` count line that says
-  why they rank low, and no warning. A second `WARNING:` names files the
-  detector failed on.
+  mode call. A second `WARNING:` names files the detector failed on. Under
+  either warning, `low` values get one plain `Also shown as '*'` count line that
+  says why they rank low. When the publication holds only `low` values there is
+  no headline at all: a test key or a docs example token does not add a line to
+  every status call.
 
 What the headline observes: the masks attached to the files of the publication
 that answered the call. It is computed on every call, never cached. When no index

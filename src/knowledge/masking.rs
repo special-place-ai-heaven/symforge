@@ -98,18 +98,24 @@ fn masks_with(
                     span.line_end,
                     &span.shape,
                 );
-                kept_values(class, span.rule_id, bytes, range, mask.key_name.as_deref())
-                    .into_iter()
-                    .map(move |value| {
-                        let line = span.line_start.saturating_add(line_breaks(
-                            bytes.get(span.value_start..value.start).unwrap_or_default(),
-                        ));
-                        MaskSpan {
-                            finding_id: Some(finding_id.clone()),
-                            key_name: mask.key_name.clone(),
-                            ..value_mask(bytes, value, span.rule_id, line)
-                        }
-                    })
+                kept_values(
+                    class,
+                    span.rule_id,
+                    bytes,
+                    range.clone(),
+                    mask.key_name.as_deref(),
+                )
+                .into_iter()
+                .map(move |value| {
+                    let line = span.line_start.saturating_add(line_breaks(
+                        bytes.get(span.value_start..value.start).unwrap_or_default(),
+                    ));
+                    MaskSpan {
+                        finding_id: (value == range).then(|| finding_id.clone()),
+                        key_name: mask.key_name.clone(),
+                        ..value_mask(bytes, value, span.rule_id, line)
+                    }
+                })
             }),
     );
     merge(masks)
@@ -234,11 +240,13 @@ fn find(bytes: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 
 fn value_mask(bytes: &[u8], range: Range<usize>, rule_id: &str, line: u32) -> MaskSpan {
     let shape = describe_secret_shape(&bytes[range.clone()], rule_id);
-    let key = key_before(bytes, range.start);
-    let key_name = key.clone().and_then(|key| name_of(&bytes[key]));
-    let start = match key {
-        Some(key) if key_name.is_none() && !looks_like_name(&bytes[key.clone()]) => key.start,
-        _ => range.start,
+    let (start, key_name) = match key_before(bytes, range.start) {
+        Some(key) if !looks_like_name(&bytes[key.clone()]) => (
+            key.start,
+            key_before(bytes, key.start).and_then(|outer| name_of(&bytes[outer])),
+        ),
+        Some(key) => (range.start, name_of(&bytes[key])),
+        None => (range.start, None),
     };
     MaskSpan {
         start,
@@ -277,7 +285,7 @@ fn key_before(bytes: &[u8], value_start: usize) -> Option<Range<usize>> {
     skip(&mut at, &|byte| {
         !byte.is_ascii_whitespace()
             && !is_quote(byte)
-            && !matches!(byte, b'{' | b',' | b'(' | b'[' | b';')
+            && !matches!(byte, b'{' | b',' | b'(' | b'[' | b';' | b'=')
     });
     (at < key_end).then_some(at..key_end)
 }
@@ -298,6 +306,14 @@ fn looks_like_name(key: &[u8]) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }
 
+fn rule_strength(rule_id: &str) -> u8 {
+    if super::STRICT_RULE_IDS.contains(&rule_id) {
+        2
+    } else {
+        u8::from(!rule_id.starts_with("path."))
+    }
+}
+
 fn merge(mut masks: Vec<MaskSpan>) -> Vec<MaskSpan> {
     masks.sort_by_key(|mask| (mask.start, mask.end));
     let mut merged: Vec<MaskSpan> = Vec::with_capacity(masks.len());
@@ -305,11 +321,11 @@ fn merge(mut masks: Vec<MaskSpan>) -> Vec<MaskSpan> {
         match merged.last_mut() {
             Some(last) if mask.start <= last.end => {
                 last.end = last.end.max(mask.end);
-                if super::STRICT_RULE_IDS.contains(&mask.rule_id.as_str())
-                    && !super::STRICT_RULE_IDS.contains(&last.rule_id.as_str())
-                {
+                if rule_strength(&mask.rule_id) > rule_strength(&last.rule_id) {
                     last.key_name = last.key_name.take().or(mask.key_name);
-                    last.finding_id = mask.finding_id.or(last.finding_id.take());
+                    if super::STRICT_RULE_IDS.contains(&mask.rule_id.as_str()) {
+                        last.finding_id = mask.finding_id.or(last.finding_id.take());
+                    }
                     last.rule_id = mask.rule_id;
                     last.shape = mask.shape;
                 }

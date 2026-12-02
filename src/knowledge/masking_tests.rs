@@ -629,9 +629,10 @@ fn generic_findings_ignored_in_test_fixture_example_docs_i18n_paths() {
     assert_eq!(tier("tests/fixtures/.env", &env), ["low"]);
     assert_eq!(tier("deploy/.env", &env), ["likely"]);
     let masks = compute_masks(None, "docs/setup.md", provider.as_bytes());
-    assert!(
-        secrets_headline([("docs/setup.md", masks.as_slice())].into_iter())
-            .is_some_and(|line| !line.contains("WARNING"))
+    assert_eq!(masks.len(), 1);
+    assert_eq!(
+        secrets_headline([("docs/setup.md", masks.as_slice())].into_iter()),
+        None
     );
 }
 
@@ -713,13 +714,16 @@ fn code_and_word_shapes_are_not_random() {
         "`claims:${slug}:${scope}`,",
         "Company-Name-Here",
     ] {
-        assert!(!value_looks_random(value.as_bytes(), None), "{value}");
+        assert!(
+            !value_looks_random(value.as_bytes(), None, false),
+            "{value}"
+        );
     }
     for value in [
         synthetic(56, 16),
         format!("${{ALPHA}}{}${{OMEGA}}", synthetic(57, 20)),
     ] {
-        assert!(value_looks_random(value.as_bytes(), None), "{value}");
+        assert!(value_looks_random(value.as_bytes(), None, false), "{value}");
     }
 }
 
@@ -848,11 +852,100 @@ fn tiers_put_likely_real_values_first_and_headline_counts_only_them() {
     );
     assert!(headline.contains("first: src/a.py:1"), "{headline}");
     assert!(
-        headline.contains("Also shown as '*': 1 value less likely to be real"),
+        headline.contains(
+            "Also shown as '*': 1 value less likely to be real (values on test, fixture, \
+             example, docs or i18n paths, and values of files secret by name whose key names \
+             no password, token or key)"
+        ),
         "{headline}"
     );
-    let quiet = secrets_headline([(".env", &env[1..])].into_iter()).unwrap();
-    assert!(!quiet.contains("WARNING"), "{quiet}");
+    assert_eq!(secrets_headline([(".env", &env[1..])].into_iter()), None);
+}
+
+#[test]
+fn listed_finding_ids_externalize_the_masked_literal() {
+    let value = synthetic(80, 24);
+    let tok = ["to", "ken"].concat();
+    for text in [
+        format!("let {tok} = \"{value}\";\n"),
+        format!("let {tok} = fetch().unwrap_or(\"{value}\");\n"),
+    ] {
+        let masks = compute_masks(None, "src/probe.rs", text.as_bytes());
+        assert_eq!(masks.len(), 1, "{text} {masks:?}");
+        assert_no_window(&masked("src/probe.rs", &text), &value);
+        for id in masks.iter().filter_map(|mask| mask.finding_id.clone()) {
+            let selected = super::secret_remediation::select_requested(
+                &["src/probe.rs".to_string()],
+                std::slice::from_ref(&id),
+                |_| Some(text.as_bytes().to_vec()),
+            )
+            .expect("a listed id selects its finding");
+            let plans = super::secret_remediation::plan_externalize(selected);
+            let rewritten = String::from_utf8(plans[0].rewritten.clone()).unwrap();
+            assert!(
+                !rewritten.contains(&value),
+                "externalizing listed id {id} left the literal in place"
+            );
+            assert!(
+                plans[0].env_lines[0].ends_with(&format!("={value}")),
+                "externalizing listed id {id} moved something other than the value"
+            );
+        }
+    }
+    let plain = compute_masks(
+        None,
+        "src/probe.rs",
+        format!("let {tok} = \"{value}\";\n").as_bytes(),
+    );
+    assert!(plain[0].finding_id.is_some());
+}
+
+#[test]
+fn quoted_random_value_with_code_punctuation_is_masked() {
+    let value = ["h7(Kq2", "::vP9<z", "R!x4"].concat();
+    let text = format!("{} = \"{value}\"\n", pw());
+    assert_eq!(tier("src/settings.py", &text), ["likely"]);
+    assert_no_window(&masked("src/settings.py", &text), &value);
+}
+
+#[test]
+fn quoted_url_in_a_secret_by_name_file_ranks_by_its_password() {
+    let text = format!(
+        "DATABASE_URL=\"postgres://admin:{}@db.internal.corp/app\"\n",
+        synthetic(81, 20)
+    );
+    assert_eq!(tier("deploy/.env", &text), ["likely"]);
+    assert_eq!(tier("config/app.yaml", &text), ["likely"]);
+    let masks = compute_masks(None, "deploy/.env", text.as_bytes());
+    assert_eq!(masks[0].key_name.as_deref(), Some("DATABASE_URL"));
+    assert_eq!(
+        masks[0].finding_id, None,
+        "a file secret by name offers no id"
+    );
+}
+
+#[test]
+fn unquoted_url_line_keeps_its_key_name_visible() {
+    let secret = synthetic(82, 20);
+    let text = format!("DATABASE_URL=postgres://admin:{secret}@db.internal.corp/app\n");
+    for path in ["scripts/env.sh", "deploy/.env"] {
+        let masks = compute_masks(None, path, text.as_bytes());
+        assert_eq!(masks.len(), 1, "{path} {masks:?}");
+        assert_eq!(masks[0].key_name.as_deref(), Some("DATABASE_URL"), "{path}");
+        let out = masked(path, &text);
+        assert!(out.starts_with("DATABASE_URL="), "{path}: {out}");
+        assert_no_window(&out, &secret);
+    }
+}
+
+#[test]
+fn cluster_dns_hosts_and_language_modules_hold_real_values() {
+    let secret = synthetic(83, 20);
+    let text = format!("url = \"postgres://admin:{secret}@db.prod.svc.cluster.local/app\"\n");
+    assert_eq!(tier("deploy/values.yaml", &text), ["likely"]);
+    let assignment = format!("{} = \"{}\"\n", pw(), synthetic(84, 24));
+    assert_eq!(tier("src/lang/parser.py", &assignment), ["likely"]);
+    assert!(compute_masks(None, "app/lang/en.json", assignment.as_bytes()).is_empty());
 }
 
 #[test]
