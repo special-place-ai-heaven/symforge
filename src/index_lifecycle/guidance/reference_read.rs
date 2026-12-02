@@ -3,8 +3,8 @@ use super::reference_contract::FindReferencesInput;
 use crate::domain::ReferenceKind;
 use crate::live_index::qualified_usages::QualifiedUsage;
 use crate::live_index::{
-    FindDependentsView, FindReferencesView, ImplementationsView, LiveIndex,
-    ReferenceContextLineView, ReferenceFileView, ReferenceHitView,
+    DependentFileView, DependentLineView, FindDependentsView, FindReferencesView,
+    ImplementationsView, LiveIndex, ReferenceContextLineView, ReferenceFileView, ReferenceHitView,
 };
 use std::collections::HashSet;
 
@@ -401,6 +401,31 @@ pub fn find_dependents_result(index: &LiveIndex, path: &str) -> String {
     find_dependents_result_view(&view, path, &OutputLimits::default())
 }
 
+fn shown_dependents<'a>(
+    view: &'a FindDependentsView,
+    limits: &OutputLimits,
+) -> impl Iterator<Item = (&'a DependentFileView, &'a [DependentLineView])> {
+    let max_per_file = limits.max_per_file;
+    view.files
+        .iter()
+        .take(limits.max_files)
+        .map(move |file| (file, &file.lines[..file.lines.len().min(max_per_file)]))
+}
+
+pub fn find_dependents_shown_lines<'a>(
+    view: &'a FindDependentsView,
+    limits: &OutputLimits,
+) -> Vec<(&'a str, Vec<u32>)> {
+    shown_dependents(view, limits)
+        .map(|(file, lines)| {
+            (
+                file.file_path.as_str(),
+                lines.iter().map(|line| line.line_number).collect(),
+            )
+        })
+        .collect()
+}
+
 pub fn find_dependents_result_view(
     view: &FindDependentsView,
     path: &str,
@@ -421,11 +446,11 @@ pub fn find_dependents_result_view(
     ];
     lines.push(String::new()); // blank line
 
-    for file in view.files.iter().take(limits.max_files) {
+    for (file, shown) in shown_dependents(view, limits) {
         lines.push(file.file_path.clone());
         let total_refs = file.lines.len();
-        let shown_refs = total_refs.min(limits.max_per_file);
-        for line in file.lines.iter().take(limits.max_per_file) {
+        let shown_refs = shown.len();
+        for line in shown {
             lines.push(format!(
                 "  {}: {}   [{}]",
                 line.line_number, line.line_content, line.kind

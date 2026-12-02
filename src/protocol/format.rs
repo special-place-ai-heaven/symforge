@@ -497,9 +497,9 @@ pub fn not_indexed_skipped_file(
 /// Simple edit-distance score for fuzzy matching (lower is closer).
 pub use crate::index_lifecycle::guidance::reference_read::{
     find_dependents_compact_view, find_dependents_dot, find_dependents_mermaid,
-    find_dependents_result, find_dependents_result_view, find_references_compact_view,
-    find_references_result, find_references_result_view, find_references_shown_lines,
-    implementations_result_view,
+    find_dependents_result, find_dependents_result_view, find_dependents_shown_lines,
+    find_references_compact_view, find_references_result, find_references_result_view,
+    find_references_shown_lines, implementations_result_view,
 };
 
 #[cfg(test)]

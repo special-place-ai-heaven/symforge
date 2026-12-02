@@ -7778,16 +7778,7 @@ impl SymForgeServer {
                     crate::knowledge::masking::with_masked_values_header(
                         masked_shown_lines_header(
                             &generation.live,
-                            view.files.iter().take(limits.max_files).map(|file| {
-                                (
-                                    file.file_path.as_str(),
-                                    file.lines
-                                        .iter()
-                                        .take(limits.max_per_file)
-                                        .map(|line| line.line_number)
-                                        .collect(),
-                                )
-                            }),
+                            format::find_dependents_shown_lines(&view, &limits),
                         ),
                         format::find_dependents_result_view(&view, &input.path, &limits),
                     ),
