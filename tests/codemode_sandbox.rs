@@ -1513,14 +1513,83 @@ fn a_wrong_type_next_to_an_unknown_key_is_named_and_the_key_still_noted() {
         r#"search_text(query="sample_target", limt=5, limit=[1])"#,
     );
     assert!(!value.as_array().expect("rows").is_empty(), "{value}");
-    assert_eq!(notes.len(), 2, "{notes:?}");
-    assert!(
-        notes[0].starts_with(r#"call 1 search_text: Ignored "limt": not an argument"#),
-        "{notes:?}"
-    );
     assert_eq!(
-        notes[1],
-        r#"call 1 search_text: Ignored "limit": not an integer; the default was used."#
+        notes,
+        vec![
+            r#"call 1 search_text: Ignored "limt": not an argument; did you mean "limit"?"#
+                .to_owned(),
+            r#"call 1 search_text: Ignored "limit": not an integer; the default was used."#
+                .to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn two_unreadable_optional_arguments_with_the_same_error_are_both_dropped() {
+    let (_dir, backend) = friction_backend();
+    let (value, notes) = served(
+        &backend,
+        r#"search_text(query="sample_target", limit="abc", max_per_file="abc")"#,
+    );
+    assert!(!value.as_array().expect("rows").is_empty(), "{value}");
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 search_text: Ignored "limit": not an integer; the default was used."#
+                .to_owned(),
+            r#"call 1 search_text: Ignored "max_per_file": not an integer; the default was used."#
+                .to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn a_list_of_dicts_with_a_bad_entry_is_noted_with_the_decoder_reason() {
+    let (_dir, backend) = friction_backend();
+    let out = CodeModeRunner::default().execute(
+        r#"get_symbol(targets=[{"name": "sample_target"}])"#,
+        &backend,
+    );
+    let note = out
+        .notes
+        .iter()
+        .find(|note| note.contains(r#"Ignored "targets""#))
+        .unwrap_or_else(|| panic!("a note for targets: {out:?}"));
+    assert!(note.contains("missing field `path`"), "{note}");
+    assert!(!note.contains("not a list"), "{note}");
+}
+
+#[test]
+fn an_integer_out_of_its_field_range_is_noted_with_the_range_reason_not_its_type() {
+    let (_dir, backend) = friction_backend();
+    let out = CodeModeRunner::default().execute("detect_impact(depth=300)", &backend);
+    assert!(
+        out.notes.contains(
+            &r#"call 1 detect_impact: Ignored "depth": invalid value: integer, expected u8; the default was used."#
+                .to_owned()
+        ),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn symforge_mcp_tools_outside_code_mode_name_their_real_route() {
+    let (_dir, backend) = friction_backend();
+    let out = CodeModeRunner::default().execute(
+        "[status()[\"error\"], symforge_edit()[\"error\"], index_folder()[\"error\"]]",
+        &backend,
+    );
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+    assert_eq!(
+        out.notes,
+        vec![
+            "status is not a code-mode function; call status outside code_execute.".to_owned(),
+            "symforge_edit is not a code-mode function; edit with symforge_edit outside code_execute."
+                .to_owned(),
+            "index_folder is an MCP tool, not a code-mode function; call it outside code_execute."
+                .to_owned(),
+        ],
+        "{out:?}"
     );
 }
 

@@ -315,8 +315,9 @@ pub(crate) fn route_outside_code_mode(tool_name: &str) -> Option<&'static str> {
         | "delete_symbol"
         | "batch_edit"
         | "batch_insert"
-        | "batch_rename" => Some("edit with symforge_edit"),
-        "health" | "health_compact" => Some("call status"),
+        | "batch_rename"
+        | "symforge_edit" => Some("edit with symforge_edit"),
+        "health" | "health_compact" | "status" => Some("call status"),
         _ => None,
     }
 }

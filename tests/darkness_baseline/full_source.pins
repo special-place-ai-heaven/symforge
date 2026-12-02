@@ -48,7 +48,7 @@ afd6b2491b83645a0efbf5b6df1ce5898b9ec6450cc2bd17aaed56bc251660db  cli/update.rs
 
 6b5ebddfb76c15316c1ca393ba63fbf138c66556dbc04e5f2319d50fb6729e54  cli/version.rs
 
-a86de9a81482b0ede08aa0b9ffcaf75b72093586f07aaec0ec741b61df419f57  codemode/backend.rs
+37790881fe454f92bfe2fc80d880c1acad8d6078eee4912248a8e1699d00edd3  codemode/backend.rs
 
 36b9c873f39848cf7b2a9909b81839f14984e1850bba52298bc9c548c51c726f  codemode/catalog.rs
 
@@ -56,7 +56,7 @@ a86de9a81482b0ede08aa0b9ffcaf75b72093586f07aaec0ec741b61df419f57  codemode/backe
 
 9f26e8705f789af247bf9ae908a00609c8e42dac5f096fdde92fa40b8a869bf9  codemode/mod.rs
 
-8958dd329b2129e4c512830608b97ae604333f9488294fdd10d84966fe296f15  codemode/runner.rs
+9fc70d74684e1df7a99f9e96acfc430090380a7cd1f36c312a158395d26f18e1  codemode/runner.rs
 
 e7b1a4feae19028759aea4567ddaa07ad8e744a760a66c00bb6c6240bb503626  codemode/value.rs
 
@@ -578,7 +578,7 @@ d2782dbb49499a2c51a1720fd1b1224a900cede435fdadd1ca8c51028e7d1dc7  protocol/skill
 
 5f4007ba696412247b0d00880e6dec1b7687a12a5eaa44e31becc7327861e48b  protocol/smart_query.rs
 
-c2682daaa9b53fe21872bce8a82a36d22c5587e3c6190b71d40d7d6158bf60b9  protocol/surface_probe.rs
+e6f2048db5b411bf5a29aa4ce7d9695a735096ec3f91814f2d4a8ea6c6519347  protocol/surface_probe.rs
 
 58f44946a36b5d7380bbb59ed4ad1d1d639c881f0edc0005e8da172ff62b5dc8  protocol/tool_contract.rs
 

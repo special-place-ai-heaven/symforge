@@ -270,7 +270,7 @@ fn callable(name: &str) -> Option<Callable> {
                     format!("{name} is not a code-mode function; {route} outside code_execute.")
                 }
                 None => format!(
-                    "{name} is not a code-mode function; code_search lists the functions code_execute has."
+                    "{name} is an MCP tool, not a code-mode function; call it outside code_execute."
                 ),
             },
         )
