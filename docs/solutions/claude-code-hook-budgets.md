@@ -26,8 +26,17 @@ debug build with a fresh 5-file repository and no daemon running: the
 descriptor appeared after 0.4-1.2 s, and the hook answered with the map in
 0.4-0.6 s. Limit: in a folder no SymForge server will ever serve, each
 session start pays the whole 2 s wait, which stays inside the 5 s entry
-timeout `symforge init` writes. A server still indexing answers with the
-indexing notice, not the map.
+timeout `symforge init` writes. The same holds without the daemon
+(`SYMFORGE_NO_DAEMON=1`) for a session started in a subfolder of a
+repository: the server records the root it finds by walking up to `.git`,
+while the descriptor lookup matches the session folder exactly, so the hook
+waits the full 2 s and still gets no map. A server still indexing answers
+with the indexing notice, not the map.
+
+When the hook slept at least once in this wait, its `repo-start` adoption
+row carries `waited_ms=N`, the time spent in the wait. Its `elapsed_ms`
+counts only the request that followed. A row without `waited_ms` means the
+server answered on the first check.
 
 ## How a budget is split
 

@@ -402,6 +402,10 @@ fn run_hook_session_start_waits_for_a_server_that_is_still_starting() {
     );
     assert!(log.contains("\trepo-start\trouted"), "{log}");
     assert!(!log.contains("sidecar_port_missing"), "{log}");
+    assert!(
+        log.contains("\twaited_ms="),
+        "the row records the time spent waiting for the server; got:\n{log}"
+    );
 }
 
 #[test]
@@ -1988,8 +1992,12 @@ fn run_hook_session_start_in_a_served_subfolder_does_not_wait_for_a_descriptor()
         "{log}"
     );
     assert!(
-        elapsed < Duration::from_millis(1_500),
-        "a folder the daemon already serves must not wait for a descriptor; took {elapsed:?}"
+        !log.contains("waited_ms="),
+        "a folder the daemon already serves must not wait for a descriptor; got:\n{log}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(4_000),
+        "the session-start entry allows 5 s; took {elapsed:?}"
     );
 }
 

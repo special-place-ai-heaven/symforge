@@ -307,9 +307,9 @@ pub fn run_hook_with_input_at(
         return Ok(());
     }
 
-    if workflow == HookWorkflow::RepoStart {
-        wait_for_starting_server(control_state_dir.as_ref(), &session_folder);
-    }
+    let waited = (workflow == HookWorkflow::RepoStart)
+        .then(|| wait_for_starting_server(control_state_dir.as_ref(), &session_folder))
+        .flatten();
     let budget = network_budget(workflow, background);
     let started = Instant::now();
     let deadline = started + budget;
@@ -317,6 +317,7 @@ pub fn run_hook_with_input_at(
     let origin = RowOrigin {
         workflow,
         hook_session: hook_session.as_deref(),
+        waited_ms: waited.map(|waited| waited.as_millis()),
     };
 
     let file_project = match attributable_file(resolved.as_ref(), &input) {
@@ -1484,6 +1485,7 @@ fn parse_tracked_workflow(raw: &str) -> Option<HookWorkflow> {
 struct RowOrigin<'a> {
     workflow: HookWorkflow,
     hook_session: Option<&'a str>,
+    waited_ms: Option<u128>,
 }
 
 fn record_hook_outcome(
@@ -1509,6 +1511,7 @@ fn record_hook_outcome_at(
     let stamp = RowStamp {
         at_ms: unix_millis_now(),
         hook_session: origin.hook_session,
+        waited_ms: origin.waited_ms,
     };
     let row = adoption_row(
         session_id,
@@ -1647,26 +1650,31 @@ const SERVER_START_WAIT: Duration = Duration::from_secs(2);
 
 const SERVER_START_POLL: Duration = Duration::from_millis(100);
 
-fn wait_for_starting_server(control_state_dir: Option<&ControlStateDir>, folder: &Path) {
-    let Some(state_dir) = control_state_dir else {
-        return;
-    };
-    let until = Instant::now() + SERVER_START_WAIT;
+fn wait_for_starting_server(
+    control_state_dir: Option<&ControlStateDir>,
+    folder: &Path,
+) -> Option<Duration> {
+    let state_dir = control_state_dir?;
+    let started = Instant::now();
+    let until = started + SERVER_START_WAIT;
+    let mut slept = false;
+    let waited = |slept: bool| slept.then(|| started.elapsed());
     loop {
         if read_sidecar_endpoint(state_dir, folder).is_ok() {
-            return;
+            return waited(slept);
         }
         let Some(left) = time_left(until) else {
-            return;
+            return waited(slept);
         };
         let daemon = DaemonView::new(Instant::now() + left.min(SERVER_START_POLL * 2));
         let root = daemon
             .project_enclosing_folder(folder)
             .map_or_else(|| folder.to_path_buf(), |project| project.root);
         if try_daemon_fallback(&daemon, &root, None).is_ok() {
-            return;
+            return waited(slept);
         }
         std::thread::sleep(SERVER_START_POLL.min(time_left(until).unwrap_or_default()));
+        slept = true;
     }
 }
 
@@ -2212,6 +2220,7 @@ const MAX_LOGGED_HOOK_SESSION_LEN: usize = 64;
 struct RowStamp<'a> {
     at_ms: Option<u128>,
     hook_session: Option<&'a str>,
+    waited_ms: Option<u128>,
 }
 
 fn is_loggable_hook_session(id: &str) -> bool {
@@ -2248,6 +2257,9 @@ fn adoption_row(
     }
     if let Some(hook_session) = stamp.hook_session.filter(|id| is_loggable_hook_session(id)) {
         row.push_str(&format!("\thook_session={hook_session}"));
+    }
+    if let Some(waited_ms) = stamp.waited_ms {
+        row.push_str(&format!("\twaited_ms={waited_ms}"));
     }
     if let Some(d) = detail {
         row.push_str(&format!("\treason={}", d.reason));
@@ -3719,6 +3731,7 @@ mod tests {
             RowStamp {
                 at_ms: unix_millis_now(),
                 hook_session: input.session_id.as_deref(),
+                waited_ms: None,
             },
             None,
         );
@@ -3737,6 +3750,7 @@ mod tests {
                 RowStamp {
                     at_ms: None,
                     hook_session: Some(unclean),
+                    waited_ms: None,
                 },
                 None,
             );
@@ -3794,6 +3808,7 @@ mod tests {
                 RowStamp {
                     at_ms: Some(1_764_590_400_000),
                     hook_session: Some("claude-session-1"),
+                    waited_ms: Some(1_250),
                 },
                 detail,
             );
@@ -3810,7 +3825,7 @@ mod tests {
         assert!(
             std::fs::read_to_string(&stamped_path)
                 .unwrap()
-                .contains("\tts=1764590400000\thook_session=claude-session-1\t")
+                .contains("\tts=1764590400000\thook_session=claude-session-1\twaited_ms=1250\t")
         );
     }
 
@@ -4049,6 +4064,7 @@ mod tests {
             RowOrigin {
                 workflow: HookWorkflow::SourceRead,
                 hook_session: None,
+                waited_ms: None,
             },
             HookOutcome::Routed,
             Some("sess-wireup"),
