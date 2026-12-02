@@ -427,22 +427,23 @@ mod tests {
                 "{kinds:?}"
             );
         }
-        for (kinds, expected) in [
-            (&["index_loading"][..], "internal_failure"),
-            (&["not_found"][..], "not_found"),
-            (&[][..], "invalid_request"),
-        ] {
-            let mut outcome = outcome_with_failures(1, kinds.len(), kinds);
+        for kinds in [&["index_loading"][..], &["not_found"][..], &[][..]] {
+            let mut outcome = outcome_with_failures(2, kinds.len(), kinds);
             outcome.status = ExecuteStatus::Error;
             outcome.value = None;
             outcome.error = Some(crate::codemode::ExecuteErrorInfo {
                 kind: "python_exception".to_owned(),
-                exception_type: "KeyError".to_owned(),
-                message: "'callers'".to_owned(),
+                exception_type: "ZeroDivisionError".to_owned(),
+                message: "division by zero".to_owned(),
                 traceback: None,
             });
             let result = render_execute_call_result(outcome).unwrap();
-            assert_eq!(class_of(&result), expected, "stopped script {kinds:?}");
+            assert_eq!(
+                class_of(&result),
+                "invalid_request",
+                "stopped script {kinds:?}"
+            );
+            assert_eq!(result.is_error, Some(true), "stopped script {kinds:?}");
         }
     }
 

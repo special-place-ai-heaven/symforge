@@ -192,17 +192,15 @@ pub struct ExecuteOutcome {
 impl ExecuteOutcome {
     #[must_use]
     pub fn outcome_class(&self) -> OutcomeClass {
-        let recorded = self
-            .failure_kinds
-            .iter()
-            .map(|kind| failure_class(kind))
-            .max_by_key(|class| failure_rank(*class));
         match self.status {
-            ExecuteStatus::Ok if self.calls > 0 && self.failed_calls >= self.calls => {
-                recorded.unwrap_or(OutcomeClass::InternalFailure)
-            }
+            ExecuteStatus::Ok if self.calls > 0 && self.failed_calls >= self.calls => self
+                .failure_kinds
+                .iter()
+                .map(|kind| failure_class(kind))
+                .max_by_key(|class| failure_rank(*class))
+                .unwrap_or(OutcomeClass::InternalFailure),
             ExecuteStatus::Ok => OutcomeClass::Found,
-            ExecuteStatus::Error => recorded.unwrap_or(OutcomeClass::InvalidRequest),
+            ExecuteStatus::Error => OutcomeClass::InvalidRequest,
         }
     }
 }
