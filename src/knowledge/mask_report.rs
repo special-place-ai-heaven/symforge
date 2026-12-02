@@ -1,5 +1,5 @@
 use super::INDETERMINATE_RULE_ID;
-use super::masking::{MaskSpan, is_example_or_docs_path};
+use super::masking::{MaskSpan, classify_finding_path};
 
 const HEADLINE_EXAMPLES: usize = 3;
 const HEADER_ROWS: usize = 5;
@@ -18,26 +18,19 @@ const CREDENTIAL_WORDS: &[&str] = &[
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MaskTier {
-    ProviderOrPrivateKey,
-    Credential,
-    SecretByName,
-    TestOrDocs,
+    Provider,
+    Likely,
+    Low,
 }
 
 impl MaskTier {
-    pub const ALL: [Self; 4] = [
-        Self::ProviderOrPrivateKey,
-        Self::Credential,
-        Self::SecretByName,
-        Self::TestOrDocs,
-    ];
+    pub const ALL: [Self; 3] = [Self::Provider, Self::Likely, Self::Low];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::ProviderOrPrivateKey => "provider_or_private_key",
-            Self::Credential => "credential",
-            Self::SecretByName => "secret_by_name",
-            Self::TestOrDocs => "test_or_docs",
+            Self::Provider => "provider",
+            Self::Likely => "likely",
+            Self::Low => "low",
         }
     }
 
@@ -47,26 +40,23 @@ impl MaskTier {
 }
 
 pub fn mask_tier(relative_path: &str, mask: &MaskSpan) -> MaskTier {
+    if !classify_finding_path(relative_path).holds_real_values() {
+        return MaskTier::Low;
+    }
     if matches!(
         mask.rule_id.as_str(),
         "secret.provider-token" | "secret.private-key-envelope" | "path.private-key-material"
     ) {
-        return MaskTier::ProviderOrPrivateKey;
-    }
-    if is_example_or_docs_path(relative_path) {
-        return MaskTier::TestOrDocs;
-    }
-    if !mask.rule_id.starts_with("path.") {
-        return MaskTier::Credential;
+        return MaskTier::Provider;
     }
     let names_credential = mask.key_name.as_deref().is_some_and(|key| {
         let key = key.to_ascii_uppercase();
         CREDENTIAL_WORDS.iter().any(|word| key.contains(word))
     });
-    if names_credential {
-        MaskTier::Credential
+    if !mask.rule_id.starts_with("path.") || names_credential {
+        MaskTier::Likely
     } else {
-        MaskTier::SecretByName
+        MaskTier::Low
     }
 }
 
@@ -85,7 +75,7 @@ pub fn secrets_headline<'a>(
     files: impl Iterator<Item = (&'a str, &'a [MaskSpan])>,
 ) -> Option<String> {
     let mut unscanned = 0_usize;
-    let mut tiers = [0_usize; 4];
+    let mut tiers = [0_usize; 3];
     let mut top_files = std::collections::BTreeSet::new();
     let mut top: Vec<(MaskTier, &str, &MaskSpan)> = Vec::new();
     for (path, masks) in files {
@@ -99,7 +89,7 @@ pub fn secrets_headline<'a>(
         for mask in masks {
             let tier = mask_tier(path, mask);
             tiers[tier as usize] += 1;
-            if tier <= MaskTier::Credential {
+            if tier <= MaskTier::Likely {
                 top_files.insert(path);
                 top.push((tier, path, mask));
             }
@@ -142,24 +132,13 @@ pub fn secrets_headline<'a>(
             counted(top.len(), "value", "values"),
         ));
     }
-    let quiet = [
-        (
-            tiers[2],
-            "other value in files secret by name",
-            "other values in files secret by name",
-        ),
-        (
-            tiers[3],
-            "value in test, example or docs paths",
-            "values in test, example or docs paths",
-        ),
-    ]
-    .into_iter()
-    .filter(|(count, _, _)| *count > 0)
-    .map(|(count, one, many)| counted(count, one, many))
-    .collect::<Vec<_>>();
-    if !quiet.is_empty() {
-        lines.push(format!("Also shown as '*': {}.", quiet.join(", ")));
+    if tiers[2] > 0 {
+        lines.push(format!(
+            "Also shown as '*': {} less likely to be real (provider tokens or private keys in \
+             test, fixture, example or docs paths, and values of files secret by name whose key \
+             names no password, token or key). secret_findings() lists them.",
+            counted(tiers[2], "value", "values"),
+        ));
     }
     if unscanned > 0 {
         lines.push(format!(

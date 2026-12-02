@@ -321,11 +321,152 @@ fixture cost that the deferred D4 mate check carried
 
 ### Not changed (policy 13)
 
-Left withheld for an owner decision or for lack of census evidence: masks of one
-repeated character, fill-in phrases such as `insert-key-here`, translated UI text
+Left withheld for an owner decision or for lack of census evidence (two of these
+moved with the masking tiers below: masks of one repeated character and quoted
+env-var names are no longer masked): masks of one repeated character, fill-in
+phrases such as `insert-key-here`, translated UI text
 of 4 or more words, test-data words in config files, quoted env-var names (row S9),
 bare env-var names as values, vendor documentation keys, PEM header text without a
 key body, `{name}`, `%(name)s`, `%NAME%`, `#{NAME}#` and the brace-free
 `${A}text` mixtures. Typed declarations (`API_SECRET: str = "..."`) and Go `:=`
 still never match the key pattern; closing that gap adds findings and needs its own
 census.
+
+## Confidence tiers and path classes (masking, step 2)
+
+Owner rulings, 2026-12-01: "a secret placeholders are not secrets" and
+"symforge rules flag fixtures, docs and placeholders as secrets". The
+context-assignment, authorization-header and URL verdicts above are unchanged:
+every matrix and the true-positive corpus still pin them. What changed is which
+of those findings become masked values, how every finding is ranked, and the
+provider-token rule itself, which now checks checksums and covers more formats
+(below), so `scan_secret_bytes` no longer reports a GitHub-shaped token whose
+checksum fails. The secret policy version stays 13. The code is in
+`src/knowledge/mask_gate.rs` (`classify_finding_path`, `kept_values`,
+`value_looks_random`), `src/knowledge/mask_report.rs` (`mask_tier`) and
+`src/knowledge/provider_tokens.rs`.
+
+### Path classes
+
+`classify_finding_path` puts every path in one class, checked in this order:
+
+- **Fixture**: a `fixture`, `fixtures`, `testdata`, `__fixtures__` or
+  `__mocks__` folder.
+- **Test**: `is_test_path` (above), a `spec`, `bench`, `benches`, `benchmark`
+  or `benchmarks` folder, or a file name that starts with `test_` or whose stem
+  ends with `_test`, `_tests` or `_spec`.
+- **Example**: an `example`, `examples`, `sample`, `samples`, `demo` or `demos`
+  folder, `.example` or `.sample` in the file name, or a safe template name
+  (`.env.example`, `config.template`).
+- **I18n**: an `i18n`, `l10n`, `locale`, `locales`, `lang`, `langs` or
+  `translations` folder, or a `.po` or `.pot` file.
+- **Docs**: a `doc`, `docs` or `documentation` folder, or a `.md`, `.markdown`,
+  `.rst` or `.adoc` file that is not config-like.
+- **Config**: a config-like path (above) or a `.toml`, `.yaml`, `.yml`, `.json`,
+  `.ini`, `.cfg`, `.conf`, `.env`, `.properties` or `.xml` file.
+- **Source**: everything else.
+
+Source and Config hold real values. The other five hold test values, examples
+and documentation.
+
+### What is masked
+
+- **Provider tokens and private keys** are masked on every path.
+- **Generic findings** (`secret.context-assignment`,
+  `secret.authorization-header`, `secret.uri-credentials`) are dropped on Test,
+  Fixture, Example, Docs and I18n paths: not masked and not listed.
+- On Source and Config paths a generic value is masked only when it **looks
+  random** (`value_looks_random`): at least 8 characters, and one of these holds:
+  all four character kinds (upper, lower, digit, other); or at least 12
+  characters and three kinds; or at least 20 characters and Shannon entropy of
+  at least 3.5 bits per character. A value whose words (split at separators and
+  at camelCase humps) are all letters must take the entropy route, so
+  `Company-Name-Here` or `auth.passwordRequired` is not random while a long
+  passphrase can be. Interpolations (`${x}`, `{{ x }}`, `#{x}`) are removed
+  before the check, so only the literal text around them is judged. It is never
+  random when it is a placeholder
+  (`is_placeholder` and the forms above), a template or reference (`${X}`,
+  `{{ x }}`, `%(x)s`, `$X`), an `<angle fill-in>` without digits, one character
+  repeated or two alternating (8 or more), contains a run of 6 or more
+  ascending or descending characters (`abcdef`, `123456`), equals its key name,
+  is code (`name(`, `>(`, `name<` or `::`), names itself (only words and numbers, one of
+  them token, secret, password, pass, pwd, key, credential or auth, as in
+  `refresh-token-value`), or starts with an environment or config lookup
+  (`os.environ`, `process.env`, `getenv(`, `settings.` and similar).
+- When the detector's own capture is not random but the finding stands, the
+  rest of the same expression is searched for a random value directly between
+  quotes (`trailing_values`): up to 512 bytes, across line breaks only inside
+  open brackets or after a continuation operator, and never past `;`, a closed
+  outer bracket or the next `=` or `:` assignment. This finds the literal in
+  `fetch().unwrap_or("...")` and in a call whose argument sits on the next line.
+- A shell default `${NAME:-value}` is judged, and masked, by its default.
+- **URL passwords** are masked only when the password is a literal (not a
+  placeholder, template, reference or the words pass, password, passwd, pw,
+  pwd or secret) and the host is not loopback, `localhost`, `0.0.0.0`, `[::1]`,
+  `example.com`, `example.org`, `example.net` or a subdomain of them, or a
+  `.local`, `.localhost`, `.example`, `.test` or `.invalid` name.
+- **Files secret by name** still mask every value. A value now stays visible
+  when it is a placeholder, a template, an `<angle fill-in>`, one character
+  repeated or two alternating, or equal to its key.
+
+### Provider token checks
+
+`src/knowledge/provider_tokens.rs` adds the formats and the check each one
+must pass. A match that fails its check is not a provider token anywhere: not
+masked, not listed, and not masked by the response backstop either.
+
+- GitHub `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`: the last 6 characters must be
+  the CRC32 of the rest, written in base62 (`0-9A-Za-z`, zero-padded). Every
+  token GitHub has issued since 2021 carries it; a made-up example does not.
+- npm `npm_`: the same check.
+- GitHub `github_pat_` (22, `_`, 59 characters), Slack `xox[abprs]-`, Stripe
+  `sk_live_` and `rk_live_`, Google `AIza` plus 35: structure from the pattern,
+  and the body must not be a repeated or sequential run.
+- AWS `AKIA`/`ASIA` key ids: only after `=` or `:`, and never one containing
+  `EXAMPLE`.
+- Private key envelopes add `ENCRYPTED PRIVATE KEY` and
+  `PGP PRIVATE KEY BLOCK`.
+
+The fine-grained `github_pat_` format has no published checksum rule, so it is
+checked by structure only.
+
+### Tiers
+
+- `provider`: a provider token or private key on a Source or Config path.
+- `likely`: a generic finding on a Source or Config path, or a value of a file
+  secret by name whose key names a password, token, key, secret or similar.
+- `low`: a provider token or private key on any other path, and the other
+  values of files secret by name.
+
+The `WARNING:` headline counts `provider` and `likely` only.
+
+### Pins that moved
+
+- `oracle_opaque()` in `src/protocol/tools.rs` is now a random-looking value:
+  the oracles pin code shapes, and a word phrase is no longer a credential.
+- Oracle row S9 (quoted env-var name) moved from masked to not masked; G4
+  (Markdown under `docs/`) was removed, because docs paths drop generic
+  findings; S11 and S11b stay detector-positive but mask nothing, because the
+  expression holds no value.
+- The true-positive corpus now also checks that the value is gone from the
+  masked output on Source and Config paths; its GitHub token carries a valid
+  checksum.
+- `this_repo_has_no_likely_real_findings` walks this repository and expects no
+  `provider` or `likely` finding.
+
+### Accepted costs (step 2)
+
+- A real password shorter than 12 characters with only three character kinds
+  (`Welcome2024`), or one written as words joined by separators
+  (`summer-2024-pass`), is not masked on a source path.
+- A value made only of letter words is masked only when it is 20 or more
+  characters with entropy of at least 3.5 bits, so a short passphrase or a
+  letters-only password (`CorrectHorseBattery`) is not masked.
+- Any generic finding in a test, fixture, example, docs or i18n path is not
+  masked or listed, even when it is real. Provider tokens and private keys there
+  are masked and listed as `low`.
+- A value after a different key on the same line or in the next statement is
+  not found by the trailing search; it needs its own finding.
+- A `.txt` file is judged as a source path, not as docs, so a credential value
+  in `notes.txt` is still masked and listed as `likely`; `.txt` files that are
+  only prose pay for that with the rare masked value.

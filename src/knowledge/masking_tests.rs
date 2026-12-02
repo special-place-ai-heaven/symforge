@@ -14,6 +14,49 @@ fn synthetic(seed: u64, len: usize) -> String {
         .collect()
 }
 
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn checksummed(prefix: &str, seed: u64) -> String {
+    const DIGITS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let body = synthetic(seed, 30);
+    let mut value = crc32(body.as_bytes());
+    let mut sum = [b'0'; 6];
+    for slot in sum.iter_mut().rev() {
+        *slot = DIGITS[(value % 62) as usize];
+        value /= 62;
+    }
+    format!("{prefix}{body}{}", String::from_utf8(sum.to_vec()).unwrap())
+}
+
+fn github_token(seed: u64) -> String {
+    checksummed(&["g", "hp_"].concat(), seed)
+}
+
+fn broken_checksum(token: &str) -> String {
+    let (head, last) = token.split_at(token.len() - 1);
+    format!("{head}{}", if last == "0" { "1" } else { "0" })
+}
+
+fn tier(path: &str, text: &str) -> Vec<&'static str> {
+    compute_masks(None, path, text.as_bytes())
+        .iter()
+        .map(|mask| mask_tier(path, mask).label())
+        .collect()
+}
+
 fn pk() -> String {
     ["PRIVATE", " KEY"].concat()
 }
@@ -50,13 +93,7 @@ fn value_past_the_rule_match_is_masked_whole() {
         )
     );
 
-    let tok = format!(
-        "{}{}_{}-extra{}",
-        "g",
-        "hp",
-        synthetic(3, 36),
-        synthetic(4, 4)
-    );
+    let tok = format!("{}-extra{}", github_token(3), synthetic(4, 4));
     let text = format!("value = \"{tok}\"\n");
     let out = masked("src/a.py", &text);
     assert_eq!(out, format!("value = \"{}\"\n", "*".repeat(tok.len())));
@@ -133,7 +170,7 @@ fn netrc_masks_login_and_password_tokens() {
 
 #[test]
 fn value_shaped_key_side_is_masked_with_no_name() {
-    let tok = format!("{}{}_{}", "g", "hp", synthetic(12, 36));
+    let tok = github_token(12);
     let text = format!("{{\"{tok}\": \"x\"}}\n");
     let out = masked("data/k.json", &text);
     assert_no_window(&out, &tok);
@@ -247,7 +284,7 @@ fn admitted_file_keeps_real_hash_and_serves_masked_bytes() {
 
 #[test]
 fn strict_backstop_masks_provider_values_in_free_text() {
-    let tok = format!("{}{}_{}", "g", "hp", synthetic(16, 40));
+    let tok = github_token(16);
     let text = format!("Search for '{tok}' found 1 hit");
     let out = mask_strict(&text).expect("provider value masked");
     assert_eq!(out.len(), text.len());
@@ -531,49 +568,274 @@ fn new_literal_stars_away_from_masked_values_are_written() {
 }
 
 #[test]
-fn generic_findings_in_example_and_docs_paths_stay_masked_in_the_lowest_tier() {
-    let text = format!("{} = \"{}\"\n", pw(), synthetic(39, 24));
-    let masks = compute_masks(None, "src/settings.py", text.as_bytes());
-    assert_eq!(
-        mask_tier("src/settings.py", &masks[0]),
-        MaskTier::Credential
+fn generic_findings_ignored_in_test_fixture_example_docs_i18n_paths() {
+    let value = synthetic(39, 24);
+    let text = format!("{} = \"{value}\"\n", pw());
+    assert_eq!(tier("src/settings.py", &text), ["likely"]);
+    assert_eq!(tier("config/app.yaml", &text), ["likely"]);
+    let bearer = format!(
+        "{}: Bearer {}\n",
+        ["Author", "ization"].concat(),
+        synthetic(44, 32)
+    );
+    let uri = format!(
+        "url = \"postgres://admin:{}@db.internal.corp/app\"\n",
+        synthetic(45, 20)
     );
     for path in [
-        "docs/setup.py",
-        "examples/client.py",
+        "tests/test_settings.py",
         "tests/fixtures/conf.py",
+        "fixtures/conf.yaml",
+        "testdata/conf.yaml",
+        "examples/client.py",
+        "samples/client.py",
+        "docs/setup.py",
+        "docs/setup.md",
+        "README.md",
+        "notes/setup.rst",
+        "notes/setup.adoc",
+        "locales/app.po",
         "app/i18n/strings.py",
+        "app/lang/en.json",
         "src/settings.test.py",
+        "src/__tests__/settings.js",
+        "app/bench/memory/dataset.ts",
+    ] {
+        for body in [&text, &bearer, &uri] {
+            assert!(
+                compute_masks(None, path, body.as_bytes()).is_empty(),
+                "{path} lists a generic finding"
+            );
+        }
+    }
+    let provider = format!("value = \"{}\"\n", github_token(40));
+    let key = format!(
+        "-----BEGIN RSA {k}-----\n{}\n-----END RSA {k}-----\n",
+        synthetic(46, 40),
+        k = pk()
+    );
+    for path in [
+        "docs/setup.md",
+        "tests/fixtures/conf.py",
+        "examples/a.py",
+        "benches/data.rs",
+    ] {
+        assert_eq!(tier(path, &provider), ["low"], "{path}");
+        assert_eq!(tier(path, &key), ["low"], "{path}");
+    }
+    assert_eq!(tier("src/a.py", &provider), ["provider"]);
+    assert_eq!(tier("src/a.py", &key), ["provider"]);
+    let env = format!("{}={}\n", ["DB_PASS", "WORD"].concat(), synthetic(47, 20));
+    assert_eq!(tier("tests/fixtures/.env", &env), ["low"]);
+    assert_eq!(tier("deploy/.env", &env), ["likely"]);
+    let masks = compute_masks(None, "docs/setup.md", provider.as_bytes());
+    assert!(
+        secrets_headline([("docs/setup.md", masks.as_slice())].into_iter())
+            .is_some_and(|line| !line.contains("WARNING"))
+    );
+}
+
+#[test]
+fn placeholders_never_masked_or_listed() {
+    let key = pw();
+    let upper = ["DB_PASS", "WORD"].concat();
+    let same = ["Admin_Db_", "Pass", "word"].concat();
+    for value in [
+        "<<FILL_IN>>",
+        "${DB_PASSWORD}",
+        "{{ token }}",
+        "changeme",
+        "your-api-key-here",
+        "REDACTED",
+        "xxxxxxxxxxxxxxxxxxxxxxxx",
+        "abababababababababababab",
+        "",
+    ] {
+        for (path, text) in [
+            ("src/settings.py", format!("{key} = \"{value}\"\n")),
+            ("config/app.yaml", format!("{key}: \"{value}\"\n")),
+            ("config/app.conf", format!("{key}={value}\n")),
+            (".env", format!("{upper}={value}\n")),
+        ] {
+            let masks = compute_masks(None, path, text.as_bytes());
+            assert!(masks.is_empty(), "{path} masks {value:?}: {masks:?}");
+        }
+    }
+    for (path, text) in [
+        ("src/settings.py", format!("{key} = os.environ[\"X\"]\n")),
+        (
+            "src/app.js",
+            format!("const {key} = process.env.DB_ADMIN_PASSWORD_VALUE;\n"),
+        ),
+        ("config/app.conf", format!("{same} = \"{same}\"\n")),
+        (".env", format!("{upper}={upper}\n")),
     ] {
         let masks = compute_masks(None, path, text.as_bytes());
-        assert!(!masks.is_empty(), "{path} shows a generic finding");
-        assert_eq!(mask_tier(path, &masks[0]), MaskTier::TestOrDocs, "{path}");
+        assert!(masks.is_empty(), "{path} masks a reference: {masks:?}");
+    }
+}
+
+#[test]
+fn randomness_gate() {
+    let key = pw();
+    let hex: String = (0..5)
+        .map(|seed| format!("{:08x}", crc32(synthetic(55 + seed, 12).as_bytes())))
+        .collect();
+    for value in [
+        "a".repeat(24),
+        "Ab".repeat(12),
+        ["ABCDEF", "-abcdef-", "123456"].concat(),
+        ["Zq8r", "123456", "Lm3vTx"].concat(),
+        synthetic(54, 11),
+        ["a-long-", "literal-", "value"].concat(),
+    ] {
+        let text = format!("{key} = \"{value}\"\n");
         assert!(
-            secrets_headline([(path, masks.as_slice())].into_iter())
-                .is_some_and(|line| !line.contains("WARNING"))
+            compute_masks(None, "src/settings.py", text.as_bytes()).is_empty(),
+            "{value:?} is not random"
         );
     }
-    let tok = format!("{}{}_{}", "g", "hp", synthetic(40, 36));
-    let provider = format!("value = \"{tok}\"\n");
-    let masks = compute_masks(None, "docs/setup.py", provider.as_bytes());
+    for value in [synthetic(53, 24), hex] {
+        let text = format!("{key} = \"{value}\"\n");
+        assert_eq!(tier("src/settings.py", &text), ["likely"], "{value:?}");
+    }
+}
+
+#[test]
+fn code_and_word_shapes_are_not_random() {
+    use super::mask_gate::value_looks_random;
+    for value in [
+        "useLoader<WidgetPayloadShape>(async",
+        "Pick<SessionGrantRecord,",
+        "{file.hasPasswordSet",
+        "auth.passwordRequired",
+        "`prefix-${SERVICE_NAME}-${regionName}`",
+        "`claims:${slug}:${scope}`,",
+        "Company-Name-Here",
+    ] {
+        assert!(!value_looks_random(value.as_bytes(), None), "{value}");
+    }
+    for value in [
+        synthetic(56, 16),
+        format!("${{ALPHA}}{}${{OMEGA}}", synthetic(57, 20)),
+    ] {
+        assert!(value_looks_random(value.as_bytes(), None), "{value}");
+    }
+}
+
+#[test]
+fn github_token_checksum_decides_provider_tier() {
+    assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    assert_eq!(super::provider_tokens::crc32(b"123456789"), 0xCBF4_3926);
+    for token in [github_token(60), checksummed("npm_", 61)] {
+        let text = format!("value = \"{token}\"\n");
+        let masks = compute_masks(None, "src/a.py", text.as_bytes());
+        assert_eq!(masks.len(), 1, "{masks:?}");
+        assert_eq!(masks[0].rule_id, "secret.provider-token");
+        assert_eq!(mask_tier("src/a.py", &masks[0]).label(), "provider");
+        assert!(mask_strict(&text).is_some());
+
+        let fake = broken_checksum(&token);
+        let text = format!("value = \"{fake}\"\n");
+        assert!(
+            compute_masks(None, "src/a.py", text.as_bytes()).is_empty(),
+            "a token whose checksum fails is not a provider token"
+        );
+        assert!(mask_strict(&text).is_none());
+    }
+}
+
+#[test]
+fn uri_password_masked_only_on_real_hosts() {
+    let secret = synthetic(70, 20);
+    let url =
+        |password: &str, host: &str| format!("url = \"postgres://admin:{password}@{host}/app\"\n");
     assert_eq!(
-        mask_tier("docs/setup.py", &masks[0]),
-        MaskTier::ProviderOrPrivateKey
+        tier("src/db.py", &url(&secret, "db.internal.corp")),
+        ["likely"]
+    );
+    for host in [
+        "localhost",
+        "127.0.0.1",
+        "[::1]",
+        "example.com",
+        "api.example.org",
+        "svc.test",
+        "db.local",
+        "shop.example",
+    ] {
+        assert!(
+            compute_masks(None, "src/db.py", url(&secret, host).as_bytes()).is_empty(),
+            "{host} is not a real host"
+        );
+    }
+    for password in ["changeme", "${DB_PASS}", "<password>"] {
+        assert!(
+            compute_masks(
+                None,
+                "src/db.py",
+                url(password, "db.internal.corp").as_bytes()
+            )
+            .is_empty(),
+            "{password} is a placeholder"
+        );
+    }
+}
+
+#[test]
+fn this_repo_has_no_likely_real_findings() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut counts = std::collections::BTreeMap::<(&str, String), usize>::new();
+    let mut located = Vec::new();
+    let mut scanned = 0_usize;
+    for entry in ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .build()
+        .flatten()
+    {
+        let path = entry.path();
+        if !entry.file_type().is_some_and(|kind| kind.is_file())
+            || path.components().any(|part| part.as_os_str() == ".git")
+        {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        if crate::knowledge::exceeds_scan_limit(bytes.len()) || std::str::from_utf8(&bytes).is_err()
+        {
+            continue;
+        }
+        let relative = path
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        scanned += 1;
+        for mask in compute_masks(None, &relative, &bytes) {
+            let label = mask_tier(&relative, &mask).label();
+            if label != "low" {
+                located.push(format!("{relative}:{} {} {label}", mask.line, mask.rule_id));
+            }
+            *counts.entry((label, mask.rule_id)).or_default() += 1;
+        }
+    }
+    assert!(scanned > 500, "walked {scanned} files");
+    assert!(
+        located.is_empty(),
+        "counts {counts:?}; likely-real rows: {located:#?}"
     );
 }
 
 #[test]
 fn tiers_put_likely_real_values_first_and_headline_counts_only_them() {
-    let tok = format!("{}{}_{}", "g", "hp", synthetic(41, 36));
+    let tok = github_token(41);
     let provider = compute_masks(None, "src/a.py", format!("value = \"{tok}\"\n").as_bytes());
     let env_text = format!("DB_PASSWORD={}\nPORT=8080\n", synthetic(42, 20));
     let env = compute_masks(None, ".env", env_text.as_bytes());
-    assert_eq!(
-        mask_tier("src/a.py", &provider[0]),
-        MaskTier::ProviderOrPrivateKey
-    );
-    assert_eq!(mask_tier(".env", &env[0]), MaskTier::Credential);
-    assert_eq!(mask_tier(".env", &env[1]), MaskTier::SecretByName);
+    assert_eq!(mask_tier("src/a.py", &provider[0]).label(), "provider");
+    assert_eq!(mask_tier(".env", &env[0]).label(), "likely");
+    assert_eq!(mask_tier(".env", &env[1]).label(), "low");
     let headline =
         secrets_headline([("src/a.py", provider.as_slice()), (".env", env.as_slice())].into_iter())
             .unwrap();
@@ -586,7 +848,7 @@ fn tiers_put_likely_real_values_first_and_headline_counts_only_them() {
     );
     assert!(headline.contains("first: src/a.py:1"), "{headline}");
     assert!(
-        headline.contains("Also shown as '*': 1 other value in files secret by name."),
+        headline.contains("Also shown as '*': 1 value less likely to be real"),
         "{headline}"
     );
     let quiet = secrets_headline([(".env", &env[1..])].into_iter()).unwrap();

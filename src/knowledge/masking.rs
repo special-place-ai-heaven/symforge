@@ -9,6 +9,8 @@ use super::{
 
 pub const MASK_BYTE: u8 = b'*';
 
+pub use super::mask_gate::{PathClass, classify_finding_path};
+use super::mask_gate::{is_repetitive, kept_values, line_breaks};
 pub use super::mask_report::{
     MaskTier, line_span_note, mask_tier, masked_values_header, secrets_headline,
     with_masked_values_header, with_secrets_headline,
@@ -16,7 +18,7 @@ pub use super::mask_report::{
 pub use super::mask_restore::{MaskedRunRefusal, masked_image_eq, restore_masked_runs};
 
 const PRIVATE_KEY_RULE_ID: &str = "secret.private-key-envelope";
-const URI_CREDENTIALS_RULE_ID: &str = "secret.uri-credentials";
+pub(super) const URI_CREDENTIALS_RULE_ID: &str = "secret.uri-credentials";
 const KEY_NAME_MAX_BYTES: usize = 64;
 pub const DETECTOR_UNAVAILABLE_NOTE: &str = "secret detector unavailable; whole file masked";
 
@@ -63,6 +65,7 @@ fn masks_with(
     records: &[secret_dismissals::DismissalRecord],
 ) -> Vec<MaskSpan> {
     let mut masks = name_rule.map_or_else(Vec::new, |rule_id| name_rule_masks(rule_id, bytes));
+    let class = classify_finding_path(relative_path);
     let spans = match scan_secret_spans(relative_path, bytes) {
         SecretSpansScan::Spans(spans) => spans,
         SecretSpansScan::Indeterminate { .. } if name_rule.is_some() => Vec::new(),
@@ -84,51 +87,32 @@ fn masks_with(
                         },
                     )
             })
-            .map(|span| {
+            .flat_map(|span| {
                 let range =
                     widen_to_value_bounds(bytes, span.value_start..span.value_end, span.rule_id);
-                MaskSpan {
-                    finding_id: Some(super::secret_remediation::mint_finding_id(
-                        relative_path,
-                        span.rule_id,
-                        span.line_start,
-                        span.line_end,
-                        &span.shape,
-                    )),
-                    ..value_mask(bytes, range, span.rule_id, span.line_start)
-                }
+                let mask = value_mask(bytes, range.clone(), span.rule_id, span.line_start);
+                let finding_id = super::secret_remediation::mint_finding_id(
+                    relative_path,
+                    span.rule_id,
+                    span.line_start,
+                    span.line_end,
+                    &span.shape,
+                );
+                kept_values(class, span.rule_id, bytes, range, mask.key_name.as_deref())
+                    .into_iter()
+                    .map(move |value| {
+                        let line = span.line_start.saturating_add(line_breaks(
+                            bytes.get(span.value_start..value.start).unwrap_or_default(),
+                        ));
+                        MaskSpan {
+                            finding_id: Some(finding_id.clone()),
+                            key_name: mask.key_name.clone(),
+                            ..value_mask(bytes, value, span.rule_id, line)
+                        }
+                    })
             }),
     );
     merge(masks)
-}
-
-pub fn is_example_or_docs_path(relative_path: &str) -> bool {
-    let normalized = relative_path.replace('\\', "/").to_ascii_lowercase();
-    let mut segments = normalized.rsplit('/');
-    let basename = segments.next().unwrap_or("");
-    basename.contains(".spec.")
-        || basename.contains(".test.")
-        || basename.contains(".example")
-        || basename.contains(".sample")
-        || segments.any(|segment| {
-            matches!(
-                segment,
-                "test"
-                    | "tests"
-                    | "__tests__"
-                    | "fixture"
-                    | "fixtures"
-                    | "testdata"
-                    | "example"
-                    | "examples"
-                    | "doc"
-                    | "docs"
-                    | "i18n"
-                    | "l10n"
-                    | "locale"
-                    | "locales"
-            )
-        })
 }
 
 pub fn apply_masks(bytes: &[u8], masks: &[MaskSpan]) -> Vec<u8> {
@@ -197,6 +181,12 @@ pub fn widen_to_value_bounds(bytes: &[u8], capture: Range<usize>, rule_id: &str)
         start -= 1;
     }
     let opener = (start > line_start).then(|| bytes[start - 1]);
+    if opener.is_none_or(|byte| !is_quote(byte))
+        && bytes[start..line_end].starts_with(b"${")
+        && let Some(close) = bytes[start..line_end].iter().position(|byte| *byte == b'}')
+    {
+        return start..(start + close + 1).max(capture.end);
+    }
     let end = match opener {
         Some(quote @ (b'"' | b'\'' | b'`')) => {
             unescaped(bytes, capture.end.max(start), line_end, quote).unwrap_or(line_end)
@@ -212,7 +202,7 @@ pub fn widen_to_value_bounds(bytes: &[u8], capture: Range<usize>, rule_id: &str)
     start..end.max(capture.end)
 }
 
-fn is_quote(byte: u8) -> bool {
+pub(super) fn is_quote(byte: u8) -> bool {
     matches!(byte, b'"' | b'\'' | b'`')
 }
 
@@ -399,7 +389,7 @@ fn name_rule_masks(rule_id: &str, bytes: &[u8]) -> Vec<MaskSpan> {
             value.end -= 1;
             trim_range(bytes, &mut value);
         }
-        if value_is_visible(&bytes[value.clone()]) {
+        if value_is_visible(&bytes[value.clone()]) || value_repeats_key(bytes, &value) {
             continue;
         }
         masks.push(value_mask(bytes, value, rule_id, number));
@@ -459,7 +449,7 @@ fn netrc_masks(
     true
 }
 
-fn trim_quotes(bytes: &[u8]) -> &[u8] {
+pub(super) fn trim_quotes(bytes: &[u8]) -> &[u8] {
     let start = bytes.iter().position(|byte| !is_quote(*byte)).unwrap_or(0);
     let end = bytes
         .iter()
@@ -468,7 +458,7 @@ fn trim_quotes(bytes: &[u8]) -> &[u8] {
     &bytes[start..end]
 }
 
-fn trim_range(bytes: &[u8], range: &mut Range<usize>) {
+pub(super) fn trim_range(bytes: &[u8], range: &mut Range<usize>) {
     while range.start < range.end && bytes[range.start].is_ascii_whitespace() {
         range.start += 1;
     }
@@ -509,7 +499,7 @@ fn key_material_masks(rule_id: &str, bytes: &[u8]) -> Vec<MaskSpan> {
     masks
 }
 
-fn value_is_visible(value: &[u8]) -> bool {
+pub(super) fn value_is_visible(value: &[u8]) -> bool {
     let unquoted = trim_quotes(value);
     unquoted.is_empty()
         || unquoted
@@ -518,6 +508,30 @@ fn value_is_visible(value: &[u8]) -> bool {
         || matches!(unquoted, b"true" | b"false" | b"null" | b"~")
         || super::is_placeholder(unquoted)
         || is_template_or_reference(unquoted)
+        || is_angle_fill_in(unquoted)
+        || is_repetitive(unquoted)
+}
+
+fn is_angle_fill_in(value: &[u8]) -> bool {
+    if !value.starts_with(b"<") || !value.ends_with(b">") {
+        return false;
+    }
+    let interior = value
+        .iter()
+        .position(|byte| *byte != b'<')
+        .zip(value.iter().rposition(|byte| *byte != b'>'))
+        .map_or(&value[..0], |(start, end)| {
+            value.get(start..=end).unwrap_or(&value[..0])
+        });
+    !interior.is_empty()
+        && (interior.iter().any(u8::is_ascii_whitespace)
+            || !interior.iter().any(u8::is_ascii_digit)
+            || super::is_placeholder(interior))
+}
+
+fn value_repeats_key(bytes: &[u8], value: &Range<usize>) -> bool {
+    key_before(bytes, value.start)
+        .is_some_and(|key| bytes[key].eq_ignore_ascii_case(trim_quotes(&bytes[value.clone()])))
 }
 
 fn is_template_or_reference(value: &[u8]) -> bool {

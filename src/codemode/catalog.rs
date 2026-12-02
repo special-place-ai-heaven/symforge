@@ -947,11 +947,11 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
                 py_type: "str | None",
                 required: false,
                 default_repr: "None",
-                doc: "Keep rows at least this likely to be real: provider_or_private_key, credential, secret_by_name, or test_or_docs (default, every row).",
+                doc: "Keep rows at least this likely to be real: provider, likely, or low (default, every row).",
             },
         ],
         return_type: "SecretFindingsOut",
-        typed_dicts: "class SecretFinding(TypedDict):\n    path: str\n    line: int\n    tier: str  # provider_or_private_key | credential | secret_by_name | test_or_docs\n    id: str | None  # secret_remediate finding_ids; None for files secret by name\n    rule_id: str\n    key: str | None\n    shape: str\n\nclass SecretFindingsOut(TypedDict):\n    total: int\n    files: int\n    findings: list[SecretFinding]\n    omitted_rows: int",
+        typed_dicts: "class SecretFinding(TypedDict):\n    path: str\n    line: int\n    tier: str  # provider | likely | low\n    id: str | None  # secret_remediate finding_ids; None for files secret by name\n    rule_id: str\n    key: str | None\n    shape: str\n\nclass SecretFindingsOut(TypedDict):\n    total: int\n    files: int\n    findings: list[SecretFinding]\n    omitted_rows: int",
         keywords: &[
             "secret",
             "secrets",

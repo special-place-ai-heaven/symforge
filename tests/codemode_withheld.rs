@@ -19,7 +19,7 @@ const FILE: &str = "file_content(path=\"fixture.py\")";
 
 fn fixture() -> (TempDir, String) {
     let root = TempDir::new().expect("fixture");
-    let canary = "synthetic-canary-".repeat(5);
+    let canary = ["Qm7XkR2v", "Tz9WbN4p", "Ls8HdJ3c"].concat();
     std::fs::write(
         root.path().join(PATH),
         format!("password = \"{canary}\"\n\ndef callback():\n    return 42\n"),

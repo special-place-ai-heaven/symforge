@@ -26,8 +26,36 @@ fn synthetic(seed: u64, len: usize) -> String {
         .collect()
 }
 
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
 fn provider_token(seed: u64) -> String {
-    format!("{}{}_{}", "g", "hp", synthetic(seed, 36))
+    const DIGITS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let body = synthetic(seed, 30);
+    let mut value = crc32(body.as_bytes());
+    let mut sum = [b'0'; 6];
+    for slot in sum.iter_mut().rev() {
+        *slot = DIGITS[(value % 62) as usize];
+        value /= 62;
+    }
+    format!(
+        "{}{}_{body}{}",
+        "g",
+        "hp",
+        String::from_utf8(sum.to_vec()).unwrap()
+    )
 }
 
 fn pw() -> String {
@@ -650,7 +678,7 @@ async fn every_read_of_a_masked_value_names_it_ahead_of_the_rows() {
     );
     let output = run(
         root.path(),
-        "[file_content(path=\"src/probe.py\"), get_symbol(path=\"src/probe.py\", name=\"probe\"), secret_findings(min_tier=\"credential\"), secret_findings()]",
+        "[file_content(path=\"src/probe.py\"), get_symbol(path=\"src/probe.py\", name=\"probe\"), secret_findings(min_tier=\"likely\"), secret_findings()]",
     );
     assert_no_window(&output.to_string(), &value);
     let note = output["value"][0]["masked_secrets"]
@@ -661,7 +689,7 @@ async fn every_read_of_a_masked_value_names_it_ahead_of_the_rows() {
     assert!(symbol.contains(&format!("src/probe.py:2 {ak}")), "{symbol}");
     assert_eq!(output["value"][2]["total"], 2, "{output}");
     assert_eq!(output["value"][3]["total"], 3, "{output}");
-    assert_eq!(output["value"][3]["findings"][2]["tier"], "secret_by_name");
+    assert_eq!(output["value"][3]["findings"][2]["tier"], "low");
 
     let server = server_for(root.path());
     for (tool, params) in [

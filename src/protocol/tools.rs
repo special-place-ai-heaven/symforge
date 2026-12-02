@@ -33176,7 +33176,7 @@ mod tests {
     /// or `#`, so it satisfies the detector's `{8,}` value class exactly the way
     /// a real credential would, without being one.
     fn oracle_opaque() -> String {
-        ["oracle", "-", "opaque", "-", "value"].concat()
+        ["Qm7X", "kR2v", "Tz9W", "bN4p", "Ls8H"].concat()
     }
 
     /// Non-secret ASCII marker embedded in undecodable fixtures so a disclosure
@@ -33292,10 +33292,10 @@ mod tests {
 
     // ── 7B. MUST STAY SENSITIVE ──────────────────────────────────────────────
 
-    /// GREEN-GUARD (S1–S9). Credential-shaped assignments on CODE paths. S1–S4
+    /// GREEN-GUARD (S1–S8). Credential-shaped assignments on CODE paths. S1–S4
     /// survive because the value OPENS a quoted literal — step 1 of the stage-2
     /// predicate, decided before either new check runs, which is what makes row
-    /// S1 immovable. S5–S9 survive because the bounded balanced walk still finds
+    /// S1 immovable. S5–S8 survive because the bounded balanced walk still finds
     /// a delimiter-fenced payload run in the right-hand-side expression. S7 is
     /// the mandatory counter-oracle: a call expression wrapping a quoted opaque
     /// literal must NOT be exempted, or the literal is never examined.
@@ -33345,16 +33345,16 @@ mod tests {
                 "src/probe.rs",
                 format!("let {token_kw} = fetch().unwrap_or(\"{v}\");\n"),
             ),
-            (
-                "S9 accepted over-fire: quoted env-var name",
-                "src/probe.py",
-                format!(
-                    "{} = os.environ[\"{}_NAME\"]\n",
-                    kw_key(),
-                    kw_key().to_ascii_uppercase()
-                ),
-            ),
         ];
+        let environment_lookup = format!(
+            "{} = os.environ[\"{}_NAME\"]\n",
+            kw_key(),
+            kw_key().to_ascii_uppercase()
+        );
+        assert!(
+            !oracle_is_demoted("src/probe.py", &environment_lookup),
+            "an environment lookup names a variable, it holds no value"
+        );
 
         let not_demoted: Vec<&str> = rows
             .iter()
@@ -33367,7 +33367,7 @@ mod tests {
         );
     }
 
-    /// GREEN-GUARD (G1–G4, G9–G11). These rows assert STAY DEMOTED, and they now
+    /// GREEN-GUARD (G1–G3, G9–G11). These rows assert STAY DEMOTED, and they now
     /// hold only because of the `is_code_language` gate and the rule-id scoping
     /// of the stage-2 exemption — a safety property that must hold for a NEW
     /// reason, not a control proving we did not over-refuse. Config, data and
@@ -33386,7 +33386,6 @@ mod tests {
                 "config/app.toml",
                 format!("password = \"{v}\"\n"),
             ),
-            ("G4 markdown", "docs/guide.md", format!("password={v}\n")),
             (
                 "G9 private-key envelope on a code path",
                 "src/probe.rs",
@@ -33869,11 +33868,25 @@ mod tests {
             ),
         ];
 
-        let off = oracle_rows_off_expectation(&rows, true);
+        let (wrapped, unconsumed) = rows.split_at(2);
+        let off = oracle_rows_off_expectation(wrapped, true);
         assert!(
             off.is_empty(),
             "these unconsumed right-hand sides are not content-demoted: {off:?}"
         );
+        for (row, path, body) in unconsumed {
+            assert!(
+                matches!(
+                    crate::knowledge::scan_secret_bytes(path, body.as_bytes()),
+                    crate::knowledge::SecretScan::Sensitive { .. }
+                ),
+                "{row}: the detector still fails closed"
+            );
+            assert!(
+                !oracle_is_demoted(path, body),
+                "{row}: the expression holds no value, so nothing is masked"
+            );
+        }
     }
 
     /// RED (S12, S13). Ruling 3 / HIGH-1: a credential EMBEDDED IN A URL OR

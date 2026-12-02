@@ -74,23 +74,27 @@ that matches neither is still rejected as a concurrent change.
 ## Telling the model and the user
 
 - Every masked value has a tier (`mask_tier`), most likely real first:
-  `provider_or_private_key` (provider token formats, private keys, key files),
-  `credential` (other detector findings in code or config, and values in files
-  secret by name whose key names a password, token, key, secret or similar),
-  `secret_by_name` (the other values of those files, such as a port), and
-  `test_or_docs` (findings under test, fixture, example, docs or i18n paths;
-  these stay masked, they are only ranked last).
+  `provider` (a provider token that passes its checksum or structure check, or a
+  private key, in a source or config path), `likely` (a credential value in a
+  source or config path that passed the randomness check, a URL password on a
+  real host, or a value of a file secret by name whose key names a password,
+  token, key, secret or similar), and `low` (a provider token or private key in a
+  test, fixture, example, docs or i18n path, and the other values of files
+  secret by name, such as a port). How the tiers and path classes are decided is
+  in `secret-detector-code-false-positives.md`, "Confidence tiers and path
+  classes".
 - `secret_findings(path_prefix=None, limit=None, min_tier=None)` in code mode
   lists path, line, tier, rule id, key name and shape for every masked value,
   most likely real first, never the value. `min_tier` keeps rows at least that
   likely to be real. `total` and `files` count every finding in scope after the
   tier filter; `omitted_rows` counts the rows the limit cut.
 - `status`, `health`, `health_compact` and the session-start repo map start with
-  a `WARNING:` line when the current publication holds values in the first two
-  tiers: the count per kind and the first three as `path:line KEY (shape)`, so
+  a `WARNING:` line when the current publication holds `provider` or `likely`
+  values: the count per kind and the first three as `path:line KEY (shape)`, so
   the reader can act without another call; the full list is named as the code
-  mode call. Values in the last two tiers get one plain `Also shown as '*'` count
-  line and no warning. A second `WARNING:` names files the detector failed on.
+  mode call. `low` values get one plain `Also shown as '*'` count line that says
+  why they rank low, and no warning. A second `WARNING:` names files the
+  detector failed on.
 
 What the headline observes: the masks attached to the files of the publication
 that answered the call. It is computed on every call, never cached. When no index

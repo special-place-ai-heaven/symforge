@@ -2047,7 +2047,7 @@ fn secret_findings_value(
 ) -> Result<Value, CodeBackendError> {
     use crate::knowledge::masking::{MaskTier, mask_tier};
     let floor = match input.min_tier.as_deref() {
-        None => MaskTier::TestOrDocs,
+        None => MaskTier::Low,
         Some(label) => MaskTier::from_label(label).ok_or_else(|| {
             CodeBackendError::invalid_args(format!(
                 "secret_findings: min_tier must be one of {}",

@@ -2666,7 +2666,10 @@ mod tests {
         write(
             root.path(),
             "docs/guide.md",
-            &format!("{}={canary}\nCall `launch`.\n", ["to", "ken"].concat()),
+            &format!(
+                "-----BEGIN RSA {k}-----\n{canary}\n-----END RSA {k}-----\nCall `launch`.\n",
+                k = ["PRIVATE", " KEY"].concat()
+            ),
         );
 
         let shared = LiveIndex::load(root.path()).unwrap();

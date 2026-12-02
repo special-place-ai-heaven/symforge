@@ -2642,7 +2642,7 @@ mod tests {
     #[test]
     fn watcher_publishes_sensitive_bytes_masked() {
         let tmp = TempDir::new().unwrap();
-        let relative_path = ".env.example";
+        let relative_path = "deploy/runtime.cfg";
         let seed = format!("{}=placeholder\n", ["to", "ken"].concat());
         let absolute_path = create_test_source(tmp.path(), relative_path, seed.as_bytes());
         let shared = crate::live_index::LiveIndex::load(tmp.path()).unwrap();

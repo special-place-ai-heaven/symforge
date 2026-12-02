@@ -8,6 +8,7 @@ pub(crate) mod curation_contract;
 #[cfg(test)]
 mod f3_admission_tests;
 mod markdown_boundary;
+mod mask_gate;
 mod mask_report;
 mod mask_restore;
 pub mod masking;
@@ -16,6 +17,7 @@ mod masking_tests;
 #[cfg(test)]
 mod placeholder_form_tests;
 mod placeholder_forms;
+mod provider_tokens;
 mod python_lookup;
 pub(crate) mod review;
 pub(crate) mod review_contract;
@@ -94,6 +96,7 @@ pub const INDETERMINATE_RULE_ID: &str = "secret.detector.indeterminate";
 const CONTEXT_ASSIGNMENT_RULE_ID: &str = "secret.context-assignment";
 const URI_CREDENTIALS_RULE_ID: &str = "secret.uri-credentials";
 const AUTHORIZATION_RULE_ID: &str = "secret.authorization-header";
+const PROVIDER_TOKEN_RULE_ID: &str = "secret.provider-token";
 /// Mirrors the `{8,}` payload floor inside that rule's pattern.
 const CONTEXT_ASSIGNMENT_MIN_PAYLOAD: usize = 8;
 /// Bytes of right-hand-side expression the exemption test will read. Five to six
@@ -270,6 +273,11 @@ pub fn scan_secret_spans(path: &str, bytes: &[u8]) -> SecretSpansScan {
                     reason: DetectorFailure::Internal,
                 };
             };
+            if rule.id == PROVIDER_TOKEN_RULE_ID
+                && !provider_tokens::is_issued_shape(secret.as_bytes())
+            {
+                continue;
+            }
             let match_start = context_assignment_match_start(
                 rule.id,
                 bytes,
@@ -368,7 +376,7 @@ fn compile_secret_rules() -> Result<Vec<SecretRule>, DetectorFailure> {
         (
             "secret.private-key-envelope",
             &[b"PRIVATE KEY"],
-            r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----",
+            r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----",
             0,
             false,
         ),
@@ -378,13 +386,6 @@ fn compile_secret_rules() -> Result<Vec<SecretRule>, DetectorFailure> {
             r"(?i)authorization[ \t]*[:=][ \t]*(?:bearer|basic)[ \t]+([A-Za-z0-9._~+/=-]{8,})",
             1,
             true,
-        ),
-        (
-            "secret.provider-token",
-            &[b"gh"],
-            r"gh[pousr]_[A-Za-z0-9]{36,}",
-            0,
-            false,
         ),
         (
             CONTEXT_ASSIGNMENT_RULE_ID,
@@ -416,8 +417,15 @@ fn compile_secret_rules() -> Result<Vec<SecretRule>, DetectorFailure> {
         ),
     ];
 
+    let providers = provider_tokens::DEFINITIONS
+        .iter()
+        .map(|(keywords, pattern, capture)| {
+            (PROVIDER_TOKEN_RULE_ID, *keywords, *pattern, *capture, false)
+        });
     definitions
         .iter()
+        .copied()
+        .chain(providers)
         .map(
             |(id, keywords, pattern, secret_capture, placeholders_allowed)| {
                 regex::bytes::Regex::new(pattern)
@@ -425,8 +433,8 @@ fn compile_secret_rules() -> Result<Vec<SecretRule>, DetectorFailure> {
                         id,
                         keywords,
                         pattern,
-                        secret_capture: *secret_capture,
-                        placeholders_allowed: *placeholders_allowed,
+                        secret_capture,
+                        placeholders_allowed,
                     })
                     .map_err(|_| DetectorFailure::PolicyCompilation)
             },
@@ -434,7 +442,7 @@ fn compile_secret_rules() -> Result<Vec<SecretRule>, DetectorFailure> {
         .collect()
 }
 
-const STRICT_RULE_IDS: &[&str] = &["secret.private-key-envelope", "secret.provider-token"];
+const STRICT_RULE_IDS: &[&str] = &["secret.private-key-envelope", PROVIDER_TOKEN_RULE_ID];
 
 pub(crate) fn strict_secret_matches(bytes: &[u8]) -> Vec<(&'static str, std::ops::Range<usize>)> {
     let Ok(rules) = SECRET_RULES.get_or_init(compile_secret_rules) else {
@@ -450,8 +458,13 @@ pub(crate) fn strict_secret_matches(bytes: &[u8]) -> Vec<(&'static str, std::ops
         })
         .flat_map(|rule| {
             rule.pattern
-                .find_iter(bytes)
-                .map(move |found| (rule.id, found.range()))
+                .captures_iter(bytes)
+                .filter_map(move |captures| {
+                    let found = captures.get(rule.secret_capture)?;
+                    (rule.id != PROVIDER_TOKEN_RULE_ID
+                        || provider_tokens::is_issued_shape(found.as_bytes()))
+                    .then(|| (rule.id, found.range()))
+                })
         })
         .collect()
 }
@@ -2107,6 +2120,11 @@ pub fn scan_secret_bytes(path: &str, bytes: &[u8]) -> SecretScan {
                     reason: DetectorFailure::Internal,
                 };
             };
+            if rule.id == PROVIDER_TOKEN_RULE_ID
+                && !provider_tokens::is_issued_shape(secret.as_bytes())
+            {
+                continue;
+            }
             let match_start = context_assignment_match_start(
                 rule.id,
                 bytes,
@@ -4191,7 +4209,15 @@ mod tests {
         let apikey = mx_apikey();
         let real = mx_real();
         let sk = ["sk-", &real, &real].concat();
-        let ghp = ["gh", "p_", &real, &real[..16]].concat();
+        let ghp_body = [&real, &real[..10]].concat();
+        let ghp_sum = provider_tokens::base62_checksum(ghp_body.as_bytes());
+        let ghp = [
+            "gh",
+            "p_",
+            &ghp_body,
+            std::str::from_utf8(&ghp_sum).unwrap(),
+        ]
+        .concat();
         let pem = [
             "-----BEGIN RSA ",
             "PRIVATE KEY-----\nMIIEowIBAAKCAQEA",
@@ -4405,6 +4431,18 @@ mod tests {
                     "{id}: expected {rule}, got {:?}",
                     scan_kind(&other)
                 )),
+            }
+            if masking::classify_finding_path(path).holds_real_values()
+                || STRICT_RULE_IDS.contains(&rule)
+            {
+                let shown = masking::mask_text(None, path, body.into_bytes());
+                if real
+                    .as_bytes()
+                    .windows(8)
+                    .any(|window| shown.windows(8).any(|seen| seen == window))
+                {
+                    failures.push(format!("{id}: value still visible after masking"));
+                }
             }
         }
         assert!(failures.is_empty(), "true positives missed: {failures:?}");
