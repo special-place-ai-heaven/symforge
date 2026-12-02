@@ -75,7 +75,17 @@ instruction, and nothing is written, when a `*` run in a changed line covers the
 place of a masked value that was not restored (a cut run, of any length), has
 the length of a masked value (a copied or moved-off run), or is 4 or more `*`
 long while a masked value is unrestored. Other new `*` runs, such as a comment
-banner, are ordinary text.
+banner, are ordinary text. The last case also catches a literal `*` default
+that replaces a masked value, such as a fallback of eight `*`; its refusal says
+to write a literal run as fewer than four `*` or with another character.
+
+A multi-file batch checks every file for such a run before it writes any of
+them, on the MCP and the embedded lane alike, so its refusal really did write
+nothing. When a batch fails after some files were written, the rollback writes
+back the real bytes read from disk before the first write, not the masked text
+the model saw, and counts a file as restored only when the disk then holds
+exactly those bytes. A rerouted batch on a worktree copy that differs from the
+indexed copy only at masked values is not a divergence.
 
 A guarded write (`if_match`) accepts the served masked image as the base it was
 computed from, also when an operator dismissal since then shows that value in
@@ -129,8 +139,12 @@ a repository is free of secrets.
   dismissal store. Every write into the state folder (`ensure_project_state_dir`,
   which the tee copies of edited files also use) creates it. An existing
   `.symforge/.gitignore` is kept as it is; when git would not ignore
-  `.symforge/index.bin` or `.symforge/tee/`, health and status add a
-  `state_dir_gitignore:` line naming what to add to `.symforge/.gitignore`.
+  `.symforge/index.bin`, `.symforge/tee/` or `.symforge/quarantine/`, health and
+  status add a `state_dir_gitignore:` line naming what to add to
+  `.symforge/.gitignore`. Ignore rules do not apply to files git already
+  tracks, so a tracked one of those paths gets its own line with the
+  `git rm --cached -r` command that stops tracking it. When git cannot answer,
+  the line says `unverifiable` instead of staying silent.
 - Search runs over real bytes, so a series of regex searches could confirm a
   value one character at a time. The value never appears in an answer.
 - Line pairing inside a changed block is by order. When one line is deleted and
