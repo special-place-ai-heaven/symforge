@@ -30,6 +30,17 @@ SessionStart and UserPromptSubmit.
   it did not answer in time, answered with an error status, or answered with a
   list the hook could not read.
 
+## Rows when no server answers
+
+When the hook finds no sidecar for the folder and the daemon gives it no
+session, it records one `sidecar_port_missing` row per Claude Code session,
+not one per call. Hooks fired from a folder that is no SymForge project hit
+this path on every call. The session id is claimed with a marker file under
+`hook-missing-server/` in the control-state folder; markers older than a day
+are removed. A call without a usable session id, or one whose marker cannot
+be written, still records its row. A folder the daemon does not list records
+nothing.
+
 ## Known limit of `--background`
 
 The `--background` budgets (1 s for a read, 8 s after an edit) are safe only

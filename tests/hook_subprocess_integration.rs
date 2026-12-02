@@ -1474,6 +1474,42 @@ fn run_hook_rows_carry_time_and_the_claude_session_id() {
     );
 }
 
+#[test]
+fn run_hook_without_any_server_records_one_missing_row_per_claude_session() {
+    let tmp = TempDir::new().expect("tempdir creation");
+    let home = TempDir::new().expect("control-state tempdir creation");
+    let env = [("SYMFORGE_HOME", home.path().to_string_lossy().into_owned())];
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let payload_for = |session: &str| {
+        format!(
+            r#"{{"tool_name":"Read","tool_input":{{"file_path":"src/foo.rs"}},"session_id":"{session}"}}"#
+        )
+    };
+
+    for session in ["probe-a", "probe-a", "probe-a", "probe-b", "probe-b"] {
+        let (stdout, _, _) =
+            run_hook_subcommand_in_tempdir(tmp.path(), &[], &payload_for(session), &env);
+        let parsed: serde_json::Value =
+            serde_json::from_str(stdout.trim()).expect("hook output must be valid fail-open JSON");
+        assert_eq!(parsed["hookSpecificOutput"]["additionalContext"], "");
+    }
+
+    let log = std::fs::read_to_string(home.path().join(ADOPTION_LOG_FILE)).expect("log readable");
+    let missing_rows = |session: &str| {
+        log.lines()
+            .filter(|line| {
+                line.contains("reason=sidecar_port_missing")
+                    && line.contains(&format!("hook_session={session}"))
+            })
+            .count()
+    };
+    assert_eq!(
+        (missing_rows("probe-a"), missing_rows("probe-b")),
+        (1, 1),
+        "with no SymForge server a Claude session records its missing-server row once; log:\n{log}"
+    );
+}
+
 fn unix_millis() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

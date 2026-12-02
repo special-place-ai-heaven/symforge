@@ -513,19 +513,21 @@ pub fn run_hook_with_input_at(
                     if verbose {
                         eprintln!("[symforge-hook] outcome=NoSidecar reason=sidecar_port_missing");
                     }
-                    record_hook_outcome_with_detail(
-                        origin,
-                        HookOutcome::NoSidecar,
-                        session_id.as_deref(),
-                        row_lifetime(session_id.as_deref()),
-                        Some(HookOutcomeDetail {
-                            reason: "sidecar_port_missing",
-                            searched_path: Some(&port_file_path.to_string_lossy()),
-                            suggestion: Some("start_mcp_session"),
-                            project_root: &repo_root_text,
-                            ..HookOutcomeDetail::default()
-                        }),
-                    );
+                    if first_missing_server_row(hook_session.as_deref()) {
+                        record_hook_outcome_with_detail(
+                            origin,
+                            HookOutcome::NoSidecar,
+                            session_id.as_deref(),
+                            row_lifetime(session_id.as_deref()),
+                            Some(HookOutcomeDetail {
+                                reason: "sidecar_port_missing",
+                                searched_path: Some(&port_file_path.to_string_lossy()),
+                                suggestion: Some("start_mcp_session"),
+                                project_root: &repo_root_text,
+                                ..HookOutcomeDetail::default()
+                            }),
+                        );
+                    }
                     println!("{}", fail_open_json(event_name));
                     return Ok(());
                 }
@@ -2103,6 +2105,54 @@ fn emit_no_sidecar_diagnostic(repo_root: &Path, port_file_path: &Path) {
         "[symforge-hook]   To start: run 'symforge' as an MCP server, or start a Claude/Codex session with SymForge configured."
     );
     eprintln!("[symforge-hook]   Hook falling back to pass-through mode.");
+}
+
+const MISSING_SERVER_MARKERS: &str = "hook-missing-server";
+
+const MISSING_SERVER_MARKER_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Whether this Claude Code session still owes its one `sidecar_port_missing`
+/// row. A session id is claimed with a `create_new` marker file, so later
+/// calls of the same session record nothing. Without a loggable session id,
+/// or when the marker cannot be written, the row is recorded.
+fn first_missing_server_row(hook_session: Option<&str>) -> bool {
+    let (Some(state_dir), Some(session)) = (
+        process_control_state_dir(),
+        hook_session.filter(|id| is_loggable_hook_session(id)),
+    ) else {
+        return true;
+    };
+    let markers = crate::paths::control_state_path(&state_dir, MISSING_SERVER_MARKERS);
+    let claimed = std::fs::create_dir_all(&markers).and_then(|()| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(markers.join(session))
+    });
+    match claimed {
+        Ok(_) => {
+            prune_missing_server_markers(&markers);
+            true
+        }
+        Err(error) => error.kind() != std::io::ErrorKind::AlreadyExists,
+    }
+}
+
+fn prune_missing_server_markers(markers: &Path) {
+    let Ok(entries) = std::fs::read_dir(markers) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let expired = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= MISSING_SERVER_MARKER_TTL);
+        if expired {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Record a hook outcome with optional structured detail for the adoption log.
