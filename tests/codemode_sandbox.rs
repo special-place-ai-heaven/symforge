@@ -1698,18 +1698,20 @@ fn an_integer_out_of_its_field_range_is_noted_with_the_range_reason_not_its_type
     );
     assert!(value.get("excerpt").is_some(), "{value}");
     assert_eq!(
-        notes.first().map(String::as_str),
-        Some(
-            r#"call 1 inspect_match: "line" = 99999999999 is above its maximum of 4294967295; 4294967295 was used."#
-        ),
-        "{notes:?}"
+        notes,
+        vec![
+            r#"call 1 inspect_match: "line" = 99999999999 is past the end of src/lib.rs (5 lines); 5 was used."#
+                .to_owned()
+        ]
     );
     let (value, notes) = served(&backend, r#"inspect_match(path="src/lib.rs", line=-1)"#);
     assert!(value.get("excerpt").is_some(), "{value}");
     assert_eq!(
-        notes.first().map(String::as_str),
-        Some(r#"call 1 inspect_match: "line" = -1 is below its minimum of 0; 0 was used."#),
-        "{notes:?}"
+        notes,
+        vec![
+            r#"call 1 inspect_match: "line" = -1 is below its minimum of 1; 1 was used."#
+                .to_owned()
+        ]
     );
 }
 
@@ -2578,6 +2580,60 @@ fn a_text_search_with_no_code_match_serves_text_files_with_a_note() {
                 .to_owned()
         ]
     );
+}
+
+#[test]
+fn a_text_file_fallback_still_counts_the_withheld_code_files() {
+    let canary = "synthetic-canary-".repeat(5);
+    let refused = format!("password = \"{canary}\"\nhygiene = 1\n");
+    let (_dir, backend) = repo_backend(&[
+        ("a.py", refused.as_str()),
+        ("src/lib.rs", "pub fn sample() {}\n"),
+        ("CLAUDE.md", "# Rules\n\n## Documentation hygiene\n"),
+    ]);
+    let out = CodeModeRunner::default().execute(
+        r#"[row["path"] for row in search_text(query="Documentation hygiene")]"#,
+        &backend,
+    );
+    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
+    assert_eq!(out.value, Some(json!(["CLAUDE.md"])), "{out:?}");
+    let notices = serde_json::to_value(&out.notices).unwrap();
+    assert_eq!(notices[0]["withheld_files"], 1, "{notices}");
+    assert_eq!(
+        notices[0]["withheld_listed"][0]["path"], "a.py",
+        "{notices}"
+    );
+    assert!(!notices.to_string().contains(&canary), "{notices}");
+}
+
+#[test]
+fn a_code_search_with_rows_notes_text_files_that_also_match() {
+    let (_dir, backend) = repo_backend(&[
+        (
+            "src/lib.rs",
+            "pub const RULE: &str = \"Documentation hygiene\";\n",
+        ),
+        ("CLAUDE.md", "# Rules\n\n## Documentation hygiene\n"),
+    ]);
+    let (value, notes) = served(
+        &backend,
+        r#"[row["path"] for row in search_text(query="Documentation hygiene")]"#,
+    );
+    assert_eq!(value, json!(["src/lib.rs"]));
+    assert_eq!(
+        notes,
+        vec![
+            "call 1 search_text: Text files also match, e.g. CLAUDE.md; select them with path_prefix or glob."
+                .to_owned()
+        ]
+    );
+    let (_value, notes) = served(
+        &backend,
+        r#"search_text(query="Documentation hygiene", group_by="count")"#,
+    );
+    assert!(notes.is_empty(), "{notes:?}");
+    let (_value, notes) = served(&backend, r#"search_text(query="pub const")"#);
+    assert!(notes.is_empty(), "{notes:?}");
 }
 
 #[test]

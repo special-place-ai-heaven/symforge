@@ -1336,13 +1336,37 @@ fn execute_value_on_generation(
                 .map_err(CodeBackendError::invalid_args)
             };
             let no_rows = |exec: &crate::index_lifecycle::guidance::search::TextSearchExecution| matches!(&exec.result, Ok(found) if found.files.iter().all(|file| file.matches.is_empty()));
+            let withheld_in = |options: &crate::live_index::search::TextSearchOptions,
+                               structural: bool| {
+                crate::live_index::search::code_mode_withheld_in_scope(
+                    &generation.live,
+                    options,
+                    code_mode_withheld(generation),
+                    structural,
+                )
+                .map_err(|e| CodeBackendError::invalid_args(format!("{e:?}")))
+            };
             let mut exec = search_in(crate::live_index::search::SearchScope::Code)?;
+            let mut code_scope = None;
             if !exec.structural && no_rows(&exec) {
                 let text = search_in(crate::live_index::search::SearchScope::Text)?;
                 if !no_rows(&text) {
                     notes.push(text_files_served(exec.options.noise_policy.include_tests));
+                    let unparsed = exec.result.as_ref().map_or(0, |found| found.unparsed_files);
+                    code_scope = Some((withheld_in(&exec.options, exec.structural)?, unparsed));
                     exec = text;
                 }
+            } else if !exec.structural
+                && input.group_by.as_deref() != Some("count")
+                && exec.result.is_ok()
+                && let Ok(text) = search_in(crate::live_index::search::SearchScope::Text)
+                && let Ok(found) = &text.result
+                && let Some(file) = found.files.iter().find(|file| !file.matches.is_empty())
+            {
+                notes.push(format!(
+                    "Text files also match, e.g. {}; select them with path_prefix or glob.",
+                    file.path
+                ));
             }
             let res = exec.result.map_err(|e| match e {
                 crate::live_index::search::TextSearchError::EmptyQueryOrTerms => {
@@ -1352,16 +1376,15 @@ fn execute_value_on_generation(
                     crate::index_lifecycle::guidance::search_render::text_search_error_text(&other),
                 ),
             })?;
-            let withheld_paths = crate::live_index::search::code_mode_withheld_in_scope(
-                &generation.live,
-                &exec.options,
-                code_mode_withheld(generation),
-                exec.structural,
-            )
-            .map_err(|e| CodeBackendError::invalid_args(format!("{e:?}")))?;
+            let mut withheld_paths = withheld_in(&exec.options, exec.structural)?;
+            let mut unparsed_files = res.unparsed_files;
+            if let Some((code_withheld, code_unparsed)) = code_scope {
+                withheld_paths.extend(code_withheld);
+                unparsed_files += code_unparsed;
+            }
             note_withheld(completeness, already_listed, generation, withheld_paths);
-            completeness.unparsed_files = res.unparsed_files;
-            completeness.omitted_rows_inexact = res.unparsed_files != 0;
+            completeness.unparsed_files = unparsed_files;
+            completeness.omitted_rows_inexact = unparsed_files != 0;
             completeness.incompatible_grammar_files = exec.incompatible_grammar_files;
 
             if input.group_by.as_deref() == Some("count") {
@@ -1905,6 +1928,7 @@ fn execute_value_on_generation(
         }
 
         CodeReadOp::InspectMatch => {
+            let requested_line = kwargs.get("line").and_then(integer_of);
             let input: crate::protocol::tools::InspectMatchInput =
                 decode_op_args(op, kwargs, notes)?;
             let norm_path =
@@ -1926,19 +1950,21 @@ fn execute_value_on_generation(
                 && let Ok(last) = u32::try_from(*total_lines)
                 && last > 0
             {
+                let shown = requested_line.unwrap_or(i128::from(*line));
                 let (used, sentence) = if *line == 0 {
                     (
                         1,
-                        "\"line\" = 0 is below its minimum of 1; 1 was used.".to_owned(),
+                        format!("\"line\" = {shown} is below its minimum of 1; 1 was used."),
                     )
                 } else {
                     (
                         last,
                         format!(
-                            "\"line\" = {line} is past the end of {path} ({total_lines} lines); {last} was used."
+                            "\"line\" = {shown} is past the end of {path} ({total_lines} lines); {last} was used."
                         ),
                     )
                 };
+                notes.retain(|note| !note.starts_with("\"line\" = "));
                 notes.push(sentence);
                 view = generation.live.capture_inspect_match_view(
                     &norm_path,
@@ -2887,19 +2913,22 @@ fn within_integer_type<T: serde::de::DeserializeOwned>(
     let max = if number < 0 {
         (negative_to_zero && !takes::<T>(base, name, json!(-1)) && decodes(0))
             .then_some(u64::MAX)?
+    } else if let Ok(requested) = u64::try_from(number) {
+        let (mut accepted, mut rejected) = (0u64, requested);
+        if !decodes(accepted) || decodes(rejected) {
+            return None;
+        }
+        while rejected - accepted > 1 {
+            let middle = accepted + (rejected - accepted) / 2;
+            if decodes(middle) {
+                accepted = middle;
+            } else {
+                rejected = middle;
+            }
+        }
+        accepted
     } else {
-        [
-            u64::MAX,
-            i64::MAX as u64,
-            u64::from(u32::MAX),
-            i32::MAX as u64,
-            u64::from(u16::MAX),
-            i16::MAX as u64,
-            u64::from(u8::MAX),
-            i8::MAX as u64,
-        ]
-        .into_iter()
-        .find(|&bound| i128::from(bound) < number && decodes(bound))?
+        decodes(u64::MAX).then_some(u64::MAX)?
     };
     Some(crate::index_lifecycle::guidance::argument_values::clamped(
         name, number, 0, max,
@@ -4381,5 +4410,51 @@ mod refusal_predicate_tests {
             );
             assert_eq!(result.completeness.omitted_rows, 0, "{args}");
         }
+    }
+}
+
+#[cfg(test)]
+mod integer_cap_tests {
+    use super::*;
+
+    #[derive(serde::Deserialize)]
+    struct Byte {
+        #[allow(dead_code)]
+        n: u8,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct UpToThousand {
+        #[allow(dead_code)]
+        #[serde(deserialize_with = "at_most_thousand")]
+        n: u32,
+    }
+
+    fn at_most_thousand<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<u32, D::Error> {
+        let n = <u32 as serde::Deserialize>::deserialize(deserializer)?;
+        if n > 1000 {
+            return Err(serde::de::Error::custom("above 1000"));
+        }
+        Ok(n)
+    }
+
+    #[test]
+    fn a_cap_names_the_largest_value_the_field_accepts() {
+        assert_eq!(
+            within_integer_type::<Byte>(&Map::new(), "n", &json!(300), false),
+            Some((
+                255,
+                "\"n\" = 300 is above its maximum of 255; 255 was used.".to_owned()
+            ))
+        );
+        assert_eq!(
+            within_integer_type::<UpToThousand>(&Map::new(), "n", &json!(50000), false),
+            Some((
+                1000,
+                "\"n\" = 50000 is above its maximum of 1000; 1000 was used.".to_owned()
+            ))
+        );
     }
 }
