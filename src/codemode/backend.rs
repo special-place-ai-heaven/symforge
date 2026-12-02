@@ -1307,9 +1307,19 @@ fn execute_value_on_generation(
                 generation, &input, &refused,
             )
             .map_err(CodeBackendError::invalid_args)?;
-            let res = exec
-                .result
-                .map_err(|e| CodeBackendError::invalid_args(format!("{e:?}")))?;
+            let res = exec.result.map_err(|e| {
+                CodeBackendError::invalid_args(match e {
+                    crate::live_index::search::TextSearchError::EmptyQueryOrTerms => format!(
+                        "search_text needs \"query\". Signature: {}",
+                        op.signature_one_liner()
+                    ),
+                    other => {
+                        crate::index_lifecycle::guidance::search_render::text_search_error_text(
+                            &other,
+                        )
+                    }
+                })
+            })?;
             let withheld_paths = crate::live_index::search::code_mode_withheld_in_scope(
                 &generation.live,
                 &exec.options,
@@ -2580,7 +2590,7 @@ fn decode_op_args<T: serde::de::DeserializeOwned>(
     notes: &mut Vec<String>,
 ) -> Result<T, CodeBackendError> {
     use crate::index_lifecycle::guidance::request_refusal::{
-        StrictError, capped_key, decode_noting_unknown, did_you_mean, unknown_arguments_refusal,
+        StrictError, capped_key, did_you_mean, unknown_arguments_refusal,
     };
 
     let valid: Vec<&str> = op.descriptor().params.iter().map(|p| p.name).collect();
@@ -2589,7 +2599,8 @@ fn decode_op_args<T: serde::de::DeserializeOwned>(
         .copied()
         .filter(|name| !kwargs.contains_key(*name))
         .collect();
-    match decode_noting_unknown::<T>(Value::Object(kwargs)) {
+    let (outcome, dropped) = decode_dropping_unreadable::<T>(op, kwargs)?;
+    match outcome {
         Ok((decoded, unknown)) => {
             let mut unmatched: Vec<String> = Vec::new();
             for key in &unknown {
@@ -2625,6 +2636,13 @@ fn decode_op_args<T: serde::de::DeserializeOwned>(
                     valid.join(", ")
                 ));
             }
+            notes.extend(dropped.into_iter().map(|param| {
+                format!(
+                    "Ignored \"{}\": not {}; the default was used.",
+                    param.name,
+                    py_type_phrase(param.py_type)
+                )
+            }));
             Ok(decoded)
         }
         Err(StrictError::Unknown(unknown)) => {
@@ -2635,7 +2653,120 @@ fn decode_op_args<T: serde::de::DeserializeOwned>(
                 op.signature_one_liner()
             )))
         }
-        Err(StrictError::Decode(err)) => Err(CodeBackendError::invalid_args(err.to_string())),
+        Err(StrictError::Decode(err)) => Err(CodeBackendError::invalid_args(format!(
+            "{} Signature: {}",
+            crate::index_lifecycle::guidance::request_refusal::decode_failure_text(
+                op.as_str(),
+                &err.to_string(),
+                &[],
+            ),
+            op.signature_one_liner()
+        ))),
+    }
+}
+
+type StrictDecode<T> = Result<
+    (
+        T,
+        Vec<crate::index_lifecycle::guidance::request_refusal::UnknownKey>,
+    ),
+    crate::index_lifecycle::guidance::request_refusal::StrictError,
+>;
+
+fn decode_dropping_unreadable<T: serde::de::DeserializeOwned>(
+    op: CodeReadOp,
+    mut kwargs: Map<String, Value>,
+) -> Result<
+    (
+        StrictDecode<T>,
+        Vec<&'static crate::codemode::catalog::ParamSpec>,
+    ),
+    CodeBackendError,
+> {
+    use crate::index_lifecycle::guidance::request_refusal::{StrictError, decode_noting_unknown};
+
+    let params = op.descriptor().params;
+    let missing = |error: &StrictError| match error {
+        StrictError::Decode(err) => err
+            .to_string()
+            .strip_prefix("missing field `")
+            .and_then(|rest| rest.split('`').next())
+            .map(str::to_owned),
+        StrictError::Unknown(_) => None,
+    };
+    let mut dropped = Vec::new();
+    loop {
+        let outcome = decode_noting_unknown::<T>(Value::Object(kwargs.clone()));
+        let Err(error) = &outcome else {
+            return Ok((outcome, dropped));
+        };
+        if let Some(name) = missing(error) {
+            return Err(CodeBackendError::invalid_args(format!(
+                "{} needs \"{name}\". Signature: {}",
+                op.as_str(),
+                op.signature_one_liner()
+            )));
+        }
+        let before = format!("{error:?}");
+        let culprit = params
+            .iter()
+            .filter(|p| kwargs.contains_key(p.name))
+            .find(|p| {
+                let mut trial = kwargs.clone();
+                trial.remove(p.name);
+                match decode_noting_unknown::<T>(Value::Object(trial)) {
+                    Ok(_) => true,
+                    Err(other) => {
+                        missing(&other).as_deref() != Some(p.name) && format!("{other:?}") != before
+                    }
+                }
+            });
+        let Some(culprit) = culprit else {
+            if let Some(param) = params
+                .iter()
+                .find(|p| p.required && kwargs.get(p.name).is_some_and(|v| !fits(p.py_type, v)))
+            {
+                return Err(CodeBackendError::invalid_args(format!(
+                    "\"{}\" is not {}. Signature: {}",
+                    param.name,
+                    py_type_phrase(param.py_type),
+                    op.signature_one_liner()
+                )));
+            }
+            return Ok((outcome, dropped));
+        };
+        if culprit.required {
+            return Err(CodeBackendError::invalid_args(format!(
+                "\"{}\" is not {}. Signature: {}",
+                culprit.name,
+                py_type_phrase(culprit.py_type),
+                op.signature_one_liner()
+            )));
+        }
+        kwargs.remove(culprit.name);
+        dropped.push(culprit);
+    }
+}
+
+fn py_type_phrase(py_type: &str) -> String {
+    let base = py_type.split(" | ").next().unwrap_or(py_type);
+    match base.split('[').next().unwrap_or(base) {
+        "int" => "an integer".to_owned(),
+        "bool" => "a boolean".to_owned(),
+        "str" => "a string".to_owned(),
+        "list" => "a list".to_owned(),
+        "dict" => "a dict".to_owned(),
+        other => format!("a {other}"),
+    }
+}
+
+fn fits(py_type: &str, value: &Value) -> bool {
+    match py_type.split(" | ").next().unwrap_or(py_type) {
+        "str" => value.is_string(),
+        "int" => value.is_number(),
+        "bool" => value.is_boolean(),
+        base if base.starts_with("list") => value.is_array(),
+        _ => true,
     }
 }
 

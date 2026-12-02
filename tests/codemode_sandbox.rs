@@ -1395,6 +1395,67 @@ fn unknown_argument_is_ignored_with_a_did_you_mean_note() {
 }
 
 #[test]
+fn an_unreadable_optional_argument_is_dropped_with_a_note_naming_it() {
+    let (_dir, backend) = friction_backend();
+    let (value, notes) = served(
+        &backend,
+        r#"search_text(query="sample_target", limit="abc")"#,
+    );
+    assert!(!value.as_array().expect("rows").is_empty(), "{value}");
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 search_text: Ignored "limit": not an integer; the default was used."#
+                .to_owned()
+        ]
+    );
+}
+
+#[test]
+fn a_wrong_type_next_to_an_unknown_key_is_named_and_the_key_still_noted() {
+    let (_dir, backend) = friction_backend();
+    let (value, notes) = served(
+        &backend,
+        r#"search_text(query="sample_target", limt=5, limit=[1])"#,
+    );
+    assert!(!value.as_array().expect("rows").is_empty(), "{value}");
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert!(
+        notes[0].starts_with(r#"call 1 search_text: Ignored "limt": not an argument"#),
+        "{notes:?}"
+    );
+    assert_eq!(
+        notes[1],
+        r#"call 1 search_text: Ignored "limit": not an integer; the default was used."#
+    );
+}
+
+#[test]
+fn a_missing_required_argument_is_named_with_the_signature() {
+    let (_dir, backend) = friction_backend();
+    for (snippet, argument) in [
+        ("file_content()", r#""path""#),
+        ("search_text()", r#""query""#),
+    ] {
+        let out = CodeModeRunner::default().execute(snippet, &backend);
+        let message = out
+            .value
+            .as_ref()
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+            + &out.notes.join("\n");
+        assert!(
+            message.contains(&format!("needs {argument}")) && message.contains("Signature: "),
+            "{snippet}: {out:?}"
+        );
+        assert!(
+            !message.contains("missing field") && !message.contains("EmptyQueryOrTerms"),
+            "{snippet}: {out:?}"
+        );
+    }
+}
+
+#[test]
 fn unknown_argument_without_a_near_name_lists_the_valid_names() {
     let (_dir, backend) = friction_backend();
     let (value, notes) = served(
