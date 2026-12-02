@@ -805,6 +805,7 @@ fn execute_script_inner(
                                         {
                                             super::CodeReadCompleteness {
                                                 omitted_rows: notice.completeness.omitted_rows,
+                                                truncated_rows: notice.completeness.truncated_rows,
                                                 withheld_listed: notice
                                                     .completeness
                                                     .withheld_listed
@@ -822,23 +823,30 @@ fn execute_script_inner(
                                     });
                                     match seen {
                                         Some(seen) => {
-                                            let omitted = result.completeness.omitted_rows;
+                                            let now = &result.completeness;
+                                            let kept = &mut seen.completeness;
                                             let uniform = (seen.omitted_rows_each
                                                 || seen.more_calls == 0)
-                                                && seen.completeness.omitted_rows == omitted;
+                                                && kept.omitted_rows == now.omitted_rows
+                                                && kept.truncated_rows == now.truncated_rows;
                                             if !uniform {
-                                                let before = if seen.omitted_rows_each {
-                                                    seen.completeness
-                                                        .omitted_rows
-                                                        .saturating_mul(seen.more_calls + 1)
+                                                let calls = if seen.omitted_rows_each {
+                                                    seen.more_calls + 1
                                                 } else {
-                                                    seen.completeness.omitted_rows
+                                                    1
                                                 };
-                                                seen.completeness.omitted_rows =
-                                                    before.saturating_add(omitted);
+                                                kept.omitted_rows = kept
+                                                    .omitted_rows
+                                                    .saturating_mul(calls)
+                                                    .saturating_add(now.omitted_rows);
+                                                kept.truncated_rows = kept
+                                                    .truncated_rows
+                                                    .saturating_mul(calls)
+                                                    .saturating_add(now.truncated_rows);
                                             }
-                                            seen.omitted_rows_each =
-                                                uniform && seen.completeness.omitted_rows > 0;
+                                            seen.omitted_rows_each = uniform
+                                                && (kept.omitted_rows > 0
+                                                    || kept.truncated_rows > 0);
                                             seen.more_calls += 1;
                                         }
                                         None => {

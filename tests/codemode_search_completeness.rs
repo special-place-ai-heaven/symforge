@@ -304,6 +304,21 @@ fn get_symbol_token_cut_is_reported_after_projection() {
 }
 
 #[test]
+fn folded_token_cuts_mark_truncated_rows_as_each_calls_count() {
+    let repo = fixture();
+    let output = run(
+        &repo,
+        r#"[len(get_symbol(path=p, name=n, max_tokens=5)) for p, n in [("src/a.rs", "witness_a"), ("src/b.rs", "witness_b")]]"#,
+    );
+    assert_eq!(output["value"], json!([1, 1]), "{output}");
+    let mut expected = notice(1, "get_symbol", 0, &[]);
+    expected["truncated_rows"] = json!(1);
+    expected["omitted_rows_each"] = json!(true);
+    expected["more_calls"] = json!(1);
+    assert_eq!(output["notices"], json!([expected]), "{output}");
+}
+
+#[test]
 fn symbol_context_and_search_files_caps_raise_notices() {
     let repo = fixture();
     let callers: String = (0..101)
