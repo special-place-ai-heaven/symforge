@@ -1280,12 +1280,19 @@ fn execute_value_on_generation(
             if let Some(negated) =
                 crate::index_lifecycle::guidance::filters::negated_glob_as_exclude(
                     input.glob.as_deref(),
-                    input.exclude_glob.as_deref(),
+                    None,
                 )
             {
-                notes.push(format!(
-                    "Treated glob \"!{negated}\" as exclude_glob \"{negated}\"."
-                ));
+                notes.push(
+                    match input.exclude_glob.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+                        Some(exclude) => format!(
+                            "Treated glob \"!{negated}\" as a second exclude_glob next to \"{exclude}\"."
+                        ),
+                        None => {
+                            format!("Treated glob \"!{negated}\" as exclude_glob \"{negated}\".")
+                        }
+                    },
+                );
             }
             if let Some(q) = input.query.as_deref()
                 && crate::knowledge::guard_query(q).is_err()
@@ -3901,6 +3908,33 @@ mod refusal_predicate_tests {
         assert_eq!(
             served.notes,
             vec!["Treated glob \"!*.py\" as exclude_glob \"*.py\".".to_string()]
+        );
+    }
+
+    #[test]
+    fn search_text_adds_a_negated_glob_to_a_given_exclude_glob() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(repo.path().join("src/lib.rs"), "pub fn marker_fn() {}\n").unwrap();
+        std::fs::write(repo.path().join("src/main.py"), "marker_fn = 1\n").unwrap();
+        std::fs::write(repo.path().join("src/notes.md"), "marker_fn\n").unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        let served = run_named_op(
+            &shared,
+            "search_text",
+            json!({"query": "marker_fn", "glob": "!*.py", "exclude_glob": "*.md"}),
+        );
+        let paths: Vec<_> = served
+            .value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, vec!["src/lib.rs"], "{served:?}");
+        assert_eq!(
+            served.notes,
+            vec!["Treated glob \"!*.py\" as a second exclude_glob next to \"*.md\".".to_string()]
         );
     }
 

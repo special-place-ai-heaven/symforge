@@ -1195,7 +1195,7 @@ pub enum TextSearchError {
 
 pub(crate) struct CompiledTextGlobFilters {
     include: Option<GlobMatcher>,
-    exclude: Option<GlobMatcher>,
+    exclude: Vec<GlobMatcher>,
 }
 
 impl CompiledTextGlobFilters {
@@ -1203,7 +1203,7 @@ impl CompiledTextGlobFilters {
         self.include
             .as_ref()
             .is_none_or(|include| include.is_match(path))
-            && self.exclude.as_ref().is_none_or(|exclude| {
+            && self.exclude.iter().all(|exclude| {
                 !exclude.is_match(path)
                     && !path
                         .rmatch_indices('/')
@@ -2112,9 +2112,23 @@ fn structural_display_line(sm: &crate::parsing::ast_grep::StructuralMatch) -> St
 pub(crate) fn compile_text_glob_filters(
     options: &TextSearchOptions,
 ) -> Result<CompiledTextGlobFilters, TextSearchError> {
+    let negated = options
+        .glob
+        .as_deref()
+        .map(str::trim)
+        .and_then(|glob| glob.strip_prefix('!'))
+        .filter(|rest| !rest.is_empty());
+    let include = match negated {
+        Some(_) => None,
+        None => compile_text_glob("glob", options.glob.as_deref())?,
+    };
+    let exclude = [
+        compile_text_glob("glob", negated)?,
+        compile_text_glob("exclude_glob", options.exclude_glob.as_deref())?,
+    ];
     Ok(CompiledTextGlobFilters {
-        include: compile_text_glob("glob", options.glob.as_deref())?,
-        exclude: compile_text_glob("exclude_glob", options.exclude_glob.as_deref())?,
+        include,
+        exclude: exclude.into_iter().flatten().collect(),
     })
 }
 
@@ -5328,6 +5342,16 @@ mod tests {
     fn leading_slash_anchors_to_root() {
         let found = glob_search_paths(&["lib.rs", "src/lib.rs"], Some("/lib.rs"), None);
         assert_eq!(found, vec!["lib.rs"]);
+    }
+
+    #[test]
+    fn negated_glob_and_exclude_glob_both_exclude() {
+        let found = glob_search_paths(
+            &["a.ts", "web/b.test.ts", "docs/c.md", "README.md"],
+            Some("!*.test.ts"),
+            Some("*.md"),
+        );
+        assert_eq!(found, vec!["a.ts"]);
     }
 
     #[test]

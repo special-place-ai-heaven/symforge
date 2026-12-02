@@ -321,5 +321,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(kept.exclude_glob.as_deref(), Some("*.md"));
+        assert_eq!(kept.glob.as_deref(), Some("!*.test.ts"));
+        let globs = search::compile_text_glob_filters(&kept).unwrap();
+        assert!(globs.matches("src/a.ts"));
+        assert!(!globs.matches("src/a.test.ts"));
+        assert!(!globs.matches("docs/a.md"));
     }
 }
