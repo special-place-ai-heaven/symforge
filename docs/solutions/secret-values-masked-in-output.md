@@ -126,8 +126,11 @@ a repository is free of secrets.
   masks, so a restore can search real values without re-reading every file.
   Before writing it, SymForge creates `.symforge/.gitignore` when it is missing,
   which ignores everything there except itself, the team artifact and the
-  dismissal store. An existing `.symforge/.gitignore` is kept as it is, so one
-  that does not ignore `index.bin` could still let real values be committed.
+  dismissal store. Every write into the state folder (`ensure_project_state_dir`,
+  which the tee copies of edited files also use) creates it. An existing
+  `.symforge/.gitignore` is kept as it is; when git would not ignore
+  `.symforge/index.bin` or `.symforge/tee/`, health and status add a
+  `state_dir_gitignore:` line naming what to add to `.symforge/.gitignore`.
 - Search runs over real bytes, so a series of regex searches could confirm a
   value one character at a time. The value never appears in an answer.
 - Line pairing inside a changed block is by order. When one line is deleted and

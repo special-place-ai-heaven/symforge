@@ -146,7 +146,7 @@ a15a0522e52b2c92a07c349edda95ec02633b1ae31ac83076f86703da13a0f2f  embed/parity/s
 
 55f8700801d2379d989676c88aafe4b15975aa2c5ce31ea0d1bad2092a7d6bbd  git/test_helpers.rs
 
-5dc9755dfed2228590c75aac1438832b93205ab7f48467f21aafb4c267d123b0  gitignore_hygiene.rs
+3059cbc2f1eafd934911948d7c43efec8f9896b43741c452f8e428986a9692c5  gitignore_hygiene.rs
 
 2ffb6cf388d399cec3216a5b42b67a3292a3e3aeef50eb811cec0d5f093f4334  hash.rs
 
@@ -256,7 +256,7 @@ b5cb134c71461b4e1946b80baaf8175ea4eba23f0325145d13e537b25fb9cc02  index_lifecycl
 
 7973759dbcb06ec38b0e8fc8046c85be6d6ac63f0d4c9f127fa49fdec9cae618  index_lifecycle/guidance/freshen.rs
 
-95ad275bc5c4bc3fe4460ae7e5fcb6940fc73294536304a652430cfc7a13634b  index_lifecycle/guidance/health.rs
+1a7153942e47a84407f3bcdcfd5bba17873d99bf7a178f06142af8168c882e50  index_lifecycle/guidance/health.rs
 
 1abb304ac628f7447070b90e9293cf7f372fb7f3a90f569737616b5ad68bdff2  index_lifecycle/guidance/impact.rs
 
@@ -420,7 +420,7 @@ fb50adfd776748e8a9c850dd01bc1a39b5b8d84c81e7ec22140010695cc1cc95  live_index/loc
 
 31c8bdec782769fd3ac350aff34a56a62f015c05abcdda9da4ba40eca26622b1  live_index/mod.rs
 
-77b189f03f9931e1def87ae9b81a70192bf6d81907011b81107fc871bdcd962f  live_index/persist.rs
+f1a11e750a4bb2a73306958627553f7aae6a5533b0cd25725e7135c8b9b2c32b  live_index/persist.rs
 
 e9bded0e817f58d773b483af7d58856c956096eb8f4ff71130bd3e47d7b3208f  live_index/qualified_usages.rs
 
@@ -524,7 +524,7 @@ cf517501405b4994b06c4c1a42d6a7de9ba498c5659f8011ca448df4e7822cee  parsing/xref/c
 
 3706131932e5db7a481bcbaa6a1e6f8969f82e46518bf110b6192aee471f877a  path_shadow.rs
 
-9bd0c581a80ff3d6ff04cf730fb39bdbbb809b76cc8f33755b2b5b78873ade3a  paths.rs
+77f54bd2baf899db9ffa315bcb5e604dd5ed9d0e8bc30be1af85cb9c43eea6f1  paths.rs
 
 f68012a72d5dd85dcc0319aad35483f05d59e7fa41c4036e0b45484d9634c2cc  process_util.rs
 

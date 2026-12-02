@@ -2180,10 +2180,14 @@ pub(crate) fn gitignore_hygiene_status(
 /// One health/status line carrying ONLY the secret-dismissal record count:
 /// never paths, rule ids, digests, or notes (034 no-echo contract).
 pub(crate) fn secret_dismissals_line(root: Option<&std::path::Path>) -> String {
-    match root.map(crate::knowledge::secret_dismissals::dismissal_count) {
+    let line = match root.map(crate::knowledge::secret_dismissals::dismissal_count) {
         None => "secret_dismissals: unbound".to_string(),
         Some(Some(count)) => format!("secret_dismissals: {count}"),
         Some(None) => "secret_dismissals: store unreadable (all findings masked)".to_string(),
+    };
+    match root.and_then(crate::gitignore_hygiene::state_dir_ignore_gap) {
+        Some(gap) => format!("{line}\n{gap}"),
+        None => line,
     }
 }
 
@@ -2675,5 +2679,43 @@ mod withheld_files_section_tests {
             render_withheld_files_section(&entries[3..], QuarantineWindow::default()).is_none(),
             "no withheld files, no section"
         );
+    }
+}
+
+#[cfg(test)]
+mod state_dir_gitignore_tests {
+    use super::*;
+
+    fn repository_with_state_dir(own_rules: &[u8]) -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let repository = git2::Repository::init(tmp.path()).unwrap();
+        let excludes = tmp.path().join(".git/no-global-excludes");
+        std::fs::write(&excludes, b"").unwrap();
+        repository
+            .config()
+            .unwrap()
+            .set_str("core.excludesFile", &excludes.to_string_lossy())
+            .unwrap();
+        std::fs::create_dir_all(tmp.path().join(".symforge")).unwrap();
+        std::fs::write(tmp.path().join(".symforge/.gitignore"), own_rules).unwrap();
+        tmp
+    }
+
+    #[test]
+    fn health_names_the_state_dir_gitignore_that_leaves_real_bytes_tracked() {
+        let tmp = repository_with_state_dir(b"artifact.json\n");
+        let line = secret_dismissals_line(Some(tmp.path()));
+        assert!(line.contains("state_dir_gitignore"), "{line}");
+        assert!(line.contains(".symforge/.gitignore"), "{line}");
+        assert!(line.contains("index.bin"), "{line}");
+    }
+
+    #[test]
+    fn health_stays_quiet_when_git_ignores_the_state_dir() {
+        let tmp = repository_with_state_dir(b"*\n!.gitignore\n");
+        assert!(!secret_dismissals_line(Some(tmp.path())).contains("state_dir_gitignore"));
+        let tmp = repository_with_state_dir(b"own rules\n");
+        std::fs::write(tmp.path().join(".gitignore"), b"/.symforge/\n").unwrap();
+        assert!(!secret_dismissals_line(Some(tmp.path())).contains("state_dir_gitignore"));
     }
 }

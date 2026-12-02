@@ -48,6 +48,51 @@ impl GitignoreHygieneReport {
     }
 }
 
+pub fn state_dir_ignore_gap(project_root: &Path) -> Option<String> {
+    let state_dir = project_root.join(".symforge");
+    if !state_dir.is_dir() {
+        return None;
+    }
+    let repository = git2::Repository::discover(project_root).ok()?;
+    let workdir = repository.workdir()?;
+    let unverifiable = || {
+        Some(
+            "state_dir_gitignore: unverifiable (git could not say whether .symforge is ignored)"
+                .to_string(),
+        )
+    };
+    let (Ok(workdir), Ok(state_dir)) = (
+        dunce::canonicalize(workdir),
+        dunce::canonicalize(&state_dir),
+    ) else {
+        return unverifiable();
+    };
+    let Ok(relative) = state_dir.strip_prefix(&workdir) else {
+        return unverifiable();
+    };
+    let relative = relative.to_string_lossy().replace('\\', "/");
+    let mut tracked = Vec::new();
+    for (name, probe) in [("index.bin", "index.bin"), ("tee/", "tee/copy")] {
+        match repository.status_should_ignore(Path::new(&format!("{relative}/{probe}"))) {
+            Ok(true) => {}
+            Ok(false) => tracked.push(name),
+            Err(_) => return unverifiable(),
+        }
+    }
+    (!tracked.is_empty()).then(|| {
+        format!(
+            "state_dir_gitignore: git does not ignore {}, which hold real file bytes; add {} \
+             to .symforge/.gitignore",
+            tracked
+                .iter()
+                .map(|name| format!(".symforge/{name}"))
+                .collect::<Vec<_>>()
+                .join(" and "),
+            tracked.join(" and ")
+        )
+    })
+}
+
 pub fn find_repository_root(start: &Path) -> Option<PathBuf> {
     start
         .ancestors()

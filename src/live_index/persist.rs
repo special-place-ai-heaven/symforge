@@ -1735,36 +1735,6 @@ fn try_quarantine_bad_artifact(
     }
 }
 
-const STATE_DIR_GITIGNORE: &[u8] =
-    b"*\n!.gitignore\n!index.bin.zst\n!artifact.json\n!secret-dismissals.json\n";
-
-fn ensure_state_dir_gitignore(dir: &Path) -> anyhow::Result<()> {
-    let path = dir.join(".gitignore");
-    let mut file = match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
-        Err(error) => {
-            return Err(anyhow::anyhow!(
-                "writing {} so the local snapshot, which holds real file bytes, stays out of git: {error}",
-                path.display()
-            ));
-        }
-    };
-    let written = std::io::Write::write_all(&mut file, STATE_DIR_GITIGNORE);
-    drop(file);
-    written.map_err(|error| {
-        let _ = std::fs::remove_file(&path);
-        anyhow::anyhow!(
-            "writing {} so the local snapshot, which holds real file bytes, stays out of git: {error}",
-            path.display()
-        )
-    })
-}
-
 fn write_snapshot(
     snapshot: IndexSnapshot,
     state_dir: &ProjectStateDir,
@@ -1845,7 +1815,7 @@ fn write_snapshot(
     let dir = final_path
         .parent()
         .expect("snapshot path must have a parent directory");
-    ensure_state_dir_gitignore(dir)?;
+    crate::paths::ensure_state_dir_gitignore(dir)?;
 
     // Durable write: named tmp, fsync, rename (Unix parent-dir fsync).
     let tmp_path = next_snapshot_temp_path(dir);
