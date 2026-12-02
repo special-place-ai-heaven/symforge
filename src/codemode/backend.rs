@@ -420,7 +420,11 @@ fn execute_value_on_generation(
     kwargs.remove("project");
 
     match generation.live.index_state() {
-        IndexState::Ready => {}
+        IndexState::Ready => {
+            if generation.live.file_count() == 0 {
+                notes.push(format!("{NO_FILES_INDEXED}."));
+            }
+        }
         IndexState::Loading => {
             return Err(CodeBackendError::refusal(
                 "index_loading",
@@ -430,9 +434,10 @@ fn execute_value_on_generation(
         IndexState::Empty => {
             return Err(CodeBackendError::refusal(
                 "index_empty",
-                crate::protocol::format::empty_index_recovery_hint(
-                    crate::protocol::surface_probe::SurfaceProfile::Code,
-                ),
+                match generation.live.local_empty_reason() {
+                    Some(reason) => format!("the index is empty: {reason}"),
+                    None => NO_FILES_INDEXED.to_owned(),
+                },
             ));
         }
         IndexState::CircuitBreakerTripped { summary } => {
@@ -2748,6 +2753,8 @@ fn check_secret_or_scope_refusal(live: &LiveIndex, norm_path: &str) -> Option<St
 
 const SHOWN_DEFINITIONS: usize = 5;
 
+const NO_FILES_INDEXED: &str = "the index holds no files for this root";
+
 type DefinitionsNote = (String, usize, Option<(String, bool)>);
 const NEAR_MATCHES: usize = 3;
 
@@ -3178,6 +3185,49 @@ mod refusal_predicate_tests {
             "{}",
             rows.value
         );
+    }
+
+    fn empty_index_failure(shared: &crate::live_index::SharedIndex) -> CodeBackendError {
+        let mut kwargs = Map::new();
+        kwargs.insert("query".to_string(), json!("x"));
+        execute_op_on_generation(
+            CodeReadOp::SearchText,
+            kwargs,
+            &BTreeSet::new(),
+            &shared.published_generation(),
+            &shared.published_source_set(),
+            None,
+            "fixture",
+            &|_| {},
+        )
+        .unwrap_err()
+    }
+
+    #[test]
+    fn an_empty_index_reports_its_recorded_reason_or_only_what_it_holds() {
+        let shared = LiveIndex::empty();
+        let failure = empty_index_failure(&shared);
+        assert_eq!(
+            (failure.kind.as_str(), failure.message.as_str()),
+            ("index_empty", "the index holds no files for this root")
+        );
+        shared.read().set_local_empty_reason(Some(
+            "the background index load failed: disk gone".to_string(),
+        ));
+        let failure = empty_index_failure(&shared);
+        assert_eq!(
+            failure.message,
+            "the index is empty: the background index load failed: disk gone"
+        );
+    }
+
+    #[test]
+    fn a_ready_index_with_no_files_says_so_once_in_a_note() {
+        let repo = tempfile::tempdir().unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        let rows = run_named_op(&shared, "search_text", json!({"query": "x"}));
+        assert_eq!(rows.value, json!([]));
+        assert_eq!(rows.notes, vec!["the index holds no files for this root."]);
     }
 
     fn every_refusal_reason_index(root: &Path) -> crate::live_index::SharedIndex {
