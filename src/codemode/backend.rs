@@ -1378,11 +1378,15 @@ fn execute_value_on_generation(
             } else if !exec.structural
                 && input.group_by.as_deref() != Some("count")
                 && exec.result.is_ok()
-                && let Ok(text) = search_in(&input, crate::live_index::search::SearchScope::Text)
-                && let Ok(found) = &text.result
-                && found.files.iter().any(|file| !file.matches.is_empty())
             {
-                notes.push(TEXT_FILES_ALSO_MATCH.to_owned());
+                input.limit = Some(1);
+                input.max_per_file = Some(1);
+                if let Ok(text) = search_in(&input, crate::live_index::search::SearchScope::Text)
+                    && let Ok(found) = &text.result
+                    && found.files.iter().any(|file| !file.matches.is_empty())
+                {
+                    notes.push(TEXT_FILES_ALSO_MATCH.to_owned());
+                }
             }
             let res = exec.result.map_err(|e| match e {
                 crate::live_index::search::TextSearchError::EmptyQueryOrTerms => {
