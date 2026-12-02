@@ -280,6 +280,7 @@ static CODE_MODE_VALUES: &[ValueRow] = &[
     row("find_references", "context", Capped(0, 20)).unless("mode", "implementations"),
     row("withheld_files", "limit", Capped(1, 200)),
     row("search_files", "limit", Capped(1, 100)),
+    row("detect_impact", "depth", Capped(0, 5)),
 ];
 
 fn code_mode_rows(tool: &str) -> impl Iterator<Item = &'static ValueRow> {
@@ -484,7 +485,7 @@ fn top_level(path: &str) -> String {
     path.split('.').next().unwrap_or(path).to_owned()
 }
 
-fn clamped(path: &str, number: i128, min: u64, max: u64) -> (u64, String) {
+pub(crate) fn clamped(path: &str, number: i128, min: u64, max: u64) -> (u64, String) {
     let (used, side) = if number > i128::from(max) {
         (max, "above its maximum")
     } else {

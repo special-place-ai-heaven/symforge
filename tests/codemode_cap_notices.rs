@@ -132,11 +132,7 @@ imports = file_context(path="src/many_imports.rs", sections=["imports"])
         .iter()
         .map(|n| json!([n["call"], n["omitted_rows"], n["more_calls"]]))
         .collect();
-    assert_eq!(
-        rows,
-        vec![json!([1, 1, null]), json!([2, 1, null])],
-        "{output}"
-    );
+    assert_eq!(rows, vec![json!([1, 2, 1])], "{output}");
 }
 
 #[test]
@@ -233,13 +229,16 @@ deep = detect_impact(depth=9)
     );
     assert_eq!(output["value"], json!([200, 200]), "{output}");
     let notices = output["notices"].as_array().unwrap();
-    assert_eq!(notices.len(), 2, "{output}");
-    for notice in notices {
-        assert_eq!(notice["omitted_rows"], 1, "{output}");
-        assert_eq!(notice["withheld_files"], 1, "{output}");
-    }
+    assert_eq!(notices.len(), 1, "{output}");
+    assert_eq!(notices[0]["omitted_rows"], 2, "{output}");
+    assert_eq!(notices[0]["more_calls"], 1, "{output}");
+    assert_eq!(notices[0]["withheld_files"], 1, "{output}");
     assert!(notices[0].get("omitted_rows_inexact").is_none(), "{output}");
-    assert_eq!(notices[1]["omitted_rows_inexact"], true, "{output}");
+    assert_eq!(
+        notes_of(&output),
+        vec![r#"call 2 detect_impact: "depth" = 9 is above its maximum of 5; 5 was used."#],
+        "{output}"
+    );
 }
 
 #[test]
@@ -425,6 +424,32 @@ fn search_files_serves_the_rows_its_limit_and_cap_note_name() {
         vec![r#"call 1 search_files: "limit" = 150 is above its maximum of 100; 100 was used."#],
         "{output}"
     );
+}
+
+#[test]
+fn repeated_cut_calls_fold_into_one_notice_that_sums_their_omitted_rows() {
+    let repo = repo_with(&[
+        ("src/runner_a.rs", "pub fn a() {}\n".to_owned()),
+        ("src/runner_b.rs", "pub fn b() {}\n".to_owned()),
+        ("src/runner_c.rs", "pub fn c() {}\n".to_owned()),
+    ]);
+    let output = run(
+        &repo,
+        r#"
+out = []
+for i in range(70):
+    out.append(len(search_files(query="runner", limit=1)))
+{"collected": len(out)}
+"#,
+    );
+    assert_eq!(output["value"]["collected"], 70, "{output}");
+    let rows: Vec<Value> = output["notices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| json!([n["call"], n["op"], n["omitted_rows"], n["more_calls"]]))
+        .collect();
+    assert_eq!(rows, vec![json!([1, "search_files", 128, 63])], "{output}");
 }
 
 #[test]

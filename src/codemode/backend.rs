@@ -2636,7 +2636,7 @@ fn decode_op_args_and_drops<T: serde::de::DeserializeOwned>(
         .copied()
         .filter(|name| kwargs.contains_key(*name))
         .collect();
-    let (outcome, dropped) = decode_dropping_unreadable::<T>(op, kwargs)?;
+    let (outcome, dropped) = decode_dropping_unreadable::<T>(op, kwargs, notes)?;
     let absent: Vec<&str> = valid
         .iter()
         .copied()
@@ -2713,6 +2713,7 @@ type DroppedArgument = (&'static str, String);
 fn decode_dropping_unreadable<T: serde::de::DeserializeOwned>(
     op: CodeReadOp,
     mut kwargs: Map<String, Value>,
+    notes: &mut Vec<String>,
 ) -> Result<(StrictDecode<T>, Vec<DroppedArgument>), CodeBackendError> {
     use crate::index_lifecycle::guidance::request_refusal::{
         StrictError, decode_noting_unknown, redact_values,
@@ -2776,6 +2777,11 @@ fn decode_dropping_unreadable<T: serde::de::DeserializeOwned>(
         let mut trial = base.clone();
         trial.insert(param.name.to_owned(), value.clone());
         if let Err(err) = decode_noting_unknown::<T>(Value::Object(trial)) {
+            if let Some((used, sentence)) = within_integer_type::<T>(&base, param.name, &value) {
+                kwargs.insert(param.name.to_owned(), json!(used));
+                notes.push(sentence);
+                continue;
+            }
             kwargs.remove(param.name);
             let reason = match err {
                 _ if !fits(param.py_type, &value) => {
@@ -2788,6 +2794,47 @@ fn decode_dropping_unreadable<T: serde::de::DeserializeOwned>(
         }
     }
     Ok((decode_noting_unknown::<T>(Value::Object(kwargs)), dropped))
+}
+
+fn within_integer_type<T: serde::de::DeserializeOwned>(
+    base: &Map<String, Value>,
+    name: &str,
+    value: &Value,
+) -> Option<(u64, String)> {
+    use crate::index_lifecycle::guidance::request_refusal::decode_noting_unknown;
+
+    let number = match value {
+        Value::Number(number) => number
+            .as_i64()
+            .map(i128::from)
+            .or_else(|| number.as_u64().map(i128::from)),
+        Value::String(text) => text.trim().parse::<i128>().ok(),
+        _ => None,
+    }?;
+    let decodes = |bound: u64| {
+        let mut trial = base.clone();
+        trial.insert(name.to_owned(), json!(bound));
+        decode_noting_unknown::<T>(Value::Object(trial)).is_ok()
+    };
+    let max = if number < 0 {
+        decodes(0).then_some(u64::MAX)?
+    } else {
+        [
+            u64::MAX,
+            i64::MAX as u64,
+            u64::from(u32::MAX),
+            i32::MAX as u64,
+            u64::from(u16::MAX),
+            i16::MAX as u64,
+            u64::from(u8::MAX),
+            i8::MAX as u64,
+        ]
+        .into_iter()
+        .find(|&bound| i128::from(bound) < number && decodes(bound))?
+    };
+    Some(crate::index_lifecycle::guidance::argument_values::clamped(
+        name, number, 0, max,
+    ))
 }
 
 fn needs_argument(op: CodeReadOp, name: &str) -> CodeBackendError {

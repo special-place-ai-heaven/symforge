@@ -1636,9 +1636,24 @@ fn an_integer_out_of_its_field_range_is_noted_with_the_range_reason_not_its_type
     let out = CodeModeRunner::default().execute("detect_impact(depth=300)", &backend);
     assert!(
         out.notes.contains(
-            &r#"call 1 detect_impact: Ignored "depth": invalid value: integer, expected u8; the default was used."#
+            &r#"call 1 detect_impact: "depth" = 300 is above its maximum of 5; 5 was used."#
                 .to_owned()
         ),
+        "{out:?}"
+    );
+    let out = CodeModeRunner::default().execute(
+        r#"inspect_match(path="src/lib.rs", line=1, context=99999999999)"#,
+        &backend,
+    );
+    assert!(
+        out.notes.contains(
+            &r#"call 1 inspect_match: "context" = 99999999999 is above its maximum of 4294967295; 4294967295 was used."#
+                .to_owned()
+        ),
+        "{out:?}"
+    );
+    assert!(
+        !format!("{:?}", out.notes).contains("expected u"),
         "{out:?}"
     );
 }
@@ -2441,10 +2456,13 @@ fn identical_notices_of_repeated_calls_fold_into_one_with_a_count() {
     );
     assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
     let notices = serde_json::to_value(&out.notices).unwrap();
-    assert_eq!(out.notices.len(), 2, "{notices}");
-    assert_eq!(notices[0].get("more_calls"), None, "{notices}");
-    assert_eq!(notices[1]["call"], 2, "{notices}");
-    assert_eq!(notices[1]["more_calls"], 3, "{notices}");
+    assert_eq!(out.notices.len(), 1, "{notices}");
+    assert_eq!(notices[0]["call"], 1, "{notices}");
+    assert_eq!(notices[0]["more_calls"], 4, "{notices}");
+    assert_eq!(
+        notices[0]["withheld_listed"][0]["path"], "a.py",
+        "{notices}"
+    );
     assert!(!notices.to_string().contains(&canary), "{notices}");
 }
 

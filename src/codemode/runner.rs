@@ -739,13 +739,24 @@ fn execute_script_inner(
                                 if !result.completeness.is_empty() || !result.withheld.is_empty() {
                                     let seen = notices.iter_mut().find(|notice| {
                                         notice.op == op
-                                            && result.completeness.omitted_rows == 0
                                             && result.withheld.is_empty()
                                             && notice.withheld.is_empty()
-                                            && notice.completeness == result.completeness
+                                            && result.completeness.withheld_listed.is_empty()
+                                            && super::CodeReadCompleteness {
+                                                omitted_rows: notice.completeness.omitted_rows,
+                                                withheld_listed: notice
+                                                    .completeness
+                                                    .withheld_listed
+                                                    .clone(),
+                                                ..result.completeness.clone()
+                                            } == notice.completeness
                                     });
                                     match seen {
-                                        Some(seen) => seen.more_calls += 1,
+                                        Some(seen) => {
+                                            seen.completeness.omitted_rows +=
+                                                result.completeness.omitted_rows;
+                                            seen.more_calls += 1;
+                                        }
                                         None => notices.push(super::CodeReadNotice {
                                             call: call_no,
                                             op,
