@@ -435,8 +435,11 @@ fn execute_value_on_generation(
             return Err(CodeBackendError::refusal(
                 "index_empty",
                 match generation.live.local_empty_reason() {
+                    Some(reason) if reason == crate::cli::entry::NO_SAFE_ROOT_REASON => format!(
+                        "the index is empty: {reason}; set SYMFORGE_WORKSPACE_ROOT to the project path in this client's MCP config, then reconnect"
+                    ),
                     Some(reason) => format!("the index is empty: {reason}"),
-                    None => NO_FILES_INDEXED.to_owned(),
+                    None => "the index holds no files".to_owned(),
                 },
             ));
         }
@@ -581,21 +584,19 @@ fn execute_value_on_generation(
                         }
                         let mut locations = definitions;
                         locations.dedup();
-                        locations.sort_by_cached_key(|(path, _)| {
+                        readable_first(locations, SHOWN_DEFINITIONS, |path| {
                             direct_read_refusal(&generation.live, path).is_some()
-                        });
-                        locations
-                            .into_iter()
-                            .take(SHOWN_DEFINITIONS)
-                            .map(|(path, line)| crate::protocol::tools::SymbolTarget {
-                                path,
-                                name: Some(input.name.clone()),
-                                kind: input.kind.clone(),
-                                symbol_line: Some(line),
-                                start_byte: None,
-                                end_byte: None,
-                            })
-                            .collect()
+                        })
+                        .into_iter()
+                        .map(|(path, line)| crate::protocol::tools::SymbolTarget {
+                            path,
+                            name: Some(input.name.clone()),
+                            kind: input.kind.clone(),
+                            symbol_line: Some(line),
+                            start_byte: None,
+                            end_byte: None,
+                        })
+                        .collect()
                     } else {
                         vec![crate::protocol::tools::SymbolTarget {
                         path: crate::index_lifecycle::guidance::read_gate::normalize_requested_path(
@@ -845,7 +846,7 @@ fn execute_value_on_generation(
             let input: crate::protocol::tools::FindReferencesInput =
                 decode_op_args(op, kwargs, notes)?;
             if input.name.trim().is_empty() {
-                return Err(CodeBackendError::invalid_args("name must be non-empty"));
+                return Err(needs_argument(op, "name"));
             }
             if crate::knowledge::guard_query(&input.name).is_err() {
                 return Err(CodeBackendError::refusal(
@@ -1314,18 +1315,13 @@ fn execute_value_on_generation(
                 generation, &input, &refused,
             )
             .map_err(CodeBackendError::invalid_args)?;
-            let res = exec.result.map_err(|e| {
-                CodeBackendError::invalid_args(match e {
-                    crate::live_index::search::TextSearchError::EmptyQueryOrTerms => format!(
-                        "search_text needs \"query\". Signature: {}",
-                        op.signature_one_liner()
-                    ),
-                    other => {
-                        crate::index_lifecycle::guidance::search_render::text_search_error_text(
-                            &other,
-                        )
-                    }
-                })
+            let res = exec.result.map_err(|e| match e {
+                crate::live_index::search::TextSearchError::EmptyQueryOrTerms => {
+                    needs_argument(op, "query")
+                }
+                other => CodeBackendError::invalid_args(
+                    crate::index_lifecycle::guidance::search_render::text_search_error_text(&other),
+                ),
             })?;
             let withheld_paths = crate::live_index::search::code_mode_withheld_in_scope(
                 &generation.live,
@@ -1420,7 +1416,7 @@ fn execute_value_on_generation(
                 decode_op_args(op, kwargs, notes)?;
             let q = input.query.trim();
             if q.is_empty() {
-                return Err(CodeBackendError::invalid_args("query must be non-empty"));
+                return Err(needs_argument(op, "query"));
             }
             let scope = crate::index_lifecycle::guidance::filters::normalize_path_prefix(
                 input.path_prefix.as_deref(),
@@ -1603,7 +1599,7 @@ fn execute_value_on_generation(
             let input: crate::protocol::tools::GetSymbolContextInput =
                 decode_op_args(op, kwargs, notes)?;
             if input.name.trim().is_empty() {
-                return Err(CodeBackendError::invalid_args("name must be non-empty"));
+                return Err(needs_argument(op, "name"));
             }
             let mut other_files: Vec<String> = Vec::new();
             let target_path = if let Some(p) = input.path.as_deref().or(input.file.as_deref()) {
@@ -2708,11 +2704,7 @@ fn decode_dropping_unreadable<T: serde::de::DeserializeOwned>(
             return Ok((outcome, dropped));
         };
         if let Some(name) = missing(error) {
-            return Err(CodeBackendError::invalid_args(format!(
-                "{} needs \"{name}\". Signature: {}",
-                op.as_str(),
-                op.signature_one_liner()
-            )));
+            return Err(needs_argument(op, &name));
         }
         let before = format!("{error:?}");
         let culprit = params
@@ -2755,13 +2747,25 @@ fn decode_dropping_unreadable<T: serde::de::DeserializeOwned>(
     }
 }
 
+fn needs_argument(op: CodeReadOp, name: &str) -> CodeBackendError {
+    CodeBackendError::invalid_args(format!(
+        "{} needs \"{name}\". Signature: {}",
+        op.as_str(),
+        op.signature_one_liner()
+    ))
+}
+
 fn py_type_phrase(py_type: &str) -> String {
     let base = py_type.split(" | ").next().unwrap_or(py_type);
     match base.split('[').next().unwrap_or(base) {
         "int" => "an integer".to_owned(),
         "bool" => "a boolean".to_owned(),
         "str" => "a string".to_owned(),
-        "list" => "a list".to_owned(),
+        "list" => match base.strip_prefix("list[").and_then(|s| s.strip_suffix(']')) {
+            Some("str") => "a list of strings".to_owned(),
+            Some("dict") => "a list of dicts".to_owned(),
+            _ => "a list".to_owned(),
+        },
         "dict" => "a dict".to_owned(),
         other => format!("a {other}"),
     }
@@ -2910,6 +2914,37 @@ fn rank_definition_paths(live: &LiveIndex, paths: &mut [String]) {
         });
         (tier, path.matches('/').count(), path.clone())
     });
+}
+
+fn readable_first(
+    locations: Vec<(String, u32)>,
+    shown: usize,
+    mut is_refused: impl FnMut(&str) -> bool,
+) -> Vec<(String, u32)> {
+    let mut verdicts = std::collections::HashMap::<String, bool>::new();
+    let mut readable = Vec::with_capacity(shown);
+    let mut refused = Vec::new();
+    for location in locations {
+        if readable.len() == shown {
+            break;
+        }
+        let refused_here = match verdicts.get(&location.0) {
+            Some(verdict) => *verdict,
+            None => {
+                let verdict = is_refused(&location.0);
+                verdicts.insert(location.0.clone(), verdict);
+                verdict
+            }
+        };
+        if refused_here {
+            refused.push(location);
+        } else {
+            readable.push(location);
+        }
+    }
+    let room = shown - readable.len();
+    readable.extend(refused.into_iter().take(room));
+    readable
 }
 
 fn ranked_definitions(
@@ -3342,12 +3377,60 @@ mod refusal_predicate_tests {
     }
 
     #[test]
+    fn readable_first_stops_scanning_once_its_slots_are_full_and_scans_each_path_once() {
+        let mut scanned: Vec<String> = Vec::new();
+        let locations: Vec<(String, u32)> =
+            (0..40).map(|n| (format!("src/f{}.rs", n / 2), n)).collect();
+        let picked = readable_first(locations, 5, |path| {
+            scanned.push(path.to_owned());
+            path == "src/f0.rs"
+        });
+        assert_eq!(
+            picked,
+            vec![
+                ("src/f1.rs".to_owned(), 2),
+                ("src/f1.rs".to_owned(), 3),
+                ("src/f2.rs".to_owned(), 4),
+                ("src/f2.rs".to_owned(), 5),
+                ("src/f3.rs".to_owned(), 6),
+            ]
+        );
+        assert_eq!(
+            scanned,
+            ["src/f0.rs", "src/f1.rs", "src/f2.rs", "src/f3.rs"]
+        );
+        let picked = readable_first(
+            vec![("a.rs".to_owned(), 1), ("b.rs".to_owned(), 1)],
+            5,
+            |path| path == "a.rs",
+        );
+        assert_eq!(picked, vec![("b.rs".to_owned(), 1), ("a.rs".to_owned(), 1)]);
+    }
+
+    #[test]
+    fn an_empty_index_without_a_project_root_says_how_to_bind_one() {
+        let shared = LiveIndex::empty();
+        shared
+            .read()
+            .set_local_empty_reason(Some(crate::cli::entry::NO_SAFE_ROOT_REASON.to_string()));
+        let failure = empty_index_failure(&shared);
+        assert!(
+            failure
+                .message
+                .contains(crate::cli::entry::NO_SAFE_ROOT_REASON)
+                && failure.message.contains("SYMFORGE_WORKSPACE_ROOT"),
+            "{}",
+            failure.message
+        );
+    }
+
+    #[test]
     fn an_empty_index_reports_its_recorded_reason_or_only_what_it_holds() {
         let shared = LiveIndex::empty();
         let failure = empty_index_failure(&shared);
         assert_eq!(
             (failure.kind.as_str(), failure.message.as_str()),
-            ("index_empty", "the index holds no files for this root")
+            ("index_empty", "the index holds no files")
         );
         shared.read().set_local_empty_reason(Some(
             "the background index load failed: disk gone".to_string(),

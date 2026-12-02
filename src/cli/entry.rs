@@ -127,11 +127,14 @@ fn startup_index_log_view(
     }
 }
 
+pub(crate) const NO_SAFE_ROOT_REASON: &str =
+    "no safe project root found — starting with empty index";
+
 fn local_empty_reason(should_auto_index: bool) -> &'static str {
     if !should_auto_index {
         "SYMFORGE_AUTO_INDEX=false — starting with empty index"
     } else {
-        "no safe project root found — starting with empty index"
+        NO_SAFE_ROOT_REASON
     }
 }
 

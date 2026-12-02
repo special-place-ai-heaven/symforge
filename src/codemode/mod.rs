@@ -206,6 +206,14 @@ impl ExecuteOutcome {
                 .max_by_key(|class| failure_rank(*class))
                 .unwrap_or(OutcomeClass::InternalFailure),
             ExecuteStatus::Ok => OutcomeClass::Found,
+            ExecuteStatus::Error
+                if self
+                    .error
+                    .as_ref()
+                    .is_some_and(|error| error.kind == runner::DAEMON_TRANSPORT) =>
+            {
+                OutcomeClass::InternalFailure
+            }
             ExecuteStatus::Error => OutcomeClass::InvalidRequest,
         }
     }

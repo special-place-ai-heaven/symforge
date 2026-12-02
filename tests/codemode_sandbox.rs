@@ -162,6 +162,33 @@ fn positional_arguments_that_fit_bind_in_signature_order_with_a_note() {
 }
 
 #[test]
+fn a_lone_positional_get_symbol_argument_is_the_name() {
+    let (_dir, backend) = friction_backend();
+    let (value, notes) = served(&backend, r#"get_symbol("sample_target")"#);
+    let rows = value.as_array().expect("rows");
+    assert_eq!(rows.len(), 1, "{value}");
+    assert_eq!(rows[0]["name"], "sample_target", "{value}");
+    assert!(rows[0]["source"].is_string(), "{value}");
+    assert_eq!(
+        notes,
+        vec![r#"call 1 get_symbol: Bound positional arguments to "name"."#.to_owned()]
+    );
+}
+
+#[test]
+fn a_list_with_items_of_the_wrong_type_is_named_by_its_item_type() {
+    let (_dir, backend) = friction_backend();
+    let (_value, notes) = served(&backend, r#"file_context(path="src/lib.rs", sections=[1])"#);
+    assert_eq!(
+        notes,
+        vec![
+            r#"call 1 file_context: Ignored "sections": not a list of strings; the default was used."#
+                .to_owned()
+        ]
+    );
+}
+
+#[test]
 fn a_tool_that_is_not_a_code_function_answers_with_a_value_and_names_the_route() {
     let (_dir, backend) = friction_backend();
     let out = CodeModeRunner::default().execute(
@@ -419,7 +446,13 @@ fn daemon_transport_error_still_stops_the_script() {
         &backend,
     );
     assert_eq!(out.status, ExecuteStatus::Error, "{out:?}");
+    assert_eq!(
+        out.outcome_class(),
+        symforge::protocol::result_status::OutcomeClass::InternalFailure,
+        "{out:?}"
+    );
     let err = out.error.expect("transport error");
+    assert_eq!(err.kind, "daemon_transport", "{err:?}");
     assert!(err.message.contains("daemon_transport:"), "{err:?}");
 }
 
@@ -1497,6 +1530,9 @@ fn a_missing_required_argument_is_named_with_the_signature() {
     for (snippet, argument) in [
         ("file_content()", r#""path""#),
         ("search_text()", r#""query""#),
+        ("find_references()", r#""name""#),
+        ("symbol_context()", r#""name""#),
+        ("search_files()", r#""query""#),
     ] {
         let out = CodeModeRunner::default().execute(snippet, &backend);
         let message = out

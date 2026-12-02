@@ -75,7 +75,8 @@ const MAX_NOTE_CHARS: usize = 240;
 const NOTE_TAIL_CHARS: usize = 60;
 const READY_POLL: Duration = Duration::from_millis(200);
 const INDEX_LOADING: &str = "index_loading";
-const DAEMON_TRANSPORT: &str = "daemon_transport";
+pub(crate) const DAEMON_TRANSPORT: &str = "daemon_transport";
+const DAEMON_TRANSPORT_PREFIX: &str = "daemon_transport: ";
 
 struct CallNote {
     call: usize,
@@ -725,6 +726,7 @@ fn execute_script_inner(
                                 if !result.completeness.is_empty() || !result.withheld.is_empty() {
                                     let seen = notices.iter_mut().find(|notice| {
                                         notice.op == op
+                                            && result.completeness.omitted_rows == 0
                                             && result.withheld.is_empty()
                                             && notice.withheld.is_empty()
                                             && notice.completeness == result.completeness
@@ -962,6 +964,7 @@ fn classify_exception_kind(exc: &MontyException) -> &'static str {
         "SyntaxError" | "IndentationError" | "TabError" => "syntax_error",
         "NotImplementedError" => "unsupported_syntax",
         "RuntimeError" if msg.contains("suspension limit exceeded") => "suspension_limit",
+        "RuntimeError" if msg.starts_with(DAEMON_TRANSPORT_PREFIX) => DAEMON_TRANSPORT,
         "TypeError" => "type_error",
         _ => "python_exception",
     }

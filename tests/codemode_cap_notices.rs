@@ -132,7 +132,11 @@ imports = file_context(path="src/many_imports.rs", sections=["imports"])
         .iter()
         .map(|n| json!([n["call"], n["omitted_rows"], n["more_calls"]]))
         .collect();
-    assert_eq!(rows, vec![json!([1, 1, 1])], "{output}");
+    assert_eq!(
+        rows,
+        vec![json!([1, 1, null]), json!([2, 1, null])],
+        "{output}"
+    );
 }
 
 #[test]
