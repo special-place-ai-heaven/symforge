@@ -877,6 +877,7 @@ pub struct TextLineMatch {
     pub line_number: usize,
     pub line: String,
     pub enclosing_symbol: Option<EnclosingMatchSymbol>,
+    pub(crate) matched_mask_key: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1354,9 +1355,10 @@ pub(crate) fn search_text_with_admission(
             index,
             candidate_paths,
             |line| regex.is_match(line),
-            label.clone(),
+            label,
             options,
             &compiled_globs,
+            &HashMap::new(),
         );
         result.suppressed_by_noise =
             result
@@ -1365,8 +1367,7 @@ pub(crate) fn search_text_with_admission(
                     index,
                     suppressed_candidate_paths,
                     |line| regex.is_match(line),
-                    label,
-                    options,
+                    &HashMap::new(),
                 ));
         return Ok(result);
     }
@@ -1496,13 +1497,23 @@ pub(crate) fn search_text_with_admission(
         }
     };
 
+    let mask_key_hits = collect_mask_key_hits(
+        index,
+        &normalized_terms,
+        case_sensitive,
+        options,
+        &compiled_globs,
+        refuse,
+        &mut candidate_paths,
+    );
     let mut result = collect_text_matches(
         index,
         candidate_paths.into_iter().collect(),
         |line| line_matches(line),
-        label.clone(),
+        label,
         opts,
         &compiled_globs,
+        &mask_key_hits,
     );
     result.suppressed_by_noise =
         result
@@ -1511,18 +1522,80 @@ pub(crate) fn search_text_with_admission(
                 index,
                 suppressed_candidate_paths.into_iter().collect(),
                 |line| line_matches(line),
-                label,
-                opts,
+                &mask_key_hits,
             ));
     Ok(result)
+}
+
+struct MaskKeyHits {
+    also_search_text: bool,
+    lines: HashSet<usize>,
+}
+
+fn collect_mask_key_hits(
+    index: &LiveIndex,
+    terms: &[String],
+    case_sensitive: bool,
+    options: &TextSearchOptions,
+    glob_filters: &CompiledTextGlobFilters,
+    refuse: Option<&dyn Fn(&str) -> bool>,
+    candidate_paths: &mut HashSet<String>,
+) -> HashMap<String, MaskKeyHits> {
+    if matches!(
+        options.search_scope,
+        SearchScope::Text | SearchScope::Binary
+    ) || !terms.iter().any(|term| {
+        term.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    }) {
+        return HashMap::new();
+    }
+    let mut hits = HashMap::new();
+    for (path, file) in index.all_files() {
+        if file.masks().is_empty()
+            || !file_matches_text_path(path, file, options, glob_filters)
+            || refuse.is_some_and(|refuse| refuse(path))
+        {
+            continue;
+        }
+        let lines: HashSet<usize> = file
+            .masks()
+            .iter()
+            .filter(|mask| {
+                mask.key_name.as_ref().is_some_and(|key| {
+                    terms.iter().any(|term| {
+                        if case_sensitive {
+                            term == key
+                        } else {
+                            term.eq_ignore_ascii_case(key)
+                        }
+                    })
+                })
+            })
+            .flat_map(|mask| {
+                let (first, last) = crate::knowledge::masking::line_span(&file.content, mask);
+                first as usize..=last as usize
+            })
+            .collect();
+        if !lines.is_empty() {
+            let also_search_text = !candidate_paths.insert(path.clone());
+            hits.insert(
+                path.clone(),
+                MaskKeyHits {
+                    also_search_text,
+                    lines,
+                },
+            );
+        }
+    }
+    hits
 }
 
 fn count_suppressed_text_matches<F>(
     index: &LiveIndex,
     candidate_paths: Vec<String>,
     mut is_match: F,
-    _label: String,
-    _options: &TextSearchOptions,
+    mask_key_hits: &HashMap<String, MaskKeyHits>,
 ) -> usize
 where
     F: FnMut(&str) -> bool,
@@ -1538,9 +1611,11 @@ where
         };
         let content_str = String::from_utf8_lossy(file.real_bytes());
 
-        for line in content_str.lines() {
+        let mask_hits = mask_key_hits.get(&path);
+        for (line_idx, line) in content_str.lines().enumerate() {
             let line = line.trim_end_matches('\r');
-            if !is_match(line) {
+            if mask_hits.is_some_and(|hits| hits.lines.contains(&(line_idx + 1))) || !is_match(line)
+            {
                 continue;
             }
             suppressed = suppressed.saturating_add(1);
@@ -1559,11 +1634,20 @@ fn file_matches_text_base_scope(
     glob_filters: &CompiledTextGlobFilters,
     targets_by_path: &HashMap<&str, IndexTargets>,
 ) -> bool {
-    options.path_scope.matches(path)
-        && glob_filters.matches(path)
+    file_matches_text_path(path, file, options, glob_filters)
         && options
             .search_scope
             .allows_targets(&file.classification, targets_by_path.get(path).copied())
+}
+
+fn file_matches_text_path(
+    path: &str,
+    file: &crate::live_index::IndexedFile,
+    options: &TextSearchOptions,
+    glob_filters: &CompiledTextGlobFilters,
+) -> bool {
+    options.path_scope.matches(path)
+        && glob_filters.matches(path)
         && options
             .language_filter
             .as_ref()
@@ -1844,6 +1928,7 @@ fn search_structural_impl(
                 matches.push(TextLineMatch {
                     line_number: line_idx + 1,
                     line: masked_structural_line(file, sm),
+                    matched_mask_key: false,
                     enclosing_symbol: file
                         .symbols
                         .iter()
@@ -2094,6 +2179,7 @@ fn collect_text_matches<F>(
     label: String,
     options: &TextSearchOptions,
     glob_filters: &CompiledTextGlobFilters,
+    mask_key_hits: &HashMap<String, MaskKeyHits>,
 ) -> TextSearchResult
 where
     F: Fn(&str) -> bool + Sync,
@@ -2101,6 +2187,7 @@ where
     struct PathMatchBucket {
         path: String,
         visible_count: usize,
+        mask_key_count: usize,
         matches: Vec<TextLineMatch>,
     }
 
@@ -2112,6 +2199,8 @@ where
         let file = index.get_file(path)?;
         let content_str = String::from_utf8_lossy(&file.content);
         let real_str = String::from_utf8_lossy(file.real_bytes());
+        let mask_hits = mask_key_hits.get(path);
+        let also_search_text = mask_hits.is_none_or(|hits| hits.also_search_text);
 
         // Pre-compute Rust test module line ranges for noise filtering.
         let test_ranges: Vec<(u32, u32)> =
@@ -2124,14 +2213,17 @@ where
         let mut visible_count = 0usize;
         let mut suppressed = 0usize;
         let mut matches: Vec<TextLineMatch> = Vec::new();
+        let mut key_matches: Vec<TextLineMatch> = Vec::new();
         for (line_idx, (line, shown)) in real_str.lines().zip(content_str.lines()).enumerate() {
             let line = line.trim_end_matches('\r');
-            if !is_match(line) {
+            let matched_mask_key =
+                mask_hits.is_some_and(|hits| hits.lines.contains(&(line_idx + 1)));
+            if !(matched_mask_key || (also_search_text && is_match(line))) {
                 continue;
             }
             let shown = shown.trim_end_matches('\r');
             // Skip matches inside Rust #[cfg(test)] modules.
-            if !test_ranges.is_empty() {
+            if !matched_mask_key && !test_ranges.is_empty() {
                 let line_num = line_idx as u32;
                 if test_ranges
                     .iter()
@@ -2142,10 +2234,16 @@ where
                 }
             }
             visible_count += 1;
-            if matches.len() < options.max_per_file {
-                matches.push(TextLineMatch {
+            let picked = if matched_mask_key {
+                &mut key_matches
+            } else {
+                &mut matches
+            };
+            if picked.len() < options.max_per_file {
+                picked.push(TextLineMatch {
                     line_number: line_idx + 1,
                     line: masked_display_line(file, line_idx, line, shown),
+                    matched_mask_key,
                     enclosing_symbol: file
                         .symbols
                         .iter()
@@ -2163,13 +2261,16 @@ where
                 });
             }
         }
-        Some((suppressed, visible_count, matches))
+        let mask_key_count = key_matches.len();
+        matches.truncate(options.max_per_file.saturating_sub(mask_key_count));
+        key_matches.extend(matches);
+        Some((suppressed, visible_count, mask_key_count, key_matches))
     });
     let mut buckets: Vec<PathMatchBucket> = Vec::new();
     let mut suppressed_by_noise: usize = 0;
     let mut all_visible_matches: usize = 0;
     for (path, scan) in candidate_paths.into_iter().zip(scans) {
-        let Some((suppressed, visible_count, matches)) = scan else {
+        let Some((suppressed, visible_count, mask_key_count, matches)) = scan else {
             continue;
         };
         suppressed_by_noise += suppressed;
@@ -2178,6 +2279,7 @@ where
             buckets.push(PathMatchBucket {
                 path,
                 visible_count,
+                mask_key_count,
                 matches,
             });
         }
@@ -2185,13 +2287,13 @@ where
 
     // Sort by match count descending, alphabetical tiebreak.
     buckets.sort_by(|a, b| {
-        b.visible_count
-            .cmp(&a.visible_count)
+        b.mask_key_count
+            .cmp(&a.mask_key_count)
+            .then_with(|| b.visible_count.cmp(&a.visible_count))
             .then_with(|| a.path.cmp(&b.path))
     });
 
     let mut files: Vec<TextFileMatches> = Vec::new();
-    let mut total_matches = 0usize;
 
     // When ranked, collect from all files (up to a safety cap) so the ranker
     // can reorder across the full set.  The total_limit is applied *after*
@@ -2199,42 +2301,17 @@ where
     // exhaust the budget before diverse but important files are visited.
     const RANKED_FILE_CAP: usize = 500;
 
-    for (file_idx, mut bucket) in buckets.into_iter().enumerate() {
-        if options.ranked {
-            if file_idx >= RANKED_FILE_CAP {
-                break;
-            }
-        } else if total_matches >= options.total_limit {
+    for (file_idx, bucket) in buckets.into_iter().enumerate() {
+        if options.ranked && file_idx >= RANKED_FILE_CAP && bucket.mask_key_count == 0 {
             break;
         }
-
-        let per_file_limit = if options.ranked {
-            options.max_per_file
-        } else {
-            let remaining_total = options.total_limit.saturating_sub(total_matches);
-            options.max_per_file.min(remaining_total)
-        };
-
-        if per_file_limit == 0 {
-            break;
-        }
-
-        if bucket.matches.len() > per_file_limit {
-            bucket.matches.truncate(per_file_limit);
-        }
-
         if !bucket.matches.is_empty() {
-            total_matches += bucket.matches.len();
-            let mut file_matches = TextFileMatches {
+            files.push(TextFileMatches {
                 path: bucket.path,
                 matches: bucket.matches,
                 rendered_lines: None,
                 callers: None,
-            };
-            if !options.ranked {
-                attach_text_match_context(index, options, &mut file_matches);
-            }
-            files.push(file_matches);
+            });
         }
     }
 
@@ -2249,28 +2326,16 @@ where
                 compute_importance_score(a, match_count_max, &index.reverse_index, churn_a);
             let score_b =
                 compute_importance_score(b, match_count_max, &index.reverse_index, churn_b);
-            score_b
-                .partial_cmp(&score_a)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            b.matches[0]
+                .matched_mask_key
+                .cmp(&a.matches[0].matched_mask_key)
+                .then_with(|| score_b.total_cmp(&score_a))
         });
-
-        // Truncate to total_limit *after* ranking so the most important files
-        // survive regardless of their raw match count.
-        let mut remaining = options.total_limit;
-        files.retain_mut(|f| {
-            if remaining == 0 {
-                return false;
-            }
-            if f.matches.len() > remaining {
-                f.matches.truncate(remaining);
-            }
-            remaining -= f.matches.len();
-            true
-        });
-        total_matches = files.iter().map(|f| f.matches.len()).sum();
-        for file_matches in &mut files {
-            attach_text_match_context(index, options, file_matches);
-        }
+    }
+    cap_text_matches(&mut files, options.total_limit);
+    let total_matches = files.iter().map(|file| file.matches.len()).sum();
+    for file in &mut files {
+        attach_text_match_context(index, options, file);
     }
 
     let mut result = TextSearchResult {
@@ -2294,6 +2359,32 @@ where
     result.withheld_policy_paths = policy_paths;
     result.withheld_size_files = size;
     result
+}
+
+fn cap_text_matches(files: &mut Vec<TextFileMatches>, limit: usize) {
+    let key_count = files
+        .iter()
+        .flat_map(|file| &file.matches)
+        .filter(|line| line.matched_mask_key)
+        .count();
+    let mut remaining_keys = key_count.min(limit);
+    let mut remaining_text = limit - remaining_keys;
+    files.retain_mut(|file| {
+        file.matches.retain(|line| {
+            let remaining = if line.matched_mask_key {
+                &mut remaining_keys
+            } else {
+                &mut remaining_text
+            };
+            if *remaining == 0 {
+                return false;
+            }
+            *remaining -= 1;
+            true
+        });
+        file.matches.sort_unstable_by_key(|line| line.line_number);
+        !file.matches.is_empty()
+    });
 }
 
 fn build_context_rendered_lines(
@@ -3002,6 +3093,63 @@ mod tests {
         assert_eq!(result.files[0].matches[0].line_number, 1);
         assert_eq!(result.files[1].path, "src/b.rs");
         assert_eq!(result.overflow_count, 0);
+    }
+
+    #[test]
+    fn masking_key_search_returns_shell_and_continuation_lines_before_ordinary_hits() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let key = ["DEMO", "TOKEN"].join("_");
+        let value = ["8z_", "N!", "v6C", "r+w", "9As", "2Lm"].concat();
+        std::fs::write(tmp.path().join("setup.sh"), format!("{key}=\"{value}\"\n")).unwrap();
+        std::fs::write(
+            tmp.path().join("references.py"),
+            format!("{key}\n").repeat(20),
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join(".env"), format!("{key}: |\n  {value}\n")).unwrap();
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let index = shared.read();
+        assert!(
+            index
+                .get_file("setup.sh")
+                .unwrap()
+                .masks()
+                .iter()
+                .any(|mask| { mask.line == 1 && mask.key_name.as_deref() == Some(key.as_str()) })
+        );
+        assert!(
+            index
+                .get_file(".env")
+                .unwrap()
+                .masks()
+                .iter()
+                .any(|mask| { mask.line == 2 && mask.key_name.as_deref() == Some(key.as_str()) })
+        );
+        let options = TextSearchOptions {
+            total_limit: 2,
+            max_per_file: 1,
+            ..TextSearchOptions::for_current_code_search()
+        };
+        let result = search_text_with_options(&index, Some(&key), None, false, &options).unwrap();
+        let hits: Vec<_> = result
+            .files
+            .iter()
+            .flat_map(|file| {
+                file.matches
+                    .iter()
+                    .map(|line| (file.path.as_str(), line.line_number))
+            })
+            .collect();
+        assert_eq!(hits, [(".env", 2), ("setup.sh", 1)]);
+        assert!(
+            result
+                .files
+                .iter()
+                .flat_map(|file| &file.matches)
+                .all(|line| {
+                    line.line.contains(&"*".repeat(value.len())) && !line.line.contains(&value)
+                })
+        );
     }
 
     #[test]
@@ -4012,6 +4160,7 @@ mod tests {
             path: "a.rs".to_string(),
             matches: vec![TextLineMatch {
                 line_number: 10,
+                matched_mask_key: false,
                 line: "let x = 1;".to_string(),
                 enclosing_symbol: Some(EnclosingMatchSymbol {
                     name: "dead_code_fn".to_string(),
@@ -4028,6 +4177,7 @@ mod tests {
             path: "b.rs".to_string(),
             matches: vec![TextLineMatch {
                 line_number: 5,
+                matched_mask_key: false,
                 line: "let y = 2;".to_string(),
                 enclosing_symbol: Some(EnclosingMatchSymbol {
                     name: "popular_fn".to_string(),
@@ -4073,6 +4223,7 @@ mod tests {
             path: "c.rs".to_string(),
             matches: vec![TextLineMatch {
                 line_number: 1,
+                matched_mask_key: false,
                 line: "test".to_string(),
                 enclosing_symbol: Some(EnclosingMatchSymbol {
                     name: "some_fn".to_string(),
@@ -4607,6 +4758,7 @@ mod tests {
                 matches.push(TextLineMatch {
                     line_number: line_idx + 1,
                     line: display,
+                    matched_mask_key: false,
                     enclosing_symbol: file
                         .symbols
                         .iter()

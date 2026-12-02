@@ -11,6 +11,7 @@ pub const MASK_BYTE: u8 = b'*';
 
 pub use super::mask_gate::{PathClass, classify_finding_path};
 use super::mask_gate::{is_plain_setting, is_repetitive, kept_values, line_breaks};
+pub(crate) use super::mask_report::line_span;
 pub use super::mask_report::{
     MaskTier, line_span_note, mask_tier, masked_values_header, masked_values_header_for_lines,
     secrets_headline, with_masked_values_header, with_secrets_headline,

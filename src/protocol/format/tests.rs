@@ -546,6 +546,7 @@ fn test_search_text_result_view_group_by_symbol_keeps_duplicate_names_separate()
                 matches: vec![
                     search::TextLineMatch {
                         line_number: 2,
+                        matched_mask_key: false,
                         line: "needle alpha".to_string(),
                         enclosing_symbol: Some(search::EnclosingMatchSymbol {
                             name: "connect".to_string(),
@@ -556,6 +557,7 @@ fn test_search_text_result_view_group_by_symbol_keeps_duplicate_names_separate()
                     },
                     search::TextLineMatch {
                         line_number: 5,
+                        matched_mask_key: false,
                         line: "needle beta".to_string(),
                         enclosing_symbol: Some(search::EnclosingMatchSymbol {
                             name: "connect".to_string(),

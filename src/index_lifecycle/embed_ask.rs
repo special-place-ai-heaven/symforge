@@ -322,6 +322,7 @@ pub(super) fn render_routed(
                             .iter()
                             .map(|row| engine::TextLineMatch {
                                 line_number: row.line as usize,
+                                matched_mask_key: false,
                                 line: row.preview.clone(),
                                 enclosing_symbol: row.enclosing_symbol.as_ref().map(|symbol| {
                                     engine::EnclosingMatchSymbol {

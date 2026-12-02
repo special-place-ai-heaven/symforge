@@ -500,7 +500,15 @@ fn execute_text_search_inner(
             auto_corrected_regex = true;
         }
     }
-    if !auto_corrected_regex && !count_mode {
+    if !auto_corrected_regex
+        && !count_mode
+        && !result.as_ref().is_ok_and(|text| {
+            text.files
+                .iter()
+                .flat_map(|file| &file.matches)
+                .any(|line| line.matched_mask_key)
+        })
+    {
         let compaction =
             search_text_compaction_query(input.query.as_deref(), input.terms.as_deref());
         maybe_compact_text_search_result(&mut result, &compaction);

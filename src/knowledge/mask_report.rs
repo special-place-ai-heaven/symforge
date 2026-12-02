@@ -178,7 +178,7 @@ pub fn with_secrets_headline(headline: Option<String>, body: String) -> String {
     }
 }
 
-fn line_span(content: &[u8], mask: &MaskSpan) -> (u32, u32) {
+pub(crate) fn line_span(content: &[u8], mask: &MaskSpan) -> (u32, u32) {
     let end = mask.end.min(content.len());
     let breaks = content[mask.start.min(end)..end]
         .iter()
