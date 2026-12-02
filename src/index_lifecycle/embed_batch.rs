@@ -1312,6 +1312,14 @@ impl BatchIo for RoutedBatchIo {
     fn write(&mut self, image: &StagedImage, bytes: &[u8]) -> Result<Self::Report, String> {
         self.io(image)?.write(image, bytes)
     }
+
+    fn read_real(&mut self, image: &StagedImage) -> Result<Vec<u8>, String> {
+        self.io(image)?.read_real(image)
+    }
+
+    fn write_real(&mut self, image: &StagedImage, bytes: &[u8]) -> Result<(), String> {
+        self.io(image)?.write_real(image, bytes)
+    }
 }
 
 /// One replay manifest across sources: each part's `(path, digest)` entries

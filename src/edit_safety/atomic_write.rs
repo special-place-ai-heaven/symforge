@@ -131,6 +131,22 @@ pub(crate) fn atomic_write_file_expected(
     expected_publication: Option<crate::lifecycle_identity::PublicationIdentity>,
 ) -> std::io::Result<AtomicWriteReport> {
     let content = &*restore_masked_runs(repo_root, path, relative, content)?;
+    atomic_write_real_bytes(
+        repo_root,
+        project_state_dir,
+        path,
+        content,
+        expected_publication,
+    )
+}
+
+pub(crate) fn atomic_write_real_bytes(
+    repo_root: &Path,
+    project_state_dir: Option<&crate::domain::ProjectStateDir>,
+    path: &Path,
+    content: &[u8],
+    expected_publication: Option<crate::lifecycle_identity::PublicationIdentity>,
+) -> std::io::Result<AtomicWriteReport> {
     // The tee snapshot is a ProjectStateDir state write and stays permit-free
     // per the frozen writers-category assertion; only the repository-source
     // byte write below carries mutation authority.

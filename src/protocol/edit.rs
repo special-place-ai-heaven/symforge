@@ -54,8 +54,11 @@ fn commit_protocol_batch_images(
     images: &[crate::edit_safety::batch_commit::StagedImage],
     operation: &str,
 ) -> Result<(), String> {
-    use crate::edit_safety::batch_commit::{BatchAbort, ProtocolBatchIo, commit_staged};
+    use crate::edit_safety::batch_commit::{
+        BatchAbort, ProtocolBatchIo, commit_staged, refuse_unrestorable_masked_runs,
+    };
 
+    refuse_unrestorable_masked_runs(images).map_err(|reason| format!("Write refused: {reason}"))?;
     let mut io = ProtocolBatchIo {
         repo_root,
         project_state_dir,
@@ -314,7 +317,18 @@ pub(crate) fn guard_batch_reroute_divergence(
             resolved.target_path.display()
         )
     })?;
-    if target_bytes == indexed_content || line_ending_insensitive_eq(&target_bytes, indexed_content)
+    let target_root = resolved
+        .target_path
+        .ancestors()
+        .nth(Path::new(relative_path).components().count());
+    if target_bytes == indexed_content
+        || line_ending_insensitive_eq(&target_bytes, indexed_content)
+        || crate::knowledge::masking::masked_image_eq(
+            target_root,
+            relative_path,
+            &target_bytes,
+            indexed_content,
+        )
     {
         return Ok(target_bytes);
     }
@@ -1313,6 +1327,8 @@ fn commit_batch_files(
             owner_only: false,
         })
         .collect::<Vec<_>>();
+    crate::edit_safety::batch_commit::refuse_unrestorable_masked_runs(&images)
+        .map_err(|reason| format!("Write refused: {reason}"))?;
     let mut io = crate::edit_safety::batch_commit::ProtocolBatchIo {
         repo_root,
         project_state_dir,
@@ -5612,5 +5628,80 @@ fn uses_it() { Widget::default(); }
             matches!(out_b, GuardedWriteOutcome::Written(_)),
             "distinct-file write B must commit"
         );
+    }
+}
+
+#[cfg(test)]
+mod masked_batch_tests {
+    use super::*;
+    use crate::edit_safety::batch_commit::StagedImage;
+
+    fn secret_source(value: &str, tail: &str) -> (String, String) {
+        let key = ["api", "_key"].concat();
+        (
+            format!("{key} = \"{value}\"\n{tail}"),
+            format!("{key} = \"{}\"\n{tail}", "*".repeat(value.len())),
+        )
+    }
+
+    #[test]
+    fn protocol_batch_refuses_a_cut_masked_run_before_any_file_is_written() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let value = ["Hn4Pw", "T8sLq", "2VxZr", "6KmYc", "bG9Fd", "j3Ra"].concat();
+        let (real, masked) = secret_source(&value, "y = 1\n");
+        std::fs::write(root.path().join("a.py"), b"x = 1\n").expect("write first source");
+        std::fs::write(root.path().join("b.py"), &real).expect("write second source");
+        let key = ["api", "_key"].concat();
+        let images = [
+            StagedImage {
+                relative: PathBuf::from("a.py"),
+                absolute: root.path().join("a.py"),
+                original: Some(b"x = 1\n".to_vec()),
+                replacement: b"x = 2\n".to_vec(),
+                owner_only: false,
+            },
+            StagedImage {
+                relative: PathBuf::from("b.py"),
+                absolute: root.path().join("b.py"),
+                original: Some(masked.into_bytes()),
+                replacement: format!("{key} = \"abc{}\"\ny = 2\n", "*".repeat(value.len() - 3))
+                    .into_bytes(),
+                owner_only: false,
+            },
+        ];
+        let error = commit_protocol_batch_images(root.path(), None, &images, "batch insert")
+            .expect_err("a cut masked run refuses the batch");
+        assert!(error.contains("Nothing was written"), "{error}");
+        assert!(!error.contains("ROLLED BACK"), "{error}");
+        assert!(!error.contains(&value[..8]), "{error}");
+        assert_eq!(std::fs::read(root.path().join("a.py")).unwrap(), b"x = 1\n");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("b.py")).unwrap(),
+            real
+        );
+    }
+
+    #[test]
+    fn rerouted_batch_accepts_a_worktree_file_whose_only_difference_is_a_masked_value() {
+        let indexed_root = tempfile::tempdir().expect("indexed root");
+        let worktree_root = tempfile::tempdir().expect("worktree root");
+        let value = ["Qz7Xk", "R2vTm", "9WbN4", "pLs8H", "dJ3cY", "w6Ft"].concat();
+        let (real, masked) = secret_source(&value, "x = 1\n");
+        let target = worktree_root.path().join("app.py");
+        std::fs::write(&target, &real).expect("write worktree source");
+        let resolved = crate::worktree::ResolvedTarget {
+            target_path: target,
+            indexed_path: indexed_root.path().join("app.py"),
+            rerouted: true,
+        };
+        let original = guard_batch_reroute_divergence(&resolved, masked.as_bytes(), "app.py")
+            .expect("a masked value is not a divergence");
+        assert_eq!(original, real.as_bytes());
+
+        let (other, _) = secret_source(&value, "x = 2\n");
+        std::fs::write(&resolved.target_path, other).expect("diverge worktree source");
+        let error = guard_batch_reroute_divergence(&resolved, masked.as_bytes(), "app.py")
+            .expect_err("a real divergence is still refused");
+        assert!(error.contains("diverged"), "{error}");
     }
 }

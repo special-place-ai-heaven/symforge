@@ -22,6 +22,8 @@ pub(crate) trait BatchIo {
 
     fn matches(&mut self, image: &StagedImage, expected: Option<&[u8]>) -> Result<bool, String>;
     fn write(&mut self, image: &StagedImage, bytes: &[u8]) -> Result<Self::Report, String>;
+    fn read_real(&mut self, image: &StagedImage) -> Result<Vec<u8>, String>;
+    fn write_real(&mut self, image: &StagedImage, bytes: &[u8]) -> Result<(), String>;
 }
 
 #[derive(Debug)]
@@ -150,18 +152,26 @@ pub(crate) fn commit_staged_locked<I: BatchIo>(
     io: &mut I,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<(usize, I::Report)>, BatchAbort> {
+    let mut reals = vec![None; images.len()];
     for (_, index) in order {
-        match io.matches(&images[*index], images[*index].original.as_deref()) {
+        let image = &images[*index];
+        match io.matches(image, image.original.as_deref()) {
             Ok(true) => {}
             Ok(false) => return Err(BatchAbort::Conflict { index: *index }),
             Err(_) => return Err(BatchAbort::PreflightUnavailable { index: *index }),
+        }
+        if image.original.is_some() {
+            reals[*index] = Some(
+                io.read_real(image)
+                    .map_err(|_| BatchAbort::PreflightUnavailable { index: *index })?,
+            );
         }
     }
     let mut reports = Vec::with_capacity(images.len());
     let mut attempted = Vec::new();
     for (_, index) in order {
         if cancel.is_some_and(|signal| signal.load(Ordering::Acquire)) {
-            let (restored, uncertain) = rollback(images, io, &attempted);
+            let (restored, uncertain) = rollback(images, &reals, io, &attempted);
             return Err(BatchAbort::Cancelled {
                 attempted: attempted.len(),
                 restored,
@@ -176,7 +186,7 @@ pub(crate) fn commit_staged_locked<I: BatchIo>(
                     io.matches(&images[*index], Some(&images[*index].replacement)),
                     Ok(true)
                 ) {
-                    let (restored, uncertain) = rollback(images, io, &attempted);
+                    let (restored, uncertain) = rollback(images, &reals, io, &attempted);
                     return Err(BatchAbort::WriteFailed {
                         index: *index,
                         reason: "post_image_unverified".to_string(),
@@ -186,7 +196,7 @@ pub(crate) fn commit_staged_locked<I: BatchIo>(
                 }
             }
             Err(reason) => {
-                let (restored, uncertain) = rollback(images, io, &attempted);
+                let (restored, uncertain) = rollback(images, &reals, io, &attempted);
                 return Err(BatchAbort::WriteFailed {
                     index: *index,
                     reason,
@@ -203,7 +213,7 @@ pub(crate) fn commit_staged_locked<I: BatchIo>(
             io.matches(&images[*index], Some(&images[*index].replacement)),
             Ok(true)
         ) {
-            let (restored, uncertain) = rollback(images, io, &attempted);
+            let (restored, uncertain) = rollback(images, &reals, io, &attempted);
             return Err(BatchAbort::WriteFailed {
                 index: *index,
                 reason: "batch_post_image_unverified".to_string(),
@@ -217,6 +227,7 @@ pub(crate) fn commit_staged_locked<I: BatchIo>(
 
 fn rollback<I: BatchIo>(
     images: &[StagedImage],
+    reals: &[Option<Vec<u8>>],
     io: &mut I,
     attempted: &[usize],
 ) -> (usize, Vec<usize>) {
@@ -231,14 +242,14 @@ fn rollback<I: BatchIo>(
             uncertain.push(*index);
             continue;
         }
-        let Some(original) = image.original.as_deref() else {
+        let Some(real) = reals[*index].as_deref() else {
             // A created file cannot be restored with a replacement write. Keep
             // the known postimage and report an explicit partial outcome.
             uncertain.push(*index);
             continue;
         };
-        let _ = io.write(image, original);
-        if matches!(io.matches(image, Some(original)), Ok(true)) {
+        let _ = io.write_real(image, real);
+        if matches!(io.matches(image, Some(real)), Ok(true)) {
             restored += 1;
         } else {
             uncertain.push(*index);
@@ -283,9 +294,24 @@ impl BatchIo for ProtocolBatchIo<'_> {
         )
         .map_err(|error| error.to_string())
     }
+
+    fn read_real(&mut self, image: &StagedImage) -> Result<Vec<u8>, String> {
+        std::fs::read(&image.absolute).map_err(|_| "batch_preimage_unreadable".to_string())
+    }
+
+    fn write_real(&mut self, image: &StagedImage, bytes: &[u8]) -> Result<(), String> {
+        super::atomic_write::atomic_write_real_bytes(
+            self.repo_root,
+            self.project_state_dir,
+            &image.absolute,
+            bytes,
+            None,
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+    }
 }
 
-#[cfg(feature = "embed")]
 pub(crate) fn refuse_unrestorable_masked_runs(images: &[StagedImage]) -> Result<(), String> {
     images.iter().try_for_each(|image| {
         super::atomic_write::restore_masked_runs(
@@ -376,6 +402,25 @@ impl BatchIo for EmbeddedBatchIo {
             bytes,
         )
         .map_err(|error| error.to_string())?;
+        self.write_bytes(image, bytes)
+    }
+
+    fn read_real(&mut self, image: &StagedImage) -> Result<Vec<u8>, String> {
+        crate::index_lifecycle::guidance::read_gate::read_regular_file(&image.absolute)
+            .map_err(|_| "batch_source_image_unavailable".to_string())
+    }
+
+    fn write_real(&mut self, image: &StagedImage, bytes: &[u8]) -> Result<(), String> {
+        self.write_bytes(image, bytes).map(|_| ())
+    }
+}
+
+impl EmbeddedBatchIo {
+    fn write_bytes(
+        &mut self,
+        image: &StagedImage,
+        bytes: &[u8],
+    ) -> Result<Option<super::tee::TeeSnapshot>, String> {
         let tee = self.tee.as_ref().map(|tee| {
             tee.snapshot(&image.absolute)
                 .unwrap_or_else(|err| super::tee::TeeSnapshot::Warning {
@@ -426,6 +471,18 @@ mod tests {
                 }
                 return Err("injected failure".to_string());
             }
+            self.files.insert(image.absolute.clone(), bytes.to_vec());
+            Ok(())
+        }
+
+        fn read_real(&mut self, image: &StagedImage) -> Result<Vec<u8>, String> {
+            self.files
+                .get(&image.absolute)
+                .cloned()
+                .ok_or_else(|| "absent".to_string())
+        }
+
+        fn write_real(&mut self, image: &StagedImage, bytes: &[u8]) -> Result<(), String> {
             self.files.insert(image.absolute.clone(), bytes.to_vec());
             Ok(())
         }
@@ -574,5 +631,56 @@ mod tests {
             std::fs::read_to_string(&absolute).unwrap(),
             format!("{key} = \"{value}\"\nx = 2\n")
         );
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn rollback_over_a_replaced_masked_value_writes_the_real_bytes_back() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let key = ["api", "_key"].concat();
+        let first_value = ["Qz7Xk", "R2vTm", "9WbN4", "pLs8H", "dJ3cY", "w6Ft"].concat();
+        let second_value = ["Hn4Pw", "T8sLq", "2VxZr", "6KmYc", "bG9Fd", "j3Ra"].concat();
+        let masked_line = |value: &str| format!("{key} = \"{}\"\n", "*".repeat(value.len()));
+        let first_real = format!("{key} = \"{first_value}\"\nx = 1\n");
+        let second_real = format!("{key} = \"{second_value}\"\ny = 1\n");
+        let first_path = root.path().join("a.py");
+        let second_path = root.path().join("b.py");
+        std::fs::write(&first_path, &first_real).expect("write first source");
+        std::fs::write(&second_path, &second_real).expect("write second source");
+        let first = StagedImage {
+            relative: PathBuf::from("a.py"),
+            absolute: first_path.clone(),
+            original: Some(format!("{}x = 1\n", masked_line(&first_value)).into_bytes()),
+            replacement: format!("{key} = os.environ[\"APP_KEY\"]\nx = 1\n").into_bytes(),
+            owner_only: false,
+        };
+        let second = StagedImage {
+            relative: PathBuf::from("b.py"),
+            absolute: second_path.clone(),
+            original: Some(format!("{}y = 1\n", masked_line(&second_value)).into_bytes()),
+            replacement: format!(
+                "{key} = \"abc{}\"\ny = 2\n",
+                "*".repeat(second_value.len() - 3)
+            )
+            .into_bytes(),
+            owner_only: false,
+        };
+        let mut io = ProtocolBatchIo {
+            repo_root: root.path(),
+            project_state_dir: None,
+        };
+        let error = commit_staged(&[first, second], &mut io, None)
+            .expect_err("the cut run in the second file fails the batch");
+        let on_disk = std::fs::read(&first_path).expect("read first source");
+        assert!(
+            !crate::knowledge::masking::holds_mask_run(&on_disk),
+            "rollback put a run of '*' on disk"
+        );
+        assert_eq!(on_disk, first_real.as_bytes());
+        assert!(
+            matches!(error, BatchAbort::WriteFailed { restored: 1, ref uncertain, .. } if uncertain.is_empty()),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&second_path).unwrap(), second_real);
     }
 }
