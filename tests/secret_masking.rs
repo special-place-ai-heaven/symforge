@@ -667,7 +667,7 @@ async fn moved_duplicated_or_partial_run_is_refused_with_exact_instruction() {
         .await;
         assert_no_window(&text, &value);
         assert!(text.contains(location), "{text}");
-        assert!(text.contains(&format!("from line 2")), "{text}");
+        assert!(text.contains("from line 2"), "{text}");
         assert!(text.contains(&ak), "{text}");
         assert!(text.contains("Keep that run whole"), "{text}");
         assert!(text.contains("Nothing was written"), "{text}");
