@@ -6049,6 +6049,7 @@ pub(crate) fn private_project_routed_tool(tool_name: &str) -> bool {
             | "status"
             | "context_inventory"
             | "symforge_retrieve"
+            | "secret_findings"
     )
 }
 
@@ -8169,6 +8170,11 @@ async fn execute_tool_call_decoded(
         }
         "inspect_match" => Ok(server
             .inspect_match(Parameters(decode_params::<InspectMatchInput>(params)?))
+            .await),
+        "secret_findings" => Ok(server
+            .secret_findings(Parameters(decode_params::<
+                crate::codemode::backend::SecretFindingsInput,
+            >(params)?))
             .await),
         "search_files" => Ok(server
             .search_files(Parameters(decode_params::<SearchFilesInput>(params)?))

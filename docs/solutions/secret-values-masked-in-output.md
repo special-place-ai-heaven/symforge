@@ -106,8 +106,9 @@ that matches neither is still rejected as a concurrent change.
   `likely` like the same URL in a YAML file. How the tiers and path classes are decided is
   in `secret-detector-code-false-positives.md`, "Confidence tiers and path
   classes".
-- `secret_findings(path_prefix=None, limit=None, min_tier=None)` in code mode
-  lists path, line, tier, rule id, key name and shape for every masked value,
+- `secret_findings(path_prefix=None, limit=None, min_tier=None)` in code mode,
+  and the `secret_findings` MCP tool,
+  list path, line, tier, rule id, key name and shape for every masked value,
   most likely real first, never the value. `min_tier` keeps rows at least that
   likely to be real. `id` is the `secret_remediate` finding id, or `None` when
   externalizing would not replace exactly the masked value: in a file secret by
@@ -152,8 +153,9 @@ a repository is free of secrets.
   length, the old value is written into the new line. Above 4 million line
   pairs in one changed block the comparison falls back to treating the block as
   replaced, so only paired and moved lines keep their values there.
-- On the full MCP surface there is no listing call; the headline carries the
-  first three findings and names the code mode call for the rest.
+- The listing is a `secret_findings` tool on the full MCP surface as well as a
+  code mode call; the compact and code surfaces reach it through
+  `code_execute`.
 - The embedded edit lane records the replay post-image digest of the masked view
   of the file it wrote, and a replay compares the masked view of the file on
   disk with it, never the real bytes.

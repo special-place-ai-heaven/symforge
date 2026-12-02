@@ -83,6 +83,93 @@ fn attach_bounded_impact_evidence(
     }
 }
 
+fn render_secret_findings(report: &serde_json::Value) -> String {
+    let count = |key: &str| report[key].as_u64().unwrap_or(0);
+    let mut lines = Vec::new();
+    if count("total") > 0 {
+        lines.push(format!(
+            "Hardcoded secret values: {} in {} file(s), most likely real first. The values are \
+             never shown; every other answer shows each one as '*' of the same length.",
+            count("total"),
+            count("files"),
+        ));
+    }
+    for row in report["findings"].as_array().into_iter().flatten() {
+        let text = |key: &str| row[key].as_str().unwrap_or_default();
+        let id = row["id"]
+            .as_str()
+            .map(|id| format!(" id={id}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "{:<8} {}:{} {} - {} [{} path]{id}",
+            text("tier"),
+            text("path"),
+            row["line"].as_u64().unwrap_or(0),
+            text("key"),
+            text("shape"),
+            text("path_class"),
+        ));
+    }
+    if count("omitted_rows") > 0 {
+        lines.push(format!(
+            "{} more row(s) not listed: raise limit (max 1000) or narrow path_prefix.",
+            count("omitted_rows")
+        ));
+    }
+    if count("below_min_tier") > 0 {
+        lines.push(format!(
+            "{} less likely finding(s) left out by min_tier.",
+            count("below_min_tier")
+        ));
+    }
+    lines.push(match report["dismissed"].as_u64() {
+        Some(dismissed) => format!("Dismissed as checked false alarms: {dismissed} (not listed)."),
+        None => "Dismissed as checked false alarms: unknown (the dismissal store \
+                 .symforge/secret-dismissals.json could not be read, so every finding is listed)."
+            .to_string(),
+    });
+    lines.push(format!(
+        "Next step: {}",
+        report["next_step"].as_str().unwrap_or_default()
+    ));
+    lines.join("\n")
+}
+
+fn masked_search_values_header(
+    live: &crate::live_index::LiveIndex,
+    result: &crate::live_index::search::TextSearchResult,
+) -> Option<String> {
+    use crate::live_index::search::TextDisplayLine;
+    crate::knowledge::masking::masked_values_header_for_lines(result.files.iter().filter_map(
+        |found| {
+            let file = live.get_file(&found.path)?;
+            if file.masks().is_empty() {
+                return None;
+            }
+            let lines = match &found.rendered_lines {
+                Some(rendered) => rendered
+                    .iter()
+                    .filter_map(|line| match line {
+                        TextDisplayLine::Line(line) => Some(line.line_number),
+                        TextDisplayLine::Separator => None,
+                    })
+                    .collect::<Vec<_>>(),
+                None => found.matches.iter().map(|hit| hit.line_number).collect(),
+            };
+            let lines = lines
+                .into_iter()
+                .map(|line| u32::try_from(line).unwrap_or(u32::MAX))
+                .collect();
+            Some((
+                found.path.as_str(),
+                file.content.as_slice(),
+                file.masks(),
+                lines,
+            ))
+        },
+    ))
+}
+
 fn statused_tool_result(
     text: String,
     outcome_class: OutcomeClass,
@@ -4146,6 +4233,12 @@ impl SymForgeServer {
                 execution.hidden_test_matches,
                 check,
             );
+            if let Ok(result) = &execution.result {
+                output = crate::knowledge::masking::with_masked_values_header(
+                    masked_search_values_header(&generation.live, result),
+                    output,
+                );
+            }
             if execution.auto_corrected_regex {
                 output.push_str(&format!(
                     "\n(auto-corrected double-escaped regex: `{}` → `{}`)",
@@ -5187,6 +5280,59 @@ impl SymForgeServer {
             .unwrap_or(u32::MAX),
         );
         result
+    }
+
+    #[tool(
+        name = "secret_findings",
+        description = "List hardcoded secrets (passwords, tokens, private keys) by path:line, key, shape and tier, most likely real first. Never the value; other answers show it as '*'.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub(crate) async fn secret_findings_tool(
+        &self,
+        params: Parameters<crate::codemode::backend::SecretFindingsInput>,
+    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        let started = Instant::now();
+        let (output, outcome) = read_with_outcome(self.secret_findings(params)).await;
+        let outcome_class = typed_class(outcome);
+        self.record_tool_completion("secret_findings", &output, started.elapsed(), outcome_class);
+        statused_tool_result(output, outcome_class)
+    }
+
+    pub(crate) async fn secret_findings(
+        &self,
+        params: Parameters<crate::codemode::backend::SecretFindingsInput>,
+    ) -> String {
+        if let Some(result) = self.proxy_tool_call("secret_findings", &params.0).await {
+            return result;
+        }
+        let published = self.index.data_plane().published_generation();
+        if let Some(message) = loading_guard_text(&published.live) {
+            return message;
+        }
+        let root = self.capture_repo_root();
+        match crate::codemode::backend::secret_findings_report(
+            &published.live,
+            root.as_deref(),
+            &params.0,
+        ) {
+            Ok(report) => {
+                record_read_outcome(if report["total"].as_u64().unwrap_or(0) == 0 {
+                    ReadOutcome::Empty
+                } else {
+                    ReadOutcome::Found
+                });
+                render_secret_findings(&report)
+            }
+            Err(message) => {
+                record_read_outcome(ReadOutcome::InvalidRequest);
+                format!("Error: {message}")
+            }
+        }
     }
 
     /// Serialize the current in-memory index to `.symforge/index.bin` immediately.

@@ -345,7 +345,7 @@ async fn code_surface_advertises_four_tools_under_4800_bytes_and_gates_legacy_to
         .collect();
     assert!(!full_names.contains("code_search"));
     assert!(!full_names.contains("code_execute"));
-    assert_eq!(full_names.len(), 40);
+    assert_eq!(full_names.len(), 41);
 }
 
 #[tokio::test]

@@ -834,3 +834,202 @@ async fn every_read_of_a_masked_value_names_it_ahead_of_the_rows() {
     .await;
     assert!(!text.contains("masked secret values"), "{text}");
 }
+
+fn pem(seed: u64) -> (String, String) {
+    let body = synthetic(seed, 64);
+    let text = format!(
+        "-----BEGIN {k}-----\n{body}\n{body}\n-----END {k}-----\n",
+        k = pk()
+    );
+    (text, body)
+}
+
+fn listing_fixture() -> (TempDir, Vec<String>) {
+    let root = TempDir::new().unwrap();
+    let token = provider_token(60);
+    let (config_pem, config_body) = pem(61);
+    let (fixture_pem, fixture_body) = pem(62);
+    let env_value = synthetic(63, 26);
+    let dismissed_value = synthetic(64, 28);
+    let sk = ["secret", "_key"].concat();
+    write(root.path(), "src/app.py", &format!("tk = \"{token}\"\n"));
+    write(root.path(), "config/tls.pem", &config_pem);
+    write(root.path(), "tests/fixtures/k.pem", &fixture_pem);
+    write(
+        root.path(),
+        ".env",
+        &format!("{}={env_value}\n", upper_pw()),
+    );
+    let dismissed_line = format!("{sk} = \"{dismissed_value}\"");
+    write(root.path(), "src/old.py", &format!("{dismissed_line}\n"));
+    let record = json!({"records": [{
+        "path": "src/old.py",
+        "line_digest": symforge::knowledge::secret_dismissals::line_content_digest(dismissed_line.as_bytes()),
+        "rule_id": "secret.context-assignment",
+    }]});
+    write(
+        root.path(),
+        ".symforge/secret-dismissals.json",
+        &record.to_string(),
+    );
+    (
+        root,
+        vec![token, config_body, fixture_body, env_value, dismissed_value],
+    )
+}
+
+#[tokio::test]
+async fn secret_findings_lists_sorted_by_tier_without_values() {
+    let (root, values) = listing_fixture();
+    let output = run(
+        root.path(),
+        "[secret_findings(), secret_findings(min_tier=\"likely\"), secret_findings(path_prefix=\"tests\")]",
+    );
+    let serialized = output.to_string();
+    for value in &values {
+        assert_no_window(&serialized, value);
+    }
+    let all = &output["value"][0];
+    let rows = all["findings"].as_array().unwrap();
+    let located: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|row| (row["tier"].as_str().unwrap(), row["path"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        located,
+        vec![
+            ("provider", "config/tls.pem"),
+            ("provider", "src/app.py"),
+            ("likely", ".env"),
+            ("low", "tests/fixtures/k.pem"),
+        ],
+        "{output}"
+    );
+    assert_eq!(rows[0]["key"], "(unnamed)", "{output}");
+    assert_eq!(rows[3]["path_class"], "fixture", "{output}");
+    assert_eq!(rows[2]["path_class"], "config", "{output}");
+    assert_eq!(all["dismissed"], 1, "{output}");
+    let next = all["next_step"].as_str().unwrap_or_default();
+    assert!(next.contains("environment variable"), "{output}");
+    assert!(next.contains("secret_remediate"), "{output}");
+    let likely = &output["value"][1];
+    assert_eq!(likely["total"], 3, "{output}");
+    assert_eq!(likely["below_min_tier"], 1, "{output}");
+    assert_eq!(output["value"][2]["total"], 1, "{output}");
+
+    let home = TempDir::new().unwrap();
+    let cli = hidden_command(env!("CARGO_BIN_EXE_symforge"))
+        .args([
+            "q",
+            "secret_findings",
+            r#"{"min_tier":"provider"}"#,
+            "--root",
+            root.path().to_str().unwrap(),
+        ])
+        .env("SYMFORGE_NO_DAEMON", "1")
+        .env("SYMFORGE_HOME", home.path())
+        .output()
+        .unwrap();
+    let cli: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(cli["status"], "ok", "{cli}");
+    assert_eq!(cli["value"]["total"], 2, "{cli}");
+    for value in &values {
+        assert_no_window(&cli.to_string(), value);
+    }
+
+    let server = server_for(root.path());
+    let text = mcp_text(&server, "secret_findings", json!({})).await;
+    for value in &values {
+        assert_no_window(&text, value);
+    }
+    let order: Vec<usize> = [
+        "config/tls.pem:",
+        "src/app.py:",
+        ".env:1",
+        "tests/fixtures/k.pem:",
+    ]
+    .iter()
+    .map(|needle| {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("{needle} missing: {text}"))
+    })
+    .collect();
+    assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{text}");
+    assert!(text.contains("(unnamed)"), "{text}");
+    assert!(
+        text.contains("Dismissed as checked false alarms: 1"),
+        "{text}"
+    );
+    assert!(text.contains("secret_remediate"), "{text}");
+    assert!(!text.contains("src/old.py"), "{text}");
+    let filtered = mcp_text(
+        &server,
+        "secret_findings",
+        json!({"min_tier": "provider", "path_prefix": "src"}),
+    )
+    .await;
+    assert!(filtered.contains("src/app.py:"), "{filtered}");
+    assert!(!filtered.contains("config/tls.pem"), "{filtered}");
+    let names: Vec<String> = SymForgeServer::tool_definitions()
+        .iter()
+        .map(|tool| tool.name.to_string())
+        .collect();
+    assert!(
+        names.iter().any(|name| name == "secret_findings"),
+        "{names:?}"
+    );
+}
+
+#[tokio::test]
+async fn headline_appears_only_for_provider_or_likely() {
+    let (root, values) = listing_fixture();
+    let server = server_for(root.path());
+    let text = server
+        .dispatch_tool_for_tests("health_compact", json!({}))
+        .await;
+    assert!(
+        text.starts_with("WARNING: hardcoded secret values"),
+        "{text}"
+    );
+    assert!(text.contains("the secret_findings tool"), "{text}");
+    for value in &values {
+        assert_no_window(&text, value);
+    }
+
+    let low = TempDir::new().unwrap();
+    let (fixture_pem, _) = pem(65);
+    write(low.path(), "tests/fixtures/k.pem", &fixture_pem);
+    write(low.path(), "src/clean.py", "def clean():\n    return 1\n");
+    let server = server_for(low.path());
+    for tool in ["health_compact", "health"] {
+        let text = server.dispatch_tool_for_tests(tool, json!({})).await;
+        assert!(!text.contains("WARNING: hardcoded"), "{tool}: {text}");
+    }
+    let status = mcp_text(&server, "status", json!({})).await;
+    assert!(!status.contains("WARNING: hardcoded"), "{status}");
+}
+
+#[tokio::test]
+async fn masked_results_lead_with_named_warning() {
+    let root = TempDir::new().unwrap();
+    let value = synthetic(66, 30);
+    let ak = ["api", "_key"].concat();
+    write(
+        root.path(),
+        "src/probe.py",
+        &format!("def probe():\n    {ak} = \"{value}\"\n    return {ak}\n"),
+    );
+    let server = server_for(root.path());
+    let text = server
+        .dispatch_tool_for_tests(
+            "search_text",
+            json!({"query": &value[8..16], "path_prefix": "src"}),
+        )
+        .await;
+    assert_no_window(&text, &value);
+    let named = text
+        .find(&format!("src/probe.py:2 {ak} ("))
+        .unwrap_or_else(|| panic!("search must name the masked value first: {text}"));
+    let row = text.find("  2:").unwrap_or(usize::MAX);
+    assert!(named < row, "{text}");
+}

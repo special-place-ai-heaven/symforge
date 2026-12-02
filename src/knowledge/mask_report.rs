@@ -4,8 +4,9 @@ use super::masking::{MaskSpan, classify_finding_path};
 
 const HEADLINE_EXAMPLES: usize = 3;
 const HEADER_ROWS: usize = 5;
-const FINDINGS_ROUTE: &str = "Full list: secret_findings() through code_execute, or `symforge code \
-                              run -c \"secret_findings()\"` in a shell.";
+const FINDINGS_ROUTE: &str = "Full list: the secret_findings tool, secret_findings() through \
+                              code_execute, or `symforge code run -c \"secret_findings()\"` in a \
+                              shell.";
 const CREDENTIAL_WORDS: &[&str] = &[
     "PASS",
     "PASSWORD",
@@ -213,9 +214,31 @@ pub fn masked_values_header(
     lines: Option<(u32, u32)>,
 ) -> Option<String> {
     let (first, last) = lines.unwrap_or((1, u32::MAX));
-    let shown: Vec<String> = overlapping(content, masks, first, last)
-        .map(|(mask, line)| describe(path, mask, line))
-        .collect();
+    header_listing(
+        overlapping(content, masks, first, last)
+            .map(|(mask, line)| describe(path, mask, line))
+            .collect(),
+    )
+}
+
+pub fn masked_values_header_for_lines<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a [u8], &'a [MaskSpan], Vec<u32>)>,
+) -> Option<String> {
+    let mut shown: Vec<String> = Vec::new();
+    for (path, content, masks, lines) in files {
+        for line in lines {
+            for (mask, line) in overlapping(content, masks, line, line) {
+                let row = describe(path, mask, line);
+                if !shown.contains(&row) {
+                    shown.push(row);
+                }
+            }
+        }
+    }
+    header_listing(shown)
+}
+
+fn header_listing(shown: Vec<String>) -> Option<String> {
     if shown.is_empty() {
         return None;
     }

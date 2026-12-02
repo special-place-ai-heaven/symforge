@@ -313,7 +313,7 @@ impl SymForgeServer {
     }
 }
 
-const WITHHELD_FILES_MEANING: &str = "files in this call's search scope that were not searched because they are withheld; they may or may not contain matches, and the number is not a count of files with more hits";
+const WITHHELD_FILES_MEANING: &str = "files in this call's search scope that were not searched because the index holds no text for them (too large, not text, or not yet re-read since a restore); they may or may not contain matches, and the number is not a count of files with more hits. Secret values never cause this: files holding them are searched and their values shown as '*' (secret_findings lists them)";
 
 fn render_execute_call_result(
     mut outcome: crate::codemode::ExecuteOutcome,

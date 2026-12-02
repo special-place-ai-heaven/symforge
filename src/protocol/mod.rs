@@ -1987,6 +1987,10 @@ impl SymForgeServer {
             "health" => call!(health, tools::HealthInput),
             "health_compact" => self.health_compact().await,
             "conventions" => self.conventions().await,
+            "secret_findings" => call!(
+                secret_findings,
+                crate::codemode::backend::SecretFindingsInput
+            ),
             other => format!("dispatch_tool_for_tests: unknown tool '{other}'"),
         }
     }
@@ -2074,6 +2078,10 @@ impl SymForgeServer {
                 call_statused!(symforge_edit_facade_tool, crate::stel::StelEditRequest)
             }
             "status" => call_statused!(status_stel_tool, crate::stel::StelStatusRequest),
+            "secret_findings" => call_statused!(
+                secret_findings_tool,
+                crate::codemode::backend::SecretFindingsInput
+            ),
             "secret_remediate" => {
                 call_statused!(
                     secret_remediate_tool,

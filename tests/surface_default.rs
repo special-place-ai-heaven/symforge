@@ -191,17 +191,18 @@ async fn full_default_allows_legacy_tool_call_at_dispatch() {
     }
 }
 
-/// FR-015 / M-003: the default full advertised surface is EXACTLY 40 tools.
+/// FR-015 / M-003: the default full advertised surface is EXACTLY 41 tools.
 ///
 /// `assert_full_surface` only floors the count at 30; this pins the exact
 /// contract number so adding or dropping a `#[tool]` without a matching
-/// surface/spec update fails here. The 40 is tied to its cause: the advertised
-/// full surface is the registered router (`tool_definitions`, 41 tools including
-/// the `symforge` compact facade) with exactly `symforge` filtered out. Combined
+/// surface/spec update fails here. The 41 is tied to its cause: the advertised
+/// full surface is the registered router (`tool_definitions`, 44 tools including
+/// the `symforge` compact facade and the code-mode pair) with exactly those three
+/// filtered out. Combined
 /// with `tests/conformance.rs` (registered set == `EXPECTED_TOOLS`, which tracks
 /// `SYMFORGE_TOOL_NAMES`), this pins advertised == allowlist minus `symforge`.
 #[tokio::test]
-async fn full_surface_advertises_exactly_40_tools() {
+async fn full_surface_advertises_exactly_41_tools() {
     let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
     let _surface = stel_surface_env::set_symforge_surface("full");
 
@@ -214,8 +215,8 @@ async fn full_surface_advertises_exactly_40_tools() {
     let advertised = advertised_names(SurfaceProfile::Full);
     assert_eq!(
         advertised.len(),
-        40,
-        "default full surface must advertise exactly 40 tools (FR-015); got {}: {:?}",
+        41,
+        "default full surface must advertise exactly 41 tools (FR-015); got {}: {:?}",
         advertised.len(),
         advertised
     );
@@ -380,7 +381,7 @@ async fn unset_or_blank_allow_list_changes_nothing() {
         let _surface = EnvVarGuard::set("SYMFORGE_SURFACE", "full");
         let names: BTreeSet<String> = advertised_now().into_iter().collect();
         assert_eq!(names, advertised_names(SurfaceProfile::Full));
-        assert_eq!(names.len(), 40);
+        assert_eq!(names.len(), 41);
         assert_eq!(
             connection_instructions().as_deref(),
             server_instructions(SurfaceProfile::Full)

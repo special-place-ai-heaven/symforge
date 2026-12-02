@@ -1202,6 +1202,7 @@ pub(crate) static TOOL_ARGUMENTS: &[(&str, &[&str])] = &[
             "whole_word",
         ],
     ),
+    ("secret_findings", &["limit", "min_tier", "path_prefix"]),
     (
         "secret_remediate",
         &[

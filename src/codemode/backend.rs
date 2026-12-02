@@ -1287,7 +1287,7 @@ fn execute_value_on_generation(
 
         CodeReadOp::SecretFindings => {
             let input: SecretFindingsInput = decode_op_args(op, kwargs)?;
-            secret_findings_value(&generation.live, &input, completeness)
+            secret_findings_value(&generation.live, repo_root, &input, completeness)
         }
 
         CodeReadOp::RepoMap => {
@@ -2029,38 +2029,43 @@ fn execute_value_on_generation(
 
 const SECRET_FINDINGS_DEFAULT_LIMIT: u32 = 100;
 const SECRET_FINDINGS_MAX_LIMIT: u32 = 1000;
+const SECRET_FINDINGS_UNNAMED: &str = "(unnamed)";
+const SECRET_FINDINGS_NEXT_STEP: &str = "Move each value out of the code into an environment variable or a secret store and read it from there; secret_remediate with a row's id previews that change for you (action \"externalize\"). A value checked and found harmless can be dismissed by the operator.";
+const SECRET_FINDINGS_NONE: &str = "No masked secret values in the indexed files in scope.";
 
-#[derive(Debug, Default, Deserialize)]
-struct SecretFindingsInput {
+#[derive(Debug, Default, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct SecretFindingsInput {
+    /// Relative file or folder.
     #[serde(default)]
-    path_prefix: Option<String>,
+    pub path_prefix: Option<String>,
+    /// Max rows (default 100, max 1000).
     #[serde(default)]
-    limit: Option<u32>,
+    pub limit: Option<u32>,
+    /// provider, likely or low (default).
     #[serde(default)]
-    min_tier: Option<String>,
+    pub min_tier: Option<String>,
 }
 
-fn secret_findings_value(
+pub fn secret_findings_report(
     live: &crate::live_index::LiveIndex,
+    repo_root: Option<&Path>,
     input: &SecretFindingsInput,
-    completeness: &mut CodeReadCompleteness,
-) -> Result<Value, CodeBackendError> {
-    use crate::knowledge::masking::{MaskTier, mask_tier};
+) -> Result<Value, String> {
+    use crate::knowledge::masking::{MaskTier, classify_finding_path, mask_tier};
     let floor = match input.min_tier.as_deref() {
         None => MaskTier::Low,
         Some(label) => MaskTier::from_label(label).ok_or_else(|| {
-            CodeBackendError::invalid_args(format!(
+            format!(
                 "secret_findings: min_tier must be one of {}",
                 MaskTier::ALL.map(MaskTier::label).join(", ")
-            ))
+            )
         })?,
     };
-    let rows: Vec<_> = live
+    let (rows, below): (Vec<_>, Vec<_>) = live
         .secret_findings(input.path_prefix.as_deref())
         .into_iter()
         .map(|(path, mask)| (path, mask, mask_tier(path, mask)))
-        .filter(|(_, _, tier)| *tier <= floor)
-        .collect();
+        .partition(|(_, _, tier)| *tier <= floor);
     let limit = input
         .limit
         .unwrap_or(SECRET_FINDINGS_DEFAULT_LIMIT)
@@ -2070,8 +2075,6 @@ fn secret_findings_value(
         .map(|(path, _, _)| *path)
         .collect::<std::collections::BTreeSet<_>>()
         .len();
-    let omitted = rows.len().saturating_sub(limit);
-    completeness.omitted_rows = omitted;
     let findings: Vec<Value> = rows
         .iter()
         .take(limit)
@@ -2080,19 +2083,36 @@ fn secret_findings_value(
                 "path": path,
                 "line": mask.line,
                 "tier": tier.label(),
+                "path_class": classify_finding_path(path).label(),
                 "id": mask.finding_id,
                 "rule_id": mask.rule_id,
-                "key": mask.key_name,
+                "key": mask.key_name.as_deref().unwrap_or(SECRET_FINDINGS_UNNAMED),
                 "shape": mask.shape,
             })
         })
         .collect();
+    let dismissed = repo_root.and_then(crate::knowledge::secret_dismissals::dismissal_count);
     Ok(json!({
         "total": rows.len(),
         "files": files,
         "findings": findings,
-        "omitted_rows": omitted,
+        "omitted_rows": rows.len().saturating_sub(limit),
+        "below_min_tier": below.len(),
+        "dismissed": dismissed,
+        "next_step": if rows.is_empty() { SECRET_FINDINGS_NONE } else { SECRET_FINDINGS_NEXT_STEP },
     }))
+}
+
+fn secret_findings_value(
+    live: &crate::live_index::LiveIndex,
+    repo_root: Option<&Path>,
+    input: &SecretFindingsInput,
+    completeness: &mut CodeReadCompleteness,
+) -> Result<Value, CodeBackendError> {
+    let report =
+        secret_findings_report(live, repo_root, input).map_err(CodeBackendError::invalid_args)?;
+    completeness.omitted_rows = report["omitted_rows"].as_u64().unwrap_or(0) as usize;
+    Ok(report)
 }
 
 fn protocol_tool_name(op: CodeReadOp) -> &'static str {

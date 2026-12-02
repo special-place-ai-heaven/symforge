@@ -64,6 +64,18 @@ impl PathClass {
     pub fn holds_real_values(self) -> bool {
         matches!(self, Self::Source | Self::Config)
     }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Config => "config",
+            Self::Test => "test",
+            Self::Fixture => "fixture",
+            Self::Example => "example",
+            Self::Docs => "docs",
+            Self::I18n => "i18n",
+        }
+    }
 }
 
 pub fn classify_finding_path(relative_path: &str) -> PathClass {

@@ -589,3 +589,90 @@ source on the next start, so nothing is lost
   Writes are still safe, because they read the file on disk.
 - An existing `.symforge/.gitignore` that does not ignore `index.bin` is not
   corrected; SymForge only creates the file when it is missing.
+
+## The secret listing, the headline and warnings on results (masking, step 4)
+
+Owner direction, 2026-12-01: hardcoded secrets must stand out to anyone
+reviewing a repository, and every message must say what was found and what to
+do next. Step 4 changes no detector rule and no tier; the secret policy version
+stays 13 and the snapshot format stays 14.
+
+### One listing on every surface
+
+- The MCP surface now has a read-only `secret_findings` tool beside the code
+  mode call `secret_findings()` and `symforge q secret_findings`. All three
+  read the same report (`secret_findings_report` in
+  `src/codemode/backend.rs`), built from the masks already attached to the
+  indexed files, so a listing costs no rescan.
+- Each row gives path, line, tier, path class (`source`, `config`, `test`,
+  `fixture`, `example`, `docs`, `i18n`), rule id, key name and shape. A value
+  with nothing name-shaped before it (a private key body, a value whose key
+  side is itself masked) shows the key `(unnamed)`. The `secret_remediate`
+  finding id is given where externalizing would replace exactly the masked
+  value. The value itself is never part of a row.
+- Rows are sorted most likely real first (tier, then path, then position).
+  `min_tier` keeps rows at least that likely; `below_min_tier` counts the rows
+  it left out, so a filtered listing never looks complete when it is not.
+- The report ends with `dismissed`, the number of records in
+  `.symforge/secret-dismissals.json` (checked false alarms, not listed), and
+  `next_step`: move each value to an environment variable or secret store, or
+  preview that change with `secret_remediate` and a row's id. When the
+  dismissal store cannot be read, `dismissed` is `None` and the MCP text says
+  so; it never reports 0 in that case. When nothing is masked in scope, the
+  next step says only that no masked values are in the indexed files in scope;
+  it does not claim the repository holds no secrets.
+- The MCP text form puts one row per line, for example
+  `provider src/app.py:1 tk - 40-char mixed alnum+symbol (secret.provider-token) [source path] id=wf_...`.
+- The full surface now advertises 41 tools. Its tool list measured 64,037
+  bytes with the new tool, so the byte budget pin in
+  `src/protocol/surface_probe.rs` moved from 63,500 to 64,100 bytes.
+
+### The headline names the tool
+
+The `WARNING:` headline on `status`, `health`, `health_compact` and the
+session-start repo map is unchanged in what it counts (`provider` and `likely`
+only; nothing for a repository whose masked values are all `low`). Its last
+sentence now names the MCP tool first: "Full list: the secret_findings tool,
+secret_findings() through code_execute, or `symforge code run -c
+"secret_findings()"` in a shell."
+
+### Search results lead with the values they show
+
+`search_text` on the MCP surface now starts with the same masked-values line
+that `get_file_content`, `get_symbol` and `get_symbol_context` already carry:
+each masked value on a line the result shows (hit or context line), as
+`path:line KEY (shape)`, up to five, then a count of the rest. The rows keep
+their line numbers and their per-line `[masked secret ...]` notes. Code mode
+search rows keep the per-line note in the preview.
+
+What the line observes: the masks of the indexed file at the lines the result
+renders. A file the index cannot return at render time adds nothing to the
+line; the rows themselves are still masked, because they come from the masked
+content.
+
+### Wording that no longer points at withholding
+
+- The code mode `withheld_files_meaning` now says those files were not
+  searched because the index holds no text for them (too large, not text, or
+  not yet re-read since a restore), and that secret values never cause it.
+- The code mode idioms replace "Direct read refusals" with a "Hardcoded
+  secrets" line that names `secret_findings()`.
+- The `secret_remediate` `finding_ids` description points at the `id` of
+  `secret_findings` rows instead of the old `_meta["symforge/withheld"]` key.
+
+### Not changed in step 4
+
+- `_meta["symforge/withheld"]` keeps its name and contract version. It is
+  still attached only when a read meets a file the detector could not scan (too
+  large or not text); a masked read carries its
+  warning in the text, not in `_meta`. A machine-readable per-value
+  `symforge/masked` entry is not built.
+- The code mode `withheld_files` count stays: it counts files a search could
+  not scan, which is still true and still useful.
+
+### Accepted costs (step 4)
+
+- Every session on the full surface pays for one more tool in its tool list.
+- The `dismissed` count is the number of records in the store, not the number
+  of findings each record still hides; a record for a line that has since
+  changed is still counted although its value is masked and listed again.

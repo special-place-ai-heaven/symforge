@@ -71,6 +71,7 @@ const EXPECTED_TOOLS: &[&str] = &[
     "symforge",
     "symforge_edit",
     "secret_remediate",
+    "secret_findings",
     "code_search",
     "code_execute",
 ];
@@ -647,6 +648,7 @@ fn all_tools_have_annotations() {
         "conventions",
         "edit_plan",
         "investigation_suggest",
+        "secret_findings",
         "context_inventory",
         "symforge_retrieve",
         "health_compact",
