@@ -75,6 +75,7 @@ pub enum SearchScope {
     #[default]
     Code,
     Text,
+    KnowledgeOnly,
     Binary,
 }
 
@@ -83,7 +84,7 @@ impl SearchScope {
         match self {
             Self::All => true,
             Self::Code => matches!(classification.class, FileClass::Code),
-            Self::Text => matches!(classification.class, FileClass::Text),
+            Self::Text | Self::KnowledgeOnly => matches!(classification.class, FileClass::Text),
             Self::Binary => matches!(classification.class, FileClass::Binary),
         }
     }
@@ -100,6 +101,7 @@ impl SearchScope {
             (Self::All, _) => true,
             (Self::Code, Some(targets)) => targets.includes_code(),
             (Self::Text, Some(targets)) => targets.includes_knowledge(),
+            (Self::KnowledgeOnly, Some(targets)) => matches!(targets, IndexTargets::Knowledge),
             (Self::Binary, _) => matches!(classification.class, FileClass::Binary),
             (_, None) => self.allows(classification),
         }

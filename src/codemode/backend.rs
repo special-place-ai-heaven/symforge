@@ -1346,6 +1346,19 @@ fn execute_value_on_generation(
                 )
                 .map_err(|e| CodeBackendError::invalid_args(format!("{e:?}")))
             };
+            let selected = [input.path_prefix.as_deref(), input.glob.as_deref()]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .filter(|named| !named.is_empty() && !named.starts_with('!'))
+                .collect::<Vec<_>>();
+            let selection_given = !selected.is_empty();
+            if selected
+                .iter()
+                .any(|named| crate::domain::FileClassification::for_code_path(named).is_test)
+            {
+                input.include_tests.get_or_insert(true);
+            }
             let mut exec = search_in(&input, crate::live_index::search::SearchScope::Code)?;
             let mut code_scope = None;
             if !exec.structural && no_rows(&exec) {
@@ -1369,7 +1382,17 @@ fn execute_value_on_generation(
                     input.include_tests = Some(true);
                     input.include_generated = Some(true);
                     input.include_vendor = Some(true);
-                    let wide = search_in(&input, crate::live_index::search::SearchScope::Code)?;
+                    let mut wide = search_in(&input, crate::live_index::search::SearchScope::Code)?;
+                    if no_rows(&wide) {
+                        let text = search_in(&input, crate::live_index::search::SearchScope::Text)?;
+                        if !no_rows(&text) {
+                            let unparsed =
+                                wide.result.as_ref().map_or(0, |found| found.unparsed_files);
+                            code_scope =
+                                Some((withheld_in(&wide.options, wide.structural)?, unparsed));
+                            wide = text;
+                        }
+                    }
                     if !no_rows(&wide) {
                         notes.push(SKIPPED_CLASSES_SERVED.to_owned());
                         exec = wide;
@@ -1381,11 +1404,20 @@ fn execute_value_on_generation(
             {
                 input.limit = Some(1);
                 input.max_per_file = Some(1);
-                if let Ok(text) = search_in(&input, crate::live_index::search::SearchScope::Text)
-                    && let Ok(found) = &text.result
+                if let Ok(text) = search_in(
+                    &input,
+                    crate::live_index::search::SearchScope::KnowledgeOnly,
+                ) && let Ok(found) = &text.result
                     && found.files.iter().any(|file| !file.matches.is_empty())
                 {
-                    notes.push(TEXT_FILES_ALSO_MATCH.to_owned());
+                    notes.push(
+                        if !selection_given {
+                            TEXT_FILES_ALSO_MATCH
+                        } else {
+                            TEXT_FILES_IN_SELECTION_ALSO_MATCH
+                        }
+                        .to_owned(),
+                    );
                 }
             }
             let res = exec.result.map_err(|e| match e {
@@ -2997,6 +3029,8 @@ fn within_integer_type<T: serde::de::DeserializeOwned>(
 
 const TEXT_FILES_ALSO_MATCH: &str =
     "Text files (docs, templates) also match; select them with path_prefix or glob.";
+
+const TEXT_FILES_IN_SELECTION_ALSO_MATCH: &str = "Text files (docs, templates) in this selection also match; a glob on their extension selects them.";
 
 const SKIPPED_CLASSES_SERVED: &str =
     "No rows outside tests, generated and vendored files; these rows come from them.";

@@ -2696,6 +2696,87 @@ fn a_code_search_with_rows_notes_text_files_that_also_match() {
 }
 
 #[test]
+fn a_text_file_under_tests_is_served_never_a_silent_empty() {
+    let (_dir, backend) = repo_backend(&[
+        ("src/lib.rs", "pub fn sample() {}\n"),
+        (
+            "tests/fixtures/t/path_absent.rs.in",
+            "use x;\n\nfn forbidden_path_marker() {}\n",
+        ),
+    ]);
+    let (value, notes) = served(
+        &backend,
+        r#"[[row["path"], row["line"]] for row in search_text(query="forbidden_path_marker")]"#,
+    );
+    assert_eq!(
+        value,
+        json!([["tests/fixtures/t/path_absent.rs.in", 3]]),
+        "{notes:?}"
+    );
+    assert_eq!(
+        notes,
+        vec![
+            "call 1 search_text: No rows outside tests, generated and vendored files; these rows come from them."
+                .to_owned()
+        ]
+    );
+    let (value, notes) = served(
+        &backend,
+        r#"[[row["path"] for row in search_text(query="forbidden_path_marker", path_prefix="tests/fixtures/t/")], [row["path"] for row in search_text(query="forbidden_path_marker", glob="tests/**/*.rs.in")]]"#,
+    );
+    assert_eq!(
+        value,
+        json!([
+            ["tests/fixtures/t/path_absent.rs.in"],
+            ["tests/fixtures/t/path_absent.rs.in"]
+        ]),
+        "{notes:?}"
+    );
+    assert_eq!(
+        notes,
+        vec![
+            "call 1 search_text (+1 more call): No code rows in scope; these rows come from text files (docs, templates)."
+                .to_owned()
+        ]
+    );
+}
+
+#[test]
+fn the_text_files_note_skips_rows_already_served_and_selections_already_made() {
+    let (_dir, backend) = repo_backend(&[
+        ("src/lib.rs", "pub fn sample() {}\n"),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nedition = \"2021\"\n",
+        ),
+        ("docs/a.rs", "pub const RULE: &str = \"hygiene rule\";\n"),
+        ("docs/b.md", "# hygiene rule\n"),
+    ]);
+    let (value, notes) = served(
+        &backend,
+        r#"[[row["path"] for row in search_text(query="edition = ", glob="Cargo.toml")], [row["path"] for row in search_text(query="edition = ", path_prefix="Cargo.toml")], [row["path"] for row in search_text(query="edition = ")]]"#,
+    );
+    assert_eq!(
+        value,
+        json!([["Cargo.toml"], ["Cargo.toml"], ["Cargo.toml"]]),
+        "{notes:?}"
+    );
+    assert!(notes.is_empty(), "{notes:?}");
+    let (value, notes) = served(
+        &backend,
+        r#"[row["path"] for row in search_text(query="hygiene rule", path_prefix="docs/")]"#,
+    );
+    assert_eq!(value, json!(["docs/a.rs"]));
+    assert_eq!(
+        notes,
+        vec![
+            "call 1 search_text: Text files (docs, templates) in this selection also match; a glob on their extension selects them."
+                .to_owned()
+        ]
+    );
+}
+
+#[test]
 fn identical_notices_of_repeated_calls_fold_into_one_with_a_count() {
     let canary = "synthetic-canary-".repeat(5);
     let refused = format!("password = \"{canary}\"\ntarget = 1\n");
