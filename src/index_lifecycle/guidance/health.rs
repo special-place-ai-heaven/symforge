@@ -2718,4 +2718,29 @@ mod state_dir_gitignore_tests {
         std::fs::write(tmp.path().join(".gitignore"), b"/.symforge/\n").unwrap();
         assert!(!secret_dismissals_line(Some(tmp.path())).contains("state_dir_gitignore"));
     }
+
+    #[test]
+    fn health_names_state_files_that_git_tracks_even_when_it_ignores_them() {
+        let tmp = repository_with_state_dir(b"*\n!.gitignore\n");
+        std::fs::write(tmp.path().join(".symforge/index.bin"), b"synthetic").unwrap();
+        let repository = git2::Repository::open(tmp.path()).unwrap();
+        let mut index = repository.index().unwrap();
+        index
+            .add_path(std::path::Path::new(".symforge/index.bin"))
+            .unwrap();
+        index.write().unwrap();
+        let line = secret_dismissals_line(Some(tmp.path()));
+        assert!(
+            line.contains(".symforge/index.bin is tracked by git"),
+            "{line}"
+        );
+        assert!(line.contains("git rm --cached"), "{line}");
+    }
+
+    #[test]
+    fn health_names_an_unignored_snapshot_quarantine() {
+        let tmp = repository_with_state_dir(b"*\n!.gitignore\n!quarantine/\n!quarantine/**\n");
+        let line = secret_dismissals_line(Some(tmp.path()));
+        assert!(line.contains(".symforge/quarantine/"), "{line}");
+    }
 }
