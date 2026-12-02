@@ -179,17 +179,22 @@ async fn scope_language_and_limit_narrow_the_rewrite() {
 async fn rewrite_glob_follows_the_search_glob_rule() {
     let repo = fixture_repo();
     let root = repo.path();
+    let top = "pub fn top() {\n    old_call(9);\n}\n";
+    std::fs::write(root.join("lib.rs"), top).expect("root lib.rs");
     let server = server_for(root);
 
     for rooted in ["/lib.rs", "\\lib.rs"] {
         let mut request = rewrite("old_call($A)", "new_call($A)");
         request["glob"] = json!(rooted);
-        let (text, error) = call(&server, json!({ "rewrite": request })).await;
+        let (text, error) = call(&server, json!({ "rewrite": request, "dry_run": true })).await;
+        assert!(!error, "{rooted}: {text}");
+        let lines = summary_lines(&text);
         assert!(
-            error && text.contains("no indexed source file"),
+            lines.len() == 1 && lines[0].contains("lib.rs") && !lines[0].contains("src/"),
             "{rooted}: {text}"
         );
         unchanged(root);
+        assert_eq!(read(root, "lib.rs"), top);
     }
 
     let mut any_depth = rewrite("old_call($A)", "new_call($A)");
@@ -199,6 +204,10 @@ async fn rewrite_glob_follows_the_search_glob_rule() {
     assert_eq!(
         read(root, "src/lib.rs"),
         "pub fn run() {\n    new_call(1);\n    new_call(2);\n}\n"
+    );
+    assert_eq!(
+        read(root, "lib.rs"),
+        "pub fn top() {\n    new_call(9);\n}\n"
     );
     assert_eq!(read(root, "web/app.ts"), FILES[1].1);
     assert_eq!(read(root, "py/tool.py"), FILES[2].1);
