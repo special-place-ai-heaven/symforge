@@ -412,7 +412,7 @@ fn compile_secret_rules() -> Result<Vec<SecretRule>, DetectorFailure> {
         (
             URI_CREDENTIALS_RULE_ID,
             &[b"://"],
-            r"://[^/\s:@]+:([^@\s/]{4,})@",
+            r"://[^/\s:@]*:([^@\s/]{4,})@",
             1,
             false,
         ),

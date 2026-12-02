@@ -602,12 +602,13 @@ fn generic_findings_ignored_in_test_fixture_example_docs_i18n_paths() {
         "src/__tests__/settings.js",
         "app/bench/memory/dataset.ts",
     ] {
-        for body in [&text, &bearer, &uri] {
+        for body in [&text, &bearer] {
             assert!(
                 compute_masks(None, path, body.as_bytes()).is_empty(),
                 "{path} lists a generic finding"
             );
         }
+        assert_eq!(tier(path, &uri), ["low"], "{path}");
     }
     let provider = format!("value = \"{}\"\n", github_token(40));
     let key = format!(
@@ -1361,4 +1362,49 @@ fn a_rename_to_another_credential_key_name_writes_the_value_back() {
         std::fs::read_to_string(&path).unwrap(),
         format!("{renamed} = \"{value}\"\nx = 1\n")
     );
+}
+
+#[test]
+fn a_test_name_prefix_outside_a_test_runner_does_not_hide_a_finding() {
+    let value = synthetic(85, 24);
+    let rust = format!("let {} = \"{value}\";\n", pw());
+    assert_eq!(tier("src/bin/test_install_upgrade.rs", &rust), ["likely"]);
+    let shell = format!("{}=\"{value}\"\n", ["DB_PASS", "WORD"].concat());
+    assert_eq!(tier("scripts/test_deploy.sh", &shell), ["likely"]);
+    let python = format!("{} = \"{value}\"\n", pw());
+    for path in [
+        "app/test_settings.py",
+        "pkg/server_test.go",
+        "app/models/user_spec.rb",
+        "web/app_test.ts",
+    ] {
+        assert!(tier(path, &python).is_empty(), "{path}");
+    }
+}
+
+#[test]
+fn uri_credentials_on_a_remote_host_are_masked_in_every_path_class() {
+    let password = synthetic(86, 20);
+    let uri = format!("url = \"postgres://admin:{password}@db.internal.corp/app\"\n");
+    for path in [
+        "tests/test_settings.py",
+        "tests/fixtures/conf.py",
+        "docs/setup.md",
+        "examples/client.py",
+    ] {
+        assert_eq!(tier(path, &uri), ["low"], "{path}");
+        assert_no_window(&masked(path, &uri), &password);
+    }
+    let local = format!("url = \"postgres://admin:{password}@localhost/app\"\n");
+    assert!(tier("tests/test_settings.py", &local).is_empty());
+}
+
+#[test]
+fn uri_credentials_with_an_empty_user_are_masked() {
+    let password = synthetic(87, 24);
+    let text = format!("REDIS_URL = \"redis://:{password}@cache.prod.internal:6379/0\"\n");
+    assert_eq!(tier("src/app.py", &text), ["likely"]);
+    assert_no_window(&masked("src/app.py", &text), &password);
+    let local = format!("REDIS_URL = \"redis://:{password}@localhost:6379/0\"\n");
+    assert!(tier("src/app.py", &local).is_empty());
 }
