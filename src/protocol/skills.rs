@@ -54,9 +54,9 @@ Use SymForge's zero-egress Python sandbox (`code_execute`) to chain multiple rea
 
 ## Workflow
 
-1. **Discover exact signatures first**: Call `code_search` (omit `query` for the full 1-line index, or pass a keyword like `\"impact\"` or `\"caller\"`) to confirm keyword-only parameter names and `TypedDict` return shapes.
+1. **Discover exact signatures first**: Call `code_search` (omit `query` for the full index, or pass a keyword like `\"impact\"` or `\"caller\"`) to confirm parameter names and `TypedDict` return shapes.
 2. **Compose multi-step reads in one `code_execute` script**:
-   - Every SymForge read function is a pre-bound global accepting **keyword arguments only** (`fn(k=v)`).
+   - Every SymForge read function is a pre-bound global. Prefer keyword arguments (`fn(k=v)`). Code mode binds positional arguments in signature order and reports ignored unknown arguments in `Note:` lines (or `_meta` notes).
    - End the script with a compact dict/list expression containing only the distilled facts you need.
 3. **Prefer structural summaries before raw source**:
    - File orientation: `file_context(path=...)`
@@ -66,6 +66,13 @@ Use SymForge's zero-egress Python sandbox (`code_execute`) to chain multiple rea
    - Blast radius & uncommitted diffs: `detect_impact(...)`, `what_changed()`, `diff_symbols()`
 
 Read `references/patterns.md` for ready-to-run `code_execute` scripts.
+
+## Limits and result notices
+
+- `timeout_ms` sets the interpreter feed budget (10,000 ms by default, up to 30,000). A script can make 64 host calls. Split wider work across scripts.
+- Keep the final value below 32,000 characters. Larger responses are cut with notes. When using JSON output on local stdio, `spill_path` can point to the full result.
+- For `search_text`, use `max_per_file` to set the rows per file (default 5), and `limit` for total rows (default 50 outside count mode). Narrow the query or raise the caps when you need more rows.
+- Read the host-call completeness notices after the value or in `_meta[\"symforge/code_execute\"].notices`. They report omitted or shortened rows, files that were withheld, and other limits on search coverage. An empty result with a coverage notice is evidence only for the part of the scope searched.
 ",
         references: &[(
             "patterns.md",
@@ -113,8 +120,9 @@ Mutate symbols structurally rather than rewriting whole files so spans, AST synt
 
 1. **Map callers and blast radius in one `code_execute` turn**:
    - Inspect target definition (`get_symbol`), all callers (`symbol_context(name=..., path=...)` / `find_references(name=...)`), and file-level dependents (`find_dependents` / `detect_impact`).
-2. **Preview or apply structural edits via `symforge_edit`**:
+2. **Preview and apply structural edits via `symforge_edit`**:
    - Operations: `replace`, `insert_before`, `insert_after`, `edit_within`.
+   - Preview with `apply=false` (the default), inspect the diff, then submit `apply=true` to commit. For `replace`, pass the exact original symbol source as `if_match` to guard the write against concurrent changes. Re-read and preview again if it no longer matches.
    - `symforge_edit` validates tree-sitter syntax and byte spans automatically; when changing a function's return shape or signature, update every caller and test assertion uncovered in step 1 in the same pass.
 3. **Verify symbol-level diff**:
    - Run `diff_symbols()` inside `code_execute` to confirm no unintended public API removals occurred before running targeted tests.
@@ -387,6 +395,45 @@ fn markdown_resource(uri: &str, name: &str, size: u64) -> Resource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ledger_mcp_2_served_skills_explain_runtime_limits_and_edit_preconditions() {
+        let catalog = embedded_catalog();
+        let code = catalog
+            .skills
+            .iter()
+            .find(|entry| entry.skill.frontmatter.name.ends_with("code-mode"))
+            .unwrap();
+        let body = catalog.files[&code.skill.uri].body;
+        for expected in [
+            "timeout_ms",
+            "30,000",
+            "64 host calls",
+            "32,000 characters",
+            "max_per_file",
+            "completeness",
+            "Note:",
+            "positional",
+            "unknown arguments",
+        ] {
+            assert!(
+                body.contains(expected),
+                "code-mode skill missing {expected}"
+            );
+        }
+        let refactor = catalog
+            .skills
+            .iter()
+            .find(|entry| entry.skill.frontmatter.name.ends_with("safe-refactor"))
+            .unwrap();
+        let body = catalog.files[&refactor.skill.uri].body;
+        for expected in ["apply=false", "apply=true", "if_match"] {
+            assert!(
+                body.contains(expected),
+                "safe-refactor skill missing {expected}"
+            );
+        }
+    }
 
     #[test]
     fn embedded_skills_validate_match_manifests_and_use_exact_code_mode_signatures() {

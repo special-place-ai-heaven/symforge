@@ -3710,7 +3710,7 @@ const CODE_GUIDANCE_BODY: &str = r##"## SymForge MCP — code mode
 SymForge runs in code mode: every read operation is a function inside `code_execute`.
 
 - `code_search` — exact signatures; omit `query` to list all operations.
-- `code_execute` — a Python script; every read operation is a pre-bound global called with keyword arguments only; end with the value to return.
+- `code_execute` — a Python script with pre-bound read functions. Prefer keyword arguments and end with the value to return. Positional arguments bind in signature order. Look for `Note:` lines for bound positional or ignored unknown arguments.
 - `symforge_edit` — structural edits (`op=replace|insert_before|insert_after|edit_within`).
 - `status` — index health.
 
@@ -3732,6 +3732,10 @@ refs = find_references(name="parse_config")
 | Resuming work | `what_changed` |
 | Docs / knowledge | `search_knowledge` |
 
+`timeout_ms` defaults to 10,000 ms and caps at 30,000. Split scripts at 64 host calls. Results above 32,000 characters are cut with notes. Local stdio JSON can also provide `spill_path`. Set `search_text` `max_per_file` (default 5) and `limit` to control search rows. Check host-call completeness after the result or in `_meta["symforge/code_execute"].notices` for omitted rows and gaps in coverage.
+
+Preview edits with `apply=false` (the default), then commit the reviewed edit with `apply=true`. On `replace`, use the exact original symbol source as `if_match` to guard against concurrent edits.
+
 Raw reads (`file_content`/Read) remain correct for docs/configs where literal wording matters, unindexed files, and SymForge errors — say so when falling back."##;
 
 /// Body of the managed guidance block for the full MCP surface. Standalone by
@@ -3745,7 +3749,7 @@ Direct tools:
 |---|---|
 | Repo overview | `get_repo_map` (low detail first on large repos) |
 | Before reading a file | `get_file_context` — outline/imports/consumers; full read only when exact text is needed |
-| Before grepping | `search_text` (`group_by='symbol'`, `follow_refs=true`) |
+| Before grepping | `search_text` (use match rows to locate source, or `group_by="count"` for per-file totals) |
 | Find a function/class/type | `search_symbols`; exact source via `get_symbol` |
 | Callers / callees / usage | `find_references`; deep dive via `get_symbol_context` |
 | Before writing new code | `conventions` — match the project's patterns |
@@ -6163,6 +6167,30 @@ url = 'http://127.0.0.1:9/mcp'
 
         let compact = guidance_block(InitSurface::Compact);
         assert!(compact.contains("`symforge`") && !compact.contains("code_execute"));
+    }
+
+    #[test]
+    fn ledger_mcp_2_init_guidance_explains_code_mode_result_and_edit_contract() {
+        let guidance = guidance_block(InitSurface::Code);
+        for expected in [
+            "timeout_ms",
+            "30,000",
+            "64 host calls",
+            "32,000 characters",
+            "max_per_file",
+            "completeness",
+            "Note:",
+            "positional",
+            "unknown arguments",
+            "apply=false",
+            "apply=true",
+            "if_match",
+        ] {
+            assert!(
+                guidance.contains(expected),
+                "init guidance missing {expected}"
+            );
+        }
     }
 
     #[test]
