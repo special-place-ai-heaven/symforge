@@ -97,3 +97,22 @@ The runner errors report the test failures above. The aggregate gate reports the
 | windows-native (3/3) | Run Rust tests (process-per-test) | Job log line 3133 | Process completed with exit code 1. |
 | ci-result | Require every job to pass or be skipped | Job log line 128 | Jobs that did not pass were `test-build` and `windows-native`. |
 | ci-result | Require every job to pass or be skipped | Job log line 129 | Process completed with exit code 1. |
+
+## Code Mode batch verification (as_of 2026-12-03)
+
+The run at `eacce728` finished with two distinct failing tests across four test and job pairs. Three test jobs failed, `ci-result` reported the aggregate failure, 13 jobs passed, and the two scheduled or opt-in jobs skipped. The failures below were read from the per-job Actions logs. [CI run](https://github.com/special-place-ai-heaven/symforge/actions/runs/47087483439)
+
+### Structured output on the retired granular listing
+
+Both assertions expected `health` in the Full `tools/list` after IX-16 replaced that listing with Code Mode. Both failures reproduced locally. The revised tests check advertised `status` output schemas by protocol revision and retain version-aware structured response checks for direct `status` and `health` calls. Both named tests passed on Windows after the fix. All ten source-pin checks passed with and without blessing.
+
+| Jobs | Test | Location at `eacce728` | Observed failure |
+| --- | --- | --- | --- |
+| test and windows-native (2/3) | `structured_output_is_served_only_to_revisions_that_define_it` | `src/protocol/deferred_stdio.rs:1415` | The schema map lacked an advertised `health` entry. |
+| test and windows-native (1/3) | `multi_repo_server_view_returns_structured_content_where_schema_listed` | `src/server/serve.rs:1501` | Full tool discovery omitted `health` at protocol revision `2026-07-28`. |
+
+The Linux nextest step exited 100 and both Windows shard steps exited 1. The aggregate gate exited 1 after reporting `test-build` and `windows-native` as failed job groups. [Linux test](https://github.com/special-place-ai-heaven/symforge/actions/runs/47087483439/job/144187466597), [Windows shard 2](https://github.com/special-place-ai-heaven/symforge/actions/runs/47087483439/job/144187466730), [Windows shard 1](https://github.com/special-place-ai-heaven/symforge/actions/runs/47087483439/job/144187466838), [Aggregate gate](https://github.com/special-place-ai-heaven/symforge/actions/runs/47087483439/job/144197850159)
+
+### Reservation process retry on Windows
+
+The first attempt of `real_process_race_and_crashed_claim_fail_closed` on Windows shard 1 failed at `src/idempotency.rs:1514` because a reservation child exited unsuccessfully. The child diagnostic streams were suppressed. Nextest passed the second attempt, and eight isolated local runs passed. The child failure remains unexplained. [Windows shard 1](https://github.com/special-place-ai-heaven/symforge/actions/runs/47087483439/job/144187466838)
