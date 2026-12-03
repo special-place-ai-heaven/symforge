@@ -2272,6 +2272,7 @@ fn run_hook_pre_tool_prints_nothing_and_writes_nothing() {
         tmp.path(),
         &["pre-tool"],
         &payload,
+        home.path(),
         &[("SYMFORGE_HOME", home.path().to_string_lossy().as_ref())],
     );
 
@@ -2927,7 +2928,7 @@ fn run_hook_subcommand_in_tempdir(
         .rev()
         .find_map(|(key, value)| (*key == "SYMFORGE_HOME").then_some(Path::new(*value)))
         .expect("hook subprocess tests must inject an isolated SYMFORGE_HOME");
-    let (stdout, stderr) = spawn_hook(cwd, subcommand, payload, extra_env);
+    let (stdout, stderr) = spawn_hook(cwd, subcommand, payload, control_root, extra_env);
 
     let log_path = control_root.join(ADOPTION_LOG_FILE);
     assert!(
@@ -2946,6 +2947,7 @@ fn spawn_hook(
     cwd: &Path,
     subcommand: &[&str],
     payload: &str,
+    control_root: &Path,
     extra_env: &[(&str, &str)],
 ) -> (String, String) {
     let bin = env!("CARGO_BIN_EXE_symforge");

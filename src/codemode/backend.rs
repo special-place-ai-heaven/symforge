@@ -4740,6 +4740,7 @@ mod secret_findings_report_tests {
 #[cfg(test)]
 mod integer_cap_tests {
     use super::*;
+    use crate::domain::{FileDisposition, MetadataOnlyReason};
 
     #[derive(serde::Deserialize)]
     struct Byte {
