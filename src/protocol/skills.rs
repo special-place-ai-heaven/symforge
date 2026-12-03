@@ -30,10 +30,16 @@ pub const SKILL_CACHE_TTL_MS: u64 = 3_600_000;
 
 const MARKDOWN_MIME_TYPE: &str = "text/markdown";
 
+#[derive(Debug)]
+enum SkillTool {
+    Direct(&'static str),
+    Nested(&'static str),
+}
+
 pub(crate) struct SkillSpec {
     pub(crate) name: &'static str,
     description: &'static str,
-    required_tools: &'static [&'static str],
+    required_tools: &'static [SkillTool],
     workflow: &'static str,
     pub(crate) skill_md: &'static str,
     pub(crate) references: &'static [(&'static str, &'static str)],
@@ -43,7 +49,7 @@ pub(crate) const EMBEDDED_SPECS: &[SkillSpec] = &[
     SkillSpec {
         name: "code-mode",
         description: "Chain multi-step symbol discovery, caller tracing, and impact analysis in one turn with SymForge code_execute.",
-        required_tools: &["code_search", "code_execute"],
+        required_tools: &[SkillTool::Direct("code_search"), SkillTool::Direct("code_execute")],
         workflow: "Discover signatures, then chain reads in `code_execute` and check its notices.",
         skill_md: "\
 ---
@@ -112,7 +118,7 @@ sym_diff = diff_symbols()
     SkillSpec {
         name: "safe-refactor",
         description: "Execute symbol-level structural edits safely using SymForge caller discovery, symforge_edit preview/apply, and symbol-diff verification.",
-        required_tools: &["code_execute", "symforge_edit"],
+        required_tools: &[SkillTool::Direct("code_execute"), SkillTool::Direct("symforge_edit")],
         workflow: "Trace callers, preview and apply with `symforge_edit`, then verify with `diff_symbols`.",
         skill_md: "\
 ---
@@ -155,7 +161,7 @@ Read `references/checklist.md` before cross-file signature or visibility changes
     SkillSpec {
         name: "triage-debug",
         description: "Isolate regressions and runtime bugs systematically using SymForge git-aware symbol diffs, caller chains, and repository knowledge.",
-        required_tools: &["code_execute"],
+        required_tools: &[SkillTool::Direct("code_execute")],
         workflow: "Check `what_changed`, `diff_symbols` and repository knowledge, then trace the failing call path.",
         skill_md: "\
 ---
@@ -183,7 +189,11 @@ Pinpoint root causes without reading unrelated files into context.
     SkillSpec {
         name: "security-review",
         description: "Review indexed files for hardcoded-secret findings using metadata-only results and explicit coverage checks.",
-        required_tools: &["code_search", "code_execute"],
+        required_tools: &[
+            SkillTool::Direct("code_search"),
+            SkillTool::Direct("code_execute"),
+            SkillTool::Nested("secret_findings"),
+        ],
         workflow: "List masked-secret finding metadata, check coverage, preview remediation separately, then rerun the review.",
         skill_md: r#"---
 name: security-review
@@ -226,19 +236,19 @@ report = secret_findings(path_prefix="src", limit=100, min_tier="likely")
 #[derive(Debug)]
 struct CompiledSkill {
     skill: Skill,
-    required_tools: &'static [&'static str],
+    required_tools: &'static [SkillTool],
 }
 
 #[derive(Debug)]
 struct CompiledFile {
     body: &'static str,
-    required_tools: &'static [&'static str],
+    required_tools: &'static [SkillTool],
 }
 
 #[derive(Debug)]
 struct CompiledDirectory {
     items: Vec<Resource>,
-    required_tools: &'static [&'static str],
+    required_tools: &'static [SkillTool],
 }
 
 /// Immutable in-memory catalog of SymForge's embedded SEP-2640 skills.
@@ -265,10 +275,11 @@ pub fn tool_callable_on_current_surface(tool_name: &str) -> bool {
         )
 }
 
-fn tools_allowed(required_tools: &[&str]) -> bool {
-    required_tools
-        .iter()
-        .all(|tool| tool_callable_on_current_surface(tool))
+fn tools_allowed(required_tools: &[SkillTool]) -> bool {
+    required_tools.iter().all(|tool| match tool {
+        SkillTool::Direct(name) => tool_callable_on_current_surface(name),
+        SkillTool::Nested(name) => surface_probe::allow_list_refusal(name, None).is_none(),
+    })
 }
 
 pub(crate) fn code_workflow_summary() -> String {
@@ -609,6 +620,31 @@ mod tests {
             );
         }
         assert!(code_workflow_summary().contains("# security-review:"));
+    }
+
+    #[tokio::test]
+    async fn security_review_skill_requires_nested_secret_findings_when_tools_are_restricted() {
+        let _surface = surface_probe::SurfaceEnvVarGuard::set("SYMFORGE_SURFACE", Some("code"));
+        let catalog = embedded_catalog();
+        let uri = "skill://security-review/SKILL.md";
+        for (tools, visible) in [
+            (None, true),
+            (Some("code_search,code_execute"), false),
+            (Some("code_search,code_execute,secret_findings"), true),
+        ] {
+            let allow_list = tools.map(surface_probe::ToolAllowList::parse);
+            surface_probe::with_connection_tools(allow_list, async {
+                let skills = catalog.list_skills(None).unwrap();
+                assert_eq!(skills.skills.iter().any(|skill| skill.uri == uri), visible);
+                assert_eq!(catalog.get_skill(uri).is_ok(), visible);
+                assert_eq!(catalog.read_resource(uri).unwrap().is_ok(), visible);
+                assert_eq!(
+                    code_workflow_summary().contains("# security-review:"),
+                    visible
+                );
+            })
+            .await;
+        }
     }
 
     #[test]
