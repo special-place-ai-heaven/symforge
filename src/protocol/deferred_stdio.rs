@@ -1298,6 +1298,26 @@ mod tests {
         params
     }
 
+    #[tokio::test]
+    async fn ledger_mcp_6_unknown_skill_file_is_invalid_params_on_every_revision() {
+        for revision in REVISIONS {
+            let (front, _startup) = DeferredStdioServer::new(Path::new("/work/repo"));
+            let mut client = connect(front);
+            open_at(&mut client, revision).await;
+            let reply = client
+                .request(
+                    2,
+                    "resources/read",
+                    with_meta(
+                        json!({"uri": "skill://code-mode/references/absent.md"}),
+                        revision,
+                    ),
+                )
+                .await;
+            assert_eq!(reply["error"]["code"], -32602, "{revision}: {reply}");
+        }
+    }
+
     /// No revision is offered a capability this server cannot honour: no
     /// logging, no resource subscriptions, no list-changed notifications, and
     /// only the SEP-2640 skills extension on `full`.

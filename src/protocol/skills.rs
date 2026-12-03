@@ -358,12 +358,7 @@ impl EmbeddedSkillCatalog {
                         .with_ttl_ms(SKILL_CACHE_TTL_MS)
                         .with_cache_scope(CacheScope::Public)
                 })
-                .ok_or_else(|| {
-                    McpError::resource_not_found(
-                        format!("unknown skill resource: {uri}"),
-                        Some(serde_json::json!({ "uri": uri })),
-                    )
-                }),
+                .ok_or_else(|| McpError::invalid_params("unknown skill resource", None)),
         )
     }
 
@@ -491,6 +486,15 @@ mod tests {
                 assert_eq!(text(legacy_bytes), text(canonical_bytes));
             }
         }
+    }
+
+    #[test]
+    fn ledger_mcp_6_unknown_skill_resource_returns_invalid_params() {
+        let error = embedded_catalog()
+            .read_resource("skill://code-mode/references/absent.md")
+            .expect("skill URI handled by catalog")
+            .expect_err("unknown file is rejected");
+        assert_eq!(error.code.0, -32602);
     }
 
     #[test]
