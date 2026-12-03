@@ -255,7 +255,6 @@ async fn run_against_daemon(
     request: ExecuteRequest,
     project: Option<String>,
     tool_project: Option<String>,
-    capabilities: Option<RequestToolCapabilities>,
     context: Option<RequestContext<RoleServer>>,
     operator_tools: Option<std::collections::BTreeSet<String>>,
 ) -> Result<
@@ -267,6 +266,9 @@ async fn run_against_daemon(
     rmcp::ErrorData,
 > {
     let handle = tokio::runtime::Handle::current();
+    let capabilities = context
+        .as_ref()
+        .and_then(|context| context.extensions.get::<RequestToolCapabilities>().copied());
     let (tool_backend, receiver, mutation_started) = code_tool_bridge(
         tool_project,
         project.clone(),
@@ -576,9 +578,6 @@ impl SymForgeServer {
 
             let first_session = daemon_lock.read().await.clone();
             let context = current_request_context();
-            let capabilities = context
-                .as_ref()
-                .and_then(|context| context.extensions.get::<RequestToolCapabilities>().copied());
             let operator_tools = current_operator_tools();
             let (first_outcome, first_evidence, first_mutation_started) = run_against_daemon(
                 self,
@@ -586,7 +585,6 @@ impl SymForgeServer {
                 exec_req.clone(),
                 pinned_project_id.clone(),
                 selector.clone(),
-                capabilities,
                 context.clone(),
                 operator_tools.clone(),
             )
@@ -666,7 +664,6 @@ impl SymForgeServer {
                             exec_req.clone(),
                             pinned_project_id,
                             selector.clone(),
-                            capabilities,
                             context,
                             operator_tools,
                         )
