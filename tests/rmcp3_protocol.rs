@@ -1396,6 +1396,27 @@ async fn sep2640_skills_over_http() {
             .is_some_and(|t| t.contains("# SymForge Code Mode Playbook"))
     );
 
+    let legacy_uri = "skill://symforge-code-mode/SKILL.md";
+    let (_, legacy_get) = client
+        .call_raw(
+            "skills/get",
+            with_modern_meta(json!({"uri": legacy_uri})),
+            &modern_headers("skills/get"),
+        )
+        .await;
+    assert_eq!(legacy_get["error"]["code"], -32602, "{legacy_get}");
+
+    let mut legacy_headers = modern_headers("resources/read");
+    legacy_headers.push(("Mcp-Name", legacy_uri));
+    let alias = client
+        .call(
+            "resources/read",
+            with_modern_meta(json!({"uri": legacy_uri})),
+            &legacy_headers,
+        )
+        .await;
+    assert_eq!(alias["contents"][0]["text"], read_md["contents"][0]["text"]);
+
     server.shutdown().await;
 }
 

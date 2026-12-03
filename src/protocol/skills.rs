@@ -362,16 +362,17 @@ impl EmbeddedSkillCatalog {
 
     /// Answer `skills/get`; returns `-32602` (`invalid_params`) when unknown or gated off.
     pub fn get_skill(&self, uri: &str) -> Result<GetSkillResult, McpError> {
-        let canonical_uri = canonical_uri(uri);
         self.skills
             .iter()
-            .find(|entry| entry.skill.uri == canonical_uri && tools_allowed(entry.required_tools))
+            .find(|entry| entry.skill.uri == uri && tools_allowed(entry.required_tools))
             .map(|entry| {
                 GetSkillResult::new(entry.skill.clone())
                     .with_ttl_ms(SKILL_CACHE_TTL_MS)
                     .with_cache_scope(CacheScope::Public)
             })
-            .ok_or_else(|| McpError::invalid_params(format!("unknown skill {uri}"), None))
+            .ok_or_else(|| {
+                McpError::invalid_params("unknown skill URI; use a URI from skills/list", None)
+            })
     }
 
     /// Answer `resources/read` for any `skill://` URI, or `None` for non-skill URIs.
@@ -472,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn ledger_mcp_5_skill_names_are_short_and_legacy_uris_resolve() {
+    fn ledger_mcp_5_skill_names_are_short_and_legacy_resources_resolve() {
         let catalog = embedded_catalog();
         let names: Vec<_> = catalog
             .skills
@@ -488,8 +489,11 @@ mod tests {
             let canonical = format!("skill://{name}");
             let legacy = format!("skill://symforge-{name}");
             let canonical_skill = catalog.get_skill(&format!("{canonical}/SKILL.md")).unwrap();
-            let legacy_skill = catalog.get_skill(&format!("{legacy}/SKILL.md")).unwrap();
-            assert_eq!(legacy_skill.skill.uri, canonical_skill.skill.uri);
+            assert_eq!(canonical_skill.skill.frontmatter.name, name);
+            let legacy_error = catalog
+                .get_skill(&format!("{legacy}/SKILL.md"))
+                .unwrap_err();
+            assert_eq!(legacy_error.code.0, -32602);
             let legacy_directory = catalog
                 .read_resource_directory(&ReadResourceDirectoryRequestParams::new(&legacy))
                 .unwrap();
