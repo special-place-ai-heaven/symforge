@@ -23,14 +23,30 @@ struct KnownValue {
     whole_word: bool,
 }
 
-pub(crate) struct KnownValues {
+struct KnownMatcher {
     values: Vec<KnownValue>,
     matcher: AhoCorasick,
 }
 
+pub(crate) struct KnownValues {
+    raw: KnownMatcher,
+    decoded: Option<KnownMatcher>,
+}
+
 impl KnownValues {
+    fn build([raw, decoded]: [Vec<KnownValue>; 2]) -> Option<Self> {
+        Some(Self {
+            raw: KnownMatcher::build(raw)?,
+            decoded: KnownMatcher::build(decoded),
+        })
+    }
+
     pub(crate) fn is_match(&self, bytes: &[u8]) -> bool {
-        self.matcher.is_match(bytes)
+        self.raw.matcher.is_match(bytes)
+            || self
+                .decoded
+                .as_ref()
+                .is_some_and(|group| group.matcher.is_match(bytes))
     }
 }
 
@@ -64,30 +80,70 @@ fn shareable(bytes: &[u8], mask: &MaskSpan) -> Option<(Range<usize>, bool)> {
         .then_some((range, true))
 }
 
-fn known_value(path: &str, bytes: &[u8], mask: &MaskSpan) -> Option<KnownValue> {
-    let (range, whole_word) = shareable(bytes, mask)?;
-    let shape = if mask.shape.starts_with(SAME_VALUE_PREFIX) {
+fn decoded_json_value(path: &str, bytes: &[u8], mask: &MaskSpan) -> Option<String> {
+    let encoded = bytes.get(mask.start..mask.end)?;
+    if !encoded.contains(&b'\\') {
+        return None;
+    }
+    let extension = Path::new(path).extension()?.to_str()?;
+    if !["json", "jsonc", "json5", "jsonl", "ndjson"]
+        .iter()
+        .any(|json| extension.eq_ignore_ascii_case(json))
+    {
+        return None;
+    }
+
+    if let Ok(decoded) = serde_json::from_slice::<String>(encoded) {
+        return Some(decoded);
+    }
+
+    let mut quoted = Vec::with_capacity(encoded.len() + 2);
+    quoted.push(b'"');
+    quoted.extend_from_slice(encoded);
+    quoted.push(b'"');
+    serde_json::from_slice(&quoted).ok()
+}
+
+fn known_value_patterns(path: &str, bytes: &[u8], mask: &MaskSpan) -> [Option<KnownValue>; 2] {
+    let Some((range, whole_word)) = shareable(bytes, mask) else {
+        return [None, None];
+    };
+    let raw = &bytes[range];
+    let repeated = mask.shape.starts_with(SAME_VALUE_PREFIX);
+    let shape = if repeated {
         mask.shape.clone()
     } else {
         format!("{SAME_VALUE_PREFIX}{path}:{}, {}", mask.line, mask.shape)
     };
-    Some(KnownValue {
-        value: bytes[range].into(),
+    let known = |value, shape| KnownValue {
+        value,
         rule_id: mask.rule_id.clone(),
         key_name: mask.key_name.clone(),
         shape,
         whole_word,
-    })
+    };
+    let decoded_alias = (!repeated)
+        .then(|| decoded_json_value(path, bytes, mask))
+        .flatten()
+        .filter(|decoded| decoded.as_bytes() != raw && decoded.len() >= MIN_SHARED_VALUE_BYTES)
+        .map(|decoded| known(decoded.into_bytes().into_boxed_slice(), shape.clone()));
+    [Some(known(raw.into(), shape)), decoded_alias]
 }
 
-fn matcher(values: &[KnownValue]) -> Option<AhoCorasick> {
-    AhoCorasick::builder()
-        .match_kind(MatchKind::LeftmostLongest)
-        .build(values.iter().map(|value| &value.value))
-        .map_err(|error| {
-            tracing::warn!(%error, "masked-value matcher could not be built; repeats stay as before");
-        })
-        .ok()
+impl KnownMatcher {
+    fn build(values: Vec<KnownValue>) -> Option<Self> {
+        if values.is_empty() {
+            return None;
+        }
+        let matcher = AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostLongest)
+            .build(values.iter().map(|value| &value.value))
+            .map_err(|error| {
+                tracing::warn!(%error, "masked-value matcher could not be built; repeats stay as before");
+            })
+            .ok()?;
+        Some(Self { values, matcher })
+    }
 }
 
 fn line_of(bytes: &[u8], at: usize) -> u32 {
@@ -109,12 +165,11 @@ fn occurrences(
     relative_path: &str,
     bytes: &[u8],
     masks: &[MaskSpan],
-    values: &[KnownValue],
-    matcher: &AhoCorasick,
+    group: &KnownMatcher,
     records: &[DismissalRecord],
     out: &mut Vec<MaskSpan>,
 ) {
-    for found in matcher.find_iter(bytes) {
+    for found in group.matcher.find_iter(bytes) {
         let (start, end) = (found.start(), found.end());
         if masks
             .iter()
@@ -123,7 +178,7 @@ fn occurrences(
         {
             continue;
         }
-        let known = &values[found.pattern().as_usize()];
+        let known = &group.values[found.pattern().as_usize()];
         if known.whole_word && inside_word(bytes, &(start..end)) {
             continue;
         }
@@ -161,31 +216,25 @@ pub(crate) fn shared_value_masks(
     records: &[DismissalRecord],
 ) -> Vec<MaskSpan> {
     let mut out = Vec::new();
-    let own: Vec<KnownValue> = masks
-        .iter()
-        .filter_map(|mask| known_value(relative_path, bytes, mask))
-        .collect();
-    if let Some(own_matcher) = (!own.is_empty()).then(|| matcher(&own)).flatten() {
-        occurrences(
-            relative_path,
-            bytes,
-            masks,
-            &own,
-            &own_matcher,
-            records,
-            &mut out,
-        );
+    let mut own_patterns: [Vec<KnownValue>; 2] = Default::default();
+    for mask in masks {
+        for (group, value) in
+            own_patterns
+                .iter_mut()
+                .zip(known_value_patterns(relative_path, bytes, mask))
+        {
+            group.extend(value);
+        }
     }
-    if let Some(known) = known {
-        occurrences(
-            relative_path,
-            bytes,
-            masks,
-            &known.values,
-            &known.matcher,
-            records,
-            &mut out,
-        );
+    let own = KnownValues::build(own_patterns);
+    let sets = [own.as_ref(), known];
+    let raw = sets.into_iter().flatten().map(|group| &group.raw);
+    let decoded = sets
+        .into_iter()
+        .flatten()
+        .filter_map(|group| group.decoded.as_ref());
+    for group in raw.chain(decoded) {
+        occurrences(relative_path, bytes, masks, group, records, &mut out);
     }
     out
 }
@@ -193,30 +242,45 @@ pub(crate) fn shared_value_masks(
 fn merged<'a>(
     base: Option<&KnownValues>,
     files: impl IntoIterator<Item = (&'a str, &'a [u8], &'a [MaskSpan])>,
-) -> (Vec<KnownValue>, Vec<Box<[u8]>>) {
-    let mut found: Vec<(bool, &str, u32, KnownValue)> = files
+) -> ([Vec<KnownValue>; 2], Vec<Box<[u8]>>) {
+    let mut found: Vec<_> = files
         .into_iter()
         .flat_map(|(path, bytes, masks)| {
-            masks.iter().filter_map(move |mask| {
-                known_value(path, bytes, mask).map(|value| {
-                    (
-                        mask.shape.starts_with(SAME_VALUE_PREFIX),
-                        path,
-                        mask.line,
-                        value,
-                    )
-                })
+            masks.iter().map(move |mask| {
+                (
+                    mask.shape.starts_with(SAME_VALUE_PREFIX),
+                    path,
+                    mask.line,
+                    known_value_patterns(path, bytes, mask),
+                )
             })
         })
         .collect();
     found.sort_by(|left, right| (left.0, left.1, left.2).cmp(&(right.0, right.1, right.2)));
-    let mut values = base.map(|known| known.values.clone()).unwrap_or_default();
-    let mut seen: HashSet<Box<[u8]>> = values.iter().map(|known| known.value.clone()).collect();
+    let mut values = [
+        base.map(|known| &known.raw),
+        base.and_then(|known| known.decoded.as_ref()),
+    ]
+    .map(|group| {
+        group
+            .map(|matcher| matcher.values.clone())
+            .unwrap_or_default()
+    });
+    let mut seen = values.each_ref().map(|group| {
+        group
+            .iter()
+            .map(|known| known.value.clone())
+            .collect::<HashSet<_>>()
+    });
     let mut fresh = Vec::new();
-    for (_, _, _, value) in found {
-        if seen.insert(value.value.clone()) {
-            fresh.push(value.value.clone());
-            values.push(value);
+    for (_, _, _, patterns) in found {
+        for ((group, seen), value) in values.iter_mut().zip(&mut seen).zip(patterns) {
+            if let Some(value) = value
+                && seen.insert(value.value.clone())
+            {
+                fresh.push(value.value.clone());
+                group.push(value);
+            }
         }
     }
     (values, fresh)
@@ -227,11 +291,7 @@ pub(crate) fn collect_known_values<'a>(
     files: impl IntoIterator<Item = (&'a str, &'a [u8], &'a [MaskSpan])>,
 ) -> Option<KnownValues> {
     let (values, _) = merged(base, files);
-    if values.is_empty() {
-        return None;
-    }
-    let matcher = matcher(&values)?;
-    Some(KnownValues { values, matcher })
+    KnownValues::build(values)
 }
 
 fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<KnownValues>>> {
@@ -269,9 +329,54 @@ pub(crate) fn register_masked_values<'a>(
     if fresh.is_empty() {
         return fresh;
     }
-    let Some(matcher) = matcher(&values) else {
+    let Some(known) = KnownValues::build(values) else {
         return Vec::new();
     };
-    registry.insert(key, Arc::new(KnownValues { values, matcher }));
+    registry.insert(key, Arc::new(known));
     fresh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rejected_decoded_alias_cannot_displace_a_whole_word_raw_match() {
+        let raw = "copper";
+        let decoded = format!("\"{raw}:pipe\"");
+        let encoded = serde_json::to_string(&decoded).unwrap();
+        let mask = |end| MaskSpan {
+            start: 0,
+            end,
+            rule_id: "secret.context-assignment".to_owned(),
+            line: 1,
+            key_name: None,
+            shape: "synthetic value".to_owned(),
+            finding_id: None,
+            plain_setting: false,
+        };
+        let known = collect_known_values(
+            None,
+            [
+                ("a.txt", raw.as_bytes(), [mask(raw.len())].as_slice()),
+                (
+                    "b.json",
+                    encoded.as_bytes(),
+                    [mask(encoded.len())].as_slice(),
+                ),
+            ],
+        )
+        .unwrap();
+        let accepted = format!("marker {decoded}");
+        assert!(
+            shared_value_masks("c.txt", accepted.as_bytes(), &[], Some(&known), &[])
+                .iter()
+                .any(|mask| mask.start == "marker ".len() && mask.end == accepted.len())
+        );
+        let text = format!("marker {decoded}x");
+        let result = shared_value_masks("c.txt", text.as_bytes(), &[], Some(&known), &[]);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].start, "marker \"".len());
+        assert_eq!(result[0].end - result[0].start, raw.len());
+    }
 }

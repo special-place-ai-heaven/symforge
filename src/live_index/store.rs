@@ -13197,6 +13197,63 @@ mod tests {
     }
 
     #[test]
+    fn a_masked_json_value_is_masked_in_raw_and_decoded_repeats() {
+        use crate::live_index::search::{
+            SearchScope, TextDisplayLine, TextSearchOptions, search_text_with_options,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let value = format!("{}\"\\{}\"", shared_value("origin"), shared_value("copy"));
+        let encoded = serde_json::to_string(&value).unwrap();
+        let encoded_body = &encoded[1..encoded.len() - 1];
+        let key = ["API", "_KEY"].concat();
+        let origin = format!("{{\"{key}\": {encoded}}}\n");
+        let target = format!("ALIAS_MARKER {encoded_body}\r\nALIAS_MARKER {value}\r\n");
+        write_file(tmp.path(), "config/app.json", &origin);
+        write_file(tmp.path(), "notes/copy.txt", &target);
+
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let index = shared.read();
+        let source = index.get_file("config/app.json").unwrap();
+        let copy = index.get_file("notes/copy.txt").unwrap();
+        assert!(
+            source
+                .masks()
+                .iter()
+                .any(|mask| mask.key_name.as_deref() == Some(key.as_str()))
+        );
+        assert!(!holds_value(&source.content, encoded_body));
+        assert_eq!(copy.content.len(), target.len());
+        assert!(!holds_value(&copy.content, encoded_body));
+        assert!(!holds_value(&copy.content, &value));
+
+        let options = TextSearchOptions {
+            search_scope: SearchScope::All,
+            context: Some(1),
+            ..TextSearchOptions::default()
+        };
+        let result =
+            search_text_with_options(&index, Some("ALIAS_MARKER"), None, false, &options).unwrap();
+        assert_eq!(result.total_matches, 2);
+        let found = &result.files[0];
+        for line in &found.matches {
+            assert!(line.line.starts_with("ALIAS_MARKER "));
+            assert!(!line.line.contains(&value));
+            assert!(!line.line.contains(encoded_body));
+        }
+        let context = found.rendered_lines.as_ref().unwrap();
+        assert_eq!(context.len(), 2);
+        for line in context {
+            let TextDisplayLine::Line(line) = line else {
+                panic!("expected a numbered search line");
+            };
+            assert!(line.line.starts_with("ALIAS_MARKER "));
+            assert!(!line.line.contains(&value));
+            assert!(!line.line.contains(encoded_body));
+        }
+    }
+
+    #[test]
     fn a_masked_value_reaches_files_indexed_before_and_after_it() {
         let tmp = TempDir::new().unwrap();
         let value = shared_value("late");
