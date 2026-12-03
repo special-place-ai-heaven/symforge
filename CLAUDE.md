@@ -122,8 +122,7 @@ Verified directly against `googleapis/release-please-action@v5` source
 (`manifest.ts`, `github.ts`, `commit.ts`) and live CI logs on this repo
 (`prepare-release` job). The previous guidance in this section was wrong and
 had made several real, merged, CI-green `fix:` commits invisible to
-release-please for a full day (stuck at 8.16.3; see agentmemory `[symforge]`
-for the incident writeup).
+release-please for a full day (stuck at 8.16.3).
 
 **What release-please actually does:** its commit walker reads `main`'s
 history backward from HEAD via GitHub's GraphQL `history` connection,
@@ -329,8 +328,8 @@ This file is the ONLY live-truth document in this repo; volatile claims carry an
   campaign. Written once, then append-only; cite them, do not rewrite their history.
 - `docs/archive/` — historical; never trust, never update, only append moves.
 - Other docs are legacy pending triage — verify against code before believing them.
-- Durable decisions/lessons go to agentmemory with the `[symforge]` content prefix;
-  session-start recall injects them automatically.
+- Durable decisions/lessons go to EverOS (`memory_add`, `project=SYMFORGE`, content prefix
+  `[SYMFORGE][<AGENT>][<ID>][<TYPE>][<STATUS>]`); search them with `memory_search` at task start.
 
 ### README.md and AGENTS.md are pinned by a test (as_of 2026-08-07 — binding)
 
