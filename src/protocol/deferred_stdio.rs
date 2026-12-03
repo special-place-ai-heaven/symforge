@@ -1364,10 +1364,6 @@ mod tests {
         }
     }
 
-    /// 2025-06-18+ lists an `outputSchema` on exactly the structured tools and
-    /// answers them with `structuredContent` that validates against it: the
-    /// `_meta` project evidence, copied. Older revisions see neither, and every
-    /// revision gets the same `status` text.
     #[tokio::test]
     async fn structured_output_is_served_only_to_revisions_that_define_it() {
         use crate::protocol::surface_probe::{STRUCTURED_OUTPUT_TOOLS, SurfaceEnvVarGuard};
@@ -1385,18 +1381,20 @@ mod tests {
                 .request(2, "tools/list", with_meta(json!({}), revision))
                 .await;
             let tools = list["result"]["tools"].as_array().expect("tools");
-            let mut schema_of = std::collections::HashMap::new();
+            let names: Vec<_> = tools
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, crate::stel::CODE_TOOL_NAMES, "{revision}");
             for tool in tools {
                 let name = tool["name"].as_str().unwrap();
-                let structured = STRUCTURED_OUTPUT_TOOLS.contains(&name);
-                match tool.get("outputSchema") {
-                    Some(schema) => {
-                        assert!(defines && structured, "{revision} {name}: {schema}");
-                        assert_eq!(schema, &json!({"type": "object"}), "{revision} {name}");
-                        schema_of.insert(name.to_string(), schema.clone());
-                    }
-                    None => assert!(!(defines && structured), "{revision} {name}"),
-                }
+                let expected_schema =
+                    (defines && name == "status").then(|| json!({"type": "object"}));
+                assert_eq!(
+                    tool.get("outputSchema"),
+                    expected_schema.as_ref(),
+                    "{revision} {name}"
+                );
             }
 
             for (id, tool) in (3u64..).zip(STRUCTURED_OUTPUT_TOOLS) {
@@ -1411,8 +1409,6 @@ mod tests {
                 assert_ne!(result["isError"], json!(true), "{revision} {tool}: {reply}");
                 if defines {
                     let structured = &result["structuredContent"];
-                    // The schema is `{"type": "object"}`: validating is the type check.
-                    assert_eq!(schema_of[tool]["type"], json!("object"));
                     assert!(structured.is_object(), "{revision} {tool}: {reply}");
                     assert_eq!(
                         structured, &result["_meta"]["symforge/project_evidence"],
