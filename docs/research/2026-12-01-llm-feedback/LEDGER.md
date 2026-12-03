@@ -2,6 +2,8 @@
 
 This ledger tracks every finding from the 2026-12-01 review of SymForge, from report to merge. It is the list to take work from. EverOS (project SYMFORGE) mirrors each state change as it happens; this file is the durable record and is updated in the same pull request as the work it describes.
 
+Release status as of 2026-12-03.
+
 ## How to use it
 
 | State | Meaning |
@@ -10,11 +12,14 @@ This ledger tracks every finding from the 2026-12-01 review of SymForge, from re
 | In flight | Taken out for coding. The Lane column names the branch or workflow that holds it. |
 | In review | Built and tested on its branch, waiting for review fixes, the full gate or merge. |
 | Done | Merged to main. The Evidence column names the test that proves it. |
+| In release PR #985 | Work is committed in the release batch. The evidence records any checks still owed. |
+| On main (#N) | Merged to main in the cited pull request. Landed has the same meaning. |
+| Next release | Scheduled after the current fix release ships. |
 | Parked | Waiting for an owner decision. The row says which decision. |
 | Dropped | Not doing it. The row says why. |
 
 - **Taking an item:** set it to In flight, fill in Lane, and save a `[SYMFORGE][…][STATE]` entry to EverOS naming the item id.
-- **Finishing an item:** set it to In review when its branch has the code and passing tests, and to Done when the pull request merges. Record the proving test by name. Do not write commit hashes, PR numbers or CI states here; `scripts/campaign-state.ps1` reports those.
+- **Finishing an item:** set it to In review when its branch has the code and passing tests, and to Done when the pull request merges. Record the proving test by name. For a release status update, cite the committing change and merged pull request where applicable. Record any checks still owed.
 - **New findings** get the next id in their group and start as Open.
 - No secret values, private repository names or private paths go in this file.
 
@@ -33,108 +38,122 @@ This ledger tracks every finding from the 2026-12-01 review of SymForge, from re
 
 | Id | Item | State | Lane | Evidence or next step |
 |---|---|---|---|---|
-| LF-1 | search_text ignored the caller's max_per_file and limit; a hidden pass kept 10 rows per file and 20 files | In review | fix/llm-feedback-search | tests/codemode_search_completeness.rs search_text_rows_follow_the_script_caps_not_a_hidden_per_file_or_file_cap; tests/search_compaction.rs |
-| LF-2 | Notices gave only a count of withheld files | In review | fix/llm-feedback-search | Reshaped by SC-3 and SC-6: notices list masked values per file |
-| LF-3 | The completeness notice is glued to the script value in text output | In review | fix/llm-feedback-search | Notices also in the result _meta |
-| LF-4 | No operation lists withheld files; search_files rows gave no reason | In review | fix/llm-feedback-search | Becomes the secret listing of SC-6 |
-| LF-5 | group_by values other than count were silently ignored | In review | fix/llm-feedback-search | Now refused with the valid value named; revisit under FR-2 (accept and note instead) |
-| LF-6 | find_references had no include_tests | In review | fix/llm-feedback-search | Default keeps tests; review fix names the exclusion when nothing survives |
-| LF-7 | Ready (stale) named no cause in status | In review | fix/llm-feedback-health | Review findings being fixed in the round-2 workflow |
-| LF-8 | No tool showed the git HEAD the index observed | In review | fix/llm-feedback-health | Review finding on the generation wording being fixed |
-| LF-9 | Hook anchor hint repeated a location and never led with the definition | In review | fix/llm-feedback-health | — |
-| LF-10 | The team export does not say which files it withheld | In flight | round-2 workflow on fix/llm-feedback-search | Report lists path and rule ids; metadata file carries only the count |
+| LF-1 | search_text ignored the caller's max_per_file and limit; a hidden pass kept 10 rows per file and 20 files | In release PR #985 | fix/llm-feedback-search | `126cc137`. `search_text_rows_follow_the_script_caps_not_a_hidden_per_file_or_file_cap` checks the caller's caps. |
+| LF-2 | Notices gave only a count of withheld files | In release PR #985 | fix/llm-feedback-search | `bb129ff8`, `b092f843`, `70c475f8`. Notices name masked values per file. Withheld notices cover files the index could not read or scan. |
+| LF-3 | The completeness notice is glued to the script value in text output | In release PR #985 | fix/llm-feedback-search | `bb129ff8`. The structured result also carries notices in `_meta`. |
+| LF-4 | No operation lists withheld files; search_files rows gave no reason | In release PR #985 | fix/llm-feedback-search | `6fbf13b6`, `e14017b9`. Withheld-file entries carry reasons. The secret listing reports masked values separately. |
+| LF-5 | group_by values other than count were silently ignored | In release PR #985 | fix/llm-feedback-search | `8343fa25`, `07332c33`. Supported grouping modes work. An unknown value uses the default with a note in Code Mode. |
+| LF-6 | find_references had no include_tests | In release PR #985 | fix/llm-feedback-search | `456269ee`, `68adfdbd`. Tests are included by default. The exclusion is named when no reference survives. |
+| LF-7 | Ready (stale) named no cause in status | In release PR #985 | fix/llm-feedback-health | `b695d3c1`, `7f439a46`, `3d49b77a`. Status reports observed staleness reasons and the hook shares the wording. |
+| LF-8 | No tool showed the git HEAD the index observed | In release PR #985 | fix/llm-feedback-health | `b695d3c1`, `3d49b77a`. Status distinguishes the Git HEAD read from the indexed root from the HEAD recorded at publication. |
+| LF-9 | Hook anchor hint repeated a location and never led with the definition | In release PR #985 | fix/llm-feedback-health | `5a9dffae`. `test_symbol_context_anchors_lead_with_definition_and_skip_repeated_lines` checks anchor order and deduplication. |
+| LF-10 | The team export does not say which files it withheld | In release PR #985 | fix/llm-feedback-search | `ea812b1c`, `17b0a813`. The export receipt lists up to ten withheld paths with reasons and applicable rule IDs. `artifact.json` carries only the count. Scannable files with masked values stay in the export. |
 
 ## Claude Code hooks (HK)
 
 | Id | Item | State | Lane | Evidence or next step |
 |---|---|---|---|---|
-| HK-1 | After-edit hook used a 50 ms network limit; /impact never answered in time | In review | fix/llm-feedback-hooks | One per-workflow budget; long budgets only when init marks the hook as background |
-| HK-2 | A timeout against a live daemon was logged as a missing or stale sidecar | In review | fix/llm-feedback-hooks | Timeouts named with endpoint and elapsed time |
-| HK-3 | After-read hook failed most of the time on the symforge repo | In review | fix/llm-feedback-hooks | Not reproduced; most logged failures were status answers, not timeouts. Confirm after HK-10 |
-| HK-4 | init wrote a 2 s before-tool hook that Claude Code turned into refused Reads; its hint never showed in served sessions | In review | fix/llm-feedback-hooks | Before-tool hook no longer installed; raised timeouts kept |
-| HK-5 | Nothing steered shell searches of indexed source to the index | In review | fix/llm-feedback-hooks | Guidance names the code-mode call |
-| HK-6 | Set-aside index snapshots piled up | In review | fix/llm-feedback-hooks | Keep the two newest |
-| HK-7 | A checkout moving to a new commit discarded the snapshot | In review | fix/llm-feedback-hooks | Dedicated review of the trust change in flight |
-| HK-8 | Hook log rows had no timestamps; files outside the session folder were answered from the wrong project | In review | fix/llm-feedback-hooks | — |
-| HK-9 | Background hook delivery never observed in a real Claude Code run | In flight | hook round-2 workflow | Live check with claude -p and a scratch settings file, plain and code mode |
-| HK-10 | /impact takes 2 to 20 s on a large repo because each call republishes under the write lock | In flight | hook round-2 workflow | Answer from already published data; pending answer within budget |
-| HK-11 | Hooks fired outside any project log a no-sidecar row on every call | Open | — | — |
+| HK-1 | After-edit hook used a 50 ms network limit; /impact never answered in time | In release PR #985 | fix/llm-feedback-hooks | `108df0fb`, `644393b4`, `549c008e`. Hooks get per-workflow budgets, with longer budgets reserved for the installed async entry. Impact uses the remaining budget. |
+| HK-2 | A timeout against a live daemon was logged as a missing or stale sidecar | In release PR #985 | fix/llm-feedback-hooks | `108df0fb`, `14e589f5`, `7fcc4731`. A sent request that times out records the endpoint, elapsed time and deadline. Unreachable and unsent requests have their own reasons. |
+| HK-3 | After-read hook failed most of the time on the symforge repo | In release PR #985 | fix/llm-feedback-hooks | `644393b4`, `59c2ab4e`. The branch raises the background Read budget and distinguishes request failures. The investigation did not reproduce the original failure rate, and the branch report records no remeasurement. |
+| HK-4 | init wrote a 2 s before-tool hook that Claude Code turned into refused Reads; its hint never showed in served sessions | In release PR #985 | fix/llm-feedback-hooks | `b8caa84d`, `4f08ce56`. Init removes the blocking hook, preserves other hooks in shared entries and keeps raised timeouts. |
+| HK-5 | Nothing steered shell searches of indexed source to the index | In release PR #985 | fix/llm-feedback-hooks | `15408273`. Managed guidance points shell searches of indexed source to Code Mode. |
+| HK-6 | Set-aside index snapshots piled up | In release PR #985 | fix/llm-feedback-hooks | `3238dada`, `9cc0a9fc`. Keep the two newest quarantined snapshots per reason. |
+| HK-7 | A checkout moving to a new commit discarded the snapshot | In release PR #985 | fix/llm-feedback-hooks | `f2091b04`, `a77b8193`. A verified snapshot can rebind after the same checkout moves, and stale files are reread. |
+| HK-8 | Hook log rows had no timestamps; files outside the session folder were answered from the wrong project | In release PR #985 | fix/llm-feedback-hooks | `61715340`, `7ba916a2`. Adoption rows carry timestamps and file requests route to the project that owns the file. |
+| HK-9 | Background hook delivery never observed in a real Claude Code run | In release PR #985 | fix/llm-feedback-hooks | `644393b4`, `8804e363`. The installed PostToolUse hook requests async execution and subprocess tests cover the background budget. The prior ledger entry (`64c2d155`) records live delivery in plain `claude -p` one model request after the edit. Live delivery through Code Mode remains unverified. |
+| HK-10 | /impact takes 2 to 20 s on a large repo because each call republishes under the write lock | In release PR #985 | fix/llm-feedback-hooks | `549c008e`, `ffdd3198`, `e1ca079f`. Impact uses published data and returns pending within budget when it must wait. A later hook can deliver the result once to the editing session. `59c2ab4e` records synthetic timing. Timing on the original large index remains unverified. |
+| HK-11 | Hooks fired outside any project log a no-sidecar row on every call | In release PR #985 | fix/llm-feedback-hooks | `629d3eea`. The missing-server row is recorded once per Claude Code session. |
+| HK-12 | Every answer on a fresh 5-file repo starts with an index-may-be-stale banner although nothing was unreadable | In release PR #985 | fix/llm-feedback-hooks | `a894cbb0`, `3d49b77a`. Directory events no longer create unreadable-file entries, and the hook names observed staleness reasons. |
+| HK-13 | Impact callers list an import line as a call | In release PR #985 | fix/llm-feedback-hooks | `a2627472`, `2e86e304`. Changed-symbol callers exclude imports. Removed-symbol imports are labeled and appear after call sites. |
+| HK-14 | On a cold start the session-start hook runs before the server is ready, so the first session gets no repo map | In release PR #985 | fix/llm-feedback-hooks | `7e74f1d7`, `06cb240a`. Session start waits briefly for a starting server and records `waited_ms`. |
 
 ## Secrets (SC)
 
 | Id | Item | State | Lane | Evidence or next step |
 |---|---|---|---|---|
-| SC-1 | Placeholders withheld whole files: bracketed redaction text, tag-style markers, dollar references, auth-header placeholders | In review | fix/llm-feedback-detector | src/knowledge/placeholder_form_tests.rs; census over 6 local repos: 616 files withheld before, all confirmed false alarms by the owner |
-| SC-2 | Review found a placeholder glued to an opening quote lets the next literal through | In flight | round-2 workflow | Test-first fix with withheld control rows |
-| SC-3 | Replace whole-file withholding with output masking; index and search every file | In flight | round-2 workflow | Same-length whole-value mask on every output path |
-| SC-4 | Confidence tiers: provider formats and private keys always; random values only outside tests, fixtures, docs, examples and i18n; placeholders never | In flight | round-2 workflow | Shell defaults such as a dollar-brace NAME colon-dash default are judged by the default value like any other value: placeholder defaults pass, random-looking defaults are masked and listed |
-| SC-5 | Edits over masked values: keep, replace, never write a mask to disk | In flight | round-2 workflow | Only partial or moved masks refused, with an exact instruction |
-| SC-6 | Secret listing operation, WARNING headline in status and session start, warning ahead of any result with a masked value | In flight | round-2 workflow | — |
-| SC-7 | Team export and anything committable carry only masked content | In flight | round-2 workflow | — |
-| SC-8 | Parity with ripgrep: same secret locations, faster | In flight | feat/search-batch | `secret_detector_locations_match_ripgrep_on_synthetic_fixtures` covers the detector. Listing and speed acceptance remain after SC-3 to SC-6. |
-| SC-9 | Security-review MCP skill built on the secret listing | Open | — | After SC-6 and MCP-1 |
+| SC-1 | Placeholders withheld whole files: bracketed redaction text, tag-style markers, dollar references, auth-header placeholders | In release PR #985 | fix/llm-feedback-detector | `7cabdc35`, `fb79625f`. `src/knowledge/placeholder_form_tests.rs` covers placeholder forms the detector used to flag. |
+| SC-2 | Review found a placeholder glued to an opening quote lets the next literal through | In release PR #985 | release/llm-feedback | `943caba6`, `81829bb2`. The detector separates a completed placeholder from the next literal and handles quoted fallback values. |
+| SC-3 | Replace whole-file withholding with output masking; index and search every file | In release PR #985 | release/llm-feedback | `b092f843`, `d6fc4808`, `98561334`. Scannable files remain indexed and searchable with same-length value masking. The exact-path regression also covers the oversized-file notice. |
+| SC-4 | Confidence tiers: provider formats and private keys always; random values only outside tests, fixtures, docs, examples and i18n; placeholders never | In release PR #985 | release/llm-feedback | `7afda588`, `a0742f71`, `c2c9fb93`. The detector ranks findings by confidence, applies path rules to random values and reports recognized low-tier provider IDs by location. |
+| SC-5 | Edits over masked values: keep, replace, never write a mask to disk | In release PR #985 | release/llm-feedback | `3c447877`, `c42cd305`. Edits can keep or replace masked values, reject partial masks and roll back to the original bytes. |
+| SC-6 | Secret listing operation, WARNING headline in status and session start, warning ahead of any result with a masked value | In release PR #985 | release/llm-feedback | `e14017b9`, `be346219`, `70c475f8`. The findings operation and status, session-start and result warnings report masked findings. `c2c9fb93` covers provider IDs observed outside their usual fields. |
+| SC-7 | Team export and anything committable carry only masked content | In release PR #985 | release/llm-feedback | `2e7a75b4`, `4c839c3b`, `17b0a813`. Team artifacts carry masked content and its digest, and the export test covers withheld-file receipts. |
+| SC-8 | Parity with ripgrep: same secret locations, faster | In release PR #985 | feat/search-batch | `fac7b576`. `secret_detector_locations_match_ripgrep_on_synthetic_fixtures` covers detector location parity. Listing parity and speed still need measurement. |
+| SC-9 | Security-review MCP skill built on the secret listing | In release PR #985 | release/llm-feedback | `203c9e96`, `b055a379`. The skill uses metadata-only findings and requires access to the nested findings operation. |
 
 ## Friction audit: places SymForge blocks a model (FR)
 
 | Id | Item | State | Lane | Evidence or next step |
 |---|---|---|---|---|
-| FR-1 | One failing call discards the whole code_execute script and every earlier result | Open | fix/llm-friction (queued) | src/codemode/runner.rs |
-| FR-2 | Unknown argument names refuse the call instead of running and noting what was ignored | Open | fix/llm-friction (queued) | src/codemode/backend.rs decode_op_args |
-| FR-3 | glob "*.rs" silently matches only root files | Open | fix/llm-friction (queued) | src/live_index/search.rs |
-| FR-4 | Ambiguous get_symbol and symbol_context raise with an unranked path list | Open | fix/llm-friction (queued) | — |
-| FR-5 | Not-found raises without near matches, and inconsistently across functions | Open | fix/llm-friction (queued) | — |
-| FR-6 | Out-of-range numbers refused instead of capped with a note (context, limit, start_line 0) | Open | fix/llm-friction (queued) | — |
-| FR-7 | Arguments outside their mode are refused although the handler ignores them | Open | fix/llm-friction (queued) | — |
-| FR-8 | Code mode drops the notes that say a limit was cut | Open | fix/llm-friction (queued) | — |
-| FR-9 | Output over 32k characters loses its readable form and points at a file | Open | fix/llm-friction (queued) | — |
-| FR-10 | Index loading or empty fails the script as an internal failure | Open | fix/llm-friction (queued) | — |
-| FR-11 | The 64 host-call cap discards everything collected | Open | fix/llm-friction (queued) | — |
-| FR-12 | Calling a tool the surface does not expose gives a generic message | Open | fix/llm-friction (queued) | — |
-| FR-13 | Error kind printed twice | Open | fix/llm-friction (queued) | — |
-| FR-25 | Files indexed as metadata only (Cargo.lock) answer search_text with a silent empty even when the caller names the file; rg finds the line | In flight | feat/search-batch | `search_text_reads_only_an_explicit_admitted_lockfile` covers exact paths, caps, ordinary queries, and policy refusal. |
-| FR-26 | When code rows exist, matching doc and test files are only mentioned in a note, not served; rg returns them all | In flight | feat/search-batch | `text_search_includes_documentation_and_tests_with_ripgrep_parity` checks mixed results, documentation-only results, and explicit test exclusion. |
+| FR-1 | One failing call discards the whole code_execute script and every earlier result | In release PR #985 | fix/llm-friction | `2987ad51`, `c6328d83`. Failed calls produce a value and a note while the script continues. |
+| FR-2 | Unknown argument names refuse the call instead of running and noting what was ignored | In release PR #985 | fix/llm-friction | `451c9815`, `e4810da7`. Unknown arguments are ignored with a note that names the argument. |
+| FR-3 | glob "*.rs" silently matches only root files | In release PR #985 | fix/llm-friction | `c6033e2d`, `07f79f45`. Slashless globs match at any depth and leading slashes anchor to the root. |
+| FR-4 | Ambiguous get_symbol and symbol_context raise with an unranked path list | In release PR #985 | fix/llm-friction | `bbce55a0`, `b5d85bda`. Ambiguous symbol requests return ranked definitions or a selected definition with alternatives. |
+| FR-5 | Not-found raises without near matches, and inconsistently across functions | In release PR #985 | fix/llm-friction | `bbce55a0`, `c6328d83`. Supported not-found responses carry near symbols or paths. |
+| FR-6 | Out-of-range numbers refused instead of capped with a note (context, limit, start_line 0) | In release PR #985 | fix/llm-friction | `07332c33`, `2f6948d5`, `429f0cb0`. Contract caps emit notes. A cap at the integer type maximum can be silent. |
+| FR-7 | Arguments outside their mode are refused although the handler ignores them | In release PR #985 | fix/llm-friction | `07332c33`. Out-of-mode arguments are ignored and the note gives the reason. |
+| FR-8 | Code mode drops the notes that say a limit was cut | In release PR #985 | fix/llm-friction | `07332c33`, `055d3f80`, `e65fd075`. Cut notes survive Code Mode and repeated notes preserve omitted-row counts. |
+| FR-9 | Output over 32k characters loses its readable form and points at a file | In release PR #985 | fix/llm-friction | `95343263`, `39af0fc9`, `7d7e1922`. Lean output stays readable by cutting at whole rows and naming the cut, including on stopped scripts. |
+| FR-10 | Index loading or empty fails the script as an internal failure | In release PR #985 | fix/llm-friction | `2987ad51`, `4291042d`, `64a66bf2`. Loading gets a bounded wait. An empty index returns an empty value and an observation note. |
+| FR-11 | The 64 host-call cap discards everything collected | In release PR #985 | fix/llm-friction | `2987ad51`, `a1b0f077`. Calls past the cap return empty values or error values, and the results already collected remain available. |
+| FR-12 | Calling a tool the surface does not expose gives a generic message | In release PR #985 | fix/llm-friction | `22828454`, `85bf5141`. A refused tool names the matching Code Mode function or the nearest tool. |
+| FR-13 | Error kind printed twice | In release PR #985 | fix/llm-friction | `bbce55a0`, `0d5ce15c`. The renderer avoids adding an error kind to a message that already starts with that kind. |
+| FR-14 | Positional arguments raise TypeError instead of binding to the parameter order | In release PR #985 | fix/llm-friction | `979acec8`. Positional arguments bind in parameter order and produce a note. |
+| FR-15 | Calling a function code mode lacks (health() and the other non-code tools) stops the script with a bare NameError | In release PR #985 | fix/llm-friction | `979acec8`, `85bf5141`, `f9bf3b87`. Recognized names receive routing guidance or run as Code Mode functions. |
+| FR-16 | A wrong-type or missing argument refuses the call with a message that does not name the argument (Rust enum names leak) | In release PR #985 | fix/llm-friction | `d5428f5d`, `e4810da7`, `3fa0c8b6`. Argument notes name the missing or unreadable argument and how it was handled. |
+| FR-17 | An empty index answers [] as found with no note | In release PR #985 | fix/llm-friction | `4291042d`, `7e5be378`, `64a66bf2`. An empty index explains what it observed and an unanswered script reports an empty or not-found outcome. |
+| FR-18 | A long script repeats the same notice once per call | In release PR #985 | fix/llm-friction | `0dc163bd`, `e65fd075`. Repeated notices fold while preserving the number of omitted rows. |
+| FR-19 | search_files limit: code mode still clamps to 50 at src/live_index/query.rs:2523 while the note says 100 was used | In release PR #985 | fix/llm-friction | `8aa4f045`. `search_files_serves_the_rows_its_limit_and_cap_note_name` checks the Code Mode limit of 100. |
+| FR-20 | search_text returns a silent empty for text in .md files and .rs.in files that rg finds | In release PR #985 | fix/llm-friction | `1d674bda`, `bb5c58c2`, `541d3b6e`. Text-file matches are served, including when code matches exist. |
+| FR-21 | get_symbol for a name defined only in a withheld file answers not_found with near names and does not say the file is withheld | In release PR #985 | release/llm-feedback | `7be18d6b`. A lookup with an unresolved name and withheld scope reports incomplete coverage. |
+| FR-22 | Full suite red: surface_probe full_surface_tools_list_under_byte_budget at 63602 B against 63500 B | In release PR #985 | fix/llm-friction | `b19de002`, `f9bf3b87`, `f185422f`. The initial glob text reduction was followed by the four-tool listing, which has its own size and listing checks. |
+| FR-23 | detect_impact runs 60-98 s in a debug build against its stated 30000 ms limit; the limit is not enforced while the call runs, and the timeout error can carry a 20 KB partial | In release PR #985 | release/llm-feedback | `f5a74ae0`. The code change is in the PR, the release-build timing is still owed. |
+| FR-24 | Every completeness notice lists withheld file paths, about 2 KB per notice | In release PR #985 | release/llm-feedback | `fa876d82`. Completeness reports the exact observed count and shares ten path examples across the script. |
+| FR-25 | Files indexed as metadata only (Cargo.lock) answer search_text with a silent empty even when the caller names the file; rg finds the line | In release PR #985 | feat/search-batch | `5874877f`, `98561334`. `search_text_reads_only_an_explicit_admitted_lockfile` covers exact paths, caps and read limits. The masking regression covers searchable admitted files. |
+| FR-26 | When code rows exist, matching doc and test files are only mentioned in a note, not served; rg returns them all | In release PR #985 | feat/search-batch | `541d3b6e`, `af7ca6d0`. `text_search_includes_documentation_and_tests_with_ripgrep_parity` checks mixed results, documentation-only results and explicit test exclusion. CI fixtures follow the same defaults. |
 
 ## Index engine (IX)
 
 | Id | Item | State | Lane | Evidence or next step |
 |---|---|---|---|---|
-| IX-1 | Every publication copies the whole index (about 30 sites in src/live_index/store.rs), even when nothing changed | In flight | hook round-2 workflow | Skip publications that change nothing. The imbl map conversion is dropped on the advisor's advice: the readers it rewrites are replaced by IX-2 |
-| IX-2 | Choose today's best engine per layer | Open | — | Survey verdict: shared memory-mapped store with one writer for state, durability and sharing (LMDB through heed, SQLite WAL as the control); keep and fix trigram search and content-hash reuse; keep tree-sitter. Next: spike three backends behind CodeReadBackend and benchmark cold open, regex, edit commit, memory of four clients |
-| IX-3 | A session is bound to one folder; other folders get 409 root_conflict | Open | — | Route by the path a request names |
-| IX-4 | Worktrees of one repo never share an index | Open | — | Shared base per repository and commit, overlay per worktree |
-| IX-5 | No record of what changed, who changed it and when | Open | — | Append-only, hash-chained change log with periodic snapshots |
-| IX-6 | Parsed files are not stored by content, so unchanged files are parsed again | Open | — | Content-addressed parsed store keyed by git object id where possible |
-| IX-7 | Answers do not all state their freshness against disk | Open | — | Zero stale answers served as current in an edit-and-query race |
-| IX-8 | The snapshot holds full file contents; periodic checkpoint is off by default; a format change throws it away | Open | — | — |
-| IX-9 | Code-mode processes should read one shared index with no daemon on the read path | Open | — | Question put to the engine survey |
-| IX-10 | Tokens per task are not measured for changes | Open | — | Use research/token-benchmark before and after |
-| IX-11 | Without a daemon, every symforge code run takes 7 to 13 s and about 450 MB before its first query, because each process rebuilds or decodes the whole index | Open | — | Target under 100 ms cold open; profile the phases of open_read_only first |
-| IX-12 | Regex search_text never uses the trigram index and scans every file | In flight | feat/search-batch | `regex_trigram_candidates_preserve_results_and_narrow_scans` compares indexed and full-scan results. Measure the p50 target under 50 ms separately. |
-| IX-13 | The base-plus-overlay view in src/live_index/view.rs is carried but found redundant by its own decision record | Open | — | Remove or repurpose as the per-process dirty-file patch |
-| IX-14 | A map fix measured at 36 s to 69 ms sits on local branches and is not on main | Open | — | Check whether newer work superseded it; land or drop with evidence |
-| IX-15 | Engine spike: every candidate on one benchmark, judged by code and measurement only | Open | — | Fixed-snapshot control, heed/LMDB, SQLite WAL, redb 5.x, fjall, Turso, own segments; text search: own trigram planner, xgrep-search, reflex-search, csearch-rs. Profile open_read_only and one publication first |
-| IX-16 | Every capability reachable from code mode, then retire the separate 40-tool listing | Open | next build lane, after FR-1..FR-13 | Owner approved 2026-12-01: write code-mode functions for the 13 tools without one (health, checkpoint_now, explore, validate_file_syntax, review_knowledge, curate_knowledge, analyze_file_impact, index_folder, secret_remediate, ask, conventions, context_inventory, batch edits), then retire the separate listing. Sequential in one lane with the friction fixes |
-| IX-17 | No baseline for tokens per task | Open | — | Owner approved 2026-12-01: pilot first (12 sessions, at most 36 USD), then the full run. Free scripted run on every pull request; paid three-arm run at each phase end. Blocked on a runner change: this machine has no API key and no headless subscription token, so the runner must accept a subscription token; the owner then creates one with claude setup-token |
+| IX-1 | Every publication copies the whole index (about 30 sites in src/live_index/store.rs), even when nothing changed | In release PR #985 | fix/llm-feedback-hooks | `c05a8f8c`, `50800b3d`. Unchanged hash-skip paths avoid copying and publishing the index. Full copies on changed publications remain for IX-15. |
+| IX-2 | Choose today's best engine per layer | Next release | — | Survey verdict: shared memory-mapped store with one writer for state, durability and sharing (LMDB through heed, SQLite WAL as the control); keep and fix trigram search and content-hash reuse; keep tree-sitter. Next: spike three backends behind CodeReadBackend and benchmark cold open, regex, edit commit, memory of four clients |
+| IX-3 | A session is bound to one folder; other folders get 409 root_conflict | Next release | — | Route by the path a request names |
+| IX-4 | Worktrees of one repo never share an index | Next release | — | Shared base per repository and commit, overlay per worktree |
+| IX-5 | No record of what changed, who changed it and when | Next release | — | Append-only, hash-chained change log with periodic snapshots |
+| IX-6 | Parsed files are not stored by content, so unchanged files are parsed again | Next release | — | Content-addressed parsed store keyed by git object id where possible |
+| IX-7 | Answers do not all state their freshness against disk | Next release | — | Zero stale answers served as current in an edit-and-query race |
+| IX-8 | The snapshot holds full file contents; periodic checkpoint is off by default; a format change throws it away | Next release | — | — |
+| IX-9 | Code-mode processes should read one shared index with no daemon on the read path | Next release | — | Question put to the engine survey |
+| IX-10 | Tokens per task are not measured for changes | Next release | — | Use research/token-benchmark before and after |
+| IX-11 | Without a daemon, every symforge code run takes 7 to 13 s and about 450 MB before its first query, because each process rebuilds or decodes the whole index | Next release | — | Target under 100 ms cold open; profile the phases of open_read_only first |
+| IX-12 | Regex search_text never uses the trigram index and scans every file | In release PR #985 | feat/search-batch | `b109f5b0`. `regex_trigram_candidates_preserve_results_and_narrow_scans` compares indexed and full-scan results. The p50 target under 50 ms still needs measurement. |
+| IX-13 | The base-plus-overlay view in src/live_index/view.rs is carried but found redundant by its own decision record | Next release | — | Remove or repurpose as the per-process dirty-file patch |
+| IX-14 | The compact map fix measured at 36 s to 69 ms was pending merge | Landed | main | On main (#945) at `f2e97d64`. Compact maps skip ranking key types the output budget would hide. |
+| IX-15 | Engine spike: every candidate on one benchmark, judged by code and measurement only | Next release | — | Fixed-snapshot control, heed/LMDB, SQLite WAL, redb 5.x, fjall, Turso, own segments; text search: own trigram planner, xgrep-search, reflex-search, csearch-rs. Profile open_read_only and one publication first |
+| IX-16 | Every capability reachable from code mode, then retire the separate 40-tool listing | In release PR #985 | release/llm-feedback | `f9bf3b87`, `3f59734c`. Fifteen Code Mode functions cover the 13 capability groups. Default and Full advertise four tools. Full keeps legacy direct dispatch for clients that already know the names. |
+| IX-17 | No baseline for tokens per task | Next release | — | Owner approved 2026-12-01: pilot first (12 sessions, at most 36 USD), then the full run. Free scripted run on every pull request and paid three-arm run at each phase end. The runner needs subscription-token support before the pilot. |
 
 ## MCP surface (MCP)
 
 | Id | Item | State | Lane | Evidence or next step |
 |---|---|---|---|---|
-| MCP-1 | SymForge skills (SEP-2640) do not reach Claude Code when telemetry is off | Open | — | Server matches the spec. Claude Code's docs say MCP skills need feature-flag fetching, which DISABLE_TELEMETRY turns off; confirm with /status or a debug log. The owner keeps telemetry off on purpose, so the skills must reach models another way: see MCP-7 |
-| MCP-8 | After an upgrade, harness guidance stays stale until someone runs symforge update | Open | — | Owner: init owns the CLAUDE.md and AGENTS.md managed blocks. The session-start hook checks the block's version stamp and refreshes only SymForge-managed content (guidance block, skill files) so the next launch sees the change |
-| MCP-7 | Deliver the same skills without relying on client feature flags | Open | — | One source of truth for the skill texts: served over MCP where the client allows it, written by init as filesystem skills (init already has an opt-in for one code-mode skill), and summarised in code_search output so a model learns the workflows from its first call |
-| MCP-2 | Skill texts are stale: they recommend group_by "symbol" (does nothing), and omit completeness notices, limits (timeout, 64 calls, spill past 32k characters, rows per file), symforge_edit apply and if_match | Open | — | Same advice also in src/cli/init.rs guidance; update with this batch |
-| MCP-3 | Tasks never declared on the code surface; the existing index_folder task uses a 5-minute lifetime and 1 s polling | Open | — | Declare on the code surface or remove; lifetime at least 1 h, polling 10 s |
-| MCP-4 | No in-call confirmation for large edits or huge index roots | Open | — | MCP Elicitation as an extra check; never replaces the operator gate on secret dismissals |
-| MCP-5 | Skill names repeat the server name (symforge:symforge-code-mode) | Open | — | Rename to code-mode, safe-refactor, triage-debug |
-| MCP-6 | Unknown skill file returns -32002 to older clients instead of -32602 | Open | — | Map to invalid params for every revision |
+| MCP-1 | SymForge skills (SEP-2640) do not reach Claude Code when telemetry is off | Next release | — | Server matches the spec. Claude Code's docs say MCP skills need feature-flag fetching, which DISABLE_TELEMETRY turns off; confirm with /status or a debug log. The owner keeps telemetry off on purpose, so the skills must reach models another way: see MCP-7 |
+| MCP-8 | After an upgrade, harness guidance stays stale until someone runs symforge update | In release PR #985 | release/llm-feedback | `10d81e37`. Session start checks the version stamp and refreshes only outdated managed guidance and skills. |
+| MCP-7 | Deliver the same skills without relying on client feature flags | In release PR #985 | release/llm-feedback | `65cd9518`. Init installs the served skill texts as filesystem skills, and the first `code_search` explains the workflows. |
+| MCP-2 | Skill texts are stale: they recommend group_by "symbol" (does nothing), and omit completeness notices, limits (timeout, 64 calls, spill past 32k characters, rows per file), symforge_edit apply and if_match | In release PR #985 | release/llm-feedback | `00089e3b`, `f2752bf2`. Skill texts and init guidance explain current Code Mode limits, notices and edit preconditions. |
+| MCP-3 | Tasks never declared on the code surface; the existing index_folder task uses a 5-minute lifetime and 1 s polling | In release PR #985 | release/llm-feedback | `6a0b1a41`, `5bcfbd7b`. The index-folder task was retired. The synchronous operation remains. |
+| MCP-4 | No in-call confirmation for large edits or huge index roots | In release PR #985 | release/llm-feedback | `999c3ac8`, `22581a81`. Large edits and index requests can ask for confirmation, including destructive edits whose previous scope cannot be measured. |
+| MCP-5 | Skill names repeat the server name (symforge:symforge-code-mode) | In release PR #985 | release/llm-feedback | `5c75bbf3`, `b5892c26`. The listing uses short skill names and retains legacy URI aliases. |
+| MCP-6 | Unknown skill file returns -32002 to older clients instead of -32602 | In release PR #985 | release/llm-feedback | `b41a57a8`. An unknown skill file returns invalid params on every supported protocol revision. |
 
 ## Operations (OPS)
 
 | Id | Item | State | Lane | Evidence or next step |
 |---|---|---|---|---|
-| OPS-1 | The repo CLAUDE.md says rmcp 3.5.0 (vendored copy is 3.10.0) and its architecture section predates this plan | Open | — | Owner approved the update; lands with the batch |
-| OPS-2 | Commit the hook findings report without private details | Open | — | Lands with the hook branch |
-| OPS-3 | 738 MB of set-aside snapshots in the symforge repo's quarantine | Open | — | Clear after HK-6 merges |
+| OPS-1 | The repo CLAUDE.md says rmcp 3.5.0 (vendored copy is 3.10.0) and its architecture section predates this plan | In release PR #985 | release/llm-feedback | `f9bf3b87`, `f2752bf2`. `CLAUDE.md` records vendored rmcp 3.10.0 and the Code Mode architecture. |
+| OPS-2 | Commit the hook findings report without private details | In release PR #985 | release/llm-feedback | `59c2ab4e`. The hook findings report is committed under `docs/research/2026-12-01-claude-code-hook-findings/`. |
+| OPS-3 | 738 MB of set-aside snapshots in the symforge repo's quarantine | Next release | — | Clear after HK-6 merges |
 | OPS-4 | A superseded local branch from the earlier index-speed campaign | Parked | — | Owner approves deleting it |
-| OPS-5 | Full gate, one pull request per batch with separate commits per lane | Open | — | fmt, clippy (both cells), suite, bench smoke, release build, embed test |
+| OPS-5 | Full gate, one pull request per batch with separate commits per lane | In release PR #985 | release/llm-feedback | `8196a8f3`, `b3ebd686`, `125a2caa`, `3f59734c`. The PR carries the batch and CI follow-ups. `ci-fix-ledger.md` records the later failing batch run and local proof for the fixes. A complete gate on the current head remains unverified. |
