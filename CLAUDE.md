@@ -72,12 +72,12 @@ missing-crate error as a code defect until the build directory is known clean.
 
 ## CI Gates
 
-- PR CI runs version sync, `cargo fmt --check`,
-  `cargo clippy --all-targets -- -D warnings`, the full Rust test suite,
-  `cargo build --release`, and npm tests.
-- The `rust` job is compile-dominated (~25 min wall as_of 2026-08-05; the suite
-  itself is ~3.5 min). **Do not re-add the four-key `Swatinem/rust-cache`
-  configuration** — it was tried and MEASURED SLOWER, then reverted. Warm
+- PR CI (as_of 2026-12-03) runs version sync and npm tests. Code changes also run
+  `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, the Rust
+  suite through nextest, and `cargo build --release`.
+- The former `rust` job was compile-dominated in measurements on 2026-08-05
+  (~25 min wall, including ~3.5 min for tests). **Do not re-add the four-key
+  `Swatinem/rust-cache` configuration** — it was tried and MEASURED SLOWER, then reverted. Warm
   restore: `rust` 24m57s -> 25m36s, `darwin-serve-port` 2m59s -> 4m13s,
   `embed-build` 2m43s -> 2m52s, `embed-musl` flat. Four jobs, all
   neutral-to-worse.
@@ -94,13 +94,13 @@ missing-crate error as a code defect until the build directory is known clean.
   grammars, vendored libgit2 via cmake, bundled sqlite).
   **Untested and possibly viable:** a single shared-key across the ubuntu jobs,
   or `cache-targets: false` (registry only). Neither was measured.
-- CI runs `clippy --all-targets` WITHOUT a preceding `cargo check`: clippy is a
+- CI (as_of 2026-12-03) runs `clippy --all-targets` WITHOUT a preceding `cargo check`: clippy is a
   strict superset (same rustc checks, more lints, more targets) and cannot reuse
   a `cargo check` pass, so running both compiled the graph twice for one answer.
 - `cargo build --release` is NOT droppable from PR CI: the tool-correctness
   harness runs `verify-tools.cjs --bin target/release/symforge`.
-- **`ci.yml` push trigger is `branches: [main]` plus `pull_request` (as_of
-  2026-11-05).** Every merge to `main` gets a push CI run, so the
+- **`ci.yml` push trigger is `branches: [main]` alongside `pull_request` (as_of
+  2026-12-03).** Every merge to `main` gets a push CI run, so the
   `Validate pushed commit subjects` step (`conventional_commits.py
   check-push-range`) is armed. Feature branches get CI only through their PR
   (or `workflow_dispatch`); a branch pushed without a PR gets no CI run.
@@ -109,10 +109,16 @@ missing-crate error as a code defect until the build directory is known clean.
   push CI unreachable (0 push runs). `aaab84e1` armed it with `branches: ["**"]`,
   which ran the full CI twice per PR push — `push` (group `refs/heads/<branch>`)
   and `pull_request` (`refs/pull/<N>/merge`) never cancel each other. Narrowed to
-  `[main]` on 2026-11-05 to drop that duplicate. A PR should therefore show ONE
-  `rust` / `windows-native` set; two means the trigger regressed.
-- Scheduled and manual CI additionally run ignored performance smoke coverage:
-  `test_load_perf_1000_files` and `calibrate_current_repo_smoke`.
+  `[main]` on 2026-11-05 to drop that duplicate. A PR update should produce one
+  CI run.
+- The `Cancel run after failure` step requests cancellation of the whole run
+  after a job step fails (as_of 2026-12-03). Add `ci-full` to the PR before
+  triggering the run to skip cancellation and let eligible jobs finish. The
+  condition reads the labels captured in the pull-request event.
+- `serial-suite` and `performance-smoke` run on the schedule or on manual
+  dispatch with `full_suite: true` (as_of 2026-12-03).
+- Windows jobs always use GitHub-hosted runners (`windows-latest` in
+  `execution/ci_plan.py`, as_of 2026-12-03).
 - Full real-repo coupling calibration is operator-triggered with
   `SYMFORGE_CALIBRATION_REPOS`; standard CI must not depend on local paths.
 
@@ -216,9 +222,9 @@ Helper: `execution/prove_release_owed.py`.
 
 ## Architecture
 
-Rust MCP server for symbol-aware code navigation, repository knowledge, and editing. As of 2026-12-03, the default `tools/list` and explicit `SYMFORGE_SURFACE=full` both advertise four tools (`code_search`, `code_execute`, `symforge_edit`, and `status`). The `full` compatibility profile still accepts granular calls by name. An explicit `SYMFORGE_TOOLS` allow-list advertises only the selected tools and authorizes nested writes only when both `code_execute` and the operation are allowed. Core and compact advertise 13 and three tools respectively. The internal router and `SYMFORGE_TOOL_NAMES` client permission registry each retain 44 entries, checked by `test_client_allow_lists_match_registered_tool_surface`. Resources, prompts, and skills are first-class protocol surfaces.
+Rust MCP server for symbol-aware code navigation, repository knowledge, and editing. IX-16 retired the granular `tools/list` (as_of 2026-12-03). The default `code` profile and `SYMFORGE_SURFACE=full` advertise four tools (`code_search`, `code_execute`, `symforge_edit`, and `status`), pinned by `code_surface_advertises_four_tools_under_4800_bytes_and_gates_legacy_tools` in [`tests/codemode_mcp_surface.rs`](tests/codemode_mcp_surface.rs) and `surface_full_advertises_code_mode` in [`tests/surface_default.rs`](tests/surface_default.rs). The `full` compatibility profile still accepts granular calls by name. The same profile tests pin `core` at 13 tools and `compact` at three. `SYMFORGE_TOOLS` advertises only the selected tools and authorizes nested writes only when both `code_execute` and the operation are allowed. The internal router and client permission registry retain 44 names, pinned by `all_expected_tools_are_registered` and `no_unexpected_tools_registered` in [`tests/conformance.rs`](tests/conformance.rs) and `test_client_allow_lists_match_registered_tool_surface` in [`src/cli/init.rs`](src/cli/init.rs). Resources, prompts, and skills are first-class protocol surfaces.
 
-Protocol (as of 2026-12-03, spec 025) uses vendored rmcp 3.10.0 to serve MCP 2026-07-28 alongside every legacy revision; the advertised set is a frozen allow-list in `supported_protocol_versions()` (`src/protocol/mod.rs`) — extend deliberately, never let a dependency bump widen it. rmcp is vendored with a lifecycle patch (`vendor/rmcp/SYMFORGE-PATCH.md`: discover-then-initialize sessions no longer demand per-request `_meta`), and because `[patch]` is ignored by crates.io installs, `cargo install symforge` keeps that bug until upstream ships the fix. Static list surfaces carry SEP-2549 cache hints (1h, `Public`); `resources/read` is pinned `ttl_ms=0`/`Private` (INV-4). **Mixed-surface deployment warning (FR-311c)**: `CacheScope::Public` on `tools/list` assumes ONE surface configuration per HTTP origin — operators serving different profiles or allow-lists under one HTTP origin must use separate public caches so clients receive the tools for their connection. Legacy roots binding (`bind_workspace_from_client_roots`) is on a deletion clock: when rmcp removes the deprecated Roots API (`Peer::list_roots`), that function is deleted and clients are directed to `index_folder`.
+Protocol (as_of 2026-12-03, spec 025) uses vendored rmcp 3.10.0, as pinned in `Cargo.lock`, to serve MCP 2026-07-28 alongside every legacy revision; the advertised set is a frozen allow-list in `supported_protocol_versions()` (`src/protocol/mod.rs`) — extend deliberately, never let a dependency bump widen it. rmcp is vendored with a lifecycle patch (`vendor/rmcp/SYMFORGE-PATCH.md`: discover-then-initialize sessions no longer demand per-request `_meta`), and because `[patch]` is ignored by crates.io installs, `cargo install symforge` keeps that bug until upstream ships the fix. Static list surfaces carry SEP-2549 cache hints (1h, `Public`); `resources/read` is pinned `ttl_ms=0`/`Private` (INV-4). **Mixed-surface deployment warning (FR-311c)**: `CacheScope::Public` on `tools/list` assumes ONE surface configuration per HTTP origin — operators serving different profiles or allow-lists under one HTTP origin must use separate public caches so clients receive the tools for their connection. Legacy roots binding (`bind_workspace_from_client_roots`) is on a deletion clock: when rmcp removes the deprecated Roots API (`Peer::list_roots`), that function is deleted and clients are directed to `index_folder`.
 
 Key source files:
 - `src/protocol/tools.rs` — Tool handlers, input structs, tests
