@@ -1033,7 +1033,7 @@ pub fn render_stubs(query: Option<&str>, limit: Option<usize>) -> String {
     let trimmed = query.map(str::trim).unwrap_or("");
     if trimmed.is_empty() {
         let mut out = String::from(
-            "# SymForge Code Mode — keyword-only Python functions (pass query to inspect TypedDict return fields)\n",
+            "# SymForge Code Mode — Python functions (pass query to inspect TypedDict return fields)\n",
         );
         for desc in CODE_READ_OPS {
             out.push_str(&render_signature_line(desc));

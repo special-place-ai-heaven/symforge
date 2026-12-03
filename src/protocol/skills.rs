@@ -30,24 +30,28 @@ pub const SKILL_CACHE_TTL_MS: u64 = 3_600_000;
 
 const MARKDOWN_MIME_TYPE: &str = "text/markdown";
 
-struct SkillSpec {
-    name: &'static str,
+pub(crate) struct SkillSpec {
+    pub(crate) name: &'static str,
     description: &'static str,
     required_tools: &'static [&'static str],
-    skill_md: &'static str,
-    references: &'static [(&'static str, &'static str)],
+    workflow: &'static str,
+    pub(crate) skill_md: &'static str,
+    pub(crate) references: &'static [(&'static str, &'static str)],
 }
 
-const EMBEDDED_SPECS: &[SkillSpec] = &[
+pub(crate) const EMBEDDED_SPECS: &[SkillSpec] = &[
     SkillSpec {
         name: "code-mode",
         description: "Chain multi-step symbol discovery, caller tracing, and impact analysis in one turn with SymForge code_execute.",
         required_tools: &["code_search", "code_execute"],
+        workflow: "Discover signatures, then chain reads in `code_execute` and check its notices.",
         skill_md: "\
 ---
 name: code-mode
 description: Chain multi-step symbol discovery, caller tracing, and impact analysis in one turn with SymForge code_execute.
 ---
+
+<!-- SYMFORGE MANAGED SKILL -->
 
 # SymForge Code Mode Playbook
 
@@ -78,6 +82,8 @@ Read `references/patterns.md` for ready-to-run `code_execute` scripts.
         references: &[(
             "patterns.md",
             "\
+<!-- SYMFORGE MANAGED SKILL -->
+
 # Multi-Step `code_execute` Recipes
 
 ## 1. Trace Symbol Definition + Top Non-Test Callers
@@ -107,11 +113,14 @@ sym_diff = diff_symbols()
         name: "safe-refactor",
         description: "Execute symbol-level structural edits safely using SymForge caller discovery, symforge_edit preview/apply, and symbol-diff verification.",
         required_tools: &["code_execute", "symforge_edit"],
+        workflow: "Trace callers, preview and apply with `symforge_edit`, then verify with `diff_symbols`.",
         skill_md: "\
 ---
 name: safe-refactor
 description: Execute symbol-level structural edits safely using SymForge caller discovery, symforge_edit preview/apply, and symbol-diff verification.
 ---
+
+<!-- SYMFORGE MANAGED SKILL -->
 
 # Safe Structural Refactoring with SymForge
 
@@ -133,6 +142,8 @@ Read `references/checklist.md` before cross-file signature or visibility changes
         references: &[(
             "checklist.md",
             "\
+<!-- SYMFORGE MANAGED SKILL -->
+
 # Structural Refactor Checklist
 
 - Verify `total_callers` via `symbol_context(name=..., path=..., include_tests=False)` (production callers) and `include_tests=True` (contract tests).
@@ -145,11 +156,14 @@ Read `references/checklist.md` before cross-file signature or visibility changes
         name: "triage-debug",
         description: "Isolate regressions and runtime bugs systematically using SymForge git-aware symbol diffs, caller chains, and repository knowledge.",
         required_tools: &["code_execute"],
+        workflow: "Check `what_changed`, `diff_symbols` and repository knowledge, then trace the failing call path.",
         skill_md: "\
 ---
 name: triage-debug
 description: Isolate regressions and runtime bugs systematically using SymForge git-aware symbol diffs, caller chains, and repository knowledge.
 ---
+
+<!-- SYMFORGE MANAGED SKILL -->
 
 # Regression & Bug Triage with SymForge
 
@@ -214,6 +228,24 @@ fn tools_allowed(required_tools: &[&str]) -> bool {
     required_tools
         .iter()
         .all(|tool| tool_callable_on_current_surface(tool))
+}
+
+pub(crate) fn code_workflow_summary() -> String {
+    let mut summary = String::new();
+    for spec in EMBEDDED_SPECS
+        .iter()
+        .filter(|spec| tools_allowed(spec.required_tools))
+    {
+        summary.push_str("# ");
+        summary.push_str(spec.name);
+        summary.push_str(": ");
+        summary.push_str(spec.workflow);
+        summary.push('\n');
+    }
+    if !summary.is_empty() {
+        summary.push('\n');
+    }
+    summary
 }
 
 /// Whether at least one embedded skill is callable on this process's active surface.

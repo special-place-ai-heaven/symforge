@@ -59,7 +59,8 @@ impl SymForgeServer {
         params: Parameters<CodeSearchInput>,
     ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
         let limit = params.0.limit.map(|n| n as usize);
-        let text = render_stubs(params.0.query.as_deref(), limit);
+        let mut text = super::skills::code_workflow_summary();
+        text.push_str(&render_stubs(params.0.query.as_deref(), limit));
         Ok(ResultStatus::new(OutcomeClass::Found).into_call_tool_result(text))
     }
 

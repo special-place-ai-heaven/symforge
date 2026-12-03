@@ -102,11 +102,15 @@ struct InitPaths {
 impl InitPaths {
     fn from_current_environment(home: &std::path::Path, working_dir: &std::path::Path) -> Self {
         let windows_appdata = std::env::var_os("APPDATA").map(PathBuf::from);
-        Self::from_home_working_dir_and_desktop_config(
+        let mut paths = Self::from_home_working_dir_and_desktop_config(
             home,
             working_dir,
             claude_desktop_config_path(home, windows_appdata),
-        )
+        );
+        let claude_dir = claude_config_dir(home);
+        paths.claude_settings = claude_dir.join("settings.json");
+        paths.claude_memory = claude_dir.join("CLAUDE.md");
+        paths
     }
 
     fn from_home_working_dir_and_desktop_config(
@@ -617,6 +621,7 @@ fn sync_single_omp_profile(
     })?;
     let prof_surface = effective_surface(prof_mcp);
     let prof_agents_md = prof_agent.join("AGENTS.md");
+    install_workflow_skills(&prof_agents_md, prof_surface)?;
     let guidance_sync = sync_guidance_markdown(&prof_agents_md, &guidance_block(prof_surface))?;
     if guidance_sync != ConfigSync::Unchanged {
         eprintln!(
@@ -983,10 +988,7 @@ pub fn install_code_skill_for_client(
     let body = render_symforge_code_skill_markdown(&bin_display);
     let mut targets: Vec<PathBuf> = Vec::new();
 
-    let claude_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir.join(".claude"));
+    let claude_config_dir = claude_config_dir(home_dir);
     let claude_installed = claude_config_dir.is_dir() || home_dir.join(".claude.json").exists();
     if client == InitClient::Claude || (client == InitClient::All && claude_installed) {
         targets.push(
@@ -1041,6 +1043,76 @@ pub fn install_code_skill_for_client(
             .with_context(|| format!("writing {}", skill_file.display()))?;
     }
     Ok(targets)
+}
+
+fn claude_config_dir(home: &std::path::Path) -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".claude"))
+}
+
+fn usable_skill_directory(path: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn managed_skill_file_writable(path: &std::path::Path) -> std::io::Result<bool> {
+    const MARKER: &[u8] = b"<!-- SYMFORGE MANAGED SKILL -->";
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {
+            let contents = std::fs::read(path)?;
+            let mut lines = contents
+                .split(|byte| *byte == b'\n')
+                .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+            match lines.next() {
+                Some(b"---") => Ok(lines
+                    .skip_while(|line| *line != b"---")
+                    .skip(1)
+                    .find(|line| !line.is_empty())
+                    == Some(MARKER)),
+                first => Ok(first == Some(MARKER)),
+            }
+        }
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn install_workflow_skills(guidance: &std::path::Path, surface: InitSurface) -> anyhow::Result<()> {
+    let Some(config_dir) = guidance.parent().filter(|_| surface == InitSurface::Code) else {
+        return Ok(());
+    };
+    let root = config_dir.join("skills");
+    if !usable_skill_directory(&root)? {
+        return Ok(());
+    }
+    for spec in crate::protocol::skills::EMBEDDED_SPECS {
+        let dir = root.join(spec.name);
+        let skill = dir.join("SKILL.md");
+        if !usable_skill_directory(&dir)? || !managed_skill_file_writable(&skill)? {
+            continue;
+        }
+        std::fs::create_dir_all(&dir)?;
+        crate::cli::harness_apply::atomic_write(&skill, spec.skill_md.as_bytes())
+            .with_context(|| format!("writing {}", skill.display()))?;
+        let references = dir.join("references");
+        if !spec.references.is_empty() && usable_skill_directory(&references)? {
+            std::fs::create_dir_all(&references)?;
+            for &(name, body) in spec.references {
+                let path = references.join(name);
+                if managed_skill_file_writable(&path)? {
+                    crate::cli::harness_apply::atomic_write(&path, body.as_bytes())
+                        .with_context(|| format!("writing {}", path.display()))?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn sanitize_double_quoted_shell_cmd(raw: &str) -> String {
@@ -1293,7 +1365,11 @@ fn run_init_with_paths(
         "Claude Code",
         "claude",
         &paths.claude_settings,
-        harness::harness_installed(HarnessId::ClaudeCode, &paths.claude_config),
+        harness::harness_installed(HarnessId::ClaudeCode, &paths.claude_config)
+            || paths
+                .claude_settings
+                .parent()
+                .is_some_and(std::path::Path::is_dir),
     ) {
         let mcp_sync = sync_claude_mcp_server(&paths.claude_config, &binary_path_str)?;
         eprintln!(
@@ -1302,6 +1378,7 @@ fn run_init_with_paths(
             paths.claude_config.display()
         );
         let surface = effective_surface(&paths.claude_config);
+        install_workflow_skills(&paths.claude_memory, surface)?;
 
         let hooks_sync = sync_hooks_into_settings_for(
             &paths.claude_settings,
@@ -1372,10 +1449,9 @@ fn run_init_with_paths(
             paths.codex_config.display()
         );
 
-        let guidance_sync = sync_guidance_markdown(
-            &paths.codex_agents,
-            &guidance_block(effective_surface(&paths.codex_config)),
-        )?;
+        let surface = effective_surface(&paths.codex_config);
+        install_workflow_skills(&paths.codex_agents, surface)?;
+        let guidance_sync = sync_guidance_markdown(&paths.codex_agents, &guidance_block(surface))?;
         eprintln!(
             "Codex guidance {} {}",
             guidance_sync.guidance_verb(),
@@ -1542,6 +1618,7 @@ fn run_init_with_paths(
             paths.opencode_config.display()
         );
         let surface = effective_surface(&paths.opencode_config);
+        install_workflow_skills(&paths.opencode_agents, surface)?;
         // OpenCode v2 falls back to `~/.claude/CLAUDE.md` when `~/.config/opencode/AGENTS.md`
         // is absent; creating a stub file would shadow the user's shared rules.
         let inherits_shared_rules = !paths.opencode_agents.exists()
@@ -1664,6 +1741,7 @@ fn run_init_with_paths(
             paths.omp_config.display()
         );
         let surface = effective_surface(&paths.omp_config);
+        install_workflow_skills(&paths.omp_agents, surface)?;
         let guidance_sync = sync_guidance_markdown(&paths.omp_agents, &guidance_block(surface))?;
         eprintln!(
             "Oh My Pi guidance {} {}",
@@ -6194,6 +6272,61 @@ url = 'http://127.0.0.1:9/mcp'
     }
 
     #[test]
+    fn ledger_mcp_7_init_installs_the_served_skills_and_references() {
+        use rmcp::model::ResourceContents;
+
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let _pick = SurfacePickGuard::set(Some(InitSurface::Code));
+        run_init_with_context(
+            InitClient::Codex,
+            home.path(),
+            cwd.path(),
+            std::path::Path::new(FAKE_BINARY),
+        )
+        .unwrap();
+        let root = home.path().join(".codex").join("skills");
+        let catalog = crate::protocol::skills::embedded_catalog();
+        for (name, relative) in [
+            ("code-mode", "SKILL.md"),
+            ("code-mode", "references/patterns.md"),
+            ("safe-refactor", "SKILL.md"),
+            ("safe-refactor", "references/checklist.md"),
+            ("triage-debug", "SKILL.md"),
+        ] {
+            let path = root.join(name).join(relative);
+            let local_bytes = std::fs::read(path)
+                .unwrap_or_else(|error| panic!("missing {name}/{relative}: {error}"));
+            let served = catalog
+                .read_resource(&format!("skill://{name}/{relative}"))
+                .unwrap()
+                .unwrap();
+            let ResourceContents::TextResourceContents { text, .. } = &served.contents[0] else {
+                panic!("expected a Markdown resource");
+            };
+            assert_eq!(local_bytes, text.as_bytes());
+        }
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn workflow_skill_install_preserves_personal_skill_and_reference() {
+        let home = tempfile::tempdir().unwrap();
+        let guidance = home.path().join("AGENTS.md");
+        let personal_skill = home.path().join("skills/triage-debug/SKILL.md");
+        let personal_reference = home.path().join("skills/code-mode/references/patterns.md");
+        for path in [&personal_skill, &personal_reference] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "My own file\r\n").unwrap();
+        }
+        install_workflow_skills(&guidance, InitSurface::Code).unwrap();
+        for path in [&personal_skill, &personal_reference] {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "My own file\r\n");
+        }
+        assert!(home.path().join("skills/code-mode/SKILL.md").is_file());
+    }
+
+    #[test]
     fn upsert_is_byte_stable_and_preserves_crlf() {
         let block = guidance_block(InitSurface::Code);
         let lf = upsert_markdown_block("# Host\n", &block);
@@ -6277,6 +6410,7 @@ url = 'http://127.0.0.1:9/mcp'
         .unwrap();
         let config = init_claude(kept.path(), None);
         assert_eq!(claude_surface_env(&config), "full");
+        assert!(!kept.path().join(".claude/skills").exists());
         let md = std::fs::read_to_string(kept.path().join(".claude").join("CLAUDE.md")).unwrap();
         assert!(
             md.contains("Direct tools:"),

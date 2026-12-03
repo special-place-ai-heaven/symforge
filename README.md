@@ -74,7 +74,7 @@ Prerequisite for prebuilt binaries: Node.js 18+ and npm on **Windows x64** (`sym
 npm install -g symforge
 symforge --version
 symforge init                            # register installed MCP clients
-symforge init --code-skill               # also write symforge-code/SKILL.md (Claude, Codex, OMP)
+symforge init --code-skill               # also install the shell-only symforge-code skill
 symforge init --code-skill --skill-only  # zero-MCP setup: write SKILL.md only, touch no MCP config
 ```
 
@@ -131,7 +131,9 @@ Details: [Tool Reference, Code Mode and CLI](https://github.com/special-place-ai
 
 ## Clients
 
-`symforge init` supports 13 MCP clients: `claude`, `claude-desktop`, `codex`, `gemini`, `grok`, `kilo-code`, `cursor`, `omp`, `cline`, `roo`, `vscode`, `copilot`, `continue`. Bare `symforge init` (`--client all`) configures installed user-scope clients, prints `skipped:` for absent ones (always including `skipped: Kilo Code ...`), and never writes workspace-local configs (`kilo-code`, `roo`, `vscode`, `continue`) unless you name `--client <name>` inside that repository. `symforge init --scan` previews HTTP attach state without writing (`--apply --serve-url <URL>` writes it). `--code-skill` writes `symforge-code/SKILL.md` into `~/.claude/skills/` (honoring `CLAUDE_CONFIG_DIR`), `~/.codex/skills/`, and `~/.omp/agent/skills/`.
+`symforge init` supports 13 MCP clients: `claude`, `claude-desktop`, `codex`, `gemini`, `grok`, `kilo-code`, `cursor`, `omp`, `cline`, `roo`, `vscode`, `copilot`, `continue`. Bare `symforge init` (`--client all`) configures installed user-scope clients, prints `skipped:` for absent ones (always including `skipped: Kilo Code ...`), and never writes workspace-local configs (`kilo-code`, `roo`, `vscode`, `continue`) unless you name `--client <name>` inside that repository. `symforge init --scan` previews HTTP attach state without writing (`--apply --serve-url <URL>` writes it).
+
+For code-mode installations in Claude Code, Codex, Oh My Pi and OpenCode, init installs `code-mode`, `safe-refactor` and `triage-debug` in the harness's skills directory. These files match the skills served over MCP and work when the client cannot discover MCP skills. `code_search` introduces the workflows before listing tool signatures. Add `--code-skill` for the separate shell-only `symforge-code` skill.
 
 Top-level CLI subcommands: `init`, `code` (`run`, `stubs`, `idioms`), `q` (alias `query`), `serve` (Streamable HTTP `/mcp` + `/admin`, default `[IP_ADDRESS]:8787`), `daemon`, `setup`, `admin`, `hook`, `trust`, `analytics`, and `update`.
 
