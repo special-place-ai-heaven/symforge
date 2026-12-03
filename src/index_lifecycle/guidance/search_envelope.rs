@@ -142,10 +142,10 @@ pub(crate) fn search_scope_summary(
     language_filter: Option<&LanguageId>,
     noise_policy: &search::NoisePolicy,
     include_personal_tooling: bool,
-    glob: Option<&str>,
-    exclude_glob: Option<&str>,
+    globs: (Option<&str>, Option<&str>),
     ranked: bool,
 ) -> String {
+    let (glob, exclude_glob) = globs;
     let mut parts = Vec::new();
     match path_scope {
         search::PathScope::Any => parts.push("repo-wide".to_string()),
@@ -460,8 +460,7 @@ mod tests {
             None,
             &noise,
             false,
-            None,
-            None,
+            (None, None),
             false,
         );
         assert_eq!(default_scope, super::DEFAULT_TEXT_SEARCH_SCOPE);
