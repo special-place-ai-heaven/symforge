@@ -574,7 +574,7 @@ ef0fa69c4969779f51f1c13250609b0e1072cf8ae63745d09dcb9faf36b54b39  protocol/mod.r
 
 82d82bb30549478ff48a6efd671cf6e2a6abdf9f5bfb7a490fc38f232bf9654e  protocol/prompts.rs
 
-7c5d2a86f977d718c0dafc95d02dfa526e1a013d482844552f5433fd79e18786  protocol/read_gate.rs
+7dc5bd2cf3439229a010f532c751f89b41271fa00c53046003f067d6f736f88b  protocol/read_gate.rs
 
 e7bfb83ee5ad80481d08ec56ed0c06fb01869e0b517d48b471cbc6ba64e57b6b  protocol/read_tools.rs
 

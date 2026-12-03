@@ -461,7 +461,7 @@ mod tests {
             callers,
             vec![(
                 "protocol/read_gate.rs".to_string(),
-                "disk_read_recording".to_string()
+                "disk_read_recording_with_limit".to_string()
             )],
             "the line re-read must be reached only through the disk-read lane"
         );
