@@ -449,6 +449,14 @@ fn missed_kind(op: CodeReadOp, result: &super::CodeReadResult) -> Option<&'stati
         Value::Array(rows)
             if op == CodeReadOp::GetSymbol
                 && !rows.is_empty()
+                && rows.iter().any(|row| row["refusal"] == "invalid_request")
+                && rows.iter().all(|row| row["refusal"].is_string()) =>
+        {
+            Some("invalid_request")
+        }
+        Value::Array(rows)
+            if op == CodeReadOp::GetSymbol
+                && !rows.is_empty()
                 && rows.iter().all(|row| {
                     matches!(
                         row["refusal"].as_str(),
@@ -1144,7 +1152,9 @@ fn execute_script_inner(
                                 let converted = json_to_monty(&val);
                                 match converted {
                                     Ok(obj) => {
-                                        if let Some(kind) = missed {
+                                        if let Some("invalid_request") = missed {
+                                            trail.count_failure("invalid_request");
+                                        } else if let Some(kind) = missed {
                                             trail.missed_calls += 1;
                                             trail.count_kind(kind);
                                         }
@@ -1384,6 +1394,53 @@ mod tests {
             failure_kinds: Vec::new(),
             lean_text: None,
         }
+    }
+
+    #[test]
+    fn release_review_medium_get_symbol_distinguishes_refused_and_mixed_batches() {
+        use crate::protocol::result_status::OutcomeClass;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn target() {}\n").unwrap();
+        let index = crate::live_index::LiveIndex::load(dir.path()).unwrap();
+        let backend = crate::codemode::LocalCodeBackend::new(
+            index,
+            Some(dir.path().to_path_buf()),
+            "symbol-batch-test",
+            None,
+        );
+
+        let refused = execute_script(
+            &ExecuteRequest::new(r#"get_symbol(targets=[{"path":"src/lib.rs"}])"#),
+            &backend,
+        );
+        let row = &refused.value.as_ref().unwrap()[0];
+        assert_eq!(row["refusal"], "invalid_request");
+        assert!(row["source"].is_null());
+        assert_eq!(refused.outcome_class(), OutcomeClass::InvalidRequest);
+
+        let mixed_refusal = execute_script(
+            &ExecuteRequest::new(
+                r#"get_symbol(targets=[{"path":"src/lib.rs"}, {"path":"missing.rs", "name":"absent"}])"#,
+            ),
+            &backend,
+        );
+        let rows = mixed_refusal.value.as_ref().unwrap().as_array().unwrap();
+        assert_eq!(rows[0]["refusal"], "invalid_request");
+        assert_eq!(rows[1]["refusal"], "not_found");
+        assert_eq!(mixed_refusal.outcome_class(), OutcomeClass::InvalidRequest);
+
+        let mixed = execute_script(
+            &ExecuteRequest::new(
+                r#"get_symbol(targets=[{"path":"src/lib.rs"}, {"path":"src/lib.rs", "name":"target"}])"#,
+            ),
+            &backend,
+        );
+        let rows = mixed.value.as_ref().unwrap().as_array().unwrap();
+        assert_eq!(rows[0]["refusal"], "invalid_request");
+        assert!(rows[1]["source"].as_str().unwrap().contains("fn target"));
+        assert_eq!(mixed.outcome_class(), OutcomeClass::Found);
     }
 
     #[test]
