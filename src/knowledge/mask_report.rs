@@ -101,6 +101,7 @@ pub fn secrets_headline<'a>(
     let mut tiers = [0_usize; 3];
     let mut top_files = std::collections::BTreeSet::new();
     let mut top: Vec<(MaskTier, &str, &MaskSpan)> = Vec::new();
+    let mut aws_ids_outside_key_fields = Vec::new();
     for (path, masks) in files {
         if masks
             .iter()
@@ -110,6 +111,10 @@ pub fn secrets_headline<'a>(
             continue;
         }
         for mask in masks {
+            if mask.rule_id == super::provider_tokens::WEAK_AWS_RULE_ID {
+                aws_ids_outside_key_fields.push((path, mask));
+                continue;
+            }
             let tier = mask_tier(path, mask);
             tiers[tier as usize] += 1;
             if tier <= MaskTier::Likely {
@@ -159,6 +164,24 @@ pub fn secrets_headline<'a>(
             "WARNING: the secret detector failed on {}; their whole content is shown as '*'. \
              {FINDINGS_ROUTE}",
             counted(unscanned, "file", "files"),
+        ));
+    }
+    if !aws_ids_outside_key_fields.is_empty() {
+        aws_ids_outside_key_fields.sort_unstable_by_key(|(path, mask)| (*path, mask.start));
+        let examples = aws_ids_outside_key_fields
+            .iter()
+            .take(HEADLINE_EXAMPLES)
+            .map(|(path, mask)| format!("{path}:{}", mask.line))
+            .collect::<Vec<_>>()
+            .join("; ");
+        lines.push(format!(
+            "WARNING: masked {} outside AWS access-key fields. Locations include {examples}. \
+             {FINDINGS_ROUTE}",
+            counted(
+                aws_ids_outside_key_fields.len(),
+                "AWS access key ID",
+                "AWS access key IDs"
+            ),
         ));
     }
     if tiers[2] > 0 && !lines.is_empty() {

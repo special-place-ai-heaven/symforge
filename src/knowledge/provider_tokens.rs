@@ -140,7 +140,9 @@ mod tests {
 
     #[test]
     fn masking_provider_aws_key_ids_without_key_context_stay_masked_at_low_tier() {
-        use super::super::masking::{MaskTier, compute_masks, mask_strict, mask_tier};
+        use super::super::masking::{
+            MaskTier, compute_masks, mask_strict, mask_tier, secrets_headline,
+        };
 
         for prefix in ["AKIA", "ASIA"] {
             let id = format!("{prefix}{}", "Z".repeat(16));
@@ -155,7 +157,38 @@ mod tests {
                 assert_eq!(masks.len(), 1);
                 assert_eq!(mask_tier("src/settings.yaml", &masks[0]), expected);
                 assert!(!mask_strict(&text).unwrap().contains(&id));
+                let warning =
+                    secrets_headline([("src/settings.yaml", masks.as_slice())].into_iter())
+                        .expect("recognized provider keys must produce a secret warning");
+                assert!(warning.contains("src/settings.yaml:1"));
+                assert!(!warning.contains(&id));
+                if expected == MaskTier::Low {
+                    assert!(warning.contains("1 AWS access key ID"));
+                }
             }
         }
+    }
+
+    #[test]
+    fn weak_provider_warning_omits_secret_values_in_key_metadata() {
+        use super::super::masking::{compute_masks, mask_strict, secrets_headline};
+
+        let weak_id = format!("{}{}", "AKIA", "Z".repeat(16));
+        let known_id = format!("{}{}", "ASIA", "Y".repeat(16));
+        let text = format!("request_id: {weak_id}\nAccessKeyId: {known_id}\n");
+        let path = "src/settings.yaml";
+        let mut masks = compute_masks(None, path, text.as_bytes());
+        assert_eq!(masks.len(), 2);
+        assert_eq!(masks[0].rule_id, WEAK_AWS_RULE_ID);
+        let masked = mask_strict(&text).unwrap();
+        assert!(!masked.contains(&weak_id) && !masked.contains(&known_id));
+        masks[0].key_name = Some(known_id.clone());
+
+        let warning = secrets_headline([(path, masks.as_slice())].into_iter()).unwrap();
+        assert!(warning.contains("src/settings.yaml:1"));
+        assert!(
+            !warning.contains(&weak_id) && !warning.contains(&known_id),
+            "secret warning must omit credential values even when key metadata repeats one"
+        );
     }
 }
