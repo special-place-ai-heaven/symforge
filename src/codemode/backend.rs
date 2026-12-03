@@ -4804,7 +4804,13 @@ mod integer_cap_tests {
         )
         .unwrap();
         let env_marker = "FR25_ENV_MARKER";
-        std::fs::write(repo.path().join(".env"), format!("# {env_marker}\n")).unwrap();
+        let env_key = format!("{env_marker}_{}", ["PASS", "WORD"].concat());
+        let env_value = ["uZ7d5", "Yp9T2", "kHm4X", "Ds8Nv"].concat();
+        std::fs::write(
+            repo.path().join(".env"),
+            format!("{env_key}={env_value}\n# {env_marker}\n"),
+        )
+        .unwrap();
         let shared = LiveIndex::load(repo.path()).unwrap();
         assert!(shared.read().get_file("Cargo.lock").is_none());
         assert!(shared.read().manifest_entries.iter().any(|entry| {
@@ -4888,9 +4894,25 @@ mod integer_cap_tests {
         assert_eq!(excluded.value, json!([]));
 
         let env = run(json!({"query": env_marker, "path_prefix": ".env"}));
-        assert_eq!(env.value.as_array().unwrap().len(), 1);
-        assert_eq!(env.value[0]["path"], ".env");
-        assert_eq!(env.value[0]["preview"], format!("# {env_marker}"));
+        let env_rows = env.value.as_array().unwrap();
+        assert_eq!(env_rows.len(), 2);
+        assert!(!env.value.to_string().contains(&env_value));
+        assert!(env_rows.iter().all(|row| row["path"] == ".env"));
+        let masked_assignment = format!("{env_key}={}", "*".repeat(env_value.len()));
+        assert!(
+            env_rows[0]["preview"]
+                .as_str()
+                .is_some_and(|preview| preview.starts_with(&masked_assignment)),
+            "exact-path search must preserve the assignment and mask its value byte for byte"
+        );
+        assert!(
+            env_rows[0]["masked_secrets"]
+                .as_str()
+                .is_some_and(|note| note.contains(&env_key))
+        );
+        assert_eq!(env_rows[1]["preview"], format!("# {env_marker}"));
+        assert!(env_rows[1].get("masked_secrets").is_none());
+        assert_eq!(env.completeness.withheld_files, 0);
 
         let denied_marker = "FR25_DENIED_MARKER";
         std::fs::write(
