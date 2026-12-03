@@ -314,7 +314,7 @@ impl SymForgeServer {
     }
 }
 
-const WITHHELD_FILES_MEANING: &str = "withheld_files counts files in this call's search scope that had no searchable text, such as oversized files or files awaiting verification after restore. They may or may not contain matches. withheld_listed names up to 10 of those paths with their reasons and lists each path once per execution. Files with detected secret values are searchable with the values masked; secret_findings lists the detections.";
+const WITHHELD_FILES_MEANING: &str = "withheld_files counts files in this call's search scope that had no searchable text, such as oversized files or files awaiting verification after restore. They may or may not contain matches. withheld_listed reports up to 10 distinct paths and their reasons across the entire execution. Files with detected secret values are searchable with the values masked; secret_findings lists the detections.";
 
 fn render_execute_call_result(
     mut outcome: crate::codemode::ExecuteOutcome,

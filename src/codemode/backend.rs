@@ -3410,9 +3410,15 @@ fn note_withheld<'a>(
 ) {
     let mut paths: Vec<&str> = paths.into_iter().collect();
     completeness.withheld_files = paths.len();
+    let remaining =
+        crate::live_index::search::WITHHELD_PATHS_LISTED.saturating_sub(already_listed.len());
     paths.retain(|path| !already_listed.contains(*path));
     paths.sort_unstable();
-    paths.truncate(crate::live_index::search::WITHHELD_PATHS_LISTED);
+    paths.dedup();
+    paths.truncate(remaining);
+    if paths.is_empty() {
+        return;
+    }
     let wanted: HashSet<&str> = paths.iter().copied().collect();
     let live = &generation.live;
     let dispositions: std::collections::HashMap<&str, &crate::domain::FileDisposition> =

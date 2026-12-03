@@ -281,6 +281,19 @@ async fn code_execute_notices_list_in_scope_withheld_files_and_mirror_them_in_me
         expected_second_listing(),
         "lib/held.rs was listed by the first notice: {tail}"
     );
+    for entry in refs["withheld_listed"].as_array().expect("listed metadata") {
+        assert_eq!(entry["reason"], "oversized", "{tail}");
+        assert_eq!(entry["rule_ids"], json!([]), "{tail}");
+    }
+    let all_listed: BTreeSet<&str> = std::iter::once("lib/held.rs")
+        .chain(listed.iter().copied())
+        .collect();
+    assert_eq!(all_listed.len(), 10, "execution-wide path cap: {tail}");
+    assert_eq!(
+        listed.len(),
+        9,
+        "remaining paths after the first notice: {tail}"
+    );
     assert_eq!(meta["notices"], tail["notices"], "{meta}");
     let meaning = tail["withheld_files_meaning"]
         .as_str()
@@ -314,7 +327,7 @@ async fn code_execute_notices_list_in_scope_withheld_files_and_mirror_them_in_me
 }
 
 fn expected_second_listing() -> Vec<String> {
-    (0..10).map(|i| format!("src/held_{i:02}.rs")).collect()
+    (0..9).map(|i| format!("src/held_{i:02}.rs")).collect()
 }
 
 #[tokio::test]
@@ -413,6 +426,118 @@ len(a) + len(b)",
         "the repeated call folds into the notice that listed lib/held.rs: {tail}"
     );
     assert_eq!(meta["notices"], tail["notices"], "{meta}");
+}
+
+#[tokio::test]
+async fn code_execute_caps_disjoint_and_repeated_withheld_paths_across_calls() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let (_dir, server) = withheld_listing_server();
+    let (tail, _) = {
+        let _surface = stel_surface_env::set_symforge_surface("code");
+        withheld_script_tail(
+            &server,
+            "a = search_text(query=\"add_pair\", path_prefix=\"lib\")\nb = find_references(name=\"add_pair\")\nc = find_references(name=\"add_pair\")\nlen(a) + len(b) + len(c)",
+        )
+        .await
+    };
+    let notices = tail["notices"].as_array().expect("notices");
+    assert_eq!(notices.len(), 2, "both scopes are reported: {tail}");
+    assert_eq!(notices[0]["withheld_files"], 1, "{tail}");
+    assert_eq!(notices[1]["more_calls"], 1, "{tail}");
+    let listed: Vec<&str> = notices
+        .iter()
+        .flat_map(|notice| notice["withheld_listed"].as_array().into_iter().flatten())
+        .map(|entry| entry["path"].as_str().expect("listed path"))
+        .collect();
+    assert!(
+        notices
+            .iter()
+            .skip(1)
+            .all(|notice| notice["withheld_files"] == 12),
+        "each find_references notice retains its scope count: {tail}"
+    );
+    let all: BTreeSet<&str> = listed.iter().copied().collect();
+    assert_eq!(listed.len(), 10, "execution-wide listed path cap: {tail}");
+    assert_eq!(
+        all.len(),
+        10,
+        "one execution-wide cap, no duplicate paths: {tail}"
+    );
+    assert!(
+        listed.contains(&"lib/held.rs"),
+        "first scope remains listed: {tail}"
+    );
+    assert_eq!(
+        listed
+            .iter()
+            .filter(|path| path.starts_with("src/held_"))
+            .count(),
+        9,
+        "remaining cap is shared by the second and repeated scope: {tail}"
+    );
+}
+
+#[test]
+fn code_runner_caps_examples_from_backends_with_per_call_budgets() {
+    use symforge::codemode::{
+        CodeBackendError, CodeModeRunner, CodeReadBackend, CodeReadCompleteness, CodeReadOp,
+        CodeReadResult, WithheldFileEntry, WithheldReason,
+    };
+
+    struct PerCallBudget;
+
+    impl CodeReadBackend for PerCallBudget {
+        fn execute_op(
+            &self,
+            _op: CodeReadOp,
+            _kwargs: serde_json::Map<String, Value>,
+        ) -> Result<Value, CodeBackendError> {
+            Ok(json!([]))
+        }
+
+        fn execute_op_with_completeness(
+            &self,
+            op: CodeReadOp,
+            kwargs: serde_json::Map<String, Value>,
+            _already_listed: &BTreeSet<String>,
+        ) -> Result<CodeReadResult, CodeBackendError> {
+            let prefix = kwargs["query"].as_str().unwrap();
+            let withheld_files = if prefix == "first" { 1 } else { 12 };
+            let withheld_listed = (0..withheld_files.min(10))
+                .map(|n| WithheldFileEntry {
+                    path: format!("{prefix}/{n}.rs"),
+                    reason: WithheldReason::Oversized,
+                    rule_ids: Vec::new(),
+                })
+                .collect();
+            Ok(CodeReadResult {
+                completeness: CodeReadCompleteness {
+                    withheld_files,
+                    withheld_listed,
+                    ..CodeReadCompleteness::default()
+                },
+                value: self.execute_op(op, kwargs)?,
+                withheld: Vec::new(),
+                notes: Vec::new(),
+            })
+        }
+    }
+
+    let result = CodeModeRunner::default().execute(
+        "search_text(query='first')\nsearch_text(query='second')",
+        &PerCallBudget,
+    );
+    let reported: Vec<_> = result
+        .notices
+        .iter()
+        .map(|notice| {
+            (
+                notice.completeness.withheld_files,
+                notice.completeness.withheld_listed.len(),
+            )
+        })
+        .collect();
+    assert_eq!(reported, [(1, 1), (12, 9)]);
 }
 
 #[tokio::test]

@@ -815,6 +815,10 @@ fn execute_script_inner(
                                     .completeness
                                     .withheld_listed
                                     .retain(|entry| !already_listed.contains(&entry.path));
+                                result.completeness.withheld_listed.truncate(
+                                    crate::live_index::search::WITHHELD_PATHS_LISTED
+                                        .saturating_sub(already_listed.len()),
+                                );
                                 if !result.completeness.is_empty() || !result.withheld.is_empty() {
                                     let seen = notices.iter_mut().find(|notice| {
                                         let same_shape = notice_args.iter().any(|(call, args)| {
