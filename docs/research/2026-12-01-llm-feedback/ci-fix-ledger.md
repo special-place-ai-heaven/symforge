@@ -59,11 +59,11 @@ Keep recognized provider IDs masked and report IDs outside AWS key fields even w
 
 ## Daemon wire compatibility
 
-The branch must be exactly one wire revision ahead of main. At main `d3ab2108` the revision is 5, and the release branch uses 6. Both named Windows tests passed and explicitly accept 6 and reject 5 and 7. The existing constant and tests satisfy the ruling.
+`origin/main` at `bb81ca4fbe203d293662f10e6b47147bbd9ab712` advertises wire revision 5. The release consolidates its unreleased wire changes into revision 6. At `fe916d6c`, the release advertised revision 8 and all three revised compatibility tests failed. The same tests pass after restoring revision 6, accepting 6 and rejecting 5, 7, and 8. The tested `src/daemon.rs` blob is `716c6716917f1019ec24c5aa6b6954e327c00b60`.
 
 | Audit item | Tests | Location | Observation and resolution |
 | --- | --- | --- | --- |
-| `ac488113` | `same_identity_cli_and_stdio_attach_require_the_code_revision`, `code_query_success_requires_current_revision_before_decoding_completeness` | `src/daemon.rs:1182` | Verified revision 6 against the current main value and the daemon's compatibility tests. No additional commit required. |
+| `ac488113` | `same_identity_cli_and_stdio_attach_require_the_code_revision`, `code_query_success_requires_current_revision_before_decoding_completeness`, `current_router_refuses_legacy_and_mismatched_code_query_requests` | `src/daemon.rs:1182` | Validates CLI and stdio attach, client response decoding, and the daemon router. |
 
 ## Lifecycle call boundary
 
