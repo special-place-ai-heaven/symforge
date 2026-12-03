@@ -32259,8 +32259,8 @@ mod tests {
             Some("./foo.rs".to_string())
         );
         assert_eq!(
-            normalize_search_text_glob(Some(" \\foo.rs ")),
-            Some("/foo.rs".to_string())
+            normalize_search_text_glob(Some(r" Cargo\.toml ")),
+            Some(r"Cargo\.toml".to_string())
         );
         assert_eq!(normalize_search_text_glob(Some("")), None);
         assert_eq!(normalize_search_text_glob(Some("  ")), None);

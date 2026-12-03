@@ -2406,25 +2406,8 @@ fn compile_text_glob(
     })
 }
 
-pub(crate) fn glob_separators_to_slash(pattern: &str) -> String {
-    let mut out = String::with_capacity(pattern.len());
-    let mut chars = pattern.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match (ch, chars.peek()) {
-            ('\\', Some('[' | ']' | '{' | '}' | '!' | '\\')) => {
-                out.push('\\');
-                out.extend(chars.next());
-            }
-            ('\\', _) => out.push('/'),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 pub(crate) fn text_glob_matcher(pattern: &str) -> Result<Option<GlobMatcher>, globset::Error> {
-    let pattern = glob_separators_to_slash(pattern);
-    let pattern = pattern.strip_prefix("./").unwrap_or(&pattern);
+    let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
     let (body, rooted) = match pattern.strip_prefix('/') {
         Some(rest) => (rest, true),
         None => (pattern, false),
@@ -5765,7 +5748,16 @@ mod tests {
     }
 
     #[test]
-    fn backslash_escapes_glob_brackets_and_still_separates_paths() {
+    fn release_review_medium_preserves_ripgrep_glob_escapes() {
+        let paths = ["Cargo.toml", "nested/Cargo.toml", "Cargo/.toml"];
+        assert_eq!(
+            glob_search_paths(&paths, Some(r"Cargo\.toml"), None),
+            vec!["Cargo.toml", "nested/Cargo.toml"]
+        );
+    }
+
+    #[test]
+    fn backslash_escapes_glob_brackets_without_becoming_a_path_separator() {
         let paths = [
             "app/[id]/page.tsx",
             "app/i/page.tsx",
@@ -5778,7 +5770,7 @@ mod tests {
         );
         assert_eq!(
             glob_search_paths(&paths, Some(r"src\*.rs"), None),
-            vec!["src/a.rs"]
+            Vec::<&str>::new()
         );
     }
 

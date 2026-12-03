@@ -65,7 +65,7 @@ pub(crate) fn normalize_search_text_glob(input: Option<&str>) -> Option<String> 
     input
         .map(str::trim)
         .filter(|pattern| !pattern.is_empty())
-        .map(search::glob_separators_to_slash)
+        .map(str::to_owned)
 }
 
 pub(crate) fn negated_glob_as_exclude<'a>(
