@@ -322,7 +322,7 @@ async fn tool_allow_list_over_http_lists_and_refuses() {
         .as_str()
         .unwrap_or_default();
     assert!(
-        text.contains("tools_allowed: 2 of 40: get_symbol, status"),
+        text.contains("tools_allowed: 2 of 41: get_symbol, status"),
         "{status}"
     );
 

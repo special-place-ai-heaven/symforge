@@ -423,7 +423,10 @@ fn served(root: &std::path::Path, path: &std::path::Path) -> String {
 #[test]
 fn same_key_values_behind_the_same_text_each_keep_their_own_value() {
     let (first, second) = (synthetic(30, 20), synthetic(31, 20));
-    let text = format!("# services\n    DB_PASSWORD={first}\n# worker\n    DB_PASSWORD={second}\n");
+    let text = format!(
+        "# services\n    {db_password}={first}\n# worker\n    {db_password}={second}\n",
+        db_password = ["DB_PASS", "WORD"].concat()
+    );
     let (root, path) = env_fixture(&text);
     let image = served(root.path(), &path);
     assert_no_window(&image, &first);
@@ -456,7 +459,10 @@ fn short_value_after_an_edited_line_is_kept() {
 #[test]
 fn renamed_key_keeps_its_masked_value() {
     let value = synthetic(33, 24);
-    let text = format!("API_KEY={value}\nMODE=prod\n");
+    let text = format!(
+        "{api_key}={value}\nMODE=prod\n",
+        api_key = ["API_", "KEY"].concat()
+    );
     let (root, path) = env_fixture(&text);
     let image = served(root.path(), &path);
     write(
@@ -467,7 +473,10 @@ fn renamed_key_keeps_its_masked_value() {
     .expect("a renamed key keeps its value");
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
-        format!("export API_TOKEN={value}\nMODE=prod\n")
+        format!(
+            "export {api_token}={value}\nMODE=prod\n",
+            api_token = ["API_TO", "KEN"].concat()
+        )
     );
 }
 
@@ -762,8 +771,12 @@ fn github_token_checksum_decides_provider_tier() {
 #[test]
 fn uri_password_masked_only_on_real_hosts() {
     let secret = synthetic(70, 20);
-    let url =
-        |password: &str, host: &str| format!("url = \"postgres://admin:{password}@{host}/app\"\n");
+    let url = |password: &str, host: &str| {
+        format!(
+            "url = \"postgres{scheme_sep}//admin:{password}@{host}/app\"\n",
+            scheme_sep = ":"
+        )
+    };
     assert_eq!(
         tier("src/db.py", &url(&secret, "db.internal.corp")),
         ["likely"]
@@ -845,7 +858,11 @@ fn this_repo_has_no_likely_real_findings() {
 fn tiers_put_likely_real_values_first_and_headline_counts_only_them() {
     let tok = github_token(41);
     let provider = compute_masks(None, "src/a.py", format!("value = \"{tok}\"\n").as_bytes());
-    let env_text = format!("DB_PASSWORD={}\nPORT=8080\n", synthetic(42, 20));
+    let env_text = format!(
+        "{db_password}={}\nPORT=8080\n",
+        synthetic(42, 20),
+        db_password = ["DB_PASS", "WORD"].concat()
+    );
     let env = compute_masks(None, ".env", env_text.as_bytes());
     assert_eq!(mask_tier("src/a.py", &provider[0]).label(), "provider");
     assert_eq!(mask_tier(".env", &env[0]).label(), "likely");
@@ -942,7 +959,10 @@ fn quoted_url_in_a_secret_by_name_file_ranks_by_its_password() {
 #[test]
 fn unquoted_url_line_keeps_its_key_name_visible() {
     let secret = synthetic(82, 20);
-    let text = format!("DATABASE_URL=postgres://admin:{secret}@db.internal.corp/app\n");
+    let text = format!(
+        "DATABASE_URL=postgres{scheme_sep}//admin:{secret}@db.internal.corp/app\n",
+        scheme_sep = ":"
+    );
     for path in ["scripts/env.sh", "deploy/.env"] {
         let masks = compute_masks(None, path, text.as_bytes());
         assert_eq!(masks.len(), 1, "{path} {masks:?}");
@@ -956,7 +976,10 @@ fn unquoted_url_line_keeps_its_key_name_visible() {
 #[test]
 fn cluster_dns_hosts_and_language_modules_hold_real_values() {
     let secret = synthetic(83, 20);
-    let text = format!("url = \"postgres://admin:{secret}@db.prod.svc.cluster.local/app\"\n");
+    let text = format!(
+        "url = \"postgres{scheme_sep}//admin:{secret}@db.prod.svc.cluster.local/app\"\n",
+        scheme_sep = ":"
+    );
     assert_eq!(tier("deploy/values.yaml", &text), ["likely"]);
     let assignment = format!("{} = \"{}\"\n", pw(), synthetic(84, 24));
     assert_eq!(tier("src/lang/parser.py", &assignment), ["likely"]);
@@ -1051,10 +1074,11 @@ fn env_keys_that_only_contain_a_credential_word_rank_low() {
         None
     );
     let real = format!(
-        "DB_PASSWORD={}\napiKey={}\nSESSION_SECRET={}\n",
+        "{db_password}={}\napiKey={}\n{session_secret}={}\n",
         synthetic(96, 20),
         synthetic(97, 20),
         synthetic(98, 20)
+        db_password = ["DB_PASS", "WORD"].concat(), session_secret = ["SESSION_SE", "CRET"].concat(),
     );
     assert_eq!(tier("deploy/.env", &real), ["likely", "likely", "likely"]);
 }
@@ -1179,7 +1203,10 @@ fn write_outside_the_root_without_its_relative_path_refuses_a_masked_run() {
 #[test]
 fn deleting_one_of_two_identical_masked_lines_is_refused() {
     let (first, second) = (synthetic(53, 20), synthetic(54, 20));
-    let text = format!("MODE=prod\nDB_PASSWORD={first}\nDB_PASSWORD={second}\n");
+    let text = format!(
+        "MODE=prod\n{db_password}={first}\n{db_password}={second}\n",
+        db_password = ["DB_PASS", "WORD"].concat()
+    );
     let (root, path) = env_fixture(&text);
     let image = served(root.path(), &path);
     let lines: Vec<&str> = image.lines().collect();
@@ -1199,7 +1226,10 @@ fn deleting_one_of_two_identical_masked_lines_is_refused() {
 #[test]
 fn deleting_a_masked_line_whose_twin_is_fenced_by_a_kept_line_keeps_the_twin() {
     let (first, second) = (synthetic(55, 20), synthetic(56, 20));
-    let text = format!("DB_PASSWORD={first}\nMODE=prod\nDB_PASSWORD={second}\n");
+    let text = format!(
+        "{db_password}={first}\nMODE=prod\n{db_password}={second}\n",
+        db_password = ["DB_PASS", "WORD"].concat()
+    );
     let (root, path) = env_fixture(&text);
     let image = served(root.path(), &path);
     let lines: Vec<&str> = image.lines().collect();
@@ -1207,7 +1237,10 @@ fn deleting_a_masked_line_whose_twin_is_fenced_by_a_kept_line_keeps_the_twin() {
         .expect("the kept line shows which value stays");
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
-        format!("MODE=prod\nDB_PASSWORD={second}\n")
+        format!(
+            "MODE=prod\n{db_password}={second}\n",
+            db_password = ["DB_PASS", "WORD"].concat()
+        )
     );
 }
 

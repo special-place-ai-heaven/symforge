@@ -2329,9 +2329,9 @@ fn search_text_matches_secret_values_and_keeps_pattern_failures_safe() {
     assert_eq!(
         out.notes,
         [
-            "call 2 search_text: invalid_args: Search pattern is invalid; its secret values were omitted.",
+            "call 2 search_text: invalid_request: Search pattern is invalid; pattern details were omitted.",
             "call 3 search_text: Treated the negated glob as an exclude_glob.",
-            "call 3 search_text: invalid_args: Invalid glob for `exclude_glob`; its secret values were omitted."
+            "call 3 search_text: invalid_request: Invalid glob for `exclude_glob`; pattern details were omitted."
         ]
     );
     let value = out.value.expect("search results");

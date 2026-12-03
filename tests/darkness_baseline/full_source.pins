@@ -28,7 +28,7 @@ aeb54f4fca8ebe08257c004025de6c9d1b0b077d09c8077e09ddd1675fe02c2b  cli/entry.rs
 
 1cec75f20525ff65c8be9715f49bcaa0cc98bb0beadd4857d8649bc8891b8d11  cli/harness_command.rs
 
-7a10ca209e6b9a5a926c4dd927ed8d8f448c6fc5863f1d2ae6ed96936da7cc2d  cli/hook.rs
+8e481904b6e48e7a2c511d3e02fde6c2aece51e09c88e20b1fcb9335641edc81  cli/hook.rs
 
 eec83b62042bd4885da7de7a5e2524b9ca5f9ce1e79b7aa7db900bcf5e63372f  cli/init.rs
 
@@ -48,7 +48,7 @@ afd6b2491b83645a0efbf5b6df1ce5898b9ec6450cc2bd17aaed56bc251660db  cli/update.rs
 
 6b5ebddfb76c15316c1ca393ba63fbf138c66556dbc04e5f2319d50fb6729e54  cli/version.rs
 
-0eb9f817dee4a48bc34019e6a9c0e3e43fe7a774b57b77281f6daa9d0ab92d28  codemode/backend.rs
+863aaec31687e92119358981c3be985d5d51e552dfb42244f310a21ef56c4713  codemode/backend.rs
 
 6dd7e044362f8fc8f296c94d66edb84856b81fd37a94f044e8bad4f27d81b404  codemode/catalog.rs
 
@@ -60,7 +60,7 @@ fda73ff2be90ff8096bad450703a37bcd93cbf961fd089cc0161afef9f7cfc0a  codemode/runne
 
 371981b6ba6e25774abae058deec8ea039b3b01f067d08a83bea8c3879c06489  codemode/value.rs
 
-b20c64323c6d0b822c27e70dd7a93580080a425ce04c60e134a0bd56767e563a  daemon.rs
+05b2fe9ccf66b8865fc8308b09a388cd3669c1278f1ff10e7bde2981b1a9e310  daemon.rs
 
 c0e9cf137e6e8fec1ac5eaad2d2b5565d625d85ec2d911065f642770013f17a4  discovery/mod.rs
 
@@ -342,7 +342,7 @@ ebbc03fbf152c3cc2a1bfcce719865734f063c8d5a1c344275abaec5a439f729  knowledge/f3_a
 
 292e70293ef28f8021c8be3f75f25a29ec1a362148981a4822d8b733c52c0a88  knowledge/markdown_boundary.rs
 
-f71f90cb4a764f55a82047e2f84a9d7588f663ec828ed01f14e913adbbb5ef4c  knowledge/mask_gate.rs
+1f44b527d6dd47193c61c8c00f1b6f3281549548d327c1fab309aee330419ff0  knowledge/mask_gate.rs
 
 32b1c3c32a2e1e03d2214fa3c39d3a7c9675591b3944c1e32ba77d025032760e  knowledge/mask_report.rs
 
@@ -350,7 +350,7 @@ f71f90cb4a764f55a82047e2f84a9d7588f663ec828ed01f14e913adbbb5ef4c  knowledge/mask
 
 e9c3b12b36bb8d47bb70f59485283ee3eb9207ec50fcbadcca800a5431d05ed7  knowledge/masking.rs
 
-fb328ac5c8ac3297785c66a9bf29ad9680e65f5b41d5c71df11fa30d28c7a514  knowledge/masking_tests.rs
+b5a31b107c03744b04e493e9dd9011546a9e76f01fcacf82b9b1cc4c5cd70839  knowledge/masking_tests.rs
 
 5f8b855a613bf89be9d50bcc1d47944ccc41122e6f0a8853463c9254744e73bd  knowledge/mod.rs
 
@@ -538,7 +538,7 @@ b3a33c9e3fe095810aaa6ffb6ba477dbe68811593ae687c28219078d1e2de0ff  protocol/ccr.r
 
 c0e9d9801b08df63b39366eb24fb8d0c69ee329f796c7a8c2c468b088b8785cd  protocol/conventions.rs
 
-1a3c73c3dd19fce2287bc30173208d7faad89fb374e0cf9ac0b72ae9ac847e14  protocol/deferred_stdio.rs
+ce1509ada5e0c4032d33d91819464360b14ea1de7ee1efc4898a06af0ec2063e  protocol/deferred_stdio.rs
 
 607f489e83331465535aa7518040d5d523e083073c9e4f0cf0b6393ad916a47f  protocol/edit.rs
 
@@ -598,7 +598,7 @@ fde52e48947999834ef67c835b4d83086a313cb42f6f16b4bc888fdbe59f5ee1  protocol/surfa
 
 ea8af001eb43ac3050dac1b976cfe2046206f862f17c70decb3ce600e77c0ba1  protocol/tool_contract.rs
 
-c7392096a2df298727df0cd62bb57f2643180505fa8151b86eeccbe824f1c005  protocol/tools.rs
+b205c24c4ff5e221c7057443b877f6db81783d2198d6381855621bebf0852d3c  protocol/tools.rs
 
 0eb7dcca3abac8755b17029b1c5330405770e49b5535c7e5bba1947cd277b853  protocol/tools/tests/find_references.rs
 

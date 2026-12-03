@@ -211,7 +211,7 @@ fn is_generic_rule(rule_id: &str) -> bool {
 }
 
 fn trailing_values(bytes: &[u8], value: Range<usize>) -> Vec<Range<usize>> {
-    let from = value.end;
+    let from = value.end + usize::from(is_string_literal(bytes, &value));
     let end = from
         .saturating_add(super::CONTEXT_ASSIGNMENT_SCAN_BOUND)
         .min(bytes.len());

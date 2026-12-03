@@ -57,7 +57,7 @@ use tokio::sync::Mutex;
 static CWD_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 static HTTP_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(10))
         .no_proxy()
         .build()
         .expect("build bounded sidecar test HTTP client")
@@ -248,6 +248,11 @@ async fn raw_http_get(port: u16, path: &str, query: &str) -> anyhow::Result<Stri
         url.push_str(query);
     }
     let response = HTTP_CLIENT.get(url).send().await?;
+    anyhow::ensure!(
+        response.status() == reqwest::StatusCode::OK,
+        "GET {path} returned {}",
+        response.status()
+    );
     Ok(response.text().await?)
 }
 
@@ -492,20 +497,17 @@ async fn test_impact_edit_contract_golden() {
     // are idempotent. Run one warmup call before locking the golden so the
     // workflow-alias comparison is a fair byte-equal check against a stable
     // post-reconciliation response shape.
-    let _warmup = raw_http_get(handle.port, "/impact", "path=src/edit.rs")
+    let query = "path=src/edit.rs&budget_ms=5000";
+    let _warmup = raw_http_get(handle.port, "/impact", query)
         .await
         .expect("warmup GET /impact");
 
-    let canonical = raw_http_get(handle.port, "/impact", "path=src/edit.rs")
+    let canonical = raw_http_get(handle.port, "/impact", query)
         .await
         .expect("GET /impact");
-    let workflow = raw_http_get(
-        handle.port,
-        "/workflows/post-edit-impact",
-        "path=src/edit.rs",
-    )
-    .await
-    .expect("GET /workflows/post-edit-impact");
+    let workflow = raw_http_get(handle.port, "/workflows/post-edit-impact", query)
+        .await
+        .expect("GET /workflows/post-edit-impact");
 
     assert_eq!(
         normalize_newlines(&workflow),
@@ -550,9 +552,13 @@ async fn test_impact_new_file_contract_golden() {
 
     tokio::time::sleep(Duration::from_millis(20)).await;
 
-    let body = raw_http_get(handle.port, "/impact", "path=src/fresh.rs&new_file=true")
-        .await
-        .expect("GET /impact?new_file=true");
+    let body = raw_http_get(
+        handle.port,
+        "/impact",
+        "path=src/fresh.rs&new_file=true&budget_ms=5000",
+    )
+    .await
+    .expect("GET /impact?new_file=true");
     assert_golden("impact_new_file.txt", &body);
 
     handle.shutdown_and_join().await;

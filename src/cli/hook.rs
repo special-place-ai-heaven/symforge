@@ -462,6 +462,13 @@ pub fn run_hook_with_input_at(
                         daemon
                             .project_enclosing_folder(&repo_root)
                             .and_then(|enclosing| {
+                                if let Some(file) = attributable_file(resolved.as_ref(), &input)
+                                    && let Ok(file) = dunce::canonicalize(file)
+                                    && let Some(tool_input) = input.tool_input.as_mut()
+                                {
+                                    tool_input.file_path =
+                                        Some(file.to_string_lossy().into_owned());
+                                }
                                 input.cwd = Some(enclosing.root.to_string_lossy().into_owned());
                                 let endpoint = endpoint_for(resolved.as_ref(), &input)?;
                                 Some((enclosing.root, endpoint))
@@ -585,7 +592,8 @@ pub fn run_hook_with_input_at(
     let first_deadline = if initial_endpoint_is_daemon {
         deadline
     } else {
-        Instant::now() + time_left(deadline).unwrap_or_default() / 2
+        let now = Instant::now().min(deadline);
+        now + deadline.duration_since(now) / 2
     };
     let (body, outcome, outcome_session_id) = match sync_enrichment_http_get(
         port,
@@ -1601,8 +1609,7 @@ impl DaemonView {
 }
 
 fn daemon_get(port: u16, path: &str, deadline: Instant) -> Result<String, DaemonMiss> {
-    let remaining = time_left(deadline).ok_or(DaemonMiss::NotServed)?;
-    match sync_http_response_with_timeout(port, path, String::new(), remaining) {
+    match sync_http_response_until(port, path, String::new(), deadline) {
         Ok(response) if (200..=299).contains(&response.status_code) => Ok(response.body),
         Err(HttpError::ConnectFailed) => Err(DaemonMiss::Unreachable),
         _ => Err(DaemonMiss::NotServed),
@@ -1761,6 +1768,7 @@ enum EnrichmentHttpResult {
 #[derive(Debug, PartialEq, Eq)]
 enum HttpError {
     ConnectFailed,
+    NotSent,
     DeadlinePassed,
     Malformed,
 }
@@ -1789,19 +1797,16 @@ fn transfer_error(error: std::io::Error) -> HttpError {
     }
 }
 
-fn sync_http_response_with_timeout(
+fn sync_http_response_until(
     port: u16,
     path: &str,
     query: String,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<HttpResponse, HttpError> {
-    if timeout.is_zero() {
-        return Err(HttpError::DeadlinePassed);
-    }
-    let deadline = Instant::now() + timeout;
+    let remaining = time_left(deadline).ok_or(HttpError::NotSent)?;
     let mut stream = TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        timeout.min(CONNECT_DEADLINE),
+        remaining.min(CONNECT_DEADLINE),
     )
     .map_err(|_| HttpError::ConnectFailed)?;
 
@@ -1821,7 +1826,7 @@ fn sync_http_response_with_timeout(
         "GET {request_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_header}Connection: close\r\n\r\n"
     );
 
-    let remaining = time_left(deadline).ok_or(HttpError::DeadlinePassed)?;
+    let remaining = time_left(deadline).ok_or(HttpError::NotSent)?;
     stream
         .set_write_timeout(Some(remaining))
         .map_err(transfer_error)?;
@@ -1969,8 +1974,9 @@ fn sync_enrichment_http_get(
         return EnrichmentHttpResult::NotSent;
     };
     let query = with_impact_budget(path, query, timeout);
-    match sync_http_response_with_timeout(port, path, query, timeout) {
+    match sync_http_response_until(port, path, query, deadline) {
         Ok(response) => classify_enrichment_response(response),
+        Err(HttpError::NotSent) => EnrichmentHttpResult::NotSent,
         Err(HttpError::DeadlinePassed) => EnrichmentHttpResult::TimedOut,
         Err(HttpError::ConnectFailed | HttpError::Malformed) => EnrichmentHttpResult::Unavailable,
     }
@@ -2759,11 +2765,11 @@ mod tests {
                 let _ = stream.read(&mut chunk);
             }
         });
-        let result = sync_http_response_with_timeout(
+        let result = sync_http_response_until(
             port,
             "/v1/context",
             String::new(),
-            Duration::from_millis(50),
+            Instant::now() + Duration::from_millis(50),
         );
         server.join().expect("fixture server");
         result
@@ -2824,10 +2830,15 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
+        let deadline = Instant::now();
 
         assert_eq!(
-            sync_enrichment_http_get(port, "/outline", String::new(), Instant::now()),
+            sync_enrichment_http_get(port, "/outline", String::new(), deadline),
             EnrichmentHttpResult::NotSent
+        );
+        assert_eq!(
+            sync_http_response_until(port, "/outline", String::new(), deadline),
+            Err(HttpError::NotSent)
         );
         assert!(
             listener.accept().is_err(),
@@ -2997,20 +3008,20 @@ mod tests {
             listener.local_addr().expect("address").port()
         };
         assert_eq!(
-            sync_http_response_with_timeout(
+            sync_http_response_until(
                 closed_port,
                 "/outline",
                 String::new(),
-                Duration::from_secs(1)
+                Instant::now() + Duration::from_secs(1)
             ),
             Err(HttpError::ConnectFailed)
         );
         assert_eq!(
-            sync_http_response_with_timeout(
+            sync_http_response_until(
                 closed_port,
                 "/outline",
                 String::new(),
-                CONNECT_DEADLINE / 4
+                Instant::now() + CONNECT_DEADLINE / 4
             ),
             Err(HttpError::ConnectFailed),
             "a port that never accepted is unreachable even when the budget ends before the refusal"
@@ -3020,11 +3031,11 @@ mod tests {
         let silent_port = silent.local_addr().expect("silent address").port();
         let started = Instant::now();
         assert_eq!(
-            sync_http_response_with_timeout(
+            sync_http_response_until(
                 silent_port,
                 "/outline",
                 String::new(),
-                Duration::from_millis(300)
+                started + Duration::from_millis(300)
             ),
             Err(HttpError::DeadlinePassed)
         );

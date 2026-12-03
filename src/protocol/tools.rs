@@ -35084,13 +35084,9 @@ mod tests {
         }
     }
 
-    /// A recorded demotion whose path is now a FIFO refuses at once: the gate
-    /// never opens a non-regular file, which would block until a writer
-    /// appeared. The same path with no demotion must fail closed on the
-    /// disclosure read rather than blocking there instead.
     #[cfg(unix)]
     #[test]
-    fn recorded_demotion_refusal_does_not_open_a_fifo() {
+    fn disk_read_refuses_a_fifo_even_with_a_legacy_demotion() {
         let (repo, mut live) = admission_probe_repo();
         let probe = repo.path().join("src/probe.rs");
         fs::remove_file(&probe).expect("remove probe");
@@ -35105,12 +35101,7 @@ mod tests {
         )];
         let budget = Duration::from_secs(5);
         let refusal = admit_disk_read_within(live.clone(), "src/probe.rs", probe.clone(), budget)
-            .expect_err("a recorded demotion must refuse");
-        assert!(
-            refusal.contains("secret.context-assignment") && !refusal.contains(" at line"),
-            "shape: {}",
-            refusal_shape(&refusal)
-        );
+            .expect_err("a FIFO with a legacy demotion is not admissible content");
 
         live.manifest_entries.clear();
         let plain = admit_disk_read_within(live, "src/probe.rs", probe, budget)
@@ -35120,6 +35111,7 @@ mod tests {
             "shape: {}",
             refusal_shape(&plain)
         );
+        assert!(refusal == plain, "legacy demotion changed the FIFO refusal");
     }
 
     /// `/dev/zero` is a character device. An unguarded `read_to_end` never

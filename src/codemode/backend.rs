@@ -1467,7 +1467,7 @@ fn execute_value_on_generation(
                     ..
                 } if crate::knowledge::guard_query(pattern).is_err() => {
                     CodeBackendError::invalid_args(
-                        "Search pattern is invalid; its secret values were omitted.",
+                        "Search pattern is invalid; pattern details were omitted.",
                     )
                 }
                 crate::live_index::search::TextSearchError::UnsupportedStructuralLanguage {
@@ -1484,7 +1484,7 @@ fn execute_value_on_generation(
                     ..
                 } if crate::knowledge::guard_query(pattern).is_err() => {
                     CodeBackendError::invalid_args(format!(
-                        "Invalid glob for `{field}`; its secret values were omitted."
+                        "Invalid glob for `{field}`; pattern details were omitted."
                     ))
                 }
                 other => CodeBackendError::invalid_args(
