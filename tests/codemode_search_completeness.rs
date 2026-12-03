@@ -59,6 +59,7 @@ fn run(repo: &TempDir, script: &str) -> Value {
 }
 
 const RUST_SCOPE: &[&str] = &["src/withheld_fixture.rs"];
+const RUST_SCOPE_WITH_TESTS: &[&str] = &["src/tests/withheld_test.rs", "src/withheld_fixture.rs"];
 const SYMBOL_SCOPE: &[&str] = &["src/withheld_fixture.rs", "src/withheld_language.py"];
 const RUST_CORPUS: &[&str] = &[
     "other/withheld_outside.rs",
@@ -135,18 +136,23 @@ fn empty_and_count_searches_report_scoped_catalog_withholding_without_rows() {
         r#"
 miss = search_text(query="no_fixture_match", path_prefix="src", language="rust")
 counts = search_text(query="witness_marker", group_by="count", path_prefix="src", language="rust", limit=1, max_per_file=1)
-{"empty": miss, "counts": counts}
+filtered_miss = search_text(query="no_fixture_match", path_prefix="src", language="rust", include_tests=False)
+filtered_counts = search_text(query="witness_marker", group_by="count", path_prefix="src", language="rust", limit=1, max_per_file=1, include_tests=False)
+{"empty": miss, "counts": counts, "filtered": [filtered_miss, filtered_counts]}
 "#,
     );
+    let counts = json!([{"path": "src/a.rs", "count": 2}]);
     assert_eq!(
         output["value"],
-        json!({"empty": [], "counts": [{"path": "src/a.rs", "count": 2}]})
+        json!({"empty": [], "counts": counts, "filtered": [[], counts]})
     );
     assert_eq!(
         output["notices"],
         listed_once(vec![
-            notice(1, "search_text", 0, RUST_SCOPE),
-            notice(2, "search_text", 1, RUST_SCOPE),
+            notice(1, "search_text", 0, RUST_SCOPE_WITH_TESTS),
+            notice(2, "search_text", 1, RUST_SCOPE_WITH_TESTS),
+            notice(3, "search_text", 0, RUST_SCOPE),
+            notice(4, "search_text", 1, RUST_SCOPE),
         ])
     );
     assert!(!output["value"].to_string().contains("withheld_fixture.rs"));
@@ -167,7 +173,7 @@ structural = search_text(query="target::witness_target()", structural=True, path
     assert_eq!(
         output["notices"],
         listed_once(vec![
-            notice(1, "search_text", 2, RUST_SCOPE),
+            notice(1, "search_text", 2, RUST_SCOPE_WITH_TESTS),
             notice(2, "search_text", 2, RUST_SCOPE),
         ])
     );
@@ -411,7 +417,7 @@ fn scalar_and_bare_empty_list_both_keep_notices() {
     assert_eq!(empty["value"], json!([]));
     assert_eq!(
         empty["notices"],
-        json!([notice(1, "search_text", 0, RUST_SCOPE)])
+        json!([notice(1, "search_text", 0, RUST_SCOPE_WITH_TESTS)])
     );
     let scalar = run(
         &repo,
@@ -420,7 +426,7 @@ fn scalar_and_bare_empty_list_both_keep_notices() {
     assert_eq!(scalar["value"], 1);
     assert_eq!(
         scalar["notices"],
-        json!([notice(1, "search_text", 2, RUST_SCOPE)])
+        json!([notice(1, "search_text", 2, RUST_SCOPE_WITH_TESTS)])
     );
 }
 
@@ -469,7 +475,7 @@ fn q_keeps_rows_and_reports_completeness_on_json_stdout() {
     assert_eq!(output["value"], json!([]));
     assert_eq!(
         output["notices"],
-        json!([notice(1, "search_text", 0, RUST_SCOPE)])
+        json!([notice(1, "search_text", 0, RUST_SCOPE_WITH_TESTS)])
     );
 }
 
