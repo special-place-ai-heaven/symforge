@@ -8467,13 +8467,11 @@ impl Actor for MyActor {
     #[test]
     fn test_find_dependents_rust_root_module_preserves_uncertain_bindings() {
         let fixture = "tests/fixtures/rust/service.rs";
-        for declaration in [
-            "#[path = \"../tests/fixtures/rust/service.rs\"] mod service;",
-            "# [ path = \"../tests/fixtures/rust/service.rs\"] mod service;",
-            "#[cfg_attr(feature = \"fixture\", path = \"../tests/fixtures/rust/service.rs\")] mod service;",
-            "mod service { pub struct OrderSnapshot; }",
-            "",
-        ] {
+        let path_attributes =
+            include_str!("../../tests/fixtures/rust/root-module-path-attributes.txt").lines();
+        assert_eq!(path_attributes.clone().count(), 3);
+        for declaration in path_attributes.chain(["mod service { pub struct OrderSnapshot; }", ""])
+        {
             let source = format!(
                 "{declaration}\nuse service::OrderSnapshot; fn read(_: OrderSnapshot) {{}}"
             );
