@@ -7,6 +7,12 @@ on:
       - "v*"
   pull_request:
   workflow_dispatch:
+    inputs:
+      full_suite:
+        description: Run the serial suite and performance smoke checks
+        required: false
+        type: boolean
+        default: false
   schedule:
     - cron: "17 4 * * *"
 
@@ -838,7 +844,7 @@ jobs:
   # runs them the old way, one test thread per binary, every day and on demand.
   serial-suite:
     needs: plan
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full_suite == true) }}
     runs-on: ${{ fromJSON(needs.plan.outputs.linux) }}
     permissions:
       actions: write
@@ -881,7 +887,7 @@ jobs:
           fi
   performance-smoke:
     needs: plan
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full_suite == true) }}
     runs-on: ${{ fromJSON(needs.plan.outputs.linux) }}
     permissions:
       actions: write
