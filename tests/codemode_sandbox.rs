@@ -2308,7 +2308,7 @@ fn secret_in_reference_query_is_a_value_and_one_safe_note() {
 }
 
 #[test]
-fn search_text_matches_secret_values_and_keeps_regex_failure_safe() {
+fn search_text_matches_secret_values_and_keeps_pattern_failures_safe() {
     let canary = "synthetic-canary-data";
     let query = format!(
         "-----BEGIN {kind} KEY----- {canary} -----END {kind} KEY-----",
@@ -2317,25 +2317,29 @@ fn search_text_matches_secret_values_and_keeps_regex_failure_safe() {
     let source = format!("# {query}\ndef callback():\n    return 42\n");
     let (_dir, backend) = repo_backend(&[("src/key.py", &source)]);
     let script = format!(
-        "[search_text(query={}), search_text(query={}, regex=True), 42]",
+        "[search_text(query={}), search_text(query={}, regex=True), search_text(query='callback', glob={}), 42]",
         json!(query),
-        json!(format!("{query}["))
+        json!(format!("{query}[")),
+        json!(format!("!{query}["))
     );
     let out = CodeModeRunner::default().execute(&script, &backend);
     assert_eq!(out.status, ExecuteStatus::Ok);
-    assert_eq!(out.failed_calls, 1);
+    assert_eq!(out.failed_calls, 2);
     assert!(!serde_json::to_string(&out).unwrap().contains(canary));
     assert_eq!(
         out.notes,
         [
-            "call 2 search_text: invalid_args: Search pattern is invalid; its secret values were omitted."
+            "call 2 search_text: invalid_args: Search pattern is invalid; its secret values were omitted.",
+            "call 3 search_text: Treated the negated glob as an exclude_glob.",
+            "call 3 search_text: invalid_args: Invalid glob for `exclude_glob`; its secret values were omitted."
         ]
     );
     let value = out.value.expect("search results");
     assert_eq!(value[0][0]["path"], "src/key.py");
     assert!(value[0][0]["preview"].as_str().unwrap().contains('*'));
     assert_eq!(value[1], json!([]));
-    assert_eq!(value[2], 42);
+    assert_eq!(value[2], json!([]));
+    assert_eq!(value[3], 42);
 }
 
 fn repo_backend(

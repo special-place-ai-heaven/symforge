@@ -1336,16 +1336,25 @@ fn execute_value_on_generation(
                     None,
                 )
             {
-                notes.push(
-                    match input.exclude_glob.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
-                        Some(exclude) => format!(
-                            "Treated glob \"!{negated}\" as a second exclude_glob next to \"{exclude}\"."
-                        ),
-                        None => {
-                            format!("Treated glob \"!{negated}\" as exclude_glob \"{negated}\".")
-                        }
-                    },
-                );
+                let exclude = input
+                    .exclude_glob
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty());
+                let sensitive = [Some(negated), exclude]
+                    .into_iter()
+                    .flatten()
+                    .any(|pattern| crate::knowledge::guard_query(pattern).is_err());
+                notes.push(match (sensitive, exclude) {
+                    (true, Some(_)) => "Treated the negated glob as a second exclude_glob.".to_owned(),
+                    (true, None) => "Treated the negated glob as an exclude_glob.".to_owned(),
+                    (false, Some(exclude)) => format!(
+                        "Treated glob \"!{negated}\" as a second exclude_glob next to \"{exclude}\"."
+                    ),
+                    (false, None) => {
+                        format!("Treated glob \"!{negated}\" as exclude_glob \"{negated}\".")
+                    }
+                });
             }
             let row_limit = input.limit;
             let per_file = input.max_per_file.unwrap_or(5) as usize;
@@ -1466,8 +1475,17 @@ fn execute_value_on_generation(
                     ..
                 } if crate::knowledge::guard_query(pattern).is_err() => {
                     CodeBackendError::invalid_args(
-                        "No indexed file has a grammar for this structural search.",
+                        "No supported grammar was found in the structural search scope.",
                     )
+                }
+                crate::live_index::search::TextSearchError::InvalidGlob {
+                    field,
+                    ref pattern,
+                    ..
+                } if crate::knowledge::guard_query(pattern).is_err() => {
+                    CodeBackendError::invalid_args(format!(
+                        "Invalid glob for `{field}`; its secret values were omitted."
+                    ))
                 }
                 other => CodeBackendError::invalid_args(
                     crate::index_lifecycle::guidance::search_render::text_search_error_text(&other),
