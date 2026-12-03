@@ -8,6 +8,7 @@ use symforge::cli::init::{
     merge_hooks_into_settings, register_codex_mcp_server, register_kilo_mcp_server,
     run_init_with_context,
 };
+use symforge::stel::CODE_TOOL_NAMES;
 /// Integration tests for `symforge init` — proves idempotent hook installation.
 ///
 /// Tests use a temporary directory in place of `~/.claude/settings.json` via the
@@ -1589,10 +1590,7 @@ fn drive_stdio_mcp(name: &str, command: &str, args: &[String]) {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    assert!(
-        names.contains(&"health"),
-        "{name}: health missing from {names:?}"
-    );
+    assert_eq!(names.as_slice(), CODE_TOOL_NAMES, "{name}");
     write_line(
         &mut stdin,
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"health","arguments":{}}}"#,
