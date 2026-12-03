@@ -1131,7 +1131,7 @@ async fn sep2640_skills_over_http() {
     let skill_items = skills["skills"].as_array().expect("skills array");
     assert_eq!(skill_items.len(), 3);
 
-    let code_mode_uri = "skill://symforge-code-mode/SKILL.md";
+    let code_mode_uri = "skill://code-mode/SKILL.md";
     let got = client
         .call(
             "skills/get",
@@ -1139,12 +1139,12 @@ async fn sep2640_skills_over_http() {
             &modern_headers("skills/get"),
         )
         .await;
-    assert_eq!(got["skill"]["frontmatter"]["name"], "symforge-code-mode");
+    assert_eq!(got["skill"]["frontmatter"]["name"], "code-mode");
 
     let dir_read = client
         .call(
             "resources/directory/read",
-            with_modern_meta(json!({"uri": "skill://symforge-code-mode/references"})),
+            with_modern_meta(json!({"uri": "skill://code-mode/references"})),
             &modern_headers("resources/directory/read"),
         )
         .await;

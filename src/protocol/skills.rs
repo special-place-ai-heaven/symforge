@@ -9,6 +9,7 @@
 //! (`required_tools`) and is advertised/served only when every required tool is
 //! callable on the active process surface (`SYMFORGE_SURFACE` + `SYMFORGE_TOOLS`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
@@ -39,12 +40,12 @@ struct SkillSpec {
 
 const EMBEDDED_SPECS: &[SkillSpec] = &[
     SkillSpec {
-        name: "symforge-code-mode",
+        name: "code-mode",
         description: "Chain multi-step symbol discovery, caller tracing, and impact analysis in one turn with SymForge code_execute.",
         required_tools: &["code_search", "code_execute"],
         skill_md: "\
 ---
-name: symforge-code-mode
+name: code-mode
 description: Chain multi-step symbol discovery, caller tracing, and impact analysis in one turn with SymForge code_execute.
 ---
 
@@ -103,12 +104,12 @@ sym_diff = diff_symbols()
         )],
     },
     SkillSpec {
-        name: "symforge-safe-refactor",
+        name: "safe-refactor",
         description: "Execute symbol-level structural edits safely using SymForge caller discovery, symforge_edit preview/apply, and symbol-diff verification.",
         required_tools: &["code_execute", "symforge_edit"],
         skill_md: "\
 ---
-name: symforge-safe-refactor
+name: safe-refactor
 description: Execute symbol-level structural edits safely using SymForge caller discovery, symforge_edit preview/apply, and symbol-diff verification.
 ---
 
@@ -141,12 +142,12 @@ Read `references/checklist.md` before cross-file signature or visibility changes
         )],
     },
     SkillSpec {
-        name: "symforge-triage-debug",
+        name: "triage-debug",
         description: "Isolate regressions and runtime bugs systematically using SymForge git-aware symbol diffs, caller chains, and repository knowledge.",
         required_tools: &["code_execute"],
         skill_md: "\
 ---
-name: symforge-triage-debug
+name: triage-debug
 description: Isolate regressions and runtime bugs systematically using SymForge git-aware symbol diffs, caller chains, and repository knowledge.
 ---
 
@@ -329,9 +330,10 @@ impl EmbeddedSkillCatalog {
 
     /// Answer `skills/get`; returns `-32602` (`invalid_params`) when unknown or gated off.
     pub fn get_skill(&self, uri: &str) -> Result<GetSkillResult, McpError> {
+        let canonical_uri = canonical_uri(uri);
         self.skills
             .iter()
-            .find(|entry| entry.skill.uri == uri && tools_allowed(entry.required_tools))
+            .find(|entry| entry.skill.uri == canonical_uri && tools_allowed(entry.required_tools))
             .map(|entry| {
                 GetSkillResult::new(entry.skill.clone())
                     .with_ttl_ms(SKILL_CACHE_TTL_MS)
@@ -347,7 +349,7 @@ impl EmbeddedSkillCatalog {
         }
         Some(
             self.files
-                .get(uri)
+                .get(canonical_uri(uri).as_ref())
                 .filter(|file| tools_allowed(file.required_tools))
                 .map(|file| {
                     let contents =
@@ -375,7 +377,7 @@ impl EmbeddedSkillCatalog {
         }
         let uri = request.uri.as_str();
         self.directories
-            .get(uri)
+            .get(canonical_uri(uri).as_ref())
             .filter(|dir| tools_allowed(dir.required_tools))
             .map(|dir| {
                 ReadResourceDirectoryResult::with_all_items(dir.items.clone())
@@ -383,6 +385,13 @@ impl EmbeddedSkillCatalog {
                     .with_cache_scope(CacheScope::Public)
             })
             .ok_or_else(|| McpError::invalid_params(format!("not a directory: {uri}"), None))
+    }
+}
+
+fn canonical_uri(uri: &str) -> Cow<'_, str> {
+    match uri.strip_prefix("skill://symforge-") {
+        Some(path) => Cow::Owned(format!("{SKILL_URI_PREFIX}{path}")),
+        None => Cow::Borrowed(uri),
     }
 }
 
@@ -436,6 +445,55 @@ mod tests {
     }
 
     #[test]
+    fn ledger_mcp_5_skill_names_are_short_and_legacy_uris_resolve() {
+        let catalog = embedded_catalog();
+        let names: Vec<_> = catalog
+            .skills
+            .iter()
+            .map(|entry| entry.skill.frontmatter.name.as_str())
+            .collect();
+        assert_eq!(names, ["code-mode", "safe-refactor", "triage-debug"]);
+        for (name, reference) in [
+            ("code-mode", Some("patterns.md")),
+            ("safe-refactor", Some("checklist.md")),
+            ("triage-debug", None),
+        ] {
+            let canonical = format!("skill://{name}");
+            let legacy = format!("skill://symforge-{name}");
+            let canonical_skill = catalog.get_skill(&format!("{canonical}/SKILL.md")).unwrap();
+            let legacy_skill = catalog.get_skill(&format!("{legacy}/SKILL.md")).unwrap();
+            assert_eq!(legacy_skill.skill.uri, canonical_skill.skill.uri);
+            let legacy_directory = catalog
+                .read_resource_directory(&ReadResourceDirectoryRequestParams::new(&legacy))
+                .unwrap();
+            assert!(
+                legacy_directory
+                    .resources
+                    .iter()
+                    .all(|resource| resource.uri.starts_with(&canonical))
+            );
+            let paths = std::iter::once("SKILL.md".to_owned())
+                .chain(reference.map(|file| format!("references/{file}")));
+            for path in paths {
+                let canonical_bytes = catalog
+                    .read_resource(&format!("{canonical}/{path}"))
+                    .unwrap()
+                    .unwrap();
+                let legacy_bytes = catalog
+                    .read_resource(&format!("{legacy}/{path}"))
+                    .unwrap()
+                    .unwrap();
+                let text =
+                    |read: ReadResourceResult| match read.contents.into_iter().next().unwrap() {
+                        ResourceContents::TextResourceContents { text, .. } => text,
+                        _ => panic!("expected a Markdown resource"),
+                    };
+                assert_eq!(text(legacy_bytes), text(canonical_bytes));
+            }
+        }
+    }
+
+    #[test]
     fn embedded_skills_validate_match_manifests_and_use_exact_code_mode_signatures() {
         let catalog = embedded_catalog();
         assert_eq!(catalog.skills.len(), 3);
@@ -474,7 +532,7 @@ mod tests {
         assert!(
             catalog
                 .read_resource_directory(
-                    &ReadResourceDirectoryRequestParams::new("skill://symforge-code-mode")
+                    &ReadResourceDirectoryRequestParams::new("skill://code-mode")
                         .with_cursor("stale")
                 )
                 .is_err(),
@@ -483,7 +541,7 @@ mod tests {
         assert!(
             catalog
                 .read_resource_directory(&ReadResourceDirectoryRequestParams::new(
-                    "skill://symforge-code-mode/SKILL.md"
+                    "skill://code-mode/SKILL.md"
                 ))
                 .is_err(),
             "file URI must not be served as a directory"
@@ -561,17 +619,17 @@ mod tests {
             &mut lines,
             3,
             "skills/get",
-            json!({"uri": "skill://symforge-code-mode/SKILL.md"}),
+            json!({"uri": "skill://code-mode/SKILL.md"}),
         )
         .await;
-        assert_eq!(one["skill"]["frontmatter"]["name"], "symforge-code-mode");
+        assert_eq!(one["skill"]["frontmatter"]["name"], "code-mode");
 
         let dir_listing = rpc(
             &mut writer,
             &mut lines,
             4,
             "resources/directory/read",
-            json!({"uri": "skill://symforge-code-mode/references"}),
+            json!({"uri": "skill://code-mode/references"}),
         )
         .await;
         assert_eq!(dir_listing["resources"].as_array().unwrap().len(), 1);
@@ -581,7 +639,7 @@ mod tests {
             &mut lines,
             5,
             "resources/read",
-            json!({"uri": "skill://symforge-code-mode/SKILL.md"}),
+            json!({"uri": "skill://code-mode/SKILL.md"}),
         )
         .await;
         assert_eq!(content["contents"].as_array().unwrap().len(), 1);
