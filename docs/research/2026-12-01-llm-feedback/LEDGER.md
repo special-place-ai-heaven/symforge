@@ -71,7 +71,7 @@ This ledger tracks every finding from the 2026-12-01 review of SymForge, from re
 | SC-5 | Edits over masked values: keep, replace, never write a mask to disk | In flight | round-2 workflow | Only partial or moved masks refused, with an exact instruction |
 | SC-6 | Secret listing operation, WARNING headline in status and session start, warning ahead of any result with a masked value | In flight | round-2 workflow | — |
 | SC-7 | Team export and anything committable carry only masked content | In flight | round-2 workflow | — |
-| SC-8 | Parity with ripgrep: same secret locations, faster | Open | — | Acceptance check after SC-3 to SC-6 |
+| SC-8 | Parity with ripgrep: same secret locations, faster | In flight | feat/search-batch | `secret_detector_locations_match_ripgrep_on_synthetic_fixtures` covers the detector. Listing and speed acceptance remain after SC-3 to SC-6. |
 | SC-9 | Security-review MCP skill built on the secret listing | Open | — | After SC-6 and MCP-1 |
 
 ## Friction audit: places SymForge blocks a model (FR)

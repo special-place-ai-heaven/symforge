@@ -4470,4 +4470,107 @@ mod tests {
                 && unit.content_hash == result.content_hash
         }));
     }
+
+    #[test]
+    fn secret_detector_locations_match_ripgrep_on_synthetic_fixtures() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        use std::time::Instant;
+
+        let password_key = ["pass", "word"].concat();
+        let password = ["Zq8r", "Lm3v", "Tx7w", "Pk2n", "Hy5s"].concat();
+        let token_key = ["api", "_", "key"].concat();
+        let token = ["Br6c", "Vn4x", "Jm9p", "Fs2k", "Wd7h"].concat();
+        let path = "config/first.json";
+        let body = format!(
+            "{{\"{password_key}\":\"{password}\"}}\n{{\"{token_key}\":\"{token}\"}}\nordinary text\n"
+        );
+        let detector_started = Instant::now();
+        let detector_locations = match scan_secret_bytes(path, body.as_bytes()) {
+            SecretScan::Sensitive { findings, .. } => findings
+                .into_iter()
+                .map(|finding| (path.to_owned(), finding.line_start))
+                .collect::<Vec<_>>(),
+            _ => panic!("secret detector did not report synthetic findings"),
+        };
+        let detector_elapsed = detector_started.elapsed();
+        assert_eq!(
+            detector_locations,
+            vec![(path.to_owned(), 1), (path.to_owned(), 2)],
+            "detector fixture locations changed"
+        );
+
+        let pattern = r#"(?i)(?:password|api[_-]?key)["']?\s*[:=]\s*["'][^"'\n]{8,}["']"#;
+        let rg_started = Instant::now();
+        let child = Command::new("rg")
+            .args([
+                "--no-config",
+                "--no-heading",
+                "--with-filename",
+                "--line-number",
+                "--only-matching",
+                "--replace",
+                "",
+                "--color",
+                "never",
+                "--regexp",
+                pattern,
+                "--",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        if child
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            && std::env::var_os("SYMFORGE_REQUIRE_RG").is_none()
+        {
+            eprintln!("secret ripgrep parity skipped: ripgrep unavailable");
+            return;
+        }
+        let mut child = child.expect("start ripgrep for secret parity");
+        child
+            .stdin
+            .take()
+            .expect("open ripgrep input")
+            .write_all(body.as_bytes())
+            .expect("write synthetic ripgrep input");
+        let output = child
+            .wait_with_output()
+            .expect("observe ripgrep completion");
+        let rg_elapsed = rg_started.elapsed();
+        assert!(
+            output.status.success(),
+            "ripgrep failed on synthetic fixture with status {:?}",
+            output.status.code()
+        );
+        let rg_locations = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|record| {
+                let mut fields = record.splitn(3, ':');
+                assert!(
+                    fields.next() == Some("<stdin>"),
+                    "unexpected ripgrep input label"
+                );
+                let line = fields.next().and_then(|line| line.parse::<u32>().ok());
+                assert!(
+                    fields.next() == Some(""),
+                    "ripgrep output must omit matched values"
+                );
+                (path.to_owned(), line.expect("ripgrep line number output"))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rg_locations, detector_locations,
+            "ripgrep locations differ from detector"
+        );
+        eprintln!(
+            "synthetic secret parity timings: detector={}us rg={}us locations={}",
+            detector_elapsed.as_micros(),
+            rg_elapsed.as_micros(),
+            detector_locations.len()
+        );
+    }
 }
