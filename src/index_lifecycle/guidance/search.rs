@@ -245,7 +245,7 @@ pub(crate) fn execute_text_search(
     generation: &crate::live_index::PublishedGeneration,
     input: &super::search_contract::SearchTextInput,
 ) -> Result<TextSearchExecution, String> {
-    execute_text_search_inner(generation, input, None)
+    execute_text_search_inner(generation, input, None, None)
 }
 
 pub(crate) fn execute_text_search_for_code_mode(
@@ -257,13 +257,27 @@ pub(crate) fn execute_text_search_for_code_mode(
         (!input.include_vendor.unwrap_or(false) && crate::live_index::query::is_vendor_path(path))
             || refuse(path)
     };
-    execute_text_search_inner(generation, input, Some(&refuse))
+    execute_text_search_inner(generation, input, Some(&refuse), None)
+}
+
+pub(crate) fn execute_text_search_for_code_mode_with_file(
+    generation: &crate::live_index::PublishedGeneration,
+    input: &super::search_contract::SearchTextInput,
+    refuse: &dyn Fn(&str) -> bool,
+    file: &crate::live_index::IndexedFile,
+) -> Result<TextSearchExecution, String> {
+    let refuse = |path: &str| {
+        (!input.include_vendor.unwrap_or(false) && crate::live_index::query::is_vendor_path(path))
+            || refuse(path)
+    };
+    execute_text_search_inner(generation, input, Some(&refuse), Some(file))
 }
 
 fn execute_text_search_inner(
     generation: &crate::live_index::PublishedGeneration,
     input: &super::search_contract::SearchTextInput,
     refuse: Option<&dyn Fn(&str) -> bool>,
+    additional_file: Option<&crate::live_index::IndexedFile>,
 ) -> Result<TextSearchExecution, String> {
     use super::search_contract::search_text_options_from_input;
     let index = &generation.live;
@@ -394,14 +408,27 @@ fn execute_text_search_inner(
         }
     }
     let run = |query: Option<&str>, opts: &search::TextSearchOptions| {
-        finish(search::search_text_with_admission(
-            index,
-            query,
-            input.terms.as_deref(),
-            is_regex,
-            opts,
-            refuse,
-        ))
+        let result = if let Some(file) = additional_file {
+            search::search_text_with_admission_and_file(
+                index,
+                query,
+                input.terms.as_deref(),
+                is_regex,
+                opts,
+                refuse,
+                file,
+            )
+        } else {
+            search::search_text_with_admission(
+                index,
+                query,
+                input.terms.as_deref(),
+                is_regex,
+                opts,
+                refuse,
+            )
+        };
+        finish(result)
     };
     let mut result = run(input.query.as_deref(), &options);
     let mut effective_query = input.query.clone();

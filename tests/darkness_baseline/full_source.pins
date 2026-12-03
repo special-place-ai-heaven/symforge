@@ -48,7 +48,7 @@ afd6b2491b83645a0efbf5b6df1ce5898b9ec6450cc2bd17aaed56bc251660db  cli/update.rs
 
 6b5ebddfb76c15316c1ca393ba63fbf138c66556dbc04e5f2319d50fb6729e54  cli/version.rs
 
-af1d640a8c104c82d013451a2760b4ec53098669e1f545e415bd3f259620364d  codemode/backend.rs
+2da3efcf28f80214ca4117fd4d102553c3458646667ba58a538171f540faf5ea  codemode/backend.rs
 
 348fee7a1b01fe3489019bf3ea47f730928962e657baa1a241464ed61395864d  codemode/catalog.rs
 
@@ -274,7 +274,7 @@ d9463fcdd3a4fbd54f9e324cbd108b0bee49e36db4ce608a1ad9bd1c7b485305  index_lifecycl
 
 2d8753216cb6488b7eaebb0b4a8e41c64befaaadb441481b42c4e9e766584600  index_lifecycle/guidance/read_contract.rs
 
-688bac35df0f5224260269bcb0175a8808df5d93cb39d9539194d5ae48c9e300  index_lifecycle/guidance/read_gate.rs
+06e739bf965bdc4433103db7c67f21eb1b02cd4724b9ff81ca27a7e7e721794b  index_lifecycle/guidance/read_gate.rs
 
 b2e4a1f9c923547e3f43f1ad7931726258af77fead6d2a547b89d24c9856ed07  index_lifecycle/guidance/reference_contract.rs
 
@@ -284,7 +284,7 @@ b0ac82d0dd70d02289b9c67dbd23ed73b885f43d06e322720f0c962e6902471e  index_lifecycl
 
 736ee57cac63c3caa1f0c5557c6fbe9eb7ba508ae7ba9115b343185b6794816b  index_lifecycle/guidance/routing.rs
 
-1602ddcb2202d62389feef997069654437ac042254bad8006484e3eca1f7cf80  index_lifecycle/guidance/search.rs
+7603d49276beeb0d4e4be8df676ea236cb49bcf214c418a76ab42f737210d35c  index_lifecycle/guidance/search.rs
 
 a16d32d84ee122f5632ec0192e6202d84ae8ea9bbd44fcceb613fe51db131314  index_lifecycle/guidance/search_contract.rs
 
@@ -412,7 +412,7 @@ a8935f878aca539a4ec70df707900450f13d0e1bdce39af1fe3c41c112eabed3  live_index/que
 
 47eac41dc97e1b8ae7d264ec80b2fb51c369aa3a44c92b7fe2a0a8d586cde4cb  live_index/rank_signals.rs
 
-97d9f9d24797b529828e1e892ec20fde2a8fb45dfe272087a029d3a3e93b3aff  live_index/search.rs
+041da83a1b2b6adf15fba2395ce34cf45593d0c851447452575c242252d984fb  live_index/search.rs
 
 8794029457f7a56125f442decd6e73b54ef8b7b3604dd2b3b1b733128d92c2f4  live_index/single_file.rs
 
@@ -554,7 +554,7 @@ d0d7c6f216f3019eb748be589506fe132e876774e1a36499e92c54c68e436bb2  protocol/knowl
 
 35d426988aa3d29b1bba26f253520e01337a76a46c985af2a861b88f42419922  protocol/prompts.rs
 
-2bea7fef3a9fdf74531bff95ad14b89d52b9c23bc52e51f57df5b9e607d3d6cf  protocol/read_gate.rs
+983296813d32b76d3e13e4b762a2311b395c998c8d6536aeb2e14fa3a5438ca3  protocol/read_gate.rs
 
 e7bfb83ee5ad80481d08ec56ed0c06fb01869e0b517d48b471cbc6ba64e57b6b  protocol/read_tools.rs
 

@@ -1294,6 +1294,29 @@ pub(crate) fn search_text_with_admission(
     search_text_with_admission_mode(index, query, terms, regex, options, refuse, true)
 }
 
+pub(crate) fn search_text_with_admission_and_file(
+    index: &LiveIndex,
+    query: Option<&str>,
+    terms: Option<&[String]>,
+    regex: bool,
+    options: &TextSearchOptions,
+    refuse: Option<&dyn Fn(&str) -> bool>,
+    file: &crate::live_index::IndexedFile,
+) -> Result<TextSearchResult, TextSearchError> {
+    search_text_with_admission_inputs(
+        index,
+        query,
+        terms,
+        regex,
+        options,
+        refuse,
+        TextSearchAdditional {
+            use_regex_trigrams: true,
+            file: Some(file),
+        },
+    )
+}
+
 fn search_text_with_admission_mode(
     index: &LiveIndex,
     query: Option<&str>,
@@ -1302,6 +1325,34 @@ fn search_text_with_admission_mode(
     options: &TextSearchOptions,
     refuse: Option<&dyn Fn(&str) -> bool>,
     use_regex_trigrams: bool,
+) -> Result<TextSearchResult, TextSearchError> {
+    search_text_with_admission_inputs(
+        index,
+        query,
+        terms,
+        regex,
+        options,
+        refuse,
+        TextSearchAdditional {
+            use_regex_trigrams,
+            file: None,
+        },
+    )
+}
+
+struct TextSearchAdditional<'a> {
+    use_regex_trigrams: bool,
+    file: Option<&'a crate::live_index::IndexedFile>,
+}
+
+fn search_text_with_admission_inputs(
+    index: &LiveIndex,
+    query: Option<&str>,
+    terms: Option<&[String]>,
+    regex: bool,
+    options: &TextSearchOptions,
+    refuse: Option<&dyn Fn(&str) -> bool>,
+    additional: TextSearchAdditional<'_>,
 ) -> Result<TextSearchResult, TextSearchError> {
     let compiled_globs = compile_text_glob_filters(options)?;
     let targets_by_path = indexed_targets_by_path(index);
@@ -1345,17 +1396,23 @@ fn search_text_with_admission_mode(
             }
         };
 
-        let mandatory_paths = use_regex_trigrams
+        let mandatory_paths = additional
+            .use_regex_trigrams
             .then(|| regex_candidate_paths(index, pattern, case_sensitive))
             .flatten();
-        let paths: Vec<String> = mandatory_paths.map_or_else(
+        let mut paths: Vec<String> = mandatory_paths.map_or_else(
             || index.all_files().map(|(path, _)| path.clone()).collect(),
             |paths| paths.into_iter().collect(),
         );
+        if let Some(file) = additional.file
+            && !paths.iter().any(|path| path == &file.relative_path)
+        {
+            paths.push(file.relative_path.clone());
+        }
         let mut candidate_paths = Vec::new();
         let mut suppressed_candidate_paths = Vec::new();
         for path in paths {
-            let Some(file) = index.get_file(&path) else {
+            let Some(file) = search_file(index, additional.file, &path) else {
                 continue;
             };
             if !file_matches_text_base_scope(
@@ -1384,6 +1441,7 @@ fn search_text_with_admission_mode(
             label.clone(),
             options,
             &compiled_globs,
+            additional.file,
         );
         result.suppressed_by_noise =
             result
@@ -1394,6 +1452,7 @@ fn search_text_with_admission_mode(
                     |line| regex.is_match(line),
                     label,
                     options,
+                    additional.file,
                 ));
         return Ok(result);
     }
@@ -1426,6 +1485,22 @@ fn search_text_with_admission_mode(
             } else {
                 candidate_paths.insert(path);
             }
+        }
+    }
+    if let Some(file) = additional.file
+        && file_matches_text_base_scope(
+            &file.relative_path,
+            file,
+            options,
+            &compiled_globs,
+            &targets_by_path,
+        )
+        && !refuse.is_some_and(|refuse| refuse(&file.relative_path))
+    {
+        if file_hidden_by_search_policy(&file.relative_path, file, options) {
+            suppressed_candidate_paths.insert(file.relative_path.clone());
+        } else {
+            candidate_paths.insert(file.relative_path.clone());
         }
     }
 
@@ -1530,6 +1605,7 @@ fn search_text_with_admission_mode(
         label.clone(),
         opts,
         &compiled_globs,
+        additional.file,
     );
     result.suppressed_by_noise =
         result
@@ -1540,6 +1616,7 @@ fn search_text_with_admission_mode(
                 |line| line_matches(line),
                 label,
                 opts,
+                additional.file,
             ));
     Ok(result)
 }
@@ -1573,12 +1650,23 @@ fn regex_candidate_paths(
     )
 }
 
+fn search_file<'a>(
+    index: &'a LiveIndex,
+    additional_file: Option<&'a crate::live_index::IndexedFile>,
+    path: &str,
+) -> Option<&'a crate::live_index::IndexedFile> {
+    index
+        .get_file(path)
+        .or_else(|| additional_file.filter(|file| file.relative_path == path))
+}
+
 fn count_suppressed_text_matches<F>(
     index: &LiveIndex,
     candidate_paths: Vec<String>,
     mut is_match: F,
     _label: String,
     _options: &TextSearchOptions,
+    additional_file: Option<&crate::live_index::IndexedFile>,
 ) -> usize
 where
     F: FnMut(&str) -> bool,
@@ -1589,7 +1677,7 @@ where
 
     let mut suppressed = 0usize;
     for path in candidate_paths {
-        let Some(file) = index.get_file(&path) else {
+        let Some(file) = search_file(index, additional_file, &path) else {
             continue;
         };
         let content_str = String::from_utf8_lossy(&file.content);
@@ -2094,11 +2182,12 @@ fn attach_text_match_context(
     index: &LiveIndex,
     options: &TextSearchOptions,
     file_matches: &mut TextFileMatches,
+    additional_file: Option<&crate::live_index::IndexedFile>,
 ) {
     let Some(context) = options.context else {
         return;
     };
-    let Some(file) = index.get_file(&file_matches.path) else {
+    let Some(file) = search_file(index, additional_file, &file_matches.path) else {
         return;
     };
     let content_str = String::from_utf8_lossy(&file.content);
@@ -2116,6 +2205,7 @@ fn collect_text_matches<F>(
     label: String,
     options: &TextSearchOptions,
     glob_filters: &CompiledTextGlobFilters,
+    additional_file: Option<&crate::live_index::IndexedFile>,
 ) -> TextSearchResult
 where
     F: Fn(&str) -> bool + Sync,
@@ -2131,7 +2221,7 @@ where
     // scan independently on the query pool; the buckets are then totally
     // ordered below (count, then unique path), so the scan order is invisible.
     let scans = crate::live_index::store::ordered_parallel_map(&candidate_paths, |path| {
-        let file = index.get_file(path)?;
+        let file = search_file(index, additional_file, path)?;
         let content_str = String::from_utf8_lossy(&file.content);
 
         // Pre-compute Rust test module line ranges for noise filtering.
@@ -2252,7 +2342,7 @@ where
                 callers: None,
             };
             if !options.ranked {
-                attach_text_match_context(index, options, &mut file_matches);
+                attach_text_match_context(index, options, &mut file_matches, additional_file);
             }
             files.push(file_matches);
         }
@@ -2289,7 +2379,7 @@ where
         });
         total_matches = files.iter().map(|f| f.matches.len()).sum();
         for file_matches in &mut files {
-            attach_text_match_context(index, options, file_matches);
+            attach_text_match_context(index, options, file_matches, additional_file);
         }
     }
 
