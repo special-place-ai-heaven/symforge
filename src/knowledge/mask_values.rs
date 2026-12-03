@@ -1,9 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use aho_corasick::{AhoCorasick, MatchKind};
+use aho_corasick::AhoCorasick;
 
 use super::mask_gate::{is_hunted_literal, value_looks_random};
 use super::mask_report::names_credential;
@@ -36,8 +36,8 @@ pub(crate) struct KnownValues {
 impl KnownValues {
     fn build([raw, decoded]: [Vec<KnownValue>; 2]) -> Option<Self> {
         Some(Self {
-            raw: KnownMatcher::build(raw, MatchKind::LeftmostLongest)?,
-            decoded: KnownMatcher::build(decoded, MatchKind::Standard),
+            raw: KnownMatcher::build(raw)?,
+            decoded: KnownMatcher::build(decoded),
         })
     }
 
@@ -139,12 +139,11 @@ fn known_value_patterns(path: &str, bytes: &[u8], mask: &MaskSpan) -> [Option<Kn
 }
 
 impl KnownMatcher {
-    fn build(values: Vec<KnownValue>, kind: MatchKind) -> Option<Self> {
+    fn build(values: Vec<KnownValue>) -> Option<Self> {
         if values.is_empty() {
             return None;
         }
         let matcher = AhoCorasick::builder()
-            .match_kind(kind)
             .build(values.iter().map(|value| &value.value))
             .map_err(|error| {
                 tracing::warn!(%error, "masked-value matcher could not be built; repeats stay as before");
@@ -177,16 +176,8 @@ fn occurrences(
     records: &[DismissalRecord],
     out: &mut Vec<MaskSpan>,
 ) {
-    let (nonoverlapping, overlapping) = if group.matcher.match_kind() == MatchKind::Standard {
-        (None, Some(group.matcher.find_overlapping_iter(bytes)))
-    } else {
-        (Some(group.matcher.find_iter(bytes)), None)
-    };
-    for found in nonoverlapping
-        .into_iter()
-        .flatten()
-        .chain(overlapping.into_iter().flatten())
-    {
+    let mut accepted = BTreeMap::<usize, (usize, u32, usize)>::new();
+    for found in group.matcher.find_overlapping_iter(bytes) {
         let (start, end) = (found.start(), found.end());
         if masks
             .iter()
@@ -212,6 +203,15 @@ fn occurrences(
         if dismissed {
             continue;
         }
+        if accepted
+            .get(&start)
+            .is_none_or(|(accepted_end, _, _)| end > *accepted_end)
+        {
+            accepted.insert(start, (end, line, found.pattern().as_usize()));
+        }
+    }
+    for (start, (end, line, pattern_id)) in accepted {
+        let known = &group.values[pattern_id];
         out.push(MaskSpan {
             start,
             end,
@@ -464,5 +464,96 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].start, "marker \"".len());
         assert_eq!(result[0].end - result[0].start, raw.len());
+    }
+
+    #[test]
+    fn rejected_longer_raw_match_keeps_shorter_same_file_match() {
+        let short = "copper";
+        let long = format!("{short}:pipe");
+        let text = format!("{short}\n{long}\n{long}x");
+        let first = synthetic_assignment(short.len());
+        let mut second = synthetic_assignment(text.len());
+        second.start = short.len() + 1;
+        second.end = short.len() + 1 + long.len();
+        let masks = [first, second];
+        let result = shared_value_masks("target.txt", text.as_bytes(), &masks, None, &[]);
+        assert_eq!(result.len(), 1);
+        let target_start = short.len() + 1 + long.len() + 1;
+        assert_eq!(
+            result[0].start..result[0].end,
+            target_start..target_start + short.len()
+        );
+    }
+
+    #[test]
+    fn rejected_longer_raw_match_keeps_shorter_cross_file_match() {
+        let short = "copper";
+        let long = format!("{short}:pipe");
+        let short_mask = [synthetic_assignment(short.len())];
+        let long_mask = [synthetic_assignment(long.len())];
+        let known = collect_known_values(
+            None,
+            [
+                ("a.txt", short.as_bytes(), short_mask.as_slice()),
+                ("b.txt", long.as_bytes(), long_mask.as_slice()),
+            ],
+        )
+        .unwrap();
+        let text = format!("{long}x");
+        let result = shared_value_masks("target.txt", text.as_bytes(), &[], Some(&known), &[]);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].start..result[0].end, 0..short.len());
+    }
+
+    #[test]
+    fn same_start_matches_keep_longest_candidate_metadata_once() {
+        let value = |text: &[u8], key_name: &str| KnownValue {
+            value: text.into(),
+            rule_id: "secret.context-assignment".to_owned(),
+            key_name: Some(key_name.to_owned()),
+            shape: "synthetic value".to_owned(),
+            whole_word: false,
+        };
+        let known = KnownValues::build([
+            vec![
+                value(b"copper", "short_key"),
+                value(b"copper:pipe", "long_key"),
+            ],
+            Vec::new(),
+        ])
+        .unwrap();
+        let text = b"copper:pipe";
+        let result = shared_value_masks("target.txt", text, &[], Some(&known), &[]);
+        assert_eq!(
+            result.len(),
+            1,
+            "same-start candidates should emit one span"
+        );
+        assert_eq!(result[0].start..result[0].end, 0..text.len());
+        assert_eq!(result[0].key_name.as_deref(), Some("long_key"));
+    }
+
+    #[test]
+    fn distinct_start_matches_preserve_overlapping_coverage() {
+        let value = |text: &[u8], key_name: &str| KnownValue {
+            value: text.into(),
+            rule_id: "secret.context-assignment".to_owned(),
+            key_name: Some(key_name.to_owned()),
+            shape: "synthetic value".to_owned(),
+            whole_word: false,
+        };
+        let known = KnownValues::build([
+            vec![
+                value(b"copper:pipe", "first_key"),
+                value(b"pipe:valve", "second_key"),
+            ],
+            Vec::new(),
+        ])
+        .unwrap();
+        let text = b"copper:pipe:valve";
+        let result = shared_value_masks("target.txt", text, &[], Some(&known), &[]);
+        assert_eq!(result.len(), 2, "distinct-start spans should remain");
+        assert_eq!(result[0].start..result[0].end, 0..11);
+        assert_eq!(result[1].start..result[1].end, 7..17);
     }
 }
