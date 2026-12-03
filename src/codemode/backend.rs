@@ -1540,7 +1540,7 @@ fn execute_value_on_generation(
                         &code_refused,
                     ) {
                     let mut metadata = Vec::new();
-                    let bytes = crate::protocol::read_gate::observe_disk_beneath_for_search(
+                    let admitted = crate::protocol::read_gate::observe_disk_beneath_for_search(
                         generation.live.as_ref(),
                         root,
                         &path,
@@ -1556,21 +1556,38 @@ fn execute_value_on_generation(
                         withheld: metadata,
                         notes: Vec::new(),
                     })?;
-                    if crate::discovery::is_binary_content(&bytes)
-                        || crate::knowledge::detect_lfs_pointer(&bytes).is_some()
+                    if crate::discovery::is_binary_content(&admitted.real_bytes)
+                        || crate::knowledge::detect_lfs_pointer(&admitted.real_bytes).is_some()
                     {
                         return Err(CodeBackendError::refusal(
                             "policy_withheld",
                             format!("{path} [error: content is not searchable text]"),
                         ));
                     }
+                    let byte_len = admitted.real_bytes.len() as u64;
+                    let content_hash = crate::hash::digest_hex(&admitted.real_bytes);
+                    let (content, secrets) = if admitted.masks.is_empty() {
+                        (admitted.real_bytes, None)
+                    } else {
+                        let masked = crate::knowledge::masking::apply_masks(
+                            &admitted.real_bytes,
+                            &admitted.masks,
+                        );
+                        (
+                            masked,
+                            Some(Box::new(crate::live_index::store::FileSecrets {
+                                unmasked: admitted.real_bytes.into_boxed_slice(),
+                                masks: admitted.masks.into_boxed_slice(),
+                            })),
+                        )
+                    };
                     let additional_file = crate::live_index::IndexedFile {
                         relative_path: path,
                         language: entry.language.unwrap_or(crate::domain::LanguageId::Text),
                         classification: entry.classification,
-                        byte_len: bytes.len() as u64,
-                        content_hash: crate::hash::digest_hex(&bytes),
-                        content: bytes,
+                        byte_len,
+                        content_hash,
+                        content,
                         symbols: Vec::new(),
                         parse_status: crate::live_index::store::ParseStatus::Failed {
                             error: "metadata-only search".to_string(),
@@ -1579,36 +1596,38 @@ fn execute_value_on_generation(
                         references: Vec::new(),
                         alias_map: Default::default(),
                         mtime_secs: 0,
-                        secrets: None,
+                        secrets,
                     };
                     Some(additional_file)
                 } else {
                     None
                 };
-                if let Some(additional_file) = additional_file.as_ref() {
+                let exec = if let Some(additional_file) = additional_file.as_ref() {
                     crate::index_lifecycle::guidance::search::execute_text_search_for_code_mode_with_file(
                         generation,
                         input,
                         &refused,
                         additional_file,
                     )
-                    .map_err(CodeBackendError::invalid_args)
+                    .map_err(CodeBackendError::invalid_args)?
                 } else {
-                    Ok(exec)
-                }
+                    exec
+                };
+                Ok((exec, additional_file))
             };
-            let mut exec = search_in(&input)?;
+            let (mut exec, mut additional_file) = search_in(&input)?;
             if !exec.structural
                 && (input.include_generated.is_none() || input.include_vendor.is_none())
                 && matches!(&exec.result, Ok(found) if found.files.iter().all(|file| file.matches.is_empty()))
             {
                 input.include_generated.get_or_insert(true);
                 input.include_vendor.get_or_insert(true);
-                let wide = search_in(&input)?;
+                let (wide, wide_additional_file) = search_in(&input)?;
                 if matches!(&wide.result, Ok(found) if found.files.iter().any(|file| !file.matches.is_empty()))
                 {
                     notes.push(SKIPPED_CLASSES_SERVED.to_owned());
                     exec = wide;
+                    additional_file = wide_additional_file;
                 }
             }
             let res = exec.result.map_err(|e| match e {
@@ -1716,11 +1735,12 @@ fn execute_value_on_generation(
                     });
                     let line = u32::try_from(m.line_number).unwrap_or(u32::MAX);
                     let reach = input.context.unwrap_or(0);
-                    attach_masked_note(
+                    attach_masked_note_with_file(
                         &mut row,
                         &generation.live,
                         &file.path,
                         (line.saturating_sub(reach), line.saturating_add(reach)),
+                        additional_file.as_ref(),
                     );
                     if let Some(n) = input.context.filter(|n| *n > 0) {
                         row["context"] = Value::String(numbered_window(
@@ -3035,14 +3055,28 @@ fn take_hit_context(kwargs: &mut Map<String, Value>) -> Result<usize, CodeBacken
 }
 
 fn attach_masked_note(row: &mut Value, live: &LiveIndex, path: &str, lines: (u32, u32)) {
-    if let Some(note) = live.get_file(path).and_then(|file| {
-        crate::knowledge::masking::masked_values_header(
-            path,
-            &file.content,
-            file.masks(),
-            Some(lines),
-        )
-    }) {
+    attach_masked_note_with_file(row, live, path, lines, None);
+}
+
+fn attach_masked_note_with_file(
+    row: &mut Value,
+    live: &LiveIndex,
+    path: &str,
+    lines: (u32, u32),
+    additional_file: Option<&crate::live_index::IndexedFile>,
+) {
+    if let Some(note) = live
+        .get_file(path)
+        .or_else(|| additional_file.filter(|file| file.relative_path == path))
+        .and_then(|file| {
+            crate::knowledge::masking::masked_values_header(
+                path,
+                &file.content,
+                file.masks(),
+                Some(lines),
+            )
+        })
+    {
         row["masked_secrets"] = json!(note);
     }
 }
@@ -3561,11 +3595,18 @@ fn exact_metadata_only_search_file<'a>(
         .filter(|pattern| {
             !pattern.is_empty()
                 && !pattern.starts_with('!')
+                && !pattern.ends_with('/')
                 && !pattern.contains('*')
                 && !pattern.contains('?')
                 && !pattern.contains('[')
+                && !pattern.contains('{')
+                && !pattern.contains('}')
         })
-        .map(crate::index_lifecycle::guidance::read_gate::normalize_requested_path);
+        .and_then(|pattern| {
+            crate::live_index::search::text_glob_matcher(pattern)
+                .ok()
+                .flatten()
+        });
     if path_prefix.is_none() && exact_glob.is_none() {
         return None;
     }
@@ -3582,13 +3623,9 @@ fn exact_metadata_only_search_file<'a>(
             return false;
         }
         let prefix_matches = path_prefix.as_ref().is_none_or(|prefix| prefix == path);
-        let glob_matches = exact_glob.as_ref().is_none_or(|name| {
-            if name.contains('/') {
-                name == path
-            } else {
-                Path::new(path).file_name().and_then(|part| part.to_str()) == Some(name)
-            }
-        });
+        let glob_matches = exact_glob
+            .as_ref()
+            .is_none_or(|matcher| matcher.is_match(path));
         prefix_matches && glob_matches
     });
     let entry = candidates.next()?;
@@ -5191,6 +5228,81 @@ mod integer_cap_tests {
             within_integer_type::<Wide>(&Map::new(), "n", &json!(99_999_999_999u64), false),
             Some((u64::from(u32::MAX), None))
         );
+    }
+
+    #[test]
+    fn release_review_medium_metadata_only_lockfile_search_masks_raw_matches() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join("src")).unwrap();
+        std::fs::create_dir(repo.path().join("nested")).unwrap();
+        std::fs::write(repo.path().join("src/lib.rs"), "pub fn target() {}\n").unwrap();
+        std::fs::write(
+            repo.path().join("nested/yarn.lock"),
+            "nested_directory_marker\n",
+        )
+        .unwrap();
+        let value = ["qZ7r", "Tk2V", "nMq8", "Jw6P"].concat();
+        let key = ["API", "_KEY"].concat();
+        let text = format!("version = 3\n{key} = \"{value}\" # adjacent_marker\n");
+        std::fs::write(repo.path().join("Cargo.lock"), &text).unwrap();
+        let value_start = text.find(&value).unwrap();
+        let masks = crate::knowledge::masking::compute_masks(
+            Some(repo.path()),
+            "Cargo.lock",
+            text.as_bytes(),
+        );
+        assert!(
+            masks
+                .iter()
+                .any(|mask| { mask.start <= value_start && mask.end >= value_start + value.len() })
+        );
+
+        let index = LiveIndex::load(repo.path()).unwrap();
+        assert!(index.read().get_file("Cargo.lock").is_none());
+        assert!(index.read().get_file("nested/yarn.lock").is_none());
+        let generation = index.published_generation();
+        let sources = index.published_source_set();
+        for (query, regex) in [(r"qZ[0-9][a-z][A-Z]", true), ("adjacent_marker", false)] {
+            for selector in [
+                json!({"path_prefix": "Cargo.lock"}),
+                json!({"glob": r"Cargo\.lock"}),
+                json!({"path_prefix": "Cargo.lock", "glob": r"Cargo\.lock"}),
+            ] {
+                let mut args = selector.as_object().unwrap().clone();
+                args.insert("query".to_owned(), json!(query));
+                args.insert("regex".to_owned(), json!(regex));
+                let matches = execute_op_on_generation(
+                    CodeReadOp::SearchText,
+                    args,
+                    &BTreeSet::new(),
+                    &generation,
+                    &sources,
+                    Some(repo.path()),
+                    "lockfile-mask-test",
+                    &|_| {},
+                )
+                .unwrap();
+                let rows = matches.value.as_array().unwrap();
+                assert_eq!(rows.len(), 1, "query must match one lockfile line");
+                let row = &rows[0];
+                assert_eq!(row["line"], 2);
+                assert!(!row["preview"].as_str().unwrap().contains(&value));
+                assert!(row["masked_secrets"].as_str().is_some());
+            }
+        }
+        let args = json!({"query": "nested_directory_marker", "glob": "nested/"});
+        let matches = execute_op_on_generation(
+            CodeReadOp::SearchText,
+            args.as_object().unwrap().clone(),
+            &BTreeSet::new(),
+            &generation,
+            &sources,
+            Some(repo.path()),
+            "lockfile-mask-test",
+            &|_| {},
+        )
+        .unwrap();
+        assert!(matches.value.as_array().unwrap().is_empty());
     }
 
     #[test]

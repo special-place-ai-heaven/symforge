@@ -372,10 +372,12 @@ pub(crate) fn disk_read_with(
     name_lines: &mut dyn FnMut() -> Option<String>,
     record: &mut dyn FnMut(WithheldMeta),
 ) -> Result<Vec<u8>, String> {
-    disk_read_with_limit(live, relative_path, canon_path, name_lines, record, None)
+    let bytes =
+        disk_read_admitted_with_limit(live, relative_path, canon_path, name_lines, record, None)?;
+    Ok(mask_admitted_bytes(live, relative_path, bytes))
 }
 
-pub(crate) fn disk_read_with_limit(
+pub(crate) fn disk_read_admitted_with_limit(
     live: &LiveIndex,
     relative_path: &str,
     canon_path: &Path,
@@ -396,7 +398,7 @@ pub(crate) fn disk_read_with_limit(
     if let Some(refusal) = classify_admitted_bytes_with(relative_path, &bytes, record) {
         return Err(refusal);
     }
-    Ok(mask_admitted_bytes(live, relative_path, bytes))
+    Ok(bytes)
 }
 
 /// Working-tree text for `relative_path`. `read` is the caller's admitted disk
