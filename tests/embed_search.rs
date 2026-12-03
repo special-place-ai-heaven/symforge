@@ -387,22 +387,28 @@ fn embed_lane_glob_without_slash_matches_nested_files() {
     let root = fixture();
     let runtime = ProcessIndexRuntime::acquire().unwrap();
     let handle = open(&runtime, root.path());
-    let claim = text(
-        &handle,
-        TextSearchRequest {
-            terms: Some(vec!["color".into()]),
-            glob: Some("*.rs".into()),
-            exclude_glob: Some("omit.rs".into()),
-            limit: Some(20),
-            ..Default::default()
-        },
-    );
-    let QueryOutput::TextSearch(report) = claim.value() else {
-        panic!()
-    };
-    let TextRows::Files(files) = &report.rows else {
-        panic!()
-    };
-    let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
-    assert_eq!(paths, vec!["src/lib.rs"]);
+    for (include_tests, expected) in [
+        (None, vec!["src/lib.rs", "tests/check.rs"]),
+        (Some(false), vec!["src/lib.rs"]),
+    ] {
+        let claim = text(
+            &handle,
+            TextSearchRequest {
+                terms: Some(vec!["color".into()]),
+                glob: Some("*.rs".into()),
+                exclude_glob: Some("omit.rs".into()),
+                include_tests,
+                limit: Some(20),
+                ..Default::default()
+            },
+        );
+        let QueryOutput::TextSearch(report) = claim.value() else {
+            panic!()
+        };
+        let TextRows::Files(files) = &report.rows else {
+            panic!()
+        };
+        let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, expected);
+    }
 }
