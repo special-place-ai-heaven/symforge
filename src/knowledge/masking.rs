@@ -255,7 +255,14 @@ pub fn widen_to_value_bounds(bytes: &[u8], capture: Range<usize>, rule_id: &str)
     }
     let end = match opener {
         Some(quote @ (b'"' | b'\'' | b'`')) => {
-            unescaped(bytes, capture.end.max(start), line_end, quote).unwrap_or(line_end)
+            let captured_end = capture.end.max(start);
+            let trailing_escapes = bytes[start..captured_end]
+                .iter()
+                .rev()
+                .take_while(|byte| **byte == b'\\')
+                .count();
+            unescaped(bytes, captured_end + trailing_escapes % 2, line_end, quote)
+                .unwrap_or(line_end)
         }
         _ => {
             let mut end = capture.end;

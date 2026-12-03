@@ -36,8 +36,8 @@ pub(crate) struct KnownValues {
 impl KnownValues {
     fn build([raw, decoded]: [Vec<KnownValue>; 2]) -> Option<Self> {
         Some(Self {
-            raw: KnownMatcher::build(raw)?,
-            decoded: KnownMatcher::build(decoded),
+            raw: KnownMatcher::build(raw, MatchKind::LeftmostLongest)?,
+            decoded: KnownMatcher::build(decoded, MatchKind::Standard),
         })
     }
 
@@ -115,7 +115,7 @@ fn known_value_patterns(path: &str, bytes: &[u8], mask: &MaskSpan) -> [Option<Kn
     } else {
         format!("{SAME_VALUE_PREFIX}{path}:{}, {}", mask.line, mask.shape)
     };
-    let known = |value, shape| KnownValue {
+    let known = |value, shape, whole_word| KnownValue {
         value,
         rule_id: mask.rule_id.clone(),
         key_name: mask.key_name.clone(),
@@ -126,17 +126,25 @@ fn known_value_patterns(path: &str, bytes: &[u8], mask: &MaskSpan) -> [Option<Kn
         .then(|| decoded_json_value(path, bytes, mask))
         .flatten()
         .filter(|decoded| decoded.as_bytes() != raw && decoded.len() >= MIN_SHARED_VALUE_BYTES)
-        .map(|decoded| known(decoded.into_bytes().into_boxed_slice(), shape.clone()));
-    [Some(known(raw.into(), shape)), decoded_alias]
+        .map(|decoded| {
+            let whole_word =
+                !value_looks_random(decoded.as_bytes(), mask.key_name.as_deref(), true);
+            known(
+                decoded.into_bytes().into_boxed_slice(),
+                shape.clone(),
+                whole_word,
+            )
+        });
+    [Some(known(raw.into(), shape, whole_word)), decoded_alias]
 }
 
 impl KnownMatcher {
-    fn build(values: Vec<KnownValue>) -> Option<Self> {
+    fn build(values: Vec<KnownValue>, kind: MatchKind) -> Option<Self> {
         if values.is_empty() {
             return None;
         }
         let matcher = AhoCorasick::builder()
-            .match_kind(MatchKind::LeftmostLongest)
+            .match_kind(kind)
             .build(values.iter().map(|value| &value.value))
             .map_err(|error| {
                 tracing::warn!(%error, "masked-value matcher could not be built; repeats stay as before");
@@ -169,7 +177,16 @@ fn occurrences(
     records: &[DismissalRecord],
     out: &mut Vec<MaskSpan>,
 ) {
-    for found in group.matcher.find_iter(bytes) {
+    let (nonoverlapping, overlapping) = if group.matcher.match_kind() == MatchKind::Standard {
+        (None, Some(group.matcher.find_overlapping_iter(bytes)))
+    } else {
+        (Some(group.matcher.find_iter(bytes)), None)
+    };
+    for found in nonoverlapping
+        .into_iter()
+        .flatten()
+        .chain(overlapping.into_iter().flatten())
+    {
         let (start, end) = (found.start(), found.end());
         if masks
             .iter()
@@ -339,6 +356,75 @@ pub(crate) fn register_masked_values<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn synthetic_assignment(end: usize) -> MaskSpan {
+        MaskSpan {
+            start: 0,
+            end,
+            rule_id: "secret.context-assignment".to_owned(),
+            line: 1,
+            key_name: None,
+            shape: "synthetic value".to_owned(),
+            finding_id: None,
+            plain_setting: false,
+        }
+    }
+
+    #[test]
+    fn decoded_alias_uses_the_complete_json_credential_span() {
+        let value = ["Qz7XkR2vTm", "\"\\", "9WbN4pLs8H", "\""].concat();
+        let encoded = serde_json::to_string(&value).unwrap();
+        let key = ["API", "_KEY"].concat();
+        let prefix = format!("{{\"{key}\": ");
+        let source = format!("{prefix}{encoded}}}");
+        let masks =
+            super::super::masking::compute_detected_masks(None, "origin.json", source.as_bytes());
+        let assignment = masks
+            .iter()
+            .find(|mask| mask.key_name.as_deref() == Some(key.as_str()))
+            .unwrap();
+        assert_eq!(assignment.start, prefix.len() + 1);
+        assert_eq!(assignment.end, prefix.len() + encoded.len() - 1);
+    }
+
+    #[test]
+    fn decoded_alias_uses_its_own_word_boundary() {
+        let encoded = br#""\u0063\u006f\u0070\u0070\u0065\u0072""#;
+        let known = collect_known_values(
+            None,
+            [(
+                "origin.json",
+                encoded.as_slice(),
+                [synthetic_assignment(encoded.len())].as_slice(),
+            )],
+        )
+        .unwrap();
+        let text = b"copper copperware";
+        let masks = shared_value_masks("target.txt", text, &[], Some(&known), &[]);
+        assert_eq!(masks.len(), 1);
+        assert_eq!(masks[0].start..masks[0].end, 0..6);
+    }
+
+    #[test]
+    fn decoded_alias_rejected_at_a_word_boundary_keeps_the_accepted_overlap() {
+        let encoded = [
+            br#""copper\\plate""#.as_slice(),
+            br#""copper\\plate:brick""#,
+        ];
+        let masks = encoded.map(|value| [synthetic_assignment(value.len())]);
+        let known = collect_known_values(
+            None,
+            [
+                ("a.json", encoded[0], masks[0].as_slice()),
+                ("b.json", encoded[1], masks[1].as_slice()),
+            ],
+        )
+        .unwrap();
+        let text = br"copper\plate:brickx";
+        let masks = shared_value_masks("target.txt", text, &[], Some(&known), &[]);
+        assert_eq!(masks.len(), 1);
+        assert_eq!(masks[0].start..masks[0].end, 0..12);
+    }
 
     #[test]
     fn a_rejected_decoded_alias_cannot_displace_a_whole_word_raw_match() {
