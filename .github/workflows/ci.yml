@@ -45,6 +45,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      actions: write
       contents: read
       pull-requests: read
     outputs:
@@ -76,10 +77,22 @@ jobs:
           RUNNER_STATUS_TOKEN: ${{ secrets.CI_RUNNER_STATUS_TOKEN }}
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 execution/ci_plan.py
-
+      - name: Cancel run after failure
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
+          else
+            printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl --fail --silent --show-error --max-time 10 --request POST --header @- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
+          fi
   conventional-commits:
     needs: plan
     runs-on: ${{ fromJSON(needs.plan.outputs.linux) }}
+    permissions:
+      actions: write
+      contents: read
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -106,10 +119,22 @@ jobs:
       - name: Validate manual run HEAD commit subject
         if: github.event_name == 'workflow_dispatch'
         run: python execution/conventional_commits.py check-range "HEAD^!"
-
+      - name: Cancel run after failure
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
+          else
+            printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl --fail --silent --show-error --max-time 10 --request POST --header @- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
+          fi
   release-version:
     needs: plan
     runs-on: ${{ fromJSON(needs.plan.outputs.linux) }}
+    permissions:
+      actions: write
+      contents: read
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -165,11 +190,23 @@ jobs:
 
       - name: Verify release metadata stays aligned
         run: python execution/version_sync.py check
-
+      - name: Cancel run after failure
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
+          else
+            printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl --fail --silent --show-error --max-time 10 --request POST --header @- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
+          fi
   lint:
     needs: plan
     if: needs.plan.outputs.code_changed != 'false'
     runs-on: ${{ fromJSON(needs.plan.outputs.linux) }}
+    permissions:
+      actions: write
+      contents: read
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -251,6 +288,16 @@ jobs:
             !${{ runner.temp }}/zccache/**/*.lock
             !${{ runner.temp }}/zccache/**/logs
           key: zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
+      - name: Cancel run after failure
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
+          else
+            printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl --fail --silent --show-error --max-time 10 --request POST --header @- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
+          fi
 
   # Builds every test binary and runs the whole suite in the same job, one
   # process per test (nextest, .config/nextest.toml: 8 test threads, one
@@ -265,6 +312,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.code_changed != 'false'
     runs-on: ${{ fromJSON(needs.plan.outputs.linux) }}
+    permissions:
+      actions: write
+      contents: read
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -365,11 +415,23 @@ jobs:
             !${{ runner.temp }}/zccache/**/*.lock
             !${{ runner.temp }}/zccache/**/logs
           key: zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
-
+      - name: Cancel run after failure
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
+          else
+            printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl --fail --silent --show-error --max-time 10 --request POST --header @- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
+          fi
   bench:
     needs: plan
     if: needs.plan.outputs.code_changed != 'false'
     runs-on: ${{ fromJSON(needs.plan.outputs.linux) }}
+    permissions:
+      actions: write
+      contents: read
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -417,11 +479,23 @@ jobs:
             !${{ runner.temp }}/zccache/**/*.lock
             !${{ runner.temp }}/zccache/**/logs
           key: zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
-
+      - name: Cancel run after failure
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
+          else
+            printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl --fail --silent --show-error --max-time 10 --request POST --header @- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
+          fi
   release-build:
     needs: plan
     if: needs.plan.outputs.code_changed != 'false'
     runs-on: ${{ fromJSON(needs.plan.outputs.linux) }}
+    permissions:
+      actions: write
+      contents: read
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -486,11 +560,23 @@ jobs:
             !${{ runner.temp }}/zccache/**/*.lock
             !${{ runner.temp }}/zccache/**/logs
           key: zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
-
+      - name: Cancel run after failure
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
+          else
+            printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl --fail --silent --show-error --max-time 10 --request POST --header @- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
+          fi
   embed-build:
     needs: plan
     if: needs.plan.outputs.code_changed != 'false'
     runs-on: ${{ fromJSON(needs.plan.outputs.linux) }}
+    permissions:
+      actions: write
+      contents: read
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -565,11 +651,23 @@ jobs:
             !${{ runner.temp }}/zccache/**/*.lock
             !${{ runner.temp }}/zccache/**/logs
           key: zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
-
+      - name: Cancel run after failure
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
+          else
+            printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl --fail --silent --show-error --max-time 10 --request POST --header @- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
+          fi
   server-embed-parity:
     needs: plan
     if: needs.plan.outputs.code_changed != 'false'
     runs-on: ${{ fromJSON(needs.plan.outputs.linux) }}
+    permissions:
+      actions: write
+      contents: read
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -630,11 +728,23 @@ jobs:
             !${{ runner.temp }}/zccache/**/*.lock
             !${{ runner.temp }}/zccache/**/logs
           key: zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
-
+      - name: Cancel run after failure
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
+          else
+            printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl --fail --silent --show-error --max-time 10 --request POST --header @- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
+          fi
   embed-musl:
     needs: plan
     if: needs.plan.outputs.code_changed != 'false'
     runs-on: ${{ fromJSON(needs.plan.outputs.linux) }}
+    permissions:
+      actions: write
+      contents: read
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -712,6 +822,16 @@ jobs:
             !${{ runner.temp }}/zccache/**/*.lock
             !${{ runner.temp }}/zccache/**/logs
           key: zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
+      - name: Cancel run after failure
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
+          else
+            printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl --fail --silent --show-error --max-time 10 --request POST --header @- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
+          fi
 
   # The constitution (principle IV) names the serial suite as a gate. Pull
   # requests and pushes run the same tests through nextest; this
@@ -720,6 +840,9 @@ jobs:
     needs: plan
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     runs-on: ${{ fromJSON(needs.plan.outputs.linux) }}
+    permissions:
+      actions: write
+      contents: read
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -746,11 +869,23 @@ jobs:
         # bench target (harness = false, T068) rejects `--test-threads`.
         # The bench's own smoke gate runs it in criterion's --test mode.
         run: cargo test --lib --bins --tests -- --test-threads=1
-
+      - name: Cancel run after failure
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
+          else
+            printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl --fail --silent --show-error --max-time 10 --request POST --header @- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
+          fi
   performance-smoke:
     needs: plan
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     runs-on: ${{ fromJSON(needs.plan.outputs.linux) }}
+    permissions:
+      actions: write
+      contents: read
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -773,12 +908,25 @@ jobs:
 
       - name: Run ignored large-file indexing timing test
         run: cargo test --release --lib large_rust_file_indexing_is_linear_and_unchanged -- --ignored --test-threads=1
+      - name: Cancel run after failure
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
+          else
+            printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl --fail --silent --show-error --max-time 10 --request POST --header @- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
+          fi
 
   # Its only input is the lockfile and the advisory database, which changes
   # daily, so it runs on every event.
   advisories:
     needs: plan
     runs-on: ${{ fromJSON(needs.plan.outputs.linux) }}
+    permissions:
+      actions: write
+      contents: read
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -796,10 +944,22 @@ jobs:
 
       - name: Check dependency advisories
         run: cargo deny check advisories
-
+      - name: Cancel run after failure
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
+          else
+            printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl --fail --silent --show-error --max-time 10 --request POST --header @- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
+          fi
   npm:
     needs: plan
     runs-on: ${{ fromJSON(needs.plan.outputs.linux) }}
+    permissions:
+      actions: write
+      contents: read
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -811,6 +971,16 @@ jobs:
       - name: Test npm package
         working-directory: npm
         run: npm test
+      - name: Cancel run after failure
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
+          else
+            printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl --fail --silent --show-error --max-time 10 --request POST --header @- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
+          fi
 
   # The self-hosted Windows runner is the owner's workstation, not an isolated
   # VM: everything this job writes (toolchain, registry, build output, temp
@@ -826,6 +996,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.code_changed != 'false'
     runs-on: ${{ fromJSON(needs.plan.outputs.windows) }}
+    permissions:
+      actions: write
+      contents: read
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -997,6 +1170,11 @@ jobs:
             exit 1
           }
           Write-Output "deleted $ciRoot and the contents of $workspace"
+      - name: Cancel run after failure
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel ${{ github.run_id }} --repo ${{ github.repository }}
 
   # The one stable check for branch protection: fails unless every job passed
   # or was skipped by design.
@@ -1019,9 +1197,13 @@ jobs:
       - npm
       - windows-native
     runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
     timeout-minutes: 5
     steps:
       - name: Require every job to pass or be skipped
+        if: always()
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: |
@@ -1030,4 +1212,14 @@ jobs:
           if [ -n "$failed" ]; then
             echo "::error::jobs that did not pass: $failed"
             exit 1
+          fi
+      - name: Cancel run after failure
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
+          else
+            printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl --fail --silent --show-error --max-time 10 --request POST --header @- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
           fi
