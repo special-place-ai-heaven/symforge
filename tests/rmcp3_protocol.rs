@@ -227,6 +227,236 @@ fn evidence_of(result: &Value) -> &Value {
         .unwrap_or_else(|| panic!("result must carry {EVIDENCE_KEY}: {result}"))
 }
 
+#[tokio::test]
+async fn ledger_mcp_4_legacy_confirmations_block_large_work_when_declined() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let _lock = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let workspace = tempfile::tempdir().unwrap();
+    let source = workspace.path().join("lib.rs");
+    let original = "pub fn target() {}\n";
+    std::fs::write(&source, original).unwrap();
+    let large_root = tempfile::tempdir().unwrap();
+    for n in 0..1_001 {
+        std::fs::write(large_root.path().join(format!("source{n}.rs")), original).unwrap();
+    }
+
+    let insertion = format!(
+        "pub fn inserted() {{\n{}}}\n",
+        "    let _ = 1;\n".repeat(201)
+    );
+    for supports_form in [true, false] {
+        let server = SymForgeServer::new(
+            LiveIndex::empty(),
+            "confirmation-test".to_string(),
+            Arc::new(Mutex::new(WatcherInfo::default())),
+            None,
+            None,
+        );
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let server_task = tokio::spawn(async move {
+            let running = rmcp::serve_server(server, server_io).await.unwrap();
+            let _ = running.waiting().await;
+        });
+        let (reader, mut writer) = tokio::io::split(client_io);
+        let mut lines = BufReader::new(reader).lines();
+        let mut capabilities = json!({});
+        if supports_form {
+            capabilities["elicitation"] = json!({});
+        }
+        let mut calls = vec![
+            (
+                1,
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-11-25",
+                    "clientInfo": {"name": "confirmation-test", "version": "0.1.0"},
+                    "capabilities": capabilities
+                }),
+                false,
+            ),
+            (
+                2,
+                "tools/call",
+                json!({
+                    "name": "index_folder", "arguments": {"path": workspace.path()}
+                }),
+                false,
+            ),
+            (
+                3,
+                "tools/call",
+                json!({
+                    "name": "insert_symbol", "arguments": {
+                        "path": "lib.rs", "name": "target", "content": insertion,
+                        "dry_run": "true"
+                    }
+                }),
+                false,
+            ),
+            (
+                4,
+                "tools/call",
+                json!({
+                    "name": "insert_symbol", "arguments": {
+                        "path": "lib.rs", "name": "target", "content": insertion
+                    }
+                }),
+                supports_form,
+            ),
+        ];
+        if supports_form {
+            calls.push((
+                5,
+                "tools/call",
+                json!({
+                    "name": "index_folder", "arguments": {"path": large_root.path()}
+                }),
+                true,
+            ));
+        }
+        for (id, method, params, expect_prompt) in calls {
+            let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+            writer
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut saw_prompt = false;
+            loop {
+                let line =
+                    tokio::time::timeout(std::time::Duration::from_secs(8), lines.next_line())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                if frame["method"] == "elicitation/create" {
+                    assert!(expect_prompt, "{frame}");
+                    assert!(!saw_prompt);
+                    saw_prompt = true;
+                    assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+                    let decline = json!({
+                        "jsonrpc": "2.0", "id": frame["id"], "result": {"action": "decline"}
+                    });
+                    writer
+                        .write_all(format!("{decline}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                if frame["id"] == id {
+                    assert_eq!(
+                        saw_prompt, expect_prompt,
+                        "unexpected confirmation for request {id}: {frame}"
+                    );
+                    if expect_prompt {
+                        assert_eq!(frame["result"]["isError"], true, "{frame}");
+                        assert!(
+                            frame["result"]["content"][0]["text"]
+                                .as_str()
+                                .is_some_and(|text| text.contains("Confirmation was declined")),
+                            "{frame}"
+                        );
+                    } else {
+                        assert!(frame["error"].is_null(), "{frame}");
+                        assert_ne!(frame["result"]["isError"], true, "{frame}");
+                    }
+                    break;
+                }
+            }
+            if id == 1 {
+                writer
+                    .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(&source)
+                .unwrap()
+                .contains("fn inserted"),
+            !supports_form
+        );
+        assert!(!large_root.path().join(".symforge").exists());
+        drop(writer);
+        drop(lines);
+        server_task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn ledger_mcp_4_modern_confirmation_is_bound_to_the_original_edit_and_single_use() {
+    let _lock = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let workspace = tempfile::tempdir().unwrap();
+    let source = workspace.path().join("lib.rs");
+    let original = "pub fn target() {}\n";
+    std::fs::write(&source, original).unwrap();
+    let server = start_server(test_runtime()).await;
+    let mut client = McpHttpClient::new(server.mcp_url());
+    let mut headers = modern_headers("tools/call");
+    headers.push(("Mcp-Name", "index_folder"));
+    let indexed = client
+        .call(
+            "tools/call",
+            with_modern_meta(json!({
+                "name": "index_folder", "arguments": {"path": workspace.path()},
+            })),
+            &headers,
+        )
+        .await;
+    assert_ne!(indexed["isError"], true, "{indexed}");
+    let mut headers = modern_headers("tools/call");
+    headers.push(("Mcp-Name", "symforge_edit"));
+    let body = format!(
+        "pub fn inserted() {{\n{}}}\n",
+        "    let _ = 1;\n".repeat(201)
+    );
+    let mut request = with_modern_meta(json!({
+        "name": "symforge_edit",
+        "arguments": {
+            "path": "lib.rs", "symbol": "target", "op": "insert_after",
+            "body": body, "apply": false,
+        },
+    }));
+    request["_meta"]["io.modelcontextprotocol/clientCapabilities"] = json!({
+        "elicitation": {"form": {}},
+    });
+    let preview = client.call("tools/call", request.clone(), &headers).await;
+    assert_eq!(preview["resultType"], "complete", "{preview}");
+    assert_ne!(preview["isError"], true, "{preview}");
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+
+    request["arguments"]["apply"] = json!(true);
+    let prompt = client.call("tools/call", request.clone(), &headers).await;
+    assert_eq!(prompt["resultType"], "input_required", "{prompt}");
+    assert_eq!(
+        prompt["inputRequests"]["confirm"]["method"], "elicitation/create",
+        "{prompt}"
+    );
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+
+    request["requestState"] = prompt["requestState"].clone();
+    request["inputResponses"] = json!({"confirm": {"action": "accept"}});
+    let mut changed = request.clone();
+    changed["arguments"]["body"] = json!("pub fn different() {}");
+    let refusal = client.call("tools/call", changed, &headers).await;
+    assert_eq!(refusal["isError"], true, "{refusal}");
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+
+    let applied = client.call("tools/call", request.clone(), &headers).await;
+    assert_eq!(applied["resultType"], "complete", "{applied}");
+    assert_ne!(applied["isError"], true, "{applied}");
+    let after = std::fs::read_to_string(&source).unwrap();
+    assert_eq!(after.matches("fn inserted").count(), 1);
+    let replay = client.call("tools/call", request, &headers).await;
+    assert_eq!(replay["isError"], true, "{replay}");
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), after);
+
+    server.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // SC-310 — negotiation
 // ---------------------------------------------------------------------------

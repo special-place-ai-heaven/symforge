@@ -7,6 +7,7 @@ pub(crate) mod edit_format;
 pub mod edit_hooks;
 pub mod edit_plan;
 pub(crate) mod edit_tools;
+mod elicitation;
 pub mod explore;
 pub mod format;
 pub mod investigation;
@@ -306,6 +307,7 @@ pub struct SymForgeServer {
     /// on the one server `/mcp` dispatches through, which routes each call to a
     /// registry entry; the entries themselves carry `None`.
     pub(crate) serve_projects: Option<Arc<serve_projects::ServeProjects>>,
+    confirmations: Arc<elicitation::Confirmations>,
 }
 
 fn default_analytics_db_path(project_state_dir: Option<&ProjectStateDir>) -> PathBuf {
@@ -455,6 +457,7 @@ impl SymForgeServer {
             #[cfg(feature = "server")]
             ledger_writes: Arc::new(LedgerWriteTracker::default()),
             serve_projects: None,
+            confirmations: Arc::new(elicitation::Confirmations::default()),
         }
     }
 
@@ -534,6 +537,7 @@ impl SymForgeServer {
             #[cfg(feature = "server")]
             ledger_writes: Arc::new(LedgerWriteTracker::default()),
             serve_projects: None,
+            confirmations: Arc::new(elicitation::Confirmations::default()),
         }
     }
 
@@ -2458,6 +2462,9 @@ impl SymForgeServer {
                     return Ok(rmcp::model::CallToolResponse::Complete(refusal));
                 }
             };
+        if let Some(response) = elicitation::confirm(self, &request, &context).await {
+            return Ok(response);
+        }
         // The admitted A-019 relay deliberately returns exact legacy renderer
         // bytes with no semantic result status. Record that fact from the typed
         // request before the router consumes it: the central plain-String
