@@ -391,8 +391,11 @@ async fn ledger_mcp_4_modern_confirmation_is_bound_to_the_original_edit_and_sing
     let _surface = stel_surface_env::set_symforge_surface("full");
     let workspace = tempfile::tempdir().unwrap();
     let source = workspace.path().join("lib.rs");
-    let original = "pub fn target() {}\n";
-    std::fs::write(&source, original).unwrap();
+    let original = format!(
+        "pub fn target() {{}}\npub fn callers() {{\n{}}}\n",
+        "    target();\n".repeat(21)
+    );
+    std::fs::write(&source, &original).unwrap();
     let server = start_server(test_runtime()).await;
     let mut client = McpHttpClient::new(server.mcp_url());
     let mut headers = modern_headers("tools/call");
@@ -407,6 +410,21 @@ async fn ledger_mcp_4_modern_confirmation_is_bound_to_the_original_edit_and_sing
         )
         .await;
     assert_ne!(indexed["isError"], true, "{indexed}");
+    let mut rename_headers = modern_headers("tools/call");
+    rename_headers.push(("Mcp-Name", "batch_rename"));
+    let mut rename = with_modern_meta(json!({
+        "name": "batch_rename",
+        "arguments": {"path": "lib.rs", "name": "target", "new_name": "renamed"},
+    }));
+    rename["_meta"]["io.modelcontextprotocol/clientCapabilities"] =
+        json!({"elicitation": {"form": {}}});
+    let rename_prompt = client.call("tools/call", rename, &rename_headers).await;
+    assert_eq!(
+        rename_prompt["resultType"], "input_required",
+        "{rename_prompt}"
+    );
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+
     let mut headers = modern_headers("tools/call");
     headers.push(("Mcp-Name", "symforge_edit"));
     let body = format!(
@@ -439,6 +457,12 @@ async fn ledger_mcp_4_modern_confirmation_is_bound_to_the_original_edit_and_sing
 
     request["requestState"] = prompt["requestState"].clone();
     request["inputResponses"] = json!({"confirm": {"action": "accept"}});
+    let mut without_capability = request.clone();
+    without_capability["_meta"]["io.modelcontextprotocol/clientCapabilities"] = json!({});
+    let refusal = client
+        .call("tools/call", without_capability, &headers)
+        .await;
+    assert_eq!(refusal["isError"], true, "{refusal}");
     let mut changed = request.clone();
     changed["arguments"]["body"] = json!("pub fn different() {}");
     let refusal = client.call("tools/call", changed, &headers).await;

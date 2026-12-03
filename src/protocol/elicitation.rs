@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,6 +35,9 @@ const EDIT_BYTES: usize = 64 * 1024;
 const EDIT_TARGETS: usize = 20;
 const INDEX_FILES: usize = 1_000;
 const INDEX_ENTRIES: usize = 4_000;
+const LARGE_EDIT: &str = "Apply this structural edit? Its requested or indexed scope exceeds the confirmation threshold.";
+const UNMEASURED_EDIT: &str =
+    "Apply this structural edit? The existing source scope could not be measured in this session.";
 
 #[derive(Default)]
 pub(super) struct Confirmations {
@@ -150,10 +154,7 @@ pub(super) async fn confirm(
         } else {
             let index = server.index.data_plane().read();
             let local = (index.indexed_root.as_deref() == Some(root)).then_some(index.as_ref());
-            if !large_edit(tool, request.arguments.as_ref()?, local) {
-                return None;
-            }
-            "Apply this structural edit? Its requested or indexed scope exceeds the confirmation threshold."
+            edit_confirmation(tool, request.arguments.as_ref()?, local)?
         };
         let params = ElicitRequestParams::FormElicitationParams {
             meta: None,
@@ -342,15 +343,36 @@ fn indexed_symbol<'a>(
     std::str::from_utf8(file.content.get(start as usize..end as usize)?).ok()
 }
 
-fn large_edit(tool: &str, args: &Map<String, Value>, mut index: Option<&LiveIndex>) -> bool {
-    if args
-        .get("working_directory")
-        .is_some_and(|value| !value.is_null())
-    {
-        index = None;
-    }
+fn working_index<'a>(
+    index: Option<&'a LiveIndex>,
+    working_directory: Option<&str>,
+) -> Option<&'a LiveIndex> {
+    index.filter(|index| {
+        working_directory
+            .is_none_or(|directory| index.indexed_root.as_deref() == Some(Path::new(directory)))
+    })
+}
+
+fn edit_confirmation(
+    tool: &str,
+    args: &Map<String, Value>,
+    index: Option<&LiveIndex>,
+) -> Option<&'static str> {
+    let working_directory = args.get("working_directory").and_then(Value::as_str);
+    let batch_index = index;
+    let index = working_index(index, working_directory);
+    let unmeasured = Cell::new(false);
+    let original = |text: Option<&str>, measured: bool| {
+        if text.is_none() && !measured {
+            unmeasured.set(true);
+        }
+        EditSize::of(text.unwrap_or_default())
+    };
     let within = |old: &str, new: &str, symbol: Option<&str>, all: bool| {
         let occurrences = if all && !old.is_empty() {
+            if symbol.is_none() && index.is_none() {
+                unmeasured.set(true);
+            }
             symbol.map_or(1, |code| code.matches(old).take(EDIT_LINES + 1).count())
         } else {
             1
@@ -359,7 +381,7 @@ fn large_edit(tool: &str, args: &Map<String, Value>, mut index: Option<&LiveInde
             .add(EditSize::of(new))
             .repeated(occurrences)
     };
-    match tool {
+    let large = match tool {
         "symforge_edit" => decode::<StelEditRequest>(args).is_some_and(|input| {
             if input.apply != Some(true)
                 || crate::stel::edit_planner::validate_edit_request(&input).is_err()
@@ -377,15 +399,7 @@ fn large_edit(tool: &str, args: &Map<String, Value>, mut index: Option<&LiveInde
             };
             let body = EditSize::of(input.body.as_deref().unwrap_or_default());
             match input.op.unwrap_or_default() {
-                StelEditOp::Replace => body
-                    .add(EditSize::of(
-                        input
-                            .if_match
-                            .as_deref()
-                            .or_else(symbol)
-                            .unwrap_or_default(),
-                    ))
-                    .large(),
+                StelEditOp::Replace => body.add(original(symbol(), index.is_some())).large(),
                 StelEditOp::InsertBefore | StelEditOp::InsertAfter => body.large(),
                 StelEditOp::EditWithin => within(
                     input.old_text.as_deref().unwrap_or_default(),
@@ -399,20 +413,15 @@ fn large_edit(tool: &str, args: &Map<String, Value>, mut index: Option<&LiveInde
         "replace_symbol_body" => decode::<ReplaceSymbolBodyInput>(args).is_some_and(|input| {
             input.dry_run != Some(true)
                 && EditSize::of(&input.new_body)
-                    .add(EditSize::of(
-                        input
-                            .if_match
-                            .as_deref()
-                            .or_else(|| {
-                                indexed_symbol(
-                                    index,
-                                    &input.path,
-                                    &input.name,
-                                    input.kind.as_deref(),
-                                    input.symbol_line,
-                                )
-                            })
-                            .unwrap_or_default(),
+                    .add(original(
+                        indexed_symbol(
+                            index,
+                            &input.path,
+                            &input.name,
+                            input.kind.as_deref(),
+                            input.symbol_line,
+                        ),
+                        index.is_some(),
                     ))
                     .large()
         }),
@@ -421,14 +430,17 @@ fn large_edit(tool: &str, args: &Map<String, Value>, mut index: Option<&LiveInde
         }),
         "delete_symbol" => decode::<DeleteSymbolInput>(args).is_some_and(|input| {
             input.dry_run != Some(true)
-                && indexed_symbol(
-                    index,
-                    &input.path,
-                    &input.name,
-                    input.kind.as_deref(),
-                    input.symbol_line,
+                && original(
+                    indexed_symbol(
+                        index,
+                        &input.path,
+                        &input.name,
+                        input.kind.as_deref(),
+                        input.symbol_line,
+                    ),
+                    index.is_some(),
                 )
-                .is_some_and(|symbol| EditSize::of(symbol).large())
+                .large()
         }),
         "edit_within_symbol" => decode::<EditWithinSymbolInput>(args).is_some_and(|input| {
             input.dry_run != Some(true)
@@ -454,10 +466,15 @@ fn large_edit(tool: &str, args: &Map<String, Value>, mut index: Option<&LiveInde
                         .large())
         }),
         "batch_rename" => decode::<BatchRenameInput>(args).is_some_and(|input| {
-            input.dry_run != Some(true)
-                && index
-                    .and_then(|index| index.reverse_index.get(&input.name))
-                    .is_some_and(|references| references.len() >= EDIT_TARGETS)
+            if input.dry_run == Some(true) {
+                return false;
+            }
+            if index.is_none() {
+                unmeasured.set(true);
+            }
+            index
+                .and_then(|index| index.reverse_index.get(&input.name))
+                .is_some_and(|references| references.len() >= EDIT_TARGETS)
         }),
         "batch_edit" => decode::<BatchEditInput>(args).is_some_and(|input| {
             if input.dry_run == Some(true) {
@@ -476,21 +493,27 @@ fn large_edit(tool: &str, args: &Map<String, Value>, mut index: Option<&LiveInde
                     .edits
                     .iter()
                     .map(|edit| {
+                        let scope = working_index(
+                            batch_index,
+                            edit.working_directory.as_deref().or(working_directory),
+                        );
                         let symbol = || {
-                            indexed_symbol(
-                                index.filter(|_| edit.working_directory.is_none()),
-                                &edit.path,
-                                &edit.name,
-                                edit.kind.as_deref(),
-                                edit.symbol_line,
+                            original(
+                                indexed_symbol(
+                                    scope,
+                                    &edit.path,
+                                    &edit.name,
+                                    edit.kind.as_deref(),
+                                    edit.symbol_line,
+                                ),
+                                scope.is_some(),
                             )
-                            .unwrap_or_default()
                         };
                         match &edit.operation {
                             EditOperation::Replace { new_body } => {
-                                EditSize::of(new_body).add(EditSize::of(symbol()))
+                                EditSize::of(new_body).add(symbol())
                             }
-                            EditOperation::Delete => EditSize::of(symbol()),
+                            EditOperation::Delete => symbol(),
                             EditOperation::InsertBefore { content }
                             | EditOperation::InsertAfter { content } => EditSize::of(content),
                             EditOperation::EditWithin { old_text, new_text } => {
@@ -502,5 +525,61 @@ fn large_edit(tool: &str, args: &Map<String, Value>, mut index: Option<&LiveInde
                     .large()
         }),
         _ => false,
+    };
+    if large {
+        Some(LARGE_EDIT)
+    } else {
+        unmeasured.get().then_some(UNMEASURED_EDIT)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ledger_mcp_4_unmeasured_old_scope_prompts_but_small_insert_and_preview_do_not() {
+        let cases = [
+            (
+                "replace_symbol_body",
+                json!({"path": "lib.rs", "name": "target", "new_body": "fn target() {}"}),
+            ),
+            ("delete_symbol", json!({"path": "lib.rs", "name": "target"})),
+            (
+                "edit_within_symbol",
+                json!({"path": "lib.rs", "name": "target", "old_text": "one", "new_text": "two", "replace_all": true}),
+            ),
+            (
+                "batch_rename",
+                json!({"path": "lib.rs", "name": "target", "new_name": "renamed"}),
+            ),
+        ];
+        for (tool, args) in cases {
+            let args = args.as_object().unwrap();
+            assert_eq!(edit_confirmation(tool, args, None), Some(UNMEASURED_EDIT));
+            let mut preview = args.clone();
+            preview.insert("dry_run".to_string(), json!(true));
+            assert_eq!(edit_confirmation(tool, &preview, None), None);
+        }
+
+        let insert = json!({"path": "lib.rs", "name": "target", "content": "fn inserted() {}"});
+        assert_eq!(
+            edit_confirmation("insert_symbol", insert.as_object().unwrap(), None),
+            None
+        );
+        let local = LiveIndex::empty().read();
+        let replace = json!({
+            "path": "lib.rs", "symbol": "target", "body": "fn target() {}", "apply": true,
+            "working_directory": "linked-worktree", "if_match": "fn target() {}",
+        });
+        assert_eq!(
+            edit_confirmation(
+                "symforge_edit",
+                replace.as_object().unwrap(),
+                Some(local.as_ref())
+            ),
+            Some(UNMEASURED_EDIT)
+        );
     }
 }
