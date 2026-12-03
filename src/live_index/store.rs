@@ -13087,12 +13087,14 @@ mod tests {
     #[test]
     fn safe_template_path_still_runs_content_detector() {
         let tmp = TempDir::new().unwrap();
-        let canary = runtime_canary();
+        let kind = "PRIVATE";
+        let canary = "synthetic-key-block-body";
         let password_kw = ["pass", "word"].concat();
+        let generic = format!("{password_kw}={}\n", runtime_canary());
         write_file(
             tmp.path(),
             ".env.example",
-            &format!("{password_kw}={canary}\n"),
+            &format!("{generic}-----BEGIN {kind} KEY-----\n{canary}\n-----END {kind} KEY-----\n"),
         );
 
         let shared = LiveIndex::load(tmp.path()).expect("safe template fixture must load");
@@ -13100,13 +13102,15 @@ mod tests {
         let file = index
             .get_file(".env.example")
             .expect("a template is indexed like any text file");
-        assert!(!file.masks().is_empty(), "the detector still runs on it");
+        assert_eq!(file.masks().len(), 1, "the detector still runs on it");
+        assert_eq!(file.masks()[0].rule_id, "secret.private-key-envelope");
+        let expected = format!(
+            "{generic}-----BEGIN {kind} KEY-----\n{}\n-----END {kind} KEY-----\n",
+            "*".repeat(canary.len())
+        );
         assert!(
-            !file
-                .content
-                .windows(canary.len())
-                .any(|window| window == canary.as_bytes()),
-            "its value is served masked"
+            file.content == expected.as_bytes(),
+            "the key body is served masked and the generic template setting is preserved"
         );
     }
 

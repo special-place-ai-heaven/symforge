@@ -7058,8 +7058,8 @@ mod tests {
             let root = parent.path().join(".aws");
             std::fs::create_dir(&root).unwrap();
             let value = ["Qm7XkR2v", "Tz9WbN4pLs8H"].concat();
-            let key = ["aws_secret", "_access_key"].concat();
-            create_file(&root, "credentials", &format!("{key} = {value}\n"));
+            let prefix = "region = ";
+            create_file(&root, "credentials", &format!("{prefix}{value}\n"));
 
             let plan = scout_repository_with_io(
                 &root,
@@ -7078,10 +7078,17 @@ mod tests {
                 entry.decision
             );
             let bytes = std::fs::read(root.join("credentials")).unwrap();
+            assert!(
+                crate::knowledge::masking::compute_masks(None, "credentials", &bytes).is_empty()
+            );
             let masks =
                 crate::knowledge::masking::compute_masks(Some(&root), "credentials", &bytes);
             assert_eq!(masks.len(), 1, "{masks:?}");
             assert_eq!(masks[0].rule_id, "path.cloud-credential-store");
+            assert_eq!(
+                (masks[0].start, masks[0].end),
+                (prefix.len(), prefix.len() + value.len())
+            );
         }
 
         #[test]
