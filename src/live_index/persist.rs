@@ -153,14 +153,43 @@ fn cleanup_snapshot_temp(path: &Path) {
 /// Unix also `sync_all`s the destination parent directory. Leftover tmp is
 /// removed when the write or rename fails. The file handle is dropped before
 /// rename so Windows can replace the destination.
-fn persist_named_tmp(tmp_path: &Path, final_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Err(error) = write_tmp_file_synced(tmp_path, bytes) {
+fn persist_named_tmp(
+    tmp_path: &Path,
+    final_path: &Path,
+    bytes: &[u8],
+    create_new: bool,
+    before_rename: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let file = if create_new {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp_path)
+    } else {
+        std::fs::File::create(tmp_path)
+    };
+    let mut file = match file {
+        Ok(file) => file,
+        Err(error) => {
+            if !create_new {
+                cleanup_snapshot_temp(tmp_path);
+            }
+            return Err(error.into());
+        }
+    };
+    if let Err(error) = write_tmp_file_synced(&mut file, bytes) {
+        drop(file);
+        cleanup_snapshot_temp(tmp_path);
+        return Err(error.into());
+    }
+    drop(file);
+    if let Err(error) = before_rename() {
         cleanup_snapshot_temp(tmp_path);
         return Err(error);
     }
     if let Err(error) = std::fs::rename(tmp_path, final_path) {
         cleanup_snapshot_temp(tmp_path);
-        return Err(error);
+        return Err(error.into());
     }
     note_persist_stage("rename");
     #[cfg(unix)]
@@ -176,9 +205,8 @@ fn persist_named_tmp(tmp_path: &Path, final_path: &Path, bytes: &[u8]) -> std::i
     Ok(())
 }
 
-fn write_tmp_file_synced(tmp_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_tmp_file_synced(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let mut file = std::fs::File::create(tmp_path)?;
     file.write_all(bytes)?;
     file.flush()?;
     #[cfg(test)]
@@ -1292,7 +1320,7 @@ pub fn export_artifact(
     let dir = paths::ensure_symforge_dir(project_root)?;
     let final_path = dir.join(ARTIFACT_FILENAME);
     let tmp_path = dir.join(ARTIFACT_TMP_FILENAME);
-    persist_named_tmp(&tmp_path, &final_path, &compressed).map_err(|e| {
+    persist_named_tmp(&tmp_path, &final_path, &compressed, false, || Ok(())).map_err(|e| {
         anyhow::anyhow!("writing team artifact tmp at {}: {}", tmp_path.display(), e)
     })?;
 
@@ -1838,6 +1866,120 @@ fn try_quarantine_bad_artifact(
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+enum GitVisibilityRefusal {
+    #[error("refusing to persist raw snapshot bytes at Git-stageable path {path}")]
+    Stageable { path: PathBuf },
+    #[error(
+        "refusing to persist raw snapshot bytes at {path}: Git visibility unavailable: {reason}"
+    )]
+    Unavailable { path: PathBuf, reason: String },
+}
+
+struct SnapshotGitVisibility {
+    repository: git2::Repository,
+    workdir: PathBuf,
+}
+
+impl SnapshotGitVisibility {
+    fn discover(directory: &Path) -> Result<Option<Self>, GitVisibilityRefusal> {
+        let canonical_directory =
+            dunce::canonicalize(directory).map_err(|error| GitVisibilityRefusal::Unavailable {
+                path: directory.to_path_buf(),
+                reason: error.to_string(),
+            })?;
+        let repository = match git2::Repository::discover(&canonical_directory) {
+            Ok(repository) => repository,
+            Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(GitVisibilityRefusal::Unavailable {
+                    path: directory.to_path_buf(),
+                    reason: error.to_string(),
+                });
+            }
+        };
+        let Some(workdir) = repository.workdir() else {
+            return Ok(None);
+        };
+        let workdir =
+            dunce::canonicalize(workdir).map_err(|error| GitVisibilityRefusal::Unavailable {
+                path: directory.to_path_buf(),
+                reason: error.to_string(),
+            })?;
+        Ok(Some(Self {
+            repository,
+            workdir,
+        }))
+    }
+
+    fn refuse_if_stageable(&self, path: &Path) -> Result<(), GitVisibilityRefusal> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| GitVisibilityRefusal::Unavailable {
+                path: path.to_path_buf(),
+                reason: "path has no parent directory".to_string(),
+            })?;
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| GitVisibilityRefusal::Unavailable {
+                path: path.to_path_buf(),
+                reason: "path has no file name".to_string(),
+            })?;
+        let canonical_path = dunce::canonicalize(parent)
+            .map_err(|error| GitVisibilityRefusal::Unavailable {
+                path: path.to_path_buf(),
+                reason: error.to_string(),
+            })?
+            .join(file_name);
+        let relative_path = canonical_path
+            .strip_prefix(&self.workdir)
+            .map_err(|error| GitVisibilityRefusal::Unavailable {
+                path: path.to_path_buf(),
+                reason: error.to_string(),
+            })?;
+        let mut index =
+            self.repository
+                .index()
+                .map_err(|error| GitVisibilityRefusal::Unavailable {
+                    path: path.to_path_buf(),
+                    reason: error.to_string(),
+                })?;
+        index
+            .read(true)
+            .map_err(|error| GitVisibilityRefusal::Unavailable {
+                path: path.to_path_buf(),
+                reason: error.to_string(),
+            })?;
+        if (0..=3).any(|stage| index.get_path(relative_path, stage).is_some()) {
+            return Err(GitVisibilityRefusal::Stageable {
+                path: path.to_path_buf(),
+            });
+        }
+        match self.repository.status_should_ignore(relative_path) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(GitVisibilityRefusal::Stageable {
+                path: path.to_path_buf(),
+            }),
+            Err(error) => Err(GitVisibilityRefusal::Unavailable {
+                path: path.to_path_buf(),
+                reason: error.to_string(),
+            }),
+        }
+    }
+}
+
+fn refuse_snapshot_paths(
+    visibility: Option<&SnapshotGitVisibility>,
+    final_path: &Path,
+    tmp_path: &Path,
+) -> Result<(), GitVisibilityRefusal> {
+    if let Some(visibility) = visibility {
+        visibility.refuse_if_stageable(final_path)?;
+        visibility.refuse_if_stageable(tmp_path)?;
+    }
+    Ok(())
+}
+
 fn write_snapshot(
     snapshot: IndexSnapshot,
     state_dir: &ProjectStateDir,
@@ -1851,6 +1993,13 @@ fn write_snapshot(
     let _write_guard = write_lock
         .lock()
         .map_err(|_| anyhow::anyhow!("snapshot path lock poisoned"))?;
+    let dir = final_path
+        .parent()
+        .expect("snapshot path must have a parent directory");
+    crate::paths::ensure_state_dir_gitignore(dir)?;
+    let git_visibility = SnapshotGitVisibility::discover(dir)?;
+    let tmp_path = next_snapshot_temp_path(dir);
+    refuse_snapshot_paths(git_visibility.as_ref(), &final_path, &tmp_path)?;
 
     match std::fs::read(&final_path) {
         Ok(existing_bytes) => {
@@ -1892,6 +2041,7 @@ fn write_snapshot(
                 }
             };
             if let Some((reason, detail)) = mismatch {
+                refuse_snapshot_paths(git_visibility.as_ref(), &final_path, &tmp_path)?;
                 let quarantine_path = quarantine_bad_snapshot_locked(
                     state_dir,
                     &final_path,
@@ -1915,19 +2065,15 @@ fn write_snapshot(
         }
     }
 
-    let dir = final_path
-        .parent()
-        .expect("snapshot path must have a parent directory");
-    crate::paths::ensure_state_dir_gitignore(dir)?;
-
-    // Durable write: named tmp, fsync, rename (Unix parent-dir fsync).
-    let tmp_path = next_snapshot_temp_path(dir);
-    if let Err(error) = persist_named_tmp(&tmp_path, &final_path, &bytes) {
-        return Err(anyhow::anyhow!(
-            "writing index snapshot tmp at {}: {}",
-            tmp_path.display(),
-            error
-        ));
+    refuse_snapshot_paths(git_visibility.as_ref(), &final_path, &tmp_path)?;
+    if let Err(error) = persist_named_tmp(&tmp_path, &final_path, &bytes, true, || {
+        refuse_snapshot_paths(git_visibility.as_ref(), &final_path, &tmp_path)?;
+        Ok(())
+    }) {
+        return Err(error.context(format!(
+            "writing index snapshot tmp at {}",
+            tmp_path.display()
+        )));
     }
 
     info!(
@@ -2066,8 +2212,22 @@ fn quarantine_bad_snapshot_locked(
     );
     let quarantine_path = dir.join(format!("{name}.bin"));
     let metadata_path = dir.join(format!("{name}.json"));
+    if let Some(git_visibility) = SnapshotGitVisibility::discover(&dir)? {
+        git_visibility.refuse_if_stageable(&quarantine_path)?;
+    }
 
-    std::fs::write(&quarantine_path, bytes).map_err(|e| {
+    let mut quarantine_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&quarantine_path)
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "writing quarantined index snapshot at {}: {}",
+                quarantine_path.display(),
+                e
+            )
+        })?;
+    std::io::Write::write_all(&mut quarantine_file, bytes).map_err(|e| {
         anyhow::anyhow!(
             "writing quarantined index snapshot at {}: {}",
             quarantine_path.display(),
@@ -5417,6 +5577,274 @@ mod tests {
         let after_bytes = std::fs::read(&snapshot_path).expect("index.bin still exists");
         assert_eq!(before_hash, crate::hash::digest_hex(&after_bytes));
         assert_eq!(before_bytes, after_bytes, "index.bin must be unchanged");
+    }
+
+    fn assert_no_checkpoint_artifacts(root: &Path) {
+        let state_dir = root.join(".symforge");
+        assert!(!state_dir.join("index.bin").exists());
+        let has_tmp = std::fs::read_dir(&state_dir)
+            .expect("state directory exists")
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("index.bin.tmp")
+            });
+        assert!(!has_tmp, "checkpoint temp files must not be written");
+        assert!(!state_dir.join("quarantine/index-snapshots").exists());
+    }
+
+    fn assert_git_stageability_refusal<T>(result: anyhow::Result<T>) {
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("Git-stageable snapshot bytes must be refused"),
+        };
+        assert!(matches!(
+            error.downcast_ref::<super::GitVisibilityRefusal>(),
+            Some(super::GitVisibilityRefusal::Stageable { .. })
+        ));
+    }
+
+    fn set_empty_global_excludes(repository: &git2::Repository, root: &Path) {
+        let excludes = root.join("empty-global-excludes");
+        std::fs::write(&excludes, b"").expect("empty global excludes file");
+        let mut config = repository
+            .config()
+            .expect("repository config")
+            .open_level(git2::ConfigLevel::Local)
+            .expect("local repository config");
+        config
+            .set_str(
+                "core.excludesFile",
+                excludes.to_str().expect("excludes path is UTF-8"),
+            )
+            .expect("isolate global excludes");
+    }
+
+    #[test]
+    fn checkpoint_git_stageability_refuses_visible_missing_snapshot() {
+        let dir = tempfile::TempDir::new().expect("fixture root");
+        std::fs::write(dir.path().join("lib.rs"), "pub fn seeded() {}\n").expect("seed file");
+        std::fs::create_dir_all(dir.path().join(".symforge")).expect("state directory");
+        std::fs::write(dir.path().join(".symforge/.gitignore"), b"")
+            .expect("empty state ignore file");
+        let repository = git2::Repository::init(dir.path()).expect("init git repository");
+        set_empty_global_excludes(&repository, dir.path());
+        assert!(
+            !repository
+                .status_should_ignore(std::path::Path::new(".symforge/index.bin"))
+                .expect("query final ignore status")
+        );
+        assert!(
+            !repository
+                .status_should_ignore(std::path::Path::new(".symforge/index.bin.tmp.probe"))
+                .expect("query temp ignore status")
+        );
+        let placement = project_local_placement(dir.path());
+        let shared = crate::live_index::LiveIndex::load_for_state_placement(dir.path(), &placement)
+            .expect("rooted load");
+        assert!(!dir.path().join(".symforge/index.bin").exists());
+
+        assert_git_stageability_refusal(super::checkpoint_shared_index(
+            &shared,
+            dir.path(),
+            &placement,
+        ));
+        assert_no_checkpoint_artifacts(dir.path());
+    }
+
+    #[test]
+    fn checkpoint_git_stageability_refuses_ignored_tracked_snapshot() {
+        let dir = tempfile::TempDir::new().expect("fixture root");
+        std::fs::write(dir.path().join("lib.rs"), "pub fn seeded() {}\n").expect("seed file");
+        std::fs::create_dir_all(dir.path().join(".symforge")).expect("state directory");
+        std::fs::write(dir.path().join(".symforge/.gitignore"), b"")
+            .expect("empty state ignore file");
+        std::fs::write(dir.path().join(".gitignore"), "/.symforge/\n")
+            .expect("ignore state directory");
+        let repository = git2::Repository::init(dir.path()).expect("init git repository");
+        set_empty_global_excludes(&repository, dir.path());
+        assert!(
+            repository
+                .status_should_ignore(std::path::Path::new(".symforge/index.bin"))
+                .expect("query tracked snapshot ignore status")
+        );
+        let placement = project_local_placement(dir.path());
+        let shared = crate::live_index::LiveIndex::load_for_state_placement(dir.path(), &placement)
+            .expect("rooted load");
+        super::checkpoint_shared_index(&shared, dir.path(), &placement)
+            .expect("ignored missing snapshot can be initialized");
+        let snapshot = dir.path().join(".symforge/index.bin");
+        let valid_bytes = std::fs::read(&snapshot).expect("valid snapshot exists");
+        assert!(super::load_snapshot(dir.path(), &placement).is_some());
+        let mut index = repository.index().expect("repository index");
+        index
+            .add_path(std::path::Path::new(".symforge/index.bin"))
+            .expect("stage ignored snapshot");
+        index.write().expect("write repository index");
+
+        assert_git_stageability_refusal(super::checkpoint_shared_index(
+            &shared,
+            dir.path(),
+            &placement,
+        ));
+        assert!(valid_bytes == std::fs::read(&snapshot).expect("snapshot remains"));
+        let has_tmp = std::fs::read_dir(dir.path().join(".symforge"))
+            .expect("state directory exists")
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("index.bin.tmp")
+            });
+        assert!(!has_tmp, "checkpoint temp files must not be written");
+        let quarantine = dir.path().join(".symforge/quarantine/index-snapshots");
+        assert!(!quarantine.exists());
+
+        let corrupt_bytes = b"tracked corrupt snapshot";
+        std::fs::write(&snapshot, corrupt_bytes).expect("corrupt tracked snapshot");
+        assert_git_stageability_refusal(super::checkpoint_shared_index(
+            &shared,
+            dir.path(),
+            &placement,
+        ));
+        assert!(
+            corrupt_bytes.as_slice()
+                == std::fs::read(&snapshot)
+                    .expect("snapshot remains")
+                    .as_slice()
+        );
+        assert!(!quarantine.exists());
+    }
+
+    #[test]
+    fn checkpoint_git_stageability_refuses_visible_temp_path() {
+        let dir = tempfile::TempDir::new().expect("fixture root");
+        std::fs::write(dir.path().join("lib.rs"), "pub fn seeded() {}\n").expect("seed file");
+        std::fs::create_dir_all(dir.path().join(".symforge")).expect("state directory");
+        std::fs::write(dir.path().join(".symforge/.gitignore"), b"")
+            .expect("empty state ignore file");
+        std::fs::write(dir.path().join(".gitignore"), "/.symforge/index.bin\n")
+            .expect("ignore final snapshot only");
+        let repository = git2::Repository::init(dir.path()).expect("init git repository");
+        set_empty_global_excludes(&repository, dir.path());
+        assert!(
+            repository
+                .status_should_ignore(std::path::Path::new(".symforge/index.bin"))
+                .expect("query final ignore status")
+        );
+        assert!(
+            !repository
+                .status_should_ignore(std::path::Path::new(".symforge/index.bin.tmp.probe"))
+                .expect("query temp ignore status")
+        );
+        let placement = project_local_placement(dir.path());
+        let shared = crate::live_index::LiveIndex::load_for_state_placement(dir.path(), &placement)
+            .expect("rooted load");
+        let snapshot = dir.path().join(".symforge/index.bin");
+        let corrupt_bytes = b"ignored corrupt snapshot";
+        std::fs::write(&snapshot, corrupt_bytes).expect("corrupt ignored snapshot");
+
+        assert_git_stageability_refusal(super::checkpoint_shared_index(
+            &shared,
+            dir.path(),
+            &placement,
+        ));
+        assert!(
+            corrupt_bytes.as_slice()
+                == std::fs::read(&snapshot)
+                    .expect("snapshot remains")
+                    .as_slice()
+        );
+        let has_tmp = std::fs::read_dir(dir.path().join(".symforge"))
+            .expect("state directory exists")
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("index.bin.tmp")
+            });
+        assert!(!has_tmp, "checkpoint temp files must not be written");
+        assert!(
+            !dir.path()
+                .join(".symforge/quarantine/index-snapshots")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn checkpoint_git_stageability_refuses_stageable_quarantine_path() {
+        let dir = tempfile::TempDir::new().expect("fixture root");
+        std::fs::write(dir.path().join("lib.rs"), "pub fn seeded() {}\n").expect("seed file");
+        std::fs::create_dir_all(dir.path().join(".symforge")).expect("state directory");
+        std::fs::write(
+            dir.path().join(".symforge/.gitignore"),
+            "index.bin\nindex.bin.tmp.*\n!quarantine/\n",
+        )
+        .expect("ignore snapshot and temp, expose quarantine");
+        let repository = git2::Repository::init(dir.path()).expect("init git repository");
+        set_empty_global_excludes(&repository, dir.path());
+        assert!(
+            repository
+                .status_should_ignore(std::path::Path::new(".symforge/index.bin"))
+                .expect("query final ignore status")
+        );
+        assert!(
+            repository
+                .status_should_ignore(std::path::Path::new(".symforge/index.bin.tmp.probe"))
+                .expect("query temp ignore status")
+        );
+        assert!(
+            !repository
+                .status_should_ignore(std::path::Path::new(
+                    ".symforge/quarantine/index-snapshots/probe.bin"
+                ))
+                .expect("query quarantine ignore status")
+        );
+        let placement = project_local_placement(dir.path());
+        let shared = crate::live_index::LiveIndex::load_for_state_placement(dir.path(), &placement)
+            .expect("rooted load");
+        let snapshot = dir.path().join(".symforge/index.bin");
+        let corrupt_bytes = b"ignored corrupt snapshot";
+        std::fs::write(&snapshot, corrupt_bytes).expect("corrupt ignored snapshot");
+
+        assert_git_stageability_refusal(super::checkpoint_shared_index(
+            &shared,
+            dir.path(),
+            &placement,
+        ));
+        assert!(
+            corrupt_bytes.as_slice()
+                == std::fs::read(&snapshot)
+                    .expect("snapshot remains")
+                    .as_slice()
+        );
+        let quarantine = dir.path().join(".symforge/quarantine/index-snapshots");
+        assert!(
+            !std::fs::read_dir(quarantine)
+                .expect("quarantine directory exists")
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_name().to_string_lossy().ends_with(".bin"))
+        );
+    }
+
+    #[test]
+    fn checkpoint_git_stageability_allows_non_git_destination() {
+        let dir = tempfile::TempDir::new().expect("fixture root");
+        std::fs::write(dir.path().join("lib.rs"), "pub fn seeded() {}\n").expect("seed file");
+        std::fs::create_dir_all(dir.path().join(".symforge")).expect("state directory");
+        std::fs::write(dir.path().join(".symforge/.gitignore"), b"")
+            .expect("empty state ignore file");
+        let placement = project_local_placement(dir.path());
+        let shared = crate::live_index::LiveIndex::load_for_state_placement(dir.path(), &placement)
+            .expect("rooted load");
+
+        super::checkpoint_shared_index(&shared, dir.path(), &placement)
+            .expect("non-Git destination can be checkpointed");
+        assert!(dir.path().join(".symforge/index.bin").exists());
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
@@ -12293,7 +12721,8 @@ mod tests {
         std::fs::write(&dest, b"old-bytes").expect("seed previous dest");
 
         let ((), helper_stages) = capture_named_tmp_persist_stages(|| {
-            super::persist_named_tmp(&named_tmp, &dest, b"new-bytes").expect("helper persist");
+            super::persist_named_tmp(&named_tmp, &dest, b"new-bytes", false, || Ok(()))
+                .expect("helper persist");
         });
         assert_sync_all_before_rename(&helper_stages);
         assert_eq!(
@@ -12347,7 +12776,7 @@ mod tests {
         super::FAIL_NAMED_TMP_SYNC_ALL.with(|cell| cell.set(true));
 
         let (result, stages) = capture_named_tmp_persist_stages(|| {
-            super::persist_named_tmp(&named_tmp, &dest, b"new-bytes")
+            super::persist_named_tmp(&named_tmp, &dest, b"new-bytes", false, || Ok(()))
         });
         assert!(
             result.is_err(),
