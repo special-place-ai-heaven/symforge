@@ -290,6 +290,14 @@ impl<'a> DependentCandidates<'a> {
                 .entry(stem.to_string())
                 .or_default()
                 .push(path.as_str());
+            let file_path = std::path::Path::new(path);
+            if file.language == LanguageId::Rust
+                && file_path.file_name().and_then(|name| name.to_str()) == Some("mod.rs")
+                && let Some(module) = file_path.parent().and_then(|parent| parent.file_name())
+                && let Some(module) = module.to_str()
+            {
+                key_owners.entry(module.to_string()).or_default().push(path);
+            }
             if let Some(module_path) = resolve_module_path(path, &file.language) {
                 if let Some(tail) = module_path.strip_prefix("crate::") {
                     key_owners.entry(tail.to_string()).or_default().push(path);
@@ -1199,7 +1207,13 @@ fn matches_target_import(
         };
     }
 
-    let matches = matches_target_stem(&reference.name, stem)
+    if importer.language == LanguageId::Rust
+        && let Some(matches) =
+            rust_root_import_matches_module(files, importer, reference, target_path)
+    {
+        return matches;
+    }
+    matches_target_stem(&reference.name, stem)
         || reference
             .qualified_name
             .as_deref()
@@ -1208,20 +1222,15 @@ fn matches_target_import(
                     || matches_target_module(target_language, text, module_path)
             })
             .unwrap_or(false)
-        || matches_target_module(target_language, &reference.name, module_path);
-    matches
-        && !(importer.language == LanguageId::Rust
-            && module_path.is_none()
-            && rust_root_import_conflicts(files, importer, reference, stem, target_path))
+        || matches_target_module(target_language, &reference.name, module_path)
 }
 
-fn rust_root_import_conflicts(
+fn rust_root_import_matches_module(
     files: &HashMap<String, Arc<IndexedFile>>,
     importer: &IndexedFile,
     reference: &ReferenceRecord,
-    stem: &str,
     target_path: &str,
-) -> bool {
+) -> Option<bool> {
     let path = std::path::Path::new(&importer.relative_path);
     if !matches!(
         path.file_name().and_then(|name| name.to_str()),
@@ -1229,7 +1238,7 @@ fn rust_root_import_conflicts(
     ) || reference.enclosing_symbol_index.is_some()
         || !matches!(importer.parse_status, super::store::ParseStatus::Parsed)
     {
-        return false;
+        return None;
     }
     let text = reference
         .qualified_name
@@ -1240,14 +1249,41 @@ fn rust_root_import_conflicts(
         .or_else(|| text.strip_prefix("self::"))
         .unwrap_or(text);
     let mut segments = text.split("::");
-    if segments.next() != Some(stem) {
-        return false;
-    }
-    let Some(leaf) = segments.next() else {
-        return false;
-    };
+    let module = segments.next()?;
+    let leaf = segments.next()?;
     if segments.next().is_some() {
-        return false;
+        return None;
+    }
+    let mut declarations = importer.symbols.iter().filter(|symbol| {
+        symbol.kind == SymbolKind::Module && symbol.depth == 0 && symbol.name == module
+    });
+    let declaration = declarations.next()?;
+    if declarations.next().is_some() || importer.content.windows(4).any(|bytes| bytes == b"path") {
+        return None;
+    }
+    let (start, end) = declaration.item_byte_range?;
+    let item = importer.content.get(start as usize..end as usize)?;
+    if item.contains(&b'{') || !item.ends_with(b";") {
+        return None;
+    }
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new(""));
+    let flat = parent
+        .join(format!("{module}.rs"))
+        .to_string_lossy()
+        .replace('\\', "/");
+    let nested = parent
+        .join(module)
+        .join("mod.rs")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let expected = match (files.contains_key(&flat), files.contains_key(&nested)) {
+        (true, false) => flat.as_str(),
+        (false, true) => nested.as_str(),
+        (true, true) => return Some(false),
+        (false, false) => return None,
+    };
+    if target_path == expected {
+        return Some(true);
     }
     if let Some(target) = files.get(target_path)
         && (target.symbols.is_empty()
@@ -1257,41 +1293,9 @@ fn rust_root_import_conflicts(
                 .iter()
                 .any(|reference| is_pub_use_import(target, reference)))
     {
-        return false;
+        return None;
     }
-    let mut declarations = importer.symbols.iter().filter(|symbol| {
-        symbol.kind == SymbolKind::Module && symbol.depth == 0 && symbol.name == stem
-    });
-    let Some(declaration) = declarations.next() else {
-        return false;
-    };
-    if declarations.next().is_some() || importer.content.windows(4).any(|bytes| bytes == b"path") {
-        return false;
-    }
-    let Some((start, end)) = declaration.item_byte_range else {
-        return false;
-    };
-    let Some(item) = importer.content.get(start as usize..end as usize) else {
-        return false;
-    };
-    if item.contains(&b'{') || !item.ends_with(b";") {
-        return false;
-    }
-    let parent = path.parent().unwrap_or_else(|| std::path::Path::new(""));
-    let flat = parent
-        .join(format!("{stem}.rs"))
-        .to_string_lossy()
-        .replace('\\', "/");
-    let nested = parent
-        .join(stem)
-        .join("mod.rs")
-        .to_string_lossy()
-        .replace('\\', "/");
-    match (files.contains_key(&flat), files.contains_key(&nested)) {
-        (true, false) => flat != target_path,
-        (false, true) => nested != target_path,
-        _ => false,
-    }
+    Some(false)
 }
 
 /// Resolve a Python relative from-import (e.g. `.b`, `..pkg.mod`) to an absolute
@@ -8363,11 +8367,19 @@ impl Actor for MyActor {
 
     #[test]
     fn test_find_dependents_rust_root_module_identity() {
-        for root in ["vendor/rmcp/src/lib.rs", "vendor/rmcp/src/main.rs"] {
-            for module in [
-                "vendor/rmcp/src/service.rs",
-                "vendor/rmcp/src/service/mod.rs",
-            ] {
+        let vendor_modules = [
+            "vendor/rmcp/src/service.rs",
+            "vendor/rmcp/src/service/mod.rs",
+        ];
+        for (root, modules) in [
+            ("vendor/rmcp/src/lib.rs", vendor_modules),
+            ("vendor/rmcp/src/main.rs", vendor_modules),
+            (
+                "src/bin/tool/main.rs",
+                ["src/bin/tool/service.rs", "src/bin/tool/service/mod.rs"],
+            ),
+        ] {
+            for module in modules {
                 for visibility in ["pub ", ""] {
                     let fixture = "tests/fixtures/rust/service.rs";
                     let root_source = format!(
@@ -8410,11 +8422,46 @@ impl Actor for MyActor {
                         index
                             .find_dependents_for_file(module)
                             .iter()
-                            .any(|(path, _)| *path == root)
+                            .any(|(path, _)| *path == root),
+                        "{root} {module} {visibility}"
                     );
+                    let batch = index.find_dependents_for_files(&[module, fixture]);
+                    assert!(batch[0].iter().any(|(path, _)| *path == root));
+                    assert!(batch[1].is_empty());
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_find_dependents_rust_root_module_rejects_flat_directory_conflict() {
+        let root = "vendor/rmcp/src/lib.rs";
+        let flat = "vendor/rmcp/src/service.rs";
+        let nested = "vendor/rmcp/src/service/mod.rs";
+        let source = "pub mod service; use service::Svc;";
+        let index = make_index(
+            vec![
+                (root, make_parsed_rust_file(root, source)),
+                (flat, make_parsed_rust_file(flat, "pub struct Svc;")),
+                (nested, make_parsed_rust_file(nested, "pub struct Svc;")),
+            ],
+            false,
+        );
+        assert!(
+            index
+                .find_dependents_for_file(flat)
+                .iter()
+                .all(|(path, _)| *path != root)
+        );
+        assert!(
+            index
+                .find_dependents_for_file(nested)
+                .iter()
+                .all(|(path, _)| *path != root)
+        );
+        let batch = index.find_dependents_for_files(&[flat, nested]);
+        assert!(batch[0].iter().all(|(path, _)| *path != root));
+        assert!(batch[1].iter().all(|(path, _)| *path != root));
     }
 
     #[test]
