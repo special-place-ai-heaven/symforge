@@ -4802,7 +4802,8 @@ mod integer_cap_tests {
             "version = 3\nFR25_LOCKFILE_MARKER\nFR25_LOCKFILE_MARKER\nFR25_LOCKFILE_ALTERNATE\n",
         )
         .unwrap();
-        std::fs::write(repo.path().join(".env"), "FR25_DENIED_MARKER\n").unwrap();
+        let env_marker = "FR25_ENV_MARKER";
+        std::fs::write(repo.path().join(".env"), format!("# {env_marker}\n")).unwrap();
         let shared = LiveIndex::load(repo.path()).unwrap();
         assert!(shared.read().get_file("Cargo.lock").is_none());
         assert!(shared.read().manifest_entries.iter().any(|entry| {
@@ -4816,7 +4817,7 @@ mod integer_cap_tests {
         }));
         let generation = shared.published_generation();
         let source_set = shared.published_source_set();
-        let run = |args: Value| {
+        let query = |args: Value| {
             execute_op_on_generation(
                 CodeReadOp::SearchText,
                 args.as_object().unwrap().clone(),
@@ -4827,8 +4828,8 @@ mod integer_cap_tests {
                 "fixture",
                 &|_| {},
             )
-            .unwrap()
         };
+        let run = |args| query(args).unwrap();
 
         assert_eq!(
             run(json!({"query": "FR25_LOCKFILE_MARKER"})).value,
@@ -4885,15 +4886,25 @@ mod integer_cap_tests {
         }));
         assert_eq!(excluded.value, json!([]));
 
-        let mut metadata = Vec::new();
-        let denied = crate::protocol::read_gate::observe_disk_beneath_for_search(
-            generation.live.as_ref(),
-            repo.path(),
-            ".env",
-            &mut |meta| metadata.push(meta),
+        let env = run(json!({"query": env_marker, "path_prefix": ".env"}));
+        assert_eq!(env.value.as_array().unwrap().len(), 1);
+        assert_eq!(env.value[0]["path"], ".env");
+        assert_eq!(env.value[0]["preview"], format!("# {env_marker}"));
+
+        let denied_marker = "FR25_DENIED_MARKER";
+        std::fs::write(
+            repo.path().join("Cargo.lock"),
+            format!(
+                "{denied_marker}\n{}",
+                " ".repeat(crate::knowledge::SECRET_SCAN_MAX_BYTES)
+            ),
         )
-        .unwrap_err();
-        assert!(denied.contains(".env"));
-        assert!(!denied.contains("FR25_DENIED_MARKER"));
+        .unwrap();
+        let denied =
+            query(json!({"query": denied_marker, "path_prefix": "Cargo.lock"})).unwrap_err();
+        assert_eq!(denied.kind, "policy_withheld");
+        assert!(denied.message.contains("Cargo.lock"));
+        assert!(!denied.message.contains(denied_marker));
+        assert_eq!(denied.withheld, vec![WithheldMeta::unscanned("Cargo.lock")]);
     }
 }
