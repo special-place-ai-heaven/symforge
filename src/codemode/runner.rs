@@ -362,9 +362,18 @@ fn missed_kind(op: CodeReadOp, result: &super::CodeReadResult) -> Option<&'stati
         Value::Array(rows)
             if op == CodeReadOp::GetSymbol
                 && !rows.is_empty()
-                && rows.iter().all(|row| row["refusal"] == "not_found") =>
+                && rows.iter().all(|row| {
+                    matches!(
+                        row["refusal"].as_str(),
+                        Some("not_found" | "incomplete" | "policy_withheld")
+                    )
+                }) =>
         {
-            Some("not_found")
+            if rows.iter().all(|row| row["refusal"] == "not_found") {
+                Some("not_found")
+            } else {
+                Some("incomplete")
+            }
         }
         Value::Array(rows) if rows.is_empty() => Some(EMPTY_RESULT),
         _ if result

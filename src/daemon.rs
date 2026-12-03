@@ -1179,7 +1179,7 @@ fn default_project_freshness() -> FreshnessStatus {
 // Bump when Code Mode read semantics change incompatibly, even at the same
 // package version. Never use this marker to authorize process replacement.
 const CODE_QUERY_REVISION_HEADER: &str = "x-symforge-code-query-revision";
-const CODE_QUERY_REVISION: &str = "7";
+const CODE_QUERY_REVISION: &str = "8";
 
 fn check_code_query_revision(headers: &HeaderMap) -> anyhow::Result<()> {
     let revisions = headers.get_all(CODE_QUERY_REVISION_HEADER);
@@ -8624,7 +8624,7 @@ mod code_query_revision_tests {
 
     // Literal wire name to catch accidental changes on either side of the seam.
     const REVISION_HEADER: &str = "x-symforge-code-query-revision";
-    const CURRENT_WIRE_REVISION: &str = "7";
+    const CURRENT_WIRE_REVISION: &str = "8";
 
     fn peer_reply(revision: Option<&str>, body: impl Serialize) -> Response {
         let mut response = Json(body).into_response();
@@ -8655,6 +8655,7 @@ mod code_query_revision_tests {
             (Some("4"), Some("4"), Some("got 4"), 0, 0),
             (Some("5"), Some("5"), Some("got 5"), 0, 0),
             (Some("6"), Some("6"), Some("got 6"), 0, 0),
+            (Some("7"), Some("7"), Some("got 7"), 0, 0),
             (
                 Some(CURRENT_WIRE_REVISION),
                 None,
@@ -8792,6 +8793,7 @@ mod code_query_revision_tests {
             (Some("4"), None, None),
             (Some("5"), None, None),
             (Some("6"), None, None),
+            (Some("7"), None, None),
             (Some(CURRENT_WIRE_REVISION), None, Some(0)),
             (
                 Some(CURRENT_WIRE_REVISION),

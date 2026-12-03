@@ -620,24 +620,41 @@ fn execute_value_on_generation(
                 ));
                 list.truncate(cap);
             }
-            let targets: Vec<crate::protocol::tools::SymbolTarget> =
-                if let Some(list) = listed_targets {
-                    list
-                } else {
-                    if input.name.trim().is_empty() {
-                        return Err(CodeBackendError::invalid_args(
-                            "get_symbol requires `name` (with optional `path`) or `targets=[...]`",
-                        ));
-                    }
-                    if input.path.trim().is_empty() {
-                        let definitions = ranked_definitions(
-                            &generation.live,
-                            &input.name,
-                            input.kind.as_deref(),
-                            input.symbol_line,
-                        );
-                        if definitions.is_empty() {
-                            let near = near_symbols(generation, &input.name);
+            let targets: Vec<crate::protocol::tools::SymbolTarget> = if let Some(list) =
+                listed_targets
+            {
+                list
+            } else {
+                if input.name.trim().is_empty() {
+                    return Err(CodeBackendError::invalid_args(
+                        "get_symbol requires `name` (with optional `path`) or `targets=[...]`",
+                    ));
+                }
+                if input.path.trim().is_empty() {
+                    let definitions = ranked_definitions(
+                        &generation.live,
+                        &input.name,
+                        input.kind.as_deref(),
+                        input.symbol_line,
+                    );
+                    if definitions.is_empty() {
+                        let withheld: std::collections::HashSet<String> =
+                            code_mode_withheld(generation)
+                                .manifest
+                                .iter()
+                                .filter_map(|&index| generation.live.manifest_entries.get(index))
+                                .filter_map(|entry| {
+                                    let path = entry.path.normalized_utf8.as_deref()?;
+                                    crate::domain::IndexTargets::for_path(
+                                        path,
+                                        entry.language.as_ref(),
+                                    )
+                                    .includes_code()
+                                    .then(|| path.to_owned())
+                                })
+                                .collect();
+                        let near = near_symbols(generation, &input.name);
+                        let refusal = if withheld.is_empty() {
                             if !near.is_empty() {
                                 notes.push(with_near(
                                     format!(
@@ -648,47 +665,61 @@ fn execute_value_on_generation(
                                     &near,
                                 ));
                             }
-                            return Ok(json!([{
-                                "path": "",
-                                "name": input.name,
-                                "kind": input.kind.unwrap_or_default(),
-                                "start_line": 0,
-                                "end_line": 0,
-                                "source": Value::Null,
-                                "refusal": "not_found",
-                                "withheld_reason": Value::Null,
-                            }]));
-                        }
-                        if definitions.len() > 1 {
-                            let first = &definitions[0].0;
-                            let single_file =
-                                definitions.iter().all(|(path, _)| path == first).then(|| {
-                                    let one_line = definitions
-                                        .iter()
-                                        .all(|(_, line)| *line == definitions[0].1);
-                                    (first.clone(), one_line)
-                                });
-                            owned_note = Some((input.name.clone(), definitions.len(), single_file));
-                        }
-                        let mut locations = definitions;
-                        locations.dedup();
-                        readable_first(
-                            locations,
-                            SHOWN_DEFINITIONS,
-                            search_refusal_predicate(generation),
-                        )
-                        .into_iter()
-                        .map(|(path, line)| crate::protocol::tools::SymbolTarget {
-                            path,
-                            name: Some(input.name.clone()),
-                            kind: input.kind.clone(),
-                            symbol_line: Some(line),
-                            start_byte: None,
-                            end_byte: None,
-                        })
-                        .collect()
-                    } else {
-                        vec![crate::protocol::tools::SymbolTarget {
+                            "not_found"
+                        } else {
+                            note_withheld(
+                                completeness,
+                                already_listed,
+                                generation,
+                                withheld.iter().map(String::as_str),
+                            );
+                            notes.push(with_near(
+                                "No indexed definition was found. Withheld code files could contain one, so this lookup is incomplete".to_owned(),
+                                &near,
+                            ));
+                            "incomplete"
+                        };
+                        return Ok(json!([{
+                            "path": "",
+                            "name": input.name,
+                            "kind": input.kind.unwrap_or_default(),
+                            "start_line": 0,
+                            "end_line": 0,
+                            "source": Value::Null,
+                            "refusal": refusal,
+                            "withheld_reason": Value::Null,
+                        }]));
+                    }
+                    if definitions.len() > 1 {
+                        let first = &definitions[0].0;
+                        let single_file =
+                            definitions.iter().all(|(path, _)| path == first).then(|| {
+                                let one_line = definitions
+                                    .iter()
+                                    .all(|(_, line)| *line == definitions[0].1);
+                                (first.clone(), one_line)
+                            });
+                        owned_note = Some((input.name.clone(), definitions.len(), single_file));
+                    }
+                    let mut locations = definitions;
+                    locations.dedup();
+                    readable_first(
+                        locations,
+                        SHOWN_DEFINITIONS,
+                        search_refusal_predicate(generation),
+                    )
+                    .into_iter()
+                    .map(|(path, line)| crate::protocol::tools::SymbolTarget {
+                        path,
+                        name: Some(input.name.clone()),
+                        kind: input.kind.clone(),
+                        symbol_line: Some(line),
+                        start_byte: None,
+                        end_byte: None,
+                    })
+                    .collect()
+                } else {
+                    vec![crate::protocol::tools::SymbolTarget {
                         path: crate::index_lifecycle::guidance::read_gate::normalize_requested_path(
                             &input.path,
                         ),
@@ -698,8 +729,8 @@ fn execute_value_on_generation(
                         start_byte: None,
                         end_byte: None,
                     }]
-                    }
-                };
+                }
+            };
 
             let max_bytes = input
                 .max_tokens
@@ -760,6 +791,7 @@ fn execute_value_on_generation(
 
             let mut results = Vec::with_capacity(targets.len());
             let mut unselected: Vec<String> = Vec::new();
+            let mut withheld_targets = BTreeSet::new();
             let mut near_lookups = 0;
             for (index, target) in targets.into_iter().enumerate() {
                 let norm_path =
@@ -785,6 +817,27 @@ fn execute_value_on_generation(
                     continue;
                 }
                 let Some(file) = generation.live.get_file(&norm_path) else {
+                    if let Some(metadata) = crate::live_index::search::withheld_catalog_entries(
+                        &generation.live,
+                        code_mode_withheld(generation),
+                        |path| path == norm_path,
+                    )
+                    .into_iter()
+                    .next()
+                    {
+                        withheld_targets.insert(norm_path.clone());
+                        results.push(json!({
+                            "path": norm_path,
+                            "name": target.name.unwrap_or_default(),
+                            "kind": target.kind.unwrap_or_default(),
+                            "start_line": 0,
+                            "end_line": 0,
+                            "source": Value::Null,
+                            "refusal": "policy_withheld",
+                            "withheld_reason": metadata.reason.as_str(),
+                        }));
+                        continue;
+                    }
                     if near_lookups < NEAR_MATCHES {
                         near_lookups += 1;
                         let near = near_paths(generation, &norm_path);
@@ -935,6 +988,14 @@ fn execute_value_on_generation(
                     "{} {verb} \"name\" or \"start_byte\"; returned {rows}.",
                     unselected.join(", ")
                 ));
+            }
+            if !withheld_targets.is_empty() {
+                note_withheld(
+                    completeness,
+                    already_listed,
+                    generation,
+                    withheld_targets.iter().map(String::as_str),
+                );
             }
             completeness.truncated_rows = results
                 .iter()
@@ -4037,6 +4098,178 @@ mod refusal_predicate_tests {
             ["p/b.rs", "p/c.rs", "p/d.rs", "p/e.rs", "p/f.rs"],
             "{}",
             rows.value
+        );
+    }
+
+    #[test]
+    fn get_symbol_policy_refuses_an_exact_symbol_retained_in_withheld_metadata() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(
+            repo.path().join("src/held.rs"),
+            "pub fn withheld_only_symbol() {}\n",
+        )
+        .unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        {
+            let mut live = shared.write();
+            let entry = live
+                .manifest_entries
+                .iter_mut()
+                .find(|entry| entry.path.normalized_utf8.as_deref() == Some("src/held.rs"))
+                .unwrap();
+            entry.disposition = FileDisposition::HardSkip {
+                reason: crate::domain::HardSkipReason::PerFileCeiling,
+            };
+            live.snapshot_verify_state = SnapshotVerifyState::Completed(
+                SnapshotVerifyReport::from_mismatched_paths(vec!["src/held.rs".to_string()])
+                    .with_unverified(std::collections::BTreeMap::from([(
+                        "src/held.rs".to_string(),
+                        "it could not be read".to_string(),
+                    )])),
+            );
+        }
+        let result = run_named_op(
+            &shared,
+            "get_symbol",
+            json!({"name": "withheld_only_symbol"}),
+        );
+        let row = &result.value[0];
+        assert_eq!(row["path"], "src/held.rs", "{result:?}");
+        assert_eq!(row["refusal"], "policy_withheld", "{result:?}");
+        assert!(row["source"].is_null(), "{result:?}");
+        assert!(row["withheld_reason"].as_str().is_some(), "{result:?}");
+    }
+
+    #[test]
+    fn get_symbol_treats_withheld_config_as_incomplete_but_true_misses_as_not_found() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("config")).unwrap();
+        std::fs::File::create(repo.path().join("config/settings.json"))
+            .unwrap()
+            .set_len(crate::domain::index::METADATA_ONLY_BYTES + 1)
+            .unwrap();
+        std::fs::write(repo.path().join("lib.rs"), "pub fn visible() {}\n").unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        assert!(shared.read().get_file("config/settings.json").is_none());
+
+        let incomplete = run_named_op(
+            &shared,
+            "get_symbol",
+            json!({"name": "unindexed_config_symbol"}),
+        );
+        assert_eq!(
+            incomplete.value[0]["refusal"], "incomplete",
+            "{incomplete:?}"
+        );
+        assert_eq!(incomplete.completeness.withheld_files, 1, "{incomplete:?}");
+        assert_eq!(
+            incomplete.completeness.withheld_listed[0].path, "config/settings.json",
+            "{incomplete:?}"
+        );
+
+        let explicit = run_named_op(
+            &shared,
+            "get_symbol",
+            json!({"name": "unindexed_config_symbol", "path": "config/settings.json"}),
+        );
+        assert_eq!(
+            explicit.value[0]["refusal"], "policy_withheld",
+            "{explicit:?}"
+        );
+        assert_eq!(
+            explicit.value[0]["withheld_reason"], "oversized",
+            "{explicit:?}"
+        );
+        assert!(explicit.value[0]["source"].is_null(), "{explicit:?}");
+
+        let missing = run_named_op(
+            &shared,
+            "get_symbol",
+            json!({"name": "unindexed_config_symbol", "path": "config/missing.json"}),
+        );
+        assert_eq!(missing.value[0]["refusal"], "not_found", "{missing:?}");
+        assert_eq!(missing.completeness.withheld_files, 0, "{missing:?}");
+    }
+
+    #[test]
+    fn get_symbol_marks_name_misses_incomplete_when_code_metadata_is_withheld() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        let oversized = repo.path().join("src/oversized.rs");
+        std::fs::write(&oversized, "pub fn withheld_target() {}\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&oversized)
+            .unwrap()
+            .set_len(4 * 1024 * 1024 + 1)
+            .unwrap();
+        std::fs::write(
+            repo.path().join("src/visible.rs"),
+            "pub fn visible_target() {}\n",
+        )
+        .unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+
+        let result = run_named_op(&shared, "get_symbol", json!({"name": "withheld_target"}));
+        let row = &result.value[0];
+        assert_eq!(row["path"], "", "{result:?}");
+        assert_eq!(row["refusal"], "incomplete", "{result:?}");
+        assert!(row["source"].is_null(), "{result:?}");
+        assert_eq!(result.completeness.withheld_files, 1, "{result:?}");
+        assert_eq!(
+            result.completeness.withheld_listed[0].path, "src/oversized.rs",
+            "{result:?}"
+        );
+        assert!(
+            result
+                .notes
+                .iter()
+                .any(|note| note.contains("lookup is incomplete")),
+            "{result:?}"
+        );
+
+        let explicit = run_named_op(
+            &shared,
+            "get_symbol",
+            json!({"name": "withheld_target", "path": "src/oversized.rs"}),
+        );
+        let row = &explicit.value[0];
+        assert_eq!(row["path"], "src/oversized.rs", "{explicit:?}");
+        assert_eq!(row["refusal"], "policy_withheld", "{explicit:?}");
+        assert_eq!(row["withheld_reason"], "oversized", "{explicit:?}");
+        assert!(row["source"].is_null(), "{explicit:?}");
+
+        let backend = LocalCodeBackend::new(
+            Arc::clone(&shared),
+            Some(repo.path().to_path_buf()),
+            "fixture",
+            None,
+        );
+        let outcome = crate::codemode::CodeModeRunner::default()
+            .execute(r#"get_symbol(name="withheld_target")"#, &backend);
+        assert_eq!(
+            outcome.outcome_class(),
+            crate::protocol::result_status::OutcomeClass::Ambiguous
+        );
+    }
+
+    #[test]
+    fn get_symbol_keeps_true_not_found_and_near_names_when_coverage_is_complete() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(
+            repo.path().join("src/visible.rs"),
+            "pub fn near_target() {}\n",
+        )
+        .unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        let result = run_named_op(&shared, "get_symbol", json!({"name": "near_targot"}));
+        assert_eq!(result.value[0]["refusal"], "not_found", "{result:?}");
+        assert_eq!(result.completeness.withheld_files, 0, "{result:?}");
+        assert!(
+            result.notes.iter().any(|note| note.contains("near_target")),
+            "{result:?}"
         );
     }
 

@@ -213,7 +213,12 @@ impl ExecuteOutcome {
                     .map(|kind| failure_class(kind))
                     .filter(|class| {
                         all_failed
-                            || matches!(class, OutcomeClass::NotFound | OutcomeClass::EmptyResult)
+                            || matches!(
+                                class,
+                                OutcomeClass::NotFound
+                                    | OutcomeClass::EmptyResult
+                                    | OutcomeClass::Ambiguous
+                            )
                     })
                     .max_by_key(|class| failure_rank(*class))
                     .unwrap_or(if all_failed {
@@ -240,7 +245,7 @@ fn failure_class(kind: &str) -> OutcomeClass {
     match kind {
         "not_found" => OutcomeClass::NotFound,
         runner::EMPTY_RESULT => OutcomeClass::EmptyResult,
-        "ambiguous_symbol" => OutcomeClass::Ambiguous,
+        "ambiguous_symbol" | "incomplete" => OutcomeClass::Ambiguous,
         "invalid_request" | "invalid_path" | "policy_withheld" | runner::NOT_AVAILABLE => {
             OutcomeClass::InvalidRequest
         }
