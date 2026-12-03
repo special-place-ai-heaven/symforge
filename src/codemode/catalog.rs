@@ -33,6 +33,8 @@ pub enum CodeToolOp {
     CheckpointNow,
     Explore,
     ValidateFileSyntax,
+    EditPlan,
+    InvestigationSuggest,
     ReviewKnowledge,
     CurateKnowledge,
     AnalyzeFileImpact,
@@ -64,6 +66,8 @@ impl CodeToolOp {
             Self::CheckpointNow => "checkpoint_now",
             Self::Explore => "explore",
             Self::ValidateFileSyntax => "validate_file_syntax",
+            Self::EditPlan => "edit_plan",
+            Self::InvestigationSuggest => "investigation_suggest",
             Self::ReviewKnowledge => "review_knowledge",
             Self::CurateKnowledge => "curate_knowledge",
             Self::AnalyzeFileImpact => "analyze_file_impact",
@@ -172,6 +176,22 @@ pub const CODE_TOOL_OPS: &[CodeToolDescriptor] = &[
         params: &["project", "path"],
         required: &["path"],
         keywords: &["syntax", "validate", "parse", "file"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::EditPlan,
+        name: "edit_plan",
+        summary: "Plan a symbol or file edit and inspect its references and recommended tools.",
+        params: &["project", "target"],
+        required: &["target"],
+        keywords: &["edit", "plan", "target", "references"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::InvestigationSuggest,
+        name: "investigation_suggest",
+        summary: "Suggest next investigation steps from the current session context.",
+        params: &["project", "focus"],
+        required: &[],
+        keywords: &["investigation", "suggest", "focus", "session"],
     },
     CodeToolDescriptor {
         op: CodeToolOp::ReviewKnowledge,
@@ -435,7 +455,7 @@ mod tool_tests {
             assert_eq!(descriptor.op.as_str(), descriptor.name);
             assert_eq!(CodeToolOp::from_name(descriptor.name), Some(descriptor.op));
         }
-        assert_eq!(CODE_TOOL_OPS.len(), 15);
+        assert_eq!(CODE_TOOL_OPS.len(), 17);
         assert_eq!(CodeToolOp::from_name("symforge_edit"), None);
     }
 

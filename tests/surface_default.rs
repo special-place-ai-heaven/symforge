@@ -7,12 +7,17 @@
 mod stel_surface_env;
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use symforge::live_index::LiveIndex;
 use symforge::protocol::SymForgeServer;
 use symforge::protocol::surface_probe::{
     SurfaceProfile, enforce_compact_surface, list_tools_for_profile, surface_profile_from_env,
 };
 use symforge::stel::{CODE_TOOL_NAMES, COMPACT_TOOL_NAMES, compact_surface_tools};
+use symforge::watcher::WatcherInfo;
 
 /// Names from the PRODUCTION compact `tools/list` source (`compact_surface_tools`).
 fn production_compact_names() -> BTreeSet<String> {
@@ -390,5 +395,133 @@ async fn unknown_names_and_surface_conflicts_are_reported_not_dropped() {
     assert!(
         fatal.contains("names no available tool") && fatal.contains("read"),
         "{fatal}"
+    );
+}
+
+#[tokio::test]
+async fn default_code_mode_discovers_and_executes_guidance_functions_over_mcp() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = EnvVarGuard::unset("SYMFORGE_SURFACE");
+    let _tools = EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _output = EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+    std::fs::write(
+        dir.path().join("src/math.rs"),
+        "pub fn add_pair(a: i32, b: i32) -> i32 { a + b }\n",
+    )
+    .expect("write source");
+    let root = dir.path().canonicalize().expect("canonical root");
+    let index = LiveIndex::load(&root).expect("load index");
+    let server = SymForgeServer::new(
+        index,
+        "default-surface-guidance-test".to_string(),
+        Arc::new(Mutex::new(WatcherInfo::default())),
+        Some(root),
+        None,
+    );
+
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let server_task = tokio::spawn(async move {
+        let service = rmcp::serve_server(server, server_io).await.unwrap();
+        service.waiting().await.unwrap();
+    });
+    let (reader, mut writer) = tokio::io::split(client_io);
+    let mut lines = BufReader::new(reader).lines();
+    let script = "edit = edit_plan(target=\"add_pair\")\ninvestigation = investigation_suggest(focus=\"add_pair\")\n{\"edit\": edit, \"investigation\": investigation}";
+    let requests = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "default-guidance-test", "version": "0.1.0"},
+        }}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+            "name": "code_search", "arguments": {"query": "edit_plan"},
+        }}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+            "name": "code_search", "arguments": {"query": "investigation_suggest"},
+        }}),
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+            "name": "code_execute", "arguments": {"code": script},
+        }}),
+    ];
+    let mut list = Value::Null;
+    let mut edit_search = Value::Null;
+    let mut investigation_search = Value::Null;
+    let mut execute = Value::Null;
+    for request in requests {
+        writer
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .expect("write request");
+        if let Some(id) = request["id"].as_u64() {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                .await
+                .expect("response timeout")
+                .expect("read response")
+                .expect("response line");
+            let response: Value = serde_json::from_str(&line).expect("response JSON");
+            assert_eq!(response["id"], id);
+            match id {
+                2 => list = response,
+                3 => edit_search = response,
+                4 => investigation_search = response,
+                5 => execute = response,
+                _ => {}
+            }
+        }
+    }
+    writer.shutdown().await.expect("close client");
+    drop(writer);
+    drop(lines);
+    server_task.await.expect("server task");
+
+    let tool_names: BTreeSet<_> = list["result"]["tools"]
+        .as_array()
+        .expect("tools list")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(tool_names.contains("code_search"));
+    assert!(tool_names.contains("code_execute"));
+    let edit_search_text = edit_search["result"]["content"][0]["text"]
+        .as_str()
+        .expect("code_search text");
+    assert!(
+        edit_search_text.contains("def edit_plan("),
+        "{edit_search_text}"
+    );
+    let investigation_search_text = investigation_search["result"]["content"][0]["text"]
+        .as_str()
+        .expect("code_search text");
+    assert!(
+        investigation_search_text.contains("def investigation_suggest("),
+        "{investigation_search_text}"
+    );
+    assert_eq!(execute["result"]["isError"], false);
+    let outcome: Value = serde_json::from_str(
+        execute["result"]["content"][0]["text"]
+            .as_str()
+            .expect("code_execute text"),
+    )
+    .expect("code_execute JSON");
+    let value = &outcome["value"];
+    let edit = value["edit"].as_str().expect("edit plan rendered string");
+    assert!(edit.contains("── Edit Plan ──"), "{edit}");
+    assert!(!edit.contains("Outside code_execute"), "{edit}");
+    let investigation = value["investigation"]
+        .as_str()
+        .expect("investigation rendered string");
+    assert!(
+        investigation.contains("── Investigation Suggestions ──"),
+        "{investigation}"
+    );
+    assert!(
+        !investigation.contains("Outside code_execute"),
+        "{investigation}"
     );
 }
