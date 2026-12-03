@@ -91,6 +91,7 @@ This ledger tracks every finding from the 2026-12-01 review of SymForge, from re
 | FR-11 | The 64 host-call cap discards everything collected | Open | fix/llm-friction (queued) | — |
 | FR-12 | Calling a tool the surface does not expose gives a generic message | Open | fix/llm-friction (queued) | — |
 | FR-13 | Error kind printed twice | Open | fix/llm-friction (queued) | — |
+| FR-26 | When code rows exist, matching doc and test files are only mentioned in a note, not served; rg returns them all | In flight | feat/search-batch | `text_search_includes_documentation_and_tests_with_ripgrep_parity` checks mixed results, documentation-only results, and explicit test exclusion. |
 
 ## Index engine (IX)
 

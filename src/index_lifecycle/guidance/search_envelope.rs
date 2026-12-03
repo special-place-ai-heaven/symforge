@@ -30,6 +30,7 @@ pub(crate) struct SourceAuthority {
 /// The scope [`search_scope_summary`] renders for a search with every filter
 /// at its default. A collapsed envelope omits a scope equal to this.
 pub(crate) const DEFAULT_SEARCH_SCOPE: &str = "repo-wide; tests filter active (heuristic); generated filter active (heuristic); vendor filter active (heuristic); personal tooling filtered";
+pub(crate) const DEFAULT_TEXT_SEARCH_SCOPE: &str = "repo-wide; code and text files; tests included; generated filter active (heuristic); vendor filter active (heuristic); personal tooling filtered";
 
 /// The scope `search_files` renders for its default path ranking with default
 /// filters. Other ranking modes never collapse the envelope.
@@ -100,7 +101,9 @@ pub(crate) fn format_search_envelope(
         let trust = format!("Trust: {match_type} | {label} | {parse_state} | {completeness}");
         // A filter that hid matches is a non-default condition: the scope
         // line names which filters were active.
-        let default_scope = (scope == DEFAULT_SEARCH_SCOPE || scope == DEFAULT_SEARCH_FILES_SCOPE)
+        let default_scope = (scope == DEFAULT_SEARCH_SCOPE
+            || scope == DEFAULT_TEXT_SEARCH_SCOPE
+            || scope == DEFAULT_SEARCH_FILES_SCOPE)
             && !completeness.contains(NOISE_SUPPRESSED_FRAGMENT);
         if default_scope {
             trust
@@ -134,6 +137,7 @@ use crate::live_index::search;
 use crate::live_index::{SearchFilesTier, SearchFilesView};
 
 pub(crate) fn search_scope_summary(
+    search_scope: search::SearchScope,
     path_scope: &search::PathScope,
     language_filter: Option<&LanguageId>,
     noise_policy: &search::NoisePolicy,
@@ -147,6 +151,9 @@ pub(crate) fn search_scope_summary(
         search::PathScope::Any => parts.push("repo-wide".to_string()),
         search::PathScope::Exact(path) => parts.push(format!("path `{path}`")),
         search::PathScope::Prefix(prefix) => parts.push(format!("path prefix `{prefix}`")),
+    }
+    if search_scope == search::SearchScope::All {
+        parts.push("code and text files".to_string());
     }
     if let Some(language) = language_filter {
         parts.push(format!("language `{language}`"));
@@ -443,11 +450,12 @@ mod tests {
     fn default_search_envelope_is_one_line_and_non_default_fields_still_print() {
         let noise = crate::live_index::search::NoisePolicy {
             include_generated: false,
-            include_tests: false,
+            include_tests: true,
             include_vendor: false,
             include_ignored: false,
         };
         let default_scope = super::search_scope_summary(
+            crate::live_index::search::SearchScope::All,
             &crate::live_index::search::PathScope::Any,
             None,
             &noise,
@@ -456,7 +464,7 @@ mod tests {
             None,
             false,
         );
-        assert_eq!(default_scope, super::DEFAULT_SEARCH_SCOPE);
+        assert_eq!(default_scope, super::DEFAULT_TEXT_SEARCH_SCOPE);
         let completeness = super::search_completeness_label(0, 0, 0);
         let current = || SourceAuthority::from_check(&AnswerCheck::confirmed_for_tests());
 

@@ -237,82 +237,6 @@ pub(crate) struct TextSearchExecution {
     /// Count mode only: matches `include_tests=true` would add, measured by a
     /// second run. `None` when not measured.
     pub hidden_test_matches: Option<usize>,
-    /// Zero-hit code search only: matches the same query has in documentation files.
-    pub hidden_documentation: Option<HiddenDocumentation>,
-}
-
-/// Matches a zero-hit code search missed because they sit in documentation files, which
-/// `search_text` does not search.
-pub(crate) struct HiddenDocumentation {
-    pub matches: usize,
-    /// The count stopped at the scan cap: there may be more.
-    pub capped: bool,
-    pub files: Vec<String>,
-}
-
-/// Matches counted per documentation rerun; a count that reaches it prints as `N+`.
-const HIDDEN_DOCUMENTATION_SCAN_CAP: usize = 1_000;
-
-impl TextSearchExecution {
-    /// One paragraph naming the documentation matches and the call that shows them.
-    pub(crate) fn hidden_documentation_note(&self) -> Option<String> {
-        let hidden = self.hidden_documentation.as_ref()?;
-        let query = self.effective_query.as_deref()?;
-        let count = if hidden.capped {
-            format!("{}+", hidden.matches)
-        } else {
-            hidden.matches.to_string()
-        };
-        let noun = if hidden.matches == 1 && !hidden.capped {
-            "match"
-        } else {
-            "matches"
-        };
-        // `search_knowledge` matches literal text, so a regex gets the count alone.
-        let next = if self.is_regex {
-            "search_knowledge matches literal text, so a regex cannot be passed to it".to_string()
-        } else {
-            format!("Next: search_knowledge(query={})", json_string(query))
-        };
-        Some(format!(
-            "{count} {noun} in documentation ({}); search_text() searches code only. {next}",
-            hidden.files.join(", "),
-        ))
-    }
-}
-
-fn json_string(text: &str) -> String {
-    serde_json::to_string(text).unwrap_or_else(|_| format!("\"{text}\""))
-}
-
-/// Run `rerun` over documentation (knowledge) files with the search's own filters and
-/// count what it finds. `None` when nothing matches or the run failed.
-fn hidden_documentation_matches(
-    options: &search::TextSearchOptions,
-    rerun: impl FnOnce(
-        &search::TextSearchOptions,
-    ) -> Result<search::TextSearchResult, search::TextSearchError>,
-) -> Option<HiddenDocumentation> {
-    let mut docs = options.clone();
-    docs.search_scope = search::SearchScope::Text;
-    docs.language_filter = Some(LanguageId::Markdown);
-    docs.total_limit = HIDDEN_DOCUMENTATION_SCAN_CAP;
-    docs.max_per_file = HIDDEN_DOCUMENTATION_SCAN_CAP;
-    let found = rerun(&docs).ok()?;
-    let matches: usize = found.files.iter().map(|file| file.matches.len()).sum();
-    if matches == 0 {
-        return None;
-    }
-    Some(HiddenDocumentation {
-        matches,
-        capped: matches >= HIDDEN_DOCUMENTATION_SCAN_CAP,
-        files: found
-            .files
-            .iter()
-            .take(3)
-            .map(|file| file.path.clone())
-            .collect(),
-    })
 }
 
 /// Shared request semantics above the indexed text/AST search engine. Transport
@@ -440,7 +364,6 @@ fn execute_text_search_inner(
             auto_corrected_regex: false,
             effective_query: Some(pattern.to_owned()),
             hidden_test_matches,
-            hidden_documentation: None,
         });
     }
     let mut is_regex = input.regex.unwrap_or(false);
@@ -453,9 +376,6 @@ fn execute_text_search_inner(
     {
         is_regex = true;
         auto_detected_regex = true;
-        if input.include_tests.is_none() {
-            options.noise_policy.include_tests = true;
-        }
     }
     if options.ranked {
         let temporal = &generation.code_signals.temporal;
@@ -515,11 +435,6 @@ fn execute_text_search_inner(
             })
         })
         .flatten();
-    // FR-029: a code search with no match still says what the documentation holds.
-    let hidden_documentation = (!count_mode
-        && matches!(&result, Ok(found) if found.files.is_empty()))
-    .then(|| hidden_documentation_matches(&options, |opts| run(effective_query.as_deref(), opts)))
-    .flatten();
     Ok(TextSearchExecution {
         result,
         options,
@@ -530,7 +445,6 @@ fn execute_text_search_inner(
         auto_corrected_regex,
         effective_query,
         hidden_test_matches,
-        hidden_documentation,
     })
 }
 
@@ -1028,6 +942,7 @@ pub(crate) fn render_search_text_output(
                 result.unparsed_files,
             ),
             &search_scope_summary(
+                options.search_scope,
                 &options.path_scope,
                 options.language_filter.as_ref(),
                 &options.noise_policy,
@@ -1118,6 +1033,7 @@ pub(crate) fn render_symbol_search(
             ),
             &search_completeness_label(result.overflow_count, execution.suppressed_by_noise, 0),
             &search_scope_summary(
+                options.search_scope,
                 &options.path_scope,
                 options.language_filter.as_ref(),
                 &options.noise_policy,
