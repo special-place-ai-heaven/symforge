@@ -38,11 +38,17 @@ use super::{SidecarState, handlers};
 pub fn build_router(state: SidecarState, bind_host: &str, bearer_token: Option<String>) -> Router {
     let router = Router::new()
         .route("/health", get(handlers::health_handler))
-        .route("/outline", get(handlers::outline_handler))
-        .route("/impact", get(handlers::impact_handler))
-        .route("/symbol-context", get(handlers::symbol_context_handler))
+        .route("/outline", get(handlers::hook_outline_handler))
+        .route("/impact", get(handlers::hook_impact_handler))
+        .route(
+            "/symbol-context",
+            get(handlers::hook_symbol_context_handler),
+        )
         .route("/repo-map", get(handlers::repo_map_handler))
-        .route("/prompt-context", get(handlers::prompt_context_handler))
+        .route(
+            "/prompt-context",
+            get(handlers::hook_prompt_context_handler),
+        )
         .route(
             "/workflows/source-read",
             get(handlers::workflow_source_read_handler),

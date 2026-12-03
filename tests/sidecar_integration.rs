@@ -484,6 +484,7 @@ async fn hook_round_trip() -> Duration {
     run_hook_with_input_at(
         HookInput::default(),
         Some(&HookSubcommand::SessionStart),
+        false,
         Some(control_state),
     )
     .expect("run_hook_with_input_at must succeed");

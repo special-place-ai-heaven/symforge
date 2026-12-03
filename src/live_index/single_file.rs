@@ -1342,6 +1342,30 @@ mod tests {
         )
     }
 
+    #[test]
+    fn readmitting_an_untouched_file_publishes_nothing() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("src")).unwrap();
+        let source = project.path().join("src/db.rs");
+        std::fs::write(&source, "pub fn connect() {}\n").unwrap();
+        let shared = LiveIndex::load(project.path()).unwrap();
+        let before = shared.published_generation();
+
+        let receipt = admit_and_index_single_path_with_receipt(
+            "src/db.rs",
+            &source,
+            &shared,
+            shared.current_project_generation(),
+        );
+
+        assert!(matches!(receipt.outcome, ReindexOutcome::HashSkip));
+        assert_eq!(
+            shared.published_generation().publication_generation,
+            before.publication_generation,
+            "the same bytes, stamp and plan must not publish a new generation"
+        );
+    }
+
     fn set_mtime(path: &Path, time: std::time::SystemTime) {
         std::fs::File::options()
             .write(true)

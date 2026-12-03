@@ -97,6 +97,7 @@ fn make_index(files: Vec<(String, IndexedFile)>) -> LiveIndex {
         coupling_store: None,
         local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
         indexed_root: None,
+        restore_unproven_paths: Vec::new(),
     };
     index.rebuild_path_indices();
     index
@@ -1163,6 +1164,7 @@ fn test_health_report_empty_state() {
         coupling_store: None,
         local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
         indexed_root: None,
+        restore_unproven_paths: Vec::new(),
     };
     let result = health_report(&index);
     assert!(result.contains("Status: Empty"), "got: {result}");
@@ -3416,6 +3418,7 @@ fn make_index_with_reverse(files: Vec<(String, IndexedFile)>) -> LiveIndex {
         coupling_store: None,
         local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
         indexed_root: None,
+        restore_unproven_paths: Vec::new(),
     };
     index.rebuild_reverse_index();
     index.rebuild_path_indices();
@@ -4484,6 +4487,26 @@ fn test_format_hook_adoption_shows_workflow_totals_and_first_repo_start() {
     assert!(
         result.contains("Actionable note: sidecar errors are real routing failures"),
         "should distinguish actionable sidecar errors from no-sidecar outcomes: {result}"
+    );
+}
+
+#[test]
+fn test_format_hook_adoption_separates_post_edit_answers_given_before_publication() {
+    let snap = crate::cli::hook::HookAdoptionSnapshot {
+        post_edit_impact: crate::cli::hook::WorkflowAdoptionCounts {
+            routed: 5,
+            no_sidecar: 0,
+            sidecar_error: 0,
+            daemon_fallback: 0,
+        },
+        impact_pending: 2,
+        ..Default::default()
+    };
+
+    let result = format_hook_adoption(&snap);
+    assert!(
+        result.contains("Post-edit impact: routed 5, pending 2 (no impact shown yet)"),
+        "health must separate answered-with-impact from answered-pending: {result}"
     );
 }
 

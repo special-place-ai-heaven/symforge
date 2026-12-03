@@ -760,6 +760,50 @@ fn test_run_init_explicit_client_creates_its_config_directory() {
 }
 
 #[test]
+fn test_reregistration_keeps_a_raised_hook_timeout_and_removes_the_pre_tool_hook() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let settings_path = home.path().join(".claude").join("settings.json");
+    std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+    let installed = serde_json::json!({"hooks": {
+        "PostToolUse": [{
+            "matcher": "Read|Edit|Write|Grep",
+            "hooks": [{"type": "command", "command": format!("{FAKE_BINARY} hook"), "timeout": 15}]
+        }],
+        "PreToolUse": [{
+            "matcher": "Grep|Read|Glob|Edit",
+            "hooks": [{"type": "command", "command": format!("{FAKE_BINARY} hook pre-tool"), "timeout": 10}]
+        }]
+    }});
+    std::fs::write(&settings_path, installed.to_string()).unwrap();
+
+    run_init_with_context(
+        InitClient::Claude,
+        home.path(),
+        cwd.path(),
+        &fake_binary_path(),
+    )
+    .expect("claude re-registration must succeed");
+
+    let settings: serde_json::Value = serde_json::from_str(&read_text(&settings_path)).unwrap();
+    assert_eq!(
+        settings["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"], 15,
+        "a raised hook timeout must survive re-registration: {settings}"
+    );
+    let post_handler = &settings["hooks"]["PostToolUse"][0]["hooks"][0];
+    assert_eq!(
+        post_handler["command"],
+        format!("{FAKE_BINARY} hook --background"),
+        "re-registration must replace the blocking entry with the background one: {settings}"
+    );
+    assert_eq!(post_handler["async"], true);
+    assert!(
+        settings["hooks"].get("PreToolUse").is_none(),
+        "re-registration must remove the before-tool hook: {settings}"
+    );
+}
+
+#[test]
 fn test_run_init_claude_only_updates_claude_files() {
     let home = TempDir::new().unwrap();
     let cwd = TempDir::new().unwrap();

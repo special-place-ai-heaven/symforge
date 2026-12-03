@@ -406,6 +406,7 @@ pub struct DaemonState {
     control_state_dir: Option<ControlStateDir>,
     /// Concurrency governor — limits parallel tool calls and enforces timeouts.
     governor: crate::sidecar::governor::RequestGovernor,
+    hook_impact_governor: crate::sidecar::governor::RequestGovernor,
     /// Epoch millis of the last completed AUTHENTICATED request — the idle-shutdown signal.
     last_activity_at: AtomicU64,
     /// Authenticated handlers currently in flight. Idle shutdown must not cut
@@ -521,6 +522,7 @@ struct SessionRecord {
     opened_at: SystemTime,
     /// Epoch millis stored atomically so heartbeats only need a read lock.
     last_seen_at: AtomicU64,
+    impact_follow_ups: Arc<crate::sidecar::ImpactFollowUps>,
 }
 
 impl Clone for SessionRecord {
@@ -536,6 +538,7 @@ impl Clone for SessionRecord {
             pid: self.pid,
             opened_at: self.opened_at,
             last_seen_at: AtomicU64::new(self.last_seen_at.load(Ordering::Relaxed)),
+            impact_follow_ups: Arc::clone(&self.impact_follow_ups),
         }
     }
 }
@@ -1263,6 +1266,7 @@ struct SessionRuntime {
     /// makes `projects=["*"]` expand only to projects open in this session.
     project_indexes:
         HashMap<String, crate::live_index::index_lifecycle::activation::ProjectRuntimeHandle>,
+    impact_follow_ups: Arc<crate::sidecar::ImpactFollowUps>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1321,6 +1325,7 @@ impl DaemonState {
             auth_token,
             control_state_dir,
             governor: crate::sidecar::governor::RequestGovernor::new(),
+            hook_impact_governor: crate::sidecar::governor::RequestGovernor::new(),
             last_activity_at: AtomicU64::new(now_epoch_millis()),
             active_authenticated_requests: AtomicU64::new(0),
             idle_shutdown: tokio::sync::Notify::new(),
@@ -1696,6 +1701,7 @@ impl DaemonState {
             pid: request.pid,
             opened_at: now,
             last_seen_at: AtomicU64::new(now_epoch_millis()),
+            impact_follow_ups: Default::default(),
         };
         self.sessions.write().insert(session_id.clone(), session);
 
@@ -2651,6 +2657,7 @@ impl DaemonState {
             server,
             working_set: Arc::clone(&session.working_set),
             project_indexes,
+            impact_follow_ups: Arc::clone(&session.impact_follow_ups),
         })
     }
 
@@ -6889,15 +6896,19 @@ async fn sidecar_outline_handler(
         .session_runtime(&session_id)
         .ok_or(StatusCode::NOT_FOUND)?;
     guard_session_caller_root(&runtime, uri.query())?;
+    let scope = crate::sidecar::handlers::HookScope {
+        hook_session: crate::sidecar::handlers::query_param(uri.query(), "hook_session"),
+    };
     let sidecar = sidecar_state_for_runtime(&runtime);
     state
         .governor
         .execute("sidecar/outline", async move {
             let handle = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
-                handle.block_on(crate::sidecar::handlers::outline_handler(
+                handle.block_on(crate::sidecar::handlers::hook_outline_handler(
                     State(sidecar),
                     Query(params),
+                    Query(scope),
                 ))
             })
             .await
@@ -6919,15 +6930,19 @@ async fn sidecar_impact_handler(
         .session_runtime(&session_id)
         .ok_or(StatusCode::NOT_FOUND)?;
     guard_session_caller_root(&runtime, uri.query())?;
+    let scope = crate::sidecar::handlers::HookScope {
+        hook_session: crate::sidecar::handlers::query_param(uri.query(), "hook_session"),
+    };
     let sidecar = sidecar_state_for_runtime(&runtime);
     state
-        .governor
+        .hook_impact_governor
         .execute("sidecar/impact", async move {
             let handle = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
-                handle.block_on(crate::sidecar::handlers::impact_handler(
+                handle.block_on(crate::sidecar::handlers::hook_impact_handler(
                     State(sidecar),
                     Query(params),
+                    Query(scope),
                 ))
             })
             .await
@@ -6949,15 +6964,19 @@ async fn sidecar_symbol_context_handler(
         .session_runtime(&session_id)
         .ok_or(StatusCode::NOT_FOUND)?;
     guard_session_caller_root(&runtime, uri.query())?;
+    let scope = crate::sidecar::handlers::HookScope {
+        hook_session: crate::sidecar::handlers::query_param(uri.query(), "hook_session"),
+    };
     let sidecar = sidecar_state_for_runtime(&runtime);
     state
         .governor
         .execute("sidecar/symbol-context", async move {
             let handle = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
-                handle.block_on(crate::sidecar::handlers::symbol_context_handler(
+                handle.block_on(crate::sidecar::handlers::hook_symbol_context_handler(
                     State(sidecar),
                     Query(params),
+                    Query(scope),
                 ))
             })
             .await
@@ -7005,15 +7024,19 @@ async fn sidecar_prompt_context_handler(
         .session_runtime(&session_id)
         .ok_or(StatusCode::NOT_FOUND)?;
     guard_session_caller_root(&runtime, uri.query())?;
+    let scope = crate::sidecar::handlers::HookScope {
+        hook_session: crate::sidecar::handlers::query_param(uri.query(), "hook_session"),
+    };
     let sidecar = sidecar_state_for_runtime(&runtime);
     state
         .governor
         .execute("sidecar/prompt-context", async move {
             let handle = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
-                handle.block_on(crate::sidecar::handlers::prompt_context_handler(
+                handle.block_on(crate::sidecar::handlers::hook_prompt_context_handler(
                     State(sidecar),
                     Query(params),
+                    Query(scope),
                 ))
             })
             .await
@@ -8315,6 +8338,7 @@ fn sidecar_state_for_runtime(runtime: &SessionRuntime) -> SidecarState {
         token_stats: Arc::clone(&runtime.token_stats),
         repo_root: Some(runtime.canonical_root.clone()),
         symbol_cache: Arc::clone(&runtime.symbol_cache),
+        impact_follow_ups: Arc::clone(&runtime.impact_follow_ups),
     }
 }
 
@@ -13076,6 +13100,7 @@ mod tests {
                 pid: Some(777),
                 opened_at: SystemTime::now(),
                 last_seen_at: AtomicU64::new(now_epoch_millis()),
+                impact_follow_ups: Default::default(),
             },
         );
 

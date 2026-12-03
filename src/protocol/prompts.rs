@@ -415,6 +415,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
 
         SymForgeServer::new(

@@ -1771,7 +1771,6 @@ pub fn merge_hooks_into_settings(
     merge_hooks_into_settings_for(settings_path, binary_path, InitSurface::Code)
 }
 
-/// [`merge_hooks_into_settings`] with the hook nudges rendered for `surface`.
 pub fn merge_hooks_into_settings_for(
     settings_path: &std::path::Path,
     binary_path: &std::path::Path,
@@ -1933,8 +1932,7 @@ pub fn merge_symforge_hooks(settings: &mut Value, binary_path: &str) {
     merge_symforge_hooks_for(settings, binary_path, InitSurface::Code);
 }
 
-/// [`merge_symforge_hooks`] with the pre-tool nudge rendered for `surface`.
-pub fn merge_symforge_hooks_for(settings: &mut Value, binary_path: &str, surface: InitSurface) {
+pub fn merge_symforge_hooks_for(settings: &mut Value, binary_path: &str, _surface: InitSurface) {
     // Ensure `hooks` key is an object.
     if !settings["hooks"].is_object() {
         settings["hooks"] = json!({});
@@ -1942,7 +1940,6 @@ pub fn merge_symforge_hooks_for(settings: &mut Value, binary_path: &str, surface
 
     // Build fresh symforge entries.
     let post_tool_use_entries = build_post_tool_use_entries(binary_path);
-    let pre_tool_use_entries = build_pre_tool_use_entries(binary_path, surface);
     let session_start_entries = build_session_start_entries(binary_path);
     let user_prompt_submit_entries = build_user_prompt_submit_entries(binary_path);
 
@@ -1951,7 +1948,7 @@ pub fn merge_symforge_hooks_for(settings: &mut Value, binary_path: &str, surface
             .as_object_mut()
             .expect("hooks is an object");
         merge_event_entries(hooks, "PostToolUse", post_tool_use_entries);
-        merge_event_entries(hooks, "PreToolUse", pre_tool_use_entries);
+        remove_symforge_entries(hooks, "PreToolUse");
         merge_event_entries(hooks, "SessionStart", session_start_entries);
         merge_event_entries(hooks, "UserPromptSubmit", user_prompt_submit_entries);
     }
@@ -1966,24 +1963,7 @@ pub fn merge_symforge_hooks_for(settings: &mut Value, binary_path: &str, surface
 fn build_post_tool_use_entries(binary_path: &str) -> Vec<Value> {
     vec![json!({
         "matcher": "Read|Edit|Write|Grep",
-        "hooks": [{"type": "command", "command": format!("{binary_path} hook"), "timeout": 5}]
-    })]
-}
-
-fn build_pre_tool_use_entries(binary_path: &str, surface: InitSurface) -> Vec<Value> {
-    // Single entry matching all tools where SymForge can help.
-    // The pre-tool handler reads tool_name from stdin and outputs a suggestion.
-    // When the SymForge sidecar is already running (agent actively using MCP
-    // tools), the hint is suppressed to avoid noise — see run_hook() in hook.rs.
-    // The hook process does not see the MCP env, so the surface rides on the
-    // command line; absent means Code.
-    let surface_arg = match surface {
-        InitSurface::Code => String::new(),
-        other => format!(" --surface {}", other.as_str()),
-    };
-    vec![json!({
-        "matcher": "Grep|Read|Glob|Edit",
-        "hooks": [{"type": "command", "command": format!("{binary_path} hook pre-tool{surface_arg}"), "timeout": 2}]
+        "hooks": [{"type": "command", "command": format!("{binary_path} hook --background"), "timeout": 10, "async": true}]
     })]
 }
 
@@ -2004,45 +1984,84 @@ fn build_user_prompt_submit_entries(binary_path: &str) -> Vec<Value> {
 // Merge helpers
 // ---------------------------------------------------------------------------
 
+fn is_symforge_hook(hook: &Value) -> bool {
+    hook["command"]
+        .as_str()
+        .is_some_and(|cmd| cmd.contains("symforge") && cmd.contains(" hook"))
+}
+
 /// Returns `true` if a hook entry array contains a symforge hook command.
 fn is_symforge_entry(entry: &Value) -> bool {
-    if let Some(hooks) = entry["hooks"].as_array() {
-        hooks.iter().any(|h| {
-            h["command"]
-                .as_str()
-                .map(|cmd| cmd.contains("symforge") && cmd.contains(" hook"))
-                .unwrap_or(false)
-        })
-    } else {
-        false
-    }
+    entry["hooks"]
+        .as_array()
+        .is_some_and(|hooks| hooks.iter().any(is_symforge_hook))
 }
 
 /// Merge `new_entries` into the `event_key` array of the hooks object.
 ///
-/// Existing symforge entries (identified by `is_symforge_entry`) are filtered
-/// out before appending the fresh entries, which achieves idempotency.
+/// Existing symforge hooks are removed from their entries (an entry left with
+/// no hooks is dropped) before appending the fresh entries, which achieves
+/// idempotency without losing a user hook that shared an entry.
 fn merge_event_entries(
     hooks: &mut serde_json::Map<String, Value>,
     event_key: &str,
-    new_entries: Vec<Value>,
+    mut new_entries: Vec<Value>,
 ) {
     let existing: Vec<Value> = hooks
         .get(event_key)
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let raised = existing
+        .iter()
+        .filter_map(|entry| entry["hooks"].as_array())
+        .flatten()
+        .filter(|hook| is_symforge_hook(hook))
+        .filter_map(|hook| hook["timeout"].as_u64())
+        .max();
+    let mut retained = without_symforge_hooks(existing);
+    if let Some(raised) = raised {
+        for hook in new_entries
+            .iter_mut()
+            .filter_map(|entry| entry["hooks"].as_array_mut())
+            .flatten()
+        {
+            if hook["timeout"]
+                .as_u64()
+                .is_some_and(|default| raised > default)
+            {
+                hook["timeout"] = raised.into();
+            }
+        }
+    }
 
-    // Keep only non-symforge entries.
-    let mut retained: Vec<Value> = existing
-        .into_iter()
-        .filter(|e| !is_symforge_entry(e))
-        .collect();
-
-    // Append fresh symforge entries at the end.
     retained.extend(new_entries);
-
     hooks.insert(event_key.to_string(), Value::Array(retained));
+}
+
+fn remove_symforge_entries(hooks: &mut serde_json::Map<String, Value>, event_key: &str) {
+    let Some(entries) = hooks.get_mut(event_key).and_then(Value::as_array_mut) else {
+        return;
+    };
+    let before = entries.len();
+    *entries = without_symforge_hooks(std::mem::take(entries));
+    if entries.is_empty() && before > 0 {
+        hooks.remove(event_key);
+    }
+}
+
+fn without_symforge_hooks(entries: Vec<Value>) -> Vec<Value> {
+    entries
+        .into_iter()
+        .filter_map(|mut entry| {
+            if !is_symforge_entry(&entry) {
+                return Some(entry);
+            }
+            let hooks = entry["hooks"].as_array_mut()?;
+            hooks.retain(|hook| !is_symforge_hook(hook));
+            (!hooks.is_empty()).then_some(entry)
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -3727,6 +3746,7 @@ refs = find_references(name="parse_config")
 | Repo overview | `repo_map` (`detail="compact"` first on large repos) |
 | Before reading a file | `file_context` — outline/imports/consumers; `file_content` only when exact text is needed |
 | Before grepping | `search_text` (rows carry `enclosing_symbol`; `group_by="count"` for per-file totals) |
+| Shell search or print of indexed source (rg, git grep, cat) | `search_text` / `file_context` / `get_symbol`; the shell bypasses the index |
 | Find a function/class/type | `search_symbols`; exact source via `get_symbol` |
 | Callers / usage | `find_references`, `find_dependents`; deep dive via `symbol_context` |
 | Editing a symbol | `symforge_edit` (a tool, not `code_execute`) |
@@ -3889,7 +3909,7 @@ mod tests {
         let entry = &post[0];
         let cmd = entry["hooks"][0]["command"].as_str().unwrap();
         assert_eq!(
-            cmd, "/usr/local/bin/symforge hook",
+            cmd, "/usr/local/bin/symforge hook --background",
             "Single PostToolUse hook command must have no subcommand suffix"
         );
 
@@ -3900,6 +3920,163 @@ mod tests {
         let prompt = &result["hooks"]["UserPromptSubmit"][0];
         let prompt_cmd = prompt["hooks"][0]["command"].as_str().unwrap();
         assert_eq!(prompt_cmd, "/usr/local/bin/symforge hook prompt-submit");
+    }
+
+    #[test]
+    fn test_init_post_tool_use_hook_runs_in_background_and_context_hooks_do_not() {
+        let result = run_merge(json!({}));
+
+        let post_handler = &result["hooks"]["PostToolUse"][0]["hooks"][0];
+        assert_eq!(
+            post_handler["async"],
+            Value::Bool(true),
+            "the after-tool hook must never delay the tool call it follows: {post_handler}"
+        );
+        assert_eq!(
+            post_handler["timeout"], 10,
+            "the timeout must cover the 8 s background budget: {post_handler}"
+        );
+        for event in ["SessionStart", "UserPromptSubmit"] {
+            let handler = &result["hooks"][event][0]["hooks"][0];
+            assert!(
+                handler.get("async").is_none(),
+                "{event} context must arrive before the turn it serves: {handler}"
+            );
+        }
+    }
+
+    fn symforge_hook_entry(subcommand: &str, timeout: u64) -> Value {
+        json!({
+            "hooks": [{"type": "command", "command": format!("{FAKE_BINARY} hook{subcommand}"), "timeout": timeout}]
+        })
+    }
+
+    #[test]
+    fn test_init_installs_no_pre_tool_use_hook() {
+        let result = run_merge(json!({}));
+        assert!(
+            result["hooks"].get("PreToolUse").is_none(),
+            "init must not install a before-tool hook: {}",
+            result["hooks"]
+        );
+    }
+
+    #[test]
+    fn test_init_removes_symforge_pre_tool_use_entry_and_keeps_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.json");
+        let other = json!({
+            "matcher": "Bash",
+            "hooks": [{"type": "command", "command": "/some/other/guard", "timeout": 3}]
+        });
+        let initial = json!({"hooks": {"PreToolUse": [
+            symforge_hook_entry(" pre-tool", 10),
+            other.clone(),
+        ]}});
+        std::fs::write(
+            &settings_path,
+            serde_json::to_string_pretty(&initial).unwrap(),
+        )
+        .unwrap();
+        let binary = std::path::Path::new(FAKE_BINARY);
+
+        let first =
+            sync_hooks_into_settings_for(&settings_path, binary, InitSurface::Code).unwrap();
+        let settings: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(settings["hooks"]["PreToolUse"], json!([other]));
+        assert_eq!(first, ConfigSync::Corrected);
+        assert_eq!(
+            sync_hooks_into_settings_for(&settings_path, binary, InitSurface::Code).unwrap(),
+            ConfigSync::Unchanged
+        );
+    }
+
+    #[test]
+    fn test_init_keeps_user_hooks_that_share_an_entry_with_a_symforge_hook() {
+        let guard = json!({"type": "command", "command": "/some/other/guard", "timeout": 3});
+        let formatter = json!({"type": "command", "command": "/some/formatter", "timeout": 4});
+        let mut pre_tool = symforge_hook_entry(" pre-tool", 10);
+        pre_tool["matcher"] = json!("Read|Edit|Write|Grep");
+        pre_tool["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(guard.clone());
+        let mut post_tool = symforge_hook_entry(" --background", 10);
+        post_tool["matcher"] = json!("Read|Edit|Write|Grep");
+        post_tool["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, formatter.clone());
+
+        let result = run_merge(json!({"hooks": {
+            "PreToolUse": [pre_tool],
+            "PostToolUse": [post_tool],
+        }}));
+
+        assert_eq!(
+            result["hooks"]["PreToolUse"],
+            json!([{"matcher": "Read|Edit|Write|Grep", "hooks": [guard]}])
+        );
+        let post = result["hooks"]["PostToolUse"].as_array().unwrap();
+        assert_eq!(
+            post[0],
+            json!({"matcher": "Read|Edit|Write|Grep", "hooks": [formatter]})
+        );
+        assert_eq!(post.len(), 2, "{}", result["hooks"]);
+        assert!(is_symforge_entry(&post[1]));
+    }
+
+    #[test]
+    fn test_init_drops_pre_tool_use_key_it_leaves_empty() {
+        let result = run_merge(json!({"hooks": {"PreToolUse": [
+            symforge_hook_entry(" pre-tool --surface full", 2)
+        ]}}));
+        assert!(
+            result["hooks"].get("PreToolUse").is_none(),
+            "{}",
+            result["hooks"]
+        );
+    }
+
+    #[test]
+    fn test_init_keeps_a_raised_hook_timeout_and_lifts_a_lower_one() {
+        let raised = run_merge(json!({"hooks": {
+            "PostToolUse": [symforge_hook_entry("", 15)],
+            "SessionStart": [symforge_hook_entry(" session-start", 3)],
+            "UserPromptSubmit": [symforge_hook_entry(" prompt-submit", 30)],
+        }}));
+        assert_eq!(raised["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"], 15);
+        assert_eq!(raised["hooks"]["SessionStart"][0]["hooks"][0]["timeout"], 5);
+        assert_eq!(
+            raised["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
+            30
+        );
+
+        let lowered = run_merge(json!({"hooks": {"PostToolUse": [symforge_hook_entry("", 3)]}}));
+        assert_eq!(
+            lowered["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"],
+            10
+        );
+    }
+
+    #[test]
+    fn test_init_installs_no_shell_hook() {
+        let result = run_merge(json!({}));
+        for (event, entries) in result["hooks"].as_object().unwrap() {
+            for entry in entries.as_array().unwrap() {
+                assert!(
+                    !entry["matcher"].as_str().unwrap_or("").contains("Bash"),
+                    "{event} must not watch shell commands: {entry}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn code_guidance_steers_shell_search_of_indexed_source_to_the_index() {
+        let code = guidance_block(InitSurface::Code);
+        assert!(code.contains("git grep"), "{code}");
     }
 
     #[test]
@@ -3985,7 +4162,7 @@ mod tests {
 
         let cmd = post[0]["hooks"][0]["command"].as_str().unwrap();
         assert_eq!(
-            cmd, "/usr/local/bin/symforge hook",
+            cmd, "/usr/local/bin/symforge hook --background",
             "migrated entry must use new no-subcommand command format"
         );
 
@@ -6258,7 +6435,7 @@ url = 'http://127.0.0.1:9/mcp'
         );
         let settings =
             std::fs::read_to_string(kept.path().join(".claude").join("settings.json")).unwrap();
-        assert!(settings.contains("hook pre-tool --surface full"));
+        assert!(!settings.contains("hook pre-tool"), "{settings}");
     }
 
     #[test]

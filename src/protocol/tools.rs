@@ -1481,6 +1481,7 @@ fn sidecar_state_for_server(server: &SymForgeServer) -> SidecarState {
         token_stats: server.token_stats.clone().unwrap_or_else(TokenStats::new),
         repo_root: server.capture_repo_root(),
         symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+        impact_follow_ups: Default::default(),
     }
 }
 
@@ -3844,6 +3845,7 @@ impl SymForgeServer {
         let impact = ImpactParams {
             path: params.0.path.clone(),
             new_file: params.0.new_file,
+            budget_ms: None,
         };
         let output = match impact_tool_text(state, &impact).await {
             Ok(output) => output,
@@ -11564,6 +11566,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         index.rebuild_reverse_index();
         index.rebuild_path_indices();
@@ -11691,6 +11694,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         }
     }
 
@@ -11723,6 +11727,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         }
     }
 

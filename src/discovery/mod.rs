@@ -268,6 +268,14 @@ pub struct ScoutPlan {
 
 /// Recompute canonical ordering, coverage, and resource accounting after a
 /// generation-fenced incremental manifest mutation.
+pub(crate) fn observation_degrades_coverage(plan: &ScoutPlan) -> bool {
+    !plan.issues.is_empty()
+        || plan
+            .entries
+            .iter()
+            .any(|entry| matches!(entry.decision, ScoutDecision::Unavailable { .. }))
+}
+
 pub(crate) fn refresh_scout_plan(plan: &mut ScoutPlan) -> Result<()> {
     plan.entries.sort_by_cached_key(|entry| {
         scout_order_key(
@@ -307,15 +315,10 @@ pub(crate) fn refresh_scout_plan(plan: &mut ScoutPlan) -> Result<()> {
         }
     }
 
-    plan.coverage = if plan.issues.is_empty()
-        && plan
-            .entries
-            .iter()
-            .all(|entry| !matches!(entry.decision, ScoutDecision::Unavailable { .. }))
-    {
-        CoverageStatus::Complete
-    } else {
+    plan.coverage = if observation_degrades_coverage(plan) {
         CoverageStatus::Degraded
+    } else {
+        CoverageStatus::Complete
     };
     plan.usage = ManifestResourceUsage {
         catalog_entries: plan.entries.len() as u64,

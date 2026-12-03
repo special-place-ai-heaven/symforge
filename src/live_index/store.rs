@@ -2428,6 +2428,7 @@ pub struct LiveIndex {
     /// across `\\?\` prefixes, trailing separators, and separator/case
     /// differences. See `SymForgeServer::ensure_local_index`.
     pub(crate) indexed_root: Option<PathBuf>,
+    pub(crate) restore_unproven_paths: Vec<String>,
 }
 
 /// Lightweight snapshot of a symbol for pre-update diffing in `analyze_file_impact`.
@@ -2438,6 +2439,16 @@ pub struct LiveIndex {
 pub struct PreUpdateSnapshot {
     pub content: Vec<u8>,
     pub symbols: Vec<PreUpdateSymbol>,
+}
+
+pub(crate) enum PublishedContent {
+    WriterBusy,
+    NotPublished,
+    ProjectMoved,
+    Published {
+        published: Arc<PublishedGeneration>,
+        pre_update: Option<PreUpdateSnapshot>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -2531,10 +2542,11 @@ pub struct SharedIndexHandle {
     freshness_status: ArcSwap<FreshnessStatus>,
     /// Serializes writers — only one mutation in flight at a time.
     write_mutex: Mutex<()>,
-    /// Serializes impact analyses that share this index. Watcher publications
-    /// remain concurrent, but two hook/tool requests cannot regress the
-    /// sidecar's per-file baseline cache out of order.
+    /// Serializes the MCP `analyze_file_impact` path. Watcher publications and
+    /// hook impact answers do not take it: a hook answer stores the symbols of
+    /// the published content it checked, after that publication.
     impact_mutex: tokio::sync::Mutex<()>,
+    publications: tokio::sync::watch::Sender<u64>,
     published_state: ArcSwap<PublishedIndexState>,
     /// Publish-versioning counter for `PublishedIndexState`; bumped on every publish.
     next_generation: AtomicU64,
@@ -2905,6 +2917,7 @@ impl SharedIndexHandle {
             freshness_status: ArcSwap::new(Arc::new(freshness_status)),
             write_mutex: Mutex::new(()),
             impact_mutex: tokio::sync::Mutex::new(()),
+            publications: tokio::sync::watch::Sender::new(0),
             published_state: ArcSwap::new(published_state),
             next_generation: AtomicU64::new(1),
             project_generation: AtomicU64::new(0),
@@ -3424,7 +3437,7 @@ impl SharedIndexHandle {
             .iter()
             .position(|existing| existing.path == entry.path)
         {
-            Some(position) if plan.entries[position] == entry => false,
+            Some(position) if same_scouted_file(&plan.entries[position], &entry) => false,
             Some(position) => {
                 plan.entries[position] = entry;
                 true
@@ -3442,6 +3455,28 @@ impl SharedIndexHandle {
             return Ok(None);
         }
         Ok(Some(Arc::new(plan)))
+    }
+
+    fn scout_plan_holds_entry_locked(
+        &self,
+        entry: &crate::domain::ScoutedEntry,
+        live: &LiveIndex,
+    ) -> bool {
+        self.forget_readable_unreadable_counts_locked(live);
+        let Some(current) = self.scout_plan.load_full() else {
+            return true;
+        };
+        let held = current
+            .entries
+            .iter()
+            .find(|existing| existing.path == entry.path)
+            .is_some_and(|existing| same_scouted_file(existing, entry));
+        if !held {
+            return false;
+        }
+        let degraded_required = discovery::observation_degrades_coverage(&current)
+            || manifest_requires_degraded_coverage(live, &self.settled_unreadable_paths());
+        degraded_required == (current.coverage == crate::domain::CoverageStatus::Degraded)
     }
 
     fn scout_plan_without_path_locked(
@@ -3866,6 +3901,43 @@ impl SharedIndexHandle {
 
     pub fn published_generation(&self) -> Arc<PublishedGeneration> {
         self.published_source_set.load_full().current_generation()
+    }
+
+    pub(crate) fn subscribe_publications(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.publications.subscribe()
+    }
+
+    pub(crate) fn take_pre_update_for_published_content(
+        &self,
+        path: &str,
+        expected_gen: u64,
+        content_hash: &str,
+        wait: Duration,
+    ) -> PublishedContent {
+        let Some(_wg) = self.write_mutex.try_lock_for(wait) else {
+            return PublishedContent::WriterBusy;
+        };
+        if self.project_generation.load(Ordering::Acquire) != expected_gen {
+            return PublishedContent::ProjectMoved;
+        }
+        let published = self.published_generation();
+        if published
+            .live
+            .files
+            .get(path)
+            .is_none_or(|file| file.content_hash != content_hash)
+        {
+            return PublishedContent::NotPublished;
+        }
+        let pre_update = self
+            .pre_update_snapshots
+            .lock()
+            .remove(path)
+            .map(|stored| stored.snapshot);
+        PublishedContent::Published {
+            published,
+            pre_update,
+        }
     }
 
     pub fn published_source_set(&self) -> Arc<PublishedSourceSet> {
@@ -4817,15 +4889,8 @@ impl SharedIndexHandle {
         }
 
         let current = self.live.load_full();
-        let mut live = (*current).clone();
-        let mut live_changed = false;
         let file = current.files.get(path)?;
-        if file.mtime_secs != new_mtime && new_mtime != 0 {
-            let mut updated = (**file).clone();
-            updated.mtime_secs = new_mtime;
-            live.files.insert(path.to_string(), Arc::new(updated));
-            live_changed = true;
-        }
+        let live_changed = file.mtime_secs != new_mtime && new_mtime != 0;
         let parse_status = match &file.parse_status {
             ParseStatus::Parsed => crate::domain::index::ParseStatus::Parsed,
             ParseStatus::PartialParse { .. } => crate::domain::index::ParseStatus::PartialParse,
@@ -4844,6 +4909,18 @@ impl SharedIndexHandle {
             .manifest_entries
             .iter()
             .any(|entry| entry == &manifest_entry);
+        if !live_changed
+            && !manifest_changed
+            && self.scout_plan_holds_entry_locked(&scouted, &current)
+        {
+            return Some(self.published_generation());
+        }
+        let mut live = (*current).clone();
+        if live_changed {
+            let mut updated = (**file).clone();
+            updated.mtime_secs = new_mtime;
+            live.files.insert(path.to_string(), Arc::new(updated));
+        }
         if manifest_changed {
             live.upsert_manifest_entry(manifest_entry);
         }
@@ -5219,7 +5296,7 @@ impl SharedIndexHandle {
             && self.scout_plan.load_full().is_some_and(|plan| {
                 plan.entries
                     .iter()
-                    .any(|entry| entry.path == scouted.path && entry == &scouted)
+                    .any(|entry| same_scouted_file(entry, &scouted))
             });
         if already_published {
             return Some(self.published_generation());
@@ -5657,7 +5734,7 @@ impl SharedIndexHandle {
             .collect();
         for entry in entries {
             match positions.get(&entry.path) {
-                Some(&position) if plan.entries[position] == entry => {}
+                Some(&position) if same_scouted_file(&plan.entries[position], &entry) => {}
                 Some(&position) => {
                     plan.entries[position] = entry;
                     changed = true;
@@ -5907,6 +5984,7 @@ impl SharedIndexHandle {
         after_live_swap();
         self.published_state.store(published_state);
         self.published_source_set.store(published_source_set);
+        self.publications.send_replace(generation);
         if let Some(owner) = deferred_owner {
             info!("publication/knowledge bridge deferred on cold publish (loading)");
             spawn_deferred_knowledge_publication_inner(&owner, true);
@@ -6570,6 +6648,25 @@ fn scouted_entry_path(entry: &crate::domain::ScoutedEntry) -> &str {
 /// Sweeps a path must stay `Unreadable` before it stops holding coverage
 /// degraded (SF-ADOPT-01). ponytail: fixed constant; the owner left N open.
 pub(crate) const UNREADABLE_SETTLE_SWEEPS: u32 = 3;
+
+fn same_scouted_file(
+    held: &crate::domain::ScoutedEntry,
+    seen: &crate::domain::ScoutedEntry,
+) -> bool {
+    let crate::domain::ScoutedEntry {
+        path,
+        absolute_path: _,
+        stamp,
+        language,
+        classification,
+        decision,
+    } = held;
+    *path == seen.path
+        && *stamp == seen.stamp
+        && *language == seen.language
+        && *classification == seen.classification
+        && *decision == seen.decision
+}
 
 /// `settled` holds `Unreadable` paths that survived
 /// [`UNREADABLE_SETTLE_SWEEPS`] consecutive sweeps: they no longer degrade
@@ -7550,6 +7647,7 @@ impl LiveIndex {
             // Record the normalized root this fresh index was built from so a
             // later project switch invalidates it (root-mismatch reload).
             indexed_root: Some(normalize_root(root)),
+            restore_unproven_paths: Vec::new(),
         };
         let phase = Instant::now();
         index.rebuild_reverse_index();
@@ -7614,6 +7712,7 @@ impl LiveIndex {
             // is therefore a mismatch, which is the desired behaviour (the next
             // local fallback reloads from the current root).
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         }
     }
 
@@ -7648,6 +7747,7 @@ impl LiveIndex {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         index.rebuild_reverse_index();
         index.rebuild_path_indices();
@@ -7983,6 +8083,7 @@ impl LiveIndex {
         self.manifest_entries = data.manifest_entries;
         self.coupling_store = data.coupling_store;
         self.indexed_root = Some(data.indexed_root);
+        self.restore_unproven_paths = Vec::new();
     }
 
     fn from_reload_data(data: ReloadData) -> Self {
@@ -10925,6 +11026,65 @@ mod tests {
     }
 
     #[test]
+    fn a_scouted_file_is_the_same_whatever_spelling_its_absolute_path_has() {
+        let project = TempDir::new().unwrap();
+        write_file(
+            project.path(),
+            "src/a.rs",
+            "fn a() {}
+",
+        );
+        let shared = LiveIndex::load(project.path()).unwrap();
+        let held = shared
+            .scout_plan()
+            .expect("cold scout plan")
+            .entries
+            .iter()
+            .find(|entry| entry.path.normalized_utf8.as_deref() == Some("src/a.rs"))
+            .expect("scout entry")
+            .clone();
+        let mut seen = held.clone();
+        seen.absolute_path = Some(PathBuf::from("another/spelling/of/src/a.rs"));
+        assert!(same_scouted_file(&held, &seen));
+        seen.stamp.size += 1;
+        assert!(!same_scouted_file(&held, &seen));
+    }
+
+    #[test]
+    fn an_untouched_entry_is_held_while_a_scout_issue_degrades_coverage() {
+        let project = TempDir::new().unwrap();
+        write_file(
+            project.path(),
+            "src/a.rs",
+            "fn a() {}
+",
+        );
+        let shared = LiveIndex::load(project.path()).unwrap();
+        let mut plan = (*shared.scout_plan().expect("cold scout plan")).clone();
+        let entry = plan
+            .entries
+            .iter()
+            .find(|entry| entry.path.normalized_utf8.as_deref() == Some("src/a.rs"))
+            .expect("scout entry")
+            .clone();
+        plan.issues.push(crate::domain::ScoutIssue {
+            path_id: None,
+            safe_path: Some("src/locked".to_string()),
+            kind: crate::domain::ScoutIssueKind::DirectoryEntryUnreadable {
+                kind: crate::domain::AccessErrorKind::PermissionDenied,
+            },
+            safe_message: "unreadable directory".to_string(),
+        });
+        plan.coverage = crate::domain::CoverageStatus::Degraded;
+        shared.scout_plan.store(Some(Arc::new(plan)));
+
+        assert!(
+            shared.scout_plan_holds_entry_locked(&entry, &shared.live.load_full()),
+            "a plan issue already degrades coverage; an untouched file must take the fast path"
+        );
+    }
+
+    #[test]
     fn healed_observation_restores_current_freshness() {
         let project = TempDir::new().unwrap();
         let path = "src/retained.rs";
@@ -11569,6 +11729,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         }
     }
 

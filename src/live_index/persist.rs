@@ -745,6 +745,45 @@ fn verify_snapshot_lineage_continuity(
     }
 }
 
+fn bind_snapshot_to_current_source(
+    snapshot: &mut IndexSnapshot,
+    project_root: &Path,
+) -> anyhow::Result<()> {
+    let (manifest_digest, content_digest) = verify_snapshot_content_integrity(snapshot)?;
+    let current = capture_snapshot_source_identity(
+        project_root,
+        snapshot.project_id.clone(),
+        manifest_digest,
+        content_digest,
+    )?;
+    if current == snapshot.source_identity {
+        return Ok(());
+    }
+    let recorded = &snapshot.source_identity;
+    if recorded.manifest_digest != current.manifest_digest
+        || recorded.indexed_content_digest != current.indexed_content_digest
+    {
+        anyhow::bail!("snapshot header digests disagree with its recomputed content");
+    }
+    verify_snapshot_lineage_continuity(snapshot, &current, project_root).map_err(|error| {
+        anyhow::anyhow!(
+            "snapshot source identity, source version, or repository fingerprint no longer matches: {error}"
+        )
+    })?;
+    info!(
+        recorded_commit = ?recorded.source_version.commit,
+        current_commit = ?current.source_version.commit,
+        recorded_working_tree = ?recorded.source_version.working_tree,
+        current_working_tree = ?current.source_version.working_tree,
+        "index snapshot from another commit or tree state of this checkout rebound to the current source"
+    );
+    if recorded.source_version.commit != current.source_version.commit {
+        snapshot.code_signals.temporal = super::git_temporal::GitTemporalIndex::pending();
+    }
+    snapshot.source_identity = current;
+    Ok(())
+}
+
 fn encode_snapshot(snapshot: &IndexSnapshot) -> anyhow::Result<Vec<u8>> {
     let mut bytes = postcard::to_stdvec(snapshot)?;
     let checksum = crate::hash::digest(&bytes);
@@ -1885,6 +1924,7 @@ fn write_snapshot(
         path = %final_path.display(),
         "index serialized to project data dir"
     );
+    prune_quarantined_snapshots(&snapshot_quarantine_dir(state_dir), None);
 
     Ok(SnapshotWriteReport {
         path: final_path,
@@ -1913,6 +1953,78 @@ fn quarantine_bad_snapshot(
     quarantine_bad_snapshot_locked(state_dir, snapshot_path, bytes, reason, detail)
 }
 
+const KEPT_QUARANTINED_SNAPSHOTS: usize = 2;
+
+fn snapshot_quarantine_dir(state_dir: &ProjectStateDir) -> PathBuf {
+    state_dir
+        .as_path()
+        .join("quarantine")
+        .join("index-snapshots")
+}
+
+fn quarantined_snapshot_stem(file_name: &str) -> Option<(u64, u32, &str, &str)> {
+    let stem = file_name
+        .strip_suffix(".bin")
+        .or_else(|| file_name.strip_suffix(".json"))?;
+    let mut parts = stem.splitn(4, '-');
+    let seconds = parts
+        .next()
+        .filter(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))?;
+    let nanos = parts
+        .next()
+        .filter(|part| part.len() == 9 && part.bytes().all(|byte| byte.is_ascii_digit()))?;
+    parts
+        .next()
+        .filter(|part| part.len() == 16 && part.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
+    let reason = parts.next().filter(|reason| {
+        !reason.is_empty()
+            && reason
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })?;
+    Some((seconds.parse().ok()?, nanos.parse().ok()?, stem, reason))
+}
+
+type QuarantinedPairs = BTreeMap<(u64, u32, String), Vec<PathBuf>>;
+
+fn prune_quarantined_snapshots(dir: &Path, just_preserved: Option<&str>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut by_reason: HashMap<String, (bool, QuarantinedPairs)> = HashMap::new();
+    for path in entries.flatten().map(|entry| entry.path()) {
+        let Some((seconds, nanos, stem, reason)) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(quarantined_snapshot_stem)
+        else {
+            continue;
+        };
+        let (holds_preserved, older) = by_reason.entry(reason.to_owned()).or_default();
+        if Some(stem) == just_preserved {
+            *holds_preserved = true;
+            continue;
+        }
+        older
+            .entry((seconds, nanos, stem.to_owned()))
+            .or_default()
+            .push(path);
+    }
+    for (holds_preserved, older) in by_reason.into_values() {
+        let kept = KEPT_QUARANTINED_SNAPSHOTS - usize::from(holds_preserved);
+        let excess = older.len().saturating_sub(kept);
+        for path in older.into_values().take(excess).flatten() {
+            match std::fs::remove_file(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => warn!(
+                    path = %path.display(),
+                    "failed to remove an older quarantined index snapshot: {error}"
+                ),
+                _ => {}
+            }
+        }
+    }
+}
+
 fn quarantine_bad_snapshot_locked(
     state_dir: &ProjectStateDir,
     snapshot_path: &Path,
@@ -1920,10 +2032,7 @@ fn quarantine_bad_snapshot_locked(
     reason: &str,
     detail: String,
 ) -> anyhow::Result<PathBuf> {
-    let dir = state_dir
-        .as_path()
-        .join("quarantine")
-        .join("index-snapshots");
+    let dir = snapshot_quarantine_dir(state_dir);
     std::fs::create_dir_all(&dir).map_err(|error| {
         anyhow::anyhow!(
             "creating snapshot quarantine directory {}: {}",
@@ -1997,6 +2106,7 @@ fn quarantine_bad_snapshot_locked(
         ),
     }
 
+    prune_quarantined_snapshots(&dir, Some(&name));
     Ok(quarantine_path)
 }
 
@@ -2216,6 +2326,15 @@ pub(crate) fn load_snapshot_with_admitted_dismissals(
     })
 }
 
+#[cfg(any(test, feature = "embed"))]
+pub(crate) fn read_written_snapshot(
+    project_root: &Path,
+    state_placement: &StatePlacement,
+) -> Option<IndexSnapshot> {
+    let (state_dir, _) = resolved_snapshot_state(project_root, state_placement).ok()?;
+    decode_snapshot(&std::fs::read(state_dir.as_path().join(INDEX_FILENAME)).ok()?).ok()
+}
+
 fn load_snapshot_with_dismissal_digest(
     project_root: &Path,
     state_placement: &StatePlacement,
@@ -2268,7 +2387,7 @@ fn load_snapshot_with_dismissal_digest(
         return None;
     }
 
-    let snapshot: IndexSnapshot = match decode_snapshot(&bytes) {
+    let mut snapshot: IndexSnapshot = match decode_snapshot(&bytes) {
         Ok(s) => s,
         Err(e) => {
             warn!("failed to deserialize index snapshot (corrupt?): {e}");
@@ -2357,7 +2476,7 @@ fn load_snapshot_with_dismissal_digest(
         return None;
     }
 
-    if let Err(error) = verify_snapshot_source_identity(&snapshot, project_root) {
+    if let Err(error) = bind_snapshot_to_current_source(&mut snapshot, project_root) {
         warn!(
             detail = %error,
             "index snapshot source identity mismatch — refusing foreign or stale state"
@@ -2579,6 +2698,7 @@ fn prove_snapshot_entry_on_disk(
 pub(crate) struct SnapshotRestoreProof {
     pub outcome: Result<RestoreOutcome, SnapshotRefusal>,
     pub rebuild_required: bool,
+    pub unproven_paths: Vec<String>,
 }
 
 fn run_snapshot_store_restore_proof(
@@ -2641,6 +2761,7 @@ fn run_snapshot_store_restore_proof_with(
             SnapshotRestoreProof {
                 outcome: Ok(RestoreOutcome::SeedRejected { unproven }),
                 rebuild_required: unproven > 0,
+                unproven_paths: snapshot.files.keys().cloned().collect(),
             },
             false,
         );
@@ -2671,6 +2792,7 @@ fn run_snapshot_store_restore_proof_with(
         proven
     };
     let read_refused = std::cell::Cell::new(false);
+    let rejected_paths = std::cell::RefCell::new(Vec::new());
     let mut store = SnapshotStore::new();
     let outcome = store.restore(
         seed,
@@ -2683,7 +2805,7 @@ fn run_snapshot_store_restore_proof_with(
             let Some(file) = files.get(path.as_str()) else {
                 return false;
             };
-            snapshot_entry_stamp(&file.content_hash) == stamp
+            let proven = snapshot_entry_stamp(&file.content_hash) == stamp
                 && match proofs.get_or_init(&prove_all).get(path.as_str()) {
                     Some(RestoreFileProof::Matches) => true,
                     Some(RestoreFileProof::Refused) => {
@@ -2691,10 +2813,23 @@ fn run_snapshot_store_restore_proof_with(
                         false
                     }
                     Some(RestoreFileProof::Differs) | None => false,
-                }
+                };
+            if !proven {
+                rejected_paths.borrow_mut().push(path.clone());
+            }
+            proven
         },
     );
     let rebuild_required = store.rebuild_required() || outcome.is_err();
+    let unproven_paths = match &outcome {
+        Ok(RestoreOutcome::Promoted { .. }) => Vec::new(),
+        Ok(RestoreOutcome::SeedRejected { unproven })
+            if *unproven == rejected_paths.borrow().len() =>
+        {
+            rejected_paths.into_inner()
+        }
+        _ => files.keys().cloned().collect(),
+    };
     for line in store.diagnostics() {
         info!("snapshot restore proof: {line}");
     }
@@ -2715,13 +2850,15 @@ fn run_snapshot_store_restore_proof_with(
         warn!(
             outcome = ?outcome,
             promoted_sources = store.current().len(),
-            "snapshot restore proof latched rebuild fallback; hydrated seed kept for background_verify"
+            unproven = unproven_paths.len(),
+            "snapshot restore proof found rows that do not match disk; background verify re-reads them"
         );
     }
     (
         SnapshotRestoreProof {
             outcome,
             rebuild_required,
+            unproven_paths,
         },
         read_refused.get(),
     )
@@ -2961,6 +3098,7 @@ fn hydrate_snapshot_with_proof(
         callable_values,
         ..
     } = snapshot;
+    let restore_unproven_paths = proof.unproven_paths;
     let manifest_entries = manifest.entries;
     let mut files: HashMap<String, Arc<IndexedFile>> = HashMap::with_capacity(snapshot_files.len());
 
@@ -3048,6 +3186,7 @@ fn hydrate_snapshot_with_proof(
         // A snapshot-restored index serves a real project; record its root so a
         // project switch invalidates it the same way a freshly loaded one does.
         indexed_root: Some(normalize_root(project_root)),
+        restore_unproven_paths,
     };
     let phase = Instant::now();
     match callable_values.map(|section| section.adopt(&index.files)) {
@@ -3174,7 +3313,7 @@ fn stat_check_files_from_view_with(
             verify_view
                 .terminal_catalog_paths
                 .iter()
-                .map(String::as_str),
+                .map(|(path, _)| path.as_str()),
         )
         .collect();
 
@@ -3203,20 +3342,43 @@ fn stat_check_files_from_view_with(
     let mut observation_error = None;
     let mut observed_individually = 0usize;
 
+    let rows: Vec<(&str, u64, Option<u64>, bool)> = verify_view
+        .files
+        .iter()
+        .map(|file| {
+            let stored_mtime = snapshot_mtimes
+                .get(&file.relative_path)
+                .copied()
+                .unwrap_or(0);
+            (
+                file.relative_path.as_str(),
+                file.byte_len,
+                Some(stored_mtime),
+                file.restore_unproven,
+            )
+        })
+        .chain(
+            verify_view
+                .terminal_catalog_paths
+                .iter()
+                .map(|(path, size)| (path.as_str(), *size, None, false)),
+        )
+        .collect();
+
     let phase = Instant::now();
-    for chunk in verify_view.files.chunks(SNAPSHOT_VERIFY_STOP_EVERY) {
+    for chunk in rows.chunks(SNAPSHOT_VERIFY_STOP_EVERY) {
         if stop() {
             return None;
         }
         let from_walk: Vec<Option<(u64, u64)>> = chunk
             .iter()
-            .map(|file| walk_observed.get(&file.relative_path).copied())
+            .map(|(path, ..)| walk_observed.get(*path).copied())
             .collect();
         let pending: Vec<&str> = chunk
             .iter()
             .zip(&from_walk)
             .filter(|(_, walked)| walked.is_none())
-            .map(|(file, _)| file.relative_path.as_str())
+            .map(|((path, ..), _)| *path)
             .collect();
         observed_individually += pending.len();
         let mut fetched = if pending.is_empty() {
@@ -3225,7 +3387,7 @@ fn stat_check_files_from_view_with(
             observe(&pending)
         }
         .into_iter();
-        for (file, walked) in chunk.iter().zip(from_walk) {
+        for (&(path, size, stored_mtime, restore_unproven), walked) in chunk.iter().zip(from_walk) {
             let Some(observed) = walked
                 .map(|metadata| Ok(Some(metadata)))
                 .or_else(|| fetched.next())
@@ -3234,31 +3396,29 @@ fn stat_check_files_from_view_with(
             };
             match observed {
                 Ok(Some((on_disk_size, on_disk_mtime))) => {
-                    let stored_mtime = snapshot_mtimes
-                        .get(&file.relative_path)
-                        .copied()
-                        .unwrap_or(0);
-
-                    if on_disk_size != file.byte_len || on_disk_mtime != stored_mtime {
-                        changed.push(file.relative_path.clone());
+                    if restore_unproven
+                        || on_disk_size != size
+                        || stored_mtime.is_some_and(|stored| stored != on_disk_mtime)
+                    {
+                        changed.push(path.to_string());
                     }
                 }
                 Ok(None) => {
-                    deleted.push(file.relative_path.clone());
+                    deleted.push(path.to_string());
                 }
                 Err(error) => {
-                    changed.push(file.relative_path.clone());
+                    changed.push(path.to_string());
                     observation_error.get_or_insert(error);
                 }
             }
         }
     }
     info!(
-        "snapshot verify: stat pass checked {} files in {:?} ({} observed individually, {} taken from the discovery walk)",
-        verify_view.files.len(),
+        "snapshot verify: stat pass checked {} files and catalog-only entries in {:?} ({} observed individually, {} taken from the discovery walk)",
+        rows.len(),
         phase.elapsed(),
         observed_individually,
-        verify_view.files.len() - observed_individually
+        rows.len() - observed_individually
     );
 
     let new_files = discovered_files
@@ -3768,6 +3928,7 @@ struct VerifyFileView {
     relative_path: String,
     byte_len: u64,
     content_hash: String,
+    restore_unproven: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3776,10 +3937,15 @@ struct VerifyIndexView {
     /// Paths accounted for by terminal catalog dispositions (metadata-only /
     /// hard-skip). They hold no resident row, but must not be rediscovered as
     /// "new" on every restore.
-    terminal_catalog_paths: Vec<String>,
+    terminal_catalog_paths: Vec<(String, u64)>,
 }
 
 fn capture_verify_view(index: &LiveIndex) -> VerifyIndexView {
+    let restore_unproven: HashSet<&str> = index
+        .restore_unproven_paths
+        .iter()
+        .map(String::as_str)
+        .collect();
     let mut files: Vec<VerifyFileView> = index
         .files
         .iter()
@@ -3787,10 +3953,11 @@ fn capture_verify_view(index: &LiveIndex) -> VerifyIndexView {
             relative_path: path.clone(),
             byte_len: file.byte_len,
             content_hash: file.content_hash.clone(),
+            restore_unproven: restore_unproven.contains(path.as_str()),
         })
         .collect();
     files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-    let mut terminal_catalog_paths: Vec<String> = index
+    let mut terminal_catalog_paths: Vec<(String, u64)> = index
         .manifest_entries
         .iter()
         .filter(|entry| {
@@ -3800,12 +3967,15 @@ fn capture_verify_view(index: &LiveIndex) -> VerifyIndexView {
             )
         })
         .map(|entry| {
-            entry
-                .path
-                .normalized_utf8
-                .as_deref()
-                .unwrap_or(entry.path.public_id.as_str())
-                .to_string()
+            (
+                entry
+                    .path
+                    .normalized_utf8
+                    .as_deref()
+                    .unwrap_or(entry.path.public_id.as_str())
+                    .to_string(),
+                entry.size,
+            )
         })
         .collect();
     terminal_catalog_paths.sort();
@@ -5395,6 +5565,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         index.rebuild_reverse_index();
         index.rebuild_path_indices();
@@ -9235,13 +9406,12 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let file_path = tmp.path().join("src").join("main.rs");
         std::fs::create_dir_all(file_path.parent().unwrap()).unwrap();
-        std::fs::write(&file_path, b"fn alt1() {}\n").unwrap();
-        let disk_mtime = std::fs::metadata(&file_path)
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0);
+        std::fs::write(&file_path, b"fn main() {}\n").unwrap();
+        let modified = std::fs::metadata(&file_path).unwrap().modified().unwrap();
+        let disk_mtime = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
 
         let mut index = make_live_index_with_files(vec![("src/main.rs", b"fn main() {}\n")]);
         index.files.insert(
@@ -9258,6 +9428,13 @@ mod tests {
             .collect::<HashMap<_, _>>();
         let loaded = snapshot_to_live_index(snapshot, tmp.path());
         let shared = crate::live_index::SharedIndexHandle::shared(loaded);
+        std::fs::write(&file_path, b"fn alt1() {}\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file_path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
 
         background_verify(
             shared.clone(),
@@ -9544,6 +9721,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         index.rebuild_reverse_index();
         index.rebuild_path_indices();
@@ -9734,6 +9912,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         before.rebuild_reverse_index();
         before.rebuild_path_indices();
@@ -10508,6 +10687,266 @@ mod tests {
         );
     }
 
+    fn commit_source_tree(root: &Path, message: &str) -> String {
+        let repo = git2::Repository::open(root).expect("open fixture repository");
+        let mut git_index = repo.index().expect("fixture index");
+        git_index
+            .add_all(["src"], git2::IndexAddOption::DEFAULT, None)
+            .expect("stage fixture sources");
+        git_index.write().expect("write fixture index");
+        let tree = repo
+            .find_tree(git_index.write_tree().expect("fixture tree"))
+            .expect("find fixture tree");
+        let sig = git2::Signature::now("t", "t@x").expect("fixture signature");
+        let parent = repo
+            .head()
+            .expect("fixture head")
+            .peel_to_commit()
+            .expect("fixture parent");
+        git_test_helpers::commit_head_with_retry(&repo, &sig, &sig, message, &tree, &[&parent])
+            .to_string()
+    }
+
+    fn committed_two_file_snapshot(root: &Path) {
+        init_repo_with_root_commit(root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/kept.rs"), b"pub fn kept() {}\n").unwrap();
+        std::fs::write(root.join("src/moved.rs"), b"pub fn before() {}\n").unwrap();
+        commit_source_tree(root, "sources");
+        let index = make_live_index_with_files(vec![
+            ("src/kept.rs", b"pub fn kept() {}\n"),
+            ("src/moved.rs", b"pub fn before() {}\n"),
+        ]);
+        serialize_index(&index, root).expect("serialize");
+    }
+
+    fn snapshot_quarantine_reasons(root: &Path) -> Vec<String> {
+        quarantine_files_with_extension(root, "json")
+            .iter()
+            .map(|path| {
+                let metadata: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                metadata["reason"].as_str().unwrap_or_default().to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_new_commit_in_the_same_checkout_rebinds_the_snapshot_and_reproves_each_file() {
+        use crate::index_lifecycle::snapshot::RestoreOutcome;
+
+        let tmp = TempDir::new().unwrap();
+        committed_two_file_snapshot(tmp.path());
+        std::fs::write(tmp.path().join("src/moved.rs"), b"pub fn after() {}\n").unwrap();
+        let moved_commit = commit_source_tree(tmp.path(), "move");
+
+        let snapshot = load_snapshot(tmp.path())
+            .expect("a new commit in the same checkout keeps the snapshot");
+
+        assert!(
+            snapshot_quarantine_reasons(tmp.path()).is_empty(),
+            "a rebound snapshot is not set aside"
+        );
+        assert_eq!(
+            snapshot.source_identity.source_version.commit.as_deref(),
+            Some(moved_commit.as_str())
+        );
+        assert_eq!(
+            snapshot.source_identity.source_version.working_tree,
+            WorkingTreeState::Clean
+        );
+        let proof = snapshot_store_restore_proof_for_test(&snapshot, tmp.path(), None);
+        assert_eq!(
+            proof.outcome,
+            Ok(RestoreOutcome::SeedRejected { unproven: 1 }),
+            "the unchanged file is proven against disk and only the changed file is not"
+        );
+        assert!(proof.rebuild_required);
+    }
+
+    #[test]
+    fn a_clean_tree_turning_dirty_keeps_the_snapshot() {
+        use crate::index_lifecycle::snapshot::RestoreOutcome;
+
+        let tmp = TempDir::new().unwrap();
+        committed_two_file_snapshot(tmp.path());
+        std::fs::write(tmp.path().join("notes.txt"), b"untracked\n").unwrap();
+
+        let snapshot = load_snapshot(tmp.path()).expect("a clean-to-dirty tree keeps the snapshot");
+
+        assert!(snapshot_quarantine_reasons(tmp.path()).is_empty());
+        assert_eq!(
+            snapshot.source_identity.source_version.working_tree,
+            WorkingTreeState::Dirty
+        );
+        let proof = snapshot_store_restore_proof_for_test(&snapshot, tmp.path(), None);
+        assert_eq!(proof.outcome, Ok(RestoreOutcome::Promoted { sources: 2 }));
+        assert!(!proof.rebuild_required);
+    }
+
+    #[test]
+    fn a_replaced_repository_or_another_checkout_is_still_refused() {
+        let tmp = TempDir::new().unwrap();
+        committed_two_file_snapshot(tmp.path());
+        let other_checkout = TempDir::new().unwrap();
+        copy_tree(tmp.path(), other_checkout.path());
+
+        std::fs::remove_dir_all(tmp.path().join(".git")).unwrap();
+        init_repo_with_root_commit(tmp.path());
+
+        assert!(
+            load_snapshot(tmp.path()).is_none(),
+            "a stored tip absent from the object database is not the same lineage"
+        );
+        assert_eq!(
+            snapshot_quarantine_reasons(tmp.path()),
+            vec!["source-identity-mismatch".to_string()]
+        );
+        assert!(
+            load_snapshot(other_checkout.path()).is_none(),
+            "a snapshot from another checkout path is never loaded"
+        );
+        assert_eq!(
+            snapshot_quarantine_reasons(other_checkout.path()),
+            vec!["project-id-mismatch".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_new_commit_hands_back_restored_history_signals_as_pending() {
+        use crate::live_index::git_temporal::{GitTemporalIndex, GitTemporalState};
+
+        let tmp = TempDir::new().unwrap();
+        committed_two_file_snapshot(tmp.path());
+        let mut snapshot = load_snapshot(tmp.path()).expect("snapshot at the recorded commit");
+        snapshot.code_signals.temporal = GitTemporalIndex {
+            state: GitTemporalState::Ready,
+            ..GitTemporalIndex::pending()
+        };
+        std::fs::write(tmp.path().join("src/moved.rs"), b"pub fn after() {}\n").unwrap();
+        commit_source_tree(tmp.path(), "move");
+
+        bind_snapshot_to_current_source(&mut snapshot, tmp.path()).expect("same checkout rebinds");
+
+        assert_eq!(
+            snapshot.code_signals.temporal.state,
+            GitTemporalState::Pending,
+            "history taken at the recorded commit is not served as ready at another commit"
+        );
+    }
+
+    #[test]
+    fn a_tree_turning_dirty_keeps_ready_history_signals() {
+        use crate::live_index::git_temporal::{GitTemporalIndex, GitTemporalState};
+
+        let tmp = TempDir::new().unwrap();
+        committed_two_file_snapshot(tmp.path());
+        let mut snapshot = load_snapshot(tmp.path()).expect("snapshot at the recorded commit");
+        snapshot.code_signals.temporal = GitTemporalIndex {
+            state: GitTemporalState::Ready,
+            ..GitTemporalIndex::pending()
+        };
+        std::fs::write(tmp.path().join("notes.txt"), b"untracked\n").unwrap();
+
+        bind_snapshot_to_current_source(&mut snapshot, tmp.path()).expect("same checkout rebinds");
+
+        assert_eq!(
+            snapshot.source_identity.source_version.working_tree,
+            WorkingTreeState::Dirty
+        );
+        assert_eq!(
+            snapshot.code_signals.temporal.state,
+            GitTemporalState::Ready
+        );
+    }
+
+    #[test]
+    fn the_written_snapshot_keeps_the_version_it_was_written_with_after_a_new_commit() {
+        let tmp = TempDir::new().unwrap();
+        committed_two_file_snapshot(tmp.path());
+        let written_commit = load_snapshot(tmp.path())
+            .expect("snapshot at the recorded commit")
+            .source_identity
+            .source_version
+            .commit;
+        std::fs::write(tmp.path().join("src/moved.rs"), b"pub fn after() {}\n").unwrap();
+        commit_source_tree(tmp.path(), "move");
+
+        let written = read_written_snapshot(tmp.path(), &project_local_placement(tmp.path()))
+            .expect("the written snapshot decodes");
+
+        assert_eq!(
+            written.source_identity.source_version.commit,
+            written_commit
+        );
+        assert_ne!(
+            load_snapshot(tmp.path())
+                .expect("rebound snapshot")
+                .source_identity
+                .source_version
+                .commit,
+            written_commit,
+            "loading rebinds to the checkout, so it cannot vouch for what was written"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_verify_rereads_a_file_the_restore_hash_pass_found_changed() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        let bodies: Vec<(String, String)> = (0..20)
+            .map(|n| {
+                (
+                    format!("src/f{n:02}.rs"),
+                    format!("pub fn f{n:02}a() {{}}\n"),
+                )
+            })
+            .collect();
+        for (path, body) in &bodies {
+            std::fs::write(tmp.path().join(path), body).unwrap();
+        }
+        let index = make_live_index_with_files(
+            bodies
+                .iter()
+                .map(|(path, body)| (path.as_str(), body.as_bytes()))
+                .collect(),
+        );
+        serialize_index(&index, tmp.path()).expect("serialize");
+        let changed = tmp.path().join("src/f05.rs");
+        let modified = std::fs::metadata(&changed).unwrap().modified().unwrap();
+        std::fs::write(&changed, b"pub fn f05b() {}\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&changed)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+
+        let snapshot = load_snapshot(tmp.path()).expect("snapshot");
+        let snapshot_mtimes = snapshot
+            .files
+            .iter()
+            .map(|(path, file)| (path.clone(), file.mtime_secs))
+            .collect::<HashMap<_, _>>();
+        let shared = crate::live_index::SharedIndexHandle::shared(snapshot_to_live_index(
+            snapshot,
+            tmp.path(),
+        ));
+        background_verify(
+            shared.clone(),
+            tmp.path().to_path_buf(),
+            snapshot_mtimes,
+            verify_observer(tmp.path()),
+        )
+        .await;
+
+        assert_eq!(
+            shared.read().files.get("src/f05.rs").unwrap().content,
+            b"pub fn f05b() {}\n".to_vec(),
+            "a row the restore hash pass proved stale is re-read even when size and mtime agree"
+        );
+    }
+
     #[test]
     fn manifest_publication_snapshot_and_response_envelope_preserve_source_version() {
         let tmp = TempDir::new().unwrap();
@@ -10896,6 +11335,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         index.rebuild_reverse_index();
         index.rebuild_path_indices();
@@ -10967,6 +11407,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         index.rebuild_reverse_index();
         index.rebuild_path_indices();
@@ -11004,6 +11445,42 @@ mod tests {
             result.new_files.contains(&"new.rs".to_string()),
             "new file should be detected"
         );
+    }
+
+    #[test]
+    fn stat_check_reports_changed_and_deleted_terminal_catalog_entries() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("kept.bin"), vec![0u8; 16]).unwrap();
+        std::fs::write(tmp.path().join("grown.bin"), vec![0u8; 48]).unwrap();
+        let mut index = make_live_index_with_files(vec![]);
+        index.manifest_entries = ["gone.bin", "grown.bin", "kept.bin"]
+            .into_iter()
+            .map(|path| CatalogEntry {
+                path: CatalogPath {
+                    public_id: path.to_string(),
+                    normalized_utf8: Some(path.to_string()),
+                },
+                size: 16,
+                language: None,
+                classification: crate::domain::FileClassification::for_code_path(path),
+                disposition: FileDisposition::HardSkip {
+                    reason: HardSkipReason::PerFileCeiling,
+                },
+                content_hash: None,
+            })
+            .collect();
+
+        let result = stat_check_files_from_view(
+            &capture_verify_view(&index),
+            &HashMap::new(),
+            tmp.path(),
+            &|| false,
+        )
+        .unwrap();
+
+        assert_eq!(result.changed, vec!["grown.bin".to_string()]);
+        assert_eq!(result.deleted, vec!["gone.bin".to_string()]);
+        assert!(result.new_files.is_empty(), "{:?}", result.new_files);
     }
 
     /// Terminal catalog rows (metadata-only / hard-skip) hold no resident file
@@ -11232,6 +11709,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         index.rebuild_reverse_index();
         index.rebuild_path_indices();
@@ -11298,6 +11776,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         index.rebuild_reverse_index();
         index.rebuild_path_indices();
@@ -11468,6 +11947,146 @@ mod tests {
         );
         assert!(result.exists(), "quarantine artifact written");
         assert!(!snapshot_path.exists(), "bad snapshot removed after lock");
+    }
+
+    fn plant_quarantined_snapshot_pairs(root: &Path, count: u64) -> PathBuf {
+        let dir = paths::resolve_index_snapshot_quarantine_dir(root);
+        std::fs::create_dir_all(&dir).expect("create snapshot quarantine");
+        for offset in 0..count {
+            let stem = format!(
+                "{}-000000007-{offset:016x}-version-mismatch",
+                1_000 + offset
+            );
+            std::fs::write(dir.join(format!("{stem}.bin")), b"old snapshot").unwrap();
+            std::fs::write(dir.join(format!("{stem}.json")), b"{}").unwrap();
+        }
+        dir
+    }
+
+    fn quarantined_snapshot_stems(dir: &Path) -> Vec<String> {
+        let mut stems: Vec<String> = std::fs::read_dir(dir)
+            .expect("read snapshot quarantine")
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                matches!(
+                    path.extension().and_then(|extension| extension.to_str()),
+                    Some("bin" | "json")
+                )
+            })
+            .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
+            .collect();
+        stems.sort();
+        stems.dedup();
+        stems
+    }
+
+    #[test]
+    fn quarantining_a_snapshot_keeps_only_the_two_newest_pairs_of_each_reason() {
+        let tmp = TempDir::new().expect("create project");
+        let dir = plant_quarantined_snapshot_pairs(tmp.path(), 5);
+        std::fs::write(dir.join("notes.bin"), b"operator note").unwrap();
+        let migration = tmp
+            .path()
+            .join(".symforge")
+            .join("v11")
+            .join("quarantine")
+            .join("index-snapshots");
+        std::fs::create_dir_all(&migration).unwrap();
+        let migration_seed = migration.join("1000-000000007-0000000000000000-version-mismatch.bin");
+        std::fs::write(&migration_seed, b"seed").unwrap();
+        let active = tmp.path().join(".symforge").join(INDEX_FILENAME);
+        std::fs::write(&active, b"corrupt snapshot bytes").unwrap();
+
+        let preserved = quarantine_bad_snapshot(
+            tmp.path(),
+            &active,
+            b"corrupt snapshot bytes",
+            "deserialize-error",
+            "test detail".to_string(),
+        )
+        .expect("quarantine bad snapshot");
+
+        let newest = preserved
+            .file_stem()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            quarantined_snapshot_stems(&dir),
+            vec![
+                "1003-000000007-0000000000000003-version-mismatch".to_string(),
+                "1004-000000007-0000000000000004-version-mismatch".to_string(),
+                newest,
+                "notes".to_string(),
+            ],
+            "only the two newest quarantined pairs of each reason remain and unrelated files are untouched"
+        );
+        assert!(preserved.exists());
+        assert!(preserved.with_extension("json").exists());
+        assert!(
+            migration_seed.exists(),
+            "the migration quarantine is never pruned"
+        );
+    }
+
+    #[test]
+    fn a_successful_snapshot_write_prunes_the_quarantine_to_two_pairs() {
+        let tmp = TempDir::new().expect("create project");
+        let dir = plant_quarantined_snapshot_pairs(tmp.path(), 5);
+        let index = make_live_index_with_files(vec![("src/main.rs", b"fn main() {}\n")]);
+
+        serialize_index(&index, tmp.path()).expect("serialize");
+
+        assert_eq!(
+            quarantined_snapshot_stems(&dir),
+            vec![
+                "1003-000000007-0000000000000003-version-mismatch".to_string(),
+                "1004-000000007-0000000000000004-version-mismatch".to_string(),
+            ]
+        );
+    }
+
+    fn quarantine_snapshot_bytes(root: &Path, bytes: &[u8], reason: &str) -> PathBuf {
+        let active = root.join(".symforge").join(INDEX_FILENAME);
+        std::fs::create_dir_all(active.parent().unwrap()).unwrap();
+        std::fs::write(&active, bytes).unwrap();
+        quarantine_bad_snapshot(root, &active, bytes, reason, "test detail".to_string())
+            .expect("quarantine bad snapshot")
+    }
+
+    #[test]
+    fn three_real_quarantines_of_one_reason_leave_the_two_newest() {
+        let tmp = TempDir::new().expect("create project");
+        let oldest = quarantine_snapshot_bytes(tmp.path(), b"corrupt 0", "deserialize-error");
+        let middle = quarantine_snapshot_bytes(tmp.path(), b"corrupt 1", "deserialize-error");
+        let newest = quarantine_snapshot_bytes(tmp.path(), b"corrupt 2", "deserialize-error");
+
+        assert!(!oldest.exists() && !oldest.with_extension("json").exists());
+        assert!(middle.exists() && newest.exists());
+        assert_eq!(
+            quarantined_snapshot_stems(newest.parent().unwrap()).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_foreign_snapshot_stays_quarantined_through_later_quarantines_of_another_reason() {
+        let tmp = TempDir::new().expect("create project");
+        let foreign = quarantine_snapshot_bytes(tmp.path(), b"foreign", "project-id-mismatch");
+        for n in 0..3 {
+            quarantine_snapshot_bytes(
+                tmp.path(),
+                format!("corrupt {n}").as_bytes(),
+                "deserialize-error",
+            );
+        }
+
+        assert!(foreign.exists() && foreign.with_extension("json").exists());
+        assert_eq!(
+            quarantined_snapshot_stems(foreign.parent().unwrap()).len(),
+            3,
+            "the foreign pair and the two newest of the other reason remain"
+        );
     }
 
     #[test]

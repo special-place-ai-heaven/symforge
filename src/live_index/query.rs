@@ -4752,6 +4752,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         // Rebuild the reverse index so xref query tests work.
         index.rebuild_reverse_index();
@@ -7622,6 +7623,7 @@ impl Actor for MyActor {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         assert!(!index.is_ready());
     }
@@ -7662,6 +7664,7 @@ impl Actor for MyActor {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
 
         match index.index_state() {
