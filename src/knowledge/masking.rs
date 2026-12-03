@@ -314,7 +314,7 @@ fn value_mask(bytes: &[u8], range: Range<usize>, rule_id: &str, line: u32) -> Ma
     }
 }
 
-fn key_before(bytes: &[u8], value_start: usize) -> Option<Range<usize>> {
+pub(super) fn key_before(bytes: &[u8], value_start: usize) -> Option<Range<usize>> {
     let line_start = bytes[..value_start]
         .iter()
         .rposition(|byte| *byte == b'\n')

@@ -5,13 +5,13 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use aho_corasick::{AhoCorasick, MatchKind};
 
-use super::INDETERMINATE_RULE_ID;
 use super::mask_gate::{is_hunted_literal, value_looks_random};
 use super::mask_report::names_credential;
 use super::masking::{MaskSpan, is_quote};
 use super::secret_dismissals::{self, DismissalRecord};
+use super::{INDETERMINATE_RULE_ID, URI_CREDENTIALS_RULE_ID};
 
-pub(crate) const MIN_SHARED_VALUE_BYTES: usize = 8;
+const MIN_SHARED_VALUE_BYTES: usize = 4;
 pub(crate) const SAME_VALUE_PREFIX: &str = "same value as ";
 
 #[derive(Clone, Debug)]
@@ -35,7 +35,9 @@ impl KnownValues {
 }
 
 fn shareable(bytes: &[u8], mask: &MaskSpan) -> Option<(Range<usize>, bool)> {
-    if mask.rule_id == INDETERMINATE_RULE_ID || mask.plain_setting {
+    if mask.rule_id == INDETERMINATE_RULE_ID
+        || (mask.plain_setting && mask.rule_id != URI_CREDENTIALS_RULE_ID)
+    {
         return None;
     }
     let mut range = mask.start.min(bytes.len())..mask.end.min(bytes.len());

@@ -308,8 +308,7 @@ pub(super) fn line_breaks(bytes: &[u8]) -> u32 {
 }
 
 pub(super) fn is_hunted_literal(value: &[u8], key: Option<&str>) -> bool {
-    value.len() >= SHORT_RANDOM_MIN_LEN
-        && !value_is_visible(value)
+    !value_is_visible(value)
         && !DICTIONARY_PASSWORDS
             .iter()
             .any(|word| value.eq_ignore_ascii_case(word))

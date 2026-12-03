@@ -64,7 +64,9 @@ pub fn mask_tier(relative_path: &str, mask: &MaskSpan) -> MaskTier {
     if mask.rule_id == "secret.provider-token" {
         return MaskTier::Provider;
     }
-    if !classify_finding_path(relative_path).holds_real_values() {
+    if mask.rule_id == super::provider_tokens::WEAK_AWS_RULE_ID
+        || !classify_finding_path(relative_path).holds_real_values()
+    {
         return MaskTier::Low;
     }
     if matches!(

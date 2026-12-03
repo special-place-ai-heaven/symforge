@@ -13171,6 +13171,36 @@ mod tests {
     }
 
     #[test]
+    fn short_credential_literals_are_masked_at_whole_word_repeats() {
+        let tmp = TempDir::new().unwrap();
+        let key = ["DB_PASS", "WORD"].concat();
+        let short = ["q7", "ev"].concat();
+        let short_uri = ["04", "27"].concat();
+        write_file(tmp.path(), ".env", &format!("{key}={short}\n"));
+        write_file(
+            tmp.path(),
+            "connection.py",
+            &format!("url = \"redis://:{short_uri}@db.internal.corp/0\"\n"),
+        );
+        write_file(
+            tmp.path(),
+            "references.py",
+            &format!("{short}_name = \"{short}\"\nalias = \"{short_uri}\"\n"),
+        );
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let index = shared.read();
+        for path in [".env", "connection.py"] {
+            assert!(!index.get_file(path).unwrap().masks().is_empty());
+        }
+        let copies = index.get_file("references.py").unwrap();
+        let expected = format!("{short}_name = \"****\"\nalias = \"****\"\n");
+        assert!(
+            copies.content == expected.as_bytes(),
+            "short repeats remain visible"
+        );
+    }
+
+    #[test]
     fn a_plain_or_short_value_in_a_secret_by_name_file_is_not_hunted_elsewhere() {
         let tmp = TempDir::new().unwrap();
         write_file(

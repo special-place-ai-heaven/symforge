@@ -372,17 +372,20 @@ fn masked_artifact_input(mut input: SnapshotBuildInput) -> SnapshotBuildInput {
             masked.secrets = None;
             masked.content_hash = crate::hash::digest_hex(&masked.content);
             masked_hashes.insert(path.as_str(), masked.content_hash.clone());
+            match super::callable_values::file_facts(&masked) {
+                Some(facts) => {
+                    input.callable_values.insert(path.clone(), facts);
+                }
+                None => {
+                    input.callable_values.remove(path);
+                }
+            }
             *file = Arc::new(masked);
         }
     }
     if !masked_hashes.is_empty() {
         for entry in &mut input.manifest_entries {
-            if let Some(hash) = entry
-                .path
-                .normalized_utf8
-                .as_deref()
-                .and_then(|path| masked_hashes.get(path))
-            {
+            if let Some(hash) = masked_hashes.get(super::store::scouted_catalog_path(&entry.path)) {
                 entry.content_hash = Some(hash.clone());
             }
         }
@@ -10312,6 +10315,49 @@ mod tests {
     }
 
     #[test]
+    fn team_artifact_keeps_the_masked_catalog_and_callable_facts_consistent() {
+        let tmp = TempDir::new().unwrap();
+        let (_, payload) = masked_note_fixture(tmp.path(), "catalog");
+        let payload = format!("{payload}\ndef kept():\n    pass\n");
+        std::fs::write(tmp.path().join("app.py"), &payload).unwrap();
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let mut input = capture_snapshot_build_input(&shared.read());
+        let catalog = input
+            .manifest_entries
+            .iter_mut()
+            .find(|entry| entry.path.normalized_utf8.as_deref() == Some("app.py"))
+            .unwrap();
+        catalog.path.public_id = catalog.path.normalized_utf8.take().unwrap();
+
+        let mut stale = input.files["app.py"].as_ref().clone();
+        stale.content = b"def stale():\n    pass\n".to_vec();
+        let stale_facts = super::super::callable_values::file_facts(&stale).unwrap();
+        input.callable_values.insert("app.py".into(), stale_facts);
+
+        let masked = masked_artifact_input(input);
+        let files = masked.files.clone();
+        let snapshot = build_snapshot(masked, tmp.path());
+        let decoded = decode_snapshot(&encode_snapshot(&snapshot).unwrap()).unwrap();
+        let catalog = decoded
+            .manifest
+            .entries
+            .iter()
+            .find(|entry| entry.path.public_id == "app.py")
+            .unwrap();
+        let file = &decoded.files["app.py"];
+        assert_ne!(file.content, payload.as_bytes());
+        assert_eq!(
+            catalog.content_hash.as_deref(),
+            Some(file.content_hash.as_str())
+        );
+        let facts = decoded.callable_values.unwrap().adopt(&files).unwrap();
+        assert_eq!(
+            facts.get("app.py"),
+            super::super::callable_values::file_facts(&files["app.py"]).as_ref()
+        );
+    }
+
+    #[test]
     fn artifact_restored_masked_file_is_reread_before_any_edit() {
         let tmp = TempDir::new().unwrap();
         let (value, payload) = masked_note_fixture(tmp.path(), "seed");
@@ -10414,9 +10460,9 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_format_moved_for_masks_and_secret_policy_stays_13() {
+    fn snapshot_format_and_secret_policy_include_masking_and_provider_context() {
         assert_eq!(CURRENT_VERSION, 14);
-        assert_eq!(crate::knowledge::SECRET_POLICY_VERSION, 13);
+        assert_eq!(crate::knowledge::SECRET_POLICY_VERSION, 14);
     }
 
     #[test]

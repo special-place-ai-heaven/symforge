@@ -55,6 +55,13 @@ pub struct CodeRunArgs {
     #[arg(long)]
     pub project: Option<String>,
 
+    #[arg(
+        long,
+        conflicts_with = "project",
+        help = "Use an in-memory local index and disable output spill files"
+    )]
+    pub ephemeral: bool,
+
     /// Override maximum interpreter feed budget in milliseconds (clamped to 1..=30000)
     #[arg(long)]
     pub timeout_ms: Option<u64>,
@@ -105,6 +112,13 @@ pub struct QueryCliArgs {
     /// Open-project ID or alias when routing over a multi-project daemon session
     #[arg(long)]
     pub project: Option<String>,
+
+    #[arg(
+        long,
+        conflicts_with = "project",
+        help = "Use an in-memory local index"
+    )]
+    pub ephemeral: bool,
 }
 
 pub fn run_code_cli(args: CodeCliArgs) -> anyhow::Result<MainExit> {
@@ -185,9 +199,10 @@ fn no_daemon_requested() -> bool {
 fn run_with_resolved_backend<T>(
     root: &Path,
     project: Option<String>,
+    ephemeral: bool,
     work: impl FnOnce(&dyn CodeReadBackend, &'static str) -> T,
 ) -> anyhow::Result<T> {
-    if !no_daemon_requested() {
+    if !ephemeral && !no_daemon_requested() {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -215,7 +230,7 @@ fn run_with_resolved_backend<T>(
         }
     }
 
-    let local = LocalCodeBackend::open_read_only(root)?;
+    let local = LocalCodeBackend::open(root, ephemeral)?;
     Ok(work(&local, "local"))
 }
 
@@ -233,15 +248,17 @@ fn run_code_script(args: CodeRunArgs) -> anyhow::Result<MainExit> {
     if let Some(chars) = args.max_output_chars {
         limits.max_output_chars = chars;
     }
+    limits.allow_spill_files = !args.ephemeral;
     let req = ExecuteRequest {
         code: source,
         limits: limits.clamped(),
         spill_dir: None,
     };
 
-    let outcome = run_with_resolved_backend(&root, args.project, |backend, _lane| {
-        execute_script(&req, backend)
-    })?;
+    let outcome =
+        run_with_resolved_backend(&root, args.project, args.ephemeral, |backend, _lane| {
+            execute_script(&req, backend)
+        })?;
 
     let exit = if outcome.status == ExecuteStatus::Ok {
         MainExit::Success
@@ -383,9 +400,10 @@ pub fn run_query_cli(args: QueryCliArgs) -> anyhow::Result<MainExit> {
 
     let root = resolve_target_root(args.root.as_deref())?;
     let started = std::time::Instant::now();
-    let result = run_with_resolved_backend(&root, args.project, |backend, _lane| {
-        backend.execute_op_with_completeness(op, kwargs as Map<String, Value>)
-    })?;
+    let result =
+        run_with_resolved_backend(&root, args.project, args.ephemeral, |backend, _lane| {
+            backend.execute_op_with_completeness(op, kwargs as Map<String, Value>)
+        })?;
     let duration_ms = started.elapsed().as_millis() as u64;
 
     let (payload, exit) = match result {

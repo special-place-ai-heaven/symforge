@@ -148,6 +148,22 @@ fn dotenv_is_indexed_searchable_and_served_masked() {
 }
 
 #[test]
+fn code_mode_search_for_credential_key_returns_masked_continuation() {
+    let root = TempDir::new().unwrap();
+    let value = synthetic(67, 24);
+    let key = upper_pw();
+    write(root.path(), ".env", &format!("{key}: |\n  {value}\n"));
+
+    let output = run(root.path(), &format!("search_text(query=\"{key}\")"));
+    assert_no_window(&output.to_string(), &value);
+    let hit = rows(&output["value"])
+        .into_iter()
+        .find(|row| row["path"] == ".env" && row["line"] == 2)
+        .expect("a literal key query must include the credential continuation");
+    assert!(hit["preview"].as_str().unwrap().contains(&"*".repeat(24)));
+}
+
+#[test]
 fn mask_covers_value_past_the_rule_match() {
     let root = TempDir::new().unwrap();
     let generic = format!("{}#{}", synthetic(2, 14), synthetic(3, 9));

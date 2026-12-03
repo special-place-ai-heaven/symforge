@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use super::masking::{
-    MASK_BYTE, MaskSpan, apply_masks, compute_detected_masks, compute_restore_masks,
+    MASK_BYTE, MaskSpan, apply_masks, compute_detected_masks, compute_restore_masks, key_before,
 };
 
 const LOOSE_RUN_MIN_BYTES: usize = 4;
@@ -210,6 +210,7 @@ fn segments(masks: &[MaskSpan], lines: &[Range<usize>]) -> Vec<Segment> {
             }
         }
     }
+    out.sort_unstable_by_key(|segment| (segment.line, segment.cols.start));
     out
 }
 
@@ -315,6 +316,43 @@ fn anchored(old: &[u8], new: &[u8], cols: &Range<usize>) -> Option<Range<usize>>
 }
 
 fn paired_targets(old: &[u8], new: &[u8], on_line: &[&Segment]) -> Vec<Option<Range<usize>>> {
+    if on_line.len() > 1 {
+        if new.starts_with(old) || new.ends_with(old) {
+            let shift = if new.starts_with(old) {
+                0
+            } else {
+                new.len() - old.len()
+            };
+            return on_line
+                .iter()
+                .map(|segment| Some(segment.cols.start + shift..segment.cols.end + shift))
+                .collect();
+        }
+        let old_runs = star_runs(old, &[]);
+        let new_runs = star_runs(new, &[]);
+        let old_keys = unique_anchors(
+            old_runs
+                .iter()
+                .map(|run| (run.start, key_before(old, run.start).map(|key| &old[key]))),
+        );
+        let new_keys = unique_anchors(
+            new_runs
+                .iter()
+                .enumerate()
+                .map(|(at, run)| (at, key_before(new, run.start).map(|key| &new[key]))),
+        );
+        return on_line
+            .iter()
+            .map(|segment| {
+                let key = &old[key_before(old, segment.cols.start)?];
+                if old_keys.get(key).copied().flatten()? != segment.cols.start {
+                    return None;
+                }
+                let run = &new_runs[new_keys.get(key).copied().flatten()?];
+                (run.len() == segment.cols.len()).then(|| run.clone())
+            })
+            .collect();
+    }
     let old_runs = star_runs(old, &[]);
     let new_runs = star_runs(new, &[]);
     let same_shape = old_runs.len() == on_line.len()
@@ -336,6 +374,38 @@ fn paired_targets(old: &[u8], new: &[u8], on_line: &[&Segment]) -> Vec<Option<Ra
         .collect()
 }
 
+fn line_anchor(prefix: &[u8]) -> Option<&[u8]> {
+    let prefix = prefix.trim_ascii();
+    prefix
+        .iter()
+        .any(u8::is_ascii_alphanumeric)
+        .then_some(prefix)
+}
+
+fn value_separator(prefix: &[u8]) -> Option<u8> {
+    prefix
+        .iter()
+        .rev()
+        .copied()
+        .find(|byte| !byte.is_ascii_whitespace() && !super::masking::is_quote(*byte))
+        .filter(|byte| matches!(byte, b'=' | b':' | b'(' | b',' | b'['))
+}
+
+fn unique_anchors<'a>(
+    lines: impl Iterator<Item = (usize, Option<&'a [u8]>)>,
+) -> HashMap<&'a [u8], Option<usize>> {
+    let mut anchors = HashMap::new();
+    for (line, anchor) in lines {
+        if let Some(anchor) = anchor {
+            anchors
+                .entry(anchor)
+                .and_modify(|previous| *previous = None)
+                .or_insert(Some(line));
+        }
+    }
+    anchors
+}
+
 struct Restorer<'a> {
     current: &'a [u8],
     masks: &'a [MaskSpan],
@@ -343,7 +413,7 @@ struct Restorer<'a> {
     new_lines: Vec<Range<usize>>,
     served: Vec<u8>,
     segments: Vec<Segment>,
-    restored: Vec<bool>,
+    restored: Vec<Option<(usize, usize)>>,
     out: Vec<u8>,
     filled: HashMap<usize, Vec<Range<usize>>>,
 }
@@ -357,10 +427,11 @@ impl Restorer<'_> {
         &self.out[self.new_lines[index].clone()]
     }
 
-    fn on_line(&self, line: usize) -> Vec<usize> {
-        (0..self.segments.len())
-            .filter(|at| self.segments[*at].line == line && !self.restored[*at])
-            .collect()
+    fn on_line(&self, line: usize) -> impl Iterator<Item = usize> + '_ {
+        let start = self.segments.partition_point(|segment| segment.line < line);
+        (start..self.segments.len())
+            .take_while(move |at| self.segments[*at].line == line)
+            .filter(move |at| self.restored[*at].is_none())
     }
 
     fn fill(&mut self, segment: usize, new_line: usize, cols: Range<usize>) {
@@ -377,19 +448,20 @@ impl Restorer<'_> {
         let real_start = self.old_lines[source.line].start + source.cols.start;
         let real = &self.current[real_start..real_start + cols.len()];
         self.out[line.start + cols.start..line.start + cols.end].copy_from_slice(real);
+        self.restored[segment] = Some((new_line, cols.start));
         self.filled.entry(new_line).or_default().push(cols);
-        self.restored[segment] = true;
     }
 
     fn restore_equal(&mut self, old: usize, new: usize) {
-        for segment in self.on_line(old) {
+        let segments: Vec<_> = self.on_line(old).collect();
+        for segment in segments {
             let cols = self.segments[segment].cols.clone();
             self.fill(segment, new, cols);
         }
     }
 
     fn restore_paired(&mut self, old: usize, new: usize) {
-        let on_line = self.on_line(old);
+        let on_line: Vec<_> = self.on_line(old).collect();
         let refs: Vec<&Segment> = on_line.iter().map(|at| &self.segments[*at]).collect();
         let targets = paired_targets(self.old_line(old), self.new_line(new), &refs);
         for (segment, target) in on_line.into_iter().zip(targets) {
@@ -402,7 +474,7 @@ impl Restorer<'_> {
     fn restore_moved(&mut self, deleted: &[usize], inserted: &[usize]) {
         let mut by_text: HashMap<&[u8], (Vec<usize>, Vec<usize>)> = HashMap::new();
         for old in deleted {
-            if !self.on_line(*old).is_empty() {
+            if self.on_line(*old).next().is_some() {
                 by_text.entry(self.old_line(*old)).or_default().0.push(*old);
             }
         }
@@ -421,8 +493,76 @@ impl Restorer<'_> {
         }
     }
 
+    fn hunk_pairs(&self, deleted: &[usize], inserted: &[usize]) -> Vec<(usize, usize)> {
+        if let ([old], [new]) = (deleted, inserted) {
+            return if self.filled.contains_key(new) {
+                Vec::new()
+            } else if let Some(at) = self.on_line(*old).next()
+                && let Some(new_at) = self
+                    .new_line(*new)
+                    .iter()
+                    .position(|byte| *byte == MASK_BYTE)
+            {
+                let old_prefix = &self.old_line(*old)[..self.segments[at].cols.start];
+                let new_prefix = &self.new_line(*new)[..new_at];
+                let separator = value_separator(old_prefix);
+                if old_prefix.trim_ascii() == new_prefix.trim_ascii()
+                    || (separator.is_some() && separator == value_separator(new_prefix))
+                {
+                    vec![(*old, *new)]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+        }
+        let old_anchors = unique_anchors(deleted.iter().map(|&line| {
+            let anchor = self
+                .on_line(line)
+                .next()
+                .and_then(|at| line_anchor(&self.old_line(line)[..self.segments[at].cols.start]));
+            (line, anchor)
+        }));
+        let new_anchors = unique_anchors(inserted.iter().filter_map(|&line| {
+            let text = self.new_line(line);
+            let at = text.iter().position(|byte| *byte == MASK_BYTE)?;
+            (!self.filled.contains_key(&line)).then_some((line, line_anchor(&text[..at])))
+        }));
+        let mut pairs: Vec<_> = old_anchors
+            .into_iter()
+            .filter_map(|(anchor, old)| Some((old?, new_anchors.get(anchor).copied().flatten()?)))
+            .collect();
+        pairs.sort_unstable();
+        pairs
+    }
+
     fn real_line(&self, index: usize) -> &[u8] {
         &self.current[self.old_lines[index].clone()]
+    }
+
+    fn multiline_refusal(&self) -> Option<MaskedRunRefusal> {
+        let mut retained = vec![None; self.masks.len()];
+        for (segment, destination) in self.segments.iter().zip(&self.restored) {
+            let Some((line, column)) = *destination else {
+                continue;
+            };
+            if let Some((previous, previous_line, previous_column)) =
+                retained[segment.mask].replace((segment, line, column))
+            {
+                let old_start = self.old_lines[previous.line].start + previous.cols.start;
+                let old_end = self.old_lines[segment.line].start + segment.cols.start;
+                let new_start = self.new_lines[previous_line].start + previous_column;
+                let new_end = self.new_lines[line].start + column;
+                if self.out.get(new_start..new_end) != Some(&self.current[old_start..old_end]) {
+                    return Some(self.refusal(line, &(column..column), segment, false));
+                }
+            }
+        }
+        self.open_segments().into_iter().find_map(|segment| {
+            let (_, line, column) = retained[segment.mask]?;
+            Some(self.refusal(line, &(column..column), segment, false))
+        })
     }
 
     fn twin_refusal(
@@ -435,14 +575,14 @@ impl Restorer<'_> {
             self.segments
                 .iter()
                 .zip(&self.restored)
-                .any(|(segment, done)| segment.line == line && !done)
+                .any(|(segment, done)| segment.line == line && done.is_none())
         };
         for &(old, new) in kept {
             let Some(segment) = self
                 .segments
                 .iter()
                 .zip(&self.restored)
-                .find(|(segment, done)| segment.line == old && **done)
+                .find(|(segment, done)| segment.line == old && done.is_some())
                 .map(|(segment, _)| segment)
             else {
                 continue;
@@ -476,7 +616,7 @@ impl Restorer<'_> {
         self.segments
             .iter()
             .zip(&self.restored)
-            .filter(|(_, done)| !**done)
+            .filter(|(_, done)| done.is_none())
             .map(|(segment, _)| segment)
             .collect()
     }
@@ -555,7 +695,7 @@ pub fn restore_masked_runs(
     let mut restorer = Restorer {
         current,
         masks,
-        restored: vec![false; segments.len()],
+        restored: vec![None; segments.len()],
         old_lines,
         new_lines,
         served,
@@ -563,19 +703,15 @@ pub fn restore_masked_runs(
         out: new.to_vec(),
         filled: HashMap::new(),
     };
-    let (mut deleted, mut inserted, mut pairs) = (Vec::new(), Vec::new(), Vec::new());
     let mut equal = Vec::new();
-    let mut hunk: (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
-    let mut close = |hunk: &mut (Vec<usize>, Vec<usize>), pairs: &mut Vec<(usize, usize)>| {
-        let shared = hunk.0.len().min(hunk.1.len());
-        pairs.extend(hunk.0.iter().copied().zip(hunk.1.iter().copied()));
-        deleted.extend(hunk.0.drain(..).skip(shared));
-        inserted.extend(hunk.1.drain(..).skip(shared));
-    };
+    let mut hunks = Vec::new();
+    let mut hunk = (Vec::new(), Vec::new());
     for op in &ops {
         match *op {
             Op::Equal(old, new) => {
-                close(&mut hunk, &mut pairs);
+                if !hunk.0.is_empty() || !hunk.1.is_empty() {
+                    hunks.push(std::mem::take(&mut hunk));
+                }
                 restorer.restore_equal(old, new);
                 equal.push((old, new));
             }
@@ -583,22 +719,35 @@ pub fn restore_masked_runs(
             Op::Insert(new) => hunk.1.push(new),
         }
     }
-    close(&mut hunk, &mut pairs);
+    if !hunk.0.is_empty() || !hunk.1.is_empty() {
+        hunks.push(hunk);
+    }
+    let deleted: Vec<_> = hunks
+        .iter()
+        .flat_map(|(old, _)| old.iter().copied())
+        .collect();
+    let inserted: Vec<_> = hunks
+        .iter()
+        .flat_map(|(_, new)| new.iter().copied())
+        .collect();
+    restorer.restore_moved(&deleted, &inserted);
+    let pairs: Vec<_> = hunks
+        .iter()
+        .flat_map(|(old, new)| restorer.hunk_pairs(old, new))
+        .collect();
     for (old, new) in &pairs {
         restorer.restore_paired(*old, *new);
     }
-    restorer.restore_moved(&deleted, &inserted);
     let equal_olds: Vec<usize> = equal.iter().map(|(old, _)| *old).collect();
     let kept: Vec<(usize, usize)> = equal.iter().chain(&pairs).copied().collect();
     if let Some(refusal) = restorer.twin_refusal(&kept, &equal_olds, &deleted) {
         return Err(refusal);
     }
+    if let Some(refusal) = restorer.multiline_refusal() {
+        return Err(refusal);
+    }
     let mut literal: HashMap<usize, usize> = HashMap::new();
-    for old in pairs
-        .iter()
-        .map(|(old, _)| *old)
-        .chain(deleted.iter().copied())
-    {
+    for old in deleted {
         let covered: Vec<Range<usize>> = restorer
             .segments
             .iter()
@@ -609,17 +758,19 @@ pub fn restore_masked_runs(
             *literal.entry(run.len()).or_default() += 1;
         }
     }
-    let changed = pairs
-        .iter()
-        .map(|(old, new)| (*new, Some(*old)))
-        .chain(inserted.iter().map(|new| (*new, None)));
-    let mut changed: Vec<(usize, Option<usize>)> = changed.collect();
-    changed.sort_unstable();
-    for (new_line, paired) in changed {
+    let paired: HashMap<_, _> = pairs.into_iter().map(|(old, new)| (new, old)).collect();
+    for new_line in inserted {
         let filled = restorer.filled.get(&new_line).cloned().unwrap_or_default();
         for run in star_runs(restorer.new_line(new_line), &filled) {
-            if let Some(segment) =
-                paired.and_then(|old| restorer.anchored_leftover(new_line, &run, old))
+            if let Some(segment) = paired
+                .get(&new_line)
+                .and_then(|&old| restorer.anchored_leftover(new_line, &run, old))
+            {
+                return Err(restorer.refusal(new_line, &run, segment, false));
+            }
+            let leftover = restorer.loose_leftover(&run);
+            if let Some((segment, false)) = leftover
+                && segment.cols.len() == run.len()
             {
                 return Err(restorer.refusal(new_line, &run, segment, false));
             }
@@ -629,13 +780,117 @@ pub fn restore_masked_runs(
                 *left -= 1;
                 continue;
             }
-            if let Some((segment, copied)) = restorer.loose_leftover(&run) {
+            if let Some((segment, copied)) = leftover {
                 let mut refusal = restorer.refusal(new_line, &run, segment, copied);
                 refusal.literal_hint = !copied && segment.cols.len() != run.len();
                 return Err(refusal);
             }
         }
     }
-    let restored = restorer.restored.iter().any(|done| *done);
+    let restored = restorer.restored.iter().any(Option::is_some);
     Ok(restored.then_some(restorer.out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn masks(current: &[u8]) -> Vec<MaskSpan> {
+        line_ranges(current)
+            .into_iter()
+            .enumerate()
+            .flat_map(|(index, line)| {
+                starts_of(&current[line.clone()], b"fixture-").map(move |cols| {
+                    let start = line.start + cols;
+                    let length = current[start..line.end]
+                        .iter()
+                        .take_while(|byte| byte.is_ascii_alphabetic() || **byte == b'-')
+                        .count();
+                    MaskSpan {
+                        start,
+                        end: start + length,
+                        rule_id: "fixture".into(),
+                        line: index as u32 + 1,
+                        key_name: None,
+                        shape: String::new(),
+                        finding_id: None,
+                        plain_setting: false,
+                    }
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mask_restore_mixed_hunk_keeps_the_identifiable_value() {
+        let current = b"KEY_A=fixture-first\nKEY_B=fixture-other\n";
+        let new = b"KEY_B=************* # keep this one\n# inserted\n";
+        let restored = restore_masked_runs(current, &masks(current), new)
+            .expect("the unchanged key identifies the value")
+            .expect("one value was retained");
+        assert_eq!(
+            restored,
+            b"KEY_B=fixture-other # keep this one\n# inserted\n"
+        );
+    }
+
+    #[test]
+    fn mask_restore_mixed_hunk_rejects_ambiguous_renames() {
+        let current = b"KEY_A=fixture-first\nKEY_B=fixture-other\n";
+        let new = b"KEY_C=*************\nKEY_D=*************\n";
+        assert!(restore_masked_runs(current, &masks(current), new).is_err());
+    }
+
+    #[test]
+    fn mask_restore_single_line_refuses_an_unrelated_star_run() {
+        let current = b"KEY_A=fixture-first\n";
+        let new = b"# *************\n";
+        assert!(restore_masked_runs(current, &masks(current), new).is_err());
+    }
+
+    #[test]
+    fn mask_restore_changed_line_keeps_each_swapped_binding_with_its_value() {
+        let current = b"KEY_A=fixture-first; KEY_B=fixture-other\n";
+        let new = b"KEY_B=*************; KEY_A=*************\n";
+        let restored = restore_masked_runs(current, &masks(current), new)
+            .expect("different binding names identify both values")
+            .expect("the values were retained");
+        assert_eq!(restored, b"KEY_B=fixture-other; KEY_A=fixture-first\n");
+    }
+
+    #[test]
+    fn mask_restore_changed_line_refuses_ambiguous_repeated_bindings() {
+        let current = b"KEY_A=fixture-first; KEY_A=fixture-other\n";
+        let new = b"KEY_A=*************;  KEY_A=*************\n";
+        assert!(restore_masked_runs(current, &masks(current), new).is_err());
+    }
+
+    #[test]
+    fn mask_restore_refuses_keeping_only_part_of_a_multiline_value() {
+        let current = b"KEY_A=fixture-first\nfixture-other\n";
+        let mut spans = masks(current);
+        let continuation = spans.pop().unwrap();
+        spans[0].end = continuation.end;
+        let new = b"KEY_A=*************\n";
+        assert!(restore_masked_runs(current, &spans, new).is_err());
+    }
+
+    #[test]
+    fn mask_restore_refuses_reordering_multiline_value_continuations() {
+        let current = b"KEY_A=fixture-first\nfixture-four\nfixture-other\n";
+        let mut spans = masks(current);
+        spans[0].end = spans[2].end;
+        spans.truncate(1);
+
+        let reordered = b"KEY_A=*************\n*************\n************\n";
+        assert!(restore_masked_runs(current, &spans, reordered).is_err());
+        let moved = b"# before\nKEY_A=*************\n************\n*************\n";
+        let restored = restore_masked_runs(current, &spans, moved)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            restored,
+            b"# before\nKEY_A=fixture-first\nfixture-four\nfixture-other\n"
+        );
+    }
 }

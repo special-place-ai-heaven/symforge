@@ -88,7 +88,7 @@ pub fn decode_searchable_text(bytes: &[u8]) -> Result<DecodedText<'_>, std::str:
 /// Bumped to 12: parser-owned YAML flow values and punctuation outside complete
 /// Markdown code spans admit markers that policy 11 mistook for credential text.
 /// Bumped to 13: see docs/solutions/secret-detector-code-false-positives.md.
-pub const SECRET_POLICY_VERSION: u32 = 13;
+pub const SECRET_POLICY_VERSION: u32 = 14;
 pub const SECRET_SCAN_MAX_BYTES: usize = crate::domain::index::METADATA_ONLY_CODE_BYTES as usize;
 /// The one reserved rule id every [`DetectorFailure`] collapses onto. Public so
 /// the disclosure gate can tell an indeterminate verdict — which a reindex
@@ -274,18 +274,20 @@ pub fn scan_secret_spans(path: &str, bytes: &[u8]) -> SecretSpansScan {
                     reason: DetectorFailure::Internal,
                 };
             };
-            if rule.id == PROVIDER_TOKEN_RULE_ID
-                && !provider_tokens::is_issued_shape(secret.as_bytes())
-            {
-                continue;
-            }
-            let match_start = context_assignment_match_start(
-                rule.id,
-                bytes,
-                captures
-                    .get(0)
-                    .map_or(secret.start(), |whole| whole.start()),
-            );
+            let whole_start = captures
+                .get(0)
+                .map_or(secret.start(), |whole| whole.start());
+            let rule_id = if rule.id == PROVIDER_TOKEN_RULE_ID {
+                let Some(id) =
+                    provider_tokens::issued_rule_id(secret.as_bytes(), &bytes[..whole_start])
+                else {
+                    continue;
+                };
+                id
+            } else {
+                rule.id
+            };
+            let match_start = context_assignment_match_start(rule.id, bytes, whole_start);
             if rule.id == CONTEXT_ASSIGNMENT_RULE_ID
                 && (yaml_placeholder::placeholder_ends_at_mapping_value(
                     path,
@@ -348,10 +350,10 @@ pub fn scan_secret_spans(path: &str, bytes: &[u8]) -> SecretSpansScan {
             cursor = secret.start();
             let line_1based = u32::try_from(line.saturating_add(1)).unwrap_or(u32::MAX);
             spans.push(SecretMatchSpan {
-                rule_id: rule.id,
+                rule_id,
                 line_start: line_1based,
                 line_end: line_1based,
-                shape: describe_secret_shape(secret.as_bytes(), rule.id),
+                shape: describe_secret_shape(secret.as_bytes(), rule_id),
                 value_start: secret.start(),
                 value_end: secret.end(),
             });
@@ -2121,18 +2123,20 @@ pub fn scan_secret_bytes(path: &str, bytes: &[u8]) -> SecretScan {
                     reason: DetectorFailure::Internal,
                 };
             };
-            if rule.id == PROVIDER_TOKEN_RULE_ID
-                && !provider_tokens::is_issued_shape(secret.as_bytes())
-            {
-                continue;
-            }
-            let match_start = context_assignment_match_start(
-                rule.id,
-                bytes,
-                captures
-                    .get(0)
-                    .map_or(secret.start(), |whole| whole.start()),
-            );
+            let whole_start = captures
+                .get(0)
+                .map_or(secret.start(), |whole| whole.start());
+            let rule_id = if rule.id == PROVIDER_TOKEN_RULE_ID {
+                let Some(id) =
+                    provider_tokens::issued_rule_id(secret.as_bytes(), &bytes[..whole_start])
+                else {
+                    continue;
+                };
+                id
+            } else {
+                rule.id
+            };
+            let match_start = context_assignment_match_start(rule.id, bytes, whole_start);
             if rule.id == CONTEXT_ASSIGNMENT_RULE_ID
                 && (yaml_placeholder::placeholder_ends_at_mapping_value(
                     path,
@@ -2196,8 +2200,8 @@ pub fn scan_secret_bytes(path: &str, bytes: &[u8]) -> SecretScan {
                 continue;
             }
             finding_count = finding_count.saturating_add(1);
-            if !rule_ids.contains(&rule.id) {
-                rule_ids.push(rule.id);
+            if !rule_ids.contains(&rule_id) {
+                rule_ids.push(rule_id);
             }
             line += bytes[cursor..secret.start()]
                 .iter()
@@ -2212,10 +2216,10 @@ pub fn scan_secret_bytes(path: &str, bytes: &[u8]) -> SecretScan {
             if findings.len() < FINDING_LINE_RANGES_KEPT {
                 let line_1based = u32::try_from(line.saturating_add(1)).unwrap_or(u32::MAX);
                 findings.push(SecretFindingDescriptor {
-                    rule_id: rule.id,
+                    rule_id,
                     line_start: line_1based,
                     line_end: line_1based,
-                    shape: describe_secret_shape(secret.as_bytes(), rule.id),
+                    shape: describe_secret_shape(secret.as_bytes(), rule_id),
                 });
             }
         }

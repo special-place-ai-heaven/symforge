@@ -1554,6 +1554,7 @@ fn collect_mask_key_hits(
     for (path, file) in index.all_files() {
         if file.masks().is_empty()
             || !file_matches_text_path(path, file, options, glob_filters)
+            || file_hidden_by_search_policy(path, file, options)
             || refuse.is_some_and(|refuse| refuse(path))
         {
             continue;
@@ -2223,7 +2224,7 @@ where
             }
             let shown = shown.trim_end_matches('\r');
             // Skip matches inside Rust #[cfg(test)] modules.
-            if !matched_mask_key && !test_ranges.is_empty() {
+            if !test_ranges.is_empty() {
                 let line_num = line_idx as u32;
                 if test_ranges
                     .iter()
@@ -3150,6 +3151,55 @@ mod tests {
                     line.line.contains(&"*".repeat(value.len())) && !line.line.contains(&value)
                 })
         );
+    }
+
+    #[test]
+    fn masking_key_search_respects_file_and_inline_test_noise() {
+        use crate::knowledge::masking::{MaskSpan, apply_masks};
+        use crate::live_index::store::FileSecrets;
+
+        let key = ["DEMO", "TOKEN"].join("_");
+        let value = "fixture-only";
+        let content = format!("{key} =\n{value}\n");
+        let masked_file = |path, symbols| {
+            let (path, mut file) = make_file(path, &content, symbols);
+            let start = key.len() + 3;
+            let masks = [MaskSpan {
+                start,
+                end: start + value.len(),
+                rule_id: "fixture".into(),
+                line: 2,
+                key_name: Some(key.clone()),
+                shape: String::new(),
+                finding_id: None,
+                plain_setting: false,
+            }];
+            let masked = apply_masks(&file.content, &masks);
+            file.secrets = Some(Box::new(FileSecrets {
+                unmasked: std::mem::replace(&mut file.content, masked).into_boxed_slice(),
+                masks: Box::new(masks),
+            }));
+            (path, file)
+        };
+        let mut inline_test = make_symbol("tests", SymbolKind::Module, 0);
+        inline_test.line_range.1 = 1;
+        let index = make_index(vec![
+            masked_file("generated/example.rs", vec![]),
+            masked_file("src/inline.rs", vec![inline_test]),
+        ]);
+        let mut options = TextSearchOptions::for_current_code_search();
+        let hidden = search_text_with_options(&index, Some(&key), None, false, &options).unwrap();
+        assert_eq!(hidden.total_matches, 0);
+
+        options.noise_policy.include_generated = true;
+        options.noise_policy.include_tests = true;
+        let shown = search_text_with_options(&index, Some(&key), None, false, &options).unwrap();
+        assert_eq!(shown.files.len(), 2);
+        assert!(shown.files.iter().all(|file| {
+            file.matches
+                .iter()
+                .any(|line| line.line_number == 2 && line.matched_mask_key)
+        }));
     }
 
     #[test]

@@ -203,6 +203,10 @@ impl LocalCodeBackend {
     /// Loads a repository root in-process without spawning a daemon:
     /// restores `.symforge/index.bin` when valid, or builds in-memory read-only.
     pub fn open_read_only(root: &Path) -> anyhow::Result<Self> {
+        Self::open(root, false)
+    }
+
+    pub(crate) fn open(root: &Path, ephemeral: bool) -> anyhow::Result<Self> {
         let canonical = root.canonicalize()?;
         let binding = match crate::discovery::resolve_root_candidate(
             &canonical,
@@ -217,18 +221,23 @@ impl LocalCodeBackend {
                 );
             }
         };
-        let state_placement = crate::discovery::resolve_state_placement(&binding);
+        let state_placement = if ephemeral {
+            crate::domain::StatePlacement::MemoryOnly { failures: vec![] }
+        } else {
+            crate::discovery::resolve_state_placement(&binding)
+        };
         let project_state_dir = state_placement.directory().cloned();
         let source_authority =
             crate::index_lifecycle::activation::project_source_authority(&binding.canonical_root);
 
-        let shared: SharedIndex = if let Some(snapshot) =
-            crate::live_index::persist::load_snapshot_bound(
-                &binding.canonical_root,
-                &state_placement,
-                &source_authority,
-            )
-            .map_err(|r| anyhow::anyhow!("snapshot load refused: {r:?}"))?
+        let shared: SharedIndex = if ephemeral {
+            LiveIndex::load(&binding.canonical_root)?
+        } else if let Some(snapshot) = crate::live_index::persist::load_snapshot_bound(
+            &binding.canonical_root,
+            &state_placement,
+            &source_authority,
+        )
+        .map_err(|r| anyhow::anyhow!("snapshot load refused: {r:?}"))?
         {
             let snapshot_mtimes: std::collections::HashMap<String, u64> = snapshot
                 .files
