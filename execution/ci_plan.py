@@ -24,10 +24,7 @@ import urllib.error
 import urllib.request
 from typing import Callable, Optional
 
-SELF_HOSTED = {
-    "linux": ["self-hosted", "Linux", "X64", "fresh"],
-    "windows": ["self-hosted", "Windows", "X64", "windows-host-interim"],
-}
+SELF_HOSTED = {"linux": ["self-hosted", "Linux", "X64", "fresh"]}
 HOSTED = {"linux": "ubuntu-latest", "windows": "windows-latest"}
 HOSTED_LABEL = "ci-hosted"
 
@@ -72,37 +69,29 @@ def choose_runners(
 ) -> dict[str, tuple[object, str]]:
     """Return `{os: (runs_on, reason)}` for linux and windows."""
     setting = setting.strip().lower()
-    chosen: dict[str, tuple[object, str]] = {}
-    for os_name in ("linux", "windows"):
-        if event.startswith("pull_request") and head_repo != repository:
-            reason = "pull request from another repository: untrusted code never runs on self-hosted runners"
-        # head_ref is empty outside pull requests, so a dispatch or push on a
-        # Dependabot branch is recognized by the ref name.
-        elif actor == DEPENDABOT or head_ref.startswith("dependabot/") or ref_name.startswith("dependabot/"):
-            reason = "Dependabot change: an updated dependency's build script never runs on self-hosted runners"
-        elif HOSTED_LABEL in labels:
-            reason = f"pull request carries the {HOSTED_LABEL} label"
-        elif setting in ("hosted", f"hosted-{os_name}"):
-            reason = f"repository variable CI_RUNNERS={setting}"
-        elif os_name == "windows" and event == "schedule":
-            reason = "unattended scheduled run: the self-hosted Windows runner is the owner's workstation"
-        elif online.get(os_name) is False:
-            reason = "the runners API lists no free self-hosted runner with these labels"
-        # One Windows runner serves the whole organization. A job sent to it
-        # while it is busy waits with no time limit, so without proof that it
-        # is free the hosted image is the slot that is always available.
-        elif os_name == "windows" and not online.get(os_name):
-            reason = "the single self-hosted Windows runner is not known to be free (runner status not checked)"
-        else:
-            reason = (
-                "self-hosted runner free"
-                if online.get(os_name)
-                else "default for trusted events (runner status not checked)"
-            )
-            chosen[os_name] = (SELF_HOSTED[os_name], reason)
-            continue
-        chosen[os_name] = (HOSTED[os_name], reason)
-    return chosen
+    linux_runner: object = HOSTED["linux"]
+    linux_online = online.get("linux")
+    if event.startswith("pull_request") and head_repo != repository:
+        reason = "pull request from another repository: untrusted code never runs on self-hosted runners"
+    elif actor == DEPENDABOT or head_ref.startswith("dependabot/") or ref_name.startswith("dependabot/"):
+        reason = "Dependabot change: an updated dependency's build script never runs on self-hosted runners"
+    elif HOSTED_LABEL in labels:
+        reason = f"pull request carries the {HOSTED_LABEL} label"
+    elif setting in ("hosted", "hosted-linux"):
+        reason = f"repository variable CI_RUNNERS={setting}"
+    elif linux_online is False:
+        reason = "the runners API lists no free self-hosted runner with these labels"
+    else:
+        linux_runner = SELF_HOSTED["linux"]
+        reason = (
+            "self-hosted runner free"
+            if linux_online
+            else "default for trusted events (runner status not checked)"
+        )
+    return {
+        "linux": (linux_runner, reason),
+        "windows": (HOSTED["windows"], "Windows jobs always use GitHub-hosted runners"),
+    }
 
 
 def package_version(text: Optional[str]) -> Optional[str]:
@@ -234,16 +223,14 @@ def runner_status(env: dict[str, str]) -> tuple[dict[str, Optional[bool]], str]:
             failures.append(f"{scope}: {getattr(error, 'code', '')} {getattr(error, 'reason', error)}")
     if len(failures) == 2:
         return {}, "runner status lookup failed (" + "; ".join(failures) + "), so it was not used"
-    online: dict[str, Optional[bool]] = {}
-    for os_name, wanted in SELF_HOSTED.items():
-        need = {label.lower() for label in wanted}
-        online[os_name] = any(
-            runner.get("status") == "online"
-            and not runner.get("busy")
-            and need <= {label.get("name", "").lower() for label in runner.get("labels", [])}
-            for runner in runners
-        )
-    return online, f"runners API checked ({len(runners)} self-hosted runners visible)"
+    need = {label.lower() for label in SELF_HOSTED["linux"]}
+    linux_online = any(
+        runner.get("status") == "online"
+        and not runner.get("busy")
+        and need <= {label.get("name", "").lower() for label in runner.get("labels", [])}
+        for runner in runners
+    )
+    return {"linux": linux_online}, f"runners API checked ({len(runners)} self-hosted runners visible)"
 
 
 def pull_request_labels(env: dict[str, str]) -> list[str]:

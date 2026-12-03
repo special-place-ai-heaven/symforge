@@ -32,20 +32,6 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
-# Runners are slots. Linux jobs ask for any self-hosted runner with the
-# `fresh` (ephemeral) label, so every job is sized to fit the smallest one
-# (4 cores, 8 GiB, shared disk); the old single `rust` job is split so the
-# pieces run side by side. The `plan` job, on a GitHub-hosted runner, chooses
-# GitHub-hosted runners instead for fork pull requests, the `ci-hosted` label,
-# the repository variable CI_RUNNERS (`hosted` or `hosted-windows`), and, when
-# the optional CI_RUNNER_STATUS_TOKEN secret can read the organization's
-# runners, when no matching self-hosted runner is free. Windows has one
-# self-hosted runner for the whole organization, so it is used only when that
-# token shows it free; otherwise Windows jobs take a hosted runner rather than
-# queue behind another repository's job. It also decides
-# whether anything the heavy jobs test changed; they report "skipped" when it
-# did not, which branch protection counts as passing. `ci-result` is the one
-# stable check to require.
 jobs:
   plan:
     runs-on: ubuntu-latest
@@ -993,15 +979,6 @@ jobs:
             printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl --fail --silent --show-error --max-time 10 --request POST --header @- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
           fi
 
-  # The self-hosted Windows runner is the owner's workstation, not an isolated
-  # VM: everything this job writes (toolchain, registry, build output, temp
-  # files, test home, the checkout) stays inside the runner's work directory
-  # and the last step deletes it, even on failure or cancellation. On
-  # GitHub-hosted Windows the VM is discarded, so only the test home moves.
-  # Hosted runners are separate machines, so there the work is sharded: `lint`
-  # (fmt, clippy, embed check, parity tests) and three nextest slices, each
-  # compiling its own test build. One workstation cannot run shards in
-  # parallel, so there one `all` shard runs every step in the original order.
   windows-native:
     name: windows-native (${{ matrix.shard }})
     needs: plan
@@ -1014,36 +991,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(contains(needs.plan.outputs.windows, 'self-hosted') && '["all"]' || '["lint", "1/3", "2/3", "3/3"]') }}
+        shard: ["lint", "1/3", "2/3", "3/3"]
     defaults:
       run:
-        # PowerShell, not bash: on the workstation a bare `bash` resolves to
-        # something that is not Git Bash (WSL, found in #854), and the runner
-        # does not honour a quoted shell path (PR #883's first run). The
-        # runner checks only the last native command's exit code, so steps
-        # with several check each one.
         shell: pwsh
     steps:
-      - name: Keep every file this job writes inside the runner work directory
+      - name: Configure Windows build and test environment
         run: |
           $root = Join-Path $env:RUNNER_TEMP 'symforge-ci'
-          New-Item -ItemType Directory -Force -Path (Join-Path $root 'bin'), (Join-Path $root 'tmp') | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $root 'bin') | Out-Null
           $cpus = [Environment]::ProcessorCount
           $lines = @(
             "CI_ROOT=$root"
             "SYMFORGE_HOME=$root\symforge-test-home"
-            # The workstation's commit limit is exhausted by 16-way parallel builds.
             "CARGO_BUILD_JOBS=$([Math]::Min($cpus, 8))"
           )
-          if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
-            $lines += @(
-              "TMP=$root\tmp"
-              "TEMP=$root\tmp"
-              "CARGO_HOME=$root\cargo-home"
-              "RUSTUP_HOME=$root\rustup-home"
-              "CARGO_TARGET_DIR=$root\target"
-            )
-          }
           $lines | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1051,16 +1013,14 @@ jobs:
           persist-credentials: false
 
       # rust-toolchain.toml is the single source of truth for the toolchain
-      # version; rustup resolves it natively (channel + components). The
-      # machine's rustup binary is used read-only; on the workstation the
-      # toolchain installs into RUSTUP_HOME under the job directory.
+      # version; rustup resolves it natively (channel + components).
       - name: Install Rust toolchain (rust-toolchain.toml)
         run: |
           $rustup = (Get-Command rustup -ErrorAction SilentlyContinue).Source
           $userRustup = Join-Path $env:USERPROFILE '.cargo\bin\rustup.exe'
           if (-not $rustup -and (Test-Path -LiteralPath $userRustup)) { $rustup = $userRustup }
           if (-not $rustup) {
-            Write-Output "::error::rustup is not installed on this Windows runner. Install it, or set the repository variable CI_RUNNERS=hosted-windows."
+            Write-Output "::error::rustup is missing from the GitHub-hosted Windows image."
             exit 1
           }
           $proxies = Split-Path -Parent $rustup
@@ -1069,9 +1029,6 @@ jobs:
           rustup toolchain install
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-      # Not taiki-e/install-action here: on Windows it writes to
-      # %USERPROFILE%\.install-action and installs next to whichever toolchain
-      # proxy is on PATH, which on the workstation is the owner's own.
       - name: Install nextest (prebuilt, checksum-verified)
         env:
           NEXTEST_URL: https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${{ env.NEXTEST_VERSION }}/cargo-nextest-${{ env.NEXTEST_VERSION }}-x86_64-pc-windows-msvc.tar.gz
@@ -1092,7 +1049,7 @@ jobs:
           $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Check Rust formatting
-        if: matrix.shard == 'lint' || matrix.shard == 'all'
+        if: matrix.shard == 'lint'
         run: cargo fmt --check
 
       # stel_golden_replay needs gitignored phase0 corpora (see the test-build job).
@@ -1101,86 +1058,27 @@ jobs:
         run: ./execution/clone_phase0_corpora.ps1
 
       - name: Run clippy
-        if: matrix.shard == 'lint' || matrix.shard == 'all'
+        if: matrix.shard == 'lint'
         run: cargo clippy --all-targets -- -D warnings
 
       # The build Fathom compiles as a path dependency. It failed with four
       # errors on every toolchain before the stable GetFileInformationByHandle
       # physical-root anchor; this step keeps it permanently green.
       - name: Check the embed engine build
-        if: matrix.shard == 'lint' || matrix.shard == 'all'
+        if: matrix.shard == 'lint'
         run: cargo check --no-default-features --features embed
 
-      # nextest's `slice:1/1` is the whole suite.
       - name: Run Rust tests (process-per-test)
         if: matrix.shard != 'lint'
         env:
-          SLICE: ${{ matrix.shard == 'all' && '1/1' || matrix.shard }}
+          SLICE: ${{ matrix.shard }}
         run: cargo nextest run --no-fail-fast --partition "slice:$env:SLICE"
 
       - name: Run server and embed parity tests
-        if: matrix.shard == 'lint' || matrix.shard == 'all'
+        if: matrix.shard == 'lint'
         # --no-tests=fail makes a stale or misconfigured test filter fail CI.
         run: cargo nextest run --features embed,__test-internals --lib --no-tests=fail -E 'test(server_and_embed_)'
 
-      - name: Delete everything this job wrote (self-hosted)
-        if: ${{ always() && runner.environment == 'self-hosted' }}
-        working-directory: ${{ runner.temp }}
-        # From the runner's own contexts, not from variables earlier steps (or a
-        # build script writing GITHUB_ENV) could have rewritten.
-        env:
-          CLEAN_TEMP: ${{ runner.temp }}
-          CLEAN_WORKSPACE: ${{ github.workspace }}
-        run: |
-          foreach ($base in @($env:CLEAN_TEMP, $env:CLEAN_WORKSPACE)) {
-            if (-not $base -or -not [System.IO.Path]::IsPathRooted($base) -or
-                ([System.IO.Path]::GetPathRoot($base).TrimEnd('\') -eq $base.TrimEnd('\'))) {
-              Write-Output "::error::refusing to delete under '$base': empty, relative or a drive root"
-              exit 1
-            }
-          }
-          $ciRoot = Join-Path $env:CLEAN_TEMP 'symforge-ci'
-          $workspace = $env:CLEAN_WORKSPACE.TrimEnd('\')
-          $roots = @($ciRoot, $workspace)
-          # Test daemons still running from these trees would hold their files open.
-          Get-Process | Where-Object {
-            $path = $_.Path
-            $path -and ($roots | Where-Object { $path.StartsWith($_ + '\', [StringComparison]::OrdinalIgnoreCase) })
-          } | ForEach-Object {
-            Write-Output "stopping $($_.Name) ($($_.Id))"
-            Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
-          }
-          # A root that is itself a junction or symlink is never followed: only
-          # the link is removed, so the directory it points at keeps its files.
-          function Test-Link([string]$path) {
-            $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-            [bool]($item -and ($item.LinkType -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)))
-          }
-          foreach ($root in $roots) {
-            if (Test-Link $root) {
-              Write-Output "::warning::$root is a link; removing the link only"
-              [System.IO.Directory]::Delete($root, $false)
-            }
-          }
-          # The runner starts the post-job steps inside the checkout directory.
-          if (-not (Test-Path -LiteralPath $workspace)) { New-Item -ItemType Directory -Path $workspace | Out-Null }
-          # The job directory goes entirely; the checkout directory itself stays,
-          # emptied.
-          for ($i = 0; $i -lt 5; $i++) {
-            Remove-Item -LiteralPath $ciRoot -Recurse -Force -ErrorAction SilentlyContinue
-            Get-ChildItem -LiteralPath $workspace -Force -ErrorAction SilentlyContinue |
-              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-            $left = @()
-            if (Test-Path -LiteralPath $ciRoot) { $left += $ciRoot }
-            if (Get-ChildItem -LiteralPath $workspace -Force -ErrorAction SilentlyContinue) { $left += "contents of $workspace" }
-            if (-not $left) { break }
-            Start-Sleep -Seconds 3
-          }
-          if ($left) {
-            Write-Output "::error::could not delete: $($left -join ', ')"
-            exit 1
-          }
-          Write-Output "deleted $ciRoot and the contents of $workspace"
       - name: Cancel run after failure
         if: ${{ failure() }}
         env:
