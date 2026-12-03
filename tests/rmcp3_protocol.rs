@@ -1383,7 +1383,19 @@ async fn sep2640_skills_over_http() {
     assert_eq!(skills["resultType"], "complete");
     assert_eq!(skills["cacheScope"], "public");
     let skill_items = skills["skills"].as_array().expect("skills array");
-    assert_eq!(skill_items.len(), 3);
+    let names: Vec<_> = skill_items
+        .iter()
+        .map(|skill| skill["frontmatter"]["name"].as_str().expect("skill name"))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "code-mode",
+            "safe-refactor",
+            "security-review",
+            "triage-debug"
+        ]
+    );
 
     let code_mode_uri = "skill://code-mode/SKILL.md";
     let got = client
