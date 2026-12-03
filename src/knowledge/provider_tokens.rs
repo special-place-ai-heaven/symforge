@@ -1,5 +1,6 @@
 const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const CHECKSUM_LEN: usize = 6;
+pub(super) const WEAK_AWS_RULE_ID: &str = "secret.aws-access-key-id";
 const GITHUB_CLASSIC_PREFIXES: [&[u8]; 5] = [b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_"];
 const STRUCTURE_PREFIXES: [&[u8]; 9] = [
     b"github_pat_",
@@ -67,6 +68,10 @@ fn checksum_matches(body: &[u8]) -> bool {
     }
 }
 
+fn aws_key_id(token: &[u8]) -> bool {
+    token.starts_with(b"AKIA") || token.starts_with(b"ASIA")
+}
+
 pub(super) fn is_issued_shape(token: &[u8]) -> bool {
     if let Some(prefix) = GITHUB_CLASSIC_PREFIXES
         .iter()
@@ -77,11 +82,80 @@ pub(super) fn is_issued_shape(token: &[u8]) -> bool {
     if let Some(body) = token.strip_prefix(b"npm_") {
         return checksum_matches(body);
     }
-    if token.starts_with(b"AKIA") || token.starts_with(b"ASIA") {
+    if aws_key_id(token) {
         return !super::contains_ascii_case_insensitive(token, b"EXAMPLE");
     }
     STRUCTURE_PREFIXES
         .iter()
         .find(|prefix| token.starts_with(prefix))
         .is_none_or(|prefix| !super::mask_gate::is_patterned(&token[prefix.len()..]))
+}
+
+pub(super) fn issued_rule_id(token: &[u8], context: &[u8]) -> Option<&'static str> {
+    if !is_issued_shape(token) {
+        return None;
+    }
+    if aws_key_id(token) && !names_aws_access_key(context) {
+        return Some(WEAK_AWS_RULE_ID);
+    }
+    Some(super::PROVIDER_TOKEN_RULE_ID)
+}
+
+fn names_aws_access_key(context: &[u8]) -> bool {
+    let context = context.trim_ascii_end();
+    let context = context
+        .strip_suffix(b"\"")
+        .or_else(|| context.strip_suffix(b"'"))
+        .unwrap_or(context);
+    let key = context
+        .rsplit(|byte| !byte.is_ascii_alphanumeric() && !matches!(*byte, b'-' | b'_'))
+        .next()
+        .unwrap_or_default();
+    [
+        "AWS_ACCESS_KEY_ID",
+        "AWS-ACCESS-KEY-ID",
+        "AWSAccessKeyId",
+        "ACCESS_KEY_ID",
+        "ACCESS-KEY-ID",
+        "AccessKeyId",
+    ]
+    .iter()
+    .any(|expected| key.eq_ignore_ascii_case(expected.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masking_provider_checksum_matches_an_independent_vector() {
+        let body = b"000000000000000000000000000000";
+        assert_eq!(crc32(body), 2_011_552_642);
+        assert_eq!(base62_checksum(body), *b"2C8GjS");
+        for prefix in [b"ghp_", b"npm_"] {
+            let token = [prefix.as_slice(), body, b"2C8GjS"].concat();
+            assert!(is_issued_shape(&token));
+        }
+    }
+
+    #[test]
+    fn masking_provider_aws_key_ids_without_key_context_stay_masked_at_low_tier() {
+        use super::super::masking::{MaskTier, compute_masks, mask_strict, mask_tier};
+
+        for prefix in ["AKIA", "ASIA"] {
+            let id = format!("{prefix}{}", "Z".repeat(16));
+            for (name, expected) in [
+                ("request_id", MaskTier::Low),
+                ("OTHER_AWS_ACCESS_KEY_ID", MaskTier::Low),
+                ("aws_access_key_id", MaskTier::Provider),
+                ("\"AccessKeyId\"", MaskTier::Provider),
+            ] {
+                let text = format!("{name}: \"{id}\"");
+                let masks = compute_masks(None, "src/settings.yaml", text.as_bytes());
+                assert_eq!(masks.len(), 1);
+                assert_eq!(mask_tier("src/settings.yaml", &masks[0]), expected);
+                assert!(!mask_strict(&text).unwrap().contains(&id));
+            }
+        }
+    }
 }

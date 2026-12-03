@@ -806,6 +806,7 @@ fn scan_file_lines(file: &IndexedFile, matcher: &OverlayTextMatcher) -> OverlayF
         if matches.len() < DEFAULT_MAX_PER_FILE {
             matches.push(super::search::TextLineMatch {
                 line_number: line_idx + 1,
+                matched_mask_key: false,
                 line: truncate_display_line(line),
                 enclosing_symbol: None,
             });

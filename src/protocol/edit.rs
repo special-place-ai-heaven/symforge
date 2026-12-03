@@ -244,10 +244,16 @@ pub(crate) fn rebase_edit_base_for_reroute(
         });
     }
     let language = file.language;
-    let rebased =
-        IndexedFile::from_admitted_bytes(None, &file.relative_path, target_bytes, |bytes| {
-            crate::parsing::process_file(&file.relative_path, bytes, language)
-        });
+    let root = crate::live_index::single_file::project_root_from_paths(
+        &resolved.indexed_path,
+        &file.relative_path,
+    );
+    let rebased = IndexedFile::from_admitted_bytes(
+        root.as_deref(),
+        &file.relative_path,
+        target_bytes,
+        |bytes| crate::parsing::process_file(&file.relative_path, bytes, language),
+    );
     Ok(EditBase {
         file: std::sync::Arc::new(rebased),
         rebased: true,
@@ -5703,5 +5709,40 @@ mod masked_batch_tests {
         let error = guard_batch_reroute_divergence(&resolved, masked.as_bytes(), "app.py")
             .expect_err("a real divergence is still refused");
         assert!(error.contains("diverged"), "{error}");
+    }
+
+    #[test]
+    fn rerouted_edit_base_masks_a_value_known_from_the_indexed_root() {
+        let indexed_root = tempfile::tempdir().expect("indexed root");
+        let worktree_root = tempfile::tempdir().expect("worktree root");
+        let value = ["Qz7Xk", "R2vTm", "9WbN4", "rbse", "pLs8H", "dJ3cY"].concat();
+        let key = ["API", "_KEY"].concat();
+        std::fs::write(
+            indexed_root.path().join("app.py"),
+            format!("{key} = \"{value}\"\n"),
+        )
+        .expect("write indexed source");
+        std::fs::write(indexed_root.path().join("other.py"), "x = 1\n").expect("write other");
+        let shared = crate::live_index::LiveIndex::load(indexed_root.path()).expect("load");
+        let file = std::sync::Arc::new(shared.read().get_file("other.py").unwrap().clone());
+        let target = worktree_root.path().join("other.py");
+        let other = format!("EXPECTED = \"{value}\"\n");
+        std::fs::write(&target, &other).expect("write worktree copy");
+        let resolved = crate::worktree::ResolvedTarget {
+            target_path: target,
+            indexed_path: indexed_root.path().join("other.py"),
+            rerouted: true,
+        };
+        let base = rebase_edit_base_for_reroute(file, &resolved).expect("rebase");
+        assert!(base.rebased);
+        assert!(
+            !base
+                .file
+                .content
+                .windows(value.len())
+                .any(|window| window == value.as_bytes()),
+            "the rebased worktree copy serves a value masked in the indexed root"
+        );
+        assert_eq!(base.file.real_bytes(), other.as_bytes());
     }
 }

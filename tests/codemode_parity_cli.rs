@@ -173,6 +173,68 @@ bodies = get_symbol(targets=callers)
 }
 
 #[test]
+fn ephemeral_code_cli_leaves_project_state_and_spill_directory_untouched() {
+    let repo = build_fixture_repo();
+    let isolated_home = TempDir::new().unwrap();
+    let spill_dir = TempDir::new().unwrap();
+    let state_dir = repo.path().join(".symforge");
+    let snapshot = state_dir.join("index.bin");
+    std::fs::create_dir(&state_dir).unwrap();
+    std::fs::write(&snapshot, [12]).unwrap();
+
+    let query = hidden_command(symforge_bin())
+        .args([
+            "q",
+            "search_symbols",
+            "-a",
+            "query=compute_rank",
+            "--ephemeral",
+        ])
+        .arg("--root")
+        .arg(repo.path())
+        .env("SYMFORGE_HOME", isolated_home.path())
+        .output()
+        .unwrap();
+    assert!(
+        query.status.success(),
+        "{}",
+        String::from_utf8_lossy(&query.stderr)
+    );
+    let response: Value = serde_json::from_slice(&query.stdout).unwrap();
+    assert_eq!(response["value"][0]["name"], "compute_rank");
+
+    let script = hidden_command(symforge_bin())
+        .args([
+            "code",
+            "run",
+            "-c",
+            "'x' * 2048",
+            "--max-output-chars",
+            "256",
+            "--ephemeral",
+        ])
+        .arg("--root")
+        .arg(repo.path())
+        .env("SYMFORGE_HOME", isolated_home.path())
+        .env("TMPDIR", spill_dir.path())
+        .env("TMP", spill_dir.path())
+        .env("TEMP", spill_dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        script.status.success(),
+        "{}",
+        String::from_utf8_lossy(&script.stderr)
+    );
+    let response: Value = serde_json::from_slice(&script.stdout).unwrap();
+    assert_eq!(response["truncated"], true);
+    assert!(response["spill_path"].is_null());
+    assert_eq!(std::fs::read(snapshot).unwrap(), [12]);
+    assert_eq!(std::fs::read_dir(state_dir).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(spill_dir.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn warm_daemon_and_local_backend_return_identical_json_and_mask_secrets() {
     let repo = build_fixture_repo();
     let daemon_home = TempDir::new().expect("daemon home");

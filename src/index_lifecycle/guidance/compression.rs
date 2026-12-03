@@ -778,17 +778,20 @@ mod tests {
                 matches: (0..50)
                     .map(|i| TextLineMatch {
                         line_number: i + 1,
+                        matched_mask_key: false,
                         line: format!("info line {i}"),
                         enclosing_symbol: None,
                     })
                     .chain([
                         TextLineMatch {
                             line_number: 51,
+                            matched_mask_key: false,
                             line: "ERROR: disk full".to_string(),
                             enclosing_symbol: None,
                         },
                         TextLineMatch {
                             line_number: 52,
+                            matched_mask_key: false,
                             line: "ERROR: retry failed".to_string(),
                             enclosing_symbol: None,
                         },

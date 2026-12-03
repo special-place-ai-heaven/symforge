@@ -101,10 +101,7 @@ pub fn classify_finding_path(relative_path: &str) -> PathClass {
         PathClass::Fixture
     } else if super::is_test_path(&normalized)
         || under(&["spec", "bench", "benches", "benchmark", "benchmarks"])
-        || stem.starts_with("test_")
-        || ["_test", "_tests", "_spec"]
-            .iter()
-            .any(|suffix| stem.ends_with(suffix))
+        || runner_discovers_test(stem, extension)
     {
         PathClass::Test
     } else if under(&["example", "examples", "sample", "samples", "demo", "demos"])
@@ -138,8 +135,21 @@ pub fn classify_finding_path(relative_path: &str) -> PathClass {
     }
 }
 
+fn runner_discovers_test(stem: &str, extension: &str) -> bool {
+    let suffix = |suffixes: &[&str]| suffixes.iter().any(|suffix| stem.ends_with(suffix));
+    match extension {
+        "py" => stem.starts_with("test_") || suffix(&["_test"]),
+        "go" | "exs" | "dart" => suffix(&["_test"]),
+        "rs" => suffix(&["_test", "_tests"]),
+        "rb" => suffix(&["_test", "_spec"]),
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" => suffix(&["_test", "_spec"]),
+        _ => false,
+    }
+}
+
 pub(super) fn kept_values(
     class: PathClass,
+    dotenv_template: bool,
     rule_id: &str,
     bytes: &[u8],
     value: Range<usize>,
@@ -147,6 +157,15 @@ pub(super) fn kept_values(
 ) -> Vec<Range<usize>> {
     let value = shell_default(bytes, &value).unwrap_or(value);
     match rule_id {
+        URI_CREDENTIALS_RULE_ID if !uri_credentials_are_real(bytes, value.clone()) => Vec::new(),
+        CONTEXT_ASSIGNMENT_RULE_ID
+            if dotenv_template
+                && super::mask_report::names_credential(key)
+                && !is_plain_setting(&bytes[value.clone()])
+                && is_hunted_literal(trim_quotes(&bytes[value.clone()]), key) =>
+        {
+            vec![value]
+        }
         _ if !class.holds_real_values() && is_generic_rule(rule_id) => Vec::new(),
         CONTEXT_ASSIGNMENT_RULE_ID | AUTHORIZATION_RULE_ID
             if value_looks_random(&bytes[value.clone()], key, is_string_literal(bytes, &value)) =>
@@ -157,7 +176,6 @@ pub(super) fn kept_values(
             .into_iter()
             .filter(|later| value_looks_random(&bytes[later.clone()], key, true))
             .collect(),
-        URI_CREDENTIALS_RULE_ID if !uri_credentials_are_real(bytes, value.clone()) => Vec::new(),
         _ => vec![value],
     }
 }
@@ -204,10 +222,7 @@ fn shell_default(bytes: &[u8], value: &Range<usize>) -> Option<Range<usize>> {
 }
 
 fn is_generic_rule(rule_id: &str) -> bool {
-    matches!(
-        rule_id,
-        CONTEXT_ASSIGNMENT_RULE_ID | AUTHORIZATION_RULE_ID | URI_CREDENTIALS_RULE_ID
-    )
+    matches!(rule_id, CONTEXT_ASSIGNMENT_RULE_ID | AUTHORIZATION_RULE_ID)
 }
 
 fn trailing_values(bytes: &[u8], value: Range<usize>) -> Vec<Range<usize>> {
@@ -299,6 +314,17 @@ pub(super) fn is_plain_setting(value: &[u8]) -> bool {
 
 pub(super) fn line_breaks(bytes: &[u8]) -> u32 {
     u32::try_from(bytes.iter().filter(|byte| **byte == b'\n').count()).unwrap_or(u32::MAX)
+}
+
+pub(super) fn is_hunted_literal(value: &[u8], key: Option<&str>) -> bool {
+    !value_is_visible(value)
+        && !DICTIONARY_PASSWORDS
+            .iter()
+            .any(|word| value.eq_ignore_ascii_case(word))
+        && !has_sequence(value)
+        && !names_itself(value)
+        && !is_code_reference(value)
+        && !key.is_some_and(|key| key.as_bytes().eq_ignore_ascii_case(value))
 }
 
 pub(super) fn value_looks_random(value: &[u8], key: Option<&str>, string_literal: bool) -> bool {

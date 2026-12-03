@@ -2012,7 +2012,7 @@ impl SymForgeServer {
             self.dispatch_tool_result_for_tests_inner(tool_name, params),
         )
         .await?;
-        mask_strict_secret_text(&mut result);
+        mask_strict_tool_result(&mut result);
         Ok(result)
     }
 
@@ -2364,6 +2364,7 @@ impl ServerHandler for SymForgeServer {
                     result_status::attach_project_evidence_meta(&mut refusal.meta);
                 })
                 .await;
+                mask_strict_tool_result(&mut refusal);
                 return Ok(rmcp::model::CallToolResponse::Complete(refusal));
             }
             let server = self.clone();
@@ -2381,6 +2382,7 @@ impl ServerHandler for SymForgeServer {
                             .await
                             .map_err(rmcp::task_manager::TaskExit::Error)?;
                         attach_structured_output("index_folder", version.as_ref(), &mut response);
+                        mask_strict_secret_values(&mut response);
                         match response {
                             rmcp::model::CallToolResponse::Complete(result) => Ok(result),
                             _ => Err(rmcp::task_manager::TaskExit::Error(
@@ -2406,8 +2408,8 @@ impl ServerHandler for SymForgeServer {
             Some(projects) => projects.route_tool_call(self, request, context).await?,
             None => self.dispatch_gated_tool_call(request, context).await?,
         };
-        mask_strict_secret_values(&mut response);
         attach_structured_output(tool.as_ref(), version.as_ref(), &mut response);
+        mask_strict_secret_values(&mut response);
         Ok(response)
     }
 
@@ -2510,16 +2512,133 @@ impl ServerHandler for SymForgeServer {
 
 fn mask_strict_secret_values(response: &mut rmcp::model::CallToolResponse) {
     if let rmcp::model::CallToolResponse::Complete(result) = response {
-        mask_strict_secret_text(result);
+        mask_strict_tool_result(result);
     }
 }
 
-fn mask_strict_secret_text(result: &mut rmcp::model::CallToolResult) {
+fn mask_strict_tool_result(result: &mut rmcp::model::CallToolResult) {
+    use rmcp::model::{ContentBlock, MetaObject, ResourceContents};
+
+    fn mask_string(text: &mut String) {
+        if let Some(masked) = crate::knowledge::masking::mask_strict(text) {
+            *text = masked;
+        }
+    }
+
+    fn masked_json_string(text: &str) -> Option<String> {
+        crate::knowledge::masking::mask_strict(&format!("={text}")).map(|masked| masked[1..].into())
+    }
+
+    fn mask_json(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(text) => {
+                if let Some(masked) = masked_json_string(text) {
+                    *text = masked;
+                }
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(mask_json),
+            serde_json::Value::Object(fields) => mask_fields(fields),
+            _ => {}
+        }
+    }
+
+    fn mask_fields(fields: &mut serde_json::Map<String, serde_json::Value>) {
+        let mut renamed = Vec::new();
+        fields.retain(|key, value| {
+            mask_json(value);
+            if let Some(masked) = masked_json_string(key) {
+                renamed.push((key.clone(), masked, std::mem::take(value)));
+                false
+            } else {
+                true
+            }
+        });
+        renamed.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        for (_, masked, value) in renamed {
+            let mut key = masked.clone();
+            let mut index = 2;
+            while fields.contains_key(&key) {
+                key = format!("{masked}#{index}");
+                index += 1;
+            }
+            fields.insert(key, value);
+        }
+    }
+
+    fn mask_meta(meta: &mut Option<MetaObject>) {
+        if let Some(meta) = meta {
+            mask_fields(&mut meta.0);
+        }
+    }
+
+    if let Some(value) = &mut result.structured_content {
+        mask_json(value);
+    }
+    mask_meta(&mut result.meta);
+
     for block in &mut result.content {
-        if let rmcp::model::ContentBlock::Text(text) = block
-            && let Some(masked) = crate::knowledge::masking::mask_strict(&text.text)
+        let (meta, annotations) = match block {
+            ContentBlock::Text(block) => {
+                mask_string(&mut block.text);
+                (&mut block.meta, &mut block.annotations)
+            }
+            ContentBlock::Image(block) => {
+                mask_string(&mut block.mime_type);
+                (&mut block.meta, &mut block.annotations)
+            }
+            ContentBlock::Audio(block) => {
+                mask_string(&mut block.mime_type);
+                (&mut block.meta, &mut block.annotations)
+            }
+            ContentBlock::Resource(block) => {
+                match &mut block.resource {
+                    ResourceContents::TextResourceContents {
+                        uri,
+                        mime_type,
+                        text,
+                        meta,
+                        ..
+                    } => {
+                        mask_string(text);
+                        mask_string(uri);
+                        mime_type.iter_mut().for_each(mask_string);
+                        mask_meta(meta);
+                    }
+                    ResourceContents::BlobResourceContents {
+                        uri,
+                        mime_type,
+                        meta,
+                        ..
+                    } => {
+                        mask_string(uri);
+                        mime_type.iter_mut().for_each(mask_string);
+                        mask_meta(meta);
+                    }
+                    _ => {}
+                }
+                (&mut block.meta, &mut block.annotations)
+            }
+            ContentBlock::ResourceLink(link) => {
+                mask_string(&mut link.uri);
+                mask_string(&mut link.name);
+                link.title.iter_mut().for_each(mask_string);
+                link.description.iter_mut().for_each(mask_string);
+                link.mime_type.iter_mut().for_each(mask_string);
+                for icon in link.icons.iter_mut().flatten() {
+                    mask_string(&mut icon.src);
+                    icon.mime_type.iter_mut().for_each(mask_string);
+                    icon.sizes.iter_mut().flatten().for_each(mask_string);
+                }
+                (&mut link.meta, &mut link.annotations)
+            }
+            _ => continue,
+        };
+        mask_meta(meta);
+        if let Some(last_modified) = annotations
+            .as_mut()
+            .and_then(|annotations| annotations.last_modified.as_mut())
         {
-            text.text = masked;
+            mask_string(last_modified);
         }
     }
 }
@@ -2798,6 +2917,82 @@ mod tests {
         match result.content.as_slice() {
             [rmcp::model::ContentBlock::Text(text)] => &text.text,
             other => panic!("expected exactly one text block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn masking_strict_backstop_covers_tool_resource_and_json_strings() {
+        use rmcp::model::{CallToolResult, ContentBlock, MetaObject, Resource};
+        use serde_json::json;
+
+        let token = ["gh", "p_", &"0".repeat(30), "2C8GjS"].concat();
+        let second = ["gh", "o_", &"0".repeat(30), "2C8GjS"].concat();
+        let aws = ["AK", "IA", &"Z".repeat(16)].concat();
+        let stars = "*".repeat(token.len());
+        let media = ContentBlock::image("YWJjZA==", "image/png");
+        let mut result = CallToolResult::success(vec![
+            ContentBlock::embedded_text("symforge://fixture", format!("result {token}")),
+            ContentBlock::resource_link(
+                Resource::new("symforge://fixture", "example")
+                    .with_description(format!("example {token}")),
+            ),
+            media.clone(),
+        ]);
+        result.structured_content = Some(json!({
+            "rows": [{
+                "value": token.clone(),
+                "AWS_ACCESS_KEY_ID": aws.clone(),
+                "count": 1,
+                (token.clone()): 3,
+                (second): 2,
+                (stars.clone()): 1,
+                (aws.clone()): 4
+            }]
+        }));
+        result.meta = Some(MetaObject(
+            serde_json::from_value(json!({"custom": [token.clone(), true]})).unwrap(),
+        ));
+
+        mask_strict_tool_result(&mut result);
+
+        assert_eq!(
+            result.content[0],
+            ContentBlock::embedded_text("symforge://fixture", format!("result {stars}"))
+        );
+        assert_eq!(
+            result.content[1]
+                .as_resource_link()
+                .unwrap()
+                .description
+                .as_deref(),
+            Some(format!("example {stars}").as_str())
+        );
+        assert_eq!(result.content[2], media);
+        assert_eq!(
+            result.structured_content,
+            Some(json!({
+                "rows": [{
+                    "value": stars,
+                    "AWS_ACCESS_KEY_ID": "*".repeat(20),
+                    "count": 1,
+                    (stars.clone()): 1,
+                    (format!("{stars}#2")): 2,
+                    (format!("{stars}#3")): 3,
+                    ("*".repeat(20)): 4
+                }]
+            }))
+        );
+        assert_eq!(
+            result.meta.as_ref().unwrap().0["custom"],
+            json!([stars, true])
+        );
+        for (raw, expected) in [
+            (json!(aws), json!("*".repeat(20))),
+            (json!([aws, true]), json!(["*".repeat(20), true])),
+        ] {
+            result.structured_content = Some(raw);
+            mask_strict_tool_result(&mut result);
+            assert_eq!(result.structured_content, Some(expected));
         }
     }
 

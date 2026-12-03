@@ -20,6 +20,7 @@
 //! composing the `worktrees`/`local_refs`/`all` source scopes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 use std::sync::Arc;
 
 use git2::{ObjectType, Repository};
@@ -389,7 +390,7 @@ pub fn build_ref_source_index(
 ) -> Result<LiveIndex, String> {
     let blobs = materialize_ingest_blobs(repository, catalog)?;
     Ok(LiveIndex::from_source_files(
-        route_catalog_files(catalog, &blobs).files,
+        route_catalog_files(repository.workdir(), catalog, &blobs).files,
     ))
 }
 
@@ -411,7 +412,11 @@ struct RefRouteOutcome {
 /// parse, re-mapped to each path; the same object under a different
 /// classification re-derives its own parse (L-R14). Path-dependent admission
 /// (secret/LFS/encoding) still runs per path via the shared adapters.
-fn route_catalog_files(catalog: &LocalRefCatalog, blobs: &RefBlobBytes) -> RefRouteOutcome {
+fn route_catalog_files(
+    root: Option<&Path>,
+    catalog: &LocalRefCatalog,
+    blobs: &RefBlobBytes,
+) -> RefRouteOutcome {
     let mut files: HashMap<String, Arc<IndexedFile>> = HashMap::new();
     // Key: object id + classification + language + the two path-selected grammar
     // flavors (`.tsx` vs `.ts`; the `.h` C/C++ disambiguation branch). Same bytes
@@ -441,10 +446,10 @@ fn route_catalog_files(catalog: &LocalRefCatalog, blobs: &RefBlobBytes) -> RefRo
         // disambiguation — so two same-language paths can need different parses.
         // ponytail: mirrors exactly the two path-grammar branches in
         // `process_file_with_classification`; add a key field if a third appears.
-        if !crate::knowledge::masking::compute_masks(None, &entry.relative_path, bytes).is_empty() {
+        if !crate::knowledge::masking::compute_masks(root, &entry.relative_path, bytes).is_empty() {
             parses_performed += 1;
             let file = IndexedFile::from_admitted_bytes(
-                None,
+                root,
                 &entry.relative_path,
                 bytes.to_vec(),
                 |bytes| {
@@ -490,9 +495,37 @@ fn route_catalog_files(catalog: &LocalRefCatalog, blobs: &RefBlobBytes) -> RefRo
             Arc::new(IndexedFile::from_parse_result(result, bytes.to_vec())),
         );
     }
+    mask_repeated_values(root, &mut files);
     RefRouteOutcome {
         files,
         parses_performed,
+    }
+}
+
+fn mask_repeated_values(root: Option<&Path>, files: &mut HashMap<String, Arc<IndexedFile>>) {
+    let base = root.and_then(crate::knowledge::mask_values::known_values);
+    let Some(known) = crate::knowledge::mask_values::collect_known_values(
+        base.as_deref(),
+        files
+            .iter()
+            .filter(|(_, file)| !file.masks().is_empty())
+            .map(|(path, file)| (path.as_str(), file.real_bytes(), file.masks())),
+    ) else {
+        return;
+    };
+    for (path, file) in files.iter_mut() {
+        if !known.is_match(file.real_bytes()) {
+            continue;
+        }
+        let masks = crate::knowledge::masking::compute_masks_known(
+            root,
+            path,
+            file.real_bytes(),
+            Some(&known),
+        );
+        if masks.as_slice() != file.masks() {
+            *file = Arc::new(file.with_masks(masks));
+        }
     }
 }
 
@@ -1547,7 +1580,7 @@ mod tests {
             "identical bytes share one object id"
         );
 
-        let outcome = route_catalog_files(&catalog, &blobs);
+        let outcome = route_catalog_files(Some(root), &catalog, &blobs);
         assert_eq!(
             outcome.files.len(),
             3,
@@ -1561,6 +1594,37 @@ mod tests {
             outcome.files["two.rs"].relative_path, "two.rs",
             "each mapping keeps its own path label"
         );
+    }
+
+    #[test]
+    fn a_value_masked_in_one_ref_file_is_masked_where_another_repeats_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        init_repo(root);
+        let value = ["Qz7Xk", "R2vTm", "9WbN4", "refs", "pLs8H", "dJ3cY"].concat();
+        let key = ["API", "_KEY"].concat();
+        let app = format!("{key} = \"{value}\"\n");
+        let other = format!("EXPECTED = \"{value}\"\n");
+        commit_files(
+            root,
+            &[("app.py", app.as_bytes()), ("other.py", other.as_bytes())],
+            "initial",
+        );
+        let repository = git2::Repository::open(root).expect("open");
+        let catalog =
+            scout_local_ref(&repository, "HEAD", &LocalRefScoutBudget::default()).expect("scout");
+        let blobs = materialize_ingest_blobs(&repository, &catalog).expect("materialize");
+
+        let outcome = route_catalog_files(Some(root), &catalog, &blobs);
+        let file = &outcome.files["other.py"];
+        assert!(
+            !file
+                .content
+                .windows(value.len())
+                .any(|window| window == value.as_bytes()),
+            "the ref copy serves a value masked in another ref file"
+        );
+        assert_eq!(file.real_bytes(), other.as_bytes());
     }
 
     #[test]
@@ -1584,7 +1648,7 @@ mod tests {
             "identical bytes share one object id"
         );
 
-        let outcome = route_catalog_files(&catalog, &blobs);
+        let outcome = route_catalog_files(Some(root), &catalog, &blobs);
         assert_eq!(outcome.files.len(), 2, "both paths are mapped");
         assert_eq!(
             outcome.parses_performed, 2,

@@ -50,11 +50,23 @@ impl MaskTier {
     }
 }
 
+pub(super) fn names_credential(key: Option<&str>) -> bool {
+    key.is_some_and(|key| {
+        words(key.as_bytes()).any(|part| {
+            CREDENTIAL_WORDS
+                .iter()
+                .any(|word| part.eq_ignore_ascii_case(word.as_bytes()))
+        })
+    })
+}
+
 pub fn mask_tier(relative_path: &str, mask: &MaskSpan) -> MaskTier {
     if mask.rule_id == "secret.provider-token" {
         return MaskTier::Provider;
     }
-    if !classify_finding_path(relative_path).holds_real_values() {
+    if mask.rule_id == super::provider_tokens::WEAK_AWS_RULE_ID
+        || !classify_finding_path(relative_path).holds_real_values()
+    {
         return MaskTier::Low;
     }
     if matches!(
@@ -63,14 +75,7 @@ pub fn mask_tier(relative_path: &str, mask: &MaskSpan) -> MaskTier {
     ) {
         return MaskTier::Provider;
     }
-    let names_credential = !mask.plain_setting
-        && mask.key_name.as_deref().is_some_and(|key| {
-            words(key.as_bytes()).any(|part| {
-                CREDENTIAL_WORDS
-                    .iter()
-                    .any(|word| part.eq_ignore_ascii_case(word.as_bytes()))
-            })
-        });
+    let names_credential = !mask.plain_setting && names_credential(mask.key_name.as_deref());
     if !mask.rule_id.starts_with("path.") || names_credential {
         MaskTier::Likely
     } else {
@@ -175,7 +180,7 @@ pub fn with_secrets_headline(headline: Option<String>, body: String) -> String {
     }
 }
 
-fn line_span(content: &[u8], mask: &MaskSpan) -> (u32, u32) {
+pub(crate) fn line_span(content: &[u8], mask: &MaskSpan) -> (u32, u32) {
     let end = mask.end.min(content.len());
     let breaks = content[mask.start.min(end)..end]
         .iter()
