@@ -149,6 +149,7 @@ fn runner_discovers_test(stem: &str, extension: &str) -> bool {
 
 pub(super) fn kept_values(
     class: PathClass,
+    dotenv_template: bool,
     rule_id: &str,
     bytes: &[u8],
     value: Range<usize>,
@@ -157,6 +158,14 @@ pub(super) fn kept_values(
     let value = shell_default(bytes, &value).unwrap_or(value);
     match rule_id {
         URI_CREDENTIALS_RULE_ID if !uri_credentials_are_real(bytes, value.clone()) => Vec::new(),
+        CONTEXT_ASSIGNMENT_RULE_ID
+            if dotenv_template
+                && super::mask_report::names_credential(key)
+                && !is_plain_setting(&bytes[value.clone()])
+                && is_hunted_literal(trim_quotes(&bytes[value.clone()]), key) =>
+        {
+            vec![value]
+        }
         _ if !class.holds_real_values() && is_generic_rule(rule_id) => Vec::new(),
         CONTEXT_ASSIGNMENT_RULE_ID | AUTHORIZATION_RULE_ID
             if value_looks_random(&bytes[value.clone()], key, is_string_literal(bytes, &value)) =>
@@ -217,7 +226,7 @@ fn is_generic_rule(rule_id: &str) -> bool {
 }
 
 fn trailing_values(bytes: &[u8], value: Range<usize>) -> Vec<Range<usize>> {
-    let from = value.end;
+    let from = value.end + usize::from(is_string_literal(bytes, &value));
     let end = from
         .saturating_add(super::CONTEXT_ASSIGNMENT_SCAN_BOUND)
         .min(bytes.len());

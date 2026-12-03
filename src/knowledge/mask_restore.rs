@@ -493,29 +493,48 @@ impl Restorer<'_> {
         }
     }
 
-    fn hunk_pairs(&self, deleted: &[usize], inserted: &[usize]) -> Vec<(usize, usize)> {
+    fn hunk_pairs(
+        &self,
+        deleted: &[usize],
+        inserted: &[usize],
+    ) -> Result<Vec<(usize, usize)>, MaskedRunRefusal> {
         if let ([old], [new]) = (deleted, inserted) {
-            return if self.filled.contains_key(new) {
-                Vec::new()
-            } else if let Some(at) = self.on_line(*old).next()
-                && let Some(new_at) = self
-                    .new_line(*new)
-                    .iter()
-                    .position(|byte| *byte == MASK_BYTE)
-            {
-                let old_prefix = &self.old_line(*old)[..self.segments[at].cols.start];
-                let new_prefix = &self.new_line(*new)[..new_at];
-                let separator = value_separator(old_prefix);
-                if old_prefix.trim_ascii() == new_prefix.trim_ascii()
-                    || (separator.is_some() && separator == value_separator(new_prefix))
-                {
-                    vec![(*old, *new)]
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
+            if self.filled.contains_key(new) {
+                return Ok(Vec::new());
+            }
+            let mut segments = self.on_line(*old);
+            let new_text = self.new_line(*new);
+            let new_runs = star_runs(new_text, &[]);
+            let (Some(at), Some(run)) = (segments.next(), new_runs.first()) else {
+                return Ok(Vec::new());
             };
+            let segment = &self.segments[at];
+            let old_text = self.old_line(*old);
+            let old_prefix = &old_text[..segment.cols.start];
+            let new_prefix = &new_text[..run.start];
+            let separator = value_separator(old_prefix);
+            if old_prefix.trim_ascii() == new_prefix.trim_ascii()
+                || (separator.is_some() && separator == value_separator(new_prefix))
+            {
+                return Ok(vec![(*old, *new)]);
+            }
+            let mask = &self.masks[segment.mask];
+            if mask.rule_id == super::CONTEXT_ASSIGNMENT_RULE_ID
+                && mask.key_name.is_some()
+                && separator.is_some()
+                && segments.next().is_none()
+                && new_runs.len() == 1
+                && run.len() == segment.cols.len()
+                && new_prefix.last().is_some_and(|quote| {
+                    super::masking::is_quote(*quote) && old_prefix.last() == Some(quote)
+                })
+                && old_text[segment.cols.end..] == new_text[run.end..]
+            {
+                let mut refusal = self.refusal(*new, run, segment, false);
+                refusal.undetected = true;
+                return Err(refusal);
+            }
+            return Ok(Vec::new());
         }
         let old_anchors = unique_anchors(deleted.iter().map(|&line| {
             let anchor = self
@@ -534,7 +553,7 @@ impl Restorer<'_> {
             .filter_map(|(anchor, old)| Some((old?, new_anchors.get(anchor).copied().flatten()?)))
             .collect();
         pairs.sort_unstable();
-        pairs
+        Ok(pairs)
     }
 
     fn real_line(&self, index: usize) -> &[u8] {
@@ -731,10 +750,10 @@ pub fn restore_masked_runs(
         .flat_map(|(_, new)| new.iter().copied())
         .collect();
     restorer.restore_moved(&deleted, &inserted);
-    let pairs: Vec<_> = hunks
-        .iter()
-        .flat_map(|(old, new)| restorer.hunk_pairs(old, new))
-        .collect();
+    let mut pairs = Vec::new();
+    for (old, new) in &hunks {
+        pairs.extend(restorer.hunk_pairs(old, new)?);
+    }
     for (old, new) in &pairs {
         restorer.restore_paired(*old, *new);
     }

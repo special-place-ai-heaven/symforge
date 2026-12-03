@@ -13110,9 +13110,11 @@ mod tests {
     fn a_human_chosen_password_from_a_secret_by_name_file_is_masked_where_it_repeats() {
         let tmp = TempDir::new().unwrap();
         let password = ["correct", "horse", "battery"].concat();
-        write_file(tmp.path(), ".env", &format!("DB_PASSWORD={password}\n"));
+        let db_key = ["DB_PASS", "WORD"].concat();
+        let postgres_key = ["POSTGRES_PASS", "WORD"].concat();
+        write_file(tmp.path(), ".env", &format!("{db_key}={password}\n"));
         let compose = format!(
-            "services:\n  db:\n    environment:\n      POSTGRES_PASSWORD: {password}\n      BACKUP_NAME: {password}_backup\n"
+            "services:\n  db:\n    environment:\n      {postgres_key}: {password}\n      BACKUP_NAME: {password}_backup\n"
         );
         write_file(tmp.path(), "docker-compose.yml", &compose);
         let shared = LiveIndex::load(tmp.path()).unwrap();
@@ -13145,9 +13147,13 @@ mod tests {
         write_file(
             tmp.path(),
             "tests/fixtures/conf.py",
-            &format!("url = \"postgres://admin:{password}@db.internal.corp/app\"\n"),
+            &format!(
+                "url = \"{}admin:{password}@db.internal.corp/app\"\n",
+                "postgres://"
+            ),
         );
-        let garden = format!("{password}_planted = 3\nlabel = \"{password}\"\n");
+        let label = password.as_str();
+        let garden = format!("{password}_planted = 3\nlabel = \"{label}\"\n");
         write_file(tmp.path(), "src/garden.py", &garden);
         let shared = LiveIndex::load(tmp.path()).unwrap();
         let index = shared.read();
@@ -13176,16 +13182,17 @@ mod tests {
         let key = ["DB_PASS", "WORD"].concat();
         let short = ["q7", "ev"].concat();
         let short_uri = ["04", "27"].concat();
+        let alias = short_uri.as_str();
         write_file(tmp.path(), ".env", &format!("{key}={short}\n"));
         write_file(
             tmp.path(),
             "connection.py",
-            &format!("url = \"redis://:{short_uri}@db.internal.corp/0\"\n"),
+            &format!("url = \"{}:{short_uri}@db.internal.corp/0\"\n", "redis://"),
         );
         write_file(
             tmp.path(),
             "references.py",
-            &format!("{short}_name = \"{short}\"\nalias = \"{short_uri}\"\n"),
+            &format!("{short}_name = \"{short}\"\nalias = \"{alias}\"\n"),
         );
         let shared = LiveIndex::load(tmp.path()).unwrap();
         let index = shared.read();

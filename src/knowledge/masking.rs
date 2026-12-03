@@ -108,6 +108,15 @@ fn masks_with(
 ) -> Vec<MaskSpan> {
     let mut masks = name_rule.map_or_else(Vec::new, |rule_id| name_rule_masks(rule_id, bytes));
     let class = classify_finding_path(relative_path);
+    let dotenv_template = class == PathClass::Example
+        && relative_path
+            .rsplit(['/', '\\'])
+            .next()
+            .is_some_and(|basename| {
+                let basename = basename.to_ascii_lowercase();
+                super::is_safe_template_basename(&basename)
+                    && (basename.starts_with(".env.") || basename.ends_with(".env"))
+            });
     let spans = match scan_secret_spans(relative_path, bytes) {
         SecretSpansScan::Spans(spans) => spans,
         SecretSpansScan::Indeterminate { .. } if name_rule.is_some() => Vec::new(),
@@ -142,6 +151,7 @@ fn masks_with(
                 );
                 kept_values(
                     class,
+                    dotenv_template,
                     span.rule_id,
                     bytes,
                     range.clone(),
@@ -363,6 +373,8 @@ fn looks_like_name(key: &[u8]) -> bool {
 
 fn rule_strength(rule_id: &str) -> u8 {
     if super::STRICT_RULE_IDS.contains(&rule_id) {
+        3
+    } else if rule_id == "path.cloud-credential-store" {
         2
     } else {
         u8::from(!rule_id.starts_with("path."))
@@ -381,6 +393,8 @@ fn merge(bytes: &[u8], mut masks: Vec<MaskSpan>) -> Vec<MaskSpan> {
                     last.key_name = last.key_name.take().or(mask.key_name);
                     if super::STRICT_RULE_IDS.contains(&mask.rule_id.as_str()) {
                         last.finding_id = mask.finding_id.or(last.finding_id.take());
+                    } else if mask.rule_id.starts_with("path.") {
+                        last.finding_id = None;
                     }
                     last.rule_id = mask.rule_id;
                 }

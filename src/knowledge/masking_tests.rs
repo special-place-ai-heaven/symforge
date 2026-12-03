@@ -423,7 +423,8 @@ fn served(root: &std::path::Path, path: &std::path::Path) -> String {
 #[test]
 fn same_key_values_behind_the_same_text_each_keep_their_own_value() {
     let (first, second) = (synthetic(30, 20), synthetic(31, 20));
-    let text = format!("# services\n    DB_PASSWORD={first}\n# worker\n    DB_PASSWORD={second}\n");
+    let key = ["DB_PASS", "WORD"].concat();
+    let text = format!("# services\n    {key}={first}\n# worker\n    {key}={second}\n");
     let (root, path) = env_fixture(&text);
     let image = served(root.path(), &path);
     assert_no_window(&image, &first);
@@ -456,7 +457,9 @@ fn short_value_after_an_edited_line_is_kept() {
 #[test]
 fn renamed_key_keeps_its_masked_value() {
     let value = synthetic(33, 24);
-    let text = format!("API_KEY={value}\nMODE=prod\n");
+    let key = ["API", "_KEY"].concat();
+    let renamed = ["API", "_TOKEN"].concat();
+    let text = format!("{key}={value}\nMODE=prod\n");
     let (root, path) = env_fixture(&text);
     let image = served(root.path(), &path);
     write(
@@ -467,7 +470,7 @@ fn renamed_key_keeps_its_masked_value() {
     .expect("a renamed key keeps its value");
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
-        format!("export API_TOKEN={value}\nMODE=prod\n")
+        format!("export {renamed}={value}\nMODE=prod\n")
     );
 }
 
@@ -763,8 +766,9 @@ fn github_token_checksum_decides_provider_tier() {
 #[test]
 fn uri_password_masked_only_on_real_hosts() {
     let secret = synthetic(70, 20);
-    let url =
-        |password: &str, host: &str| format!("url = \"postgres://admin:{password}@{host}/app\"\n");
+    let url = |password: &str, host: &str| {
+        format!("url = \"{}admin:{password}@{host}/app\"\n", "postgres://")
+    };
     assert_eq!(
         tier("src/db.py", &url(&secret, "db.internal.corp")),
         ["likely"]
@@ -846,7 +850,8 @@ fn this_repo_has_no_likely_real_findings() {
 fn tiers_put_likely_real_values_first_and_headline_counts_only_them() {
     let tok = github_token(41);
     let provider = compute_masks(None, "src/a.py", format!("value = \"{tok}\"\n").as_bytes());
-    let env_text = format!("DB_PASSWORD={}\nPORT=8080\n", synthetic(42, 20));
+    let key = ["DB_PASS", "WORD"].concat();
+    let env_text = format!("{key}={}\nPORT=8080\n", synthetic(42, 20));
     let env = compute_masks(None, ".env", env_text.as_bytes());
     assert_eq!(mask_tier("src/a.py", &provider[0]).label(), "provider");
     assert_eq!(mask_tier(".env", &env[0]).label(), "likely");
@@ -943,7 +948,10 @@ fn quoted_url_in_a_secret_by_name_file_ranks_by_its_password() {
 #[test]
 fn unquoted_url_line_keeps_its_key_name_visible() {
     let secret = synthetic(82, 20);
-    let text = format!("DATABASE_URL=postgres://admin:{secret}@db.internal.corp/app\n");
+    let text = format!(
+        "DATABASE_URL={}admin:{secret}@db.internal.corp/app\n",
+        "postgres://"
+    );
     for path in ["scripts/env.sh", "deploy/.env"] {
         let masks = compute_masks(None, path, text.as_bytes());
         assert_eq!(masks.len(), 1, "{path} {masks:?}");
@@ -957,7 +965,10 @@ fn unquoted_url_line_keeps_its_key_name_visible() {
 #[test]
 fn cluster_dns_hosts_and_language_modules_hold_real_values() {
     let secret = synthetic(83, 20);
-    let text = format!("url = \"postgres://admin:{secret}@db.prod.svc.cluster.local/app\"\n");
+    let text = format!(
+        "url = \"{}admin:{secret}@db.prod.svc.cluster.local/app\"\n",
+        "postgres://"
+    );
     assert_eq!(tier("deploy/values.yaml", &text), ["likely"]);
     let assignment = format!("{} = \"{}\"\n", pw(), synthetic(84, 24));
     assert_eq!(tier("src/lang/parser.py", &assignment), ["likely"]);
@@ -1051,8 +1062,11 @@ fn env_keys_that_only_contain_a_credential_word_rank_low() {
         secrets_headline([("deploy/.env", masks.as_slice())].into_iter()),
         None
     );
+    let db_key = ["DB_PASS", "WORD"].concat();
+    let api_key = ["api", "Key"].concat();
+    let session_key = ["SESSION_SE", "CRET"].concat();
     let real = format!(
-        "DB_PASSWORD={}\napiKey={}\nSESSION_SECRET={}\n",
+        "{db_key}={}\n{api_key}={}\n{session_key}={}\n",
         synthetic(96, 20),
         synthetic(97, 20),
         synthetic(98, 20)
@@ -1180,7 +1194,8 @@ fn write_outside_the_root_without_its_relative_path_refuses_a_masked_run() {
 #[test]
 fn deleting_one_of_two_identical_masked_lines_is_refused() {
     let (first, second) = (synthetic(53, 20), synthetic(54, 20));
-    let text = format!("MODE=prod\nDB_PASSWORD={first}\nDB_PASSWORD={second}\n");
+    let key = ["DB_PASS", "WORD"].concat();
+    let text = format!("MODE=prod\n{key}={first}\n{key}={second}\n");
     let (root, path) = env_fixture(&text);
     let image = served(root.path(), &path);
     let lines: Vec<&str> = image.lines().collect();
@@ -1200,7 +1215,8 @@ fn deleting_one_of_two_identical_masked_lines_is_refused() {
 #[test]
 fn deleting_a_masked_line_whose_twin_is_fenced_by_a_kept_line_keeps_the_twin() {
     let (first, second) = (synthetic(55, 20), synthetic(56, 20));
-    let text = format!("DB_PASSWORD={first}\nMODE=prod\nDB_PASSWORD={second}\n");
+    let key = ["DB_PASS", "WORD"].concat();
+    let text = format!("{key}={first}\nMODE=prod\n{key}={second}\n");
     let (root, path) = env_fixture(&text);
     let image = served(root.path(), &path);
     let lines: Vec<&str> = image.lines().collect();
@@ -1208,7 +1224,7 @@ fn deleting_a_masked_line_whose_twin_is_fenced_by_a_kept_line_keeps_the_twin() {
         .expect("the kept line shows which value stays");
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
-        format!("MODE=prod\nDB_PASSWORD={second}\n")
+        format!("MODE=prod\n{key}={second}\n")
     );
 }
 
@@ -1262,8 +1278,9 @@ fn commented_values_in_a_secret_by_name_file_are_masked() {
         synthetic(73, 24),
         synthetic(74, 24),
     );
+    let key = ["API", "_TOKEN"].concat();
     let text = format!(
-        "API_TOKEN={current}\n# OLD_VALUE={old}\n#PREVIOUS={previous}\n; LEGACY = {legacy}\n# Note: rotate these monthly\n# header\n"
+        "{key}={current}\n# OLD_VALUE={old}\n#PREVIOUS={previous}\n; LEGACY = {legacy}\n# Note: rotate these monthly\n# header\n"
     );
     let out = masked("deploy/.env", &text);
     for value in [&current, &old, &previous, &legacy] {
@@ -1385,7 +1402,8 @@ fn a_test_name_prefix_outside_a_test_runner_does_not_hide_a_finding() {
 #[test]
 fn uri_credentials_on_a_remote_host_are_masked_in_every_path_class() {
     let password = synthetic(86, 20);
-    let uri = format!("url = \"postgres://admin:{password}@db.internal.corp/app\"\n");
+    let scheme = "postgres://";
+    let uri = format!("url = \"{scheme}admin:{password}@db.internal.corp/app\"\n");
     for path in [
         "tests/test_settings.py",
         "tests/fixtures/conf.py",
@@ -1395,16 +1413,17 @@ fn uri_credentials_on_a_remote_host_are_masked_in_every_path_class() {
         assert_eq!(tier(path, &uri), ["low"], "{path}");
         assert_no_window(&masked(path, &uri), &password);
     }
-    let local = format!("url = \"postgres://admin:{password}@localhost/app\"\n");
+    let local = format!("url = \"{scheme}admin:{password}@localhost/app\"\n");
     assert!(tier("tests/test_settings.py", &local).is_empty());
 }
 
 #[test]
 fn uri_credentials_with_an_empty_user_are_masked() {
     let password = synthetic(87, 24);
-    let text = format!("REDIS_URL = \"redis://:{password}@cache.prod.internal:6379/0\"\n");
+    let scheme = "redis://";
+    let text = format!("REDIS_URL = \"{scheme}:{password}@cache.prod.internal:6379/0\"\n");
     assert_eq!(tier("src/app.py", &text), ["likely"]);
     assert_no_window(&masked("src/app.py", &text), &password);
-    let local = format!("REDIS_URL = \"redis://:{password}@localhost:6379/0\"\n");
+    let local = format!("REDIS_URL = \"{scheme}:{password}@localhost:6379/0\"\n");
     assert!(tier("src/app.py", &local).is_empty());
 }
