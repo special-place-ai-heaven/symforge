@@ -102,11 +102,15 @@ struct InitPaths {
 impl InitPaths {
     fn from_current_environment(home: &std::path::Path, working_dir: &std::path::Path) -> Self {
         let windows_appdata = std::env::var_os("APPDATA").map(PathBuf::from);
-        Self::from_home_working_dir_and_desktop_config(
+        let mut paths = Self::from_home_working_dir_and_desktop_config(
             home,
             working_dir,
             claude_desktop_config_path(home, windows_appdata),
-        )
+        );
+        let claude_dir = claude_config_dir(home);
+        paths.claude_settings = claude_dir.join("settings.json");
+        paths.claude_memory = claude_dir.join("CLAUDE.md");
+        paths
     }
 
     fn from_home_working_dir_and_desktop_config(
@@ -261,6 +265,7 @@ const LEGACY_SEEDED_CODEX_TOOL_TIMEOUT_SEC: i64 = 120;
 const LEGACY_SEEDED_GEMINI_TIMEOUT_MS: u64 = 120_000;
 const SYMFORGE_GUIDANCE_START: &str = "<!-- SYMFORGE START -->";
 const SYMFORGE_GUIDANCE_END: &str = "<!-- SYMFORGE END -->";
+const SYMFORGE_GUIDANCE_VERSION: &str = "<!-- symforge-version: ";
 
 /// Entry point called by main.rs for `symforge init`.
 fn resolve_init_home_dir() -> anyhow::Result<PathBuf> {
@@ -617,6 +622,7 @@ fn sync_single_omp_profile(
     })?;
     let prof_surface = effective_surface(prof_mcp);
     let prof_agents_md = prof_agent.join("AGENTS.md");
+    install_workflow_skills(&prof_agents_md, prof_surface)?;
     let guidance_sync = sync_guidance_markdown(&prof_agents_md, &guidance_block(prof_surface))?;
     if guidance_sync != ConfigSync::Unchanged {
         eprintln!(
@@ -983,10 +989,7 @@ pub fn install_code_skill_for_client(
     let body = render_symforge_code_skill_markdown(&bin_display);
     let mut targets: Vec<PathBuf> = Vec::new();
 
-    let claude_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir.join(".claude"));
+    let claude_config_dir = claude_config_dir(home_dir);
     let claude_installed = claude_config_dir.is_dir() || home_dir.join(".claude.json").exists();
     if client == InitClient::Claude || (client == InitClient::All && claude_installed) {
         targets.push(
@@ -1041,6 +1044,76 @@ pub fn install_code_skill_for_client(
             .with_context(|| format!("writing {}", skill_file.display()))?;
     }
     Ok(targets)
+}
+
+fn claude_config_dir(home: &std::path::Path) -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".claude"))
+}
+
+fn usable_skill_directory(path: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn managed_skill_file_writable(path: &std::path::Path) -> std::io::Result<bool> {
+    const MARKER: &[u8] = b"<!-- SYMFORGE MANAGED SKILL -->";
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {
+            let contents = std::fs::read(path)?;
+            let mut lines = contents
+                .split(|byte| *byte == b'\n')
+                .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+            match lines.next() {
+                Some(b"---") => Ok(lines
+                    .skip_while(|line| *line != b"---")
+                    .skip(1)
+                    .find(|line| !line.is_empty())
+                    == Some(MARKER)),
+                first => Ok(first == Some(MARKER)),
+            }
+        }
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn install_workflow_skills(guidance: &std::path::Path, surface: InitSurface) -> anyhow::Result<()> {
+    let Some(config_dir) = guidance.parent().filter(|_| surface == InitSurface::Code) else {
+        return Ok(());
+    };
+    let root = config_dir.join("skills");
+    if !usable_skill_directory(&root)? {
+        return Ok(());
+    }
+    for spec in crate::protocol::skills::EMBEDDED_SPECS {
+        let dir = root.join(spec.name);
+        let skill = dir.join("SKILL.md");
+        if !usable_skill_directory(&dir)? || !managed_skill_file_writable(&skill)? {
+            continue;
+        }
+        std::fs::create_dir_all(&dir)?;
+        crate::cli::harness_apply::atomic_write(&skill, spec.skill_md.as_bytes())
+            .with_context(|| format!("writing {}", skill.display()))?;
+        let references = dir.join("references");
+        if !spec.references.is_empty() && usable_skill_directory(&references)? {
+            std::fs::create_dir_all(&references)?;
+            for &(name, body) in spec.references {
+                let path = references.join(name);
+                if managed_skill_file_writable(&path)? {
+                    crate::cli::harness_apply::atomic_write(&path, body.as_bytes())
+                        .with_context(|| format!("writing {}", path.display()))?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn sanitize_double_quoted_shell_cmd(raw: &str) -> String {
@@ -1293,7 +1366,11 @@ fn run_init_with_paths(
         "Claude Code",
         "claude",
         &paths.claude_settings,
-        harness::harness_installed(HarnessId::ClaudeCode, &paths.claude_config),
+        harness::harness_installed(HarnessId::ClaudeCode, &paths.claude_config)
+            || paths
+                .claude_settings
+                .parent()
+                .is_some_and(std::path::Path::is_dir),
     ) {
         let mcp_sync = sync_claude_mcp_server(&paths.claude_config, &binary_path_str)?;
         eprintln!(
@@ -1302,6 +1379,7 @@ fn run_init_with_paths(
             paths.claude_config.display()
         );
         let surface = effective_surface(&paths.claude_config);
+        install_workflow_skills(&paths.claude_memory, surface)?;
 
         let hooks_sync = sync_hooks_into_settings_for(
             &paths.claude_settings,
@@ -1372,10 +1450,9 @@ fn run_init_with_paths(
             paths.codex_config.display()
         );
 
-        let guidance_sync = sync_guidance_markdown(
-            &paths.codex_agents,
-            &guidance_block(effective_surface(&paths.codex_config)),
-        )?;
+        let surface = effective_surface(&paths.codex_config);
+        install_workflow_skills(&paths.codex_agents, surface)?;
+        let guidance_sync = sync_guidance_markdown(&paths.codex_agents, &guidance_block(surface))?;
         eprintln!(
             "Codex guidance {} {}",
             guidance_sync.guidance_verb(),
@@ -1542,6 +1619,7 @@ fn run_init_with_paths(
             paths.opencode_config.display()
         );
         let surface = effective_surface(&paths.opencode_config);
+        install_workflow_skills(&paths.opencode_agents, surface)?;
         // OpenCode v2 falls back to `~/.claude/CLAUDE.md` when `~/.config/opencode/AGENTS.md`
         // is absent; creating a stub file would shadow the user's shared rules.
         let inherits_shared_rules = !paths.opencode_agents.exists()
@@ -1664,6 +1742,7 @@ fn run_init_with_paths(
             paths.omp_config.display()
         );
         let surface = effective_surface(&paths.omp_config);
+        install_workflow_skills(&paths.omp_agents, surface)?;
         let guidance_sync = sync_guidance_markdown(&paths.omp_agents, &guidance_block(surface))?;
         eprintln!(
             "Oh My Pi guidance {} {}",
@@ -3731,7 +3810,7 @@ const CODE_GUIDANCE_BODY: &str = r##"## SymForge MCP — code mode
 SymForge runs in code mode: every read operation is a function inside `code_execute`.
 
 - `code_search` — exact signatures; omit `query` to list all operations.
-- `code_execute` — a Python script; every read operation is a pre-bound global called with keyword arguments only; end with the value to return.
+- `code_execute` — a Python script with pre-bound read functions. Prefer keyword arguments and end with the value to return. Positional arguments bind in signature order. Look for `Note:` lines for bound positional or ignored unknown arguments.
 - `symforge_edit` — structural edits (`op=replace|insert_before|insert_after|edit_within`).
 - `status` — index health.
 
@@ -3754,6 +3833,10 @@ refs = find_references(name="parse_config")
 | Resuming work | `what_changed` |
 | Docs / knowledge | `search_knowledge` |
 
+`timeout_ms` defaults to 10,000 ms and caps at 30,000. Split scripts at 64 host calls. Results above 32,000 characters are cut with notes. Local stdio JSON can also provide `spill_path`. Set `search_text` `max_per_file` (default 5) and `limit` to control search rows. Check host-call completeness after the result or in `_meta["symforge/code_execute"].notices` for omitted rows and gaps in coverage.
+
+Preview edits with `apply=false` (the default), then commit the reviewed edit with `apply=true`. On `replace`, use the exact original symbol source as `if_match` to guard against concurrent edits.
+
 Raw reads (`file_content`/Read) remain correct for docs/configs where literal wording matters, unindexed files, and SymForge errors — say so when falling back."##;
 
 /// Body of the managed guidance block for the full MCP surface. Standalone by
@@ -3767,7 +3850,7 @@ Direct tools:
 |---|---|
 | Repo overview | `get_repo_map` (low detail first on large repos) |
 | Before reading a file | `get_file_context` — outline/imports/consumers; full read only when exact text is needed |
-| Before grepping | `search_text` (`group_by='symbol'`, `follow_refs=true`) |
+| Before grepping | `search_text` (use match rows to locate source, or `group_by="count"` for per-file totals) |
 | Find a function/class/type | `search_symbols`; exact source via `get_symbol` |
 | Callers / callees / usage | `find_references`; deep dive via `get_symbol_context` |
 | Before writing new code | `conventions` — match the project's patterns |
@@ -3796,7 +3879,95 @@ fn guidance_block(surface: InitSurface) -> String {
         InitSurface::Full => FULL_GUIDANCE_BODY,
         InitSurface::Compact => COMPACT_GUIDANCE_BODY,
     };
-    format!("{SYMFORGE_GUIDANCE_START}\n{body}\n{SYMFORGE_GUIDANCE_END}")
+    let version = env!("CARGO_PKG_VERSION");
+    format!(
+        "{SYMFORGE_GUIDANCE_START}\n{SYMFORGE_GUIDANCE_VERSION}{version} -->\n{body}\n{SYMFORGE_GUIDANCE_END}"
+    )
+}
+
+pub(crate) fn refresh_session_guidance(verbose: bool) {
+    let Ok(home) = resolve_init_home_dir() else {
+        return;
+    };
+    let claude = claude_config_dir(&home).join("CLAUDE.md");
+    let codex = home.join(".codex").join("AGENTS.md");
+    let shared = std::fs::read_to_string(&claude).is_ok_and(|text| imports_agents_md(&text));
+    for (path, additional_skill_target) in [
+        (claude.as_path(), None),
+        (codex.as_path(), shared.then_some(claude.as_path())),
+    ] {
+        if let Err(error) = refresh_managed_guidance(path, additional_skill_target)
+            && verbose
+        {
+            eprintln!("[symforge-hook] managed guidance refresh failed: {error:#}");
+        }
+    }
+}
+
+fn managed_guidance_span(text: &str) -> Option<std::ops::Range<usize>> {
+    let mut markers = text
+        .split_inclusive('\n')
+        .scan(0, |offset, raw| {
+            let start = *offset;
+            *offset += raw.len();
+            Some((start, raw.trim_end_matches(['\r', '\n'])))
+        })
+        .filter(|(_, line)| matches!(*line, SYMFORGE_GUIDANCE_START | SYMFORGE_GUIDANCE_END));
+    let (start, SYMFORGE_GUIDANCE_START) = markers.next()? else {
+        return None;
+    };
+    let (end, SYMFORGE_GUIDANCE_END) = markers.next()? else {
+        return None;
+    };
+    markers
+        .next()
+        .is_none()
+        .then_some(start..end + SYMFORGE_GUIDANCE_END.len())
+}
+
+fn refresh_managed_guidance(
+    path: &std::path::Path,
+    additional_skill_target: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    let mut text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let Some(span) = managed_guidance_span(&text) else {
+        return Ok(());
+    };
+    let block = &text[span.clone()];
+    let mut lines = block.lines().skip(1).filter(|line| !line.is_empty());
+    let first = lines.next().unwrap_or_default();
+    let heading = if let Some(raw_version) = first.strip_prefix(SYMFORGE_GUIDANCE_VERSION) {
+        let Some(version) = raw_version.strip_suffix(" -->") else {
+            return Ok(());
+        };
+        if !crate::cli::version::is_newer_version(env!("CARGO_PKG_VERSION"), version) {
+            return Ok(());
+        }
+        lines.next().unwrap_or_default()
+    } else {
+        first
+    };
+    let surface = match heading {
+        "## SymForge MCP — code mode" => InitSurface::Code,
+        "## SymForge MCP — task-to-tool map" => InitSurface::Full,
+        "## SymForge MCP — compact surface" => InitSurface::Compact,
+        _ => return Ok(()),
+    };
+    install_workflow_skills(path, surface)?;
+    if let Some(additional) = additional_skill_target {
+        install_workflow_skills(additional, surface)?;
+    }
+    let mut replacement = guidance_block(surface);
+    if uses_crlf(block) {
+        replacement = replacement.replace('\n', "\r\n");
+    }
+    text.replace_range(span, &replacement);
+    crate::cli::harness_apply::atomic_write(path, text.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 /// Returns the binary path of the currently running symforge executable.
@@ -6345,6 +6516,107 @@ url = 'http://127.0.0.1:9/mcp'
     }
 
     #[test]
+    fn ledger_mcp_2_init_guidance_explains_code_mode_result_and_edit_contract() {
+        let guidance = guidance_block(InitSurface::Code);
+        for expected in [
+            "timeout_ms",
+            "30,000",
+            "64 host calls",
+            "32,000 characters",
+            "max_per_file",
+            "completeness",
+            "Note:",
+            "positional",
+            "unknown arguments",
+            "apply=false",
+            "apply=true",
+            "if_match",
+        ] {
+            assert!(
+                guidance.contains(expected),
+                "init guidance missing {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn ledger_mcp_7_init_installs_the_served_skills_and_references() {
+        use rmcp::model::ResourceContents;
+
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let _pick = SurfacePickGuard::set(Some(InitSurface::Code));
+        run_init_with_context(
+            InitClient::Codex,
+            home.path(),
+            cwd.path(),
+            std::path::Path::new(FAKE_BINARY),
+        )
+        .unwrap();
+        let root = home.path().join(".codex").join("skills");
+        let catalog = crate::protocol::skills::embedded_catalog();
+        for (name, relative) in [
+            ("code-mode", "SKILL.md"),
+            ("code-mode", "references/patterns.md"),
+            ("safe-refactor", "SKILL.md"),
+            ("safe-refactor", "references/checklist.md"),
+            ("triage-debug", "SKILL.md"),
+        ] {
+            let path = root.join(name).join(relative);
+            let local_bytes = std::fs::read(path)
+                .unwrap_or_else(|error| panic!("missing {name}/{relative}: {error}"));
+            let served = catalog
+                .read_resource(&format!("skill://{name}/{relative}"))
+                .unwrap()
+                .unwrap();
+            let ResourceContents::TextResourceContents { text, .. } = &served.contents[0] else {
+                panic!("expected a Markdown resource");
+            };
+            assert_eq!(local_bytes, text.as_bytes());
+        }
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn workflow_skill_install_preserves_personal_skill_and_reference() {
+        let home = tempfile::tempdir().unwrap();
+        let guidance = home.path().join("AGENTS.md");
+        let personal_skill = home.path().join("skills/triage-debug/SKILL.md");
+        let personal_reference = home.path().join("skills/code-mode/references/patterns.md");
+        for path in [&personal_skill, &personal_reference] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "My own file\r\n").unwrap();
+        }
+        install_workflow_skills(&guidance, InitSurface::Code).unwrap();
+        for path in [&personal_skill, &personal_reference] {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "My own file\r\n");
+        }
+        assert!(home.path().join("skills/code-mode/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn managed_guidance_refresh_retries_after_a_shared_skill_write_error() {
+        let home = tempfile::tempdir().unwrap();
+        let guidance = home.path().join("AGENTS.md");
+        let claude_dir = home.path().join("claude");
+        let claude = claude_dir.join("CLAUDE.md");
+        let stale = "Instructions mention <!-- SYMFORGE START --> inline.\n\n<!-- SYMFORGE START -->\n## SymForge MCP — code mode\nlegacy workflow\n<!-- SYMFORGE END -->\n";
+        std::fs::write(&guidance, stale).unwrap();
+        std::fs::write(&claude_dir, "Cannot write skills under this file").unwrap();
+        assert!(refresh_managed_guidance(&guidance, Some(&claude)).is_err());
+        assert_eq!(std::fs::read_to_string(&guidance).unwrap(), stale);
+
+        std::fs::remove_file(&claude_dir).unwrap();
+        refresh_managed_guidance(&guidance, Some(&claude)).unwrap();
+        let text = std::fs::read_to_string(&guidance).unwrap();
+        assert!(text.starts_with("Instructions mention <!-- SYMFORGE START --> inline.\n\n"));
+        assert!(!text.contains("legacy workflow"));
+        assert!(text.contains(SYMFORGE_GUIDANCE_VERSION));
+        assert!(claude_dir.join("skills/code-mode/SKILL.md").is_file());
+        assert!(!claude.exists());
+    }
+
+    #[test]
     fn upsert_is_byte_stable_and_preserves_crlf() {
         let block = guidance_block(InitSurface::Code);
         let lf = upsert_markdown_block("# Host\n", &block);
@@ -6428,6 +6700,7 @@ url = 'http://127.0.0.1:9/mcp'
         .unwrap();
         let config = init_claude(kept.path(), None);
         assert_eq!(claude_surface_env(&config), "full");
+        assert!(!kept.path().join(".claude/skills").exists());
         let md = std::fs::read_to_string(kept.path().join(".claude").join("CLAUDE.md")).unwrap();
         assert!(
             md.contains("Direct tools:"),

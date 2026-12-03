@@ -312,6 +312,116 @@ fn run_hook_observation_degraded_sidecar_records_routed_with_marker() {
     );
 }
 
+#[test]
+fn ledger_mcp_8_session_start_refreshes_only_outdated_symforge_guidance_and_managed_skills() {
+    let workspace = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let claude = home.path().join("claude-custom");
+    let codex = home.path().join(".codex");
+    let guidance = claude.join("CLAUDE.md");
+    let agents = codex.join("AGENTS.md");
+    let skill = claude.join("skills/code-mode/SKILL.md");
+    let reference = claude.join("skills/code-mode/references/patterns.md");
+    let custom_skill = claude.join("skills/triage-debug/SKILL.md");
+    let settings = claude.join("settings.json");
+    let current_version = env!("CARGO_PKG_VERSION");
+    for file in [
+        &guidance,
+        &agents,
+        &skill,
+        &reference,
+        &custom_skill,
+        &settings,
+    ] {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    }
+    let before = "Personal instructions  \r\n<!-- SYMFORGE START -->\r\n";
+    let after = "<!-- SYMFORGE END -->\r\n\r\nLast line  ";
+    std::fs::write(
+        &guidance,
+        format!("{before}<!-- symforge-version: 0.1.0 -->\r\n## SymForge MCP — code mode\r\nold workflow\r\n{after}"),
+    )
+    .unwrap();
+    let future = "<!-- SYMFORGE START -->\n<!-- symforge-version: 9999.0.0 -->\nfuture workflow\n<!-- SYMFORGE END -->\n";
+    std::fs::write(&agents, future).unwrap();
+    std::fs::write(&skill, "<!-- SYMFORGE MANAGED SKILL -->\nstale skill").unwrap();
+    std::fs::write(
+        &reference,
+        "<!-- SYMFORGE MANAGED SKILL -->\nstale reference",
+    )
+    .unwrap();
+    std::fs::write(&custom_skill, "personal skill").unwrap();
+    std::fs::write(&settings, r#"{"personal":"setting"}"#).unwrap();
+    let local = workspace.path().join("CLAUDE.md");
+    std::fs::write(&local, "<!-- SYMFORGE START -->\nlocal notes").unwrap();
+
+    let run_session_start = || {
+        let home_path = home.path().to_str().unwrap();
+        let (stdout, _, _) = run_hook_subcommand_in_tempdir(
+            workspace.path(),
+            &["session-start"],
+            "{}",
+            &[
+                ("HOME", if cfg!(windows) { "" } else { home_path }),
+                ("USERPROFILE", home_path),
+                ("CLAUDE_CONFIG_DIR", claude.to_str().unwrap()),
+                ("SYMFORGE_HOME", home_path),
+            ],
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(stdout.trim()).unwrap()["hookSpecificOutput"]
+                ["hookEventName"],
+            "SessionStart"
+        );
+    };
+    run_session_start();
+
+    let refreshed = std::fs::read_to_string(&guidance).unwrap();
+    assert!(!refreshed.contains("old workflow"));
+    assert!(refreshed.contains(&format!("<!-- symforge-version: {current_version} -->")));
+    assert!(refreshed.starts_with(before));
+    assert!(refreshed.ends_with(after));
+    assert_eq!(std::fs::read_to_string(&agents).unwrap(), future);
+    assert_eq!(
+        std::fs::read_to_string(&custom_skill).unwrap(),
+        "personal skill"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&settings).unwrap(),
+        r#"{"personal":"setting"}"#
+    );
+    assert_eq!(
+        std::fs::read_to_string(&local).unwrap(),
+        "<!-- SYMFORGE START -->\nlocal notes"
+    );
+    assert!(
+        std::fs::read_to_string(&skill)
+            .unwrap()
+            .contains("name: code-mode")
+    );
+    assert!(
+        !std::fs::read_to_string(&reference)
+            .unwrap()
+            .contains("stale reference")
+    );
+
+    std::fs::write(
+        &agents,
+        "Codex notes\n<!-- SYMFORGE START -->\n## SymForge MCP — task-to-tool map\nlegacy workflow\n<!-- SYMFORGE END -->\n",
+    )
+    .unwrap();
+    let current_claude = refreshed.replace("SymForge runs in code mode:", "Current version text:");
+    std::fs::write(&guidance, &current_claude).unwrap();
+    run_session_start();
+    assert_eq!(std::fs::read_to_string(&guidance).unwrap(), current_claude);
+    let refreshed_agents = std::fs::read_to_string(&agents).unwrap();
+    assert!(refreshed_agents.starts_with("Codex notes\n"));
+    assert!(refreshed_agents.contains(&format!("<!-- symforge-version: {current_version} -->")));
+    assert!(refreshed_agents.contains("Direct tools:"));
+    assert!(!refreshed_agents.contains("legacy workflow"));
+    assert!(!codex.join("skills").exists());
+}
+
 /// A session that starts while the index is still loading gets the one-line
 /// initial-indexing notice instead of empty context, and never the 503 body.
 #[test]
@@ -2844,6 +2954,8 @@ fn spawn_hook(
         .arg("hook")
         .args(subcommand)
         .current_dir(cwd)
+        .env("HOME", control_root)
+        .env("CLAUDE_CONFIG_DIR", control_root.join(".claude"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

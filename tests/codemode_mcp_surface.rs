@@ -72,6 +72,40 @@ fn code_execute_meta(res: &rmcp::model::CallToolResult) -> &Value {
         .expect("code_execute counters in _meta")
 }
 
+#[tokio::test]
+async fn ledger_mcp_7_first_code_search_explains_all_three_workflows() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("code");
+    let (_dir, server) = build_server_fixture();
+    for args in [json!({}), json!({"query": "search_symbols"})] {
+        let result = server
+            .dispatch_tool_result_for_tests("code_search", args)
+            .await
+            .unwrap();
+        let text = first_text_block(&result);
+        let summary = text
+            .split_once("\n\n")
+            .expect("workflow introduction before stubs")
+            .0;
+        assert!(summary.chars().count() < 600);
+        assert!(summary.lines().all(|line| line.starts_with("# ")));
+        for expected in [
+            "code-mode",
+            "safe-refactor",
+            "triage-debug",
+            "code_execute",
+            "symforge_edit",
+            "diff_symbols",
+        ] {
+            assert!(
+                summary.contains(expected),
+                "code_search workflow missing {expected}"
+            );
+        }
+        assert!(text.contains("def search_symbols("));
+    }
+}
+
 async fn code_execute_text(server: &SymForgeServer, code: &str) -> String {
     let res = server
         .dispatch_tool_result_for_tests("code_execute", json!({"code": code}))

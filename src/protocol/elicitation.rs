@@ -1,0 +1,585 @@
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, ClientResult, ElicitRequest, ElicitRequestParams,
+    ElicitResult, ElicitationAction, ElicitationSchema, InputRequest, InputRequiredResult,
+    ProtocolVersion, ServerRequest,
+};
+use rmcp::service::{PeerRequestOptions, RequestContext, RoleServer};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Map, Value};
+
+use crate::live_index::LiveIndex;
+use crate::live_index::query::{SymbolSelectorMatch, resolve_symbol_selector};
+use crate::stel::{StelEditOp, StelEditRequest};
+
+use super::SymForgeServer;
+use super::edit::{
+    BatchEditInput, BatchInsertInput, BatchRenameInput, DeleteSymbolInput, EditOperation,
+    EditWithinSymbolInput, InsertSymbolInput, ReplaceSymbolBodyInput,
+};
+use super::result_status::{self, OutcomeClass, ResultStatus};
+use super::tools::{IndexFolderInput, resolve_index_folder_binding};
+
+const CONFIRMATION: &str = "confirm";
+const CONFIRMATION_TTL: Duration = Duration::from_secs(120);
+const MAX_PENDING: usize = 128;
+const EDIT_LINES: usize = 200;
+const EDIT_BYTES: usize = 64 * 1024;
+const EDIT_TARGETS: usize = 20;
+const INDEX_FILES: usize = 1_000;
+const INDEX_ENTRIES: usize = 4_000;
+const LARGE_EDIT: &str = "Apply this structural edit? Its requested or indexed scope exceeds the confirmation threshold.";
+const UNMEASURED_EDIT: &str =
+    "Apply this structural edit? The existing source scope could not be measured in this session.";
+
+#[derive(Default)]
+pub(super) struct Confirmations {
+    pending: Mutex<HashMap<String, ([u8; 32], Instant)>>,
+}
+
+impl Confirmations {
+    fn issue(&self, fingerprint: [u8; 32]) -> Option<String> {
+        let db = rusqlite::Connection::open_in_memory().ok()?;
+        let token = db
+            .query_row("SELECT lower(hex(randomblob(32)))", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .ok()?;
+        let now = Instant::now();
+        let mut pending = self.pending.lock();
+        pending.retain(|_, (_, expiry)| *expiry > now);
+        if pending.len() >= MAX_PENDING {
+            return None;
+        }
+        pending.insert(token.clone(), (fingerprint, now + CONFIRMATION_TTL));
+        Some(token)
+    }
+
+    fn consume(&self, token: &str, fingerprint: [u8; 32]) -> bool {
+        let mut pending = self.pending.lock();
+        if pending.get(token).is_some_and(|(issued_for, expiry)| {
+            *issued_for == fingerprint && *expiry > Instant::now()
+        }) {
+            pending.remove(token);
+            return true;
+        }
+        false
+    }
+}
+
+pub(super) async fn confirm(
+    server: &SymForgeServer,
+    request: &CallToolRequestParams,
+    context: &RequestContext<RoleServer>,
+) -> Option<CallToolResponse> {
+    let tool = request.name.as_ref();
+    if !matches!(
+        tool,
+        "index_folder"
+            | "symforge_edit"
+            | "replace_symbol_body"
+            | "insert_symbol"
+            | "delete_symbol"
+            | "edit_within_symbol"
+            | "batch_edit"
+            | "batch_insert"
+            | "batch_rename"
+    ) {
+        return None;
+    }
+    let version = context.protocol_version();
+    let modern = version
+        .as_ref()
+        .is_some_and(|version| version >= &ProtocolVersion::V_2026_07_28);
+    let legacy_stdio = version
+        .as_ref()
+        .is_some_and(|version| version >= &ProtocolVersion::V_2025_06_18)
+        && context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .is_none();
+    let supports_form = (modern || legacy_stdio)
+        && context
+            .client_capabilities()
+            .and_then(|capabilities| capabilities.elicitation)
+            .is_some_and(|capability| capability.form.is_some() || capability.url.is_none());
+    let retry = request.request_state.is_some() || request.input_responses.is_some();
+    if !supports_form && !retry {
+        return None;
+    }
+
+    let target = confirmation_target(server, request).await;
+    let fingerprint = || {
+        let bytes = serde_json::to_vec(&(tool, &request.arguments, target.as_deref()?)).ok()?;
+        Some(crate::hash::digest(&bytes))
+    };
+    let reply = if retry {
+        let matched = modern
+            && supports_form
+            && fingerprint().is_some_and(|digest| {
+                request
+                    .request_state
+                    .as_deref()
+                    .is_some_and(|token| server.confirmations.consume(token, digest))
+            });
+        if !matched {
+            Err("Confirmation expired or did not match this request. Start a new call.")
+        } else {
+            let result = request
+                .input_responses
+                .as_ref()
+                .and_then(|responses| responses.get(CONFIRMATION))
+                .and_then(|response| ElicitResult::deserialize(response).ok());
+            answer(result)
+        }
+    } else {
+        let root = target.as_deref()?;
+        let message = if tool == "index_folder" {
+            let path = root.to_path_buf();
+            let probe = tokio::task::spawn_blocking(move || probe_index_root(&path));
+            match tokio::time::timeout(Duration::from_secs(5), probe).await {
+                Ok(Ok(message)) => message?,
+                Ok(Err(_)) => "Index this directory? The size check could not complete.",
+                Err(_) => {
+                    "Index this directory? The size check did not finish within its time limit."
+                }
+            }
+        } else {
+            let index = server.index.data_plane().read();
+            let local = (index.indexed_root.as_deref() == Some(root)).then_some(index.as_ref());
+            edit_confirmation(tool, request.arguments.as_ref()?, local)?
+        };
+        let params = ElicitRequestParams::FormElicitationParams {
+            meta: None,
+            message: message.to_string(),
+            requested_schema: ElicitationSchema::new(Default::default()),
+        };
+        let form = ElicitRequest::new(params);
+        if context.ct.is_cancelled() {
+            Err("Confirmation was canceled.")
+        } else if modern {
+            match fingerprint().and_then(|digest| server.confirmations.issue(digest)) {
+                Some(token) => {
+                    let input =
+                        [(CONFIRMATION.to_string(), InputRequest::Elicitation(form))].into();
+                    return Some(InputRequiredResult::new(Some(input), Some(token)).into());
+                }
+                None => Err("Confirmation could not be issued. Start a new call."),
+            }
+        } else {
+            let result = tokio::select! {
+                biased;
+                _ = context.ct.cancelled() => None,
+                result = async {
+                    context.peer
+                        .send_request_with_option(
+                            ServerRequest::ElicitRequest(form),
+                            PeerRequestOptions::with_timeout(CONFIRMATION_TTL),
+                        )
+                        .await
+                        .ok()?
+                        .await_response()
+                        .await
+                        .ok()
+                } => result,
+            };
+            match result {
+                Some(ClientResult::ElicitResult(result)) => {
+                    if confirmation_target(server, request).await != target {
+                        Err("The target changed while awaiting confirmation. Start a new call.")
+                    } else {
+                        answer(Some(result))
+                    }
+                }
+                _ => answer(None),
+            }
+        }
+    };
+    let error = if context.ct.is_cancelled() {
+        "Confirmation was canceled."
+    } else {
+        reply.err()?
+    };
+    let evidence = server
+        .initial_project_evidence_for_call(request.arguments.as_ref())
+        .await;
+    let result = result_status::with_project_evidence_scope(evidence, async {
+        ResultStatus::new(OutcomeClass::InvalidRequest)
+            .into_call_tool_result(format!("{error} The requested operation did not run."))
+    })
+    .await;
+    Some(result.into())
+}
+
+fn answer(result: Option<ElicitResult>) -> Result<(), &'static str> {
+    match result.map(|result| result.action) {
+        Some(ElicitationAction::Accept) => Ok(()),
+        Some(ElicitationAction::Decline) => Err("Confirmation was declined."),
+        Some(ElicitationAction::Cancel) => Err("Confirmation was canceled."),
+        _ => Err("Confirmation was not received."),
+    }
+}
+
+async fn confirmation_target(
+    server: &SymForgeServer,
+    request: &CallToolRequestParams,
+) -> Option<PathBuf> {
+    let arguments = request.arguments.as_ref()?;
+    if request.name.as_ref() == "index_folder" {
+        let input: IndexFolderInput = decode(arguments)?;
+        if input.add == Some(true) && server.daemon_client.is_none() {
+            return None;
+        }
+        return resolve_index_folder_binding(&input)
+            .ok()
+            .map(|binding| binding.canonical_root);
+    }
+    let selector = arguments.get("project").and_then(Value::as_str);
+    if let Some(client) = server.daemon_client.as_ref() {
+        return client
+            .read()
+            .await
+            .opened_project_for_selector(selector)
+            .map(|(_, root, _)| root);
+    }
+    if server.foreign_project_refusal(selector).is_some() {
+        return None;
+    }
+    server.capture_repo_root()
+}
+
+fn probe_index_root(root: &Path) -> Option<&'static str> {
+    let visits = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&visits);
+    let candidate_root = root.to_path_buf();
+    let matcher = crate::discovery::load_ignore_matcher(root);
+    let mut walk = ignore::WalkBuilder::new(root);
+    walk.standard_filters(false).filter_entry(move |entry| {
+        if count.fetch_add(1, Ordering::Relaxed) >= INDEX_ENTRIES {
+            return true;
+        }
+        let Ok(relative) = entry.path().strip_prefix(&candidate_root) else {
+            return false;
+        };
+        !crate::discovery::path_is_hard_scope_excluded(relative)
+            && !crate::discovery::is_under_repo_root_build_dir(&relative.to_string_lossy(), None)
+            && !matcher.as_ref().is_some_and(|matcher| {
+                let directory = entry.file_type().is_some_and(|kind| kind.is_dir());
+                matcher.admission.lock().is_ignored(relative, directory)
+            })
+    });
+    let mut files = 0;
+    for entry in walk.build().take(INDEX_ENTRIES + 1) {
+        if visits.load(Ordering::Relaxed) > INDEX_ENTRIES {
+            return Some("Index this directory? The size check reached its inspection limit.");
+        }
+        if entry.is_ok_and(|entry| entry.file_type().is_some_and(|kind| kind.is_file())) {
+            files += 1;
+            if files > INDEX_FILES {
+                return Some("Index this directory with more than 1,000 candidate files?");
+            }
+        }
+    }
+    None
+}
+
+fn decode<T: DeserializeOwned>(args: &Map<String, Value>) -> Option<T> {
+    serde_json::from_value(Value::Object(args.clone())).ok()
+}
+
+#[derive(Clone, Copy, Default)]
+struct EditSize {
+    lines: usize,
+    bytes: usize,
+}
+
+impl EditSize {
+    fn of(text: &str) -> Self {
+        Self {
+            lines: text.lines().take(EDIT_LINES + 1).count(),
+            bytes: text.len(),
+        }
+    }
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            lines: self.lines.saturating_add(other.lines),
+            bytes: self.bytes.saturating_add(other.bytes),
+        }
+    }
+
+    fn repeated(self, count: usize) -> Self {
+        Self {
+            lines: self.lines.saturating_mul(count),
+            bytes: self.bytes.saturating_mul(count),
+        }
+    }
+
+    fn large(self) -> bool {
+        self.lines > EDIT_LINES || self.bytes > EDIT_BYTES
+    }
+}
+
+fn indexed_symbol<'a>(
+    index: Option<&'a LiveIndex>,
+    path: &str,
+    name: &str,
+    kind: Option<&str>,
+    line: Option<u32>,
+) -> Option<&'a str> {
+    let file = index?.get_file(path)?;
+    let SymbolSelectorMatch::Selected(_, symbol) = resolve_symbol_selector(file, name, kind, line)
+    else {
+        return None;
+    };
+    let (start, end) = symbol.byte_range;
+    std::str::from_utf8(file.content.get(start as usize..end as usize)?).ok()
+}
+
+fn working_index<'a>(
+    index: Option<&'a LiveIndex>,
+    working_directory: Option<&str>,
+) -> Option<&'a LiveIndex> {
+    index.filter(|index| {
+        working_directory
+            .is_none_or(|directory| index.indexed_root.as_deref() == Some(Path::new(directory)))
+    })
+}
+
+fn edit_confirmation(
+    tool: &str,
+    args: &Map<String, Value>,
+    index: Option<&LiveIndex>,
+) -> Option<&'static str> {
+    let working_directory = args.get("working_directory").and_then(Value::as_str);
+    let batch_index = index;
+    let index = working_index(index, working_directory);
+    let unmeasured = Cell::new(false);
+    let original = |text: Option<&str>, measured: bool| {
+        if text.is_none() && !measured {
+            unmeasured.set(true);
+        }
+        EditSize::of(text.unwrap_or_default())
+    };
+    let within = |old: &str, new: &str, symbol: Option<&str>, all: bool| {
+        let occurrences = if all && !old.is_empty() {
+            if symbol.is_none() && index.is_none() {
+                unmeasured.set(true);
+            }
+            symbol.map_or(1, |code| code.matches(old).take(EDIT_LINES + 1).count())
+        } else {
+            1
+        };
+        EditSize::of(old)
+            .add(EditSize::of(new))
+            .repeated(occurrences)
+    };
+    let large = match tool {
+        "symforge_edit" => decode::<StelEditRequest>(args).is_some_and(|input| {
+            if input.apply != Some(true)
+                || crate::stel::edit_planner::validate_edit_request(&input).is_err()
+            {
+                return false;
+            }
+            let symbol = || {
+                indexed_symbol(
+                    index,
+                    &input.path,
+                    input.symbol.as_deref().unwrap_or_default(),
+                    None,
+                    None,
+                )
+            };
+            let body = EditSize::of(input.body.as_deref().unwrap_or_default());
+            match input.op.unwrap_or_default() {
+                StelEditOp::Replace => body.add(original(symbol(), index.is_some())).large(),
+                StelEditOp::InsertBefore | StelEditOp::InsertAfter => body.large(),
+                StelEditOp::EditWithin => within(
+                    input.old_text.as_deref().unwrap_or_default(),
+                    input.new_text.as_deref().unwrap_or_default(),
+                    symbol(),
+                    input.replace_all == Some(true),
+                )
+                .large(),
+            }
+        }),
+        "replace_symbol_body" => decode::<ReplaceSymbolBodyInput>(args).is_some_and(|input| {
+            input.dry_run != Some(true)
+                && EditSize::of(&input.new_body)
+                    .add(original(
+                        indexed_symbol(
+                            index,
+                            &input.path,
+                            &input.name,
+                            input.kind.as_deref(),
+                            input.symbol_line,
+                        ),
+                        index.is_some(),
+                    ))
+                    .large()
+        }),
+        "insert_symbol" => decode::<InsertSymbolInput>(args).is_some_and(|input| {
+            input.dry_run != Some(true) && EditSize::of(&input.content).large()
+        }),
+        "delete_symbol" => decode::<DeleteSymbolInput>(args).is_some_and(|input| {
+            input.dry_run != Some(true)
+                && original(
+                    indexed_symbol(
+                        index,
+                        &input.path,
+                        &input.name,
+                        input.kind.as_deref(),
+                        input.symbol_line,
+                    ),
+                    index.is_some(),
+                )
+                .large()
+        }),
+        "edit_within_symbol" => decode::<EditWithinSymbolInput>(args).is_some_and(|input| {
+            input.dry_run != Some(true)
+                && within(
+                    &input.old_text,
+                    &input.new_text,
+                    indexed_symbol(
+                        index,
+                        &input.path,
+                        &input.name,
+                        input.kind.as_deref(),
+                        input.symbol_line,
+                    ),
+                    input.replace_all,
+                )
+                .large()
+        }),
+        "batch_insert" => decode::<BatchInsertInput>(args).is_some_and(|input| {
+            input.dry_run != Some(true)
+                && (input.targets.len() > EDIT_TARGETS
+                    || EditSize::of(&input.content)
+                        .repeated(input.targets.len())
+                        .large())
+        }),
+        "batch_rename" => decode::<BatchRenameInput>(args).is_some_and(|input| {
+            if input.dry_run == Some(true) {
+                return false;
+            }
+            if index.is_none() {
+                unmeasured.set(true);
+            }
+            index
+                .and_then(|index| index.reverse_index.get(&input.name))
+                .is_some_and(|references| references.len() >= EDIT_TARGETS)
+        }),
+        "batch_edit" => decode::<BatchEditInput>(args).is_some_and(|input| {
+            if input.dry_run == Some(true) {
+                return false;
+            }
+            if let Some(rewrite) = input.rewrite {
+                let limit = rewrite.limit.map_or(
+                    crate::edit_safety::structural_rewrite::DEFAULT_REWRITE_LIMIT,
+                    |limit| limit as usize,
+                );
+                return limit > EDIT_TARGETS
+                    || EditSize::of(&rewrite.template).repeated(limit).large();
+            }
+            input.edits.len() > EDIT_TARGETS
+                || input
+                    .edits
+                    .iter()
+                    .map(|edit| {
+                        let scope = working_index(
+                            batch_index,
+                            edit.working_directory.as_deref().or(working_directory),
+                        );
+                        let symbol = || {
+                            original(
+                                indexed_symbol(
+                                    scope,
+                                    &edit.path,
+                                    &edit.name,
+                                    edit.kind.as_deref(),
+                                    edit.symbol_line,
+                                ),
+                                scope.is_some(),
+                            )
+                        };
+                        match &edit.operation {
+                            EditOperation::Replace { new_body } => {
+                                EditSize::of(new_body).add(symbol())
+                            }
+                            EditOperation::Delete => symbol(),
+                            EditOperation::InsertBefore { content }
+                            | EditOperation::InsertAfter { content } => EditSize::of(content),
+                            EditOperation::EditWithin { old_text, new_text } => {
+                                within(old_text, new_text, None, false)
+                            }
+                        }
+                    })
+                    .fold(EditSize::default(), EditSize::add)
+                    .large()
+        }),
+        _ => false,
+    };
+    if large {
+        Some(LARGE_EDIT)
+    } else {
+        unmeasured.get().then_some(UNMEASURED_EDIT)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ledger_mcp_4_unmeasured_old_scope_prompts_but_small_insert_and_preview_do_not() {
+        let cases = [
+            (
+                "replace_symbol_body",
+                json!({"path": "lib.rs", "name": "target", "new_body": "fn target() {}"}),
+            ),
+            ("delete_symbol", json!({"path": "lib.rs", "name": "target"})),
+            (
+                "edit_within_symbol",
+                json!({"path": "lib.rs", "name": "target", "old_text": "one", "new_text": "two", "replace_all": true}),
+            ),
+            (
+                "batch_rename",
+                json!({"path": "lib.rs", "name": "target", "new_name": "renamed"}),
+            ),
+        ];
+        for (tool, args) in cases {
+            let args = args.as_object().unwrap();
+            assert_eq!(edit_confirmation(tool, args, None), Some(UNMEASURED_EDIT));
+            let mut preview = args.clone();
+            preview.insert("dry_run".to_string(), json!(true));
+            assert_eq!(edit_confirmation(tool, &preview, None), None);
+        }
+
+        let insert = json!({"path": "lib.rs", "name": "target", "content": "fn inserted() {}"});
+        assert_eq!(
+            edit_confirmation("insert_symbol", insert.as_object().unwrap(), None),
+            None
+        );
+        let local = LiveIndex::empty().read();
+        let replace = json!({
+            "path": "lib.rs", "symbol": "target", "body": "fn target() {}", "apply": true,
+            "working_directory": "linked-worktree", "if_match": "fn target() {}",
+        });
+        assert_eq!(
+            edit_confirmation(
+                "symforge_edit",
+                replace.as_object().unwrap(),
+                Some(local.as_ref())
+            ),
+            Some(UNMEASURED_EDIT)
+        );
+    }
+}
