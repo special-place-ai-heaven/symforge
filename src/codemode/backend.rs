@@ -1373,95 +1373,94 @@ fn execute_value_on_generation(
                 input.max_per_file = Some(u32::MAX);
             }
             let refused = search_refusal_predicate(generation);
-            let search_in = |input: &crate::protocol::tools::SearchTextInput, scope| {
-                crate::index_lifecycle::guidance::search::execute_text_search_for_code_mode(
-                    generation, input, &refused, scope,
-                )
-                .map_err(CodeBackendError::invalid_args)
-            };
-            let no_rows = |exec: &crate::index_lifecycle::guidance::search::TextSearchExecution| matches!(&exec.result, Ok(found) if found.files.iter().all(|file| file.matches.is_empty()));
-            let withheld_in = |options: &crate::live_index::search::TextSearchOptions,
-                               structural: bool| {
-                crate::live_index::search::code_mode_withheld_in_scope(
-                    &generation.live,
-                    options,
-                    code_mode_withheld(generation),
-                    structural,
-                )
-                .map_err(|e| CodeBackendError::invalid_args(format!("{e:?}")))
-            };
-            let selected = [input.path_prefix.as_deref(), input.glob.as_deref()]
-                .into_iter()
-                .flatten()
-                .map(str::trim)
-                .filter(|named| !named.is_empty() && !named.starts_with('!'))
-                .collect::<Vec<_>>();
-            let selection_given = !selected.is_empty();
-            if selected
-                .iter()
-                .any(|named| crate::domain::FileClassification::for_code_path(named).is_test)
-            {
-                input.include_tests.get_or_insert(true);
-            }
-            let mut exec = search_in(&input, crate::live_index::search::SearchScope::Code)?;
-            let mut code_scope = None;
-            if !exec.structural && no_rows(&exec) {
-                let text = search_in(&input, crate::live_index::search::SearchScope::Text)?;
-                if !no_rows(&text) {
-                    notes.push(text_files_served(exec.options.noise_policy.include_tests));
-                    let unparsed = exec.result.as_ref().map_or(0, |found| found.unparsed_files);
-                    code_scope = Some((withheld_in(&exec.options, exec.structural)?, unparsed));
-                    exec = text;
-                } else if exec.result.is_ok()
-                    && !matches!(
-                        exec.options.noise_policy,
-                        crate::live_index::search::NoisePolicy {
-                            include_tests: true,
-                            include_generated: true,
-                            include_vendor: true,
-                            ..
-                        }
+            let search_in = |input: &crate::protocol::tools::SearchTextInput| {
+                let code_refused = |path: &str| {
+                    (!input.include_vendor.unwrap_or(false)
+                        && crate::live_index::query::is_vendor_path(path))
+                        || refused(path)
+                };
+                let exec =
+                    crate::index_lifecycle::guidance::search::execute_text_search_for_code_mode(
+                        generation, input, &refused,
                     )
-                {
-                    input.include_tests = Some(true);
-                    input.include_generated = Some(true);
-                    input.include_vendor = Some(true);
-                    let mut wide = search_in(&input, crate::live_index::search::SearchScope::Code)?;
-                    if no_rows(&wide) {
-                        let text = search_in(&input, crate::live_index::search::SearchScope::Text)?;
-                        if !no_rows(&text) {
-                            let unparsed =
-                                wide.result.as_ref().map_or(0, |found| found.unparsed_files);
-                            code_scope =
-                                Some((withheld_in(&wide.options, wide.structural)?, unparsed));
-                            wide = text;
-                        }
-                    }
-                    if !no_rows(&wide) {
-                        notes.push(SKIPPED_CLASSES_SERVED.to_owned());
-                        exec = wide;
-                    }
-                }
-            } else if !exec.structural
-                && input.group_by.as_deref() != Some("count")
-                && exec.result.is_ok()
-            {
-                input.limit = Some(1);
-                input.max_per_file = Some(1);
-                if let Ok(text) = search_in(
-                    &input,
-                    crate::live_index::search::SearchScope::KnowledgeOnly,
-                ) && let Ok(found) = &text.result
-                    && found.files.iter().any(|file| !file.matches.is_empty())
-                {
-                    notes.push(
-                        if !selection_given {
-                            TEXT_FILES_ALSO_MATCH
+                    .map_err(CodeBackendError::invalid_args)?;
+                let additional_file = if !exec.structural
+                    && exec.result.is_ok()
+                    && let Some(root) = repo_root
+                    && let Some((path, entry)) = exact_metadata_only_search_file(
+                        &generation.live,
+                        input,
+                        &exec.options,
+                        &code_refused,
+                    ) {
+                    let mut metadata = Vec::new();
+                    let bytes = crate::protocol::read_gate::observe_disk_beneath_for_search(
+                        generation.live.as_ref(),
+                        root,
+                        &path,
+                        &mut |meta| metadata.push(meta),
+                    )
+                    .map_err(|message| CodeBackendError {
+                        kind: if metadata.is_empty() {
+                            "unavailable".to_string()
                         } else {
-                            TEXT_FILES_IN_SELECTION_ALSO_MATCH
-                        }
-                        .to_owned(),
-                    );
+                            "policy_withheld".to_string()
+                        },
+                        message,
+                        withheld: metadata,
+                    })?;
+                    if crate::discovery::is_binary_content(&bytes)
+                        || crate::knowledge::detect_lfs_pointer(&bytes).is_some()
+                    {
+                        return Err(CodeBackendError::refusal(
+                            "policy_withheld",
+                            format!("{path} [error: content is not searchable text]"),
+                        ));
+                    }
+                    let additional_file = crate::live_index::IndexedFile {
+                        relative_path: path,
+                        language: entry.language.unwrap_or(crate::domain::LanguageId::Text),
+                        classification: entry.classification,
+                        byte_len: bytes.len() as u64,
+                        content_hash: crate::hash::digest_hex(&bytes),
+                        content: bytes,
+                        symbols: Vec::new(),
+                        parse_status: crate::live_index::store::ParseStatus::Failed {
+                            error: "metadata-only search".to_string(),
+                        },
+                        parse_diagnostic: None,
+                        references: Vec::new(),
+                        alias_map: Default::default(),
+                        mtime_secs: 0,
+                    };
+                    Some(additional_file)
+                } else {
+                    None
+                };
+                if let Some(additional_file) = additional_file.as_ref() {
+                    crate::index_lifecycle::guidance::search::execute_text_search_for_code_mode_with_file(
+                        generation,
+                        input,
+                        &refused,
+                        additional_file,
+                    )
+                    .map_err(CodeBackendError::invalid_args)
+                } else {
+                    Ok(exec)
+                }
+            };
+            let mut exec = search_in(&input)?;
+            if !exec.structural
+                && (input.include_generated.is_none() || input.include_vendor.is_none())
+                && matches!(&exec.result, Ok(found) if found.files.iter().all(|file| file.matches.is_empty()))
+            {
+                input.include_generated.get_or_insert(true);
+                input.include_vendor.get_or_insert(true);
+                let wide = search_in(&input)?;
+                if matches!(&wide.result, Ok(found) if found.files.iter().any(|file| !file.matches.is_empty()))
+                {
+                    notes.push(SKIPPED_CLASSES_SERVED.to_owned());
+                    exec = wide;
                 }
             }
             let res = exec.result.map_err(|e| match e {
@@ -1500,15 +1499,20 @@ fn execute_value_on_generation(
                     crate::index_lifecycle::guidance::search_render::text_search_error_text(&other),
                 ),
             })?;
-            let mut withheld_paths = withheld_in(&exec.options, exec.structural)?;
-            let mut unparsed_files = res.unparsed_files;
-            if let Some((code_withheld, code_unparsed)) = code_scope {
-                withheld_paths.extend(code_withheld);
-                unparsed_files += code_unparsed;
-            }
-            note_withheld(completeness, already_listed, generation, withheld_paths);
-            completeness.unparsed_files = unparsed_files;
-            completeness.omitted_rows_inexact = unparsed_files != 0;
+            note_withheld(
+                completeness,
+                already_listed,
+                generation,
+                crate::live_index::search::code_mode_withheld_in_scope(
+                    &generation.live,
+                    &exec.options,
+                    code_mode_withheld(generation),
+                    exec.structural,
+                )
+                .map_err(|error| CodeBackendError::invalid_args(format!("{error:?}")))?,
+            );
+            completeness.unparsed_files = res.unparsed_files;
+            completeness.omitted_rows_inexact = res.unparsed_files != 0;
             completeness.incompatible_grammar_files = exec.incompatible_grammar_files;
 
             if input.group_by.as_deref() == Some("count") {
@@ -3228,23 +3232,7 @@ fn within_integer_type<T: serde::de::DeserializeOwned>(
     ))
 }
 
-const TEXT_FILES_ALSO_MATCH: &str =
-    "Text files (docs, templates) also match; select them with path_prefix or glob.";
-
-const TEXT_FILES_IN_SELECTION_ALSO_MATCH: &str =
-    "Text files (docs, templates) in this selection also match; a glob naming them selects them.";
-
-const SKIPPED_CLASSES_SERVED: &str =
-    "No rows outside tests, generated and vendored files; these rows come from them.";
-
-fn text_files_served(tests_searched: bool) -> String {
-    let skipped = if tests_searched {
-        ""
-    } else {
-        " (test files skipped; include_tests=True searches them)"
-    };
-    format!("No code rows in scope{skipped}; these rows come from text files (docs, templates).")
-}
+const SKIPPED_CLASSES_SERVED: &str = "Rows matched after including generated or vendored files.";
 
 fn needs_argument(op: CodeReadOp, name: &str) -> CodeBackendError {
     CodeBackendError::invalid_args(format!(
@@ -3392,6 +3380,89 @@ fn search_refusal_predicate(generation: &PublishedGeneration) -> impl Fn(&str) -
             )
         })
     }
+}
+
+fn exact_metadata_only_search_file<'a>(
+    live: &'a LiveIndex,
+    input: &crate::protocol::tools::SearchTextInput,
+    options: &crate::live_index::search::TextSearchOptions,
+    refuse: &dyn Fn(&str) -> bool,
+) -> Option<(String, &'a crate::domain::CatalogEntry)> {
+    let path_prefix = input
+        .path_prefix
+        .as_deref()
+        .map(crate::index_lifecycle::guidance::read_gate::normalize_requested_path)
+        .filter(|path| !path.is_empty());
+    let exact_glob = options
+        .glob
+        .as_deref()
+        .map(str::trim)
+        .filter(|pattern| {
+            !pattern.is_empty()
+                && !pattern.starts_with('!')
+                && !pattern.contains('*')
+                && !pattern.contains('?')
+                && !pattern.contains('[')
+        })
+        .map(crate::index_lifecycle::guidance::read_gate::normalize_requested_path);
+    if path_prefix.is_none() && exact_glob.is_none() {
+        return None;
+    }
+    let mut candidates = live.manifest_entries.iter().filter(|entry| {
+        let Some(path) = entry.path.normalized_utf8.as_deref() else {
+            return false;
+        };
+        if !matches!(
+            &entry.disposition,
+            crate::domain::FileDisposition::MetadataOnly {
+                reason: crate::domain::MetadataOnlyReason::Lockfile
+            }
+        ) {
+            return false;
+        }
+        let prefix_matches = path_prefix.as_ref().is_none_or(|prefix| prefix == path);
+        let glob_matches = exact_glob.as_ref().is_none_or(|name| {
+            if name.contains('/') {
+                name == path
+            } else {
+                Path::new(path).file_name().and_then(|part| part.to_str()) == Some(name)
+            }
+        });
+        prefix_matches && glob_matches
+    });
+    let entry = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    let path = entry.path.normalized_utf8.as_deref()?.to_string();
+    if live.get_file(&path).is_some()
+        || path_prefix.as_ref().is_some_and(|prefix| {
+            !matches!(
+                &options.path_scope,
+                crate::live_index::search::PathScope::Prefix(scoped) if scoped == prefix
+            )
+        })
+    {
+        return None;
+    }
+    if !options.path_scope.matches(&path)
+        || !options
+            .search_scope
+            .allows_targets(&entry.classification, None)
+        || !options.noise_policy.allows(&entry.classification)
+        || (!options.include_personal_tooling
+            && crate::live_index::query::is_personal_tooling_path(&path))
+        || options
+            .language_filter
+            .as_ref()
+            .is_some_and(|language| entry.language.as_ref() != Some(language))
+        || !crate::live_index::search::compile_text_glob_filters(options)
+            .is_ok_and(|globs| globs.matches(&path))
+        || refuse(&path)
+    {
+        return None;
+    }
+    Some((path, entry))
 }
 
 fn check_secret_or_scope_refusal(live: &LiveIndex, norm_path: &str) -> Option<String> {
@@ -4717,5 +4788,110 @@ mod integer_cap_tests {
             within_integer_type::<Wide>(&Map::new(), "n", &json!(99_999_999_999u64), false),
             Some((u64::from(u32::MAX), None))
         );
+    }
+
+    #[test]
+    fn search_text_reads_only_an_explicit_admitted_lockfile() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(repo.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            repo.path().join("Cargo.lock"),
+            "version = 3\nFR25_LOCKFILE_MARKER\nFR25_LOCKFILE_MARKER\nFR25_LOCKFILE_ALTERNATE\n",
+        )
+        .unwrap();
+        std::fs::write(repo.path().join(".env"), "FR25_DENIED_MARKER\n").unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        assert!(shared.read().get_file("Cargo.lock").is_none());
+        assert!(shared.read().manifest_entries.iter().any(|entry| {
+            entry.path.normalized_utf8.as_deref() == Some("Cargo.lock")
+                && matches!(
+                    &entry.disposition,
+                    FileDisposition::MetadataOnly {
+                        reason: MetadataOnlyReason::Lockfile
+                    }
+                )
+        }));
+        let generation = shared.published_generation();
+        let source_set = shared.published_source_set();
+        let run = |args: Value| {
+            execute_op_on_generation(
+                CodeReadOp::SearchText,
+                args.as_object().unwrap().clone(),
+                &BTreeSet::new(),
+                &generation,
+                &source_set,
+                Some(repo.path()),
+                "fixture",
+                &|_| {},
+            )
+            .unwrap()
+        };
+
+        assert_eq!(
+            run(json!({"query": "FR25_LOCKFILE_MARKER"})).value,
+            json!([])
+        );
+        let capped = run(json!({
+            "query": "FR25_LOCKFILE_MARKER",
+            "path_prefix": "Cargo.lock",
+            "limit": 1,
+            "max_per_file": 1
+        }));
+        assert_eq!(
+            capped.value,
+            json!([{
+                "path": "Cargo.lock",
+                "line": 2,
+                "preview": "FR25_LOCKFILE_MARKER",
+                "enclosing_symbol": null
+            }])
+        );
+        assert!(capped.completeness.omitted_rows > 0);
+
+        let regex = run(json!({
+            "query": "FR25_LOCKFILE_(?:MARKER|ALTERNATE)",
+            "regex": true,
+            "path_prefix": "Cargo.lock"
+        }));
+        assert_eq!(regex.value.as_array().unwrap().len(), 3);
+
+        let grouped = run(json!({
+            "terms": ["FR25_LOCKFILE_MARKER", "FR25_LOCKFILE_ALTERNATE"],
+            "path_prefix": "Cargo.lock",
+            "group_by": "count"
+        }));
+        assert_eq!(grouped.value, json!([{"path": "Cargo.lock", "count": 3}]));
+
+        let glob = run(json!({
+            "query": "FR25_LOCKFILE_ALTERNATE",
+            "glob": "Cargo.lock"
+        }));
+        assert_eq!(glob.value.as_array().unwrap().len(), 1);
+
+        let included = run(json!({
+            "query": "FR25_LOCKFILE_ALTERNATE",
+            "path_prefix": "Cargo.lock",
+            "glob": "!*.toml"
+        }));
+        assert_eq!(included.value.as_array().unwrap().len(), 1);
+
+        let excluded = run(json!({
+            "query": "FR25_LOCKFILE_MARKER",
+            "path_prefix": "Cargo.lock",
+            "exclude_glob": "Cargo.lock"
+        }));
+        assert_eq!(excluded.value, json!([]));
+
+        let mut metadata = Vec::new();
+        let denied = crate::protocol::read_gate::observe_disk_beneath_for_search(
+            generation.live.as_ref(),
+            repo.path(),
+            ".env",
+            &mut |meta| metadata.push(meta),
+        )
+        .unwrap_err();
+        assert!(denied.contains(".env"));
+        assert!(!denied.contains("FR25_DENIED_MARKER"));
     }
 }

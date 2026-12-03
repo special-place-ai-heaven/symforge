@@ -140,17 +140,27 @@ async fn search_text_count_equals_ripgrep_and_honours_filters() {
         "{all}"
     );
 
-    // Default (tests excluded): the test file and the #[cfg(test)] lines drop
-    // out, and the response says how many and how to get them.
     let default = server.search_text(Parameters(count_input())).await;
+    assert_eq!(parse_counts(&default), expected, "{default}");
+    assert!(
+        !default.contains("more match(es) in test code"),
+        "{default}"
+    );
+
+    let excluded = server
+        .search_text(Parameters(SearchTextInput {
+            include_tests: Some(false),
+            ..count_input()
+        }))
+        .await;
     let mut visible = expected.clone();
     visible.remove("tests/it_test.rs");
     *visible.get_mut("src/many.rs").unwrap() -= 3;
-    assert_eq!(parse_counts(&default), visible, "{default}");
+    assert_eq!(parse_counts(&excluded), visible, "{excluded}");
     assert!(
-        default
+        excluded
             .contains("7 more match(es) in test code are excluded; retry with include_tests=true"),
-        "{default}"
+        "{excluded}"
     );
 
     // Filters still apply: glob and path_prefix.

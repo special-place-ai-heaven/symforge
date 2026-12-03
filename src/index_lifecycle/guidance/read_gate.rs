@@ -364,6 +364,7 @@ pub(crate) fn file_type_is_disk(kind: u32) -> bool {
 /// read; `name_lines` lets a caller that renders the refusal replace it with
 /// one naming the recorded finding lines. The classification then runs on
 /// exactly the bytes read here, which are the only bytes returned.
+#[cfg(feature = "embed")]
 pub(crate) fn disk_read_with(
     live: &LiveIndex,
     relative_path: &str,
@@ -371,13 +372,24 @@ pub(crate) fn disk_read_with(
     name_lines: &mut dyn FnMut() -> Option<String>,
     record: &mut dyn FnMut(WithheldMeta),
 ) -> Result<Vec<u8>, String> {
+    disk_read_with_limit(live, relative_path, canon_path, name_lines, record, None)
+}
+
+pub(crate) fn disk_read_with_limit(
+    live: &LiveIndex,
+    relative_path: &str,
+    canon_path: &Path,
+    name_lines: &mut dyn FnMut() -> Option<String>,
+    record: &mut dyn FnMut(WithheldMeta),
+    limit: Option<u64>,
+) -> Result<Vec<u8>, String> {
     if let Some(refusal) = refuse_by_policy_with(live, relative_path) {
         return Err(name_lines().unwrap_or(refusal));
     }
     // Required even when the manifest is clean or says Indexed: a clean
     // manifest cannot authorize bytes that changed after it was published.
     // Regular files only: a FIFO, socket, or device must not block the gate.
-    let bytes = match read_regular_file(canon_path) {
+    let bytes = match read_regular_file_limited(canon_path, limit) {
         Ok(bytes) => bytes,
         Err(e) => return Err(format!("{relative_path} [error: could not read file: {e}]")),
     };

@@ -343,10 +343,15 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: bash execution/clone_phase0_corpora.sh
 
+      - name: Install ripgrep for search parity tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash execution/ensure_ripgrep.sh
+
       - name: Run tests (process-per-test)
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           SYMFORGE_HOME: ${{ runner.temp }}/symforge-test-home
+          SYMFORGE_REQUIRE_RG: '1'
         run: cargo nextest run --lib --bins --tests --no-fail-fast
 
       - name: zccache stats and stop

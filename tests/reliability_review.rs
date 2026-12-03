@@ -326,10 +326,8 @@ async fn cut_file_context_names_what_it_dropped_and_the_calls_return_it() {
     }
 }
 
-/// Review item 6: the call the zero-hit note names returns the counted match; a regex
-/// query gets no call; a capped count prints `N+`.
 #[tokio::test(flavor = "multi_thread")]
-async fn zero_hit_documentation_note_names_a_call_that_returns_the_match() {
+async fn search_text_returns_documentation_rows_for_literal_and_regex_queries() {
     let server = fixture_server();
     let text = call(
         &server,
@@ -337,17 +335,9 @@ async fn zero_hit_documentation_note_names_a_call_that_returns_the_match() {
         json!({ "query": "zebrafish_quorum" }),
     )
     .await;
-    let calls = next_calls(&text);
-    let (tool, args) = parse_call(&calls[0]);
-    assert_eq!(tool, "search_knowledge");
     assert!(
-        args.get("path_prefix").is_none(),
-        "a guessed path_prefix is back: {args}"
-    );
-    let found = call(&server, &tool, args).await;
-    assert!(
-        found.contains("docs/notes.md"),
-        "the named call does not return the match\n{found}"
+        text.contains("docs/notes.md") && text.contains("3: The zebrafish_quorum"),
+        "literal search must return the actual documentation row\n{text}"
     );
 
     let regex = call(
@@ -357,17 +347,13 @@ async fn zero_hit_documentation_note_names_a_call_that_returns_the_match() {
     )
     .await;
     assert!(
-        regex.contains("in documentation"),
-        "regex count missing\n{regex}"
-    );
-    assert!(
-        !regex.contains("Next: search_knowledge"),
-        "a literal call for a regex\n{regex}"
+        regex.contains("docs/notes.md") && regex.contains("3: The zebrafish_quorum"),
+        "regex search must return the actual documentation row\n{regex}"
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn documentation_match_count_stops_at_the_scan_cap() {
+async fn search_text_count_returns_all_documentation_matches() {
     let dir = tempfile::tempdir().expect("tempdir");
     write(dir.path(), "src/lib.rs", "pub fn a() {}\n");
     write(
@@ -376,8 +362,14 @@ async fn documentation_match_count_stops_at_the_scan_cap() {
         &"wombat_token here\n".repeat(1_100),
     );
     let server = server_for(dir.path());
-    let text = call(&server, "search_text", json!({ "query": "wombat_token" })).await;
-    assert!(text.contains("1000+ matches in documentation"), "{text}");
+    let text = call(
+        &server,
+        "search_text",
+        json!({ "query": "wombat_token", "group_by": "count" }),
+    )
+    .await;
+    assert!(text.contains("total: 1100 in 1 files"), "{text}");
+    assert!(text.contains("docs/big.md: 1100"), "{text}");
 }
 
 /// Review item 7: counts and listing agree, a directory collapses only inside the prefix,

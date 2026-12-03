@@ -71,7 +71,7 @@ This ledger tracks every finding from the 2026-12-01 review of SymForge, from re
 | SC-5 | Edits over masked values: keep, replace, never write a mask to disk | In flight | round-2 workflow | Only partial or moved masks refused, with an exact instruction |
 | SC-6 | Secret listing operation, WARNING headline in status and session start, warning ahead of any result with a masked value | In flight | round-2 workflow | — |
 | SC-7 | Team export and anything committable carry only masked content | In flight | round-2 workflow | — |
-| SC-8 | Parity with ripgrep: same secret locations, faster | Open | — | Acceptance check after SC-3 to SC-6 |
+| SC-8 | Parity with ripgrep: same secret locations, faster | In flight | feat/search-batch | `secret_detector_locations_match_ripgrep_on_synthetic_fixtures` covers the detector. Listing and speed acceptance remain after SC-3 to SC-6. |
 | SC-9 | Security-review MCP skill built on the secret listing | Open | — | After SC-6 and MCP-1 |
 
 ## Friction audit: places SymForge blocks a model (FR)
@@ -91,6 +91,8 @@ This ledger tracks every finding from the 2026-12-01 review of SymForge, from re
 | FR-11 | The 64 host-call cap discards everything collected | Open | fix/llm-friction (queued) | — |
 | FR-12 | Calling a tool the surface does not expose gives a generic message | Open | fix/llm-friction (queued) | — |
 | FR-13 | Error kind printed twice | Open | fix/llm-friction (queued) | — |
+| FR-25 | Files indexed as metadata only (Cargo.lock) answer search_text with a silent empty even when the caller names the file; rg finds the line | In flight | feat/search-batch | `search_text_reads_only_an_explicit_admitted_lockfile` covers exact paths, caps, ordinary queries, and policy refusal. |
+| FR-26 | When code rows exist, matching doc and test files are only mentioned in a note, not served; rg returns them all | In flight | feat/search-batch | `text_search_includes_documentation_and_tests_with_ripgrep_parity` checks mixed results, documentation-only results, and explicit test exclusion. |
 
 ## Index engine (IX)
 
@@ -107,7 +109,7 @@ This ledger tracks every finding from the 2026-12-01 review of SymForge, from re
 | IX-9 | Code-mode processes should read one shared index with no daemon on the read path | Open | — | Question put to the engine survey |
 | IX-10 | Tokens per task are not measured for changes | Open | — | Use research/token-benchmark before and after |
 | IX-11 | Without a daemon, every symforge code run takes 7 to 13 s and about 450 MB before its first query, because each process rebuilds or decodes the whole index | Open | — | Target under 100 ms cold open; profile the phases of open_read_only first |
-| IX-12 | Regex search_text never uses the trigram index and scans every file | Open | — | Plan regex through trigram lookups; byte-identical results, p50 under 50 ms |
+| IX-12 | Regex search_text never uses the trigram index and scans every file | In flight | feat/search-batch | `regex_trigram_candidates_preserve_results_and_narrow_scans` compares indexed and full-scan results. Measure the p50 target under 50 ms separately. |
 | IX-13 | The base-plus-overlay view in src/live_index/view.rs is carried but found redundant by its own decision record | Open | — | Remove or repurpose as the per-process dirty-file patch |
 | IX-14 | A map fix measured at 36 s to 69 ms sits on local branches and is not on main | Open | — | Check whether newer work superseded it; land or drop with evidence |
 | IX-15 | Engine spike: every candidate on one benchmark, judged by code and measurement only | Open | — | Fixed-snapshot control, heed/LMDB, SQLite WAL, redb 5.x, fjall, Turso, own segments; text search: own trigram planner, xgrep-search, reflex-search, csearch-rs. Profile open_read_only and one publication first |

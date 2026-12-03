@@ -186,6 +186,7 @@ ignore = "0.4"
 notify = { version = "9", optional = true }
 notify-debouncer-full = { version = "0.8", optional = true }
 regex = "1.11"
+regex-syntax = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"], optional = true }
 globset = "0.4"
 git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }

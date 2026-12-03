@@ -488,7 +488,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
     CodeOpDescriptor {
         op: CodeReadOp::SearchText,
         name: "search_text",
-        summary: "Search code text via literal, regex, or structural AST pattern (does not bump frecency).",
+        summary: "Search indexed text by literal or regex, or code by AST pattern (does not bump frecency).",
         discovery_only: true,
         params: &[
             ParamSpec {
@@ -545,7 +545,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
                 py_type: "bool | None",
                 required: false,
                 default_repr: "None",
-                doc: "Include test files (default False).",
+                doc: "Include tests (default true for text and regex; false for AST).",
             },
             ParamSpec {
                 name: "case_sensitive",

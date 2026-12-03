@@ -114,6 +114,7 @@ fn rich_text_search_applies_terms_scope_globs_words_and_limits_before_projection
             language: Some("Rust".into()),
             glob: Some("**/*.rs".into()),
             exclude_glob: Some("**/omit.rs".into()),
+            include_tests: Some(false),
             max_per_file: Some(20),
             limit: Some(20),
             ..Default::default()
@@ -138,7 +139,6 @@ fn rich_text_search_applies_terms_scope_globs_words_and_limits_before_projection
         &handle,
         TextSearchRequest {
             query: Some("color".into()),
-            include_tests: Some(true),
             path_prefix: Some("tests/".into()),
             ..Default::default()
         },
@@ -343,7 +343,8 @@ fn count_grouping_matches_line_oracle_and_reports_hidden_tests() {
         ])
     );
     assert_eq!(hidden, None, "tests already included: nothing to report");
-    let (visible, hidden) = counts(None);
+    assert_eq!(counts(None), (all, None));
+    let (visible, hidden) = counts(Some(false));
     assert_eq!(
         visible,
         std::collections::BTreeMap::from([

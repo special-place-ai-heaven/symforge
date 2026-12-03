@@ -88,10 +88,8 @@ pub struct SearchTextInput {
     /// When true, include generated files in the result set.
     #[serde(default, deserialize_with = "lenient_bool")]
     pub include_generated: Option<bool>,
-    /// When true, include test files AND `#[cfg(test)]` modules in the result
-    /// set. Both are EXCLUDED by default, so a query that only matches test
-    /// code returns zero source hits (a hint reports how many test matches were
-    /// suppressed); set this true to see them.
+    #[doc = "When true, include test files and `#[cfg(test)]` modules in the result set."]
+    #[doc = "Literal and regex searches include tests by default; set this false to exclude them."]
     #[serde(default, deserialize_with = "lenient_bool")]
     pub include_tests: Option<bool>,
     /// When true, include vendored/third-party paths (vendor/, node_modules/, third_party/).
@@ -260,12 +258,9 @@ pub(crate) fn search_text_options_from_input(
 ) -> Result<search::TextSearchOptions, String> {
     let is_regex = input.regex.unwrap_or(false);
     let is_ranked = input.ranked.unwrap_or(false);
+    let structural = input.structural.unwrap_or(false);
 
-    // When regex mode is active the user is doing a targeted, precise search
-    // and expects completeness over test noise by default. Vendor remains
-    // opt-in because embedded grammars and dependencies can dominate result
-    // caps before project code is seen.
-    let include_tests = input.include_tests.unwrap_or(is_regex);
+    let include_tests = input.include_tests.unwrap_or(!structural || is_regex);
     let include_generated = input.include_generated.unwrap_or(false);
 
     // When ranked=true the user wants results ordered by importance, which
@@ -280,7 +275,11 @@ pub(crate) fn search_text_options_from_input(
 
     Ok(search::TextSearchOptions {
         path_scope: normalize_path_prefix(input.path_prefix.as_deref()),
-        search_scope: search::SearchScope::Code,
+        search_scope: if structural {
+            search::SearchScope::Code
+        } else {
+            search::SearchScope::All
+        },
         noise_policy: search::NoisePolicy {
             include_generated,
             include_tests,
@@ -303,7 +302,12 @@ pub(crate) fn search_text_options_from_input(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::collections::BTreeSet;
+    use std::process::Stdio;
+
+    use super::{SearchTextInput, search, search_text_options_from_input};
+    use crate::index_lifecycle::guidance::search::execute_text_search_for_code_mode;
+    use crate::live_index::PublishedGeneration;
 
     #[test]
     fn negated_glob_becomes_exclude_glob() {
@@ -326,5 +330,160 @@ mod tests {
         assert!(globs.matches("src/a.ts"));
         assert!(!globs.matches("src/a.test.ts"));
         assert!(!globs.matches("docs/a.md"));
+    }
+
+    fn locations(
+        generation: &PublishedGeneration,
+        input: &SearchTextInput,
+    ) -> BTreeSet<(String, usize)> {
+        execute_text_search_for_code_mode(generation, input, &|_| false)
+            .expect("valid search input")
+            .result
+            .expect("search succeeds")
+            .files
+            .into_iter()
+            .flat_map(|file| {
+                let path = file.path;
+                file.matches
+                    .into_iter()
+                    .map(move |matched| (path.clone(), matched.line_number))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn text_search_includes_documentation_and_tests_with_ripgrep_parity() {
+        let structural = super::search_text_options_from_input(&SearchTextInput {
+            structural: Some(true),
+            ..SearchTextInput::default()
+        })
+        .expect("structural defaults");
+        assert_eq!(structural.search_scope, super::search::SearchScope::Code);
+        assert!(!structural.noise_policy.include_tests);
+
+        let root = tempfile::tempdir().expect("fixture root");
+        for dir in ["src", "docs", "tests"] {
+            std::fs::create_dir_all(root.path().join(dir)).expect("create fixture directory");
+        }
+        std::fs::write(
+            root.path().join("src/code.rs"),
+            "fn fr26_code() -> &'static str { \"FR26_PARITY_NEEDLE\" }\n",
+        )
+        .expect("write code fixture");
+        std::fs::write(
+            root.path().join("docs/guide.md"),
+            "FR26_PARITY_NEEDLE\nFR26_DOC_ONLY\n",
+        )
+        .expect("write documentation fixture");
+        std::fs::write(
+            root.path().join("tests/sample.rs"),
+            "fn fr26_test() -> &'static str { \"FR26_PARITY_NEEDLE\" }\n",
+        )
+        .expect("write test fixture");
+        std::fs::write(root.path().join("src/no_match.rs"), "fn ordinary() {}\n")
+            .expect("write negative control");
+
+        let shared = crate::live_index::LiveIndex::load(root.path()).expect("load fixture index");
+        let generation = shared.published_generation();
+        let default = SearchTextInput {
+            query: Some("FR26_PARITY_NEEDLE".to_owned()),
+            case_sensitive: Some(true),
+            ..SearchTextInput::default()
+        };
+        let expected = BTreeSet::from([
+            ("docs/guide.md".to_owned(), 1),
+            ("src/code.rs".to_owned(), 1),
+            ("tests/sample.rs".to_owned(), 1),
+        ]);
+        let actual = locations(&generation, &default);
+        assert_eq!(
+            actual, expected,
+            "default search omitted an indexed file class"
+        );
+
+        let docs_only = locations(
+            &generation,
+            &SearchTextInput {
+                query: Some("FR26_DOC_ONLY".to_owned()),
+                case_sensitive: Some(true),
+                ..SearchTextInput::default()
+            },
+        );
+        assert_eq!(
+            docs_only,
+            BTreeSet::from([("docs/guide.md".to_owned(), 2)]),
+            "documentation-only search must return its actual row"
+        );
+
+        let tests_excluded = locations(
+            &generation,
+            &SearchTextInput {
+                query: Some("FR26_PARITY_NEEDLE".to_owned()),
+                case_sensitive: Some(true),
+                include_tests: Some(false),
+                ..SearchTextInput::default()
+            },
+        );
+        assert_eq!(
+            tests_excluded,
+            BTreeSet::from([
+                ("docs/guide.md".to_owned(), 1),
+                ("src/code.rs".to_owned(), 1),
+            ]),
+            "include_tests=false must still exclude test files"
+        );
+
+        let rg = crate::process_util::hidden_command("rg")
+            .args([
+                "--no-config",
+                "--no-heading",
+                "--line-number",
+                "--only-matching",
+                "--replace",
+                "",
+                "--fixed-strings",
+                "--color",
+                "never",
+                "--",
+                "FR26_PARITY_NEEDLE",
+                ".",
+            ])
+            .current_dir(root.path())
+            .stdin(Stdio::null())
+            .output();
+        let rg = match rg {
+            Ok(output) => output,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && std::env::var_os("SYMFORGE_REQUIRE_RG").is_none() =>
+            {
+                eprintln!(
+                    "FR-26 ripgrep parity skipped: rg unavailable; set SYMFORGE_REQUIRE_RG=1 to require it"
+                );
+                return;
+            }
+            Err(error) => panic!(
+                "could not start ripgrep for search parity: {:?}",
+                error.kind()
+            ),
+        };
+        assert!(
+            rg.status.success(),
+            "ripgrep failed on synthetic fixture with status {:?}",
+            rg.status.code()
+        );
+        let rg_locations = String::from_utf8_lossy(&rg.stdout)
+            .lines()
+            .map(|record| {
+                let mut fields = record.splitn(3, ':');
+                let path = fields.next().expect("ripgrep path").replace('\\', "/");
+                let line = fields
+                    .next()
+                    .and_then(|line| line.parse::<usize>().ok())
+                    .expect("ripgrep line number");
+                (path.trim_start_matches("./").to_owned(), line)
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(actual, rg_locations, "ripgrep and search locations differ");
     }
 }

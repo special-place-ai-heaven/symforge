@@ -2625,7 +2625,7 @@ fn get_symbol_ranks_definitions_and_masks_secret_values() {
 }
 
 #[test]
-fn a_text_search_with_no_code_match_serves_text_files_with_a_note() {
+fn a_text_search_serves_documentation_and_templates_by_default() {
     let (_dir, backend) = repo_backend(&[
         ("src/lib.rs", "pub fn sample() {}\n"),
         ("CLAUDE.md", "# Rules\n\n## Documentation hygiene\n"),
@@ -2651,52 +2651,56 @@ fn a_text_search_with_no_code_match_serves_text_files_with_a_note() {
         ])),
         "{out:?}"
     );
-    assert_eq!(
-        out.notes,
-        vec![
-            "call 1 search_text (+2 more calls): No code rows in scope (test files skipped; include_tests=True searches them); these rows come from text files (docs, templates)."
-                .to_owned()
-        ],
-        "{out:?}"
-    );
-    let (_value, notes) = served(
+    assert!(out.notes.is_empty(), "{out:?}");
+    let (value, notes) = served(
         &backend,
-        r#"search_text(query="Documentation hygiene", include_tests=True)"#,
+        r#"[row["path"] for row in search_text(query="Documentation hygiene", include_tests=False)]"#,
     );
-    assert_eq!(
-        notes,
-        vec![
-            "call 1 search_text: No code rows in scope; these rows come from text files (docs, templates)."
-                .to_owned()
-        ]
-    );
+    assert_eq!(value, json!(["CLAUDE.md"]));
+    assert!(notes.is_empty(), "{notes:?}");
 }
 
 #[test]
-fn a_literal_search_whose_only_match_is_in_a_test_file_serves_it_with_a_note() {
+fn a_literal_search_serves_tests_by_default_and_widens_to_vendor_on_miss() {
     let (_dir, backend) = repo_backend(&[
         ("src/lib.rs", "pub fn sample() {}\n"),
         ("tests/x.rs", "fn only_in_tests_marker() {}\n"),
+        ("vendor/x.rs", "fn only_in_vendor_marker() {}\n"),
     ]);
     let (value, notes) = served(
         &backend,
         r#"[row["path"] for row in search_text(query="only_in_tests_marker")]"#,
     );
     assert_eq!(value, json!(["tests/x.rs"]));
+    assert!(notes.is_empty(), "{notes:?}");
+    let (value, notes) = served(
+        &backend,
+        r#"search_text(query="only_in_tests_marker", include_tests=False)"#,
+    );
+    assert_eq!(value, json!([]));
+    assert!(notes.is_empty(), "{notes:?}");
+    let (value, notes) = served(
+        &backend,
+        r#"[row["path"] for row in search_text(query="only_in_vendor_marker")]"#,
+    );
+    assert_eq!(value, json!(["vendor/x.rs"]));
     assert_eq!(
         notes,
-        vec![
-            "call 1 search_text: No rows outside tests, generated and vendored files; these rows come from them."
-                .to_owned()
-        ]
+        vec!["call 1 search_text: Rows matched after including generated or vendored files."]
     );
+    let (value, notes) = served(
+        &backend,
+        r#"search_text(query="only_in_vendor_marker", include_vendor=False)"#,
+    );
+    assert_eq!(value, json!([]));
+    assert!(notes.is_empty(), "{notes:?}");
     let (value, notes) = served(&backend, r#"search_text(query="no_such_marker_anywhere")"#);
     assert_eq!(value, json!([]));
     assert!(notes.is_empty(), "{notes:?}");
 }
 
 #[test]
-fn a_text_file_fallback_still_counts_the_withheld_code_files() {
+fn a_documentation_match_still_counts_withheld_code_files() {
     let oversized = " ".repeat(4 * 1024 * 1024 + 1);
     let (_dir, backend) = repo_backend(&[
         ("a.py", oversized.as_str()),
@@ -2722,7 +2726,7 @@ fn a_text_file_fallback_still_counts_the_withheld_code_files() {
 }
 
 #[test]
-fn a_widened_text_file_fallback_still_counts_the_withheld_code_files() {
+fn a_text_match_under_tests_still_counts_withheld_code_files() {
     let oversized = " ".repeat(4 * 1024 * 1024 + 1);
     let (_dir, backend) = repo_backend(&[
         ("a.py", oversized.as_str()),
@@ -2755,7 +2759,7 @@ fn a_widened_text_file_fallback_still_counts_the_withheld_code_files() {
 }
 
 #[test]
-fn a_code_search_with_rows_notes_text_files_that_also_match() {
+fn text_search_returns_and_counts_documentation_and_code_matches_together() {
     let (_dir, backend) = repo_backend(&[
         (
             "src/lib.rs",
@@ -2767,17 +2771,15 @@ fn a_code_search_with_rows_notes_text_files_that_also_match() {
         &backend,
         r#"[row["path"] for row in search_text(query="Documentation hygiene")]"#,
     );
-    assert_eq!(value, json!(["src/lib.rs"]));
-    assert_eq!(
-        notes,
-        vec![
-            "call 1 search_text: Text files (docs, templates) also match; select them with path_prefix or glob."
-                .to_owned()
-        ]
-    );
-    let (_value, notes) = served(
+    assert_eq!(value, json!(["CLAUDE.md", "src/lib.rs"]));
+    assert!(notes.is_empty(), "{notes:?}");
+    let (value, notes) = served(
         &backend,
         r#"search_text(query="Documentation hygiene", group_by="count")"#,
+    );
+    assert_eq!(
+        value,
+        json!([{"path": "CLAUDE.md", "count": 1}, {"path": "src/lib.rs", "count": 1}])
     );
     assert!(notes.is_empty(), "{notes:?}");
     let (_value, notes) = served(&backend, r#"search_text(query="pub const")"#);
@@ -2802,13 +2804,7 @@ fn a_text_file_under_tests_is_served_never_a_silent_empty() {
         json!([["tests/fixtures/t/path_absent.rs.in", 3]]),
         "{notes:?}"
     );
-    assert_eq!(
-        notes,
-        vec![
-            "call 1 search_text: No rows outside tests, generated and vendored files; these rows come from them."
-                .to_owned()
-        ]
-    );
+    assert!(notes.is_empty(), "{notes:?}");
     let (value, notes) = served(
         &backend,
         r#"[[row["path"] for row in search_text(query="forbidden_path_marker", path_prefix="tests/fixtures/t/")], [row["path"] for row in search_text(query="forbidden_path_marker", glob="tests/**/*.rs.in")]]"#,
@@ -2821,17 +2817,11 @@ fn a_text_file_under_tests_is_served_never_a_silent_empty() {
         ]),
         "{notes:?}"
     );
-    assert_eq!(
-        notes,
-        vec![
-            "call 1 search_text (+1 more call): No code rows in scope; these rows come from text files (docs, templates)."
-                .to_owned()
-        ]
-    );
+    assert!(notes.is_empty(), "{notes:?}");
 }
 
 #[test]
-fn the_text_files_note_skips_rows_already_served_and_selections_already_made() {
+fn text_search_returns_dual_target_and_scoped_text_files_without_duplicate_notes() {
     let (_dir, backend) = repo_backend(&[
         ("src/lib.rs", "pub fn sample() {}\n"),
         (
@@ -2855,14 +2845,8 @@ fn the_text_files_note_skips_rows_already_served_and_selections_already_made() {
         &backend,
         r#"[row["path"] for row in search_text(query="hygiene rule", path_prefix="docs/")]"#,
     );
-    assert_eq!(value, json!(["docs/a.rs"]));
-    assert_eq!(
-        notes,
-        vec![
-            "call 1 search_text: Text files (docs, templates) in this selection also match; a glob naming them selects them."
-                .to_owned()
-        ]
-    );
+    assert_eq!(value, json!(["docs/a.rs", "docs/b.md"]));
+    assert!(notes.is_empty(), "{notes:?}");
 }
 
 #[test]

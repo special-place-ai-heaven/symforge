@@ -4014,7 +4014,7 @@ impl SymForgeServer {
     /// NOT for symbol name search (use search_symbols). NOT for file path search (use search_files).
     #[tool(
         name = "search_text",
-        description = "CODE-scoped search with context (literal/regex/AST); group_by='count' for exact per-file counts; tests excluded unless include_tests=true. Call sites: find_references. Not docs, names, or paths.",
+        description = "Search indexed code, docs and tests (literal/regex); AST searches code. Use include_tests=false to exclude tests; group_by='count' gives exact counts.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     pub(crate) async fn search_text_tool(
@@ -4033,7 +4033,7 @@ impl SymForgeServer {
     /// only the current source; other frozen source scopes arrive in Gate L.
     #[tool(
         name = "search_knowledge",
-        description = "Search the admitted knowledge corpus (Markdown/docs, not code) with provenance and coverage. Not code grep (search_text) or symbol names (search_symbols).",
+        description = "Search admitted documentation with provenance and coverage. Use search_text for line matches or search_symbols for symbol names.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -4292,7 +4292,6 @@ impl SymForgeServer {
                     .iter()
                     .flat_map(|found| found.files.iter().map(|file| file.path.as_str())),
             );
-            let hidden_documentation_note = execution.hidden_documentation_note();
             let mut output = render_search_text_output(
                 self,
                 generation,
@@ -4324,10 +4323,6 @@ impl SymForgeServer {
                     input.query.as_deref().unwrap_or_default(),
                     execution.effective_query.as_deref().unwrap_or_default()
                 ));
-            }
-            if let Some(note) = hidden_documentation_note {
-                output.push('\n');
-                output.push_str(&note);
             }
             checked_answer(
                 self,
@@ -18056,10 +18051,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_search_text_hides_generated_and_test_noise_by_default() {
+    async fn test_search_text_includes_ordinary_tests_but_hides_generated_by_default() {
         let server = make_server(make_live_index_ready(vec![
             make_file("src/real.rs", b"needle visible", vec![]),
-            make_file("tests/generated/noise.rs", b"needle hidden", vec![]),
+            make_file("tests/noise.rs", b"needle test", vec![]),
+            make_file("tests/generated/noise.rs", b"needle generated", vec![]),
         ]));
         let result = server
             .search_text(Parameters(super::SearchTextInput {
@@ -18097,8 +18093,12 @@ mod tests {
             "expected visible file: {result}"
         );
         assert!(
+            result.contains("tests/noise.rs"),
+            "ordinary test files should be included by default: {result}"
+        );
+        assert!(
             !result.contains("tests/generated/noise.rs"),
-            "generated/test noise should be hidden by default: {result}"
+            "generated files should remain hidden by default: {result}"
         );
     }
 
