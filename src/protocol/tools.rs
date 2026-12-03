@@ -216,6 +216,14 @@ fn statused_tool_result(
     Ok(ResultStatus::new(outcome_class).into_call_tool_result(text))
 }
 
+fn classify_curate_knowledge_output(text: &str) -> OutcomeClass {
+    if text.lines().next() == Some("status=unavailable") {
+        OutcomeClass::InternalFailure
+    } else {
+        classify_search_knowledge_output(text)
+    }
+}
+
 // The facade's path containment checks live in the shared STEL runtime so
 // the embedded facade refuses the same `path:` values MCP does.
 use crate::stel::runtime::{facade_path_is_repo_relative, path_is_within_bound_project};
@@ -4172,12 +4180,12 @@ impl SymForgeServer {
         params: Parameters<CurateKnowledgeInput>,
     ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
         if let Err(output) = super::knowledge_curation::validate_input(&params.0) {
-            let outcome_class = classify_search_knowledge_output(&output);
+            let outcome_class = classify_curate_knowledge_output(&output);
             return statused_tool_result(output, outcome_class);
         }
         let started = Instant::now();
         let output = self.curate_knowledge(params).await;
-        let outcome_class = classify_search_knowledge_output(&output);
+        let outcome_class = classify_curate_knowledge_output(&output);
         self.record_tool_completion(
             "curate_knowledge",
             &output,

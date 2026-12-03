@@ -213,7 +213,7 @@ pub const CODE_TOOL_OPS: &[CodeToolDescriptor] = &[
     CodeToolDescriptor {
         op: CodeToolOp::CurateKnowledge,
         name: "curate_knowledge",
-        summary: "Preview or apply hash-bound repository knowledge policy actions.",
+        summary: "Preview or apply hash-bound repository knowledge policy actions. Select the project on code_execute unless HTTP routing already selected it.",
         params: &[
             "actions",
             "if_source_review_hash",
@@ -228,7 +228,6 @@ pub const CODE_TOOL_OPS: &[CodeToolDescriptor] = &[
             "if_source_review_hash",
             "if_manifest_digest",
             "if_policy_digest",
-            "project",
         ],
         keywords: &["knowledge", "curate", "policy", "apply"],
     },

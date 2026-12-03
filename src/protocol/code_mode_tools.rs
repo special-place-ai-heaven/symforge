@@ -357,7 +357,7 @@ impl CodeToolBackend for McpCodeToolBackend {
                 "nested project selectors cannot change or fan out from the project pinned by code_execute",
             ));
         }
-        if !self.fixed_project
+        if (!self.fixed_project || op == CodeToolOp::CurateKnowledge)
             && op.descriptor().params.contains(&"project")
             && let Some(project) = &self.pinned_project_id
         {
@@ -725,7 +725,12 @@ impl SymForgeServer {
             }
         }
 
-        let (backend, project_generation) = {
+        let context = current_request_context();
+        let capabilities = context
+            .as_ref()
+            .and_then(|context| context.extensions.get::<RequestToolCapabilities>().copied());
+        let fixed_project = capabilities.is_some_and(|value| value.fixed_project);
+        let (backend, project_generation, fixed_project_key) = {
             let _guard = self.code_mode_activation_lane.lock().await;
             if let Some(refusal) = self.foreign_project_refusal(selector.as_deref()) {
                 return Ok(
@@ -734,23 +739,30 @@ impl SymForgeServer {
             }
             let shared = self.index.shared();
             let project_generation = shared.current_project_generation();
+            let repo_root = self.capture_repo_root();
+            let fixed_project_key = if fixed_project {
+                repo_root.as_deref().map(crate::daemon::project_key)
+            } else {
+                None
+            };
             let backend = LocalCodeBackend::new(
                 shared,
-                self.capture_repo_root(),
+                repo_root,
                 self.project_name.clone(),
                 self.capture_project_state_dir(),
             )
             .for_project_generation(project_generation);
-            (backend, project_generation)
+            (backend, project_generation, fixed_project_key)
         };
-        let context = current_request_context();
-        let capabilities = context
-            .as_ref()
-            .and_then(|context| context.extensions.get::<RequestToolCapabilities>().copied());
         let operator_tools = current_operator_tools();
+        let pinned_project_id = if fixed_project {
+            fixed_project_key
+        } else {
+            selector.clone()
+        };
         let (tool_backend, receiver, _) = code_tool_bridge(
             selector.clone(),
-            selector,
+            pinned_project_id,
             capabilities
                 .map(|value| value.allow_index_folder)
                 .unwrap_or(true),

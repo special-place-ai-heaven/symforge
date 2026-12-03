@@ -474,6 +474,297 @@ fn refusal(text: String) -> CallToolResponse {
 mod tests {
     use super::*;
 
+    use parking_lot::Mutex;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    fn curation_repo(name: &str, memory_only: bool) -> (tempfile::TempDir, SymForgeServer) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("docs")).expect("create docs directory");
+        std::fs::write(
+            root.join("docs/current.md"),
+            "# Current behavior\nThe repository serves byte-exact source.\n",
+        )
+        .expect("write knowledge fixture");
+        std::fs::create_dir_all(root.join("src")).expect("create source directory");
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn byte_exact() -> bool { true }\n",
+        )
+        .expect("write source fixture");
+        let index = crate::live_index::LiveIndex::load(&root).expect("load fixture index");
+        let watcher_info = Arc::new(Mutex::new(crate::watcher::WatcherInfo::default()));
+        let server = if memory_only {
+            SymForgeServer::new_with_state_placement(
+                index,
+                name.to_string(),
+                watcher_info,
+                Some(root),
+                None,
+                None,
+            )
+        } else {
+            SymForgeServer::new(index, name.to_string(), watcher_info, Some(root), None)
+        };
+        (dir, server)
+    }
+
+    fn curation_token(text: &str, name: &str) -> String {
+        text.split_whitespace()
+            .find_map(|field| field.strip_prefix(&format!("{name}=")))
+            .map(|value| value.trim_end_matches([',', ']']).to_string())
+            .unwrap_or_else(|| panic!("missing curation token {name}"))
+    }
+
+    fn curation_digest(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    async fn curation_preview_arguments(server: &SymForgeServer, root: &std::path::Path) -> Value {
+        let review = server
+            .dispatch_tool_for_tests(
+                "review_knowledge",
+                json!({"mode": "remediation", "source_scope": "current", "limit": 20}),
+            )
+            .await;
+        let review_hash = curation_token(&review, "review_hash");
+        let manifest_digest = curation_token(&review, "manifest_digest");
+        let policy_digest = curation_token(&review, "policy_digest");
+        let lines = review.lines().collect::<Vec<_>>();
+        let dossier_starts = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| line.starts_with("dossier unit=").then_some(index))
+            .collect::<Vec<_>>();
+        let dossier = dossier_starts
+            .iter()
+            .enumerate()
+            .map(|(position, start)| {
+                let end = dossier_starts
+                    .get(position + 1)
+                    .copied()
+                    .unwrap_or(lines.len());
+                lines[*start..end].join("\n")
+            })
+            .find(|candidate| {
+                candidate.contains("proposal.unmet_preconditions=[]")
+                    || candidate.contains("proposal.unmet_preconditions=[requires_user_judgment]")
+            })
+            .expect("review includes an approvable curation dossier");
+        let action_id = curation_token(&dossier, "action_id");
+        let path = curation_token(&dossier, "unit");
+        let content_hash = curation_token(&dossier, "content_hash");
+        let range = curation_token(&dossier, "bytes");
+        let (start, end) = range.split_once("..").expect("dossier byte range");
+        let start = start.parse::<u32>().expect("range start");
+        let end = end.parse::<u32>().expect("range end");
+        let bytes = std::fs::read(root.join(&path)).expect("read reviewed unit");
+        let unit_hash = curation_digest(
+            bytes
+                .get(start as usize..end as usize)
+                .expect("reviewed unit range"),
+        );
+        json!({
+            "actions": [{
+                "action_id": action_id,
+                "mutation": {
+                    "operation": "upsert",
+                    "entry": {
+                        "entry_id": "serve-preview-entry",
+                        "target": {
+                            "path": path,
+                            "content_hash": content_hash,
+                            "unit_byte_range": [start, end],
+                            "unit_hash": unit_hash
+                        },
+                        "lifecycle": "unknown",
+                        "evidence": [],
+                        "justification_code": "approved-review"
+                    }
+                }
+            }],
+            "if_source_review_hash": review_hash,
+            "if_manifest_digest": manifest_digest,
+            "if_policy_digest": policy_digest
+        })
+    }
+
+    fn curation_script(arguments: &Value, foreign_project: Option<&str>) -> String {
+        let foreign = foreign_project
+            .map(|project| format!(", project={}", json!(project)))
+            .unwrap_or_default();
+        format!(
+            "preview = curate_knowledge(actions={}, if_source_review_hash={}, if_manifest_digest={}, if_policy_digest={}{})\n{{\"preview\": preview}}",
+            arguments["actions"],
+            arguments["if_source_review_hash"],
+            arguments["if_manifest_digest"],
+            arguments["if_policy_digest"],
+            foreign
+        )
+    }
+
+    #[tokio::test]
+    async fn release_review_medium_fixed_project_curation_preview_is_scoped() {
+        let _surface = crate::protocol::surface_probe::SurfaceEnvVarGuard::set(
+            "SYMFORGE_SURFACE",
+            Some("full"),
+        );
+        let _tools = crate::protocol::surface_probe::SurfaceEnvVarGuard::set(
+            "SYMFORGE_TOOLS",
+            Some("code_execute,curate_knowledge"),
+        );
+        let _output = crate::protocol::surface_probe::SurfaceEnvVarGuard::set(
+            "SYMFORGE_CODE_OUTPUT",
+            Some("json"),
+        );
+        let (primary_dir, primary) = curation_repo("primary", false);
+        let (secondary_dir, secondary) = curation_repo("secondary", true);
+        let preview_arguments = curation_preview_arguments(&primary, primary_dir.path()).await;
+        let policy_path = primary_dir.path().join(".symforge-knowledge.toml");
+        let unavailable_arguments =
+            curation_preview_arguments(&secondary, secondary_dir.path()).await;
+        let unavailable_policy_path = secondary_dir.path().join(".symforge-knowledge.toml");
+        let mut front = SymForgeServer::new(
+            crate::live_index::LiveIndex::empty(),
+            "serve-front".to_string(),
+            Arc::new(Mutex::new(crate::watcher::WatcherInfo::default())),
+            None,
+            None,
+        );
+        front.serve_projects = Some(Arc::new(ServeProjects::new(
+            vec![
+                ServedRepo {
+                    alias: "primary".to_string(),
+                    server: primary,
+                },
+                ServedRepo {
+                    alias: "secondary".to_string(),
+                    server: secondary,
+                },
+            ],
+            false,
+            None,
+        )));
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let server_task = tokio::spawn(async move {
+            let service = rmcp::serve_server(front, server_io).await.unwrap();
+            service.waiting().await.unwrap();
+        });
+        let (reader, mut writer) = tokio::io::split(client_io);
+        let mut lines = BufReader::new(reader).lines();
+        for request in [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-11-25", "capabilities": {},
+                "clientInfo": {"name": "serve-curation-test", "version": "0.1.0"},
+            }}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        ] {
+            writer
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            if request["id"].as_u64() == Some(1) {
+                tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+            }
+        }
+
+        let preview_script = curation_script(&preview_arguments, None);
+        let preview_request = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "code_execute", "arguments": {"project": "primary", "code": preview_script},
+        }});
+        writer
+            .write_all(format!("{preview_request}\n").as_bytes())
+            .await
+            .unwrap();
+        let preview_line =
+            tokio::time::timeout(std::time::Duration::from_secs(15), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        let preview: Value = serde_json::from_str(&preview_line).unwrap();
+        let preview_text = preview["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(preview_text.contains("status=preview"));
+        assert_eq!(preview["result"]["isError"], false);
+        assert!(!policy_path.exists());
+
+        let foreign_script = curation_script(&preview_arguments, Some("secondary"));
+        let foreign_request = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+            "name": "code_execute", "arguments": {"project": "primary", "code": foreign_script},
+        }});
+        writer
+            .write_all(format!("{foreign_request}\n").as_bytes())
+            .await
+            .unwrap();
+        let foreign_line =
+            tokio::time::timeout(std::time::Duration::from_secs(15), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        let foreign: Value = serde_json::from_str(&foreign_line).unwrap();
+        let foreign_text = foreign["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(foreign_text.contains("nested project selectors cannot change or fan out"));
+        assert_eq!(foreign["result"]["isError"], true);
+        let foreign_outcome: Value = serde_json::from_str(foreign_text).unwrap();
+        assert_eq!(
+            foreign_outcome["value"]["preview"]["error"],
+            "project_routing"
+        );
+        assert!(!policy_path.exists());
+
+        let unavailable_script = curation_script(&unavailable_arguments, None).replacen(
+            "curate_knowledge(",
+            r#"curate_knowledge(apply=True, idempotency_key="memory-only-curation", "#,
+            1,
+        );
+        let unavailable_request = json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+            "name": "code_execute", "arguments": {"project": "secondary", "code": unavailable_script},
+        }});
+        writer
+            .write_all(format!("{unavailable_request}\n").as_bytes())
+            .await
+            .unwrap();
+        let unavailable_line =
+            tokio::time::timeout(std::time::Duration::from_secs(15), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        let unavailable: Value = serde_json::from_str(&unavailable_line).unwrap();
+        let unavailable_text = unavailable["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            unavailable_text.contains("status=unavailable"),
+            "{unavailable_text}"
+        );
+        assert_eq!(unavailable["result"]["isError"], true);
+        assert_eq!(
+            unavailable["result"]["_meta"]["symforge/result_status"]["outcome_class"],
+            "internal_failure"
+        );
+        assert!(!unavailable_policy_path.exists());
+
+        writer.shutdown().await.unwrap();
+        drop(writer);
+        drop(lines);
+        server_task.await.unwrap();
+    }
+
     #[test]
     fn take_selectors_removes_both_and_rejects_non_strings() {
         let mut arguments = serde_json::json!({"query": "x", "project": "a", "projects": ["b"]})
