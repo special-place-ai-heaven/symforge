@@ -498,7 +498,6 @@ const WIRED_PRODUCTION_FILES: &[&str] = &[
     "src/embed/parity/host/request_check.rs",
     // Feature 037: pure-Rust Code Mode read-only backend routes through shared guidance + activation.
     "src/codemode/backend.rs",
-    "src/codemode/runner.rs",
 ];
 
 /// The frozen publication_roots census (C4): the state structs that retired

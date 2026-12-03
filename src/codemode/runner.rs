@@ -322,7 +322,7 @@ fn near_name_error(name: &str) -> Option<MontyException> {
         .iter()
         .map(|desc| desc.name)
         .collect();
-    let near = crate::index_lifecycle::guidance::request_refusal::did_you_mean(name, &names)?;
+    let near = crate::protocol::tool_contract::did_you_mean(name, &names)?;
     Some(MontyException::new(
         ExcType::NameError,
         Some(format!(
