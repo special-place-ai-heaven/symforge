@@ -180,6 +180,47 @@ Pinpoint root causes without reading unrelated files into context.
 ",
         references: &[],
     },
+    SkillSpec {
+        name: "security-review",
+        description: "Review indexed files for hardcoded-secret findings using metadata-only results and explicit coverage checks.",
+        required_tools: &["code_search", "code_execute"],
+        workflow: "List masked-secret finding metadata, check coverage, preview remediation separately, then rerun the review.",
+        skill_md: r#"---
+name: security-review
+description: Review indexed files for hardcoded-secret findings using metadata-only results and explicit coverage checks.
+---
+
+<!-- SYMFORGE MANAGED SKILL -->
+
+# Security Review with SymForge
+
+Use the read-only `secret_findings` operation to review indexed content. It returns metadata only, including repository-relative paths, line numbers, tier, rule ID, key name, shape, path class, and a finding ID when one is available. Keep reports limited to those fields and the coverage counts. Do not copy, infer, or request secret values.
+
+## Review workflow
+
+1. Discover the current `secret_findings` signature and return shape with `code_search`.
+2. Run a scoped metadata review with `code_execute`.
+
+```python
+report = secret_findings(path_prefix="src", limit=100, min_tier="likely")
+{
+    "findings": report["findings"],
+    "total": report["total"],
+    "omitted_rows": report["omitted_rows"],
+    "below_min_tier": report["below_min_tier"],
+    "unscanned_count": report["unscanned_count"],
+    "unscanned_files": report["unscanned_files"],
+    "next_step": report["next_step"],
+}
+```
+
+3. Use `path_prefix` to scope to a repository-relative file or directory. `limit` bounds listed rows (default 100, maximum 1000). Check `omitted_rows` before treating the listing as complete. `min_tier` accepts `provider`, `likely`, or `low`. Check `below_min_tier` and rerun without the filter to include lower-confidence rows.
+4. Report findings with location and rule/tier/ID metadata only. Never include secret bytes, masked-string copies, nearby source, or values reconstructed from shapes.
+5. Account for unscanned files, filtered tiers, and omitted rows in reports. `next_step` can identify snapshot-restored files that are still unverified. Report the scope actually checked, including when it has zero findings. Review unscanned files outside SymForge using an approved process, and rerun after indexing or verification changes.
+6. For separate remediation, use `secret_remediate` with a non-empty list of actionable finding IDs. Preview the change first and keep any diff out of the report. Follow the harness's write approval rules for apply. Dismissing a finding requires operator approval outside MCP. Rerun `secret_findings` after remediation to confirm the resulting metadata and coverage.
+"#,
+        references: &[],
+    },
 ];
 
 #[derive(Debug)]
@@ -480,10 +521,19 @@ mod tests {
             .iter()
             .map(|entry| entry.skill.frontmatter.name.as_str())
             .collect();
-        assert_eq!(names, ["code-mode", "safe-refactor", "triage-debug"]);
+        assert_eq!(
+            names,
+            [
+                "code-mode",
+                "safe-refactor",
+                "security-review",
+                "triage-debug"
+            ]
+        );
         for (name, reference) in [
             ("code-mode", Some("patterns.md")),
             ("safe-refactor", Some("checklist.md")),
+            ("security-review", None),
             ("triage-debug", None),
         ] {
             let canonical = format!("skill://{name}");
@@ -534,9 +584,37 @@ mod tests {
     }
 
     #[test]
+    fn security_review_skill_uses_metadata_only_secret_findings_and_surfaces_coverage() {
+        let catalog = embedded_catalog();
+        let uri = "skill://security-review/SKILL.md";
+        let skill = catalog.get_skill(uri).unwrap();
+        assert_eq!(skill.skill.frontmatter.name, "security-review");
+        let resource = catalog.read_resource(uri).unwrap().unwrap();
+        let ResourceContents::TextResourceContents { text, .. } = &resource.contents[0] else {
+            panic!("expected a Markdown resource");
+        };
+        for expected in [
+            "secret_findings(path_prefix=\"src\", limit=100, min_tier=\"likely\")",
+            "metadata only",
+            "omitted_rows",
+            "below_min_tier",
+            "unscanned_files",
+            "unverified",
+            "Dismissing a finding requires operator approval outside MCP",
+            "Rerun `secret_findings`",
+        ] {
+            assert!(
+                text.contains(expected),
+                "security-review skill missing {expected}"
+            );
+        }
+        assert!(code_workflow_summary().contains("# security-review:"));
+    }
+
+    #[test]
     fn embedded_skills_validate_match_manifests_and_use_exact_code_mode_signatures() {
         let catalog = embedded_catalog();
-        assert_eq!(catalog.skills.len(), 3);
+        assert_eq!(catalog.skills.len(), 4);
 
         for compiled in &catalog.skills {
             let skill = &compiled.skill;
@@ -652,7 +730,7 @@ mod tests {
             .unwrap();
 
         let skills = rpc(&mut writer, &mut lines, 2, "skills/list", json!({})).await;
-        assert_eq!(skills["skills"].as_array().unwrap().len(), 3);
+        assert_eq!(skills["skills"].as_array().unwrap().len(), 4);
 
         let one = rpc(
             &mut writer,

@@ -6560,6 +6560,7 @@ url = 'http://127.0.0.1:9/mcp'
             ("code-mode", "references/patterns.md"),
             ("safe-refactor", "SKILL.md"),
             ("safe-refactor", "references/checklist.md"),
+            ("security-review", "SKILL.md"),
             ("triage-debug", "SKILL.md"),
         ] {
             let path = root.join(name).join(relative);
@@ -6574,7 +6575,7 @@ url = 'http://127.0.0.1:9/mcp'
             };
             assert_eq!(local_bytes, text.as_bytes());
         }
-        assert_eq!(std::fs::read_dir(root).unwrap().count(), 3);
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 4);
     }
 
     #[test]

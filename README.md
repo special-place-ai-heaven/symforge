@@ -133,7 +133,7 @@ Details: [Tool Reference, Code Mode and CLI](https://github.com/special-place-ai
 
 `symforge init` supports 13 MCP clients: `claude`, `claude-desktop`, `codex`, `gemini`, `grok`, `kilo-code`, `cursor`, `omp`, `cline`, `roo`, `vscode`, `copilot`, `continue`. Bare `symforge init` (`--client all`) configures installed user-scope clients, prints `skipped:` for absent ones (always including `skipped: Kilo Code ...`), and never writes workspace-local configs (`kilo-code`, `roo`, `vscode`, `continue`) unless you name `--client <name>` inside that repository. `symforge init --scan` previews HTTP attach state without writing (`--apply --serve-url <URL>` writes it).
 
-For code-mode installations in Claude Code, Codex, Oh My Pi and OpenCode, init installs `code-mode`, `safe-refactor` and `triage-debug` in the harness's skills directory. These files match the skills served over MCP and work when the client cannot discover MCP skills. `code_search` introduces the workflows before listing tool signatures. Add `--code-skill` for the separate shell-only `symforge-code` skill.
+For code-mode installations in Claude Code, Codex, Oh My Pi and OpenCode, init installs `code-mode`, `safe-refactor`, `security-review`, and `triage-debug` in the harness's skills directory. These files match the skills served over MCP and work when the client cannot discover MCP skills. `code_search` introduces the workflows before listing tool signatures. Add `--code-skill` for the separate shell-only `symforge-code` skill.
 
 After upgrades, the Claude Code session-start hook refreshes the versioned SymForge blocks in the user-level `CLAUDE.md` and `AGENTS.md` and their managed workflow skill files. The next session loads the refreshed instructions.
 
