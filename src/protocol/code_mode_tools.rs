@@ -213,7 +213,9 @@ async fn drive_nested_tool_calls(
                                 .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
                                 .collect::<Vec<_>>()
                                 .join("\n");
-                            if result.is_error == Some(true) {
+                            if result.is_error == Some(true)
+                                || (op == CodeToolOp::IndexFolder && !text.starts_with("Indexed "))
+                            {
                                 Err(CodeBackendError::refusal("tool_error", text))
                             } else {
                                 Ok(CodeToolResult {

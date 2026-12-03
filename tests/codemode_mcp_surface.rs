@@ -881,6 +881,72 @@ async fn code_surface_refusal_names_the_matching_code_function() {
 }
 
 #[tokio::test]
+async fn failed_nested_index_folder_keeps_the_current_project_readable() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _tools = stel_surface_env::EnvVarGuard::set(
+        "SYMFORGE_TOOLS",
+        "code_execute,index_folder,search_symbols",
+    );
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let (dir, server) = build_server_fixture();
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let server_task = tokio::spawn(async move {
+        let service = rmcp::serve_server(server, server_io).await.unwrap();
+        service.waiting().await.unwrap();
+    });
+    let missing = serde_json::to_string(&dir.path().join("missing")).unwrap();
+    let code = format!(
+        "failed = index_folder(path={missing})\n\
+         matches = search_symbols(query=\"add_pair\", kind=\"fn\")\n\
+         {{\"result\": failed, \"read_count\": len(matches)}}"
+    );
+    let (reader, mut writer) = tokio::io::split(client_io);
+    let mut lines = BufReader::new(reader).lines();
+    let mut response = Value::Null;
+    for request in [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "nested-index-test", "version": "0.1.0"},
+        }}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "code_execute", "arguments": {"code": code},
+        }}),
+    ] {
+        writer
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        if let Some(id) = request["id"].as_u64() {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            response = serde_json::from_str(&line).unwrap();
+            assert_eq!(response["id"], id);
+        }
+    }
+    writer.shutdown().await.unwrap();
+    drop(writer);
+    drop(lines);
+    server_task.await.unwrap();
+
+    assert_eq!(response["result"]["isError"], false);
+    let outcome: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(outcome["value"]["result"]["error"], "tool_error");
+    assert!(
+        outcome["value"]["result"]["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("Path does not exist: "))
+    );
+    assert_eq!(outcome["value"]["read_count"], 1);
+}
+
+#[tokio::test]
 async fn code_search_and_code_execute_and_symforge_edit_and_status_chain_e2e() {
     let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
     let (_dir, server) = build_server_fixture();
