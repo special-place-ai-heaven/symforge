@@ -114,6 +114,11 @@ async fn drive_nested_tool_calls(
 ) {
     while let Some(call) = receiver.recv().await {
         let op = call.op;
+        let additive_index_open = op == CodeToolOp::IndexFolder
+            && serde_json::from_value::<super::tools::IndexFolderInput>(Value::Object(
+                call.kwargs.clone(),
+            ))
+            .is_ok_and(|input| input.add == Some(true));
         let needs_daemon_scope_guard = (op == CodeToolOp::IndexFolder
             || !op.descriptor().params.contains(&"project"))
             && server.daemon_client.is_some();
@@ -154,6 +159,15 @@ async fn drive_nested_tool_calls(
         };
         let _scope_guard = scope_guard;
         let _local_scope_guard = local_scope_guard;
+        let daemon_active_project_before = if additive_index_open && !daemon_scope_guard_missing {
+            if let Some(daemon) = &server.daemon_client {
+                Some(daemon.read().await.active_project_id())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let secret_wrong_scope = if op == CodeToolOp::SecretRemediate {
             if let Some(daemon) = server.daemon_client.as_ref() {
                 let client = daemon.read().await;
@@ -189,7 +203,7 @@ async fn drive_nested_tool_calls(
         } else {
             let request =
                 rmcp::model::CallToolRequestParams::new(op.as_str()).with_arguments(call.kwargs);
-            NESTED_CODE_TOOL_DISPATCH
+            let dispatched = NESTED_CODE_TOOL_DISPATCH
                 .scope(
                     true,
                     super::with_code_execute_no_proxy_retry(
@@ -202,8 +216,16 @@ async fn drive_nested_tool_calls(
                         "tool_dispatch",
                         "nested MCP tool dispatch failed; sensitive transport details were withheld",
                     )
-                })
-                .and_then(|mut response| {
+                });
+            let rebinds_project = if let (Some(before), Some(daemon)) = (
+                daemon_active_project_before.as_deref(),
+                server.daemon_client.as_ref(),
+            ) {
+                daemon.read().await.active_project_id() != before
+            } else {
+                op.rebinds_project()
+            };
+            dispatched.and_then(|mut response| {
                     super::mask_strict_secret_values(&mut response);
                     match response {
                         rmcp::model::CallToolResponse::Complete(result) => {
@@ -221,7 +243,7 @@ async fn drive_nested_tool_calls(
                                 Ok(CodeToolResult {
                                     value: Value::String(text),
                                     invalidate_generation: op.invalidates_generation(),
-                                    rebinds_project: op.rebinds_project(),
+                                    rebinds_project,
                                 })
                             }
                         }

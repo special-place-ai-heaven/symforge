@@ -947,6 +947,159 @@ async fn failed_nested_index_folder_keeps_the_current_project_readable() {
 }
 
 #[tokio::test]
+async fn additive_index_folder_keeps_daemon_code_execute_bound_to_home_project() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _tools = stel_surface_env::EnvVarGuard::set(
+        "SYMFORGE_TOOLS",
+        "code_execute,index_folder,search_symbols",
+    );
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+
+    let home = TempDir::new().expect("home project");
+    std::fs::create_dir_all(home.path().join("src")).expect("create home source directory");
+    std::fs::write(
+        home.path().join("src/home.rs"),
+        "pub fn home_only_symbol() -> bool { true }\n",
+    )
+    .expect("write home source");
+    let second = TempDir::new().expect("second project");
+    std::fs::create_dir_all(second.path().join("src")).expect("create second source directory");
+    std::fs::write(
+        second.path().join("src/second.rs"),
+        "pub fn second_only_symbol() -> bool { true }\n",
+    )
+    .expect("write second source");
+
+    let daemon_home = TempDir::new().expect("daemon home");
+    let control_state = ControlStateDir::new(daemon_home.path().to_path_buf());
+    let loopback = std::net::Ipv4Addr::LOCALHOST.to_string();
+    let daemon = spawn_daemon_at(&loopback, &control_state)
+        .await
+        .expect("spawn isolated daemon");
+    let session = connect_existing_session_at(
+        home.path(),
+        "mcp-code-additive-index-test",
+        Some(std::process::id()),
+        &control_state,
+    )
+    .await
+    .expect("connect daemon session")
+    .expect("daemon session available");
+    let server = SymForgeServer::new_daemon_proxy(session.clone());
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let server_task = tokio::spawn(async move {
+        let service = rmcp::serve_server(server, server_io).await.unwrap();
+        service.waiting().await.unwrap();
+    });
+    let (reader, mut writer) = tokio::io::split(client_io);
+    let mut lines = BufReader::new(reader).lines();
+    let second_path = serde_json::to_string(second.path()).expect("serialize second project path");
+    let before_code =
+        "{\"home_count\": len(search_symbols(query=\"home_only_symbol\", kind=\"fn\"))}";
+    let after_code = format!(
+        "opened_bool = index_folder(path={second_path}, add=True)\n\
+         native_matches = search_symbols(query=\"home_only_symbol\", kind=\"fn\")\n\
+         opened_string = index_folder(path={second_path}, add=\"true\")\n\
+         string_matches = search_symbols(query=\"home_only_symbol\", kind=\"fn\")\n\
+         {{\"opened_bool\": opened_bool, \"native_matches\": native_matches, \"opened_string\": opened_string, \"string_matches\": string_matches}}"
+    );
+    let requests = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "additive-index-test", "version": "0.1.0"},
+        }}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "code_execute", "arguments": {"code": before_code},
+        }}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+            "name": "code_execute", "arguments": {"code": after_code},
+        }}),
+    ];
+    let mut before = Value::Null;
+    let mut after = Value::Null;
+    for request in requests {
+        writer
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .expect("write request");
+        if let Some(id) = request["id"].as_u64() {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(30), lines.next_line())
+                .await
+                .expect("response timeout")
+                .expect("read response")
+                .expect("response line");
+            let response: Value = serde_json::from_str(&line).expect("response JSON");
+            assert_eq!(response["id"], id);
+            match id {
+                2 => before = response,
+                3 => after = response,
+                _ => {}
+            }
+        }
+    }
+    writer.shutdown().await.expect("close client");
+    drop(writer);
+    drop(lines);
+    server_task.await.expect("server task");
+    let _ = session.close().await;
+    let _ = daemon.shutdown_tx.send(());
+
+    assert_eq!(before["result"]["isError"], false);
+    assert_eq!(after["result"]["isError"], false);
+    let before_body: Value = serde_json::from_str(
+        before["result"]["content"][0]["text"]
+            .as_str()
+            .expect("baseline code_execute text"),
+    )
+    .expect("baseline JSON result");
+    let after_body: Value = serde_json::from_str(
+        after["result"]["content"][0]["text"]
+            .as_str()
+            .expect("code_execute text"),
+    )
+    .expect("JSON result");
+    assert_eq!(before_body["status"], "ok", "{before_body}");
+    assert_eq!(before_body["value"]["home_count"], 1, "{before_body}");
+    assert_eq!(after_body["status"], "ok", "{after_body}");
+    assert!(
+        after_body["value"]["opened_bool"]
+            .as_str()
+            .is_some_and(|opened| opened.starts_with("Indexed ")),
+        "native additive index_folder did not succeed: {after_body}"
+    );
+    assert_eq!(
+        after_body["value"]["native_matches"][0]["name"], "home_only_symbol",
+        "nested read after native True left HOME: {after_body}"
+    );
+    assert!(
+        after_body["value"]["opened_string"]
+            .as_str()
+            .is_some_and(|opened| opened.starts_with("Indexed ")),
+        "string additive index_folder did not succeed: {after_body}"
+    );
+    assert_eq!(
+        after_body["value"]["string_matches"][0]["name"], "home_only_symbol",
+        "nested read after string 'true' left HOME: {after_body}"
+    );
+    assert!(
+        !after_body.to_string().contains("fresh_run_required"),
+        "additive index_folder must not force a new script: {after_body}"
+    );
+    let before_project = before["result"]["_meta"]["symforge/project_evidence"]["project_id"]
+        .as_str()
+        .expect("baseline project evidence")
+        .to_owned();
+    let after_project = after["result"]["_meta"]["symforge/project_evidence"]["project_id"]
+        .as_str()
+        .expect("post-index project evidence")
+        .to_owned();
+    assert_eq!(after_project, before_project);
+}
+
+#[tokio::test]
 async fn nested_checkpoint_failure_is_outer_error_and_success_is_verified() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
