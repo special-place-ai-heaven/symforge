@@ -4580,7 +4580,7 @@ mod tests {
     #[test]
     fn secret_detector_locations_match_ripgrep_on_synthetic_fixtures() {
         use std::io::Write;
-        use std::process::{Command, Stdio};
+        use std::process::Stdio;
         use std::time::Instant;
 
         let password_key = ["pass", "word"].concat();
@@ -4608,7 +4608,7 @@ mod tests {
 
         let pattern = r#"(?i)(?:password|api[_-]?key)["']?\s*[:=]\s*["'][^"'\n]{8,}["']"#;
         let rg_started = Instant::now();
-        let child = Command::new("rg")
+        let child = crate::process_util::hidden_command("rg")
             .args([
                 "--no-config",
                 "--no-heading",

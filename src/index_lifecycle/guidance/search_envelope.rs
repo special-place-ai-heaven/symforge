@@ -511,7 +511,9 @@ mod tests {
             "symbol anchors `src/lib.rs:7`",
         );
         assert!(
-            suppressed.contains("\nScope: repo-wide; tests filter active (heuristic)"),
+            suppressed
+                .lines()
+                .any(|line| line.strip_prefix("Scope: ") == Some(super::DEFAULT_TEXT_SEARCH_SCOPE)),
             "{suppressed}"
         );
 

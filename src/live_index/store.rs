@@ -13464,11 +13464,15 @@ mod tests {
         let kind = "PRIVATE";
         let canary = "synthetic-key-block-body";
         let password_kw = ["pass", "word"].concat();
-        let generic = format!("{password_kw}={}\n", runtime_canary());
+        let credential = runtime_canary();
+        let placeholder = format!("{password_kw}=example\n");
+        let assignments = format!("{placeholder}{password_kw}={credential}\n");
         write_file(
             tmp.path(),
             ".env.example",
-            &format!("{generic}-----BEGIN {kind} KEY-----\n{canary}\n-----END {kind} KEY-----\n"),
+            &format!(
+                "{assignments}-----BEGIN {kind} KEY-----\n{canary}\n-----END {kind} KEY-----\n"
+            ),
         );
 
         let shared = LiveIndex::load(tmp.path()).expect("safe template fixture must load");
@@ -13476,15 +13480,17 @@ mod tests {
         let file = index
             .get_file(".env.example")
             .expect("a template is indexed like any text file");
-        assert_eq!(file.masks().len(), 1, "the detector still runs on it");
-        assert_eq!(file.masks()[0].rule_id, "secret.private-key-envelope");
+        assert_eq!(file.masks().len(), 2);
+        assert_eq!(file.masks()[0].rule_id, "secret.context-assignment");
+        assert_eq!(file.masks()[1].rule_id, "secret.private-key-envelope");
         let expected = format!(
-            "{generic}-----BEGIN {kind} KEY-----\n{}\n-----END {kind} KEY-----\n",
+            "{placeholder}{password_kw}={}\n-----BEGIN {kind} KEY-----\n{}\n-----END {kind} KEY-----\n",
+            "*".repeat(credential.len()),
             "*".repeat(canary.len())
         );
         assert!(
             file.content == expected.as_bytes(),
-            "the key body is served masked and the generic template setting is preserved"
+            "the placeholder must remain visible and both credential shapes must be masked"
         );
     }
 
