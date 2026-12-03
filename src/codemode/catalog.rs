@@ -27,6 +27,429 @@ pub enum CodeReadOp {
     SecretFindings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CodeToolOp {
+    Health,
+    CheckpointNow,
+    Explore,
+    ValidateFileSyntax,
+    ReviewKnowledge,
+    CurateKnowledge,
+    AnalyzeFileImpact,
+    IndexFolder,
+    SecretRemediate,
+    Ask,
+    Conventions,
+    ContextInventory,
+    BatchEdit,
+    BatchInsert,
+    BatchRename,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeToolDescriptor {
+    pub op: CodeToolOp,
+    pub name: &'static str,
+    pub summary: &'static str,
+    pub params: &'static [&'static str],
+    pub required: &'static [&'static str],
+    pub keywords: &'static [&'static str],
+}
+
+impl CodeToolOp {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Health => "health",
+            Self::CheckpointNow => "checkpoint_now",
+            Self::Explore => "explore",
+            Self::ValidateFileSyntax => "validate_file_syntax",
+            Self::ReviewKnowledge => "review_knowledge",
+            Self::CurateKnowledge => "curate_knowledge",
+            Self::AnalyzeFileImpact => "analyze_file_impact",
+            Self::IndexFolder => "index_folder",
+            Self::SecretRemediate => "secret_remediate",
+            Self::Ask => "ask",
+            Self::Conventions => "conventions",
+            Self::ContextInventory => "context_inventory",
+            Self::BatchEdit => "batch_edit",
+            Self::BatchInsert => "batch_insert",
+            Self::BatchRename => "batch_rename",
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        CODE_TOOL_OPS
+            .iter()
+            .find(|desc| desc.name == name)
+            .map(|desc| desc.op)
+    }
+
+    #[must_use]
+    pub fn descriptor(self) -> &'static CodeToolDescriptor {
+        CODE_TOOL_OPS
+            .iter()
+            .find(|desc| desc.op == self)
+            .expect("every CodeToolOp has a canonical descriptor")
+    }
+
+    #[must_use]
+    pub const fn is_mutating(self) -> bool {
+        matches!(
+            self,
+            Self::CheckpointNow
+                | Self::CurateKnowledge
+                | Self::AnalyzeFileImpact
+                | Self::IndexFolder
+                | Self::SecretRemediate
+                | Self::BatchEdit
+                | Self::BatchInsert
+                | Self::BatchRename
+        )
+    }
+
+    #[must_use]
+    pub const fn invalidates_generation(self) -> bool {
+        matches!(
+            self,
+            Self::CurateKnowledge
+                | Self::AnalyzeFileImpact
+                | Self::SecretRemediate
+                | Self::BatchEdit
+                | Self::BatchInsert
+                | Self::BatchRename
+        )
+    }
+
+    #[must_use]
+    pub const fn rebinds_project(self) -> bool {
+        matches!(self, Self::IndexFolder)
+    }
+}
+
+pub const CODE_TOOL_OPS: &[CodeToolDescriptor] = &[
+    CodeToolDescriptor {
+        op: CodeToolOp::Health,
+        name: "health",
+        summary: "Inspect repository health, index state, verification and quarantine details.",
+        params: &["quarantine_limit", "quarantine_offset"],
+        required: &[],
+        keywords: &["health", "index", "quarantine", "watcher"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::CheckpointNow,
+        name: "checkpoint_now",
+        summary: "Persist the current index snapshot, optionally verifying it after writing.",
+        params: &["verify_after_write", "export_artifact"],
+        required: &[],
+        keywords: &["checkpoint", "snapshot", "persist", "verify"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::Explore,
+        name: "explore",
+        summary: "Explore a repository concept across symbols, text and files.",
+        params: &[
+            "project",
+            "query",
+            "limit",
+            "depth",
+            "include_noise",
+            "include_vendor",
+            "include_personal_tooling",
+            "language",
+            "path_prefix",
+            "estimate",
+            "max_tokens",
+        ],
+        required: &["query"],
+        keywords: &["explore", "concept", "topic", "discover"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::ValidateFileSyntax,
+        name: "validate_file_syntax",
+        summary: "Validate a file's current syntax against its parser.",
+        params: &["project", "path"],
+        required: &["path"],
+        keywords: &["syntax", "validate", "parse", "file"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::ReviewKnowledge,
+        name: "review_knowledge",
+        summary: "Review repository knowledge as a summary, document or remediation plan.",
+        params: &[
+            "mode",
+            "path",
+            "path_prefix",
+            "source_scope",
+            "project",
+            "projects",
+            "limit",
+            "max_tokens",
+        ],
+        required: &["mode"],
+        keywords: &["knowledge", "review", "remediation", "summary"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::CurateKnowledge,
+        name: "curate_knowledge",
+        summary: "Preview or apply hash-bound repository knowledge policy actions.",
+        params: &[
+            "actions",
+            "if_source_review_hash",
+            "if_manifest_digest",
+            "if_policy_digest",
+            "idempotency_key",
+            "apply",
+            "project",
+        ],
+        required: &[
+            "actions",
+            "if_source_review_hash",
+            "if_manifest_digest",
+            "if_policy_digest",
+            "project",
+        ],
+        keywords: &["knowledge", "curate", "policy", "apply"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::AnalyzeFileImpact,
+        name: "analyze_file_impact",
+        summary: "Analyze one changed file and its historical co-change context.",
+        params: &[
+            "project",
+            "path",
+            "new_file",
+            "include_co_changes",
+            "co_changes_limit",
+            "estimate",
+        ],
+        required: &["path"],
+        keywords: &["impact", "file", "changes", "history"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::IndexFolder,
+        name: "index_folder",
+        summary: "Open or activate a repository root for this server session.",
+        params: &["path", "idempotency_key", "add", "allow_protected_root"],
+        required: &["path"],
+        keywords: &["index", "folder", "root", "open"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::SecretRemediate,
+        name: "secret_remediate",
+        summary: "Preview or apply a secret remediation without returning secret bytes.",
+        params: &[
+            "scope",
+            "finding_ids",
+            "action",
+            "preview",
+            "idempotency_key",
+        ],
+        required: &["scope", "finding_ids", "action"],
+        keywords: &["secret", "remediate", "preview", "externalize"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::Ask,
+        name: "ask",
+        summary: "Ask a natural-language question about the indexed repository.",
+        params: &["project", "query", "max_tokens"],
+        required: &["query"],
+        keywords: &["ask", "question", "natural", "language"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::Conventions,
+        name: "conventions",
+        summary: "Inspect repository conventions inferred from project files.",
+        params: &[],
+        required: &[],
+        keywords: &["conventions", "style", "patterns"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::ContextInventory,
+        name: "context_inventory",
+        summary: "Inspect context loaded and referenced in the current session.",
+        params: &[],
+        required: &[],
+        keywords: &["context", "inventory", "session"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::BatchEdit,
+        name: "batch_edit",
+        summary: "Plan or atomically apply a batch of structural symbol edits.",
+        params: &[
+            "project",
+            "edits",
+            "rewrite",
+            "dry_run",
+            "idempotency_key",
+            "working_directory",
+        ],
+        required: &[],
+        keywords: &["batch", "edit", "rewrite", "mutate"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::BatchInsert,
+        name: "batch_insert",
+        summary: "Insert code before or after a batch of selected symbols.",
+        params: &[
+            "project",
+            "content",
+            "position",
+            "targets",
+            "dry_run",
+            "idempotency_key",
+            "working_directory",
+        ],
+        required: &["content", "position", "targets"],
+        keywords: &["batch", "insert", "mutate"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::BatchRename,
+        name: "batch_rename",
+        summary: "Plan or apply a symbol rename across its references.",
+        params: &[
+            "project",
+            "path",
+            "name",
+            "kind",
+            "symbol_line",
+            "new_name",
+            "dry_run",
+            "idempotency_key",
+            "code_only",
+            "working_directory",
+        ],
+        required: &["path", "name", "new_name"],
+        keywords: &["batch", "rename", "references", "mutate"],
+    },
+];
+
+pub fn render_tool_stubs(
+    query: Option<&str>,
+    limit: Option<usize>,
+    allowed: Option<&std::collections::BTreeSet<String>>,
+) -> String {
+    let trimmed = query.map(str::trim).unwrap_or("");
+    let descriptors: Vec<&CodeToolDescriptor> = CODE_TOOL_OPS
+        .iter()
+        .filter(|desc| allowed.is_none_or(|names| names.contains(desc.name)))
+        .collect();
+    if trimmed.is_empty() {
+        let mut out = String::from("# Stateful MCP tool functions\n");
+        for desc in descriptors {
+            out.push_str(&render_tool_signature(desc));
+            out.push_str(" -> str\n");
+        }
+        return out;
+    }
+    let terms: Vec<String> = trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|term| !term.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let mut scored: Vec<(u32, &CodeToolDescriptor)> = descriptors
+        .into_iter()
+        .filter_map(|desc| {
+            let mut score = 0u32;
+            let name = desc.name.to_ascii_lowercase();
+            let summary = desc.summary.to_ascii_lowercase();
+            for term in &terms {
+                if name == *term {
+                    score += 100;
+                } else if name.contains(term) {
+                    score += 50;
+                }
+                if desc.keywords.iter().any(|keyword| *keyword == term) {
+                    score += 35;
+                }
+                if summary.contains(term)
+                    || desc
+                        .params
+                        .iter()
+                        .any(|param| param.eq_ignore_ascii_case(term))
+                {
+                    score += 10;
+                }
+            }
+            (score > 0).then_some((score, desc))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(b.1.name)));
+    let cap = limit.unwrap_or(5).clamp(1, CODE_TOOL_OPS.len());
+    if scored.is_empty() {
+        let names = CODE_TOOL_OPS
+            .iter()
+            .filter(|desc| allowed.is_none_or(|names| names.contains(desc.name)))
+            .map(|desc| desc.name)
+            .collect::<Vec<_>>();
+        return format!(
+            "# No stateful tool function matched {trimmed:?}. Available functions: {}\n",
+            names.join(", ")
+        );
+    }
+    let mut out = String::from("from typing import Any\n\n");
+    for (index, (_, desc)) in scored.into_iter().take(cap).enumerate() {
+        if index > 0 {
+            out.push_str("\n\n");
+        }
+        out.push_str(&render_tool_signature(desc));
+        out.push_str(" -> str:\n    \"\"\"");
+        out.push_str(desc.summary);
+        out.push_str("\"\"\"\n    ...\n");
+    }
+    out.push('\n');
+    out
+}
+
+fn render_tool_signature(desc: &CodeToolDescriptor) -> String {
+    let params = desc
+        .params
+        .iter()
+        .map(|name| {
+            if desc.required.contains(name) {
+                format!("{name}: Any")
+            } else {
+                format!("{name}: Any = None")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let args = if params.is_empty() {
+        String::new()
+    } else {
+        format!("*, {params}")
+    };
+    format!("def {}({args})", desc.name)
+}
+
+#[cfg(test)]
+mod tool_tests {
+    use super::*;
+
+    #[test]
+    fn code_tool_catalog_names_are_unique_and_round_trip() {
+        let mut names = std::collections::BTreeSet::new();
+        for descriptor in CODE_TOOL_OPS {
+            assert!(names.insert(descriptor.name));
+            assert_eq!(descriptor.op.as_str(), descriptor.name);
+            assert_eq!(CodeToolOp::from_name(descriptor.name), Some(descriptor.op));
+        }
+        assert_eq!(CODE_TOOL_OPS.len(), 15);
+        assert_eq!(CodeToolOp::from_name("symforge_edit"), None);
+    }
+
+    #[test]
+    fn mcp_allowlist_renders_only_canonical_read_functions() {
+        let allowed = ["get_file_content".to_owned()]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        let (rendered, _) = render_stubs_filtered(None, None, Some(&allowed));
+        assert!(rendered.contains("def file_content("));
+        assert!(!rendered.contains("def search_symbols("));
+    }
+}
+
 /// Metadata for one keyword parameter on a sandbox function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParamSpec {
@@ -1037,16 +1460,40 @@ fn render_full_stub(desc: &CodeOpDescriptor) -> String {
 ///   their full `TypedDict` return definitions + keyword-only `def` stubs.
 #[must_use]
 pub fn render_stubs(query: Option<&str>, limit: Option<usize>) -> String {
+    render_stubs_filtered(query, limit, None).0
+}
+
+#[must_use]
+pub fn render_stubs_filtered(
+    query: Option<&str>,
+    limit: Option<usize>,
+    allowed: Option<&std::collections::BTreeSet<String>>,
+) -> (String, usize) {
+    let descriptors: Vec<&CodeOpDescriptor> = CODE_READ_OPS
+        .iter()
+        .filter(|desc| {
+            allowed.is_none_or(|names| {
+                let tool_name = match desc.op {
+                    CodeReadOp::FileContext => "get_file_context",
+                    CodeReadOp::FileContent => "get_file_content",
+                    CodeReadOp::RepoMap => "get_repo_map",
+                    CodeReadOp::SymbolContext => "get_symbol_context",
+                    _ => desc.name,
+                };
+                names.contains(tool_name)
+            })
+        })
+        .collect();
     let trimmed = query.map(str::trim).unwrap_or("");
     if trimmed.is_empty() {
         let mut out = String::from(
             "# SymForge Code Mode — Python functions (pass query to inspect TypedDict return fields)\n",
         );
-        for desc in CODE_READ_OPS {
+        for desc in &descriptors {
             out.push_str(&render_signature_line(desc));
             out.push('\n');
         }
-        return out;
+        return (out, descriptors.len());
     }
 
     let terms: Vec<String> = trimmed
@@ -1055,8 +1502,9 @@ pub fn render_stubs(query: Option<&str>, limit: Option<usize>) -> String {
         .map(|t| t.to_ascii_lowercase())
         .collect();
 
-    let mut scored: Vec<(u32, &CodeOpDescriptor)> = CODE_READ_OPS
+    let mut scored: Vec<(u32, &CodeOpDescriptor)> = descriptors
         .iter()
+        .copied()
         .filter_map(|desc| {
             let mut score = 0u32;
             let name_lower = desc.name.to_ascii_lowercase();
@@ -1088,16 +1536,18 @@ pub fn render_stubs(query: Option<&str>, limit: Option<usize>) -> String {
         .collect();
 
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(b.1.name)));
-    let cap = limit.unwrap_or(5).clamp(1, CODE_READ_OPS.len());
+    let cap = limit.unwrap_or(5).clamp(1, descriptors.len().max(1));
 
     if scored.is_empty() {
-        let names: Vec<&str> = CODE_READ_OPS.iter().map(|d| d.name).collect();
-        return format!(
+        let names: Vec<&str> = descriptors.iter().map(|d| d.name).collect();
+        let message = format!(
             "# No Code Mode stub matched {trimmed:?}. Available functions: {}\n# Pass an empty query to list all one-line signatures.\n",
             names.join(", ")
         );
+        return (message, 0);
     }
 
+    let matched = scored.len().min(cap);
     let mut out = String::from("from typing import NotRequired, TypedDict\n\n");
     for (idx, (_, desc)) in scored.into_iter().take(cap).enumerate() {
         if idx > 0 {
@@ -1106,7 +1556,7 @@ pub fn render_stubs(query: Option<&str>, limit: Option<usize>) -> String {
         out.push_str(&render_full_stub(desc));
     }
     out.push('\n');
-    out
+    (out, matched)
 }
 
 /// Renders the self-contained agent manual for `symforge code idioms`.

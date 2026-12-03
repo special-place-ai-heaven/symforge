@@ -164,6 +164,10 @@ pub(super) async fn confirm(
         let form = ElicitRequest::new(params);
         if context.ct.is_cancelled() {
             Err("Confirmation was canceled.")
+        } else if crate::protocol::code_mode_tools::nested_dispatch_active() {
+            Err(
+                "This operation needs interactive confirmation; call the explicitly allow-listed tool directly.",
+            )
         } else if modern {
             match fingerprint().and_then(|digest| server.confirmations.issue(digest)) {
                 Some(token) => {

@@ -52,6 +52,17 @@ use rmcp::model::{
 use rmcp::service::RequestContext;
 use rmcp::{ServerHandler, tool_handler};
 
+tokio::task_local! {
+    static CODE_EXECUTE_NO_PROXY_RETRY: bool;
+}
+
+pub(crate) async fn with_code_execute_no_proxy_retry<F, T>(future: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    CODE_EXECUTE_NO_PROXY_RETRY.scope(true, future).await
+}
+
 use crate::domain::{
     CapabilityStatus, CapabilityUnavailableReason, ControlStateDir, ProjectStateDir, StatePlacement,
 };
@@ -215,6 +226,7 @@ pub struct SymForgeServer {
     /// state so local stdio tools can keep using the latest project root after
     /// `index_folder` rebinds the server to a new workspace.
     pub(crate) repo_root: Arc<RwLock<Option<PathBuf>>>,
+    pub(crate) code_mode_activation_lane: Arc<tokio::sync::Mutex<()>>,
     /// Persistence placement selected for the currently bound project.
     ///
     /// Kept beside `repo_root` so checkpoint/reset paths consume the same typed
@@ -434,6 +446,7 @@ impl SymForgeServer {
             watcher_info,
             watcher_handle: Arc::new(Mutex::new(None)),
             repo_root: Arc::new(RwLock::new(repo_root)),
+            code_mode_activation_lane: Arc::new(tokio::sync::Mutex::new(())),
             state_placement: Arc::new(RwLock::new(state_placement)),
             control_state_dir: crate::paths::process_control_state_placement()
                 .directory()
@@ -514,6 +527,7 @@ impl SymForgeServer {
             watcher_info: Arc::new(Mutex::new(WatcherInfo::default())),
             watcher_handle: Arc::new(Mutex::new(None)),
             repo_root: Arc::new(RwLock::new(repo_root)),
+            code_mode_activation_lane: Arc::new(tokio::sync::Mutex::new(())),
             state_placement: Arc::new(RwLock::new(state_placement)),
             control_state_dir: Some(daemon_client.control_state_dir().clone()),
             persistence_health: Arc::new(RwLock::new(persistence_health)),
@@ -1352,6 +1366,15 @@ impl SymForgeServer {
                     );
                 }
             }
+        }
+
+        if CODE_EXECUTE_NO_PROXY_RETRY
+            .try_with(|enabled| *enabled)
+            .unwrap_or(false)
+        {
+            return Some(format!(
+                "Error: daemon_transport: {tool_name} failed during its single code_execute attempt; the operation may have run. Check repository state before attempting it again."
+            ));
         }
 
         if was_degraded {
@@ -2655,6 +2678,7 @@ impl SymForgeServer {
             .initial_project_evidence_for_call(request.arguments.as_ref())
             .await;
         let tool_name = request.name.clone();
+        let code_request_context = context.clone();
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         // Task 7: bind the selected-project evidence slot for this dispatch,
         // seeded with the LOCAL bound project; the daemon proxy layer
@@ -2664,7 +2688,11 @@ impl SymForgeServer {
             withheld::with_withheld_scope(async {
                 // The outcome the tool's own code decided, when it recorded one.
                 let (response, recorded) =
-                    result_status::with_read_outcome_scope(self.tool_router.call(tcc)).await;
+                    result_status::with_read_outcome_scope(code_mode_tools::with_request_context(
+                        code_request_context,
+                        self.tool_router.call(tcc),
+                    ))
+                    .await;
                 // FR-319 central evidence attachment (plan D1): statused results
                 // already attached evidence inside `into_call_tool_result`
                 // (single-writer wins — this seam never overwrites); plain-String

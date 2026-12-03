@@ -102,7 +102,7 @@ async fn compact_surface_index_not_loaded_message_never_mentions_blocked_tools()
             "compact recovery [{ctx}] must name the re-launch-from-root step: {msg}"
         );
         assert!(
-            msg.contains("SYMFORGE_SURFACE=full"),
+            msg.contains("SYMFORGE_SURFACE=code"),
             "compact recovery [{ctx}] must name the documented opt-out: {msg}"
         );
     }
@@ -127,6 +127,7 @@ async fn full_surface_recovery_may_name_index_folder() {
 
     // And the centralized hint agrees per-profile.
     assert!(empty_index_recovery_hint(SurfaceProfile::Full).contains("index_folder"));
+    assert!(empty_index_recovery_hint(SurfaceProfile::Code).contains("in code_execute"));
     assert!(!empty_index_recovery_hint(SurfaceProfile::Compact).contains("index_folder"));
 }
 

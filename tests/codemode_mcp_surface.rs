@@ -840,16 +840,16 @@ async fn code_surface_advertises_four_tools_under_4800_bytes_and_gates_legacy_to
         );
     }
 
-    // Also verify Full surface never advertises code_search or code_execute.
     drop(_surface);
     let _full = stel_surface_env::set_symforge_surface("full");
     let full_names: BTreeSet<String> = advertised_tools()
         .into_iter()
         .map(|t| t.name.to_string())
         .collect();
-    assert!(!full_names.contains("code_search"));
-    assert!(!full_names.contains("code_execute"));
-    assert_eq!(full_names.len(), 41);
+    assert_eq!(
+        full_names,
+        CODE_TOOL_NAMES.into_iter().map(String::from).collect()
+    );
 }
 
 #[tokio::test]
@@ -874,7 +874,10 @@ async fn code_surface_refusal_names_the_matching_code_function() {
     let edit = refusal("replace_symbol_body");
     assert!(edit.contains("symforge_edit"), "{edit}");
     let health = refusal("health");
-    assert!(health.contains("status"), "{health}");
+    assert!(
+        health.contains("health with code_search") && health.contains("code_execute"),
+        "{health}"
+    );
 }
 
 #[tokio::test]

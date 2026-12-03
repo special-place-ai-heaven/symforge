@@ -5765,6 +5765,16 @@ impl SymForgeServer {
         )
     )]
     pub async fn index_folder(&self, params: Parameters<IndexFolderInput>) -> String {
+        let nested = super::code_mode_tools::nested_dispatch_active();
+        let _local_activation_guard = if self.daemon_client.is_none() && !nested {
+            Some(
+                Arc::clone(&self.code_mode_activation_lane)
+                    .lock_owned()
+                    .await,
+            )
+        } else {
+            None
+        };
         let mut input = params.0;
         let mut daemon_root = None;
         if self.daemon_client.is_some() {
@@ -5789,7 +5799,7 @@ impl SymForgeServer {
         // opens cannot leave daemon ACTIVE=C but adapter ACTIVE=B merely
         // because B's response completed last. The lane also serializes
         // every adapter `index_folder` mirror update and survives client swaps.
-        let _activation_guard = if let Some(daemon_lock) = self.daemon_client.as_ref() {
+        let _activation_guard = if !nested && let Some(daemon_lock) = self.daemon_client.as_ref() {
             let lane = daemon_lock.read().await.activation_lane();
             Some(lane.lock_owned().await)
         } else {

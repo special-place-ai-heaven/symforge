@@ -3239,7 +3239,7 @@ fn test_empty_index_recovery_hint_is_surface_aware() {
         "compact hint must not tell an LLM to re-launch (it cannot): {compact}"
     );
     assert!(
-        compact.contains("SYMFORGE_SURFACE=full"),
+        compact.contains("SYMFORGE_SURFACE=code"),
         "compact hint must name the documented opt-out: {compact}"
     );
     // The `Index not loaded.` prefix is load-bearing: edit/search/golden-replay

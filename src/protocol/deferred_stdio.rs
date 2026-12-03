@@ -1186,7 +1186,7 @@ mod tests {
         let status = client.call(4, "status", None).await;
         let text = tool_text(&status);
         assert!(
-            text.contains("tools_allowed: 3 of 41: get_symbol, search_text, status"),
+            text.contains("tools_allowed: 3 of 43: get_symbol, search_text, status"),
             "{text}"
         );
         assert!(text.contains("tools_allowed_unknown: bogus"), "{text}");

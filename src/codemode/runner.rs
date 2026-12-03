@@ -17,8 +17,8 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
-use super::backend::CodeReadBackend;
-use super::catalog::CodeReadOp;
+use super::backend::{CodeBackendError, CodeReadBackend};
+use super::catalog::{CodeReadOp, CodeToolOp};
 use super::lean::{render_lean, render_lean_with_stdout};
 use super::value::{drop_json_iteratively, json_to_monty, kwargs_to_json_object, monty_to_json};
 use super::{CodeModeLimits, ExecuteErrorInfo, ExecuteOutcome, ExecuteRequest, ExecuteStatus};
@@ -57,14 +57,76 @@ impl CodeModeRunner {
             backend,
         )
     }
+
+    pub fn execute_with_tools(
+        &self,
+        code: &str,
+        backend: &dyn CodeReadBackend,
+        tool_backend: &dyn CodeToolBackend,
+    ) -> ExecuteOutcome {
+        execute_script_with_tools(
+            &ExecuteRequest {
+                code: code.to_owned(),
+                limits: self.limits,
+                spill_dir: None,
+            },
+            backend,
+            tool_backend,
+        )
+    }
 }
 
 /// Executes one Python snippet inside a fresh, zero-egress `MontyRepl`.
 pub fn execute_script(request: &ExecuteRequest, backend: &dyn CodeReadBackend) -> ExecuteOutcome {
+    execute_script_with_tools(request, backend, &UnavailableCodeToolBackend)
+}
+
+#[derive(Debug)]
+pub struct CodeToolResult {
+    pub value: Value,
+    pub invalidate_generation: bool,
+    pub rebinds_project: bool,
+}
+
+pub trait CodeToolBackend: Send + Sync {
+    fn supports_tools(&self) -> bool {
+        false
+    }
+
+    fn execute_tool(
+        &self,
+        op: CodeToolOp,
+        kwargs: Map<String, Value>,
+        deadline: Instant,
+    ) -> Result<CodeToolResult, CodeBackendError>;
+}
+
+struct UnavailableCodeToolBackend;
+
+impl CodeToolBackend for UnavailableCodeToolBackend {
+    fn execute_tool(
+        &self,
+        op: CodeToolOp,
+        _kwargs: Map<String, Value>,
+        _deadline: Instant,
+    ) -> Result<CodeToolResult, CodeBackendError> {
+        Err(CodeBackendError::refusal(
+            "not_available",
+            format!("{} requires an MCP server request context", op.as_str()),
+        ))
+    }
+}
+
+pub fn execute_script_with_tools(
+    request: &ExecuteRequest,
+    backend: &dyn CodeReadBackend,
+    tool_backend: &dyn CodeToolBackend,
+) -> ExecuteOutcome {
     let limits = request.limits.clamped();
     let mut notices = Vec::new();
     let mut trail = Trail::new(limits.ready_wait);
-    let mut outcome = execute_script_inner(request, backend, &mut notices, &mut trail);
+    let mut outcome =
+        execute_script_inner(request, backend, tool_backend, &mut notices, &mut trail);
     outcome.notices = notices;
     trail.finish(&mut outcome, &limits);
     outcome
@@ -93,7 +155,7 @@ struct Trail {
     loose: Vec<String>,
     kept: Vec<(String, Value)>,
     kept_bytes: usize,
-    skipped: Vec<CodeReadOp>,
+    skipped: Vec<String>,
     outside_calls: usize,
     failed_calls: usize,
     missed_calls: usize,
@@ -148,6 +210,10 @@ impl Trail {
     }
 
     fn keep(&mut self, call: usize, op: CodeReadOp, value: &Value, budget: usize) {
+        self.keep_named(call, op.as_str(), value, budget);
+    }
+
+    fn keep_named(&mut self, call: usize, name: &str, value: &Value, budget: usize) {
         let left = budget.saturating_sub(self.kept_bytes);
         let mut counter = ByteBudget { left };
         let kept = if serde_json::to_writer(&mut counter, value).is_ok() {
@@ -159,8 +225,7 @@ impl Trail {
                 _ => "value not kept: over the size budget".to_owned(),
             })
         };
-        self.kept
-            .push((format!("call {call} {}", op.as_str()), kept));
+        self.kept.push((format!("call {call} {name}"), kept));
     }
 
     fn count_failure(&mut self, kind: &str) {
@@ -171,6 +236,13 @@ impl Trail {
     fn count_kind(&mut self, kind: &str) {
         if !self.failure_kinds.iter().any(|seen| seen == kind) {
             self.failure_kinds.push(kind.to_owned());
+        }
+    }
+
+    fn note_named(&mut self, call: usize, name: &str, text: String) {
+        let line = format!("call {call} {name}: {text}");
+        if !self.loose.iter().any(|seen| seen == &line) {
+            self.loose.push(line);
         }
     }
 
@@ -301,15 +373,19 @@ fn describe_wait(wait: Duration) -> String {
 enum Callable {
     Op(CodeReadOp),
     Alias(CodeReadOp),
+    Tool(CodeToolOp),
     Outside(String),
 }
 
-fn callable(name: &str) -> Option<Callable> {
+fn callable(name: &str, include_tools: bool) -> Option<Callable> {
     if let Some(op) = CodeReadOp::from_name(name) {
         return Some(Callable::Op(op));
     }
     if let Some(op) = CodeReadOp::from_cli_name(name) {
         return Some(Callable::Alias(op));
+    }
+    if include_tools && let Some(op) = CodeToolOp::from_name(name) {
+        return Some(Callable::Tool(op));
     }
     let known = crate::cli::init::SYMFORGE_TOOL_NAMES
         .iter()
@@ -329,10 +405,11 @@ fn callable(name: &str) -> Option<Callable> {
 }
 
 fn near_name_error(name: &str) -> Option<MontyException> {
-    let names: Vec<&'static str> = super::catalog::CODE_READ_OPS
+    let mut names: Vec<&'static str> = super::catalog::CODE_READ_OPS
         .iter()
         .map(|desc| desc.name)
         .collect();
+    names.extend(super::catalog::CODE_TOOL_OPS.iter().map(|desc| desc.name));
     let near = crate::protocol::tool_contract::did_you_mean(name, &names)?;
     Some(MontyException::new(
         ExcType::NameError,
@@ -347,6 +424,16 @@ fn failure_value(op: CodeReadOp, kind: &str, message: &str) -> Value {
         json!([])
     } else {
         json!({"error": kind, "message": message})
+    }
+}
+
+fn protocol_tool_name(op: CodeReadOp) -> &'static str {
+    match op {
+        CodeReadOp::FileContext => "get_file_context",
+        CodeReadOp::FileContent => "get_file_content",
+        CodeReadOp::RepoMap => "get_repo_map",
+        CodeReadOp::SymbolContext => "get_symbol_context",
+        _ => op.as_str(),
     }
 }
 
@@ -397,7 +484,7 @@ fn same_request_shape(earlier: &Map<String, Value>, now: &Map<String, Value>) ->
         })
 }
 
-fn skipped_calls_note(max_host_calls: usize, skipped: &[CodeReadOp]) -> String {
+fn skipped_calls_note(max_host_calls: usize, skipped: &[String]) -> String {
     let first = max_host_calls + 1;
     let last = max_host_calls + skipped.len();
     let range = if first == last {
@@ -405,16 +492,16 @@ fn skipped_calls_note(max_host_calls: usize, skipped: &[CodeReadOp]) -> String {
     } else {
         format!("calls {first}-{last}")
     };
-    let mut counts: Vec<(CodeReadOp, usize)> = Vec::new();
+    let mut counts: Vec<(String, usize)> = Vec::new();
     for op in skipped {
         match counts.iter_mut().find(|(seen, _)| seen == op) {
             Some((_, count)) => *count += 1,
-            None => counts.push((*op, 1)),
+            None => counts.push((op.clone(), 1)),
         }
     }
     let ops = counts
         .iter()
-        .map(|(op, count)| format!("{} x{count}", op.as_str()))
+        .map(|(op, count)| format!("{op} x{count}"))
         .collect::<Vec<_>>()
         .join(", ");
     format!(
@@ -484,6 +571,7 @@ fn stopped_lean_text(outcome: &ExecuteOutcome, kept: &[(String, Value)]) -> Stri
 fn execute_script_inner(
     request: &ExecuteRequest,
     backend: &dyn CodeReadBackend,
+    tool_backend: &dyn CodeToolBackend,
     notices: &mut Vec<super::CodeReadNotice>,
     trail: &mut Trail,
 ) -> ExecuteOutcome {
@@ -517,6 +605,7 @@ fn execute_script_inner(
     let max_print_bytes = limits.max_memory_bytes.min(4 * 1024 * 1024);
     let mut host_calls = 0usize;
     let mut suspension_steps = 0usize;
+    let mut project_rebound = false;
     let max_suspension_steps = limits.max_host_calls.saturating_mul(8).max(128);
 
     let mut progress = match repl.feed_start(
@@ -613,10 +702,22 @@ fn execute_script_inner(
                 }
 
                 let unbound = lookup.object_id().is_none();
-                let answer = match unbound.then(|| callable(&lookup.name)).flatten() {
+                let answer = match unbound
+                    .then(|| callable(&lookup.name, tool_backend.supports_tools()))
+                    .flatten()
+                {
                     Some(Callable::Op(op) | Callable::Alias(op)) => {
                         let doc =
                             format!("{}\n{}", op.signature_one_liner(), op.descriptor().summary);
+                        NameLookupResult::Value(MontyObject::function(
+                            lookup.name.clone(),
+                            Some(doc),
+                        ))
+                    }
+                    Some(Callable::Tool(op)) => {
+                        let desc = op.descriptor();
+                        let doc =
+                            format!("{}(*keyword arguments) -> str\n{}", desc.name, desc.summary);
                         NameLookupResult::Value(MontyObject::function(
                             lookup.name.clone(),
                             Some(doc),
@@ -676,7 +777,7 @@ fn execute_script_inner(
                     }
                     continue;
                 }
-                let callee = callable(&call.function_name);
+                let callee = callable(&call.function_name, tool_backend.supports_tools());
                 if let Some(Callable::Outside(message)) = &callee {
                     trail.fail_outside(message);
                     let value = json!({"error": NOT_AVAILABLE, "message": message});
@@ -698,6 +799,133 @@ fn execute_script_inner(
                         }
                     };
                     continue;
+                }
+                if let Some(Callable::Tool(op)) = &callee {
+                    let op = *op;
+                    let name = op.as_str();
+                    if host_calls >= limits.max_host_calls {
+                        trail.skipped.push(name.to_owned());
+                        let value = json!({
+                            "error": "host_call_limit",
+                            "message": format!("max_host_calls={} reached; this call did not run", limits.max_host_calls),
+                        });
+                        progress = match call.resume(
+                            value_result(&value),
+                            PrintWriter::CollectString(&mut stdout_buf, Some(max_print_bytes)),
+                        ) {
+                            Ok(next) => next,
+                            Err(err) => {
+                                return build_error_outcome(
+                                    err,
+                                    stdout_buf,
+                                    host_calls,
+                                    started.elapsed().as_millis() as u64,
+                                    &limits,
+                                    request.spill_dir.as_deref(),
+                                    &notices[..],
+                                );
+                            }
+                        };
+                        continue;
+                    }
+                    let params = op.descriptor().params;
+                    match kwargs_to_json_object(name, params, &call.args) {
+                        Err(arg_err) => {
+                            progress = match call.resume(
+                                ExtFunctionResult::Error(arg_err.into_monty_exception(Some(name))),
+                                PrintWriter::CollectString(&mut stdout_buf, Some(max_print_bytes)),
+                            ) {
+                                Ok(next) => next,
+                                Err(err) => {
+                                    return build_error_outcome(
+                                        err,
+                                        stdout_buf,
+                                        host_calls,
+                                        started.elapsed().as_millis() as u64,
+                                        &limits,
+                                        request.spill_dir.as_deref(),
+                                        &notices[..],
+                                    );
+                                }
+                            };
+                            continue;
+                        }
+                        Ok((kwargs, bound)) => {
+                            host_calls += 1;
+                            let call_no = host_calls;
+                            if !bound.is_empty() {
+                                trail.note_named(
+                                    call_no,
+                                    name,
+                                    format!(
+                                        "Bound positional arguments to {}.",
+                                        bound
+                                            .iter()
+                                            .map(|name| format!("\"{name}\""))
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    ),
+                                );
+                            }
+                            let result = if project_rebound {
+                                Err(CodeBackendError::refusal(
+                                    "fresh_run_required",
+                                    "index_folder changed project routing; start a new script before making more host calls",
+                                ))
+                            } else {
+                                if op.invalidates_generation() {
+                                    backend.invalidate_cached_generation();
+                                }
+                                tool_backend.execute_tool(op, kwargs, deadline)
+                            };
+                            let value = match result {
+                                Ok(result) => {
+                                    if result.invalidate_generation {
+                                        backend.invalidate_cached_generation();
+                                    }
+                                    project_rebound |= result.rebinds_project;
+                                    result.value
+                                }
+                                Err(err) => {
+                                    trail.failed_calls += 1;
+                                    trail.count_kind(&err.kind);
+                                    trail.note_named(
+                                        call_no,
+                                        name,
+                                        format!("{}: {}", err.kind, err.message),
+                                    );
+                                    json!({"error": err.kind, "message": err.message})
+                                }
+                            };
+                            trail.keep_named(call_no, name, &value, limits.max_output_chars);
+                            let converted = json_to_monty(&value);
+                            drop_json_iteratively(value);
+                            let result = match converted {
+                                Ok(value) => ExtFunctionResult::Return(value),
+                                Err(err) => {
+                                    ExtFunctionResult::Error(err.into_monty_exception(None))
+                                }
+                            };
+                            progress = match call.resume(
+                                result,
+                                PrintWriter::CollectString(&mut stdout_buf, Some(max_print_bytes)),
+                            ) {
+                                Ok(next) => next,
+                                Err(err) => {
+                                    return build_error_outcome(
+                                        err,
+                                        stdout_buf,
+                                        host_calls,
+                                        started.elapsed().as_millis() as u64,
+                                        &limits,
+                                        request.spill_dir.as_deref(),
+                                        &notices[..],
+                                    );
+                                }
+                            };
+                            continue;
+                        }
+                    }
                 }
                 let alias =
                     matches!(callee, Some(Callable::Alias(_))).then(|| call.function_name.clone());
@@ -727,7 +955,7 @@ fn execute_script_inner(
                 };
 
                 if host_calls >= limits.max_host_calls {
-                    trail.skipped.push(op);
+                    trail.skipped.push(op.as_str().to_owned());
                     let skipped = failure_value(
                         op,
                         "host_call_limit",
@@ -788,12 +1016,25 @@ fn execute_script_inner(
                             .flat_map(|notice| &notice.completeness.withheld_listed)
                             .map(|entry| entry.path.clone())
                             .collect();
-                        let mut attempt = backend.execute_op_with_deadline(
-                            op,
-                            kwargs.clone(),
-                            &already_listed,
-                            deadline,
-                        );
+                        let mut attempt = if let Some(message) =
+                            crate::protocol::surface_probe::allow_list_refusal(
+                                protocol_tool_name(op),
+                                None,
+                            ) {
+                            Err(CodeBackendError::refusal("not_available", message))
+                        } else if project_rebound {
+                            Err(CodeBackendError::refusal(
+                                "fresh_run_required",
+                                "index_folder changed project routing; start a new script before making more host calls",
+                            ))
+                        } else {
+                            backend.execute_op_with_deadline(
+                                op,
+                                kwargs.clone(),
+                                &already_listed,
+                                deadline,
+                            )
+                        };
                         while matches!(&attempt, Err(err) if err.kind == INDEX_LOADING)
                             && !trail.ready_left.is_zero()
                             && Instant::now() < deadline

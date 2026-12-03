@@ -314,7 +314,7 @@ fn read_surface_choice(
     loop {
         let _ = writeln!(
             out,
-            "Choose the SymForge surface:\n  1) Code mode (default)  2) MCP full  3) MCP compact\n[1-3, Enter = 1]: "
+            "Choose the SymForge surface:\n  1) Code mode (default)  2) Legacy direct-call compatibility  3) MCP compact\n[1-3, Enter = 1]: "
         );
         let mut line = String::new();
         if input.read_line(&mut line).unwrap_or(0) == 0 {
@@ -3807,7 +3807,7 @@ fn upsert_markdown_block(existing: &str, guidance_block: &str) -> String {
 
 const CODE_GUIDANCE_BODY: &str = r##"## SymForge MCP — code mode
 
-SymForge runs in code mode: every read operation is a function inside `code_execute`.
+SymForge runs in code mode. Discover functions with `code_search` and run them inside `code_execute`.
 
 - `code_search` — exact signatures; omit `query` to list all operations.
 - `code_execute` — a Python script with pre-bound read functions. Prefer keyword arguments and end with the value to return. Positional arguments bind in signature order. Look for `Note:` lines for bound positional or ignored unknown arguments.
@@ -3843,6 +3843,8 @@ Raw reads (`file_content`/Read) remain correct for docs/configs where literal wo
 /// design: it must read correctly in any user's memory file, so it references
 /// no host-file section numbers.
 const FULL_GUIDANCE_BODY: &str = r#"## SymForge MCP — task-to-tool map
+
+Use `code_search` and `code_execute` to discover and run functions. Clients with explicit legacy names can also make direct calls.
 
 Direct tools:
 

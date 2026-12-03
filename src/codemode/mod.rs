@@ -23,7 +23,10 @@ pub use backend::{
     DaemonCodeQueryRequest, DaemonCodeQueryResponse, LocalCodeBackend, WithheldFileEntry,
     WithheldReason, execute_op_on_generation,
 };
-pub use catalog::{CODE_READ_OPS, CodeReadOp, render_idioms, render_stubs};
+pub use catalog::{
+    CODE_READ_OPS, CODE_TOOL_OPS, CodeReadOp, CodeToolOp, render_idioms, render_stubs,
+    render_stubs_filtered, render_tool_stubs,
+};
 pub use runner::{CodeModeRunner, execute_script};
 
 /// Default maximum total interpreter CPU/wall feed time per script execution (10s).

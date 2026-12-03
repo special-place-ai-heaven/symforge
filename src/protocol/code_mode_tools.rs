@@ -1,32 +1,417 @@
-//! MCP `SYMFORGE_SURFACE=code` tool router (`code_search` and `code_execute`).
-//!
-//! Exposes the pure-Rust `monty` Code Mode sandbox over MCP for harnesses without
-//! direct shell access (or operators running `symforge serve --surface code`).
-//! Both tools are filtered out of `SurfaceProfile::Full` (leaving Full at exact 40)
-//! and advertised on `SurfaceProfile::Code` alongside `symforge_edit` and `status`.
-
-use std::path::PathBuf;
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use std::time::Instant;
 
 use rmcp::handler::server::wrapper::Parameters;
+use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{tool, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use tokio::sync::{mpsc, oneshot};
 
 use super::SymForgeServer;
 use super::result_status::{OutcomeClass, ResultStatus};
 use crate::codemode::{
-    CodeModeLimits, DaemonCodeBackend, ExecuteRequest, ExecuteStatus, LocalCodeBackend,
-    execute_script, render_stubs,
+    CodeBackendError, CodeModeLimits, CodeToolBackend, CodeToolOp, CodeToolResult,
+    DaemonCodeBackend, ExecuteRequest, ExecuteStatus, LocalCodeBackend, execute_script_with_tools,
+    render_stubs_filtered, render_tool_stubs,
 };
 
 pub const CODE_OUTPUT_ENV: &str = "SYMFORGE_CODE_OUTPUT";
 pub const CODE_EXECUTE_META_KEY: &str = "symforge/code_execute";
 
+tokio::task_local! {
+    static CURRENT_REQUEST_CONTEXT: RequestContext<RoleServer>;
+    static NESTED_CODE_TOOL_DISPATCH: bool;
+}
+
+pub(crate) async fn with_request_context<F, T>(context: RequestContext<RoleServer>, future: F) -> T
+where
+    F: Future<Output = T>,
+{
+    CURRENT_REQUEST_CONTEXT.scope(context, future).await
+}
+
+fn current_request_context() -> Option<RequestContext<RoleServer>> {
+    CURRENT_REQUEST_CONTEXT.try_with(Clone::clone).ok()
+}
+
+fn current_operator_tools() -> Option<std::collections::BTreeSet<String>> {
+    super::surface_probe::connection_allow_list()
+        .map(|list| list.allowed.into_iter().map(str::to_owned).collect())
+}
+
+pub(super) fn nested_dispatch_active() -> bool {
+    NESTED_CODE_TOOL_DISPATCH
+        .try_with(|active| *active)
+        .unwrap_or(false)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RequestToolCapabilities {
+    pub allow_index_folder: bool,
+    pub fixed_project: bool,
+}
+
+struct NestedCodeToolCall {
+    op: CodeToolOp,
+    kwargs: Map<String, Value>,
+    pinned_project_id: Option<String>,
+    explicit_project: bool,
+    deadline: Instant,
+    local_project_generation: Option<u64>,
+    response: oneshot::Sender<Result<CodeToolResult, CodeBackendError>>,
+}
+
+struct McpCodeToolBackend {
+    sender: mpsc::Sender<NestedCodeToolCall>,
+    mutation_started: Arc<AtomicBool>,
+    project: Option<String>,
+    pinned_project_id: Option<String>,
+    allow_index_folder: bool,
+    fixed_project: bool,
+    local_project_generation: Option<u64>,
+    operator_tools: Option<std::collections::BTreeSet<String>>,
+}
+
+fn code_tool_bridge(
+    project: Option<String>,
+    pinned_project_id: Option<String>,
+    allow_index_folder: bool,
+    fixed_project: bool,
+    local_project_generation: Option<u64>,
+    operator_tools: Option<std::collections::BTreeSet<String>>,
+) -> (
+    McpCodeToolBackend,
+    mpsc::Receiver<NestedCodeToolCall>,
+    Arc<AtomicBool>,
+) {
+    let (sender, receiver) = mpsc::channel(1);
+    let mutation_started = Arc::new(AtomicBool::new(false));
+    (
+        McpCodeToolBackend {
+            sender,
+            mutation_started: Arc::clone(&mutation_started),
+            project,
+            pinned_project_id,
+            allow_index_folder,
+            fixed_project,
+            local_project_generation,
+            operator_tools,
+        },
+        receiver,
+        mutation_started,
+    )
+}
+
+async fn drive_nested_tool_calls(
+    server: &SymForgeServer,
+    mut receiver: mpsc::Receiver<NestedCodeToolCall>,
+    context: RequestContext<RoleServer>,
+) {
+    while let Some(call) = receiver.recv().await {
+        let op = call.op;
+        let needs_daemon_scope_guard = (op == CodeToolOp::IndexFolder
+            || !op.descriptor().params.contains(&"project"))
+            && server.daemon_client.is_some();
+        let scope_guard = match (needs_daemon_scope_guard, server.daemon_client.as_ref()) {
+            (true, Some(daemon)) => {
+                tokio::time::timeout_at(tokio::time::Instant::from_std(call.deadline), async {
+                    let lane = daemon.read().await.activation_lane();
+                    lane.lock_owned().await
+                })
+                .await
+                .ok()
+            }
+            _ => None,
+        };
+        let daemon_scope_guard_missing = needs_daemon_scope_guard && scope_guard.is_none();
+        let local_scope_guard = if server.daemon_client.is_none() {
+            tokio::time::timeout_at(
+                tokio::time::Instant::from_std(call.deadline),
+                Arc::clone(&server.code_mode_activation_lane).lock_owned(),
+            )
+            .await
+            .ok()
+        } else {
+            None
+        };
+        let local_scope_changed = server.daemon_client.is_none()
+            && (local_scope_guard.is_none()
+                || call.local_project_generation
+                    != Some(server.index.data_plane().current_project_generation()));
+        let scope_changed = if !call.explicit_project
+            && let (Some(expected), Some(daemon)) = (
+                call.pinned_project_id.as_deref(),
+                server.daemon_client.as_ref(),
+            ) {
+            daemon.read().await.active_project_id() != expected
+        } else {
+            false
+        };
+        let _scope_guard = scope_guard;
+        let _local_scope_guard = local_scope_guard;
+        let secret_wrong_scope = if op == CodeToolOp::SecretRemediate {
+            if let Some(daemon) = server.daemon_client.as_ref() {
+                let client = daemon.read().await;
+                call.pinned_project_id.as_deref() != Some(client.project_id())
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let result = if Instant::now() >= call.deadline {
+            Err(CodeBackendError::refusal(
+                "script_deadline",
+                "script deadline elapsed before this nested tool call began; start a fresh script",
+            ))
+        } else if scope_changed || local_scope_changed || daemon_scope_guard_missing {
+            Err(CodeBackendError::refusal(
+                "project_routing",
+                "active project changed during code_execute; start a fresh script",
+            ))
+        } else if context.ct.is_cancelled() {
+            Err(CodeBackendError::refusal(
+                "request_cancelled",
+                "the parent MCP request was cancelled before this nested tool call began",
+            ))
+        } else if let Some(message) = super::surface_probe::allow_list_refusal(op.as_str(), None) {
+            Err(CodeBackendError::refusal("not_available", message))
+        } else if secret_wrong_scope {
+            Err(CodeBackendError::refusal(
+                "project_routing",
+                "secret_remediate is local-only and is refused unless code_execute is pinned to adapter HOME",
+            ))
+        } else {
+            let request =
+                rmcp::model::CallToolRequestParams::new(op.as_str()).with_arguments(call.kwargs);
+            NESTED_CODE_TOOL_DISPATCH
+                .scope(
+                    true,
+                    super::with_code_execute_no_proxy_retry(
+                        server.dispatch_gated_tool_call(request, context.clone()),
+                    ),
+                )
+                .await
+                .map_err(|_| {
+                    CodeBackendError::refusal(
+                        "tool_dispatch",
+                        "nested MCP tool dispatch failed; sensitive transport details were withheld",
+                    )
+                })
+                .and_then(|mut response| {
+                    super::mask_strict_secret_values(&mut response);
+                    match response {
+                        rmcp::model::CallToolResponse::Complete(result) => {
+                            let text = result
+                                .content
+                                .iter()
+                                .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            if result.is_error == Some(true) {
+                                Err(CodeBackendError::refusal("tool_error", text))
+                            } else {
+                                Ok(CodeToolResult {
+                                    value: Value::String(text),
+                                    invalidate_generation: op.invalidates_generation(),
+                                    rebinds_project: op.rebinds_project(),
+                                })
+                            }
+                        }
+                        rmcp::model::CallToolResponse::InputRequired(_) => Err(
+                            CodeBackendError::refusal(
+                                "confirmation_required",
+                                format!(
+                                    "{} requires confirmation; use the explicitly allow-listed direct {} tool call",
+                                    op.as_str(), op.as_str()
+                                ),
+                            ),
+                        ),
+                        rmcp::model::CallToolResponse::Task(_) => Err(CodeBackendError::refusal(
+                            "tool_task_unavailable",
+                            "background tool tasks cannot be completed inside code_execute",
+                        )),
+                        _ => Err(CodeBackendError::refusal(
+                            "tool_response_unavailable",
+                            "this MCP tool response type cannot be represented inside code_execute",
+                        )),
+                    }
+                })
+        };
+        let _ = call.response.send(result);
+    }
+}
+
+async fn run_against_daemon(
+    server: &SymForgeServer,
+    session: crate::daemon::DaemonSessionClient,
+    request: ExecuteRequest,
+    project: Option<String>,
+    tool_project: Option<String>,
+    capabilities: Option<RequestToolCapabilities>,
+    context: Option<RequestContext<RoleServer>>,
+    operator_tools: Option<std::collections::BTreeSet<String>>,
+) -> Result<
+    (
+        crate::codemode::ExecuteOutcome,
+        Option<super::result_status::ProjectEvidence>,
+        bool,
+    ),
+    rmcp::ErrorData,
+> {
+    let handle = tokio::runtime::Handle::current();
+    let (tool_backend, receiver, mutation_started) = code_tool_bridge(
+        tool_project,
+        project.clone(),
+        capabilities
+            .map(|value| value.allow_index_folder)
+            .unwrap_or(true),
+        capabilities.is_some_and(|value| value.fixed_project),
+        None,
+        operator_tools,
+    );
+    let worker = tokio::task::spawn_blocking(move || {
+        let backend = DaemonCodeBackend::new_borrowed(handle, session, project);
+        let outcome = execute_script_with_tools(&request, &backend, &tool_backend);
+        let evidence = backend.take_last_evidence();
+        (outcome, evidence)
+    });
+    if let Some(context) = context {
+        drive_nested_tool_calls(server, receiver, context).await;
+    } else {
+        drop(receiver);
+    }
+    let (outcome, evidence) = worker.await.map_err(|join| {
+        rmcp::ErrorData::internal_error(format!("code_execute worker panicked: {join}"), None)
+    })?;
+    Ok((outcome, evidence, mutation_started.load(Ordering::Acquire)))
+}
+
+impl CodeToolBackend for McpCodeToolBackend {
+    fn supports_tools(&self) -> bool {
+        true
+    }
+
+    fn execute_tool(
+        &self,
+        op: CodeToolOp,
+        mut kwargs: Map<String, Value>,
+        deadline: Instant,
+    ) -> Result<CodeToolResult, CodeBackendError> {
+        if op.is_mutating() && !is_preview(op, &kwargs) {
+            let admitted = self
+                .operator_tools
+                .as_ref()
+                .is_some_and(|tools| tools.contains("code_execute") && tools.contains(op.as_str()));
+            if !admitted {
+                return Err(CodeBackendError::refusal(
+                    "operator_policy",
+                    format!(
+                        "{} apply is disabled in code_execute unless SYMFORGE_TOOLS explicitly includes both code_execute and {}; preview remains available",
+                        op.as_str(),
+                        op.as_str()
+                    ),
+                ));
+            }
+        }
+        if op == CodeToolOp::IndexFolder && !self.allow_index_folder {
+            return Err(CodeBackendError::refusal(
+                "operator_policy",
+                "index_folder is disabled for this fixed-project server; ask the operator to enable --allow-index-folder",
+            ));
+        }
+        if !nested_project_scope_allowed(op, self.project.as_deref(), self.fixed_project, &kwargs) {
+            return Err(CodeBackendError::refusal(
+                "project_routing",
+                "nested project selectors cannot change or fan out from the project pinned by code_execute",
+            ));
+        }
+        if !self.fixed_project
+            && op.descriptor().params.contains(&"project")
+            && let Some(project) = &self.pinned_project_id
+        {
+            kwargs.insert("project".to_owned(), Value::String(project.clone()));
+        }
+        if Instant::now() >= deadline {
+            return Err(CodeBackendError::refusal(
+                "script_deadline",
+                "script deadline elapsed before this nested tool call began",
+            ));
+        }
+        let (response, receiver) = oneshot::channel();
+        if op.is_mutating() && !is_preview(op, &kwargs) {
+            self.mutation_started.store(true, Ordering::Release);
+        }
+        self.sender
+            .blocking_send(NestedCodeToolCall {
+                op,
+                kwargs,
+                pinned_project_id: self.pinned_project_id.clone(),
+                explicit_project: self.project.is_some(),
+                deadline,
+                local_project_generation: self.local_project_generation,
+                response,
+            })
+            .map_err(|_| {
+                CodeBackendError::refusal(
+                    "tool_dispatch_closed",
+                    "nested MCP tool dispatcher closed before the call was sent",
+                )
+            })?;
+        receiver.blocking_recv().map_err(|_| {
+            CodeBackendError::refusal(
+                "tool_dispatch_closed",
+                "nested MCP tool dispatcher closed before returning the result",
+            )
+        })?
+    }
+}
+
+fn nested_project_scope_allowed(
+    op: CodeToolOp,
+    outer_project: Option<&str>,
+    fixed_project: bool,
+    kwargs: &Map<String, Value>,
+) -> bool {
+    let has_selector = kwargs.contains_key("project") || kwargs.contains_key("projects");
+    if fixed_project && has_selector {
+        return false;
+    }
+    if let Some(project) = outer_project {
+        if !op.descriptor().params.contains(&"project") || kwargs.contains_key("projects") {
+            return false;
+        }
+        return match kwargs.get("project") {
+            None => true,
+            Some(Value::String(selected)) => selected == project,
+            Some(_) => false,
+        };
+    }
+    !has_selector
+}
+
+fn is_preview(op: CodeToolOp, kwargs: &Map<String, Value>) -> bool {
+    match op {
+        CodeToolOp::BatchEdit | CodeToolOp::BatchInsert | CodeToolOp::BatchRename => {
+            kwargs.get("dry_run").and_then(Value::as_bool) == Some(true)
+        }
+        CodeToolOp::SecretRemediate => kwargs
+            .get("preview")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        CodeToolOp::CurateKnowledge => kwargs.get("apply").and_then(Value::as_bool) != Some(true),
+        _ => false,
+    }
+}
+
 /// Input for `code_search` on `SYMFORGE_SURFACE=code`.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
 pub struct CodeSearchInput {
-    /// Topic or function name to inspect (omit for 1-line index of all 16 read functions).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
     /// Max matching stubs to return when `query` is set (default 5).
@@ -51,23 +436,47 @@ pub struct CodeExecuteInput {
 impl SymForgeServer {
     #[tool(
         name = "code_search",
-        description = "Discover Python read functions and TypedDict return types for code_execute. Omit query for 1-line index.",
+        description = "Discover code_execute read and guarded action functions with their signatures. Omit query for the function index.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     pub(crate) async fn code_search_tool(
         &self,
         params: Parameters<CodeSearchInput>,
     ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
-        let limit = params.0.limit.map(|n| n as usize);
+        let limit = params.0.limit.map(|n| (n as usize).max(1));
         let mut text = super::skills::code_workflow_summary();
-        text.push_str(&render_stubs(params.0.query.as_deref(), limit));
+        let query = params.0.query.as_deref();
+        let allowed = super::surface_probe::connection_allow_list().map(|list| {
+            list.allowed
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<std::collections::BTreeSet<_>>()
+        });
+        let term = query.map(str::trim).unwrap_or_default();
+        let mut read_matches = 0;
+        if CodeToolOp::from_name(term).is_none() {
+            let (stubs, matched) = render_stubs_filtered(query, limit, allowed.as_ref());
+            text.push_str(&stubs);
+            read_matches = matched;
+        }
+        let remaining = limit.unwrap_or(5).saturating_sub(read_matches);
+        if term.is_empty()
+            || (remaining > 0 && crate::codemode::CodeReadOp::from_name(term).is_none())
+        {
+            text.push_str(&render_tool_stubs(query, Some(remaining), allowed.as_ref()));
+        }
         Ok(ResultStatus::new(OutcomeClass::Found).into_call_tool_result(text))
     }
 
     #[tool(
         name = "code_execute",
-        description = "Run one zero-egress Python script chaining read-only index queries; returns the final value as lean text (tables, raw strings), followed by notices when results are capped or withheld.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Run a zero-egress Python script chaining repository queries and guarded tool actions; returns the final value as lean text, followed by coverage notices.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     pub(crate) async fn code_execute_tool(
         &self,
@@ -145,7 +554,7 @@ impl SymForgeServer {
                                     client.project_id()
                                 )
                             }),
-                            has_topology.then_some(active_id),
+                            Some(active_id),
                         )
                     }
                 }
@@ -153,25 +562,6 @@ impl SymForgeServer {
 
             // Clear stale local HOME evidence before crossing the daemon boundary.
             super::result_status::clear_project_evidence();
-
-            let run_against_daemon = |session: crate::daemon::DaemonSessionClient,
-                                      req: ExecuteRequest,
-                                      proj: Option<String>| async move {
-                let handle = tokio::runtime::Handle::current();
-                tokio::task::spawn_blocking(move || {
-                    let backend = DaemonCodeBackend::new_borrowed(handle, session, proj);
-                    let outcome = execute_script(&req, &backend);
-                    let evidence = backend.take_last_evidence();
-                    (outcome, evidence)
-                })
-                .await
-                .map_err(|join| {
-                    rmcp::ErrorData::internal_error(
-                        format!("code_execute worker panicked: {join}"),
-                        None,
-                    )
-                })
-            };
 
             let is_transport_failure =
                 |outcome: &crate::codemode::ExecuteOutcome| -> Option<String> {
@@ -183,10 +573,20 @@ impl SymForgeServer {
                 };
 
             let first_session = daemon_lock.read().await.clone();
-            let (first_outcome, first_evidence) = run_against_daemon(
+            let context = current_request_context();
+            let capabilities = context
+                .as_ref()
+                .and_then(|context| context.extensions.get::<RequestToolCapabilities>().copied());
+            let operator_tools = current_operator_tools();
+            let (first_outcome, first_evidence, first_mutation_started) = run_against_daemon(
+                self,
                 first_session.clone(),
                 exec_req.clone(),
                 pinned_project_id.clone(),
+                selector.clone(),
+                capabilities,
+                context.clone(),
+                operator_tools.clone(),
             )
             .await?;
 
@@ -202,6 +602,11 @@ impl SymForgeServer {
                 self.note_daemon_recovered();
                 return render_execute_call_result(first_outcome);
             };
+
+            if first_mutation_started {
+                self.note_daemon_failure(first_session.base_url(), transport_err);
+                return render_execute_call_result(first_outcome);
+            }
 
             self.note_daemon_failure(first_session.base_url(), transport_err);
 
@@ -250,15 +655,25 @@ impl SymForgeServer {
                 };
 
                 if reconnected {
+                    drop(_activation_guard);
                     let retry_session = daemon_lock.read().await.clone();
-                    let (retry_outcome, retry_evidence) = run_against_daemon(
-                        retry_session.clone(),
-                        exec_req.clone(),
-                        pinned_project_id,
-                    )
-                    .await?;
+                    let (retry_outcome, retry_evidence, retry_mutation_started) =
+                        run_against_daemon(
+                            self,
+                            retry_session.clone(),
+                            exec_req.clone(),
+                            pinned_project_id,
+                            selector.clone(),
+                            capabilities,
+                            context,
+                            operator_tools,
+                        )
+                        .await?;
                     if let Some(retry_err) = is_transport_failure(&retry_outcome) {
                         self.note_daemon_failure(retry_session.base_url(), retry_err);
+                        if retry_mutation_started {
+                            return render_execute_call_result(retry_outcome);
+                        }
                         if let Some(refusal) = local_fallback_refusal {
                             super::result_status::clear_project_evidence();
                             return Ok(ResultStatus::new(OutcomeClass::InvalidRequest)
@@ -289,24 +704,49 @@ impl SymForgeServer {
             }
         }
 
-        // 2. Local / serve / degraded-HOME-fallback server: validate foreign project selector.
-        if let Some(refusal) = self.foreign_project_refusal(selector.as_deref()) {
-            return Ok(
-                ResultStatus::new(OutcomeClass::InvalidRequest).into_call_tool_result(refusal)
-            );
+        let (backend, project_generation) = {
+            let _guard = self.code_mode_activation_lane.lock().await;
+            if let Some(refusal) = self.foreign_project_refusal(selector.as_deref()) {
+                return Ok(
+                    ResultStatus::new(OutcomeClass::InvalidRequest).into_call_tool_result(refusal)
+                );
+            }
+            let shared = self.index.shared();
+            let project_generation = shared.current_project_generation();
+            let backend = LocalCodeBackend::new(
+                shared,
+                self.capture_repo_root(),
+                self.project_name.clone(),
+                self.capture_project_state_dir(),
+            )
+            .for_project_generation(project_generation);
+            (backend, project_generation)
+        };
+        let context = current_request_context();
+        let capabilities = context
+            .as_ref()
+            .and_then(|context| context.extensions.get::<RequestToolCapabilities>().copied());
+        let operator_tools = current_operator_tools();
+        let (tool_backend, receiver, _) = code_tool_bridge(
+            selector.clone(),
+            selector,
+            capabilities
+                .map(|value| value.allow_index_folder)
+                .unwrap_or(true),
+            capabilities.is_some_and(|value| value.fixed_project),
+            Some(project_generation),
+            operator_tools,
+        );
+
+        let worker = tokio::task::spawn_blocking(move || {
+            execute_script_with_tools(&exec_req, &backend, &tool_backend)
+        });
+        if let Some(context) = context {
+            drive_nested_tool_calls(self, receiver, context).await;
+        } else {
+            drop(receiver);
         }
-
-        let shared = self.index.shared();
-        let repo_root: Option<PathBuf> = self.capture_repo_root();
-        let project_name = self.project_name.clone();
-        let project_state_dir = self.capture_project_state_dir();
-
-        let outcome = tokio::task::spawn_blocking(move || {
-            let backend = LocalCodeBackend::new(shared, repo_root, project_name, project_state_dir);
-            execute_script(&exec_req, &backend)
-        })
-        .await
-        .map_err(|join| {
+        let outcome = worker.await.map_err(|join| {
             rmcp::ErrorData::internal_error(format!("code_execute worker panicked: {join}"), None)
         })?;
 
@@ -392,6 +832,80 @@ mod tests {
         result.meta.as_ref().unwrap().0[super::super::result_status::RESULT_STATUS_META_KEY]
             ["outcome_class"]
             .clone()
+    }
+
+    #[test]
+    fn only_typed_batch_dry_run_calls_are_preview_exemptions() {
+        let dry_run =
+            serde_json::from_value::<Map<String, Value>>(serde_json::json!({"dry_run": true}))
+                .unwrap();
+        let preview =
+            serde_json::from_value::<Map<String, Value>>(serde_json::json!({"preview": true}))
+                .unwrap();
+        assert!(is_preview(CodeToolOp::BatchEdit, &dry_run));
+        assert!(is_preview(CodeToolOp::BatchInsert, &dry_run));
+        assert!(is_preview(CodeToolOp::BatchRename, &dry_run));
+        assert!(!is_preview(CodeToolOp::BatchEdit, &preview));
+        assert!(!is_preview(CodeToolOp::AnalyzeFileImpact, &dry_run));
+        assert!(!is_preview(CodeToolOp::IndexFolder, &dry_run));
+        assert!(is_preview(CodeToolOp::SecretRemediate, &Map::new()));
+        assert!(!is_preview(
+            CodeToolOp::SecretRemediate,
+            &serde_json::from_value(serde_json::json!({"preview": false})).unwrap()
+        ));
+        assert!(is_preview(CodeToolOp::CurateKnowledge, &Map::new()));
+        assert!(!is_preview(
+            CodeToolOp::CurateKnowledge,
+            &serde_json::from_value(serde_json::json!({"apply": true})).unwrap()
+        ));
+    }
+
+    #[test]
+    fn nested_project_selectors_cannot_escape_the_pinned_route() {
+        let empty = Map::new();
+        let other_project =
+            serde_json::from_value::<Map<String, Value>>(serde_json::json!({"project": "sibling"}))
+                .unwrap();
+        let fan_out = serde_json::from_value::<Map<String, Value>>(
+            serde_json::json!({"projects": ["sibling"]}),
+        )
+        .unwrap();
+        assert!(nested_project_scope_allowed(
+            CodeToolOp::BatchEdit,
+            Some("home"),
+            false,
+            &empty
+        ));
+        assert!(!nested_project_scope_allowed(
+            CodeToolOp::BatchEdit,
+            Some("home"),
+            false,
+            &other_project
+        ));
+        assert!(!nested_project_scope_allowed(
+            CodeToolOp::BatchEdit,
+            Some("home"),
+            false,
+            &fan_out
+        ));
+        assert!(!nested_project_scope_allowed(
+            CodeToolOp::Conventions,
+            Some("home"),
+            false,
+            &empty
+        ));
+        assert!(!nested_project_scope_allowed(
+            CodeToolOp::BatchEdit,
+            None,
+            false,
+            &other_project
+        ));
+        assert!(!nested_project_scope_allowed(
+            CodeToolOp::BatchEdit,
+            None,
+            true,
+            &other_project
+        ));
     }
 
     #[test]

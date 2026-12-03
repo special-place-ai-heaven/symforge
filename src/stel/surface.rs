@@ -109,9 +109,14 @@ pub const TOOL_GROUPS: [(&str, &[&str]); 5] = [
     ),
 ];
 
-/// Number of tools the allow-list can name: the advertised full surface.
+const CODE_ENTRY_POINTS: [&str; 2] = ["code_search", "code_execute"];
+
 pub fn allow_list_tool_count() -> usize {
-    TOOL_GROUPS.iter().map(|(_, tools)| tools.len()).sum()
+    TOOL_GROUPS
+        .iter()
+        .map(|(_, tools)| tools.len())
+        .sum::<usize>()
+        + CODE_ENTRY_POINTS.len()
 }
 
 /// A parsed [`TOOLS_ENV`] value.
@@ -138,13 +143,12 @@ impl ToolAllowList {
             } else if let Some(tool) = TOOL_GROUPS
                 .iter()
                 .flat_map(|(_, members)| members.iter())
+                .chain(CODE_ENTRY_POINTS.iter())
                 .find(|tool| **tool == lower)
             {
                 wanted.push(tool);
             } else if lower == "symforge" {
                 unknown.push(format!("{token} (compact-only, not on this surface)"));
-            } else if lower == "code_search" || lower == "code_execute" {
-                unknown.push(format!("{token} (code-surface-only, not on this surface)"));
             } else {
                 unknown.push(token.to_string());
             }
@@ -152,6 +156,7 @@ impl ToolAllowList {
         let allowed = TOOL_GROUPS
             .iter()
             .flat_map(|(_, members)| members.iter().copied())
+            .chain(CODE_ENTRY_POINTS)
             .filter(|tool| wanted.contains(tool))
             .collect();
         Self { allowed, unknown }
@@ -296,7 +301,7 @@ mod tests {
             .collect();
         let unique: std::collections::BTreeSet<&str> = tools.iter().copied().collect();
         assert_eq!(unique.len(), tools.len(), "a tool sits in two groups");
-        assert_eq!(allow_list_tool_count(), 41);
+        assert_eq!(allow_list_tool_count(), 43);
         for (group, _) in TOOL_GROUPS {
             assert!(!unique.contains(group), "group `{group}` shadows a tool");
         }

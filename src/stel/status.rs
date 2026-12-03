@@ -431,8 +431,7 @@ fn format_compact_status(ctx: &StelStatusContext<'_>) -> String {
     if ctx.surface == "core" {
         lines.insert(
             2,
-            "more_tools: core profile lists a subset; the operator lists every tool with \
-             SYMFORGE_SURFACE=full"
+            "more_tools: switch to SYMFORGE_SURFACE=code to discover all code-mode functions"
                 .to_string(),
         );
     }
@@ -642,7 +641,7 @@ mod tests {
         let body = format_stel_status(&StelStatusRequest::default(), &ctx);
         assert!(body.contains("surface: core"), "{body}");
         assert!(
-            body.contains("more_tools:") && body.contains("SYMFORGE_SURFACE=full"),
+            body.contains("more_tools:") && body.contains("SYMFORGE_SURFACE=code"),
             "{body}"
         );
         for surface in ["full", "compact"] {

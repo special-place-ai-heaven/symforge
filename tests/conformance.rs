@@ -655,7 +655,6 @@ fn all_tools_have_annotations() {
         "status",
         "symforge",
         "code_search",
-        "code_execute",
     ];
 
     const DESTRUCTIVE_WRITE: &[&str] = &[
@@ -664,6 +663,7 @@ fn all_tools_have_annotations() {
         "batch_edit",
         "batch_rename",
         "symforge_edit",
+        "code_execute",
     ];
 
     const ADDITIVE_WRITE: &[&str] = &["insert_symbol", "edit_within_symbol", "batch_insert"];

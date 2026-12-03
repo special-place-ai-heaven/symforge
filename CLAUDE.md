@@ -216,9 +216,9 @@ Helper: `execution/prove_release_owed.py`.
 
 ## Architecture
 
-Rust MCP server providing symbol-aware code and repository-knowledge navigation, review, curation, and editing tools. The **default** MCP `tools/list` surface **advertises 40 tools** while **41 are registered** (as_of 2026-10-10; was 39/40 until `secret_remediate` landed in #745 on 2026-10-01). Registration count: `#[tool(` attribute sites — 33 in `tools.rs` + 7 in `edit_tools.rs` + 1 in `secret_remediate.rs` — equal to the 41 names in `SYMFORGE_TOOL_NAMES` (including `health_compact`, `search_knowledge`, `review_knowledge`, `curate_knowledge`, and `secret_remediate`), pinned by `test_client_allow_lists_match_registered_tool_surface`. The advertised count is one lower because `list_tools_for_profile` filters the compact-only `symforge` facade out of the full profile (`src/protocol/surface_probe.rs:173`) — `symforge_retrieve` is its full-surface equivalent. Do not "fix" a client reporting 40; that is correct. the compact-3 surface (`symforge`, `symforge_edit`, `status`) is a documented opt-in escape hatch via `SYMFORGE_SURFACE=compact`, with backward-compat aliases for removed tools in `src/daemon.rs`. Resources and prompts are first-class protocol surfaces, not side notes.
+Rust MCP server for symbol-aware code navigation, repository knowledge, and editing. As of 2026-12-03, the default `tools/list` and explicit `SYMFORGE_SURFACE=full` both advertise four tools (`code_search`, `code_execute`, `symforge_edit`, and `status`). The `full` compatibility profile still accepts granular calls by name. An explicit `SYMFORGE_TOOLS` allow-list advertises only the selected tools and authorizes nested writes only when both `code_execute` and the operation are allowed. Core and compact advertise 13 and three tools respectively. The internal router and `SYMFORGE_TOOL_NAMES` client permission registry each retain 44 entries, checked by `test_client_allow_lists_match_registered_tool_surface`. Resources, prompts, and skills are first-class protocol surfaces.
 
-Protocol (as_of 2026-08-04, spec 025; rmcp patch level re-verified 2026-09-30 against `Cargo.lock`): rmcp 3.5.0 serving MCP 2026-07-28 alongside every legacy revision; the advertised set is a frozen allow-list in `supported_protocol_versions()` (`src/protocol/mod.rs`) — extend deliberately, never let a dependency bump widen it. rmcp is vendored with a lifecycle patch (`vendor/rmcp/SYMFORGE-PATCH.md`: discover-then-initialize sessions no longer demand per-request `_meta`), and because `[patch]` is ignored by crates.io installs, `cargo install symforge` keeps that bug until upstream ships the fix. Static list surfaces carry SEP-2549 cache hints (1h, `Public`); `resources/read` is pinned `ttl_ms=0`/`Private` (INV-4). **Mixed-surface deployment warning (FR-311c)**: `CacheScope::Public` on `tools/list` assumes ONE surface configuration per HTTP origin — operators fronting a full-surface and a compact-surface symforge under one origin must not share a public cache, or full-surface tool schemas leak to compact-deployment clients (the dispatch gate blocks the calls, not the schema disclosure). Legacy roots binding (`bind_workspace_from_client_roots`) is on a deletion clock: when rmcp removes the deprecated Roots API (`Peer::list_roots`), that function is deleted and clients are directed to `index_folder`.
+Protocol (as of 2026-12-03, spec 025) uses vendored rmcp 3.10.0 to serve MCP 2026-07-28 alongside every legacy revision; the advertised set is a frozen allow-list in `supported_protocol_versions()` (`src/protocol/mod.rs`) — extend deliberately, never let a dependency bump widen it. rmcp is vendored with a lifecycle patch (`vendor/rmcp/SYMFORGE-PATCH.md`: discover-then-initialize sessions no longer demand per-request `_meta`), and because `[patch]` is ignored by crates.io installs, `cargo install symforge` keeps that bug until upstream ships the fix. Static list surfaces carry SEP-2549 cache hints (1h, `Public`); `resources/read` is pinned `ttl_ms=0`/`Private` (INV-4). **Mixed-surface deployment warning (FR-311c)**: `CacheScope::Public` on `tools/list` assumes ONE surface configuration per HTTP origin — operators serving different profiles or allow-lists under one HTTP origin must use separate public caches so clients receive the tools for their connection. Legacy roots binding (`bind_workspace_from_client_roots`) is on a deletion clock: when rmcp removes the deprecated Roots API (`Peer::list_roots`), that function is deleted and clients are directed to `index_folder`.
 
 Key source files:
 - `src/protocol/tools.rs` — Tool handlers, input structs, tests
@@ -302,14 +302,13 @@ recoverable; a confidently wrong answer is not.
 
 ## Tool Consolidation Pattern
 
-When merging tools A into B:
-1. Add new params to B's input struct (with `#[serde(default)]`)
-2. Add mode branch in B's handler
-3. Remove `#[tool]` attribute from A (keep the method for internal use)
-4. Add backward-compat alias in `src/daemon.rs` `execute_tool_call`
-5. Remove A from `SYMFORGE_TOOL_NAMES` in `src/cli/init.rs`
-6. Update cross-reference descriptions in other tools
-7. Update tests: add new field initializers, add mode-specific tests
+When moving a granular tool into Code Mode:
+
+1. Register the Python function signature and result shape with `code_search`.
+2. Reuse the handler and preserve project routing, admission, and mutation safeguards.
+3. Keep the compatibility handler and its registration while legacy direct calls need it. When retiring a registration, update `SYMFORGE_TOOL_NAMES` and any supported daemon aliases.
+4. Update routing guidance and add a test that calls the function through `code_execute`.
+5. Check the advertised tool names and schema budget with the surface tests.
 
 <!-- SPECKIT START -->
 For additional context about technologies to be used, project structure,

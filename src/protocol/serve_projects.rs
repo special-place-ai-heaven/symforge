@@ -126,7 +126,7 @@ impl ServeProjects {
         &self,
         front: &SymForgeServer,
         mut request: CallToolRequestParams,
-        context: RequestContext<RoleServer>,
+        mut context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let tool = request.name.to_string();
         if tool == "index_folder" && !self.allow_index_folder {
@@ -159,6 +159,12 @@ impl ServeProjects {
             Ok(target) => target,
             Err(message) => return Ok(refusal(message)),
         };
+        context
+            .extensions
+            .insert(super::code_mode_tools::RequestToolCapabilities {
+                allow_index_folder: self.allow_index_folder,
+                fixed_project: true,
+            });
         if !had_arguments && arguments.is_empty() {
             request.arguments = None;
         }

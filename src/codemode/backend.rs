@@ -182,6 +182,8 @@ pub trait CodeReadBackend: Send + Sync {
     ) -> Result<CodeReadResult, CodeBackendError> {
         self.execute_op_with_completeness(op, kwargs, already_listed)
     }
+
+    fn invalidate_cached_generation(&self) {}
 }
 
 impl<F> CodeReadBackend for F
@@ -203,6 +205,7 @@ pub struct LocalCodeBackend {
     repo_root: Option<PathBuf>,
     project_name: String,
     project_state_dir: Option<crate::domain::ProjectStateDir>,
+    expected_project_generation: Option<u64>,
     pinned_snapshot: Mutex<Option<(Arc<PublishedGeneration>, Arc<PublishedSourceSet>)>>,
 }
 
@@ -219,21 +222,38 @@ impl LocalCodeBackend {
             repo_root,
             project_name: project_name.into(),
             project_state_dir,
+            expected_project_generation: None,
             pinned_snapshot: Mutex::new(None),
         }
     }
 
-    fn snapshot_pair(&self) -> (Arc<PublishedGeneration>, Arc<PublishedSourceSet>) {
+    pub(crate) fn for_project_generation(mut self, generation: u64) -> Self {
+        self.expected_project_generation = Some(generation);
+        self
+    }
+
+    fn snapshot_pair(
+        &self,
+    ) -> Result<(Arc<PublishedGeneration>, Arc<PublishedSourceSet>), CodeBackendError> {
         let mut slot = self.pinned_snapshot.lock();
         if let Some(pair) = slot.as_ref() {
-            return (Arc::clone(&pair.0), Arc::clone(&pair.1));
+            return Ok((Arc::clone(&pair.0), Arc::clone(&pair.1)));
         }
         let source_set = self.index.published_source_set();
         let generation = source_set.current_generation();
+        if self
+            .expected_project_generation
+            .is_some_and(|expected| expected != generation.project_generation)
+        {
+            return Err(CodeBackendError::refusal(
+                "project_routing",
+                "active project changed during code_execute; start a fresh script",
+            ));
+        }
         if generation.live.index_state() == IndexState::Ready {
             *slot = Some((Arc::clone(&generation), Arc::clone(&source_set)));
         }
-        (generation, source_set)
+        Ok((generation, source_set))
     }
     /// Loads a repository root in-process without spawning a daemon:
     /// restores `.symforge/index.bin` when valid, or builds in-memory read-only.
@@ -361,7 +381,7 @@ impl CodeReadBackend for LocalCodeBackend {
         kwargs: Map<String, Value>,
         already_listed: &BTreeSet<String>,
     ) -> Result<CodeReadResult, CodeBackendError> {
-        let (generation, source_set) = self.snapshot_pair();
+        let (generation, source_set) = self.snapshot_pair()?;
         execute_op_on_generation(
             op,
             kwargs,
@@ -381,7 +401,7 @@ impl CodeReadBackend for LocalCodeBackend {
         already_listed: &BTreeSet<String>,
         deadline: Instant,
     ) -> Result<CodeReadResult, CodeBackendError> {
-        let (generation, source_set) = self.snapshot_pair();
+        let (generation, source_set) = self.snapshot_pair()?;
         execute_op_on_generation_until(
             op,
             kwargs,
@@ -393,6 +413,10 @@ impl CodeReadBackend for LocalCodeBackend {
             &|path| self.bump_commitment_frecency(path),
             Some(deadline),
         )
+    }
+
+    fn invalidate_cached_generation(&self) {
+        self.pinned_snapshot.lock().take();
     }
 }
 
@@ -4054,12 +4078,12 @@ mod refusal_predicate_tests {
             "repo",
             None,
         );
-        let (loading, _) = backend.snapshot_pair();
+        let (loading, _) = backend.snapshot_pair().unwrap();
         assert_eq!(loading.live.index_state(), IndexState::Loading);
         assert!(backend.pinned_snapshot.lock().is_none());
 
         shared.write().snapshot_verify_state = settled;
-        let (ready, _) = backend.snapshot_pair();
+        let (ready, _) = backend.snapshot_pair().unwrap();
         assert_eq!(ready.live.index_state(), IndexState::Ready);
         let pinned = backend
             .pinned_snapshot
@@ -4067,6 +4091,36 @@ mod refusal_predicate_tests {
             .as_ref()
             .map(|pair| Arc::clone(&pair.0));
         assert!(pinned.is_some_and(|pinned| Arc::ptr_eq(&pinned, &ready)));
+    }
+
+    #[test]
+    fn local_script_refuses_the_rebound_project_on_first_or_refreshed_read() {
+        let original = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(original.path().join("lib.rs"), "fn original() {}\n").unwrap();
+        std::fs::write(other.path().join("lib.rs"), "fn other() {}\n").unwrap();
+        let shared = LiveIndex::load(original.path()).unwrap();
+        let initial_generation = shared.current_project_generation();
+        let backend = LocalCodeBackend::new(
+            Arc::clone(&shared),
+            Some(original.path().to_path_buf()),
+            "repo",
+            None,
+        )
+        .for_project_generation(initial_generation);
+        let (pinned, _) = backend.snapshot_pair().unwrap();
+        shared.reload(other.path()).unwrap();
+        assert!(Arc::ptr_eq(&backend.snapshot_pair().unwrap().0, &pinned));
+        backend.invalidate_cached_generation();
+        assert!(matches!(
+            backend.snapshot_pair(),
+            Err(error) if error.kind == "project_routing"
+        ));
+        shared.reload(original.path()).unwrap();
+        assert!(matches!(
+            backend.snapshot_pair(),
+            Err(error) if error.kind == "project_routing"
+        ));
     }
 
     #[test]
