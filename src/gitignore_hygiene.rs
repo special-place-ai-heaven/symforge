@@ -48,6 +48,197 @@ impl GitignoreHygieneReport {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum GitVisibilityRefusal {
+    #[error("refusing to persist raw file bytes at Git-stageable path {path}")]
+    Stageable { path: PathBuf },
+    #[error("refusing to persist raw file bytes at {path}: Git visibility unavailable: {reason}")]
+    Unavailable { path: PathBuf, reason: String },
+}
+
+pub(crate) struct RawWriteGitVisibility {
+    repository: git2::Repository,
+    workdir: PathBuf,
+}
+
+impl RawWriteGitVisibility {
+    pub(crate) fn discover(directory: &Path) -> Result<Option<Self>, GitVisibilityRefusal> {
+        let canonical_directory =
+            dunce::canonicalize(directory).map_err(|error| GitVisibilityRefusal::Unavailable {
+                path: directory.to_path_buf(),
+                reason: error.to_string(),
+            })?;
+        let repository = match git2::Repository::discover(&canonical_directory) {
+            Ok(repository) => repository,
+            Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(GitVisibilityRefusal::Unavailable {
+                    path: directory.to_path_buf(),
+                    reason: error.to_string(),
+                });
+            }
+        };
+        let Some(workdir) = repository.workdir() else {
+            return Ok(None);
+        };
+        let workdir =
+            dunce::canonicalize(workdir).map_err(|error| GitVisibilityRefusal::Unavailable {
+                path: directory.to_path_buf(),
+                reason: error.to_string(),
+            })?;
+        Ok(Some(Self {
+            repository,
+            workdir,
+        }))
+    }
+
+    pub(crate) fn refuse_if_stageable(&self, path: &Path) -> Result<(), GitVisibilityRefusal> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| GitVisibilityRefusal::Unavailable {
+                path: path.to_path_buf(),
+                reason: "path has no parent directory".to_string(),
+            })?;
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| GitVisibilityRefusal::Unavailable {
+                path: path.to_path_buf(),
+                reason: "path has no file name".to_string(),
+            })?;
+        let canonical_path = dunce::canonicalize(parent)
+            .map_err(|error| GitVisibilityRefusal::Unavailable {
+                path: path.to_path_buf(),
+                reason: error.to_string(),
+            })?
+            .join(file_name);
+        let relative_path = canonical_path
+            .strip_prefix(&self.workdir)
+            .map_err(|error| GitVisibilityRefusal::Unavailable {
+                path: path.to_path_buf(),
+                reason: error.to_string(),
+            })?;
+        #[cfg(test)]
+        track_test_write_destination(&self.repository, &canonical_path, relative_path);
+        let mut index =
+            self.repository
+                .index()
+                .map_err(|error| GitVisibilityRefusal::Unavailable {
+                    path: path.to_path_buf(),
+                    reason: error.to_string(),
+                })?;
+        index
+            .read(true)
+            .map_err(|error| GitVisibilityRefusal::Unavailable {
+                path: path.to_path_buf(),
+                reason: error.to_string(),
+            })?;
+        if (0..=3).any(|stage| index.get_path(relative_path, stage).is_some()) {
+            return Err(GitVisibilityRefusal::Stageable {
+                path: path.to_path_buf(),
+            });
+        }
+        match self.repository.status_should_ignore(relative_path) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(GitVisibilityRefusal::Stageable {
+                path: path.to_path_buf(),
+            }),
+            Err(error) => Err(GitVisibilityRefusal::Unavailable {
+                path: path.to_path_buf(),
+                reason: error.to_string(),
+            }),
+        }
+    }
+}
+
+pub(crate) fn refuse_git_visible_raw_write(path: &Path) -> Result<(), GitVisibilityRefusal> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| GitVisibilityRefusal::Unavailable {
+            path: path.to_path_buf(),
+            reason: "path has no parent directory".to_string(),
+        })?;
+    if let Some(visibility) = RawWriteGitVisibility::discover(parent)? {
+        visibility.refuse_if_stageable(path)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_git_hidden_copy(
+    path: &Path,
+    mut source: impl std::io::Read,
+) -> anyhow::Result<()> {
+    refuse_git_visible_raw_write(path)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    let copied = std::io::copy(&mut source, &mut file).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(error) = copied {
+        let _ = fs::remove_file(path);
+        return Err(error.into());
+    }
+    #[cfg(unix)]
+    fs::File::open(path.parent().expect("raw copy path has a parent"))?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+type TestWriteDestination = fn(&Path) -> bool;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TRACKED_WRITE_DESTINATION: std::cell::Cell<Option<TestWriteDestination>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+#[cfg(test)]
+pub(crate) fn with_tracked_write_destination<T>(
+    matches: TestWriteDestination,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_TRACKED_WRITE_DESTINATION.set(None);
+        }
+    }
+    assert!(
+        TEST_TRACKED_WRITE_DESTINATION
+            .replace(Some(matches))
+            .is_none()
+    );
+    let _reset = Reset;
+    let result = run();
+    assert!(TEST_TRACKED_WRITE_DESTINATION.get().is_none());
+    result
+}
+
+#[cfg(test)]
+fn track_test_write_destination(repository: &git2::Repository, path: &Path, relative_path: &Path) {
+    let Some(matches) = TEST_TRACKED_WRITE_DESTINATION.get() else {
+        return;
+    };
+    if matches(path) {
+        TEST_TRACKED_WRITE_DESTINATION.set(None);
+        let absent = !path.exists();
+        if absent {
+            fs::write(path, b"tracked fixture").unwrap();
+        }
+        let mut index = repository.index().unwrap();
+        index.add_path(relative_path).unwrap();
+        index.write().unwrap();
+        if absent {
+            fs::remove_file(path).unwrap();
+        }
+    }
+}
+
 pub fn state_dir_ignore_gap(project_root: &Path) -> Option<String> {
     let state_dir = project_root.join(".symforge");
     if !state_dir.is_dir() {

@@ -513,6 +513,12 @@ pub enum IdempotencyError {
         reason: String,
         quarantine_error: String,
     },
+    #[error("idempotency record at {path} is corrupt and quarantine was refused: {source}")]
+    QuarantineRefused {
+        path: PathBuf,
+        #[source]
+        source: crate::gitignore_hygiene::GitVisibilityRefusal,
+    },
     #[error("idempotency I/O error: {0}")]
     Io(#[from] io::Error),
     #[error("idempotency JSON error: {0}")]
@@ -872,6 +878,14 @@ impl FileReplayStore {
                 path: path.to_path_buf(),
                 reason: source,
                 quarantine_error: error.to_string(),
+            };
+        }
+        if let Err(source) =
+            crate::gitignore_hygiene::refuse_git_visible_raw_write(&quarantine_path)
+        {
+            return IdempotencyError::QuarantineRefused {
+                path: path.to_path_buf(),
+                source,
             };
         }
         match fs::rename(path, &quarantine_path) {

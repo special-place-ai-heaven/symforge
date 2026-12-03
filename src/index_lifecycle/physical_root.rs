@@ -1551,6 +1551,7 @@ pub(crate) fn durable_replace_root_file_beneath<E>(
     relative: &Path,
     contents: &[u8],
     prefix: &str,
+    admit: impl Fn(&Path) -> Result<(), E>,
     mut stage: impl FnMut(DurableReplaceStage, &mut cap_std::fs::File) -> Result<(), E>,
 ) -> Result<(), DurableReplaceError<E>> {
     use std::io::{Read as _, Seek as _, SeekFrom};
@@ -1570,6 +1571,7 @@ pub(crate) fn durable_replace_root_file_beneath<E>(
     lease
         .refuse_link_relative(target.relative())
         .map_err(DurableReplaceError::Root)?;
+    admit(&target.path()).map_err(DurableReplaceError::Stage)?;
     let dir = lease.capability().map_err(DurableReplaceError::Root)?;
     let unreadable = |path: PathBuf, error: std::io::Error| {
         DurableReplaceError::Root(RootRefusal::Unreadable {
@@ -1598,6 +1600,7 @@ pub(crate) fn durable_replace_root_file_beneath<E>(
             std::process::id(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
         ));
+        admit(&lease.root().join(&candidate)).map_err(DurableReplaceError::Stage)?;
         let mut options = cap_std::fs::OpenOptions::new();
         options.read(true).write(true).create_new(true);
         #[cfg(windows)]
@@ -1655,6 +1658,7 @@ pub(crate) fn durable_replace_root_file_beneath<E>(
     if !lease.is_live() {
         return Err(DurableReplaceError::Root(RootRefusal::LeaseRevoked));
     }
+    admit(&target.path()).map_err(DurableReplaceError::Stage)?;
     #[cfg(windows)]
     windows_write_through_replace_beneath(dir, &file, target.relative())
         .map_err(|error| unreadable(target.path(), error))?;

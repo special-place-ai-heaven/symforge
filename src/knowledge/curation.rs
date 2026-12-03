@@ -164,27 +164,51 @@ impl CurationStateIo {
             .map_err(|_| "Error: durable replay record is unreadable.".to_string())
     }
 
-    fn write(&self, path: &Path, bytes: &[u8], prefix: &str) -> Result<(), String> {
+    fn write(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        prefix: &str,
+        holds_source_bytes: bool,
+    ) -> anyhow::Result<()> {
         if bytes.len() > MAX_POLICY_BYTES {
-            return Err("Error: durable replay record exceeds its bounded size.".to_string());
+            anyhow::bail!("Error: durable replay record exceeds its bounded size.");
         }
-        let relative = self.relative(path)?;
+        let relative = self.relative(path).map_err(anyhow::Error::msg)?;
         let parent = relative.parent().ok_or_else(|| {
-            "Error: durable_mutation_replay_unavailable; state target has no parent.".to_string()
+            anyhow::anyhow!(
+                "Error: durable_mutation_replay_unavailable; state target has no parent."
+            )
         })?;
         let leaf = relative.file_name().ok_or_else(|| {
-            "Error: durable_mutation_replay_unavailable; state target has no leaf.".to_string()
+            anyhow::anyhow!("Error: durable_mutation_replay_unavailable; state target has no leaf.")
         })?;
         let parent_lease = self.root.child_directory(parent, true).map_err(|_| {
-            "Error: durable_mutation_replay_unavailable; state parent is unavailable.".to_string()
+            anyhow::anyhow!(
+                "Error: durable_mutation_replay_unavailable; state parent is unavailable."
+            )
         })?;
-        durable_replace_root_file_beneath(&parent_lease, Path::new(leaf), bytes, prefix, |_, _| {
-            Ok::<(), String>(())
-        })
+        let visibility = if holds_source_bytes {
+            let state_root = self.root.directory_capability().map_err(|_| {
+                anyhow::anyhow!(
+                    "Error: durable_mutation_replay_unavailable; selected state directory changed."
+                )
+            })?;
+            crate::paths::ensure_state_dir_gitignore_beneath(state_root)
+                .map_err(|error| anyhow::Error::msg(durable_state_error(&error)))?;
+            crate::gitignore_hygiene::RawWriteGitVisibility::discover(parent_lease.root())?
+        } else {
+            None
+        };
+        durable_replace_root_file_beneath(&parent_lease, Path::new(leaf), bytes, prefix, |target| {
+            if let Some(visibility) = &visibility {
+                visibility.refuse_if_stageable(target)?;
+            }
+            Ok(())
+        }, |_, _| Ok(()))
         .map_err(|error| match error {
             DurableReplaceError::Root(_) | DurableReplaceError::ImageMismatch => {
-                "Error: durable_mutation_replay_unavailable; state image could not be committed."
-                    .to_string()
+                anyhow::anyhow!("Error: durable_mutation_replay_unavailable; state image could not be committed.")
             }
             DurableReplaceError::Stage(error) => error,
         })
@@ -293,9 +317,20 @@ impl CurationStateIo {
     }
 
     fn write_record(&self, path: &Path, record: &ReplayRecord) -> Result<(), String> {
-        let bytes = serde_json::to_vec(record)
-            .map_err(|_| "Error: durable replay record could not be serialized.".to_string())?;
-        self.write(path, &bytes, ".symforge-curation-record-")
+        self.write_replay_image(path, record, ".symforge-curation-record-")
+            .map_err(curation_state_write_error)
+    }
+
+    fn write_replay_image(
+        &self,
+        path: &Path,
+        record: &ReplayRecord,
+        prefix: &str,
+    ) -> anyhow::Result<()> {
+        let bytes = serde_json::to_vec(record).map_err(|_| {
+            anyhow::anyhow!("Error: durable replay record could not be serialized.")
+        })?;
+        self.write(path, &bytes, prefix, record.holds_source_bytes())
     }
 
     fn quarantine_record(
@@ -307,9 +342,8 @@ impl CurationStateIo {
         let quarantine_dir = curation_dir.join(QUARANTINE_DIR);
         self.child(&quarantine_dir, true)?;
         let destination = quarantine_dir.join(format!("foreign-{}.json", record.key_digest));
-        let bytes = serde_json::to_vec(record)
-            .map_err(|_| "Error: pending curation record could not be quarantined.".to_string())?;
-        self.write(&destination, &bytes, ".symforge-curation-quarantine-")?;
+        self.write_replay_image(&destination, record, ".symforge-curation-quarantine-")
+            .map_err(curation_state_write_error)?;
         self.remove(record_path)
     }
 
@@ -349,7 +383,9 @@ impl CurationStateIo {
                 &directory.join(&name),
                 b"after",
                 ".symforge-curation-probe-",
-            )?;
+                false,
+            )
+            .map_err(curation_state_write_error)?;
             if self.read(&directory.join(&name))?.as_deref() != Some(b"after".as_slice()) {
                 return Err(
                     "Error: durable_mutation_replay_unavailable; state probe readback failed."
@@ -442,6 +478,78 @@ struct ReplayRecord {
     binding: CurationSourceBinding,
     request: CurateKnowledgeInput,
     state: ReplayState,
+}
+
+impl ReplayRecord {
+    fn holds_source_bytes(&self) -> bool {
+        matches!(
+            self.state,
+            ReplayState::PendingWrite { .. } | ReplayState::Succeeded { .. }
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn write_curation_image_fixture(
+    state: &Path,
+    path: &Path,
+    quarantine: bool,
+) -> anyhow::Result<()> {
+    let io = CurationStateIo::open(state, None).map_err(anyhow::Error::msg)?;
+    let receipt = StoredReceipt {
+        request_hash: String::new(),
+        pre_digest: String::new(),
+        post_digest: String::new(),
+        publication_generation: 1,
+        diff: "synthetic before and after".to_string(),
+    };
+    let record = ReplayRecord {
+        version: RECORD_VERSION,
+        key_digest: "fixture".to_string(),
+        request_hash: String::new(),
+        binding: CurationSourceBinding {
+            repository_id: RepositoryId::new("fixture"),
+            source_id: SourceId::new("fixture"),
+            continuity: CurationContinuityProof::NonGit {
+                root_object_identity: String::new(),
+                catalog_identity_digest: String::new(),
+                publication_generation: 1,
+            },
+            physical_root_key: None,
+        },
+        request: CurateKnowledgeInput {
+            actions: Vec::new(),
+            if_source_review_hash: String::new(),
+            if_manifest_digest: String::new(),
+            if_policy_digest: String::new(),
+            idempotency_key: None,
+            apply: true,
+            project: None,
+        },
+        state: if quarantine {
+            ReplayState::Succeeded { receipt }
+        } else {
+            ReplayState::PendingWrite {
+                pre_image: b"synthetic before".to_vec(),
+                post_image: b"synthetic after".to_vec(),
+                receipt,
+            }
+        },
+    };
+    let prefix = if quarantine {
+        ".symforge-curation-quarantine-"
+    } else {
+        ".symforge-curation-record-"
+    };
+    io.write_replay_image(path, &record, prefix)
+}
+
+fn curation_state_write_error(error: anyhow::Error) -> String {
+    if error.is::<crate::gitignore_hygiene::GitVisibilityRefusal>() {
+        format!("Error: durable_mutation_replay_unavailable; {error}.")
+    } else {
+        error.to_string()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2581,7 +2689,9 @@ fn verify_or_append_lineage(
     });
     let bytes = serde_json::to_vec(&edges)
         .map_err(|_| "Error: catalog lineage could not be serialized.".to_string())?;
-    state_io.write(&lineage_path, &bytes, ".symforge-curation-lineage-")
+    state_io
+        .write(&lineage_path, &bytes, ".symforge-curation-lineage-", false)
+        .map_err(curation_state_write_error)
 }
 
 #[cfg(unix)]
@@ -2742,7 +2852,7 @@ fn durable_policy_replace(
     use crate::live_index::index_lifecycle::physical_root::{
         DurableReplaceError, durable_replace_root_file_beneath,
     };
-    durable_replace_root_file_beneath(lease, Path::new(POLICY_FILE), bytes, prefix, stage).map_err(
+    durable_replace_root_file_beneath(lease, Path::new(POLICY_FILE), bytes, prefix, |_| Ok(()), stage).map_err(
         |error| match error {
             DurableReplaceError::Root(refusal) => format!(
                 "Error: source_authority_refused; the policy effect could not use its retained root ({refusal:?})."

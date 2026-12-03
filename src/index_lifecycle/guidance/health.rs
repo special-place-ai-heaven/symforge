@@ -2365,6 +2365,16 @@ pub(crate) fn secret_dismissals_line(root: Option<&std::path::Path>) -> String {
     }
 }
 
+fn append_snapshot_quarantine_refusal(result: &mut String, placement: Option<&StatePlacement>) {
+    if let Some(refusal) = placement
+        .and_then(StatePlacement::directory)
+        .and_then(crate::live_index::persist::snapshot_quarantine_refusal)
+    {
+        result.push_str("\nsnapshot_quarantine_refused: ");
+        result.push_str(&quoted_status_value(&refusal));
+    }
+}
+
 // ── Shared `health` / `health_compact` assembly ─────────────────────────────
 
 /// Everything the shared health sections read, captured once by the caller so
@@ -2619,6 +2629,7 @@ pub(crate) fn render_health_report(
     ));
     result.push('\n');
     result.push_str(&secret_dismissals_line(inputs.repo_root));
+    append_snapshot_quarantine_refusal(&mut result, inputs.placement);
 
     // Frecency diagnostics when SYMFORGE_FRECENCY=1 (mirrors `frecency::bump`).
     if std::env::var(crate::live_index::frecency::FRECENCY_FLAG_ENV).as_deref() == Ok("1")
@@ -2698,6 +2709,7 @@ pub(crate) fn render_health_compact(
     ));
     result.push('\n');
     result.push_str(&secret_dismissals_line(inputs.repo_root));
+    append_snapshot_quarantine_refusal(&mut result, inputs.placement);
     result.push_str(&process.trailing);
     crate::knowledge::masking::with_secrets_headline(
         inputs

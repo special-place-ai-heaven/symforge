@@ -463,21 +463,26 @@ const STATE_DIR_GITIGNORE: &[u8] =
 
 pub fn ensure_state_dir_gitignore(dir: &Path) -> io::Result<()> {
     let path = dir.join(".gitignore");
-    let mut file = match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-    {
+    let dir = cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())
+        .map_err(|error| state_dir_gitignore_error(&path, error))?;
+    ensure_state_dir_gitignore_beneath(&dir)
+        .map_err(|error| state_dir_gitignore_error(&path, error))
+}
+
+pub(crate) fn ensure_state_dir_gitignore_beneath(dir: &cap_std::fs::Dir) -> io::Result<()> {
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = match dir.open_with(".gitignore", &options) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
-        Err(error) => return Err(state_dir_gitignore_error(&path, error)),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(error) => return Err(error),
     };
     let written = std::io::Write::write_all(&mut file, STATE_DIR_GITIGNORE);
     drop(file);
-    written.map_err(|error| {
-        let _ = std::fs::remove_file(&path);
-        state_dir_gitignore_error(&path, error)
-    })
+    if written.is_err() {
+        let _ = dir.remove_file(".gitignore");
+    }
+    written
 }
 
 /// Ensure the resolved project-state owner, then return one bare database path.
