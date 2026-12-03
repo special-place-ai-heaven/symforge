@@ -168,15 +168,24 @@ fn team_artifact_corrupt_quarantines_without_partial_serve() {
 }
 
 #[test]
-fn team_artifact_export_names_withheld_files_and_metadata_counts_them_only() {
+fn team_artifact_export_names_oversized_files_and_preserves_masked_content() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
     write_fixture(root);
-    let key_marker = format!("// -----BEGIN {} KEY-----\n", "PRIVATE");
-    for i in 0..11 {
-        fs::write(root.join(format!("src/held_{i:02}.rs")), &key_marker).expect("write held");
+    for i in 0..12 {
+        fs::File::create(root.join(format!("src/large_{i:02}.rs")))
+            .expect("create oversized fixture")
+            .set_len(4 * 1024 * 1024 + 1)
+            .expect("size oversized fixture");
     }
-    fs::write(root.join(".env"), "NAME=placeholder\n").expect("write env");
+    let canary = "synthetic-canary-data";
+    let source = format!(
+        "/*\n-----BEGIN {kind} KEY-----\n{canary}\n-----END {kind} KEY-----\n*/\npub fn usable() {{}}\n",
+        kind = "PRIVATE"
+    );
+    fs::write(root.join("src/masked.rs"), &source).expect("write source fixture");
+    let env = format!("NAME={canary}\n");
+    fs::write(root.join(".env"), &env).expect("write env fixture");
     let (binding, placement) = bound_state(root);
 
     let shared = LiveIndex::load(root).expect("load index");
@@ -192,36 +201,27 @@ fn team_artifact_export_names_withheld_files_and_metadata_counts_them_only() {
         .expect("export artifact")
     };
 
+    assert_eq!(report.files, 4);
     assert_eq!(report.withheld_files, 12);
-    let listed: Vec<(&str, Vec<&str>)> = report
+    let listed: Vec<&str> = report
         .withheld_listed
         .iter()
-        .map(|entry| {
-            (
-                entry.path.as_str(),
-                entry.rule_ids.iter().map(String::as_str).collect(),
-            )
-        })
+        .map(|entry| entry.path.as_str())
         .collect();
-    let mut expected = vec![(".env".to_string(), vec!["path.environment-credentials"])];
-    expected.extend((0..9).map(|i| {
-        (
-            format!("src/held_{i:02}.rs"),
-            vec!["secret.private-key-envelope"],
-        )
-    }));
-    let expected: Vec<(&str, Vec<&str>)> = expected
-        .iter()
-        .map(|(path, rules)| (path.as_str(), rules.clone()))
-        .collect();
+    let expected: Vec<String> = (0..10).map(|i| format!("src/large_{i:02}.rs")).collect();
     assert_eq!(listed, expected);
+    assert!(
+        report
+            .withheld_listed
+            .iter()
+            .all(|entry| { entry.reason.as_str() == "oversized" && entry.rule_ids.is_empty() })
+    );
 
     let receipt = report.receipt_line();
     for phrase in [
         "Withheld files: 12",
-        ".env [sensitive_path: path.environment-credentials]",
-        "src/held_00.rs [sensitive_content: secret.private-key-envelope]",
-        "src/held_08.rs",
+        "src/large_00.rs [oversized]",
+        "src/large_09.rs [oversized]",
         "2 more not listed",
     ] {
         assert!(
@@ -229,14 +229,14 @@ fn team_artifact_export_names_withheld_files_and_metadata_counts_them_only() {
             "receipt lacks {phrase:?}: {receipt}"
         );
     }
-    assert!(!receipt.contains("src/held_09.rs"), "{receipt}");
+    assert!(!receipt.contains("src/large_10.rs"), "{receipt}");
     let (_, withheld) = receipt
         .split_once("Withheld files:")
         .unwrap_or_else(|| panic!("receipt names withheld files: {receipt}"));
     assert!(
-        !withheld.contains("BEGIN")
-            && !withheld.contains("placeholder")
-            && !withheld.contains("line_start")
+        !withheld.contains("src/masked.rs")
+            && !withheld.contains(".env")
+            && !withheld.contains(canary)
             && !withheld
                 .as_bytes()
                 .windows(2)
@@ -251,12 +251,39 @@ fn team_artifact_export_names_withheld_files_and_metadata_counts_them_only() {
     .expect("read artifact metadata");
     let metadata: serde_json::Value =
         serde_json::from_str(&metadata_text).expect("artifact metadata json");
+    assert_eq!(metadata["files"], 4);
     assert_eq!(metadata["withheld_files"], 12, "{metadata_text}");
-    for leak in ["src/held", ".env", "secret.", "path.", "line"] {
+    for leak in [
+        "src/large",
+        "src/masked",
+        ".env",
+        "secret.",
+        "path.",
+        "line",
+        canary,
+    ] {
         assert!(
             !metadata_text.contains(leak),
             "metadata must carry the count only, found {leak:?}: {metadata_text}"
         );
+    }
+
+    let artifact = fs::File::open(&report.path).expect("open exported artifact");
+    let raw = zstd::stream::decode_all(artifact).expect("decompress exported artifact");
+    assert!(
+        !raw.windows(canary.len())
+            .any(|bytes| bytes == canary.as_bytes())
+    );
+    let imported = persist::load_snapshot(root, &placement).expect("import team artifact");
+    assert_eq!(imported.files.len(), report.files);
+    let mask = "*".repeat(canary.len());
+    for (path, expected) in [("src/masked.rs", source), (".env", env)] {
+        let content = &imported
+            .files
+            .get(path)
+            .expect("masked file exported")
+            .content;
+        assert_eq!(content, expected.replace(canary, &mask).as_bytes());
     }
 }
 
