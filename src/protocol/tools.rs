@@ -83,11 +83,145 @@ fn attach_bounded_impact_evidence(
     }
 }
 
+fn render_secret_findings(report: &serde_json::Value) -> String {
+    let count = |key: &str| report[key].as_u64().unwrap_or(0);
+    let mut lines = Vec::new();
+    if count("total") > 0 {
+        lines.push(format!(
+            "Hardcoded secret values: {} in {} file(s), most likely real first. The values are \
+             never shown; every other answer shows each one as '*' of the same length.",
+            count("total"),
+            count("files"),
+        ));
+    }
+    for row in report["findings"].as_array().into_iter().flatten() {
+        let text = |key: &str| row[key].as_str().unwrap_or_default();
+        let id = row["id"]
+            .as_str()
+            .map(|id| format!(" id={id}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "{:<8} {}:{} {} - {} [{} path]{id}",
+            text("tier"),
+            text("path"),
+            row["line"].as_u64().unwrap_or(0),
+            text("key"),
+            text("shape"),
+            text("path_class"),
+        ));
+    }
+    if count("omitted_rows") > 0 {
+        lines.push(format!(
+            "{} more row(s) not listed: raise limit (max 1000) or narrow path_prefix.",
+            count("omitted_rows")
+        ));
+    }
+    if count("below_min_tier") > 0 {
+        lines.push(format!(
+            "{} less likely finding(s) left out by min_tier.",
+            count("below_min_tier")
+        ));
+    }
+    if count("unscanned_count") > 0 {
+        let listed = report["unscanned_files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|path| path.as_str())
+            .collect::<Vec<_>>();
+        let partial = if (listed.len() as u64) < count("unscanned_count") {
+            format!(" (first {})", listed.len())
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "The secret detector could not scan {} file(s); their whole content is shown as '*' \
+             and they are not counted above{partial}: {}",
+            count("unscanned_count"),
+            listed.join(", "),
+        ));
+    }
+    lines.push(match report["dismissed"].as_u64() {
+        Some(dismissed) => format!(
+            "Dismissal records on file (whole repo): {dismissed}; findings they match are not \
+             listed."
+        ),
+        None => "Dismissal records on file: unknown (the dismissal store \
+                 .symforge/secret-dismissals.json could not be read now; the listing reflects \
+                 the store as read when each file was indexed)."
+            .to_string(),
+    });
+    lines.push(format!(
+        "Next step: {}",
+        report["next_step"].as_str().unwrap_or_default()
+    ));
+    lines.join("\n")
+}
+
+fn masked_shown_lines_header<'a>(
+    live: &'a crate::live_index::LiveIndex,
+    shown: impl IntoIterator<Item = (&'a str, Vec<u32>)>,
+) -> Option<String> {
+    crate::knowledge::masking::masked_values_header_for_lines(shown.into_iter().filter_map(
+        |(path, lines)| {
+            let file = live.get_file(path)?;
+            (!file.masks().is_empty()).then(|| (path, file.content.as_slice(), file.masks(), lines))
+        },
+    ))
+}
+
+fn masked_search_values_header(
+    live: &crate::live_index::LiveIndex,
+    result: &crate::live_index::search::TextSearchResult,
+    group_by: Option<&str>,
+) -> Option<String> {
+    use crate::live_index::search::TextDisplayLine;
+    let to_line = |line: usize| u32::try_from(line).unwrap_or(u32::MAX);
+    masked_shown_lines_header(
+        live,
+        result.files.iter().map(|found| {
+            let lines = match (&found.rendered_lines, group_by) {
+                (Some(rendered), _) => rendered
+                    .iter()
+                    .filter_map(|line| match line {
+                        TextDisplayLine::Line(line) => Some(to_line(line.line_number)),
+                        TextDisplayLine::Separator => None,
+                    })
+                    .collect(),
+                (None, Some("symbol")) => found
+                    .matches
+                    .iter()
+                    .filter_map(|hit| hit.enclosing_symbol.as_ref())
+                    .filter(|symbol| symbol.body.is_some())
+                    .flat_map(|symbol| {
+                        symbol.line_range.0.saturating_add(1)
+                            ..=symbol.line_range.1.saturating_add(1)
+                    })
+                    .collect(),
+                (None, _) => found
+                    .matches
+                    .iter()
+                    .map(|hit| to_line(hit.line_number))
+                    .collect(),
+            };
+            (found.path.as_str(), lines)
+        }),
+    )
+}
+
 fn statused_tool_result(
     text: String,
     outcome_class: OutcomeClass,
 ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
     Ok(ResultStatus::new(outcome_class).into_call_tool_result(text))
+}
+
+fn classify_curate_knowledge_output(text: &str) -> OutcomeClass {
+    if text.lines().next() == Some("status=unavailable") {
+        OutcomeClass::InternalFailure
+    } else {
+        classify_search_knowledge_output(text)
+    }
 }
 
 // The facade's path containment checks live in the shared STEL runtime so
@@ -1170,7 +1304,7 @@ fn admission_tier_file_degradation_for_path(
         view.tier,
         view.reason,
         view.size,
-        !crate::protocol::read_gate::disk_read_would_refuse(index, &view.path, view.size),
+        !crate::protocol::read_gate::disk_read_would_refuse(view.size),
     ))
 }
 
@@ -1226,6 +1360,11 @@ use crate::index_lifecycle::guidance::reference_read::find_references_kind_filte
 use crate::index_lifecycle::guidance::reference_read::should_collect_qualified_usages;
 
 use crate::index_lifecycle::guidance::reference_read::merge_qualified_usages_into_view;
+
+use crate::index_lifecycle::guidance::reference_read::{
+    drop_test_file_implementations, drop_test_file_references, no_implementations_line,
+    text_search_fallback_note,
+};
 
 use crate::index_lifecycle::guidance::reference_read::implementations_parse_state_for_paths;
 
@@ -1350,6 +1489,7 @@ fn sidecar_state_for_server(server: &SymForgeServer) -> SidecarState {
         token_stats: server.token_stats.clone().unwrap_or_else(TokenStats::new),
         repo_root: server.capture_repo_root(),
         symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+        impact_follow_ups: Default::default(),
     }
 }
 
@@ -1813,6 +1953,35 @@ fn typed_class(outcome: Option<ReadOutcome>) -> OutcomeClass {
 #[test]
 fn typed_class_without_a_recorded_outcome_fails_closed() {
     assert_eq!(typed_class(None), OutcomeClass::InternalFailure);
+}
+
+#[cfg(test)]
+#[test]
+fn a_cut_unscanned_list_says_it_is_partial_and_an_unread_store_says_when_it_was_read() {
+    let report = serde_json::json!({
+        "total": 0,
+        "unscanned_count": 3,
+        "unscanned_files": ["a.py", "b.py"],
+        "dismissed": null,
+        "next_step": "x",
+    });
+    let text = render_secret_findings(&report);
+    assert!(
+        text.contains(
+            "could not scan 3 file(s); their whole content is shown as '*' and they \
+                       are not counted above (first 2): a.py, b.py"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("so every finding is listed"), "{text}");
+    assert!(text.contains("could not be read now"), "{text}");
+    let whole = serde_json::json!({
+        "unscanned_count": 2,
+        "unscanned_files": ["a.py", "b.py"],
+        "dismissed": 0,
+    });
+    let text = render_secret_findings(&whole);
+    assert!(text.contains("above: a.py, b.py"), "{text}");
 }
 
 /// A `get_symbol` batch: found when any target was served; otherwise the
@@ -3684,6 +3853,7 @@ impl SymForgeServer {
         let impact = ImpactParams {
             path: params.0.path.clone(),
             new_file: params.0.new_file,
+            budget_ms: None,
         };
         let output = match impact_tool_text(state, &impact).await {
             Ok(output) => output,
@@ -3852,7 +4022,7 @@ impl SymForgeServer {
     /// NOT for symbol name search (use search_symbols). NOT for file path search (use search_files).
     #[tool(
         name = "search_text",
-        description = "CODE-scoped search with context (literal/regex/AST); group_by='count' for exact per-file counts; tests excluded unless include_tests=true. Call sites: find_references. Not docs, names, or paths.",
+        description = "Search indexed code, docs and tests (literal/regex); AST searches code. Use include_tests=false to exclude tests; group_by='count' gives exact counts.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     pub(crate) async fn search_text_tool(
@@ -3871,7 +4041,7 @@ impl SymForgeServer {
     /// only the current source; other frozen source scopes arrive in Gate L.
     #[tool(
         name = "search_knowledge",
-        description = "Search the admitted knowledge corpus (Markdown/docs, not code) with provenance and coverage. Not code grep (search_text) or symbol names (search_symbols).",
+        description = "Search admitted documentation with provenance and coverage. Use search_text for line matches or search_symbols for symbol names.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -4010,12 +4180,12 @@ impl SymForgeServer {
         params: Parameters<CurateKnowledgeInput>,
     ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
         if let Err(output) = super::knowledge_curation::validate_input(&params.0) {
-            let outcome_class = classify_search_knowledge_output(&output);
+            let outcome_class = classify_curate_knowledge_output(&output);
             return statused_tool_result(output, outcome_class);
         }
         let started = Instant::now();
         let output = self.curate_knowledge(params).await;
-        let outcome_class = classify_search_knowledge_output(&output);
+        let outcome_class = classify_curate_knowledge_output(&output);
         self.record_tool_completion(
             "curate_knowledge",
             &output,
@@ -4130,7 +4300,6 @@ impl SymForgeServer {
                     .iter()
                     .flat_map(|found| found.files.iter().map(|file| file.path.as_str())),
             );
-            let hidden_documentation_note = execution.hidden_documentation_note();
             let mut output = render_search_text_output(
                 self,
                 generation,
@@ -4146,16 +4315,22 @@ impl SymForgeServer {
                 execution.hidden_test_matches,
                 check,
             );
+            if let Ok(result) = &execution.result {
+                output = crate::knowledge::masking::with_masked_values_header(
+                    masked_search_values_header(
+                        &generation.live,
+                        result,
+                        input.group_by.as_deref(),
+                    ),
+                    output,
+                );
+            }
             if execution.auto_corrected_regex {
                 output.push_str(&format!(
                     "\n(auto-corrected double-escaped regex: `{}` → `{}`)",
                     input.query.as_deref().unwrap_or_default(),
                     execution.effective_query.as_deref().unwrap_or_default()
                 ));
-            }
-            if let Some(note) = hidden_documentation_note {
-                output.push('\n');
-                output.push_str(&note);
             }
             checked_answer(
                 self,
@@ -4996,6 +5171,10 @@ impl SymForgeServer {
             worktree_misuse: Ok(self.worktree_misuse.current_window_count()),
             trailing,
         };
+        super::result_status::record_secrets_warning(
+            generation.publication_generation,
+            generation.live.secrets_headline(),
+        );
         format::render_health_report(&inputs, quarantine_window, &process)
     }
 
@@ -5189,6 +5368,59 @@ impl SymForgeServer {
         result
     }
 
+    #[tool(
+        name = "secret_findings",
+        description = "List hardcoded secrets (passwords, tokens, private keys) by path:line, key, shape and tier, most likely real first. Never the value; other answers show it as '*'.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub(crate) async fn secret_findings_tool(
+        &self,
+        params: Parameters<crate::codemode::backend::SecretFindingsInput>,
+    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        let started = Instant::now();
+        let (output, outcome) = read_with_outcome(self.secret_findings(params)).await;
+        let outcome_class = typed_class(outcome);
+        self.record_tool_completion("secret_findings", &output, started.elapsed(), outcome_class);
+        statused_tool_result(output, outcome_class)
+    }
+
+    pub(crate) async fn secret_findings(
+        &self,
+        params: Parameters<crate::codemode::backend::SecretFindingsInput>,
+    ) -> String {
+        if let Some(result) = self.proxy_tool_call("secret_findings", &params.0).await {
+            return result;
+        }
+        let published = self.index.data_plane().published_generation();
+        if let Some(message) = loading_guard_text(&published.live) {
+            return message;
+        }
+        let root = self.capture_repo_root();
+        match crate::codemode::backend::secret_findings_report(
+            &published.live,
+            root.as_deref(),
+            &params.0,
+        ) {
+            Ok(report) => {
+                record_read_outcome(if report["total"].as_u64().unwrap_or(0) == 0 {
+                    ReadOutcome::Empty
+                } else {
+                    ReadOutcome::Found
+                });
+                render_secret_findings(&report)
+            }
+            Err(message) => {
+                record_read_outcome(ReadOutcome::InvalidRequest);
+                format!("Error: {message}")
+            }
+        }
+    }
+
     /// Serialize the current in-memory index to `.symforge/index.bin` immediately.
     #[tool(
         name = "checkpoint_now",
@@ -5213,7 +5445,10 @@ impl SymForgeServer {
         }
         let repo_root = match self.capture_repo_root() {
             Some(root) => root,
-            None => return "Checkpoint failed: no repository root configured.".to_string(),
+            None => {
+                record_read_outcome(ReadOutcome::Unavailable { retryable: false });
+                return "Checkpoint failed: no repository root configured.".to_string();
+            }
         };
         let state_placement = match self.capture_state_placement() {
             Some(placement) => placement,
@@ -5221,6 +5456,7 @@ impl SymForgeServer {
                 *self.persistence_health.write() = crate::domain::CapabilityStatus::Unavailable {
                     reason: crate::domain::CapabilityUnavailableReason::PersistentStateUnavailable,
                 };
+                record_read_outcome(ReadOutcome::Found);
                 return "Checkpoint unavailable: persistence_unavailable; applied=false; no resolved project state placement."
                     .to_string();
             }
@@ -5286,6 +5522,7 @@ impl SymForgeServer {
         .await
         {
             Ok(Ok((report, artifact_report))) => {
+                record_read_outcome(ReadOutcome::Found);
                 *self.persistence_health.write() = crate::domain::CapabilityStatus::Available;
                 let mut message = format!(
                     "Checkpoint complete: wrote {} bytes for {} file(s) to {}",
@@ -5308,24 +5545,20 @@ impl SymForgeServer {
                     );
                 }
                 if let Some(artifact) = artifact_report {
-                    message.push_str(&format!(
-                        "\nArtifact exported: {} ({} bytes compressed from {} for {} file(s)); git_visibility={}",
-                        artifact.path.display(),
-                        artifact.compressed_bytes,
-                        artifact.raw_bytes,
-                        artifact.files,
-                        artifact.git_visibility.as_str()
-                    ));
+                    message.push('\n');
+                    message.push_str(&artifact.receipt_line());
                 }
                 message
             }
             Ok(Err(error)) => {
+                record_read_outcome(ReadOutcome::Unavailable { retryable: false });
                 *self.persistence_health.write() = crate::domain::CapabilityStatus::Unavailable {
                     reason: crate::domain::CapabilityUnavailableReason::PersistentStateUnavailable,
                 };
                 format!("Checkpoint failed: {error}")
             }
             Err(join_error) => {
+                record_read_outcome(ReadOutcome::Unavailable { retryable: false });
                 *self.persistence_health.write() = crate::domain::CapabilityStatus::Unavailable {
                     reason: crate::domain::CapabilityUnavailableReason::PersistentStateUnavailable,
                 };
@@ -5376,6 +5609,11 @@ impl SymForgeServer {
             load_source,
             index_files: published.file_count,
             index_symbols: published.symbol_count,
+            stale_because: crate::index_lifecycle::guidance::health::stale_reasons_in_words(
+                &generation.freshness,
+                &generation.live.manifest_entries,
+            ),
+            secrets_warning: None,
         })
     }
 
@@ -5542,6 +5780,16 @@ impl SymForgeServer {
         )
     )]
     pub async fn index_folder(&self, params: Parameters<IndexFolderInput>) -> String {
+        let nested = super::code_mode_tools::nested_dispatch_active();
+        let _local_activation_guard = if self.daemon_client.is_none() && !nested {
+            Some(
+                Arc::clone(&self.code_mode_activation_lane)
+                    .lock_owned()
+                    .await,
+            )
+        } else {
+            None
+        };
         let mut input = params.0;
         let mut daemon_root = None;
         if self.daemon_client.is_some() {
@@ -5566,7 +5814,7 @@ impl SymForgeServer {
         // opens cannot leave daemon ACTIVE=C but adapter ACTIVE=B merely
         // because B's response completed last. The lane also serializes
         // every adapter `index_folder` mirror update and survives client swaps.
-        let _activation_guard = if let Some(daemon_lock) = self.daemon_client.as_ref() {
+        let _activation_guard = if !nested && let Some(daemon_lock) = self.daemon_client.as_ref() {
             let lane = daemon_lock.read().await.activation_lane();
             Some(lane.lock_owned().await)
         } else {
@@ -6673,13 +6921,6 @@ impl SymForgeServer {
         // estimate above refuses internals itself and is exempt for credential
         // paths by contract (Feature 020 R1/E1: aggregate counts for a demoted
         // file succeed).
-        if let Some(rule_id) = crate::knowledge::sensitive_path_rule(&input.path) {
-            crate::protocol::withheld::record_pending_withheld(
-                crate::protocol::withheld::WithheldMeta::path_rule_only(&input.path, rule_id),
-            );
-            record_read_outcome(ReadOutcome::InvalidRequest);
-            return format::content_withheld_by_path_rule(&input.path, rule_id);
-        }
         if let Some(refusal) = read_gate::hard_scope_refusal(&input.path) {
             record_read_outcome(ReadOutcome::InvalidRequest);
             return refusal;
@@ -7159,27 +7400,42 @@ impl SymForgeServer {
             if let Some(message) = loading_guard_text(&guard) {
                 return Err(message);
             }
+            let kind_filter = find_references_kind_filter(input.kind.as_deref());
+            let build = |refs: &[(&str, &crate::domain::ReferenceRecord)], excluded| {
+                let mut view = guard.build_find_references_view(
+                    refs,
+                    limits.total_hits,
+                    &input.name,
+                    crate::live_index::query::REFERENCE_CONTEXT_LINES,
+                );
+                view.test_references_excluded = excluded;
+                view
+            };
             if let Some(path) = input.path.as_deref() {
                 (
-                    guard.capture_find_references_view_for_symbol(
-                        path,
-                        &input.name,
-                        input.symbol_kind.as_deref(),
-                        input.symbol_line,
-                        input.kind.as_deref(),
-                        limits.total_hits,
-                    ),
+                    guard
+                        .find_exact_references_for_symbol(
+                            path,
+                            &input.name,
+                            input.symbol_kind.as_deref(),
+                            input.symbol_line,
+                            kind_filter,
+                        )
+                        .map(|mut refs| {
+                            let excluded = drop_test_file_references(
+                                &guard,
+                                input.include_tests,
+                                &mut refs,
+                                &mut Vec::new(),
+                            );
+                            build(&refs, excluded)
+                        }),
                     HashSet::new(),
                     Vec::new(),
                 )
             } else {
-                let kind_filter = find_references_kind_filter(input.kind.as_deref());
-                let refs = guard.find_references_for_name(&input.name, kind_filter, false);
-                let indexed_ranges = refs
-                    .iter()
-                    .map(|(file_path, reference)| ((*file_path).to_string(), reference.byte_range))
-                    .collect();
-                let qualified_usages = if collect_qualified_usages {
+                let mut refs = guard.find_references_for_name(&input.name, kind_filter, false);
+                let mut qualified_usages = if collect_qualified_usages {
                     let files = guard.files.iter().filter_map(|(path, file)| {
                         (file.language == LanguageId::Rust).then_some(
                             qualified_usages::QualifiedFileContent {
@@ -7192,15 +7448,17 @@ impl SymForgeServer {
                 } else {
                     Vec::new()
                 };
-                (
-                    Ok(guard.capture_find_references_view(
-                        &input.name,
-                        input.kind.as_deref(),
-                        limits.total_hits,
-                    )),
-                    indexed_ranges,
-                    qualified_usages,
-                )
+                let excluded = drop_test_file_references(
+                    &guard,
+                    input.include_tests,
+                    &mut refs,
+                    &mut qualified_usages,
+                );
+                let indexed_ranges = refs
+                    .iter()
+                    .map(|(file_path, reference)| ((*file_path).to_string(), reference.byte_range))
+                    .collect();
+                (Ok(build(&refs, excluded)), indexed_ranges, qualified_usages)
             }
         };
         Ok(result.map(|mut view| {
@@ -7244,7 +7502,10 @@ impl SymForgeServer {
             let view = {
                 let guard = Arc::clone(&generation.live);
                 loading_guard!(guard);
-                guard.capture_implementations_view(&input.name, input.direction.as_deref())
+                let mut view =
+                    guard.capture_implementations_view(&input.name, input.direction.as_deref());
+                drop_test_file_implementations(&guard, input.include_tests, &mut view);
+                view
             };
             rows.extend(view.entries.iter().map(|entry| entry.file_path.clone()));
             let cap = input.limit.unwrap_or(200).min(500);
@@ -7268,7 +7529,7 @@ impl SymForgeServer {
             } else {
                 ReadOutcome::Found
             });
-            if view.entries.is_empty() {
+            if view.entries.is_empty() && view.test_implementations_excluded.unwrap_or(0) == 0 {
                 let guard = Arc::clone(&generation.live);
                 let is_concrete = guard.all_files().any(|(_, file)| {
                     file.symbols.iter().any(|s| {
@@ -7284,10 +7545,9 @@ impl SymForgeServer {
                 if is_concrete {
                     drop(guard);
                     return format!(
-                        "No implementations found for \"{}\" — it is a class/struct, not an \
-                         interface/trait.\nUse find_references with mode=\"references\" to find \
-                         callers and usages instead.",
-                        input.name
+                        "{} — it is a class/struct, not an interface/trait.\nUse find_references \
+                         with mode=\"references\" to find callers and usages instead.",
+                        no_implementations_line(&view, &input.name)
                     );
                 }
                 // Check if the symbol exists at all in the indexed project
@@ -7298,10 +7558,10 @@ impl SymForgeServer {
                 if !exists_in_project {
                     record_read_outcome(ReadOutcome::NotFound);
                     return format!(
-                        "No implementations found for \"{}\" — this symbol is not defined \
-                         in the indexed project (likely from an external dependency).\n\
-                         Use search_text to find usages of this symbol in your code instead.",
-                        input.name
+                        "{} — this symbol is not defined in the indexed project (likely from an \
+                         external dependency).\nUse search_text to find usages of this symbol in \
+                         your code instead.",
+                        no_implementations_line(&view, &input.name)
                     );
                 }
             }
@@ -7428,11 +7688,10 @@ impl SymForgeServer {
                     if let Ok(tr) = text_result
                         && !tr.files.is_empty()
                     {
-                        output.push_str(&format!(
-                            "\n\nNote: no indexed references found, but search_text found {} file(s) \
-                             containing \"{}\". The index may miss qualified-path calls (e.g., \
-                             module::{}()). Use search_text(query=\"{}\") for full coverage.",
-                            tr.files.len(), input.name, input.name, input.name
+                        output.push_str(&text_search_fallback_note(
+                            &view,
+                            &input.name,
+                            tr.files.len(),
                         ));
                     }
                 }
@@ -7465,6 +7724,17 @@ impl SymForgeServer {
                 let result = match envelope {
                     Some(envelope) => format!("{envelope}\n\n{output}"),
                     None => output,
+                };
+                let result = if input.compact.unwrap_or(false) {
+                    result
+                } else {
+                    crate::knowledge::masking::with_masked_values_header(
+                        masked_shown_lines_header(
+                            &generation.live,
+                            format::find_references_shown_lines(&view, &limits),
+                        ),
+                        result,
+                    )
                 };
                 let result = with_withheld_note(&generation.live, None, result);
                 // A provisional render is never shown: no retrievable handle.
@@ -7586,7 +7856,13 @@ impl SymForgeServer {
                 _ => with_withheld_note(
                     &generation.live,
                     None,
-                    format::find_dependents_result_view(&view, &input.path, &limits),
+                    crate::knowledge::masking::with_masked_values_header(
+                        masked_shown_lines_header(
+                            &generation.live,
+                            format::find_dependents_shown_lines(&view, &limits),
+                        ),
+                        format::find_dependents_result_view(&view, &input.path, &limits),
+                    ),
                 ),
             };
             let cited = crate::index_lifecycle::guidance::freshen::cited_paths(
@@ -9109,7 +9385,12 @@ impl SymForgeServer {
         // The shared STEL runtime runs the operator reset, the durable verdict
         // override (T033 / FR-009) and the durable-ledger line (US3/T029) in
         // the same order for every host.
-        crate::stel::runtime::render_status_body(
+        let headline = published.live.secrets_headline();
+        super::result_status::record_secrets_warning(
+            published.publication_generation,
+            headline.clone(),
+        );
+        let body = crate::stel::runtime::render_status_body(
             request,
             crate::stel::runtime::StatusObservation {
                 surface: surface_label,
@@ -9125,6 +9406,15 @@ impl SymForgeServer {
                 index_ready: published.health.status
                     == crate::live_index::PublishedIndexStatus::Ready,
                 index_trust: crate::live_index::store::TrustHeadline::of(&published).label(),
+                index_stale_because:
+                    crate::index_lifecycle::guidance::health::stale_reasons_in_words(
+                        &published.freshness,
+                        &published.live.manifest_entries,
+                    ),
+                git_head_lines: crate::index_lifecycle::guidance::health::status_git_head_lines(
+                    &published,
+                )
+                .into(),
                 index_files: published.health.file_count,
                 index_symbols: published.health.symbol_count,
                 ledger: &ledger,
@@ -9132,7 +9422,8 @@ impl SymForgeServer {
                 store: self.stel_ledger_store.as_deref(),
                 trailing_lines,
             },
-        )
+        );
+        crate::knowledge::masking::with_secrets_headline(headline, body)
     }
 
     /// Render the proxy-owned `status` line-set from THIS server's OWN ledger +
@@ -9472,6 +9763,7 @@ impl SymForgeServer {
                         symbol_line: None,
                         limit: None,
                         max_per_file: None,
+                        include_tests: None,
                         compact: Some(true),
                         mode: None,
                         direction: None,
@@ -9576,6 +9868,7 @@ impl SymForgeServer {
                         symbol_line: None,
                         limit: None,
                         max_per_file: None,
+                        include_tests: None,
                         compact: None,
                         mode: Some("implementations".to_string()),
                         direction: None,
@@ -9669,6 +9962,7 @@ impl SymForgeServer {
                         symbol_line: None,
                         limit: None,
                         max_per_file: None,
+                        include_tests: None,
                         compact: None,
                         mode: Some("implementations".to_string()),
                         direction: None,
@@ -9958,6 +10252,8 @@ mod tests {
             load_source: "home-seed".to_string(),
             index_files: 2,
             index_symbols: 3,
+            stale_because: None,
+            secrets_warning: None,
         };
         let requests = [
             crate::stel::StelRequest {
@@ -11137,6 +11433,7 @@ mod tests {
                 references: vec![],
                 alias_map: std::collections::HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             },
         )
     }
@@ -11289,6 +11586,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         index.rebuild_reverse_index();
         index.rebuild_path_indices();
@@ -11416,6 +11714,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         }
     }
 
@@ -11448,6 +11747,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         }
     }
 
@@ -11674,6 +11974,7 @@ mod tests {
             symbol_line: None,
             limit: None,
             max_per_file: None,
+            include_tests: None,
             compact: None,
             mode: None,
             direction: None,
@@ -15287,6 +15588,8 @@ mod tests {
         project_root: {root}\n\
         index_ready: true\n\
         index_files: 1\n\
+        git_head: none (no git repository at the project root; parent folders were not searched)\n\
+        git_head_at_publication: none (no commit was recorded)\n\
         ──\n\
         project: {project}\n\
         index_symbols: 1\n\
@@ -15361,6 +15664,253 @@ mod tests {
             format!(
                 "{golden}\ncalibration_reset: cleared 0 sample(s) + active tuning (state -> deferred)"
             )
+        );
+    }
+
+    fn server_with_failed_observations(
+        root: &Path,
+        failures: &[(&str, crate::domain::FileDisposition)],
+    ) -> (SymForgeServer, crate::live_index::SharedIndex) {
+        let shared = crate::live_index::LiveIndex::load(root).expect("index");
+        for (path, disposition) in failures {
+            let scouted = shared
+                .scout_plan()
+                .expect("cold scout plan")
+                .entries
+                .iter()
+                .find(|entry| entry.path.normalized_utf8.as_deref() == Some(*path))
+                .expect("scouted file")
+                .clone();
+            assert!(
+                shared
+                    .publish_terminal_disposition_at_generation(
+                        path,
+                        scouted,
+                        disposition.clone(),
+                        shared.current_project_generation(),
+                        shared.published_state().generation,
+                    )
+                    .is_some(),
+                "{path} must publish"
+            );
+        }
+        let server = SymForgeServer::new(
+            shared.clone(),
+            "stale-detail".to_string(),
+            std::sync::Arc::new(parking_lot::Mutex::new(
+                crate::watcher::WatcherInfo::default(),
+            )),
+            Some(root.to_path_buf()),
+            None,
+        );
+        (server, shared)
+    }
+
+    fn write_stale_detail_fixture(root: &Path) {
+        for name in ["main", "locked", "moving"] {
+            fs::write(
+                root.join(format!("{name}.rs")),
+                format!("fn {name}() {{}}\n"),
+            )
+            .expect("source");
+        }
+    }
+
+    #[test]
+    fn status_explains_a_stale_trust_in_plain_words_for_each_reason() {
+        use crate::domain::FreshnessReason::*;
+        let repo = TempDir::new().expect("temp repo");
+        write_stale_detail_fixture(repo.path());
+        let (server, shared) = server_with_failed_observations(
+            repo.path(),
+            &[
+                (
+                    "locked.rs",
+                    crate::domain::FileDisposition::Unreadable {
+                        stage: crate::domain::AccessStage::FullRead,
+                        kind: crate::domain::AccessErrorKind::PermissionDenied,
+                    },
+                ),
+                (
+                    "moving.rs",
+                    crate::domain::FileDisposition::UnstableDuringRead,
+                ),
+            ],
+        );
+        let status = || server.render_stel_status_body(&crate::stel::StelStatusRequest::default());
+        let observed = status();
+        assert!(
+            observed.contains(
+                "index_trust: Ready (stale)\nindex_stale_because: 1 file could not be read and 1 \
+                 changed while being read; a reconcile sweep has not yet covered the whole tree \
+                 (the `health` tool on the full surface has the detail)\n"
+            ),
+            "{observed}"
+        );
+        let evidence = serde_json::to_value(server.local_project_evidence().expect("evidence"))
+            .expect("evidence json");
+        assert_eq!(
+            evidence["stale_because"],
+            "1 file could not be read and 1 changed while being read; a reconcile sweep has not \
+             yet covered the whole tree (the `health` tool on the full surface has the detail)",
+            "{evidence}"
+        );
+        for (reasons, words) in [
+            (
+                vec![ReconciliationPending],
+                "a reconcile sweep has not yet covered the whole tree",
+            ),
+            (vec![WatcherUnavailable], "the file watcher is unavailable"),
+            (
+                vec![SnapshotVerificationFailed],
+                "snapshot verification failed",
+            ),
+            (
+                vec![DerivedPublicationPending],
+                "derived data publication is pending",
+            ),
+            (
+                vec![
+                    CatalogEntryCapacityExceeded,
+                    CatalogMetadataCapacityExceeded,
+                ],
+                "the catalog capacity was exceeded",
+            ),
+        ] {
+            shared.set_freshness_status(crate::domain::FreshnessStatus::Degraded {
+                last_valid_content_generation: 1,
+                reason_codes: reasons.clone(),
+            });
+            let body = status();
+            assert!(
+                body.contains(&format!(
+                    "\nindex_stale_because: {words} (the `health` tool on the full surface has the detail)\n"
+                )),
+                "{reasons:?}: {body}"
+            );
+        }
+        shared.set_freshness_status(crate::domain::FreshnessStatus::Current);
+        let current = status();
+        assert!(!current.contains("index_stale_because"), "{current}");
+        let fresh = serde_json::to_value(server.local_project_evidence().expect("evidence"))
+            .expect("evidence json");
+        assert!(fresh.get("stale_because").is_none(), "{fresh}");
+    }
+
+    #[tokio::test]
+    async fn full_health_names_files_that_changed_while_being_read() {
+        let repo = TempDir::new().expect("temp repo");
+        write_stale_detail_fixture(repo.path());
+        let (server, _shared) = server_with_failed_observations(
+            repo.path(),
+            &[(
+                "moving.rs",
+                crate::domain::FileDisposition::UnstableDuringRead,
+            )],
+        );
+        let full = server
+            .health(Parameters(super::HealthInput::default()))
+            .await;
+        assert!(
+            full.contains("\nFiles that changed while being read (1): moving.rs"),
+            "{full}"
+        );
+        assert!(!full.contains("Unreadable files ("), "{full}");
+    }
+
+    #[test]
+    fn status_reports_the_git_head_it_read_and_the_head_recorded_at_publication() {
+        let repo = TempDir::new().expect("temp repo");
+        fs::write(repo.path().join("lib.rs"), "pub fn answer() {}\n").expect("source");
+        let git = git2::Repository::init(repo.path()).expect("git init");
+        let signature = git2::Signature::now("t", "t@example.invalid").expect("signature");
+        let commit = |message: &str| {
+            let mut index = git.index().expect("git index");
+            index
+                .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+                .expect("stage");
+            index.write().expect("write index");
+            let tree = git
+                .find_tree(index.write_tree().expect("tree"))
+                .expect("tree");
+            let parent = git.head().ok().and_then(|head| head.peel_to_commit().ok());
+            git.commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                message,
+                &tree,
+                parent.as_ref().into_iter().collect::<Vec<_>>().as_slice(),
+            )
+            .expect("commit")
+        };
+        let first = commit("first");
+        let server = embed_parity_server(repo.path());
+        server
+            .index
+            .data_plane()
+            .install_loading_knowledge_for_test();
+        let generation = server
+            .index
+            .data_plane()
+            .published_generation()
+            .publication_generation;
+        let recorded = format!(
+            "\ngit_head_at_publication: {first} (the commit carried by published generation \
+             {generation}, read at the index's last source capture, not by this call)\n"
+        );
+        let body = server.render_stel_status_body(&crate::stel::StelStatusRequest::default());
+        assert!(
+            body.contains(&format!(
+                "\ngit_head: {first} (read by this status call; the index follows the working \
+                 tree, not a commit)\n"
+            )),
+            "{body}"
+        );
+        assert!(body.contains(&recorded), "{body}");
+
+        fs::write(repo.path().join("next.rs"), "pub fn next() {}\n").expect("source");
+        let second = commit("second");
+        let moved = server.render_stel_status_body(&crate::stel::StelStatusRequest::default());
+        assert!(
+            moved.contains(&format!("\ngit_head: {second} (")),
+            "{moved}"
+        );
+        assert!(moved.contains(&recorded), "{moved}");
+
+        let plain = TempDir::new().expect("non-git dir");
+        fs::write(plain.path().join("lib.rs"), "pub fn answer() {}\n").expect("source");
+        let plain_body = embed_parity_server(plain.path())
+            .render_stel_status_body(&crate::stel::StelStatusRequest::default());
+        assert!(
+            plain_body.contains(
+                "\ngit_head: none (no git repository at the project root; parent folders were not searched)\n\
+                 git_head_at_publication: none (no commit was recorded)\n"
+            ),
+            "{plain_body}"
+        );
+
+        let nested = repo.path().join("nested");
+        fs::create_dir_all(&nested).expect("nested dir");
+        fs::write(nested.join("lib.rs"), "pub fn nested() {}\n").expect("source");
+        let nested_body = embed_parity_server(&nested)
+            .render_stel_status_body(&crate::stel::StelStatusRequest::default());
+        assert!(
+            nested_body.contains(
+                "\ngit_head: none (no git repository at the project root; parent folders were \
+                 not searched)\n"
+            ),
+            "{nested_body}"
+        );
+
+        let unborn = TempDir::new().expect("unborn repo");
+        git2::Repository::init(unborn.path()).expect("git init");
+        fs::write(unborn.path().join("lib.rs"), "pub fn unborn() {}\n").expect("source");
+        let unborn_body = embed_parity_server(unborn.path())
+            .render_stel_status_body(&crate::stel::StelStatusRequest::default());
+        assert!(
+            unborn_body.contains("\ngit_head: none (no commit yet)\n"),
+            "{unborn_body}"
         );
     }
 
@@ -15649,25 +16199,12 @@ mod tests {
             validate("ignored/scratch.rs").await.0,
             "Syntax validation: ignored/scratch.rs\nLanguage: Rust\nStatus: partial\nDiagnostic: tree-sitter: syntax error near `pub fn scratch( {` (line 1, column 1)\nByte span: 0..17\nSymbols extracted: 0"
         );
-        let (refusal, withheld) = validate("config/app.json").await;
+        let (validated, _) = validate("config/app.json").await;
         assert!(
-            refusal.starts_with("Content withheld by admission policy: config/app.json."),
-            "{refusal}"
+            validated.starts_with("Syntax validation: config/app.json"),
+            "{validated}"
         );
-        let withheld = withheld.expect("withheld findings");
-        assert_eq!(withheld.path, "config/app.json");
-        let lines: Vec<(u32, u32, &str)> = withheld
-            .findings
-            .iter()
-            .map(|finding| {
-                (
-                    finding.line_start,
-                    finding.line_end,
-                    finding.rule_id.as_str(),
-                )
-            })
-            .collect();
-        assert_eq!(lines, vec![(2, 2, "secret.context-assignment")]);
+        assert!(!validated.contains("S3cretValue9xAb"), "{validated}");
     }
 
     /// MCP side of the embed untracked-sweep golden
@@ -17539,10 +18076,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_search_text_hides_generated_and_test_noise_by_default() {
+    async fn test_search_text_includes_ordinary_tests_but_hides_generated_by_default() {
         let server = make_server(make_live_index_ready(vec![
             make_file("src/real.rs", b"needle visible", vec![]),
-            make_file("tests/generated/noise.rs", b"needle hidden", vec![]),
+            make_file("tests/noise.rs", b"needle test", vec![]),
+            make_file("tests/generated/noise.rs", b"needle generated", vec![]),
         ]));
         let result = server
             .search_text(Parameters(super::SearchTextInput {
@@ -17580,8 +18118,12 @@ mod tests {
             "expected visible file: {result}"
         );
         assert!(
+            result.contains("tests/noise.rs"),
+            "ordinary test files should be included by default: {result}"
+        );
+        assert!(
             !result.contains("tests/generated/noise.rs"),
-            "generated/test noise should be hidden by default: {result}"
+            "generated files should remain hidden by default: {result}"
         );
     }
 
@@ -17998,6 +18540,26 @@ mod tests {
         assert!(result.contains("src/protocol/tools.rs"), "got: {result}");
         assert!(result.contains("src/sidecar/tools.rs"), "got: {result}");
         assert!(!result.contains("tools_helper.rs"), "got: {result}");
+    }
+
+    #[tokio::test]
+    async fn test_search_files_keeps_its_row_cap_of_50() {
+        let files = (0..120)
+            .map(|index| make_file(&format!("src/m{index:03}.rs"), b"fn a() {}", vec![]))
+            .collect();
+        let server = make_server(make_live_index_ready(files));
+        let result = server
+            .search_files(Parameters(super::SearchFilesInput {
+                limit: Some(80),
+                ..search_files_input("rs")
+            }))
+            .await;
+        let rows = result
+            .lines()
+            .filter(|line| line.starts_with("  src/m"))
+            .count();
+        assert_eq!(rows, 50, "got: {result}");
+        assert!(result.contains("70 more omitted"), "got: {result}");
     }
 
     #[tokio::test]
@@ -19551,6 +20113,10 @@ mod tests {
             "artifact receipt must disclose its exact Git visibility: {result}"
         );
         assert!(
+            result.contains("Withheld files: 0"),
+            "the tool response must carry the withheld count from receipt_line: {result}"
+        );
+        assert!(
             temp.path()
                 .join(".symforge")
                 .join(crate::live_index::persist::ARTIFACT_FILENAME)
@@ -20104,7 +20670,7 @@ mod tests {
     /// A withheld sensitive path keeps its path-rule refusal, and free text in
     /// a reason cannot break out of its status value.
     #[test]
-    fn test_unverified_check_yields_to_path_rules_and_status_escapes_reasons() {
+    fn test_unverified_check_applies_to_credential_paths_and_status_escapes_reasons() {
         let mut index = make_live_index_ready(vec![]);
         index.load_source = crate::live_index::store::IndexLoadSource::SnapshotRestore;
         let report = crate::live_index::store::SnapshotVerifyReport::from_mismatched_paths(vec![
@@ -20121,14 +20687,7 @@ mod tests {
 
         let refusal =
             crate::protocol::read_gate::refuse_by_policy(&index, ".env").expect("refused");
-        assert_eq!(
-            refusal,
-            crate::protocol::format::content_withheld_by_path_rule(
-                ".env",
-                crate::knowledge::sensitive_path_rule(".env").expect("a credential path"),
-            ),
-            "the sensitive path rule takes precedence"
-        );
+        assert!(refusal.contains(".env"), "{refusal}");
 
         let status = crate::protocol::format::snapshot_verify_status_line(
             crate::live_index::store::IndexLoadSource::SnapshotRestore,
@@ -25268,6 +25827,7 @@ mod tests {
             references: vec![],
             alias_map: std::collections::HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
 
         let server = make_server(make_live_index_ready(vec![
@@ -27035,6 +27595,7 @@ mod tests {
                 symbol_line: None,
                 limit: None,
                 max_per_file: None,
+                include_tests: None,
                 compact: None,
                 mode: None,
                 direction: None,
@@ -27500,6 +28061,7 @@ mod tests {
                 symbol_line: None,
                 limit: None,
                 max_per_file: None,
+                include_tests: None,
                 compact: None,
                 mode: None,
                 direction: None,
@@ -27552,6 +28114,7 @@ mod tests {
                 symbol_line: Some(2),
                 limit: None,
                 max_per_file: None,
+                include_tests: None,
                 compact: None,
                 mode: None,
                 direction: None,
@@ -27604,6 +28167,7 @@ mod tests {
                 symbol_line: None,
                 limit: None,
                 max_per_file: None,
+                include_tests: None,
                 compact: None,
                 mode: None,
                 direction: None,
@@ -28732,70 +29296,6 @@ mod tests {
         std::fs::write(root.join(".env"), ALIAS_FIXTURE_BODY).unwrap();
     }
 
-    /// Spellings that open a credential fixture without naming it lexically.
-    /// Windows adds trailing-dot, trailing-space, stream and (when the volume
-    /// generates them) 8.3 short-name aliases. A directory symlink is portable
-    /// wherever the platform lets the test create one.
-    fn credential_alias_spellings(root: &Path) -> Vec<String> {
-        let mut aliases = Vec::new();
-        #[cfg(windows)]
-        {
-            aliases.push(".aws/credentials.".to_string());
-            aliases.push(".aws/credentials ".to_string());
-            aliases.push(".aws/credentials::$DATA".to_string());
-            aliases.push(".env::$DATA".to_string());
-            if root.join(".aws").join("CREDEN~1").is_file() {
-                aliases.push(".aws/CREDEN~1".to_string());
-            } else {
-                eprintln!(
-                    "8.3 short names are not generated on this volume; short-name alias skipped"
-                );
-            }
-        }
-        #[cfg(unix)]
-        let linked = std::os::unix::fs::symlink(root.join(".aws"), root.join("linked"));
-        #[cfg(windows)]
-        let linked = std::os::windows::fs::symlink_dir(root.join(".aws"), root.join("linked"));
-        match linked {
-            Ok(()) => aliases.push("linked/credentials".to_string()),
-            Err(error) => {
-                eprintln!("cannot create a directory symlink here ({error}); symlink alias skipped")
-            }
-        }
-        aliases
-    }
-
-    #[test]
-    fn caller_path_entry_points_refuse_aliases_of_credential_files() {
-        let dir = tempfile::tempdir().unwrap();
-        write_credential_alias_fixtures(dir.path());
-
-        // Lexical traversal is refused before any alias resolution.
-        assert!(super::edit::safe_repo_path(dir.path(), "sub/../.aws/credentials").is_err());
-        assert!(super::safe_repo_path_for_freshen(dir.path(), "sub/../.aws/credentials").is_err());
-
-        let rule_id = crate::knowledge::sensitive_path_rule(".aws/credentials")
-            .expect("the fixture is a credential path");
-        for alias in credential_alias_spellings(dir.path()) {
-            let direct = super::edit::safe_repo_path(dir.path(), &alias);
-            assert!(direct.is_err(), "safe_repo_path admitted alias {alias:?}");
-            let freshen = super::safe_repo_path_for_freshen(dir.path(), &alias);
-            assert!(
-                freshen.is_err(),
-                "safe_repo_path_for_freshen admitted alias {alias:?}"
-            );
-            // When the alias resolves to the credential file, the refusal is the
-            // one the canonical spelling gets from the read gate.
-            if !alias.contains(':') {
-                assert_eq!(
-                    direct.unwrap_err(),
-                    super::format::content_withheld_by_path_rule(&alias, rule_id),
-                    "alias {alias:?} must get the canonical refusal"
-                );
-            }
-        }
-    }
-
     #[cfg(windows)]
     #[test]
     fn windows_alias_components_are_refused_for_ordinary_files() {
@@ -28833,67 +29333,6 @@ mod tests {
                 super::edit::safe_repo_path(dir.path(), name).is_ok(),
                 "{name:?} names a distinct file on Unix"
             );
-        }
-    }
-
-    #[tokio::test]
-    async fn aliased_credential_file_is_neither_published_nor_served() {
-        let (dir, server) = setup_loaded_edit_test(&[]);
-        write_credential_alias_fixtures(dir.path());
-
-        // A committed symlink whose target lies outside the repository.
-        let outside = tempfile::tempdir().unwrap();
-        std::fs::write(outside.path().join("credentials"), ALIAS_FIXTURE_BODY).unwrap();
-        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
-        #[cfg(unix)]
-        let escaping = std::os::unix::fs::symlink(
-            outside.path().join("credentials"),
-            dir.path().join("docs/setup.txt"),
-        );
-        #[cfg(windows)]
-        let escaping = std::os::windows::fs::symlink_file(
-            outside.path().join("credentials"),
-            dir.path().join("docs/setup.txt"),
-        );
-        let mut spellings = credential_alias_spellings(dir.path());
-        match escaping {
-            Ok(()) => spellings.push("docs/setup.txt".to_string()),
-            Err(error) => {
-                eprintln!("cannot create a file symlink here ({error}); escape case skipped")
-            }
-        }
-
-        for alias in spellings {
-            // Lane A: a targeted freshen must not publish the alias.
-            let _ = super::freshen_exact_path_for_targeted_retrieval(
-                &server,
-                &super::search::PathScope::exact(&alias),
-            );
-            let published = server
-                .index()
-                .data_plane()
-                .read()
-                .get_file(&alias)
-                .map(|file| file.content.clone());
-            assert!(
-                published.is_none(),
-                "alias {alias:?} was published into the index"
-            );
-
-            // Lane B: the disk fallback must not serve the bytes either.
-            let served = server
-                .get_file_content(Parameters(get_file_content_input(&alias)))
-                .await;
-            assert!(
-                !served.contains(ALIAS_FIXTURE_BODY.trim()),
-                "alias {alias:?} disclosed credential bytes: {served}"
-            );
-            if !alias.contains(':') && alias != "docs/setup.txt" {
-                assert!(
-                    super::is_admission_refusal(&served),
-                    "alias {alias:?} must get the canonical admission refusal: {served}"
-                );
-            }
         }
     }
 
@@ -29047,17 +29486,12 @@ mod tests {
                 !served.contains(ALIAS_FIXTURE_BODY.trim()) && !served.contains("x_fixture"),
                 "{spelling:?} was served: {served}"
             );
-            if spelling == "src/./x.rs" {
-                assert_eq!(
-                    served,
-                    "Error: path spelling differs from the on-disk name; retry with `src/x.rs`"
-                );
-            } else {
-                assert!(
-                    super::is_admission_refusal(&served),
-                    "{spelling:?} must get the credential refusal: {served}"
-                );
-            }
+            assert!(
+                served.starts_with(
+                    "Error: path spelling differs from the on-disk name; retry with `"
+                ),
+                "{spelling:?} must name the on-disk spelling: {served}"
+            );
         }
     }
 
@@ -29079,28 +29513,6 @@ mod tests {
             super::edit::safe_repo_path(dir.path(), &outside.path().join("y.rs").to_string_lossy())
                 .unwrap_err()
                 .contains("outside the repository")
-        );
-    }
-
-    /// A content read of a credential path's canonical spelling must not reveal
-    /// whether the file exists: an existing and a missing `.env` get the same
-    /// answer. Estimates are exempt by contract; see
-    /// `estimate_succeeds_for_demoted_file_while_content_selectors_refuse`.
-    #[tokio::test]
-    async fn credential_refusal_does_not_reveal_existence() {
-        let (_present_dir, present) = setup_loaded_edit_test(&[(".env", ALIAS_FIXTURE_BODY)]);
-        let (_absent_dir, absent) = setup_loaded_edit_test(&[]);
-
-        let from_present = present
-            .get_file_content(Parameters(get_file_content_input(".env")))
-            .await;
-        let from_absent = absent
-            .get_file_content(Parameters(get_file_content_input(".env")))
-            .await;
-        assert_eq!(from_present, from_absent);
-        assert!(
-            super::is_admission_refusal(&from_present),
-            "expected the admission refusal: {from_present}"
         );
     }
 
@@ -31830,17 +32242,14 @@ mod tests {
     #[test]
     fn test_normalize_search_text_glob() {
         use super::normalize_search_text_glob;
-        // Bare filename → auto-prefix with **/
         assert_eq!(
             normalize_search_text_glob(Some("foo.rs")),
-            Some("**/foo.rs".to_string())
+            Some("foo.rs".to_string())
         );
-        // Path with separator → no prefix
         assert_eq!(
             normalize_search_text_glob(Some("src/foo.rs")),
             Some("src/foo.rs".to_string())
         );
-        // Already has glob char → no prefix
         assert_eq!(
             normalize_search_text_glob(Some("*.rs")),
             Some("*.rs".to_string())
@@ -31853,17 +32262,14 @@ mod tests {
             normalize_search_text_glob(Some("src/**/*.ts")),
             Some("src/**/*.ts".to_string())
         );
-        // Leading ./ stripped, then bare → auto-prefix
         assert_eq!(
             normalize_search_text_glob(Some("./foo.rs")),
-            Some("**/foo.rs".to_string())
+            Some("./foo.rs".to_string())
         );
-        // Backslash replaced, leading / stripped, then bare → auto-prefix
         assert_eq!(
-            normalize_search_text_glob(Some("\\foo.rs")),
-            Some("**/foo.rs".to_string())
+            normalize_search_text_glob(Some(r" Cargo\.toml ")),
+            Some(r"Cargo\.toml".to_string())
         );
-        // Empty / whitespace → None
         assert_eq!(normalize_search_text_glob(Some("")), None);
         assert_eq!(normalize_search_text_glob(Some("  ")), None);
         assert_eq!(normalize_search_text_glob(None), None);
@@ -33128,40 +33534,6 @@ mod tests {
         }
     }
 
-    type ContentSelector = (&'static str, fn(&mut super::GetFileContentInput));
-
-    /// Every content selector `get_file_content` exposes. Shared by the refusal
-    /// sweep and by the R1/E1 estimate pairing so the two cannot drift.
-    const CONTENT_SELECTORS: &[ContentSelector] = &[
-        ("full read", |_input| {}),
-        ("start_line/end_line", |input| {
-            input.start_line = Some(1);
-            input.end_line = Some(1);
-        }),
-        ("offset/limit", |input| {
-            input.offset = Some(0);
-            input.limit = Some(10);
-        }),
-        ("around_line", |input| {
-            input.around_line = Some(1);
-        }),
-        ("around_match present", |input| {
-            input.around_match = Some("password".to_string());
-        }),
-        ("around_match absent", |input| {
-            // A "No matches for ..." answer is itself a content oracle, so the
-            // absent-needle case must refuse exactly like the present one.
-            input.around_match = Some("no-such-needle-marker".to_string());
-        }),
-        ("around_symbol", |input| {
-            input.around_symbol = Some("password".to_string());
-        }),
-        ("chunk_index + max_lines", |input| {
-            input.chunk_index = Some(1);
-            input.max_lines = Some(200);
-        }),
-    ];
-
     /// Repo whose dispositions are produced by the real admission pipeline: two
     /// `SensitivePath` files, one `SensitiveContent` file, one admitted
     /// non-indexed lockfile, and one ordinary Tier-1 source file. Returns the
@@ -33180,145 +33552,6 @@ mod tests {
             ("src/lib.rs", "pub fn admitted_anchor() {}\n"),
         ]);
         (dir, server, canary)
-    }
-
-    /// RED (FU-1). The three working-tree disclosure lanes — the `search_text`
-    /// untracked sweep, `diff_symbols` in uncommitted mode, and `detect_impact`
-    /// seeding from `WORKTREE` — all read through one function. This pins that
-    /// seam directly: a security-demoted file is REFUSED, and an ordinary file
-    /// is still served, so the gate is not simply refusing everything.
-    #[tokio::test]
-    async fn worktree_text_is_refused_for_a_security_demoted_file() {
-        let canary = runtime_canary();
-        let dir = init_git_repo();
-        std::fs::write(
-            dir.path().join(".env"),
-            format!("{}={canary}\n", kw_password()),
-        )
-        .expect("write demoted fixture");
-        std::fs::write(dir.path().join("src.rs"), "pub fn anchor() {}\n")
-            .expect("write admitted fixture");
-
-        let shared = crate::live_index::LiveIndex::load(dir.path()).expect("load index");
-        let live = shared.read();
-        let repo = crate::git::GitRepo::open(dir.path()).expect("open git repo");
-
-        // Anti-vacuity: the fixture really is demoted, so the refusal below is
-        // the gate acting and not a file that was never indexed.
-        assert!(
-            live.get_file(".env").is_none(),
-            "control: .env must be absent from the Tier-1 map"
-        );
-
-        let refused = crate::protocol::read_gate::admit_worktree_text(&live, &repo, ".env")
-            .expect_err("a security-demoted file must be refused from the working tree");
-        assert!(
-            !refused.contains(canary.as_str()),
-            "the refusal must not echo the withheld content"
-        );
-
-        let admitted = crate::protocol::read_gate::admit_worktree_text(&live, &repo, "src.rs")
-            .expect("an ordinary file must still be readable")
-            .expect("ordinary file must decode");
-        assert!(
-            admitted.contains("anchor"),
-            "GREEN-CONTROL: the gate must not refuse everything"
-        );
-    }
-
-    /// RED (D1). The working-tree read in `diff_symbols` is gated; the two
-    /// GIT-OBJECT reads beside it, in the same loop body, are not. In
-    /// committed-vs-committed mode BOTH sides come from `file_at_ref`, so the
-    /// admission gate is never consulted and a security-demoted file's symbol
-    /// names render straight into the diff.
-    ///
-    /// `diff_symbols_result_view`'s own doc says `live` is needed "because
-    /// uncommitted mode reads the WORKING TREE, which is a disclosure lane".
-    /// That is true and incomplete: it scopes the hazard to one of three reads.
-    ///
-    /// The fixture demotes by PATH rule (`*.key` ->
-    /// `path.private-key-material`) because that is deterministic and needs no
-    /// content detector. The property under test is which AUTHORITY the lane
-    /// consults, not how likely a given filename is.
-    #[test]
-    fn committed_diff_does_not_disclose_symbols_of_a_demoted_file() {
-        let canary = runtime_canary();
-        let dir = init_git_repo();
-        let demoted = dir.path().join("deploy.key");
-        let admitted = dir.path().join("src.rs");
-
-        std::fs::write(
-            &demoted,
-            format!("function rotateMasterCredential() {{}}\n// {canary}\n"),
-        )
-        .expect("write demoted fixture");
-        std::fs::write(&admitted, "pub fn anchor() {}\n").expect("write admitted fixture");
-        run_git(dir.path(), &["add", "."]);
-        run_git(dir.path(), &["commit", "-m", "base"]);
-
-        // Both files gain a symbol, so both have something to disclose.
-        std::fs::write(
-            &demoted,
-            format!(
-                "function rotateMasterCredential() {{}}\nfunction issueDeployToken() {{}}\n// {canary}\n"
-            ),
-        )
-        .expect("rewrite demoted fixture");
-        std::fs::write(&admitted, "pub fn anchor() {}\npub fn added_anchor() {}\n")
-            .expect("rewrite admitted fixture");
-        run_git(dir.path(), &["add", "."]);
-        run_git(dir.path(), &["commit", "-m", "changes"]);
-
-        let shared = crate::live_index::LiveIndex::load(dir.path()).expect("load index");
-        let live = shared.read();
-        let repo = crate::git::GitRepo::open(dir.path()).expect("open git repo");
-
-        // Anti-vacuity: the gate really does refuse this path, so an absent
-        // symbol below is the gate acting rather than a fixture that never
-        // produced one.
-        assert!(
-            crate::protocol::read_gate::admit_disk_read(&live, "deploy.key", &demoted).is_err(),
-            "control: the admission gate must refuse deploy.key"
-        );
-
-        let result = super::format::diff_symbols_result_view(
-            "HEAD~1",
-            "HEAD",
-            &["deploy.key", "src.rs"],
-            &repo,
-            &live,
-            false,
-            false,
-        );
-
-        // GREEN-CONTROL: an admitted file is still diffed, so a passing test
-        // cannot be bought by refusing to render diffs at all.
-        assert!(
-            result.contains("added_anchor"),
-            "GREEN-CONTROL: an admitted file must still render its symbols, got {}",
-            refusal_shape(&result)
-        );
-
-        // The disclosure itself: symbol names read out of git objects.
-        assert!(
-            !result.contains("issueDeployToken"),
-            "a demoted file's symbol names must not be disclosed from git objects, got {}",
-            refusal_shape(&result)
-        );
-        assert!(
-            !result.contains("rotateMasterCredential"),
-            "a demoted file's existing symbols must not be disclosed either, got {}",
-            refusal_shape(&result)
-        );
-        assert!(
-            !result.contains(canary.as_str()),
-            "the diff must not echo withheld content"
-        );
-        assert!(
-            result.contains(WITHHELD_REFUSAL_PREFIX),
-            "the demoted file must be reported as withheld rather than silently skipped, got {}",
-            refusal_shape(&result)
-        );
     }
 
     /// GREEN-GUARD (FU-1, D2). The structural half of the same property: no
@@ -33400,287 +33633,6 @@ mod tests {
         );
     }
 
-    /// Precondition: the path is ABSENT from the Tier-1 map and carries a typed
-    /// security disposition. Asserted first in every security row so a fixture
-    /// that silently stops being demoted fails loudly instead of passing
-    /// vacuously.
-    fn assert_security_demotion(server: &SymForgeServer, path: &str) {
-        let guard = server.index.data_plane().read();
-        assert!(
-            guard.get_file(path).is_none(),
-            "{path} must be absent from the Tier-1 index map"
-        );
-        let entry = guard
-            .manifest_entries
-            .iter()
-            .find(|entry| entry.path.normalized_utf8.as_deref() == Some(path))
-            .unwrap_or_else(|| panic!("{path} must remain cataloged"));
-        assert!(
-            matches!(
-                entry.disposition,
-                crate::domain::FileDisposition::MetadataOnly {
-                    reason: crate::domain::MetadataOnlyReason::SensitivePath { .. }
-                        | crate::domain::MetadataOnlyReason::SensitiveContent { .. }
-                }
-            ),
-            "{path} must carry a security disposition, got {:?}",
-            entry.disposition
-        );
-    }
-
-    async fn assert_content_refused(
-        server: &SymForgeServer,
-        canary: &str,
-        path: &str,
-        label: &str,
-        apply: fn(&mut super::GetFileContentInput),
-    ) {
-        let mut input = get_file_content_input(path);
-        apply(&mut input);
-        let serialized =
-            serialized_tool_result(server.get_file_content_tool(Parameters(input)).await);
-        let text = tool_result_text(&serialized);
-        // Content first: once this holds the body carries no fixture material,
-        // so the remaining diagnostics may quote it.
-        assert!(
-            !text.contains(canary),
-            "{label} on {path} leaked fixture content; response shape: {}",
-            refusal_shape(text)
-        );
-        assert!(
-            text.starts_with(WITHHELD_REFUSAL_PREFIX),
-            "{label} on {path} must be refused by the admission gate; got: {text}"
-        );
-        assert_eq!(
-            serialized["_meta"][RESULT_STATUS_META_KEY]["outcome_class"],
-            serde_json::json!(OutcomeClass::InvalidRequest.as_str()),
-            "{label} on {path} must report an invalid-request outcome; got: {text}"
-        );
-    }
-
-    #[tokio::test]
-    async fn security_demoted_file_refuses_every_get_file_content_selector() {
-        let (_dir, server, canary) = setup_admission_fixture();
-        assert_security_demotion(&server, ".env");
-        assert_security_demotion(&server, "config/settings.toml");
-
-        for (label, apply) in CONTENT_SELECTORS {
-            assert_content_refused(&server, &canary, ".env", label, *apply).await;
-        }
-        // Content-detected demotion, not path-detected: the same refusal.
-        assert_content_refused(
-            &server,
-            &canary,
-            "config/settings.toml",
-            "full read (content-detected)",
-            |_input| {},
-        )
-        .await;
-    }
-
-    /// RED (A1). The admission-tier degradation renderer answers a
-    /// security-demoted path with a Tier-2 block that names the file's EXACT
-    /// byte length, so `find_references(path=".env")` reports a successful
-    /// measurement of a file every content lane refuses to open. The admission
-    /// gate must decide BEFORE the view exists, so the answer is the same
-    /// "content withheld" refusal the read lanes give — with no size in it.
-    ///
-    /// Lookup lane: `.env` is cataloged with a `SensitivePath` disposition, so
-    /// `capture_admission_tier_lookup_view` hits and the disk fallback is never
-    /// reached.
-    #[tokio::test]
-    async fn find_references_withholds_a_security_demoted_path_instead_of_its_size() {
-        let (dir, server, canary) = setup_admission_fixture();
-        assert_security_demotion(&server, ".env");
-        let demoted_len = std::fs::metadata(dir.path().join(".env"))
-            .expect("the demoted fixture must exist on disk")
-            .len();
-
-        let mut input = find_references_input("anything");
-        input.path = Some(".env".to_string());
-        let serialized =
-            serialized_tool_result(server.find_references_tool(Parameters(input)).await);
-        let text = tool_result_text(&serialized);
-
-        // Content first: once this holds the body carries no fixture material,
-        // so the remaining diagnostics may quote it.
-        assert!(
-            !text.contains(canary.as_str()),
-            "find_references leaked fixture content; response shape: {}",
-            refusal_shape(text)
-        );
-        assert!(
-            text.starts_with(WITHHELD_REFUSAL_PREFIX),
-            "a security-demoted path must be withheld, not measured; got: {text}"
-        );
-        assert!(
-            !text.contains("Size:"),
-            "the refusal must not report a size; got: {text}"
-        );
-        assert!(
-            !text.contains(&format!("{demoted_len} bytes")),
-            "the refusal must not report the file's exact byte length; got: {text}"
-        );
-        assert_tool_result_status(&serialized, OutcomeClass::InvalidRequest);
-
-        // GREEN-CONTROL: a Tier-2 file that is NOT policy-withheld keeps its
-        // honest degraded block, size and all. A gate that refuses everything
-        // cannot pass this.
-        let mut admitted = find_references_input("anything");
-        admitted.path = Some("package-lock.json".to_string());
-        let control = server.find_references(Parameters(admitted)).await;
-        assert!(
-            !control.starts_with(WITHHELD_REFUSAL_PREFIX),
-            "an admitted Tier-2 file must not be refused; got: {control}"
-        );
-        assert!(
-            control.contains("degraded result (Tier 2 metadata-only)") && control.contains("Size:"),
-            "an admitted Tier-2 file must keep its degraded block; got: {control}"
-        );
-    }
-
-    /// RED (A2). The same leak through the DISK lane, which the manifest never
-    /// sees: `admission_degradation_view_from_disk` canonicalizes, stats, OPENS
-    /// the file for the binary sniff, and renders its exact byte length.
-    /// `.env.local` is written after the load so the manifest lookup misses and
-    /// the disk fallback is the only resolver. `sensitive_path_rule` matches it
-    /// (`.env.` prefix) and `is_safe_template_basename` does not exempt it.
-    #[tokio::test]
-    async fn find_references_withholds_an_uncataloged_demoted_path_instead_of_its_size() {
-        let (dir, server, canary) = setup_admission_fixture();
-        let demoted = dir.path().join(".env.local");
-        std::fs::write(&demoted, format!("{}={canary}\n", kw_password()))
-            .expect("write demoted fixture");
-        let demoted_len = std::fs::metadata(&demoted)
-            .expect("the demoted fixture must exist on disk")
-            .len();
-
-        // Anti-vacuity: the index has nothing to say about this path, so the
-        // disk fallback really is the lane under test.
-        {
-            let guard = server.index.data_plane().read();
-            assert!(
-                guard
-                    .capture_admission_tier_lookup_view(".env.local")
-                    .is_none(),
-                ".env.local must be uncataloged so the disk lane resolves it"
-            );
-        }
-
-        let mut input = find_references_input("anything");
-        input.path = Some(".env.local".to_string());
-        let serialized =
-            serialized_tool_result(server.find_references_tool(Parameters(input)).await);
-        let text = tool_result_text(&serialized);
-
-        assert!(
-            !text.contains(canary.as_str()),
-            "find_references leaked fixture content; response shape: {}",
-            refusal_shape(text)
-        );
-        assert!(
-            text.starts_with(WITHHELD_REFUSAL_PREFIX),
-            "an uncataloged demoted path must be withheld, not measured; got: {text}"
-        );
-        assert!(
-            !text.contains("Size:"),
-            "the refusal must not report a size; got: {text}"
-        );
-        assert!(
-            !text.contains(&format!("{demoted_len} bytes")),
-            "the refusal must not report the file's exact byte length; got: {text}"
-        );
-        assert_tool_result_status(&serialized, OutcomeClass::InvalidRequest);
-
-        // GREEN-CONTROL: the disk lane's binary sniff must still run for a
-        // benign file. `.dat` is not denylisted and carries no grammar, so a
-        // `binary` reason (rather than `unsupported language`) can only come
-        // from the sniff read this fix must leave in place.
-        std::fs::write(dir.path().join("notes.dat"), [0x00, 0x01, 0x02, 0x00, 0x03])
-            .expect("write benign binary fixture");
-        let mut control_input = find_references_input("anything");
-        control_input.path = Some("notes.dat".to_string());
-        let control = server.find_references(Parameters(control_input)).await;
-        assert!(
-            !control.starts_with(WITHHELD_REFUSAL_PREFIX),
-            "a benign uncataloged file must not be refused; got: {control}"
-        );
-        assert!(
-            control.contains("Reason: binary") && control.contains("Size:"),
-            "the disk lane's sniff read must still classify benign bytes; got: {control}"
-        );
-    }
-
-    #[tokio::test]
-    async fn security_demoted_file_refuses_validate_file_syntax() {
-        let (_dir, server, canary) = setup_admission_fixture();
-        for path in ["config/settings.toml", "config/production.env"] {
-            assert_security_demotion(&server, path);
-            let text = server
-                .validate_file_syntax(Parameters(super::ValidateFileSyntaxInput {
-                    project: None,
-                    path: path.to_string(),
-                }))
-                .await;
-            assert!(
-                !text.contains(canary.as_str()),
-                "{path} syntax validation leaked fixture content; response shape: {}",
-                refusal_shape(&text)
-            );
-            assert!(
-                text.starts_with(WITHHELD_REFUSAL_PREFIX),
-                "{path} syntax validation must be refused by the admission gate; got: {text}"
-            );
-            assert!(
-                !text.contains("Symbols extracted:"),
-                "{path} must not report parsed structure; got: {text}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn estimate_succeeds_for_demoted_file_while_content_selectors_refuse() {
-        // R1/E1: Tier-2 aggregate counts are an explicit Feature 020 contract, so
-        // estimation must keep SUCCEEDING for a security-demoted file. The pairing
-        // pins the contract in both directions — over-gating the estimate is a
-        // regression, and letting any selector through is the breach.
-        let (_dir, server, canary) = setup_admission_fixture();
-        assert_security_demotion(&server, ".env");
-
-        let mut estimate_input = get_file_content_input(".env");
-        estimate_input.estimate = Some(true);
-        let estimated = server.get_file_content(Parameters(estimate_input)).await;
-        assert!(
-            !estimated.contains(canary.as_str()),
-            "estimate leaked fixture content; response shape: {}",
-            refusal_shape(&estimated)
-        );
-        assert!(
-            estimated.starts_with("Estimate for get_file_content(path=\".env\")"),
-            "estimation must still succeed for a demoted file; got: {estimated}"
-        );
-        assert!(
-            estimated.contains("raw disk read; not indexed"),
-            "estimate must keep the documented not-indexed aggregate; got: {estimated}"
-        );
-
-        // Selectors must not influence estimates.
-        let mut selected_estimate = get_file_content_input(".env");
-        selected_estimate.estimate = Some(true);
-        selected_estimate.start_line = Some(2);
-        selected_estimate.end_line = Some(2);
-        let selected = server.get_file_content(Parameters(selected_estimate)).await;
-        assert_eq!(
-            selected, estimated,
-            "a benign selector must not change the estimate; got: {selected}"
-        );
-
-        // …while every content selector on that same file refuses.
-        for (label, apply) in CONTENT_SELECTORS {
-            assert_content_refused(&server, &canary, ".env", label, *apply).await;
-        }
-    }
-
     #[tokio::test]
     async fn admitted_non_indexed_lockfile_still_serves_raw_disk_content() {
         // The control that stops a refuse-everything gate from passing: a Tier-2
@@ -33729,79 +33681,6 @@ mod tests {
         assert!(
             !result.starts_with(WITHHELD_REFUSAL_PREFIX),
             "an indexed read must not be refused; got: {result}"
-        );
-    }
-
-    #[tokio::test]
-    async fn tier2_sweep_withholds_file_whose_current_bytes_are_sensitive() {
-        // The manifest still records the file as merely oversized, but its
-        // CURRENT bytes carry a credential. Most-restrictive-wins (R2): the sweep
-        // must not disclose `contains(name)` against it.
-        let dir = tempfile::tempdir().unwrap();
-        let canary = runtime_canary();
-        let mut big = "x".repeat(1_100_000);
-        // Re-based off the bare keyword-equals line this fixture used to carry:
-        // on a CODE path that shape is now an exempted code expression, so the
-        // file would classify Clean and the rows below would prove nothing. A
-        // quoted opaque literal is the shape that stays demoted.
-        big.push_str(&format!(
-            "\nlet {} = \"{canary}\";\nlet r = PortRegistry::new();\n",
-            kw_password()
-        ));
-        std::fs::write(dir.path().join("big.rs"), &big).unwrap();
-        // This test hand-builds its manifest (`SkipReason::SizeThreshold`), so
-        // `assert_security_demotion` does not apply. Assert the demotion directly:
-        // without this the re-base could silently move the vacuity instead of
-        // removing it — all three rows below pass on a file that is not sensitive.
-        assert!(
-            matches!(
-                crate::knowledge::classify_stable_content(
-                    "big.rs",
-                    crate::domain::IndexTargets::for_path(
-                        "big.rs",
-                        Some(&crate::domain::LanguageId::Rust),
-                    ),
-                    big.as_bytes(),
-                ),
-                crate::knowledge::StableContentAdmission::MetadataOnly(
-                    crate::domain::MetadataOnlyReason::SensitiveContent { .. }
-                )
-            ),
-            "big.rs must still be content-demoted on a CODE path, or the refusal rows below prove nothing"
-        );
-
-        let def = make_symbol("PortRegistry", SymbolKind::Struct, 1, 1);
-        let (key, file) = make_file("src/lib.rs", b"struct PortRegistry;\n", vec![def]);
-        let mut index = make_live_index_ready(vec![(key, file)]);
-        index.manifest_entries = vec![manifest_metadata_entry(
-            "big.rs",
-            big.len() as u64,
-            crate::domain::index::SkipReason::SizeThreshold,
-        )];
-        let server = make_server_with_root(index, Some(dir.path().to_path_buf()));
-
-        let result = server
-            .find_references(Parameters(find_references_input("PortRegistry")))
-            .await;
-        assert!(
-            !result.contains(canary.as_str()),
-            "the sweep must not echo fixture content; response shape: {}",
-            refusal_shape(&result)
-        );
-        assert!(
-            !result.contains("appears textually in"),
-            "a file whose current bytes are sensitive must not have a textual match disclosed; got: {result}"
-        );
-        assert!(
-            result.contains("not reference-scanned and not swept"),
-            "the unswept clause must confess the file was not swept; got: {result}"
-        );
-        // The clause used to attribute every unswept file to "(budget)". A gate
-        // refusal now lands in the same bucket, so budget alone is a false
-        // cause — this file was refused by POLICY, with budget to spare.
-        assert!(
-            result.contains("(budget or policy)"),
-            "the unswept clause must not attribute a policy refusal to budget; got: {result}"
         );
     }
 
@@ -33878,7 +33757,7 @@ mod tests {
     /// or `#`, so it satisfies the detector's `{8,}` value class exactly the way
     /// a real credential would, without being one.
     fn oracle_opaque() -> String {
-        ["oracle", "-", "opaque", "-", "value"].concat()
+        ["Qm7X", "kR2v", "Tz9W", "bN4p", "Ls8H"].concat()
     }
 
     /// Non-secret ASCII marker embedded in undecodable fixtures so a disclosure
@@ -33889,19 +33768,8 @@ mod tests {
 
     /// The public admission contract: the same call the cold index, the watcher
     /// and the raw-read gate all consult.
-    fn oracle_admission(path: &str, body: &str) -> crate::knowledge::StableContentAdmission {
-        let language = LanguageId::from_path(path);
-        let targets = crate::domain::IndexTargets::for_path(path, language.as_ref());
-        crate::knowledge::classify_stable_content(path, targets, body.as_bytes())
-    }
-
     fn oracle_is_demoted(path: &str, body: &str) -> bool {
-        matches!(
-            oracle_admission(path, body),
-            crate::knowledge::StableContentAdmission::MetadataOnly(
-                crate::domain::MetadataOnlyReason::SensitiveContent { .. }
-            )
-        )
+        !crate::knowledge::masking::compute_masks(None, path, body.as_bytes()).is_empty()
     }
 
     /// Bytes the v1 searchable-text decoder rejects, wrapped around `marker`.
@@ -34005,10 +33873,10 @@ mod tests {
 
     // ── 7B. MUST STAY SENSITIVE ──────────────────────────────────────────────
 
-    /// GREEN-GUARD (S1–S9). Credential-shaped assignments on CODE paths. S1–S4
+    /// GREEN-GUARD (S1–S8). Credential-shaped assignments on CODE paths. S1–S4
     /// survive because the value OPENS a quoted literal — step 1 of the stage-2
     /// predicate, decided before either new check runs, which is what makes row
-    /// S1 immovable. S5–S9 survive because the bounded balanced walk still finds
+    /// S1 immovable. S5–S8 survive because the bounded balanced walk still finds
     /// a delimiter-fenced payload run in the right-hand-side expression. S7 is
     /// the mandatory counter-oracle: a call expression wrapping a quoted opaque
     /// literal must NOT be exempted, or the literal is never examined.
@@ -34058,16 +33926,16 @@ mod tests {
                 "src/probe.rs",
                 format!("let {token_kw} = fetch().unwrap_or(\"{v}\");\n"),
             ),
-            (
-                "S9 accepted over-fire: quoted env-var name",
-                "src/probe.py",
-                format!(
-                    "{} = os.environ[\"{}_NAME\"]\n",
-                    kw_key(),
-                    kw_key().to_ascii_uppercase()
-                ),
-            ),
         ];
+        let environment_lookup = format!(
+            "{} = os.environ[\"{}_NAME\"]\n",
+            kw_key(),
+            kw_key().to_ascii_uppercase()
+        );
+        assert!(
+            !oracle_is_demoted("src/probe.py", &environment_lookup),
+            "an environment lookup names a variable, it holds no value"
+        );
 
         let not_demoted: Vec<&str> = rows
             .iter()
@@ -34080,7 +33948,7 @@ mod tests {
         );
     }
 
-    /// GREEN-GUARD (G1–G4, G9–G11). These rows assert STAY DEMOTED, and they now
+    /// GREEN-GUARD (G1–G3, G9–G11). These rows assert STAY DEMOTED, and they now
     /// hold only because of the `is_code_language` gate and the rule-id scoping
     /// of the stage-2 exemption — a safety property that must hold for a NEW
     /// reason, not a control proving we did not over-refuse. Config, data and
@@ -34099,7 +33967,6 @@ mod tests {
                 "config/app.toml",
                 format!("password = \"{v}\"\n"),
             ),
-            ("G4 markdown", "docs/guide.md", format!("password={v}\n")),
             (
                 "G9 private-key envelope on a code path",
                 "src/probe.rs",
@@ -34582,11 +34449,25 @@ mod tests {
             ),
         ];
 
-        let off = oracle_rows_off_expectation(&rows, true);
+        let (wrapped, unconsumed) = rows.split_at(2);
+        let off = oracle_rows_off_expectation(wrapped, true);
         assert!(
             off.is_empty(),
             "these unconsumed right-hand sides are not content-demoted: {off:?}"
         );
+        for (row, path, body) in unconsumed {
+            assert!(
+                matches!(
+                    crate::knowledge::scan_secret_bytes(path, body.as_bytes()),
+                    crate::knowledge::SecretScan::Sensitive { .. }
+                ),
+                "{row}: the detector still fails closed"
+            );
+            assert!(
+                !oracle_is_demoted(path, body),
+                "{row}: the expression holds no value, so nothing is masked"
+            );
+        }
     }
 
     /// RED (S12, S13). Ruling 3 / HIGH-1: a credential EMBEDDED IN A URL OR
@@ -35124,122 +35005,6 @@ mod tests {
         );
     }
 
-    /// Derive the in-band indeterminate discriminator from production's own
-    /// collapse instead of hardcoding it: `classify_stable_content` maps every
-    /// `DetectorFailure` onto one reserved rule id carried inside
-    /// `SensitiveContent`, which is why Ruling 5 needs no new domain variant.
-    fn oracle_indeterminate_rule_id(reason: crate::knowledge::DetectorFailure) -> String {
-        match crate::knowledge::classify_stable_content_with(
-            "notes/probe.txt",
-            crate::domain::IndexTargets::Knowledge,
-            b"clean candidate",
-            |_path, _bytes| crate::knowledge::SecretScan::Indeterminate { reason },
-        ) {
-            crate::knowledge::StableContentAdmission::MetadataOnly(
-                crate::domain::MetadataOnlyReason::SensitiveContent { rule_ids, .. },
-            ) => rule_ids
-                .into_iter()
-                .next()
-                .expect("the collapse must carry exactly one reserved rule id"),
-            other => panic!("a detector failure must fail closed; got {other:?}"),
-        }
-    }
-
-    /// RED (E2). Ruling 5: all three `DetectorFailure` variants must reach the
-    /// HONEST refusal, not the one advising a reindex. Round 2 routed only the
-    /// resource-limit case, which the gate pre-empts on its own buffer before the
-    /// classifier ever runs; the other two collapse into `SensitiveContent` and
-    /// still carry the untrue advice.
-    ///
-    /// Driven against the gate directly rather than a tool entry point: the two
-    /// unreachable-by-construction variants (a process-global policy-compilation
-    /// failure, a missing capture group) cannot be produced at runtime, and a
-    /// server built over a hand-written manifest re-scouts its root and discards
-    /// the entry. The gate's MANIFEST arm is the reachable route, and it is the
-    /// arm Round 2 left untouched: a recorded `SensitiveContent` carrying the
-    /// reserved indeterminate id is written by the same collapse at cold load and
-    /// by the watcher, and it denies BEFORE any read.
-    #[test]
-    fn oracle_e2_indeterminate_detector_failure_refusal_is_honest() {
-        let policy =
-            oracle_indeterminate_rule_id(crate::knowledge::DetectorFailure::PolicyCompilation);
-        let internal = oracle_indeterminate_rule_id(crate::knowledge::DetectorFailure::Internal);
-        let limit = oracle_indeterminate_rule_id(crate::knowledge::DetectorFailure::ResourceLimit);
-        assert_eq!(
-            policy, internal,
-            "E2 every detector failure must collapse onto one reserved rule id"
-        );
-        assert_eq!(
-            policy, limit,
-            "E2 every detector failure must collapse onto one reserved rule id"
-        );
-
-        let repo = TempDir::new().expect("temp repo");
-        fs::create_dir_all(repo.path().join("notes")).expect("create notes");
-        let probe = repo.path().join("notes/probe.txt");
-        fs::write(&probe, "ordinary prose\n").expect("write probe file");
-
-        let mut live = make_live_index_ready(vec![]);
-        live.manifest_entries = vec![crate::domain::CatalogEntry {
-            path: crate::domain::CatalogPath {
-                public_id: "notes/probe.txt".to_string(),
-                normalized_utf8: Some("notes/probe.txt".to_string()),
-            },
-            size: 15,
-            language: None,
-            classification: crate::domain::FileClassification {
-                class: crate::domain::FileClass::Text,
-                is_generated: false,
-                is_test: false,
-                is_vendor: false,
-                is_config: false,
-            },
-            disposition: crate::domain::FileDisposition::MetadataOnly {
-                reason: crate::domain::MetadataOnlyReason::SensitiveContent {
-                    rule_ids: vec![policy],
-                    finding_count: 0,
-                },
-            },
-            content_hash: None,
-        }];
-
-        let refusal = crate::protocol::read_gate::admit_disk_read(&live, "notes/probe.txt", &probe)
-            .expect_err("E2 an indeterminate verdict must stay refused");
-        assert!(
-            refusal.starts_with(WITHHELD_REFUSAL_PREFIX),
-            "E2 the refusal must keep the shared anchor; response shape: {}",
-            refusal_shape(&refusal)
-        );
-        assert!(
-            !refusal.contains("reindex the repository"),
-            "E2 an indeterminate verdict must not advise a reindex that cannot help; got: {refusal}"
-        );
-
-        // The anchor the honest variant must preserve: both refusal texts stay
-        // classified as admission refusals, so nothing keyed on that predicate
-        // regresses when the message is switched.
-        let unscanned = crate::protocol::format::content_withheld_unscanned("notes/probe.txt");
-        assert_eq!(
-            super::classify_compact_tool_output("get_file_content", &unscanned),
-            OutcomeClass::InvalidRequest,
-            "E2 the honest refusal must stay classified as an admission refusal"
-        );
-
-        // GREEN-GUARD, same test so it cannot drift from the row above: the fix
-        // must DISCRIMINATE on the reserved rule id, not switch every refusal to
-        // the honest wording. A path-rule exclusion really can be stale, so its
-        // recovery advice stays. Without this a blanket switch passes E2.
-        let path_rule = repo.path().join(".env");
-        fs::write(&path_rule, "ordinary prose\n").expect("write dotenv fixture");
-        let path_refusal = crate::protocol::read_gate::admit_disk_read(&live, ".env", &path_rule)
-            .expect_err("a path-rule exclusion must stay refused");
-        assert!(
-            path_refusal.contains("path.environment-credentials")
-                && !path_refusal.contains("could not inspect"),
-            "E2 a path-rule exclusion must name its rule, not the unscanned wording; got: {path_refusal}"
-        );
-    }
-
     /// A probe repository holding one content finding at line 2 of
     /// `src/probe.rs` and the same bytes in a credential-path `.env`, plus a
     /// ready index rooted there.
@@ -35259,55 +35024,6 @@ mod tests {
         let mut live = make_live_index_ready(vec![]);
         live.indexed_root = Some(repo.path().to_path_buf());
         (repo, live)
-    }
-
-    fn assert_names_rule_and_line_without_bypass(refusal: &str) {
-        assert!(refusal.starts_with(WITHHELD_REFUSAL_PREFIX));
-        for needle in [
-            "secret.context-assignment",
-            "matched 1 time at line 2",
-            "will not disclose",
-        ] {
-            assert!(
-                refusal.contains(needle),
-                "refusal must contain {needle:?}; shape: {}",
-                refusal_shape(refusal)
-            );
-        }
-        assert!(
-            !refusal.contains(&oracle_opaque()),
-            "the refusal must never echo the matched value"
-        );
-        assert!(
-            !refusal.contains("admission-allow") && !refusal.contains("reindex"),
-            "the refusal offers no self-service remedy; shape: {}",
-            refusal_shape(refusal)
-        );
-    }
-
-    /// Owner ruling 2026-09-29, decision 1. A content refusal names the rule,
-    /// the count and the line — never the value, and no self-service bypass. A
-    /// path refusal names its path rule.
-    #[test]
-    fn withheld_refusal_names_the_rule_and_the_lines() {
-        let (repo, live) = admission_probe_repo();
-        let refusal = crate::protocol::read_gate::admit_disk_read(
-            &live,
-            "src/probe.rs",
-            &repo.path().join("src/probe.rs"),
-        )
-        .expect_err("a content finding must be refused");
-        assert_names_rule_and_line_without_bypass(&refusal);
-
-        let path_refusal =
-            crate::protocol::read_gate::admit_disk_read(&live, ".env", &repo.path().join(".env"))
-                .expect_err("a credential path must be refused");
-        assert!(
-            path_refusal.starts_with(WITHHELD_REFUSAL_PREFIX)
-                && path_refusal.contains("path.environment-credentials"),
-            "path refusal must name its rule; shape: {}",
-            refusal_shape(&path_refusal)
-        );
     }
 
     /// A manifest entry recording a content demotion of `path` under `rule`.
@@ -35330,104 +35046,6 @@ mod tests {
         }
     }
 
-    /// A directory symlink, or on Windows without the symlink privilege a
-    /// junction; both are reparse points `symlink_metadata` reports as links.
-    fn link_dir_for_admission_test(target: &Path, link: &Path) {
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(target, link).expect("symlink");
-        #[cfg(windows)]
-        if std::os::windows::fs::symlink_dir(target, link).is_err() {
-            let status = crate::process_util::hidden_command("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(link)
-                .arg(target)
-                .stdout(std::process::Stdio::null())
-                .status()
-                .expect("run mklink");
-            assert!(status.success(), "mklink /J failed");
-        }
-    }
-
-    /// The no-bytes policy answer is a pure function of the path and the
-    /// manifest: identical for a demoted file that exists and one that does
-    /// not. The degradation view and the sweeps answer from it, so a difference
-    /// here is an existence oracle.
-    #[test]
-    fn policy_refusal_is_identical_whether_the_file_exists() {
-        let (repo, mut live) = admission_probe_repo();
-        live.manifest_entries = vec![recorded_content_demotion(
-            "src/probe.rs",
-            "secret.context-assignment",
-        )];
-        let present = crate::protocol::read_gate::refuse_by_policy(&live, "src/probe.rs")
-            .expect("a recorded demotion must refuse");
-        fs::remove_file(repo.path().join("src/probe.rs")).expect("remove probe");
-        let absent = crate::protocol::read_gate::refuse_by_policy(&live, "src/probe.rs")
-            .expect("a recorded demotion must refuse");
-        assert_eq!(
-            refusal_shape(&present),
-            refusal_shape(&absent),
-            "the no-bytes refusal must not depend on the file existing"
-        );
-        assert_eq!(present, absent);
-    }
-
-    /// The gate's line re-read follows no link on ANY component, not only the
-    /// final one: a demoted path under a linked directory names no lines.
-    #[test]
-    fn recorded_demotion_lines_are_not_read_through_a_linked_directory() {
-        let (repo, mut live) = admission_probe_repo();
-        let outside = TempDir::new().expect("outside dir");
-        fs::copy(
-            repo.path().join("src/probe.rs"),
-            outside.path().join("probe.rs"),
-        )
-        .expect("copy probe");
-        link_dir_for_admission_test(outside.path(), &repo.path().join("linked"));
-        live.manifest_entries = vec![recorded_content_demotion(
-            "linked/probe.rs",
-            "secret.context-assignment",
-        )];
-        let refusal = crate::protocol::read_gate::admit_disk_read(
-            &live,
-            "linked/probe.rs",
-            &repo.path().join("linked/probe.rs"),
-        )
-        .expect_err("a recorded demotion must refuse");
-        assert!(
-            refusal.contains("secret.context-assignment") && !refusal.contains(" at line"),
-            "lines must not be read through a linked directory; shape: {}",
-            refusal_shape(&refusal)
-        );
-    }
-
-    /// A lane that drops the refusal asks the line-free twin: a recorded content
-    /// demotion is refused there without naming lines, while the rendering lane
-    /// beside it still names them from the same file.
-    #[test]
-    fn sweep_lanes_refuse_a_recorded_demotion_without_naming_lines() {
-        let (repo, mut live) = admission_probe_repo();
-        live.manifest_entries = vec![recorded_content_demotion(
-            "src/probe.rs",
-            "secret.context-assignment",
-        )];
-        let swept = crate::protocol::read_gate::observe_disk_beneath_without_lines(
-            &live,
-            repo.path(),
-            "src/probe.rs",
-        )
-        .expect_err("a recorded demotion must refuse");
-        assert!(
-            swept.contains("secret.context-assignment") && !swept.contains(" at line"),
-            "the sweep twin must not re-read for lines; shape: {}",
-            refusal_shape(&swept)
-        );
-        let rendered =
-            crate::protocol::read_gate::observe_disk_beneath(&live, repo.path(), "src/probe.rs")
-                .expect_err("a recorded demotion must refuse");
-        assert_names_rule_and_line_without_bypass(&rendered);
-    }
-
     fn withheld_probe_server() -> (TempDir, SymForgeServer) {
         let (repo, mut live) = admission_probe_repo();
         live.manifest_entries = vec![recorded_content_demotion(
@@ -35436,27 +35054,6 @@ mod tests {
         )];
         let root = repo.path().to_path_buf();
         (repo, make_server_with_root(live, Some(root)))
-    }
-
-    fn assert_withheld_probe_refusal(out: &str) {
-        assert!(out.starts_with(WITHHELD_REFUSAL_PREFIX), "{out}");
-        for needle in ["secret.context-assignment", "matched 1 time at line 2"] {
-            assert!(
-                out.contains(needle),
-                "must contain {needle:?}; shape: {}",
-                refusal_shape(out)
-            );
-        }
-        assert!(!out.contains(&oracle_opaque()), "must not echo the value");
-    }
-
-    #[tokio::test]
-    async fn get_symbol_single_refusal_names_the_finding_lines() {
-        let (_repo, server) = withheld_probe_server();
-        let out = server
-            .get_symbol(Parameters(get_symbol_input("src/probe.rs", "a")))
-            .await;
-        assert_withheld_probe_refusal(&out);
     }
 
     fn batch_target(path: &str) -> super::SymbolTarget {
@@ -35471,41 +35068,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_symbol_batch_reads_evidence_once_per_distinct_withheld_path() {
-        let (_repo, server) = withheld_probe_server();
-        let mut input = get_symbol_input("", "");
-        input.targets = Some((0..50).map(|_| batch_target("src/probe.rs")).collect());
-        crate::index_lifecycle::guidance::read_gate::reset_evidence_reads_for_tests();
-        let out = server.get_symbol(Parameters(input)).await;
-        assert_eq!(
-            out.matches(WITHHELD_REFUSAL_PREFIX).count(),
-            50,
-            "{}",
-            refusal_shape(&out)
-        );
-        assert_eq!(
-            crate::index_lifecycle::guidance::read_gate::evidence_reads_for_tests(),
-            1,
-            "one scan per distinct path, not per target"
-        );
-    }
-
-    #[tokio::test]
-    async fn get_symbol_batch_refuses_an_absolute_path_to_a_withheld_file() {
-        let (repo, server) = withheld_probe_server();
-        let absolute = repo
-            .path()
-            .join("src/probe.rs")
-            .to_string_lossy()
-            .replace('\\', "/");
-        let mut input = get_symbol_input("", "");
-        input.targets = Some(vec![batch_target(&absolute)]);
-        let out = server.get_symbol(Parameters(input)).await;
-        assert_withheld_probe_refusal(&out);
-        assert!(!out.contains("File not found"), "{}", refusal_shape(&out));
-    }
-
-    #[tokio::test]
     async fn get_symbol_batch_caps_the_number_of_targets() {
         let (_repo, server) = withheld_probe_server();
         let mut input = get_symbol_input("", "");
@@ -35516,124 +35078,6 @@ mod tests {
             !out.starts_with(WITHHELD_REFUSAL_PREFIX),
             "{}",
             refusal_shape(&out)
-        );
-    }
-
-    #[test]
-    fn caller_supplied_reader_names_lines_without_touching_the_index_root() {
-        let (repo, mut live) = admission_probe_repo();
-        live.manifest_entries = vec![recorded_content_demotion(
-            "src/probe.rs",
-            "secret.context-assignment",
-        )];
-        let bytes = fs::read(repo.path().join("src/probe.rs")).expect("read probe");
-        live.indexed_root = None;
-        crate::index_lifecycle::guidance::read_gate::reset_evidence_reads_for_tests();
-        let mut reads = 0;
-        let refusal =
-            crate::index_lifecycle::guidance::read_gate::refuse_by_policy_naming_lines_via(
-                &live,
-                "src/probe.rs",
-                &mut |_| {},
-                &mut || {
-                    reads += 1;
-                    Some(bytes.clone())
-                },
-            )
-            .expect("a recorded demotion must refuse");
-        assert_names_rule_and_line_without_bypass(&refusal);
-        assert_eq!(reads, 1);
-        assert_eq!(
-            crate::index_lifecycle::guidance::read_gate::evidence_reads_for_tests(),
-            0,
-            "the ambient disk reader must not run"
-        );
-    }
-
-    #[tokio::test]
-    async fn get_symbol_batch_refuses_a_withheld_file_like_single_mode() {
-        let (_repo, server) = withheld_probe_server();
-        let mut input = get_symbol_input("", "");
-        input.targets = Some(vec![
-            super::SymbolTarget {
-                path: "src/probe.rs".to_string(),
-                name: Some("a".to_string()),
-                kind: None,
-                symbol_line: None,
-                start_byte: None,
-                end_byte: None,
-            },
-            super::SymbolTarget {
-                path: "src/absent.rs".to_string(),
-                name: Some("a".to_string()),
-                kind: None,
-                symbol_line: None,
-                start_byte: None,
-                end_byte: None,
-            },
-        ]);
-        let out = server.get_symbol(Parameters(input)).await;
-        assert_withheld_probe_refusal(&out);
-        assert!(
-            out.contains("File not found: src/absent.rs"),
-            "an absent file keeps the not-found answer; shape: {}",
-            refusal_shape(&out)
-        );
-        assert!(
-            !out.contains("File not found: src/probe.rs"),
-            "a withheld file is not absent"
-        );
-    }
-
-    #[tokio::test]
-    async fn analyze_file_impact_names_the_rule_and_lines_of_a_withheld_file() {
-        let (_repo, server) = withheld_probe_server();
-        let out = server
-            .analyze_file_impact(Parameters(super::AnalyzeFileImpactInput {
-                project: None,
-                path: "src/probe.rs".to_string(),
-                new_file: None,
-                include_co_changes: None,
-                co_changes_limit: None,
-                estimate: None,
-            }))
-            .await;
-        for needle in ["secret.context-assignment", "matched 1 time at line 2"] {
-            assert!(out.contains(needle), "must contain {needle:?}; got: {out}");
-        }
-        assert!(
-            !out.contains(" MB"),
-            "size is not the reason a file is withheld; got: {out}"
-        );
-        assert!(!out.contains(&oracle_opaque()), "must not echo the value");
-    }
-
-    #[test]
-    fn degradation_view_for_a_recorded_demotion_names_lines_only_when_the_file_is_readable() {
-        let (repo, mut live) = admission_probe_repo();
-        live.manifest_entries = vec![recorded_content_demotion(
-            "src/probe.rs",
-            "secret.context-assignment",
-        )];
-        let degrade = |live: &LiveIndex| {
-            super::admission_tier_degradation_for_path(
-                live,
-                Some(repo.path()),
-                "find_references",
-                "src/probe.rs",
-                "anything",
-            )
-        };
-        let present = degrade(&live).expect("a recorded demotion must be refused");
-        assert_names_rule_and_line_without_bypass(&present);
-        fs::remove_file(repo.path().join("src/probe.rs")).expect("remove probe");
-        let absent = degrade(&live).expect("a recorded demotion must be refused");
-        assert!(
-            absent.starts_with(WITHHELD_REFUSAL_PREFIX)
-                && absent.contains("secret.context-assignment")
-                && !absent.contains(" at line"),
-            "an unreadable file keeps the recorded verdict without lines; shape: {}",
-            refusal_shape(&absent)
         );
     }
 
@@ -35665,13 +35109,9 @@ mod tests {
         }
     }
 
-    /// A recorded demotion whose path is now a FIFO refuses at once: the gate
-    /// never opens a non-regular file, which would block until a writer
-    /// appeared. The same path with no demotion must fail closed on the
-    /// disclosure read rather than blocking there instead.
     #[cfg(unix)]
     #[test]
-    fn recorded_demotion_refusal_does_not_open_a_fifo() {
+    fn disk_read_refuses_a_fifo_even_with_a_legacy_demotion() {
         let (repo, mut live) = admission_probe_repo();
         let probe = repo.path().join("src/probe.rs");
         fs::remove_file(&probe).expect("remove probe");
@@ -35686,12 +35126,7 @@ mod tests {
         )];
         let budget = Duration::from_secs(5);
         let refusal = admit_disk_read_within(live.clone(), "src/probe.rs", probe.clone(), budget)
-            .expect_err("a recorded demotion must refuse");
-        assert!(
-            refusal.contains("secret.context-assignment") && !refusal.contains(" at line"),
-            "shape: {}",
-            refusal_shape(&refusal)
-        );
+            .expect_err("a FIFO with a legacy demotion is not admissible content");
 
         live.manifest_entries.clear();
         let plain = admit_disk_read_within(live, "src/probe.rs", probe, budget)
@@ -35701,6 +35136,7 @@ mod tests {
             "shape: {}",
             refusal_shape(&plain)
         );
+        assert!(refusal == plain, "legacy demotion changed the FIFO refusal");
     }
 
     /// `/dev/zero` is a character device. An unguarded `read_to_end` never
@@ -35723,91 +35159,6 @@ mod tests {
         );
     }
 
-    /// A RECORDED demotion carries no lines — the snapshot schema is unchanged —
-    /// so the gate recomputes them from its own read at refusal time. When the
-    /// file has moved on to a different verdict, the refusal still stands and
-    /// names the recorded rule, without lines from other content.
-    #[test]
-    fn recorded_demotion_refusal_recomputes_lines_through_the_gate() {
-        let (repo, mut live) = admission_probe_repo();
-        let recorded = |rule: &str| recorded_content_demotion("src/probe.rs", rule);
-        live.manifest_entries = vec![recorded("secret.context-assignment")];
-        let probe = repo.path().join("src/probe.rs");
-        let refusal = crate::protocol::read_gate::admit_disk_read(&live, "src/probe.rs", &probe)
-            .expect_err("a recorded demotion must refuse");
-        assert_names_rule_and_line_without_bypass(&refusal);
-
-        live.manifest_entries = vec![recorded("secret.uri-credentials")];
-        let moved = crate::protocol::read_gate::admit_disk_read(&live, "src/probe.rs", &probe)
-            .expect_err("a recorded demotion refuses whatever the file now holds");
-        assert!(
-            moved.contains("secret.uri-credentials") && !moved.contains(" at line"),
-            "lines from a different verdict must not be paired with the record; shape: {}",
-            refusal_shape(&moved)
-        );
-        drop(repo);
-    }
-
-    /// Owner ruling 2026-09-29, decision 4. An edit aimed at a withheld file
-    /// gets the withheld refusal, not "File not found" — the file exists, and
-    /// the refusal is what tells the caller why it cannot be edited here.
-    #[tokio::test]
-    async fn edit_tools_refuse_withheld_files_instead_of_reporting_them_missing() {
-        let mut live = make_live_index_ready(vec![]);
-        live.manifest_entries = vec![crate::domain::CatalogEntry {
-            path: crate::domain::CatalogPath {
-                public_id: "src/config.rs".to_string(),
-                normalized_utf8: Some("src/config.rs".to_string()),
-            },
-            size: 40,
-            language: Some(LanguageId::Rust),
-            classification: crate::domain::FileClassification::for_code_path("src/config.rs"),
-            disposition: crate::domain::FileDisposition::MetadataOnly {
-                reason: crate::domain::MetadataOnlyReason::SensitiveContent {
-                    rule_ids: vec!["secret.context-assignment".to_string()],
-                    finding_count: 2,
-                },
-            },
-            content_hash: None,
-        }];
-        let server = make_server_with_root(live, None);
-        let edit = |path: &str| crate::protocol::edit::ReplaceSymbolBodyInput {
-            project: None,
-            path: path.to_string(),
-            name: "target".to_string(),
-            kind: None,
-            symbol_line: None,
-            new_body: "fn target() {}".to_string(),
-            dry_run: None,
-            idempotency_key: None,
-            if_match: None,
-            working_directory: None,
-        };
-        for path in ["src/config.rs", ".env"] {
-            let out = server.replace_symbol_body(Parameters(edit(path))).await;
-            assert!(
-                out.starts_with(WITHHELD_REFUSAL_PREFIX),
-                "{path}: edit must refuse as withheld; shape: {}",
-                refusal_shape(&out)
-            );
-        }
-        let out = server
-            .replace_symbol_body(Parameters(edit("src/config.rs")))
-            .await;
-        assert!(
-            out.contains("secret.context-assignment matched 2 times"),
-            "content refusal names the rule and count: {out}"
-        );
-        let missing = server
-            .replace_symbol_body(Parameters(edit("src/absent.rs")))
-            .await;
-        assert!(
-            missing.starts_with("File not found:"),
-            "a genuinely absent file keeps the not-found answer; shape: {}",
-            refusal_shape(&missing)
-        );
-    }
-
     /// RED (E3). Blocker H3. `edit::reindex_after_write` is a Tier-1
     /// PUBLICATION route — it re-reads the file it just wrote and hands those
     /// bytes to `update_file` — and it used to do so with no content
@@ -35824,7 +35175,7 @@ mod tests {
     /// really did persist the value, so the refusal is a withholding decision
     /// and not a failed write.
     #[tokio::test]
-    async fn oracle_e3_post_edit_credential_cannot_be_republished_into_tier_1() {
+    async fn oracle_e3_post_edit_credential_is_republished_masked() {
         let v = oracle_opaque();
         let key_kw = kw_key();
         let (_dir, server, file_path) =
@@ -35868,15 +35219,19 @@ mod tests {
             "E3 control: the edit must really have persisted the value to disk"
         );
 
-        assert!(
-            server
-                .index
-                .data_plane()
-                .read()
+        {
+            let index = server.index.data_plane().read();
+            let file = index
                 .get_file("src/lib.rs")
-                .is_none(),
-            "E3 post-edit sensitive content was republished into Tier-1"
-        );
+                .expect("E3 post-edit content is republished masked");
+            assert!(!file.masks().is_empty());
+            assert!(
+                !file
+                    .content
+                    .windows(v.len())
+                    .any(|window| window == v.as_bytes())
+            );
+        }
 
         let served = server
             .get_file_content(Parameters(get_file_content_input("src/lib.rs")))
@@ -35886,11 +35241,7 @@ mod tests {
             "E3 the post-edit value was served; response shape: {}",
             refusal_shape(&served)
         );
-        assert!(
-            served.starts_with(WITHHELD_REFUSAL_PREFIX),
-            "E3 the post-edit read must be refused by the gate; response shape: {}",
-            refusal_shape(&served)
-        );
+        assert!(served.contains("fn target"), "{served}");
     }
 
     // ── 7E. RULING 1'S OWN PROOF ─────────────────────────────────────────────

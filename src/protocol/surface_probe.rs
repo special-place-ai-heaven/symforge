@@ -213,7 +213,6 @@ pub fn surface_profile_from_env() -> SurfaceProfile {
         Some(ref s) if s == "code" => SurfaceProfile::Code,
         Some(ref s) if s == "meta" => SurfaceProfile::Meta,
         Some(ref s) if s == "full" => SurfaceProfile::Full,
-        // Unset (or unrecognised) is Code Mode; only an explicit "full" serves granular tools.
         _ => SurfaceProfile::Code,
     }
 }
@@ -297,11 +296,9 @@ pub fn enforce_compact_surface(tool_name: &str) -> Result<(), rmcp::ErrorData> {
     let profile = surface_profile_from_env();
     if compact_surface_blocks(profile, tool_name) {
         let msg = match profile {
-            SurfaceProfile::Code => format!(
-                "tool '{tool_name}' not available on code surface; discover stubs with code_search and run queries in code_execute (or set SYMFORGE_SURFACE=full)"
-            ),
+            SurfaceProfile::Code => code_surface_refusal(tool_name),
             _ => format!(
-                "tool '{tool_name}' not available on compact surface; unset SYMFORGE_SURFACE or set SYMFORGE_SURFACE=full for the full tool surface"
+                "tool '{tool_name}' not available on compact surface; set SYMFORGE_SURFACE=code and discover its code-mode equivalent with code_search"
             ),
         };
         return Err(rmcp::ErrorData::invalid_request(msg, None));
@@ -309,22 +306,69 @@ pub fn enforce_compact_surface(tool_name: &str) -> Result<(), rmcp::ErrorData> {
     Ok(())
 }
 
+pub(crate) fn route_outside_code_mode(tool_name: &str) -> Option<&'static str> {
+    match tool_name {
+        "replace_symbol_body"
+        | "edit_within_symbol"
+        | "insert_symbol"
+        | "delete_symbol"
+        | "batch_edit"
+        | "batch_insert"
+        | "batch_rename"
+        | "symforge_edit" => Some("edit with symforge_edit"),
+        "health" | "health_compact" | "status" => Some("call status"),
+        _ => None,
+    }
+}
+
+fn code_surface_refusal(tool_name: &str) -> String {
+    let route = if let Some(op) = crate::codemode::CodeReadOp::from_cli_name(tool_name) {
+        let descriptor = op.descriptor();
+        let has = |arg: &str, required_only: bool| {
+            descriptor
+                .params
+                .iter()
+                .any(|param| param.name == arg && (param.required || !required_only))
+        };
+        let args = ["name", "query", "path"];
+        let call = args
+            .into_iter()
+            .find(|arg| has(arg, true))
+            .or_else(|| args.into_iter().find(|arg| has(arg, false)))
+            .map_or_else(
+                || format!("{}()", descriptor.name),
+                |arg| format!("{}({arg}=...)", descriptor.name),
+            );
+        format!("call {call} inside code_execute")
+    } else if let Some(op) = crate::codemode::CodeToolOp::from_name(tool_name) {
+        format!(
+            "discover {} with code_search, then call it inside code_execute",
+            op.as_str()
+        )
+    } else if let Some(route) = route_outside_code_mode(tool_name) {
+        route.to_owned()
+    } else {
+        "discover stubs with code_search and run queries in code_execute".to_owned()
+    };
+    format!("tool '{tool_name}' is not on the code surface; {route}")
+}
+
 /// Upper bound for the `initialize` instructions string (SF-ADOPT-04): it is
 /// paid on every session, so it stays a routing hint, not a manual.
 pub const SERVER_INSTRUCTIONS_MAX_BYTES: usize = 600;
 
 /// Full-surface routing hint. Names only tools the full surface lists.
-pub const FULL_SURFACE_INSTRUCTIONS: &str = "SymForge indexes this repository. Start with search_symbols to find a function or type, get_symbol to read its body (pass targets[] to fetch several in one call), and find_references for callers and usages. Use search_text for code text. For exact literal match counts your own grep is fine. Read raw files with get_file_content only for docs, configs or exact bytes. With several projects (daemon, or serve with --project), project/projects select by ID or alias (never a path); omit both for the active project.";
+pub const FULL_SURFACE_INSTRUCTIONS: &str = CODE_SURFACE_INSTRUCTIONS;
 
 /// Compact-surface routing hint. Names only the three compact tools.
 pub const COMPACT_SURFACE_INSTRUCTIONS: &str = "SymForge indexes this repository. Ask code questions (find, read, trace, impact) with symforge, edit a symbol with symforge_edit, and check index state with status. For exact literal match counts your own grep is fine.";
 
 /// Core-profile routing hint (opt-in profile). Names only core tools, and says in
 /// one sentence that more exist and how the operator lists them.
-pub const CORE_SURFACE_INSTRUCTIONS: &str = "SymForge indexes this repository. Start with search_symbols to find a function or type, get_symbol to read its body (pass targets[] to fetch several in one call), and find_references for callers and usages. Use search_text for code text. For exact literal match counts your own grep is fine. Read raw files with get_file_content only for docs, configs or exact bytes. The project/projects parameters select an open project by ID or alias, never a path. This is the core profile: tool text may name unlisted tools; the operator lists every tool with SYMFORGE_SURFACE=full.";
+pub const CORE_SURFACE_INSTRUCTIONS: &str = "SymForge indexes this repository. Start with search_symbols to find a function or type, get_symbol to read its body (pass targets[] to fetch several in one call), and find_references for callers and usages. Use search_text for code text. For exact literal match counts your own grep is fine. Read raw files with get_file_content only for docs, configs or exact bytes. The project/projects parameters select an open project by ID or alias, never a path. Switch to Code Mode to discover all functions.";
 
 /// Code-surface routing hint (`SYMFORGE_SURFACE=code`).
-pub const CODE_SURFACE_INSTRUCTIONS: &str = "SymForge Code Mode. Discover Python read stubs and TypedDict return types with code_search (omit query for 1-line index). Chain read/trace queries in one turn with code_execute (keyword-only Python 3.14 subset, zero disk/net egress; final value returned as lean text). Mutate symbols explicitly with symforge_edit and check index state with status.";
+pub const CODE_SURFACE_INSTRUCTIONS: &str = "SymForge Code Mode. Discover Python function signatures with code_search (omit query for the index). Chain calls in code_execute (Python 3.14 subset; final value returned as lean text). Use symforge_edit for symbol edits and status for index state.";
 
 /// Instructions for the surface this process serves. The meta probe is a
 /// measurement surface and gets none.
@@ -393,20 +437,14 @@ pub fn allow_list_instructions(list: &ToolAllowList, conflict: Option<&str>) -> 
     .unwrap_or_else(|| render(&counted, unknown_forms[1]))
 }
 
-/// Tools `tools/list` advertises on this connection: the profile's list,
-/// narrowed to the operator allow-list when one is set. Entries are the
-/// profile's own, byte for byte.
 pub fn advertised_tools() -> Vec<Tool> {
-    let profile = surface_profile_from_env();
-    let mut tools = match profile {
-        SurfaceProfile::Compact => crate::stel::compact_surface_tools(),
-        SurfaceProfile::Code => crate::stel::code_surface_tools(),
-        _ => list_tools_for_profile(profile),
-    };
     if let Some(list) = tool_allow_list() {
-        tools.retain(|tool| list.allows(tool.name.as_ref()));
+        return slimmed_router_tools(|name| list.allows(name));
     }
-    tools
+    match surface_profile_from_env() {
+        SurfaceProfile::Compact => crate::stel::compact_surface_tools(),
+        profile => list_tools_for_profile(profile),
+    }
 }
 
 /// Tools whose results carry `structuredContent` on MCP 2025-06-18 and later:
@@ -439,9 +477,7 @@ pub fn with_output_schemas(mut tools: Vec<Tool>) -> Vec<Tool> {
 
 pub fn list_tools_for_profile(profile: SurfaceProfile) -> Vec<Tool> {
     match profile {
-        SurfaceProfile::Full => slimmed_router_tools(|name| {
-            !matches!(name, "symforge" | "code_search" | "code_execute")
-        }),
+        SurfaceProfile::Full | SurfaceProfile::Code => crate::stel::code_surface_tools(),
         SurfaceProfile::Core => {
             slimmed_router_tools(|name| crate::stel::surface::CORE_TOOL_NAMES.contains(&name))
                 .into_iter()
@@ -458,7 +494,6 @@ pub fn list_tools_for_profile(profile: SurfaceProfile) -> Vec<Tool> {
         }
         SurfaceProfile::Compact => compact_probe_tools(),
         SurfaceProfile::Meta => meta_probe_tools(),
-        SurfaceProfile::Code => crate::stel::code_surface_tools(),
     }
 }
 
@@ -764,7 +799,7 @@ mod tests {
         let conflict = "SYMFORGE_SURFACE=compact is ignored because SYMFORGE_TOOLS is set";
         for spec in [every.clone(), format!("{every},{unknown}")] {
             let list = ToolAllowList::parse(&spec);
-            assert_eq!(list.allowed.len(), 40);
+            assert_eq!(list.allowed.len(), 41);
             for conflict in [None, Some(conflict)] {
                 let text = allow_list_instructions(&list, conflict);
                 assert!(
@@ -772,7 +807,7 @@ mod tests {
                     "{} B: {text}",
                     text.len()
                 );
-                assert!(text.contains("40 of 40") || text.contains("symforge_retrieve"));
+                assert!(text.contains("41 of 43") || text.contains("symforge_retrieve"));
             }
         }
         // A short list is named in full.
@@ -808,34 +843,13 @@ mod tests {
     }
 
     #[test]
-    fn full_profile_lists_current_tool_count() {
+    fn former_full_listing_uses_the_code_mode_tools_and_budget() {
         let tools = list_tools_for_profile(SurfaceProfile::Full);
+        let names: Vec<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+        assert_eq!(names.as_slice(), crate::stel::CODE_TOOL_NAMES);
         assert_eq!(
-            tools.len(),
-            40,
-            "full surface count changed; update the public inventory with any intentional change"
-        );
-        assert!(
-            !tools.iter().any(|t| t.name == "symforge"),
-            "full surface must not advertise symforge facade"
-        );
-    }
-
-    /// SF-TE-05: the default full surface is paid for by every session before any
-    /// call. Measured with the same method as `scripts/measure-schema-bytes.ps1`
-    /// (UTF-8 bytes of the serialized `{"tools": [...]}` payload).
-    #[test]
-    fn full_surface_tools_list_under_byte_budget() {
-        // Measured 69,631 B before list-time slimming, 63,106 B after (40 tools).
-        // The 30,000 B target is met by the opt-in core profile; this budget
-        // guards the full profile against regrowth. Lower it, never raise it
-        // without a reviewed reason.
-        const FULL_SURFACE_BUDGET_BYTES: usize = 63_500;
-        let (count, bytes) = list_tools_schema_bytes(SurfaceProfile::Full);
-        eprintln!("full surface tools/list: {count} tools, {bytes} B");
-        assert!(
-            bytes <= FULL_SURFACE_BUDGET_BYTES,
-            "full tools/list JSON must be <= {FULL_SURFACE_BUDGET_BYTES} B; got {bytes} B"
+            list_tools_schema_bytes(SurfaceProfile::Full),
+            list_tools_schema_bytes(SurfaceProfile::Code)
         );
     }
 
@@ -857,7 +871,7 @@ mod tests {
     /// not list. Parameter text is reported, not asserted.
     #[test]
     fn core_descriptions_name_no_unlisted_tool() {
-        let off_core: Vec<String> = list_tools_for_profile(SurfaceProfile::Full)
+        let off_core: Vec<String> = SymForgeServer::tool_definitions()
             .into_iter()
             .map(|t| t.name.to_string())
             .filter(|n| !crate::stel::surface::CORE_TOOL_NAMES.contains(&n.as_str()))
@@ -907,7 +921,11 @@ mod tests {
                 .into_iter()
                 .map(|t| (t.name.to_string(), t.input_schema))
                 .collect();
-        for tool in list_tools_for_profile(SurfaceProfile::Full) {
+        for tool in slimmed_router_tools(|name| {
+            crate::stel::surface::TOOL_GROUPS
+                .iter()
+                .any(|(_, members)| members.contains(&name))
+        }) {
             let name = tool.name.as_ref();
             let before = &raw[name];
             let after = &tool.input_schema;
@@ -954,9 +972,7 @@ mod tests {
     fn server_instructions_snapshot_cap_and_surface_names() {
         assert_eq!(
             server_instructions(SurfaceProfile::Full),
-            Some(
-                "SymForge indexes this repository. Start with search_symbols to find a function or type, get_symbol to read its body (pass targets[] to fetch several in one call), and find_references for callers and usages. Use search_text for code text. For exact literal match counts your own grep is fine. Read raw files with get_file_content only for docs, configs or exact bytes. With several projects (daemon, or serve with --project), project/projects select by ID or alias (never a path); omit both for the active project."
-            )
+            server_instructions(SurfaceProfile::Code)
         );
         assert_eq!(
             server_instructions(SurfaceProfile::Compact),
@@ -969,7 +985,6 @@ mod tests {
             server_instructions(SurfaceProfile::Core),
             Some(CORE_SURFACE_INSTRUCTIONS)
         );
-        assert!(CORE_SURFACE_INSTRUCTIONS.contains("SYMFORGE_SURFACE=full"));
         assert_eq!(
             server_instructions(SurfaceProfile::Code),
             Some(CODE_SURFACE_INSTRUCTIONS)
@@ -985,6 +1000,7 @@ mod tests {
         let every: Vec<&String> = full
             .iter()
             .chain(compact.iter())
+            .chain(core.iter())
             .chain(code.iter())
             .collect();
         for (profile, served) in [

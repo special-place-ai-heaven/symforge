@@ -1455,10 +1455,6 @@ mod tests {
         body["result"].clone()
     }
 
-    /// A multi-repository serve lists an `outputSchema` for `status`/`health`
-    /// on 2025-06-18+, so the no-`project` server view must return a conforming
-    /// `structuredContent` there (spec MUST; SDK clients reject its absence),
-    /// with text unchanged and legacy revisions still text-only.
     #[tokio::test]
     async fn multi_repo_server_view_returns_structured_content_where_schema_listed() {
         let _surface = crate::protocol::surface_probe::SurfaceEnvVarGuard::set(
@@ -1494,12 +1490,22 @@ mod tests {
         for version in ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"] {
             let structured = version >= "2025-06-18";
             let listed = serve_rpc(&url, version, "tools/list", serde_json::json!({})).await;
+            let tools = listed["tools"].as_array().expect("tools array");
+            let status = tools
+                .iter()
+                .find(|tool| tool["name"] == "status")
+                .unwrap_or_else(|| panic!("status listed at {version}"));
+            let expected_schema = structured.then(|| serde_json::json!({"type": "object"}));
+            assert_eq!(
+                status.get("outputSchema"),
+                expected_schema.as_ref(),
+                "{version}"
+            );
+            assert!(
+                tools.iter().all(|tool| tool["name"] != "health"),
+                "{version}"
+            );
             for tool in ["status", "health"] {
-                let entry = listed["tools"]
-                    .as_array()
-                    .and_then(|tools| tools.iter().find(|t| t["name"] == tool))
-                    .unwrap_or_else(|| panic!("{tool} listed at {version}"));
-                assert_eq!(entry.get("outputSchema").is_some(), structured, "{version}");
                 let result = serve_rpc(
                     &url,
                     version,

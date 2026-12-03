@@ -77,6 +77,10 @@ pub struct ProjectEvidence {
     pub load_source: String,
     pub index_files: usize,
     pub index_symbols: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_because: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets_warning: Option<String>,
 }
 
 /// Match a daemon receipt to a project selector without turning an ID/name
@@ -129,6 +133,19 @@ where
 /// No-op outside a dispatch scope (direct unit-test calls, hook paths).
 pub fn record_project_evidence(evidence: ProjectEvidence) {
     let _ = PROJECT_EVIDENCE.try_with(|cell| *cell.borrow_mut() = Some(evidence));
+}
+
+/// Put the secrets headline a `status` or `health` render led with on the
+/// in-scope evidence, so `structuredContent` and the daemon receipt carry it.
+/// No-op outside a dispatch scope or when no evidence is in scope.
+pub fn record_secrets_warning(publication_generation: u64, warning: Option<String>) {
+    let _ = PROJECT_EVIDENCE.try_with(|cell| {
+        if let Some(evidence) = cell.borrow_mut().as_mut()
+            && evidence.generation == publication_generation
+        {
+            evidence.secrets_warning = warning;
+        }
+    });
 }
 
 /// Clear any previously seeded or recorded evidence in the current dispatch.
@@ -340,6 +357,37 @@ impl ResultStatus {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn secrets_warning_requires_matching_publication_generation() {
+        let evidence = ProjectEvidence {
+            project_id: "repo".to_string(),
+            project_name: "repo".to_string(),
+            canonical_root: None,
+            generation: 1,
+            index_state: "ready".to_string(),
+            trust: "Ready".to_string(),
+            load_source: "memory".to_string(),
+            index_files: 1,
+            index_symbols: 1,
+            stale_because: None,
+            secrets_warning: Some("original warning".to_string()),
+        };
+        with_project_evidence_scope(Some(evidence.clone()), async move {
+            record_secrets_warning(2, Some("other warning".to_string()));
+            assert_eq!(current_project_evidence().as_ref(), Some(&evidence));
+
+            let mut evidence = evidence;
+            record_secrets_warning(1, Some("current warning".to_string()));
+            evidence.secrets_warning = Some("current warning".to_string());
+            assert_eq!(current_project_evidence().as_ref(), Some(&evidence));
+
+            record_secrets_warning(1, None);
+            evidence.secrets_warning = None;
+            assert_eq!(current_project_evidence().as_ref(), Some(&evidence));
+        })
+        .await;
+    }
+
     #[test]
     fn project_evidence_selector_matching_preserves_nonblank_whitespace() {
         let root = std::path::Path::new("/work/repo");
@@ -353,6 +401,8 @@ mod tests {
             load_source: "memory".to_string(),
             index_files: 1,
             index_symbols: 1,
+            stale_because: None,
+            secrets_warning: None,
         };
 
         assert!(project_evidence_matches_selector(&evidence, Some("repo")));

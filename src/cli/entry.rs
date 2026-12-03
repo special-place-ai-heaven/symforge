@@ -66,14 +66,10 @@ pub fn run_main(args: Vec<OsString>) -> anyhow::Result<MainExit> {
         Some(cli::Commands::Setup(args)) => cli::setup::run(args),
         Some(cli::Commands::Admin(args)) => cli::admin::run(args),
         Some(cli::Commands::Hook {
-            surface,
             subcommand,
-        }) => {
-            if let Some(surface) = surface {
-                cli::hook::set_hook_surface(surface);
-            }
-            cli::hook::run_hook(subcommand.as_ref())
-        }
+            background,
+            ..
+        }) => cli::hook::run_hook(subcommand.as_ref(), background),
         Some(cli::Commands::Trust { subcommand }) => cli::trust::run_trust(&subcommand),
         Some(cli::Commands::Update { surface }) => cli::update::run_update(surface),
         Some(cli::Commands::Code(args)) => return cli::code::run_code_cli(args),
@@ -127,11 +123,14 @@ fn startup_index_log_view(
     }
 }
 
+pub(crate) const NO_SAFE_ROOT_REASON: &str =
+    "no safe project root found — starting with empty index";
+
 fn local_empty_reason(should_auto_index: bool) -> &'static str {
     if !should_auto_index {
         "SYMFORGE_AUTO_INDEX=false — starting with empty index"
     } else {
-        "no safe project root found — starting with empty index"
+        NO_SAFE_ROOT_REASON
     }
 }
 

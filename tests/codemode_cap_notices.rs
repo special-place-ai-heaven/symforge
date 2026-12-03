@@ -130,9 +130,13 @@ imports = file_context(path="src/many_imports.rs", sections=["imports"])
         .as_array()
         .unwrap()
         .iter()
-        .map(|n| json!([n["call"], n["omitted_rows"]]))
+        .map(|n| json!([n["call"], n["omitted_rows"], n["more_calls"]]))
         .collect();
-    assert_eq!(rows, vec![json!([1, 1]), json!([2, 1])], "{output}");
+    assert_eq!(
+        rows,
+        vec![json!([1, 1, null]), json!([2, 1, null])],
+        "{output}"
+    );
 }
 
 #[test]
@@ -207,7 +211,7 @@ walk = symbol_context(path="src/lib.rs", name="walk")
 }
 
 #[test]
-fn detect_impact_reports_capped_lists_refused_reads_and_clamped_depth() {
+fn detect_impact_reports_caps_and_keeps_secret_bearing_files() {
     let repo = committed(&[("src/lib.rs", "// base\n".to_owned())]);
     fs::write(
         repo.path().join("src/lib.rs"),
@@ -215,8 +219,11 @@ fn detect_impact_reports_capped_lists_refused_reads_and_clamped_depth() {
     )
     .unwrap();
     fs::write(
-        repo.path().join("src/refused.rs"),
-        format!("// -----BEGIN {} KEY-----\n", "PRIVATE"),
+        repo.path().join("src/masked.rs"),
+        format!(
+            "// -----BEGIN {kind} KEY-----\n// synthetic-canary-data\n// -----END {kind} KEY-----\n",
+            kind = "PRIVATE"
+        ),
     )
     .unwrap();
     let output = run(
@@ -224,18 +231,23 @@ fn detect_impact_reports_capped_lists_refused_reads_and_clamped_depth() {
         r#"
 capped = detect_impact()
 deep = detect_impact(depth=9)
-[len(capped["changed_symbols"]), len(deep["changed_symbols"])]
+[len(capped["changed_symbols"]), len(deep["changed_symbols"]),
+ "src/masked.rs" in capped["changed_files"], "src/masked.rs" in deep["changed_files"]]
 "#,
     );
-    assert_eq!(output["value"], json!([200, 200]), "{output}");
+    assert_eq!(output["value"], json!([200, 200, true, true]), "{output}");
     let notices = output["notices"].as_array().unwrap();
     assert_eq!(notices.len(), 2, "{output}");
     for notice in notices {
         assert_eq!(notice["omitted_rows"], 1, "{output}");
-        assert_eq!(notice["withheld_files"], 1, "{output}");
+        assert_eq!(notice["withheld_files"], 0, "{output}");
+        assert!(notice.get("omitted_rows_inexact").is_none(), "{output}");
     }
-    assert!(notices[0].get("omitted_rows_inexact").is_none(), "{output}");
-    assert_eq!(notices[1]["omitted_rows_inexact"], true, "{output}");
+    assert_eq!(
+        notes_of(&output),
+        vec![r#"call 2 detect_impact: "depth" = 9 is above its maximum of 5; 5 was used."#],
+        "{output}"
+    );
 }
 
 #[test]
@@ -330,4 +342,219 @@ plain = symbol_context(path="src/lib.rs", name="small")
         "{output}"
     );
     assert_eq!(output.get("notices"), None, "{output}");
+}
+
+fn notes_of(output: &Value) -> Vec<String> {
+    output["notes"]
+        .as_array()
+        .map(|notes| {
+            notes
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn cap_repo() -> TempDir {
+    repo_with(&[(
+        "src/lib.rs",
+        "pub fn needle_fn() { let needle = 1; }\n".to_owned(),
+    )])
+}
+
+#[test]
+fn search_text_row_cap_is_noted() {
+    let output = run(
+        &cap_repo(),
+        r#"len(search_text(query="needle", limit=800))"#,
+    );
+    assert_eq!(
+        notes_of(&output),
+        vec![r#"call 1 search_text: "limit" = 800 is above its maximum of 500; 500 was used."#],
+        "{output}"
+    );
+}
+
+#[test]
+fn search_text_count_cap_is_noted() {
+    let output = run(
+        &cap_repo(),
+        r#"len(search_text(query="needle", group_by="count", limit=5000))"#,
+    );
+    assert_eq!(
+        notes_of(&output),
+        vec![r#"call 1 search_text: "limit" = 5000 is above its maximum of 1000; 1000 was used."#],
+        "{output}"
+    );
+}
+
+#[test]
+fn secret_findings_limit_cap_is_noted() {
+    let output = run(&cap_repo(), r#"secret_findings(limit=5000)["total"]"#);
+    assert_eq!(output["value"], 0, "{output}");
+    assert_eq!(
+        notes_of(&output),
+        vec![
+            r#"call 1 secret_findings: "limit" = 5000 is above its maximum of 1000; 1000 was used."#
+        ],
+        "{output}"
+    );
+}
+
+#[test]
+fn search_files_limit_reaches_the_backend_maximum_before_its_cap_note() {
+    let output = run(&cap_repo(), r#"len(search_files(query="lib", limit=80))"#);
+    assert_eq!(notes_of(&output), Vec::<String>::new(), "{output}");
+    let output = run(&cap_repo(), r#"len(search_files(query="lib", limit=500))"#);
+    assert_eq!(
+        notes_of(&output),
+        vec![r#"call 1 search_files: "limit" = 500 is above its maximum of 100; 100 was used."#],
+        "{output}"
+    );
+}
+
+#[test]
+fn search_files_serves_the_rows_its_limit_and_cap_note_name() {
+    let files: Vec<(String, String)> = (0..150)
+        .map(|index| (format!("src/m{index:03}.rs"), "pub fn f() {}\n".to_owned()))
+        .collect();
+    let files: Vec<(&str, String)> = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.clone()))
+        .collect();
+    let repo = repo_with(&files);
+    let output = run(&repo, r#"len(search_files(query="rs", limit=80))"#);
+    assert_eq!(output["value"], 80, "{output}");
+    assert_eq!(notes_of(&output), Vec::<String>::new(), "{output}");
+    let output = run(&repo, r#"len(search_files(query="rs", limit=150))"#);
+    assert_eq!(output["value"], 100, "{output}");
+    assert_eq!(
+        notes_of(&output),
+        vec![r#"call 1 search_files: "limit" = 150 is above its maximum of 100; 100 was used."#],
+        "{output}"
+    );
+}
+
+#[test]
+fn repeated_cut_calls_fold_into_one_notice_that_keeps_one_calls_omitted_rows() {
+    let repo = repo_with(&[
+        ("src/runner_a.rs", "pub fn a() {}\n".to_owned()),
+        ("src/runner_b.rs", "pub fn b() {}\n".to_owned()),
+        ("src/runner_c.rs", "pub fn c() {}\n".to_owned()),
+    ]);
+    let output = run(
+        &repo,
+        r#"
+out = []
+for i in range(70):
+    out.append(len(search_files(query="runner", limit=1)))
+{"collected": len(out)}
+"#,
+    );
+    assert_eq!(output["value"]["collected"], 70, "{output}");
+    let rows: Vec<Value> = output["notices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| {
+            json!([
+                n["call"],
+                n["op"],
+                n["omitted_rows"],
+                n["omitted_rows_each"],
+                n["more_calls"]
+            ])
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![json!([1, "search_files", 2, true, 63])],
+        "{output}"
+    );
+}
+
+#[test]
+fn cut_calls_with_different_arguments_fold_into_one_notice() {
+    let repo = repo_with(&[
+        ("src/runner_a.rs", "pub fn a() {}\n".to_owned()),
+        ("src/runner_b.rs", "pub fn b() {}\n".to_owned()),
+        ("src/runner_c.rs", "pub fn c() {}\n".to_owned()),
+    ]);
+    let notice_rows = |output: &Value| -> Vec<Value> {
+        output["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| {
+                json!([
+                    n["call"],
+                    n["op"],
+                    n["omitted_rows"],
+                    n["omitted_rows_each"],
+                    n["more_calls"]
+                ])
+            })
+            .collect()
+    };
+    let output = run(
+        &repo,
+        r#"
+queries = ["runner", "unner", "runne", "runn", "unne", "nner", "src/runner", "runner_", "src/run", "src/r"]
+[len(search_files(query=q, limit=1)) for q in queries]
+"#,
+    );
+    assert_eq!(
+        output["value"],
+        json!([1, 1, 1, 1, 1, 1, 1, 1, 1, 1]),
+        "{output}"
+    );
+    assert_eq!(
+        notice_rows(&output),
+        vec![json!([1, "search_files", 2, true, 9])],
+        "{output}"
+    );
+    let mixed = repo_with(&[
+        ("src/runner_a.rs", "pub fn a() {}\n".to_owned()),
+        ("src/runner_b.rs", "pub fn b() {}\n".to_owned()),
+        ("src/runner_c.rs", "pub fn c() {}\n".to_owned()),
+        ("src/walker_a.rs", "pub fn d() {}\n".to_owned()),
+        ("src/walker_b.rs", "pub fn e() {}\n".to_owned()),
+    ]);
+    let output = run(
+        &mixed,
+        r#"[len(search_files(query=q, limit=1)) for q in ["runner", "walker", "runner"]]"#,
+    );
+    assert_eq!(
+        notice_rows(&output),
+        vec![json!([1, "search_files", 5, null, 2])],
+        "{output}"
+    );
+    let output = run(
+        &repo,
+        r#"[len(search_files(query="runner", limit=1)), len(search_files(query="runner", limit=2))]"#,
+    );
+    assert_eq!(
+        notice_rows(&output),
+        vec![
+            json!([1, "search_files", 2, null, null]),
+            json!([2, "search_files", 1, null, null])
+        ],
+        "{output}"
+    );
+}
+
+#[test]
+fn table_capped_limit_reaches_the_cli_outcome_notes() {
+    let output = run(
+        &cap_repo(),
+        r#"len(search_symbols(query="needle", limit=500))"#,
+    );
+    assert_eq!(output["value"], 1, "{output}");
+    assert_eq!(
+        notes_of(&output),
+        vec![r#"call 1 search_symbols: "limit" = 500 is above its maximum of 100; 100 was used."#],
+        "{output}"
+    );
 }

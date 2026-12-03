@@ -25,12 +25,8 @@ use symforge::protocol::tools::*;
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-/// Find a tool definition by name from the slimmed full-surface list that
-/// `tools/list` actually advertises (SF-TE-05), not the raw registration.
 fn tool_schema(name: &str) -> Map<String, Value> {
-    let tools = symforge::protocol::surface_probe::list_tools_for_profile(
-        symforge::protocol::surface_probe::SurfaceProfile::Full,
-    );
+    let tools = SymForgeServer::tool_definitions();
     let tool = tools
         .iter()
         .find(|t| t.name.as_ref() == name)
@@ -232,7 +228,7 @@ fn search_knowledge_schema_is_exact_read_only_and_multi_source_scope() {
     let tool = tools
         .iter()
         .find(|tool| tool.name.as_ref() == "search_knowledge")
-        .expect("search_knowledge must be advertised on the full router");
+        .expect("search_knowledge must be registered");
     let schema = tool.input_schema.as_ref();
 
     let mut properties = schema_property_names(schema);

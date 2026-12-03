@@ -101,9 +101,14 @@ pub enum Commands {
     Admin(admin::AdminCliArgs),
     /// Hook subcommands called by Claude Code (PostToolUse / SessionStart / UserPromptSubmit)
     Hook {
-        /// Surface the hook nudges name tools for (absent = `code`).
+        /// Accepted so hook commands written by older versions still parse; has no effect.
         #[arg(long, value_enum, global = true)]
         surface: Option<InitSurface>,
+
+        /// Set by init on the after-tool entry it writes with `async: true`; allows the longer
+        /// network budgets, which only a hook that cannot delay the tool call may spend.
+        #[arg(long, global = true)]
+        background: bool,
 
         #[command(subcommand)]
         subcommand: Option<HookSubcommand>,
@@ -220,7 +225,7 @@ pub enum HookSubcommand {
     /// UserPromptSubmit hook — injects targeted context from file/symbol hints in the prompt
     #[command(name = "prompt-submit")]
     PromptSubmit,
-    /// PreToolUse hook — suggests SymForge alternatives before built-in tools execute
+    /// Retired PreToolUse hook: returns at once with no output; kept so installed entries do not error
     #[command(name = "pre-tool")]
     PreTool,
 }
@@ -403,6 +408,22 @@ mod tests {
                 ..
             }) => {}
             _ => panic!("expected prompt-submit hook command"),
+        }
+    }
+
+    #[test]
+    fn test_hook_background_flag_parses_with_and_without_a_subcommand() {
+        for (args, expected) in [
+            (&["symforge", "hook"][..], false),
+            (&["symforge", "hook", "--background"][..], true),
+            (&["symforge", "hook", "edit", "--background"][..], true),
+        ] {
+            match Cli::parse_from(args).command {
+                Some(Commands::Hook { background, .. }) => {
+                    assert_eq!(background, expected, "{args:?}")
+                }
+                _ => panic!("expected hook command for {args:?}"),
+            }
         }
     }
 

@@ -8,10 +8,6 @@ use tempfile::TempDir;
 
 fn fixture() -> TempDir {
     let repo = tempfile::tempdir().unwrap();
-    // Header only: deliberately no key or other credential bytes.
-    let envelope = format!("-----BEGIN {} KEY-----\n", "PRIVATE");
-    let rust_marker = format!("// {envelope}");
-    let python_marker = format!("# {envelope}");
     let files = [
         ("src/target.rs", "pub fn witness_target() {}\n"),
         (
@@ -22,16 +18,25 @@ fn fixture() -> TempDir {
             "src/b.rs",
             "use crate::target;\npub fn witness_b() {\n    target::witness_target(); // witness_marker b1\n}\n",
         ),
-        ("src/withheld_fixture.rs", rust_marker.as_str()),
-        ("other/withheld_outside.rs", rust_marker.as_str()),
-        ("src/withheld_language.py", python_marker.as_str()),
-        ("src/vendor/withheld_vendor.rs", rust_marker.as_str()),
-        ("src/tests/withheld_test.rs", rust_marker.as_str()),
     ];
     for (path, source) in files {
         let path = repo.path().join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, source).unwrap();
+    }
+    for path in [
+        "src/withheld_fixture.rs",
+        "other/withheld_outside.rs",
+        "src/withheld_language.py",
+        "src/vendor/withheld_vendor.rs",
+        "src/tests/withheld_test.rs",
+    ] {
+        let path = repo.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::File::create(path)
+            .unwrap()
+            .set_len(4 * 1024 * 1024 + 1)
+            .unwrap();
     }
     repo
 }
@@ -53,9 +58,50 @@ fn run(repo: &TempDir, script: &str) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-fn notice(call: usize, op: &str, omitted_rows: usize, withheld_files: usize) -> Value {
-    json!({"call": call, "op": op, "omitted_rows": omitted_rows,
-           "withheld_files": withheld_files, "unparsed_files": 0})
+const RUST_SCOPE: &[&str] = &["src/withheld_fixture.rs"];
+const RUST_SCOPE_WITH_TESTS: &[&str] = &["src/tests/withheld_test.rs", "src/withheld_fixture.rs"];
+const SYMBOL_SCOPE: &[&str] = &["src/withheld_fixture.rs", "src/withheld_language.py"];
+const RUST_CORPUS: &[&str] = &[
+    "other/withheld_outside.rs",
+    "src/tests/withheld_test.rs",
+    "src/vendor/withheld_vendor.rs",
+    "src/withheld_fixture.rs",
+];
+const CODE_CORPUS: &[&str] = &[
+    "other/withheld_outside.rs",
+    "src/tests/withheld_test.rs",
+    "src/vendor/withheld_vendor.rs",
+    "src/withheld_fixture.rs",
+    "src/withheld_language.py",
+];
+
+fn notice(call: usize, op: &str, omitted_rows: usize, withheld: &[&str]) -> Value {
+    let mut notice = json!({"call": call, "op": op, "omitted_rows": omitted_rows,
+           "withheld_files": withheld.len(), "unparsed_files": 0});
+    if !withheld.is_empty() {
+        notice["withheld_listed"] = withheld
+            .iter()
+            .map(|path| json!({"path": path, "reason": "oversized", "rule_ids": []}))
+            .collect();
+    }
+    notice
+}
+
+fn listed_once(notices: Vec<Value>) -> Value {
+    let mut listed = std::collections::HashSet::new();
+    let notices: Vec<Value> = notices
+        .into_iter()
+        .map(|mut notice| {
+            if let Some(entries) = notice["withheld_listed"].as_array_mut() {
+                entries.retain(|entry| listed.insert(entry["path"].clone()));
+                if entries.is_empty() {
+                    notice.as_object_mut().unwrap().remove("withheld_listed");
+                }
+            }
+            notice
+        })
+        .collect();
+    Value::Array(notices)
 }
 
 #[test]
@@ -74,37 +120,42 @@ deps = find_dependents(path="src/target.rs", name="witness_target", limit=1, max
     assert_eq!(output["value"]["symbol_names"].as_array().unwrap().len(), 1);
     assert_eq!(
         output["notices"],
-        json!([
-            notice(1, "search_symbols", 2, 2),
-            notice(2, "find_references", 2, 5),
-            notice(3, "find_dependents", 2, 4),
+        listed_once(vec![
+            notice(1, "search_symbols", 2, SYMBOL_SCOPE),
+            notice(2, "find_references", 2, CODE_CORPUS),
+            notice(3, "find_dependents", 2, RUST_CORPUS),
         ])
     );
 }
 
 #[test]
-fn empty_and_count_searches_report_scoped_catalog_withholding_without_paths() {
+fn empty_and_count_searches_report_scoped_catalog_withholding_without_rows() {
     let repo = fixture();
     let output = run(
         &repo,
         r#"
 miss = search_text(query="no_fixture_match", path_prefix="src", language="rust")
 counts = search_text(query="witness_marker", group_by="count", path_prefix="src", language="rust", limit=1, max_per_file=1)
-{"empty": miss, "counts": counts}
+filtered_miss = search_text(query="no_fixture_match", path_prefix="src", language="rust", include_tests=False)
+filtered_counts = search_text(query="witness_marker", group_by="count", path_prefix="src", language="rust", limit=1, max_per_file=1, include_tests=False)
+{"empty": miss, "counts": counts, "filtered": [filtered_miss, filtered_counts]}
 "#,
     );
+    let counts = json!([{"path": "src/a.rs", "count": 2}]);
     assert_eq!(
         output["value"],
-        json!({"empty": [], "counts": [{"path": "src/a.rs", "count": 2}]})
+        json!({"empty": [], "counts": counts, "filtered": [[], counts]})
     );
     assert_eq!(
         output["notices"],
-        json!([
-            notice(1, "search_text", 0, 1),
-            notice(2, "search_text", 1, 1),
+        listed_once(vec![
+            notice(1, "search_text", 0, RUST_SCOPE_WITH_TESTS),
+            notice(2, "search_text", 1, RUST_SCOPE_WITH_TESTS),
+            notice(3, "search_text", 0, RUST_SCOPE),
+            notice(4, "search_text", 1, RUST_SCOPE),
         ])
     );
-    assert!(!output.to_string().contains("withheld_fixture.rs"));
+    assert!(!output["value"].to_string().contains("withheld_fixture.rs"));
 }
 
 #[test]
@@ -121,10 +172,46 @@ structural = search_text(query="target::witness_target()", structural=True, path
     assert_eq!(output["value"], json!([1, 1]));
     assert_eq!(
         output["notices"],
-        json!([
-            notice(1, "search_text", 2, 1),
-            notice(2, "search_text", 2, 1),
+        listed_once(vec![
+            notice(1, "search_text", 2, RUST_SCOPE_WITH_TESTS),
+            notice(2, "search_text", 2, RUST_SCOPE),
         ])
+    );
+}
+
+#[test]
+fn search_text_rows_follow_the_script_caps_not_a_hidden_per_file_or_file_cap() {
+    let repo = tempfile::tempdir().unwrap();
+    fs::create_dir_all(repo.path().join("src")).unwrap();
+    let dense: String = (0..19)
+        .map(|i| format!("pub fn d{i}() {{ let dense_probe = {i}; }}\n"))
+        .collect();
+    fs::write(repo.path().join("src/dense.rs"), dense).unwrap();
+    for file in 0..12 {
+        let wide: String = (0..50)
+            .map(|i| format!("pub fn w{i}() {{ let wide_probe = {i}; }}\n"))
+            .collect();
+        fs::write(repo.path().join(format!("src/wide_{file:02}.rs")), wide).unwrap();
+    }
+    let output = run(
+        &repo,
+        r#"
+dense = search_text(query="dense_probe", path_prefix="src", max_per_file=80)
+wide = search_text(query="wide_probe", path_prefix="src", limit=500, max_per_file=50)
+paths = []
+for row in wide:
+    if row["path"] not in paths:
+        paths.append(row["path"])
+{"dense": len(dense), "wide": len(wide), "wide_files": len(paths)}
+"#,
+    );
+    assert_eq!(
+        output["value"],
+        json!({"dense": 19, "wide": 500, "wide_files": 10})
+    );
+    assert_eq!(
+        output["notices"],
+        json!([notice(2, "search_text", 100, &[])])
     );
 }
 
@@ -151,13 +238,16 @@ counts = search_text(query="target::witness_target()", structural=True, group_by
         output["value"],
         json!([1, [{"path": "src/a.rs", "count": 2}]])
     );
-    let mut line_notice = notice(1, "search_text", 2, 1);
-    let mut count_notice = notice(2, "search_text", 1, 1);
+    let mut line_notice = notice(1, "search_text", 2, RUST_SCOPE);
+    let mut count_notice = notice(2, "search_text", 1, RUST_SCOPE);
     for item in [&mut line_notice, &mut count_notice] {
         item["unparsed_files"] = json!(1);
         item["omitted_rows_inexact"] = json!(true);
     }
-    assert_eq!(output["notices"], json!([line_notice, count_notice]));
+    assert_eq!(
+        output["notices"],
+        listed_once(vec![line_notice, count_notice])
+    );
     assert!(!output.to_string().contains("dense.rs"));
 }
 
@@ -193,15 +283,11 @@ empty_counts = search_text(query="absent_target()", structural=True, language="r
             "empty_counts": [],
         })
     );
-    let notices: Vec<Value> = (1..=4)
-        .map(|call| {
-            let mut item = notice(call, "search_text", 0, 0);
-            item["unparsed_files"] = json!(1);
-            item["omitted_rows_inexact"] = json!(true);
-            item
-        })
-        .collect();
-    assert_eq!(output["notices"], json!(notices));
+    let mut item = notice(1, "search_text", 0, &[]);
+    item["unparsed_files"] = json!(1);
+    item["omitted_rows_inexact"] = json!(true);
+    item["more_calls"] = json!(3);
+    assert_eq!(output["notices"], json!([item]));
     assert!(!output.to_string().contains("unfinished"));
 }
 
@@ -220,9 +306,24 @@ fn get_symbol_token_cut_is_reported_after_projection() {
         r#"[b["source"] for b in get_symbol(path="src/a.rs", name="witness_a", max_tokens=5)]"#,
     );
     assert_eq!(output["value"].as_array().unwrap().len(), 1);
-    let mut expected = notice(1, "get_symbol", 0, 0);
+    let mut expected = notice(1, "get_symbol", 0, &[]);
     expected["truncated_rows"] = json!(1);
     assert_eq!(output["notices"], json!([expected]));
+}
+
+#[test]
+fn folded_token_cuts_mark_truncated_rows_as_each_calls_count() {
+    let repo = fixture();
+    let output = run(
+        &repo,
+        r#"[len(get_symbol(path=p, name=n, max_tokens=5)) for p, n in [("src/a.rs", "witness_a"), ("src/b.rs", "witness_b")]]"#,
+    );
+    assert_eq!(output["value"], json!([1, 1]), "{output}");
+    let mut expected = notice(1, "get_symbol", 0, &[]);
+    expected["truncated_rows"] = json!(1);
+    expected["omitted_rows_each"] = json!(true);
+    expected["more_calls"] = json!(1);
+    assert_eq!(output["notices"], json!([expected]), "{output}");
 }
 
 #[test]
@@ -254,16 +355,22 @@ picks = search_files(query="pick", limit=1)
     assert_eq!(value["callers"], 100);
     assert_eq!(value["callees"], 20);
     assert_eq!(value["picks"], 1);
+    let callers_cut = value["total"].as_u64().unwrap() - 100;
     let contexts = notices_for(&output, "symbol_context");
-    assert_eq!(contexts.len(), 2, "{output}");
-    assert_eq!(
-        contexts[0]["omitted_rows"].as_u64().unwrap(),
-        value["total"].as_u64().unwrap() - 100
-    );
+    assert_eq!(contexts.len(), 1, "{output}");
+    assert_eq!(contexts[0]["more_calls"], 1, "{output}");
+    assert!(contexts[0].get("omitted_rows_each").is_none(), "{output}");
     assert!(
-        contexts[1]["omitted_rows"].as_u64().unwrap() >= 1,
+        contexts[0]["omitted_rows"].as_u64().unwrap() > callers_cut,
         "{output}"
     );
+    let alone = run(
+        &repo,
+        r#"len(symbol_context(path="src/target.rs", name="witness_target")["callers"])"#,
+    );
+    let contexts = notices_for(&alone, "symbol_context");
+    assert_eq!(contexts.len(), 1, "{alone}");
+    assert_eq!(contexts[0]["omitted_rows"].as_u64().unwrap(), callers_cut);
     let files = notices_for(&output, "search_files");
     assert_eq!(files.len(), 1, "{output}");
     assert_eq!(files[0]["omitted_rows"], 1);
@@ -277,20 +384,21 @@ fn find_dependents_never_answers_an_unindexed_target_with_a_bare_empty_list() {
     let output = run(
         &repo,
         r#"
-try:
-    find_dependents(path="src/no_such_file.rs")
-    missing = "returned"
-except Exception as error:
-    missing = str(error)
+missing = find_dependents(path="src/no_such_file.rs")
 big = find_dependents(path="src/big.json")
 {"missing": missing, "big": big}
 "#,
     );
+    assert_eq!(output["value"]["missing"], json!([]), "{output}");
+    let notes = output["notes"]
+        .as_array()
+        .expect("notes for the missing target");
+    assert_eq!(notes.len(), 1, "{output}");
     assert!(
-        output["value"]["missing"]
+        notes[0]
             .as_str()
             .unwrap()
-            .contains("not_found"),
+            .starts_with("call 1 find_dependents: not_found: "),
         "{output}"
     );
     assert_eq!(output["value"]["big"], json!([]));
@@ -307,13 +415,19 @@ fn scalar_and_bare_empty_list_both_keep_notices() {
         r#"search_text(query="no_fixture_match", path_prefix="src", language="rust")"#,
     );
     assert_eq!(empty["value"], json!([]));
-    assert_eq!(empty["notices"], json!([notice(1, "search_text", 0, 1)]));
+    assert_eq!(
+        empty["notices"],
+        json!([notice(1, "search_text", 0, RUST_SCOPE_WITH_TESTS)])
+    );
     let scalar = run(
         &repo,
         r#"len(search_text(query="witness_marker", path_prefix="src", language="rust", limit=1))"#,
     );
     assert_eq!(scalar["value"], 1);
-    assert_eq!(scalar["notices"], json!([notice(1, "search_text", 2, 1)]));
+    assert_eq!(
+        scalar["notices"],
+        json!([notice(1, "search_text", 2, RUST_SCOPE_WITH_TESTS)])
+    );
 }
 
 #[test]
@@ -331,13 +445,13 @@ deps = find_dependents(path="src/target.rs", name="no_fixture_match")
     assert_eq!(output["value"], json!([0, 0, 0]));
     assert_eq!(
         output["notices"],
-        json!([
-            notice(1, "find_references", 0, 5),
-            notice(2, "find_references", 0, 5),
-            notice(3, "find_dependents", 0, 4),
+        listed_once(vec![
+            notice(1, "find_references", 0, CODE_CORPUS),
+            notice(2, "find_references", 0, CODE_CORPUS),
+            notice(3, "find_dependents", 0, RUST_CORPUS),
         ])
     );
-    assert!(!output.to_string().contains("withheld_fixture.rs"));
+    assert!(!output["value"].to_string().contains("withheld_fixture.rs"));
 }
 
 #[test]
@@ -359,7 +473,10 @@ fn q_keeps_rows_and_reports_completeness_on_json_stdout() {
     assert!(output.status.success());
     let output: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(output["value"], json!([]));
-    assert_eq!(output["notices"], json!([notice(1, "search_text", 0, 1)]));
+    assert_eq!(
+        output["notices"],
+        json!([notice(1, "search_text", 0, RUST_SCOPE_WITH_TESTS)])
+    );
 }
 
 #[test]
@@ -433,5 +550,47 @@ refs = find_references(name="greet_once", limit=50, max_per_file=50)
         output["value"],
         json!([4, 3]),
         "the two calls on src/pkg/app.py:5 are distinct references even though they share a line: {output}"
+    );
+}
+
+#[test]
+fn star_dot_rs_equals_double_star_dot_rs() {
+    let repo = tempfile::tempdir().unwrap();
+    for path in [
+        "lib.rs",
+        "src/a.rs",
+        "src/lib.rs",
+        "src/x/y.rs",
+        "web/app.ts",
+    ] {
+        let path = repo.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "pub fn g() { let glob_probe = 1; }\n").unwrap();
+    }
+    let output = run(
+        &repo,
+        r#"
+def paths(rows):
+    return sorted([row["path"] for row in rows])
+{"star": paths(search_text(query="glob_probe", glob="*.rs")),
+ "double": paths(search_text(query="glob_probe", glob="**/*.rs")),
+ "rooted": paths(search_text(query="glob_probe", glob="/lib.rs")),
+ "rooted_exclude": paths(search_text(query="glob_probe", glob="*.rs", exclude_glob="/lib.rs")),
+ "dir": paths(search_text(query="glob_probe", glob="src/"))}
+"#,
+    );
+    let expected = json!(["lib.rs", "src/a.rs", "src/lib.rs", "src/x/y.rs"]);
+    assert_eq!(output["value"]["double"], expected, "{output}");
+    assert_eq!(output["value"]["star"], expected, "{output}");
+    assert_eq!(output["value"]["rooted"], json!(["lib.rs"]), "{output}");
+    assert_eq!(
+        output["value"]["rooted_exclude"],
+        json!(["src/a.rs", "src/lib.rs", "src/x/y.rs"]),
+        "{output}"
+    );
+    assert_eq!(
+        output["value"]["dir"],
+        json!(["src/a.rs", "src/lib.rs", "src/x/y.rs"]),
+        "{output}"
     );
 }

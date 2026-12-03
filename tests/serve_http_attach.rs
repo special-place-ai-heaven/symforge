@@ -199,6 +199,66 @@ async fn tools_list_over_http_advertises_active_surface() {
     server.shutdown().await;
 }
 
+#[tokio::test]
+async fn code_mode_over_http_limits_stubs_and_preserves_read_only_grants() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("code");
+    let _allow_list = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let server = start_server(test_runtime()).await;
+    let search = mcp_call(
+        &server.mcp_url(),
+        jsonrpc(
+            1,
+            "tools/call",
+            serde_json::json!({
+                "name": "code_search",
+                "arguments": {"query": "index", "limit": 1}
+            }),
+        ),
+    )
+    .await;
+    let stubs = result_text(&search["result"]);
+    assert_eq!(
+        stubs
+            .lines()
+            .filter(|line| line.starts_with("def "))
+            .count(),
+        1,
+        "{stubs}"
+    );
+    let response = mcp_call(
+        &server.mcp_url(),
+        jsonrpc(
+            2,
+            "tools/call",
+            serde_json::json!({
+                "name": "code_execute",
+                "arguments": {"code": r#"
+write = index_folder(path="unused")
+health_report = health()
+{"health_read": health_report, "write_refusal": write["error"]}
+"#}
+            }),
+        ),
+    )
+    .await;
+    let outcome: serde_json::Value =
+        serde_json::from_str(&result_text(&response["result"])).unwrap();
+    assert!(
+        outcome["value"]["health_read"]
+            .as_str()
+            .is_some_and(|report| !report.is_empty()),
+        "{outcome}"
+    );
+    assert_eq!(
+        outcome["value"]["write_refusal"], "operator_policy",
+        "{outcome}"
+    );
+    assert_eq!(outcome["calls"], 2, "{outcome}");
+    server.shutdown().await;
+}
+
 /// SF-TE-05 end to end over HTTP: with `SYMFORGE_SURFACE=core` the core
 /// profile lists only the core tools, yet a tool it does not list is still
 /// dispatched (no compact-style refusal).
@@ -322,7 +382,7 @@ async fn tool_allow_list_over_http_lists_and_refuses() {
         .as_str()
         .unwrap_or_default();
     assert!(
-        text.contains("tools_allowed: 2 of 40: get_symbol, status"),
+        text.contains("tools_allowed: 2 of 43: get_symbol, status"),
         "{status}"
     );
 

@@ -72,6 +72,40 @@ fn code_execute_meta(res: &rmcp::model::CallToolResult) -> &Value {
         .expect("code_execute counters in _meta")
 }
 
+#[tokio::test]
+async fn ledger_mcp_7_first_code_search_explains_all_three_workflows() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("code");
+    let (_dir, server) = build_server_fixture();
+    for args in [json!({}), json!({"query": "search_symbols"})] {
+        let result = server
+            .dispatch_tool_result_for_tests("code_search", args)
+            .await
+            .unwrap();
+        let text = first_text_block(&result);
+        let summary = text
+            .split_once("\n\n")
+            .expect("workflow introduction before stubs")
+            .0;
+        assert!(summary.chars().count() < 600);
+        assert!(summary.lines().all(|line| line.starts_with("# ")));
+        for expected in [
+            "code-mode",
+            "safe-refactor",
+            "triage-debug",
+            "code_execute",
+            "symforge_edit",
+            "diff_symbols",
+        ] {
+            assert!(
+                summary.contains(expected),
+                "code_search workflow missing {expected}"
+            );
+        }
+        assert!(text.contains("def search_symbols("));
+    }
+}
+
 async fn code_execute_text(server: &SymForgeServer, code: &str) -> String {
     let res = server
         .dispatch_tool_result_for_tests("code_execute", json!({"code": code}))
@@ -136,11 +170,10 @@ async fn code_execute_lean_text_explains_withheld_files_when_it_reports_them() {
         "pub fn add_pair(a: i32, b: i32) -> i32 { a + b }\n",
     )
     .expect("write math");
-    std::fs::write(
-        root.join("src/held.rs"),
-        format!("// -----BEGIN {} KEY-----\n", "PRIVATE"),
-    )
-    .expect("write held");
+    std::fs::File::create(root.join("src/held.rs"))
+        .expect("create held")
+        .set_len(4 * 1024 * 1024 + 1)
+        .expect("size held past the indexing limit");
     let canonical = root.canonicalize().expect("canon");
     let server = SymForgeServer::new(
         LiveIndex::load(&canonical).expect("load index"),
@@ -156,11 +189,355 @@ async fn code_execute_lean_text_explains_withheld_files_when_it_reports_them() {
     let notices: Value = serde_json::from_str(notices).expect("notices json");
     assert_eq!(notices["notices"][0]["withheld_files"], 1, "{text}");
     assert!(
-        notices["withheld_files_meaning"].as_str().is_some_and(
-            |m| m.contains("not searched") && m.contains("not a count of files with more hits")
-        ),
+        notices["withheld_files_meaning"]
+            .as_str()
+            .is_some_and(|m| m.contains("had no searchable text")
+                && m.contains("may or may not contain matches")),
         "{text}"
     );
+}
+
+fn withheld_listing_server() -> (TempDir, SymForgeServer) {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+    std::fs::create_dir_all(root.join("lib")).expect("mkdir lib");
+    std::fs::write(
+        root.join("src/math.rs"),
+        "pub fn add_pair(a: i32, b: i32) -> i32 { a + b }\npub fn twice(a: i32) -> i32 { add_pair(a, a) }\n",
+    )
+    .expect("write math");
+    let paths = std::iter::once("lib/held.rs".to_owned())
+        .chain((0..11).map(|i| format!("src/held_{i:02}.rs")));
+    for path in paths {
+        std::fs::File::create(root.join(path))
+            .expect("create held")
+            .set_len(4 * 1024 * 1024 + 1)
+            .expect("size held past the indexing limit");
+    }
+    let canonical = root.canonicalize().expect("canon");
+    let server = SymForgeServer::new(
+        LiveIndex::load(&canonical).expect("load index"),
+        "code-surface-withheld-listing-test".to_string(),
+        Arc::new(Mutex::new(WatcherInfo::default())),
+        Some(canonical),
+        None,
+    );
+    (dir, server)
+}
+
+const WITHHELD_LISTING_SCRIPT: &str = "a = search_text(query=\"add_pair\", path_prefix=\"lib\")\nb = find_references(name=\"add_pair\")\nlen(a) + len(b)";
+
+async fn withheld_listing_tail(server: &SymForgeServer) -> (Value, Value) {
+    withheld_script_tail(server, WITHHELD_LISTING_SCRIPT).await
+}
+
+async fn withheld_script_tail(server: &SymForgeServer, script: &str) -> (Value, Value) {
+    let res = server
+        .dispatch_tool_result_for_tests("code_execute", json!({"code": script}))
+        .await
+        .expect("code_execute");
+    let text = first_text_block(&res).to_owned();
+    assert_ne!(res.is_error, Some(true), "{text}");
+    let (_, tail) = text
+        .split_once("\n\nHost-call completeness: ")
+        .unwrap_or_else(|| panic!("missing completeness suffix: {text}"));
+    let tail: Value = serde_json::from_str(tail).expect("notices json");
+    (tail, code_execute_meta(&res).clone())
+}
+
+#[tokio::test]
+async fn code_execute_notices_list_in_scope_withheld_files_and_mirror_them_in_meta() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let (_dir, server) = withheld_listing_server();
+    let (tail, meta) = {
+        let _surface = stel_surface_env::set_symforge_surface("code");
+        withheld_listing_tail(&server).await
+    };
+    let notices = &tail["notices"];
+    let search = &notices[0];
+    assert_eq!(search["op"], "search_text", "{tail}");
+    assert_eq!(search["withheld_files"], 1, "{tail}");
+    assert_eq!(
+        search["withheld_listed"],
+        json!([{
+            "path": "lib/held.rs",
+            "reason": "oversized",
+            "rule_ids": [],
+        }]),
+        "{tail}"
+    );
+    let refs = &notices[1];
+    assert_eq!(refs["op"], "find_references", "{tail}");
+    assert_eq!(refs["withheld_files"], 12, "{tail}");
+    let listed: Vec<&str> = refs["withheld_listed"]
+        .as_array()
+        .unwrap_or_else(|| panic!("find_references lists withheld files: {tail}"))
+        .iter()
+        .map(|entry| entry["path"].as_str().expect("listed path"))
+        .collect();
+    assert_eq!(
+        listed,
+        expected_second_listing(),
+        "lib/held.rs was listed by the first notice: {tail}"
+    );
+    for entry in refs["withheld_listed"].as_array().expect("listed metadata") {
+        assert_eq!(entry["reason"], "oversized", "{tail}");
+        assert_eq!(entry["rule_ids"], json!([]), "{tail}");
+    }
+    let all_listed: BTreeSet<&str> = std::iter::once("lib/held.rs")
+        .chain(listed.iter().copied())
+        .collect();
+    assert_eq!(all_listed.len(), 10, "execution-wide path cap: {tail}");
+    assert_eq!(
+        listed.len(),
+        9,
+        "remaining paths after the first notice: {tail}"
+    );
+    assert_eq!(meta["notices"], tail["notices"], "{meta}");
+    let meaning = tail["withheld_files_meaning"]
+        .as_str()
+        .unwrap_or_else(|| panic!("meaning present: {tail}"));
+    for phrase in ["had no searchable text", "may or may not contain matches"] {
+        assert!(
+            meaning.contains(phrase),
+            "meaning lacks {phrase:?}: {meaning}"
+        );
+    }
+    assert!(
+        !meaning.contains("secret_remediate"),
+        "the code surface cannot call secret_remediate: {meaning}"
+    );
+
+    let (tail, _) = {
+        let _surface = stel_surface_env::set_symforge_surface("full");
+        withheld_listing_tail(&server).await
+    };
+    assert_eq!(tail["withheld_files_meaning"], meaning);
+
+    let (tail, _) = {
+        let _surface = stel_surface_env::set_symforge_surface("full");
+        symforge::protocol::surface_probe::with_connection_surface(
+            Some(SurfaceProfile::Code),
+            withheld_listing_tail(&server),
+        )
+        .await
+    };
+    assert_eq!(tail["withheld_files_meaning"], meaning);
+}
+
+fn expected_second_listing() -> Vec<String> {
+    (0..9).map(|i| format!("src/held_{i:02}.rs")).collect()
+}
+
+#[tokio::test]
+async fn daemon_proxied_code_execute_fills_the_listing_with_files_not_yet_named() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let (dir, _local) = withheld_listing_server();
+    let daemon_home = TempDir::new().expect("daemon home");
+    let control_state = ControlStateDir::new(daemon_home.path().to_path_buf());
+    let loopback = std::net::Ipv4Addr::LOCALHOST.to_string();
+    let daemon = spawn_daemon_at(&loopback, &control_state)
+        .await
+        .expect("spawn isolated daemon");
+    let session = connect_existing_session_at(
+        dir.path(),
+        "mcp-code-withheld-listing-test",
+        Some(std::process::id()),
+        &control_state,
+    )
+    .await
+    .expect("connect daemon session")
+    .expect("daemon session available");
+    let server = SymForgeServer::new_daemon_proxy(session.clone());
+    let res = symforge::protocol::result_status::with_project_evidence_scope(
+        None,
+        server.dispatch_tool_result_for_tests(
+            "code_execute",
+            json!({"code": WITHHELD_LISTING_SCRIPT}),
+        ),
+    )
+    .await
+    .expect("code_execute over daemon");
+    let text = first_text_block(&res).to_owned();
+    let status_res = server
+        .dispatch_tool_result_for_tests("status", json!({}))
+        .await
+        .expect("status after code_execute");
+    let status_text = first_text_block(&status_res).to_owned();
+    let _ = session.close().await;
+    let _ = daemon.shutdown_tx.send(());
+    assert_ne!(res.is_error, Some(true), "{text}");
+    assert!(
+        !status_text.contains("daemon_degraded_local_fallback"),
+        "the daemon must answer, not the local fallback: {status_text}"
+    );
+    let evidence = res
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.0.get("symforge/project_evidence"))
+        .unwrap_or_else(|| panic!("daemon project evidence attached: {text}"));
+    assert!(
+        evidence
+            .get("project_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id.starts_with("project-v1-")),
+        "expected a daemon project_id receipt: {evidence}"
+    );
+    let (_, tail) = text
+        .split_once("\n\nHost-call completeness: ")
+        .unwrap_or_else(|| panic!("missing completeness suffix: {text}"));
+    let tail: Value = serde_json::from_str(tail).expect("notices json");
+    let refs = &tail["notices"][1];
+    assert_eq!(refs["withheld_files"], 12, "{tail}");
+    let listed: Vec<&str> = refs["withheld_listed"]
+        .as_array()
+        .unwrap_or_else(|| panic!("find_references lists withheld files: {tail}"))
+        .iter()
+        .map(|entry| entry["path"].as_str().expect("listed path"))
+        .collect();
+    assert_eq!(listed, expected_second_listing(), "{tail}");
+}
+
+#[tokio::test]
+async fn code_execute_lists_each_withheld_file_once_per_execution() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let (_dir, server) = withheld_listing_server();
+    let (tail, meta) = {
+        let _surface = stel_surface_env::set_symforge_surface("code");
+        withheld_script_tail(
+            &server,
+            "a = search_text(query=\"add_pair\", path_prefix=\"lib\")
+b = search_text(query=\"add_pair\", path_prefix=\"lib\")
+len(a) + len(b)",
+        )
+        .await
+    };
+    let notices = &tail["notices"];
+    assert_eq!(notices[0]["withheld_files"], 1, "{tail}");
+    assert_eq!(
+        notices[0]["withheld_listed"][0]["path"], "lib/held.rs",
+        "{tail}"
+    );
+    assert_eq!(notices[0]["more_calls"], 1, "{tail}");
+    assert_eq!(
+        notices.as_array().map(Vec::len),
+        Some(1),
+        "the repeated call folds into the notice that listed lib/held.rs: {tail}"
+    );
+    assert_eq!(meta["notices"], tail["notices"], "{meta}");
+}
+
+#[tokio::test]
+async fn code_execute_caps_disjoint_and_repeated_withheld_paths_across_calls() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let (_dir, server) = withheld_listing_server();
+    let (tail, _) = {
+        let _surface = stel_surface_env::set_symforge_surface("code");
+        withheld_script_tail(
+            &server,
+            "a = search_text(query=\"add_pair\", path_prefix=\"lib\")\nb = find_references(name=\"add_pair\")\nc = find_references(name=\"add_pair\")\nlen(a) + len(b) + len(c)",
+        )
+        .await
+    };
+    let notices = tail["notices"].as_array().expect("notices");
+    assert_eq!(notices.len(), 2, "both scopes are reported: {tail}");
+    assert_eq!(notices[0]["withheld_files"], 1, "{tail}");
+    assert_eq!(notices[1]["more_calls"], 1, "{tail}");
+    let listed: Vec<&str> = notices
+        .iter()
+        .flat_map(|notice| notice["withheld_listed"].as_array().into_iter().flatten())
+        .map(|entry| entry["path"].as_str().expect("listed path"))
+        .collect();
+    assert!(
+        notices
+            .iter()
+            .skip(1)
+            .all(|notice| notice["withheld_files"] == 12),
+        "each find_references notice retains its scope count: {tail}"
+    );
+    let all: BTreeSet<&str> = listed.iter().copied().collect();
+    assert_eq!(listed.len(), 10, "execution-wide listed path cap: {tail}");
+    assert_eq!(
+        all.len(),
+        10,
+        "one execution-wide cap, no duplicate paths: {tail}"
+    );
+    assert!(
+        listed.contains(&"lib/held.rs"),
+        "first scope remains listed: {tail}"
+    );
+    assert_eq!(
+        listed
+            .iter()
+            .filter(|path| path.starts_with("src/held_"))
+            .count(),
+        9,
+        "remaining cap is shared by the second and repeated scope: {tail}"
+    );
+}
+
+#[test]
+fn code_runner_caps_examples_from_backends_with_per_call_budgets() {
+    use symforge::codemode::{
+        CodeBackendError, CodeModeRunner, CodeReadBackend, CodeReadCompleteness, CodeReadOp,
+        CodeReadResult, WithheldFileEntry, WithheldReason,
+    };
+
+    struct PerCallBudget;
+
+    impl CodeReadBackend for PerCallBudget {
+        fn execute_op(
+            &self,
+            _op: CodeReadOp,
+            _kwargs: serde_json::Map<String, Value>,
+        ) -> Result<Value, CodeBackendError> {
+            Ok(json!([]))
+        }
+
+        fn execute_op_with_completeness(
+            &self,
+            op: CodeReadOp,
+            kwargs: serde_json::Map<String, Value>,
+            _already_listed: &BTreeSet<String>,
+        ) -> Result<CodeReadResult, CodeBackendError> {
+            let prefix = kwargs["query"].as_str().unwrap();
+            let withheld_files = if prefix == "first" { 1 } else { 12 };
+            let withheld_listed = (0..withheld_files.min(10))
+                .map(|n| WithheldFileEntry {
+                    path: format!("{prefix}/{n}.rs"),
+                    reason: WithheldReason::Oversized,
+                    rule_ids: Vec::new(),
+                })
+                .collect();
+            Ok(CodeReadResult {
+                completeness: CodeReadCompleteness {
+                    withheld_files,
+                    withheld_listed,
+                    ..CodeReadCompleteness::default()
+                },
+                value: self.execute_op(op, kwargs)?,
+                withheld: Vec::new(),
+                notes: Vec::new(),
+            })
+        }
+    }
+
+    let result = CodeModeRunner::default().execute(
+        "search_text(query='first')\nsearch_text(query='second')",
+        &PerCallBudget,
+    );
+    let reported: Vec<_> = result
+        .notices
+        .iter()
+        .map(|notice| {
+            (
+                notice.completeness.withheld_files,
+                notice.completeness.withheld_listed.len(),
+            )
+        })
+        .collect();
+    assert_eq!(reported, [(1, 1), (12, 9)]);
 }
 
 #[tokio::test]
@@ -274,19 +651,145 @@ async fn code_execute_inlines_lean_text_when_only_the_json_form_is_over_the_cap(
         .expect("code_execute");
     let parsed: Value = serde_json::from_str(first_text_block(&res)).expect("json result");
     assert_eq!(parsed["truncated"], true);
-    assert_eq!(parsed["value"]["_truncated"], true);
+    let rows = parsed["value"].as_array().expect("whole-row list");
+    assert!(!rows.is_empty() && rows.len() < 1000, "{}", rows.len());
+    assert_eq!(
+        rows[0],
+        json!({"kind": "fn", "name": "n0", "path": "src/x.rs"})
+    );
+    let notes = parsed["notes"].as_array().expect("notes");
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].as_str().unwrap().starts_with(&format!(
+            "value cut to fit 32000 chars: {} of 1000 rows shown",
+            rows.len()
+        )),
+        "{notes:?}"
+    );
 }
 
 #[tokio::test]
-async fn code_execute_errors_keep_the_json_outcome_text() {
+async fn over_cap_lean_text_has_no_preview_json_or_spill_path() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let (_dir, server) = build_server_fixture();
+    let script = "[{'kind': 'fn', 'name': 'symbol_number_' + str(i), 'line': i, 'path': 'src/x.rs'} for i in range(3000)]";
+    let res = server
+        .dispatch_tool_result_for_tests("code_execute", json!({"code": script}))
+        .await
+        .expect("code_execute");
+    let text = first_text_block(&res);
+    for absent in [
+        "preview_json",
+        "spill_path",
+        "symforge-code-spill-",
+        "_truncated",
+    ] {
+        assert!(!text.contains(absent), "{absent} in {text}");
+    }
+    let (body, notes) = text.split_once("\n\nNote: ").expect("cut note");
+    assert_eq!(body.lines().nth(1), Some("@ src/x.rs"), "{body}");
+    assert!(body.contains("symbol_number_0"), "{body}");
+    assert!(
+        notes.starts_with("value cut to fit 32000 chars: "),
+        "{notes}"
+    );
+    assert!(notes.contains(" of 3000 rows shown"), "{notes}");
+    let meta_notes = code_execute_meta(&res)["notes"]
+        .as_array()
+        .expect("meta notes");
+    assert_eq!(meta_notes.len(), 1, "{meta_notes:?}");
+}
+
+#[tokio::test]
+async fn code_execute_errors_render_lean_text_and_keep_json_on_request() {
     let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
     let (_dir, server) = build_server_fixture();
     let res = server
         .dispatch_tool_result_for_tests("code_execute", json!({"code": "1/0"}))
         .await
         .expect("code_execute");
+    assert!(
+        first_text_block(&res).starts_with("Script stopped: ZeroDivisionError"),
+        "{}",
+        first_text_block(&res)
+    );
+
+    let _json = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let res = server
+        .dispatch_tool_result_for_tests("code_execute", json!({"code": "1/0"}))
+        .await
+        .expect("code_execute");
     let parsed: Value = serde_json::from_str(first_text_block(&res)).expect("json error outcome");
     assert_eq!(parsed["status"], "error");
+}
+
+fn outcome_class(res: &rmcp::model::CallToolResult) -> &str {
+    res.meta
+        .as_ref()
+        .and_then(|m| m.0.get("symforge/result_status"))
+        .and_then(|status| status["outcome_class"].as_str())
+        .expect("result status in _meta")
+}
+
+#[tokio::test]
+async fn notes_follow_the_value_in_lean_text_and_mirror_in_meta() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let (_dir, server) = build_server_fixture();
+    let code = "hits = search_symbols(query='add_pair', limit=500)
+missing = symbol_context(name='ghost_fn_xyz')
+[h['name'] for h in hits]";
+    let res = server
+        .dispatch_tool_result_for_tests("code_execute", json!({"code": code}))
+        .await
+        .expect("code_execute");
+    assert_ne!(res.is_error, Some(true), "{}", first_text_block(&res));
+    assert_eq!(outcome_class(&res), "found");
+    let text = first_text_block(&res);
+    let body = text
+        .split_once(
+            "
+
+Host-call completeness: ",
+        )
+        .map_or(text, |(body, _)| body);
+    let (value, note_block) = body
+        .split_once(
+            "
+
+",
+        )
+        .expect("notes after the value");
+    assert_eq!(value, r#"["add_pair"]"#);
+    let lines: Vec<&str> = note_block.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            r#"Note: call 1 search_symbols: "limit" = 500 is above its maximum of 100; 100 was used."#,
+            "Note: call 2 symbol_context: not_found: Symbol 'ghost_fn_xyz' not found in index",
+        ]
+    );
+    let meta_notes: Vec<String> =
+        serde_json::from_value(code_execute_meta(&res)["notes"].clone()).expect("meta notes");
+    let shown: Vec<String> = lines
+        .iter()
+        .map(|line| line.trim_start_matches("Note: ").to_owned())
+        .collect();
+    assert_eq!(meta_notes, shown);
+}
+
+#[tokio::test]
+async fn all_calls_not_found_is_classed_not_found() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let (_dir, server) = build_server_fixture();
+    let res = server
+        .dispatch_tool_result_for_tests(
+            "code_execute",
+            json!({"code": "symbol_context(name='ghost_fn_xyz')"}),
+        )
+        .await
+        .expect("code_execute");
+    assert_ne!(res.is_error, Some(true), "{}", first_text_block(&res));
+    assert_eq!(outcome_class(&res), "not_found");
 }
 
 #[tokio::test]
@@ -337,16 +840,384 @@ async fn code_surface_advertises_four_tools_under_4800_bytes_and_gates_legacy_to
         );
     }
 
-    // Also verify Full surface never advertises code_search or code_execute.
     drop(_surface);
     let _full = stel_surface_env::set_symforge_surface("full");
     let full_names: BTreeSet<String> = advertised_tools()
         .into_iter()
         .map(|t| t.name.to_string())
         .collect();
-    assert!(!full_names.contains("code_search"));
-    assert!(!full_names.contains("code_execute"));
-    assert_eq!(full_names.len(), 40);
+    assert_eq!(
+        full_names,
+        CODE_TOOL_NAMES.into_iter().map(String::from).collect()
+    );
+}
+
+#[tokio::test]
+async fn code_surface_refusal_names_the_matching_code_function() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("code");
+    let refusal = |tool: &str| {
+        enforce_compact_surface(tool)
+            .expect_err("unlisted tool must be rejected on code surface")
+            .message
+            .to_string()
+    };
+    let read = refusal("get_symbol");
+    assert!(
+        read.contains("get_symbol(name=") && read.contains("code_execute"),
+        "{read}"
+    );
+    let aliased = refusal("get_file_content");
+    assert!(aliased.contains("file_content(path="), "{aliased}");
+    let dependents = refusal("find_dependents");
+    assert!(dependents.contains("find_dependents(path="), "{dependents}");
+    let edit = refusal("replace_symbol_body");
+    assert!(edit.contains("symforge_edit"), "{edit}");
+    let health = refusal("health");
+    assert!(
+        health.contains("health with code_search") && health.contains("code_execute"),
+        "{health}"
+    );
+}
+
+#[tokio::test]
+async fn failed_nested_index_folder_keeps_the_current_project_readable() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _tools = stel_surface_env::EnvVarGuard::set(
+        "SYMFORGE_TOOLS",
+        "code_execute,index_folder,search_symbols",
+    );
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let (dir, server) = build_server_fixture();
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let server_task = tokio::spawn(async move {
+        let service = rmcp::serve_server(server, server_io).await.unwrap();
+        service.waiting().await.unwrap();
+    });
+    let missing = serde_json::to_string(&dir.path().join("missing")).unwrap();
+    let code = format!(
+        "failed = index_folder(path={missing})\n\
+         matches = search_symbols(query=\"add_pair\", kind=\"fn\")\n\
+         {{\"result\": failed, \"read_count\": len(matches)}}"
+    );
+    let (reader, mut writer) = tokio::io::split(client_io);
+    let mut lines = BufReader::new(reader).lines();
+    let mut response = Value::Null;
+    for request in [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "nested-index-test", "version": "0.1.0"},
+        }}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "code_execute", "arguments": {"code": code},
+        }}),
+    ] {
+        writer
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        if let Some(id) = request["id"].as_u64() {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            response = serde_json::from_str(&line).unwrap();
+            assert_eq!(response["id"], id);
+        }
+    }
+    writer.shutdown().await.unwrap();
+    drop(writer);
+    drop(lines);
+    server_task.await.unwrap();
+
+    assert_eq!(response["result"]["isError"], false);
+    let outcome: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(outcome["value"]["result"]["error"], "tool_error");
+    assert!(
+        outcome["value"]["result"]["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("Path does not exist: "))
+    );
+    assert_eq!(outcome["value"]["read_count"], 1);
+}
+
+#[tokio::test]
+async fn additive_index_folder_keeps_daemon_code_execute_bound_to_home_project() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _tools = stel_surface_env::EnvVarGuard::set(
+        "SYMFORGE_TOOLS",
+        "code_execute,index_folder,search_symbols",
+    );
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+
+    let home = TempDir::new().expect("home project");
+    std::fs::create_dir_all(home.path().join("src")).expect("create home source directory");
+    std::fs::write(
+        home.path().join("src/home.rs"),
+        "pub fn home_only_symbol() -> bool { true }\n",
+    )
+    .expect("write home source");
+    let second = TempDir::new().expect("second project");
+    std::fs::create_dir_all(second.path().join("src")).expect("create second source directory");
+    std::fs::write(
+        second.path().join("src/second.rs"),
+        "pub fn second_only_symbol() -> bool { true }\n",
+    )
+    .expect("write second source");
+
+    let daemon_home = TempDir::new().expect("daemon home");
+    let control_state = ControlStateDir::new(daemon_home.path().to_path_buf());
+    let loopback = std::net::Ipv4Addr::LOCALHOST.to_string();
+    let daemon = spawn_daemon_at(&loopback, &control_state)
+        .await
+        .expect("spawn isolated daemon");
+    let session = connect_existing_session_at(
+        home.path(),
+        "mcp-code-additive-index-test",
+        Some(std::process::id()),
+        &control_state,
+    )
+    .await
+    .expect("connect daemon session")
+    .expect("daemon session available");
+    let server = SymForgeServer::new_daemon_proxy(session.clone());
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let server_task = tokio::spawn(async move {
+        let service = rmcp::serve_server(server, server_io).await.unwrap();
+        service.waiting().await.unwrap();
+    });
+    let (reader, mut writer) = tokio::io::split(client_io);
+    let mut lines = BufReader::new(reader).lines();
+    let second_path = serde_json::to_string(second.path()).expect("serialize second project path");
+    let before_code =
+        "{\"home_count\": len(search_symbols(query=\"home_only_symbol\", kind=\"fn\"))}";
+    let after_code = format!(
+        "opened_bool = index_folder(path={second_path}, add=True)\n\
+         native_matches = search_symbols(query=\"home_only_symbol\", kind=\"fn\")\n\
+         opened_string = index_folder(path={second_path}, add=\"true\")\n\
+         string_matches = search_symbols(query=\"home_only_symbol\", kind=\"fn\")\n\
+         {{\"opened_bool\": opened_bool, \"native_matches\": native_matches, \"opened_string\": opened_string, \"string_matches\": string_matches}}"
+    );
+    let requests = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "additive-index-test", "version": "0.1.0"},
+        }}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "code_execute", "arguments": {"code": before_code},
+        }}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+            "name": "code_execute", "arguments": {"code": after_code},
+        }}),
+    ];
+    let mut before = Value::Null;
+    let mut after = Value::Null;
+    for request in requests {
+        writer
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .expect("write request");
+        if let Some(id) = request["id"].as_u64() {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(30), lines.next_line())
+                .await
+                .expect("response timeout")
+                .expect("read response")
+                .expect("response line");
+            let response: Value = serde_json::from_str(&line).expect("response JSON");
+            assert_eq!(response["id"], id);
+            match id {
+                2 => before = response,
+                3 => after = response,
+                _ => {}
+            }
+        }
+    }
+    writer.shutdown().await.expect("close client");
+    drop(writer);
+    drop(lines);
+    server_task.await.expect("server task");
+    let _ = session.close().await;
+    let _ = daemon.shutdown_tx.send(());
+
+    assert_eq!(before["result"]["isError"], false);
+    assert_eq!(after["result"]["isError"], false);
+    let before_body: Value = serde_json::from_str(
+        before["result"]["content"][0]["text"]
+            .as_str()
+            .expect("baseline code_execute text"),
+    )
+    .expect("baseline JSON result");
+    let after_body: Value = serde_json::from_str(
+        after["result"]["content"][0]["text"]
+            .as_str()
+            .expect("code_execute text"),
+    )
+    .expect("JSON result");
+    assert_eq!(before_body["status"], "ok", "{before_body}");
+    assert_eq!(before_body["value"]["home_count"], 1, "{before_body}");
+    assert_eq!(after_body["status"], "ok", "{after_body}");
+    assert!(
+        after_body["value"]["opened_bool"]
+            .as_str()
+            .is_some_and(|opened| opened.starts_with("Indexed ")),
+        "native additive index_folder did not succeed: {after_body}"
+    );
+    assert_eq!(
+        after_body["value"]["native_matches"][0]["name"], "home_only_symbol",
+        "nested read after native True left HOME: {after_body}"
+    );
+    assert!(
+        after_body["value"]["opened_string"]
+            .as_str()
+            .is_some_and(|opened| opened.starts_with("Indexed ")),
+        "string additive index_folder did not succeed: {after_body}"
+    );
+    assert_eq!(
+        after_body["value"]["string_matches"][0]["name"], "home_only_symbol",
+        "nested read after string 'true' left HOME: {after_body}"
+    );
+    assert!(
+        !after_body.to_string().contains("fresh_run_required"),
+        "additive index_folder must not force a new script: {after_body}"
+    );
+    let before_project = before["result"]["_meta"]["symforge/project_evidence"]["project_id"]
+        .as_str()
+        .expect("baseline project evidence")
+        .to_owned();
+    let after_project = after["result"]["_meta"]["symforge/project_evidence"]["project_id"]
+        .as_str()
+        .expect("post-index project evidence")
+        .to_owned();
+    assert_eq!(after_project, before_project);
+}
+
+#[tokio::test]
+async fn nested_checkpoint_failure_is_outer_error_and_success_is_verified() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _tools =
+        stel_surface_env::EnvVarGuard::set("SYMFORGE_TOOLS", "code_execute,checkpoint_now");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let (dir, server) = build_server_fixture();
+    let state_dir = dir.path().join(".symforge");
+    if state_dir.is_dir() {
+        std::fs::remove_dir_all(&state_dir).expect("remove temp state directory");
+    } else if state_dir.exists() {
+        std::fs::remove_file(&state_dir).expect("remove temp state path");
+    }
+    std::fs::write(&state_dir, b"blocks state directory").expect("block state directory");
+
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let server_task = tokio::spawn(async move {
+        let service = rmcp::serve_server(server, server_io).await.unwrap();
+        service.waiting().await.unwrap();
+    });
+    let code = "checkpoint = checkpoint_now(verify_after_write=True)\n{\"checkpoint\": checkpoint}";
+    let (reader, mut writer) = tokio::io::split(client_io);
+    let mut lines = BufReader::new(reader).lines();
+    for request in [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "nested-checkpoint-test", "version": "0.1.0"},
+        }}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "code_execute", "arguments": {"code": code},
+        }}),
+    ] {
+        writer
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        if request["id"].as_u64() == Some(2) {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let failure: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(failure["id"], 2);
+            assert_eq!(failure["result"]["isError"], true);
+            assert_eq!(
+                failure["result"]["_meta"]["symforge/result_status"]["outcome_class"],
+                "internal_failure"
+            );
+            let failure_body: Value = serde_json::from_str(
+                failure["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default(),
+            )
+            .unwrap();
+            let failure_message = failure_body["value"]["checkpoint"]["message"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(failure_message.contains("creating project state directory"));
+            assert!(!failure_message.contains("Checkpoint complete"));
+        } else if request["id"].as_u64() == Some(1) {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let response: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(response["id"], 1);
+        }
+    }
+
+    std::fs::remove_file(&state_dir).expect("remove blocking state file");
+    std::fs::create_dir(&state_dir).expect("create state directory");
+    writer
+        .write_all(
+            format!(
+                "{}\n",
+                json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                    "name": "code_execute", "arguments": {"code": code},
+                }})
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let success: Value = serde_json::from_str(&line).unwrap();
+    writer.shutdown().await.unwrap();
+    drop(writer);
+    drop(lines);
+    server_task.await.unwrap();
+
+    assert_eq!(success["id"], 3);
+    assert_eq!(success["result"]["isError"], false);
+    assert_eq!(
+        success["result"]["_meta"]["symforge/result_status"]["outcome_class"],
+        "found"
+    );
+    let success_body: Value = serde_json::from_str(
+        success["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default(),
+    )
+    .unwrap();
+    assert!(
+        success_body["value"]["checkpoint"]
+            .as_str()
+            .is_some_and(|value| value.starts_with("Checkpoint complete"))
+    );
+    let snapshot = state_dir.join("index.bin");
+    assert!(snapshot.is_file());
+    assert!(LiveIndex::load(dir.path()).is_ok());
 }
 
 #[tokio::test]
@@ -562,6 +1433,8 @@ async fn daemon_proxied_code_execute_preserves_session_across_multiple_calls_and
             op: symforge::codemode::CodeReadOp::SearchSymbols,
             kwargs: serde_json::from_value(json!({"query": "triple"})).unwrap(),
             project: None,
+            already_listed: BTreeSet::new(),
+            timeout_ms: None,
         })
         .await
         .expect("session must still be open on daemon");

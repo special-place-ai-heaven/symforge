@@ -52,10 +52,6 @@ fn test_all_config_types_discovered_and_indexed() {
     write_file(dir.path(), "config.toml", "[package]\nname = \"test\"\n");
     write_file(dir.path(), "config.yaml", "name: test\n");
     write_file(dir.path(), "README.md", "# Title\nSome content.\n");
-    // `app.env` matches the environment-credentials sensitive-path rule
-    // (any `*.env` file), so discovery demotes it to metadata-only for
-    // secret-safety and it is NOT symbol-indexed. The Env extractor code path
-    // is covered directly by `test_env_variables_extracted` via `process_file`.
     write_file(
         dir.path(),
         "app.env",
@@ -72,8 +68,8 @@ fn test_all_config_types_discovered_and_indexed() {
     );
     assert_eq!(
         index.file_count(),
-        4,
-        "json/toml/yaml/md are indexed; app.env is sensitive-path demoted"
+        5,
+        "json/toml/yaml/md and app.env are indexed; app.env values are masked"
     );
 
     assert!(
@@ -93,8 +89,8 @@ fn test_all_config_types_discovered_and_indexed() {
         "README.md should be indexed"
     );
     assert!(
-        index.get_file("app.env").is_none(),
-        "app.env is sensitive-path demoted (environment-credentials) and not indexed"
+        index.get_file("app.env").is_some(),
+        "app.env is indexed with its values masked"
     );
 }
 

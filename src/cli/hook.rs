@@ -4,14 +4,14 @@
 //! Design constraints (HOOK-10):
 //! - The ONLY thing written to stdout is the final JSON line.
 //! - No tokio runtime. No tracing to stdout. No eprintln except for genuine errors.
-//! - Sync I/O throughout — hooks must complete in well under 100 ms.
+//! - Sync I/O throughout, bounded per workflow by `network_budget`.
 //! - Fail-open: if the sidecar is unreachable for any reason, output empty additionalContext
 //!   JSON so Claude Code continues normally.
 
 use std::io::{BufRead, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::cli::HookSubcommand;
 use crate::domain::ControlStateDir;
@@ -32,21 +32,29 @@ fn process_control_state_dir() -> Option<ControlStateDir> {
 fn sidecar_descriptor_path(control_state_dir: &ControlStateDir) -> PathBuf {
     crate::paths::control_state_path(control_state_dir, "sidecar/sessions")
 }
-/// Hard HTTP timeout — leaves margin within HOOK-03's 100 ms total budget.
-const HTTP_TIMEOUT: Duration = Duration::from_millis(50);
+const FOREGROUND_TOOL_BUDGET: Duration = Duration::from_millis(300);
 
-/// Total deadline for the entire daemon fallback sequence
-/// (port-file read + two HTTP round-trips + JSON parsing).
-///
-/// **Degraded-mode policy**: this intentionally exceeds HOOK-03's 100 ms
-/// normal-path latency target.  The daemon fallback activates only when
-/// the sidecar is unreachable and requires two sequential HTTP round-trips
-/// that cannot reliably fit in 100 ms.  Accepting up to 500 ms of added
-/// latency in this rare degraded scenario is preferable to returning
-/// empty context when the daemon holds useful data.
-///
-/// Individual requests get whatever time remains within this budget.
-const DAEMON_FALLBACK_DEADLINE: Duration = Duration::from_millis(500);
+fn network_budget(workflow: HookWorkflow, background: bool) -> Duration {
+    match workflow {
+        HookWorkflow::PostEditImpact if background => Duration::from_secs(8),
+        HookWorkflow::SourceRead | HookWorkflow::SourceSearch if background => {
+            Duration::from_secs(1)
+        }
+        HookWorkflow::PostEditImpact | HookWorkflow::SourceRead | HookWorkflow::SourceSearch => {
+            FOREGROUND_TOOL_BUDGET
+        }
+        HookWorkflow::RepoStart | HookWorkflow::PromptContext => Duration::from_millis(500),
+        HookWorkflow::PassThrough => Duration::ZERO,
+    }
+}
+
+const CONNECT_DEADLINE: Duration = Duration::from_millis(250);
+
+fn time_left(deadline: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+}
 
 // ---------------------------------------------------------------------------
 // Stdin JSON parsing structs
@@ -63,6 +71,7 @@ pub struct HookInput {
     pub(crate) tool_input: Option<HookToolInput>,
     pub(crate) cwd: Option<String>,
     pub(crate) prompt: Option<String>,
+    pub(crate) session_id: Option<String>,
 }
 
 /// The `tool_input` field from the Claude Code hook event payload.
@@ -95,8 +104,6 @@ enum HookWorkflow {
     PromptContext,
     /// Post-edit/write impact analysis on a touched file.
     PostEditImpact,
-    /// Direct source-code mutation intent.
-    CodeEdit,
     /// Everything intentionally left to fail-open or shell-native handling.
     PassThrough,
 }
@@ -164,6 +171,7 @@ pub(crate) struct HookAdoptionSnapshot {
     pub repo_start: WorkflowAdoptionCounts,
     pub prompt_context: WorkflowAdoptionCounts,
     pub post_edit_impact: WorkflowAdoptionCounts,
+    pub impact_pending: usize,
     pub first_repo_start: Option<HookOutcome>,
     /// Fail-open rows per recorded `reason=`; rows without one count as
     /// `unrecorded`.
@@ -187,7 +195,7 @@ impl HookAdoptionSnapshot {
             HookWorkflow::RepoStart => Some(&mut self.repo_start),
             HookWorkflow::PromptContext => Some(&mut self.prompt_context),
             HookWorkflow::PostEditImpact => Some(&mut self.post_edit_impact),
-            HookWorkflow::CodeEdit | HookWorkflow::PassThrough => None,
+            HookWorkflow::PassThrough => None,
         }
     }
 
@@ -238,10 +246,14 @@ impl HookAdoptionSnapshot {
 /// for manual testing: `symforge hook read`, `symforge hook edit`, etc.).
 ///
 /// Never returns an error — failures produce the fail-open empty JSON.
-pub fn run_hook(subcommand: Option<&HookSubcommand>) -> anyhow::Result<()> {
+pub fn run_hook(subcommand: Option<&HookSubcommand>, background: bool) -> anyhow::Result<()> {
     // Always read stdin so we have context for path/query extraction.
     // For explicit subcommands the payload may be empty or absent — that's fine.
-    run_hook_with_input(parse_stdin_input(), subcommand)
+    let input = parse_stdin_input();
+    if matches!(subcommand, Some(HookSubcommand::SessionStart)) {
+        crate::cli::init::refresh_session_guidance(is_hook_verbose());
+    }
+    run_hook_with_input(input, subcommand, background)
 }
 
 /// `run_hook` with the stdin payload supplied by the caller instead of read
@@ -250,8 +262,9 @@ pub fn run_hook(subcommand: Option<&HookSubcommand>) -> anyhow::Result<()> {
 pub fn run_hook_with_input(
     input: HookInput,
     subcommand: Option<&HookSubcommand>,
+    background: bool,
 ) -> anyhow::Result<()> {
-    run_hook_with_input_at(input, subcommand, process_control_state_dir())
+    run_hook_with_input_at(input, subcommand, background, process_control_state_dir())
 }
 
 /// Run a hook against an explicitly resolved control-state owner.
@@ -261,34 +274,17 @@ pub fn run_hook_with_input(
 /// isolated state ownership impossible.
 #[doc(hidden)]
 pub fn run_hook_with_input_at(
-    input: HookInput,
+    mut input: HookInput,
     subcommand: Option<&HookSubcommand>,
+    background: bool,
     control_state_dir: Option<ControlStateDir>,
 ) -> anyhow::Result<()> {
-    let verbose = is_hook_verbose();
-    let repo_root = std::env::current_dir().unwrap_or_default();
-
-    // PreTool is a special case: no sidecar call needed, just output a
-    // tool-preference suggestion based on the tool_name from stdin.
-    //
-    // Suppress hints when the SymForge sidecar is already running — this means
-    // the agent is actively using SymForge tools and any Read/Grep/Edit calls
-    // are intentional fallbacks (e.g., reading external crate source, editing
-    // files where raw content is needed in context). Only show the hint when
-    // there is no active sidecar, meaning the agent may not realize SymForge
-    // is available.
     if matches!(subcommand, Some(HookSubcommand::PreTool)) {
-        let sidecar_active = control_state_dir
-            .as_ref()
-            .is_some_and(|state_dir| read_sidecar_endpoint(state_dir, &repo_root).is_ok());
-        if !sidecar_active {
-            let suggestion = pre_tool_suggestion(&input);
-            if !suggestion.is_empty() {
-                println!("{}", success_json("PreToolUse", &json_escape(&suggestion)));
-            }
-        }
         return Ok(());
     }
+    let verbose = is_hook_verbose();
+    let session_folder = std::env::current_dir().unwrap_or_default();
+    let hook_session = input.session_id.take();
 
     // Resolve the effective subcommand: explicit takes priority; otherwise
     // derive from the stdin tool_name.
@@ -315,15 +311,93 @@ pub fn run_hook_with_input_at(
         return Ok(());
     }
 
+    let waited = (workflow == HookWorkflow::RepoStart)
+        .then(|| wait_for_starting_server(control_state_dir.as_ref(), &session_folder))
+        .flatten();
+    let budget = network_budget(workflow, background);
+    let started = Instant::now();
+    let deadline = started + budget;
+    let daemon = DaemonView::new(deadline);
+    let origin = RowOrigin {
+        workflow,
+        hook_session: hook_session.as_deref(),
+        waited_ms: waited.map(|waited| waited.as_millis()),
+    };
+
+    let file_project = match attributable_file(resolved.as_ref(), &input) {
+        Some(file)
+            if is_outside_workspace(&file.to_string_lossy(), &session_folder.to_string_lossy()) =>
+        {
+            match daemon.project_for_file(&file, deadline) {
+                Ok(Some(found)) => Some(found),
+                Err(DaemonMiss::NotServed) => {
+                    if verbose {
+                        eprintln!(
+                            "[symforge-hook] the daemon gave no usable project list after {} ms — skipping",
+                            started.elapsed().as_millis()
+                        );
+                    }
+                    record_hook_outcome_with_detail(
+                        origin,
+                        HookOutcome::NoSidecar,
+                        None,
+                        None,
+                        Some(HookOutcomeDetail {
+                            reason: "daemon_list_unusable",
+                            timing: Some(RequestTiming {
+                                elapsed_ms: started.elapsed().as_millis(),
+                                budget_ms: budget.as_millis(),
+                            }),
+                            project_root: &session_folder.to_string_lossy(),
+                            ..HookOutcomeDetail::default()
+                        }),
+                    );
+                    println!("{}", fail_open_json(event_name));
+                    return Ok(());
+                }
+                Ok(None) | Err(_) => {
+                    if verbose {
+                        eprintln!(
+                            "[symforge-hook] the file is in no project the daemon lists — skipping"
+                        );
+                    }
+                    println!("{}", fail_open_json(event_name));
+                    return Ok(());
+                }
+            }
+        }
+        Some(file) if in_nested_checkout(&file, &session_folder) => daemon
+            .project_for_file(&file, started + budget / 4)
+            .ok()
+            .flatten(),
+        _ => None,
+    };
+    let mut repo_root = match &file_project {
+        Some(found) => {
+            if let Some(tool_input) = input.tool_input.as_mut() {
+                tool_input.file_path = Some(found.file.to_string_lossy().into_owned());
+            }
+            found.root.clone()
+        }
+        None => session_folder.clone(),
+    };
+    input.cwd = Some(repo_root.to_string_lossy().into_owned());
+
     // SF-TE-09: nothing worth asking (e.g. a regex Grep) — fail open with no
     // HTTP request and no adoption row; nothing was routed. Decided BEFORE
     // descriptor selection, whose daemon epoch probe is itself an HTTP GET.
-    let Some((path, query)) = endpoint_for(resolved.as_ref(), &input) else {
+    let Some((mut path, mut query)) = endpoint_for(resolved.as_ref(), &input) else {
         if verbose {
             eprintln!("[symforge-hook] no enrichment endpoint for this input — skipping");
         }
         println!("{}", fail_open_json(event_name));
         return Ok(());
+    };
+
+    let mut repo_root_text = repo_root.to_string_lossy().into_owned();
+    let timing = |request_deadline: Instant| RequestTiming {
+        elapsed_ms: started.elapsed().as_millis(),
+        budget_ms: request_deadline.duration_since(started).as_millis(),
     };
 
     let sidecar_endpoint = control_state_dir
@@ -386,8 +460,43 @@ pub fn run_hook_with_input_at(
             if verbose {
                 eprintln!("[symforge-hook] attempting daemon fallback...");
             }
-            match try_daemon_fallback(&repo_root, None) {
-                Some(fallback) => {
+            let fallback = match try_daemon_fallback(&daemon, &repo_root, None) {
+                Err(DaemonMiss::NoProject) if file_project.is_none() => {
+                    let rerouted =
+                        daemon
+                            .project_enclosing_folder(&repo_root)
+                            .and_then(|enclosing| {
+                                if let Some(file) = attributable_file(resolved.as_ref(), &input)
+                                    && let Ok(file) = dunce::canonicalize(file)
+                                    && let Some(tool_input) = input.tool_input.as_mut()
+                                {
+                                    tool_input.file_path =
+                                        Some(file.to_string_lossy().into_owned());
+                                }
+                                input.cwd = Some(enclosing.root.to_string_lossy().into_owned());
+                                let endpoint = endpoint_for(resolved.as_ref(), &input)?;
+                                Some((enclosing.root, endpoint))
+                            });
+                    match rerouted {
+                        Some((root, endpoint)) => {
+                            if verbose {
+                                eprintln!(
+                                    "[symforge-hook] the session folder is inside project {} — routing there",
+                                    root.display()
+                                );
+                            }
+                            (path, query) = endpoint;
+                            repo_root = root;
+                            repo_root_text = repo_root.to_string_lossy().into_owned();
+                            try_daemon_fallback(&daemon, &repo_root, None)
+                        }
+                        None => Err(DaemonMiss::NoProject),
+                    }
+                }
+                other => other,
+            };
+            match fallback {
+                Ok(fallback) => {
                     if verbose {
                         eprintln!(
                             "[symforge-hook] daemon fallback succeeded: port={}, session={}",
@@ -397,28 +506,43 @@ pub fn run_hook_with_input_at(
                     // Daemon has an active session — use its port and session id.
                     (fallback.daemon_port, Some(fallback.session_id), true)
                 }
-                None => {
+                Err(DaemonMiss::NoProject) => {
+                    if verbose {
+                        eprintln!(
+                            "[symforge-hook] the daemon lists no project for {} — skipping",
+                            repo_root.display()
+                        );
+                    }
+                    println!("{}", fail_open_json(event_name));
+                    return Ok(());
+                }
+                Err(miss) => {
                     if verbose {
                         eprintln!("[symforge-hook] daemon fallback failed — no active session");
                     }
                     // --- Gap 1: Enhanced diagnostics ---
                     emit_no_sidecar_diagnostic(&repo_root, &port_file_path);
-                    maybe_emit_sidecar_hint(control_state_dir.as_ref());
+                    if miss == DaemonMiss::Unreachable {
+                        maybe_emit_sidecar_hint(control_state_dir.as_ref());
+                    }
                     if verbose {
                         eprintln!("[symforge-hook] outcome=NoSidecar reason=sidecar_port_missing");
                     }
-                    record_hook_outcome_with_detail(
-                        workflow,
-                        HookOutcome::NoSidecar,
-                        session_id.as_deref(),
-                        row_lifetime(session_id.as_deref()),
-                        Some(HookOutcomeDetail {
-                            reason: "sidecar_port_missing",
-                            searched_path: Some(&port_file_path.to_string_lossy()),
-                            suggestion: Some("start_mcp_session"),
-                            project_root: &repo_root.to_string_lossy(),
-                        }),
-                    );
+                    if first_missing_server_row(hook_session.as_deref()) {
+                        record_hook_outcome_with_detail(
+                            origin,
+                            HookOutcome::NoSidecar,
+                            session_id.as_deref(),
+                            row_lifetime(session_id.as_deref()),
+                            Some(HookOutcomeDetail {
+                                reason: "sidecar_port_missing",
+                                searched_path: Some(&port_file_path.to_string_lossy()),
+                                suggestion: Some("start_mcp_session"),
+                                project_root: &repo_root_text,
+                                ..HookOutcomeDetail::default()
+                            }),
+                        );
+                    }
                     println!("{}", fail_open_json(event_name));
                     return Ok(());
                 }
@@ -444,36 +568,42 @@ pub fn run_hook_with_input_at(
     // another agent's `index_folder` answers 409, and the daemon fallback
     // below re-resolves the caller's project BY ROOT. Keep the daemon request
     // pinned too: a session can remain open while its active project changes.
-    let Some(query) = append_caller_root(query) else {
+    let Some(query) = append_caller_root(query, &repo_root) else {
         if verbose {
             eprintln!(
                 "[symforge-hook] project root is not valid UTF-8 — refusing enrichment authority and failing open"
             );
         }
         record_hook_outcome_with_detail(
-            workflow,
+            origin,
             HookOutcome::NoSidecar,
             effective_session_id.as_deref(),
             row_lifetime(effective_session_id.as_deref()),
             Some(HookOutcomeDetail {
                 reason: "project_root_not_utf8",
-                searched_path: None,
-                suggestion: None,
-                project_root: &repo_root.to_string_lossy(),
+                project_root: &repo_root_text,
+                ..HookOutcomeDetail::default()
             }),
         );
         println!("{}", fail_open_json(event_name));
         return Ok(());
     };
+    let query = append_hook_session(query, hook_session.as_deref());
     // Keep a copy so the stale-sidecar daemon fallback can re-issue the same
     // root-pinned enrichment request — the first HTTP call consumes `query`.
     let fallback_query = query.clone();
 
-    // Step 3/4 — make sync HTTP GET with 50 ms timeout.
+    let first_deadline = if initial_endpoint_is_daemon {
+        deadline
+    } else {
+        let now = Instant::now().min(deadline);
+        now + deadline.duration_since(now) / 2
+    };
     let (body, outcome, outcome_session_id) = match sync_enrichment_http_get(
         port,
         &request_path,
         query,
+        first_deadline,
     ) {
         EnrichmentHttpResult::Success(b) => {
             let initial_outcome = if used_daemon_fallback {
@@ -483,16 +613,45 @@ pub fn run_hook_with_input_at(
             };
             (b, initial_outcome, effective_session_id.clone())
         }
+        EnrichmentHttpResult::Pending => {
+            let lane = if used_daemon_fallback {
+                HookOutcome::DaemonFallback
+            } else {
+                HookOutcome::Routed
+            };
+            emit_impact_pending(
+                origin,
+                event_name,
+                lane,
+                effective_session_id.as_deref(),
+                row_lifetime(effective_session_id.as_deref()),
+                HookOutcomeDetail {
+                    reason: "impact_pending",
+                    endpoint: Some(path),
+                    timing: Some(timing(first_deadline)),
+                    project_root: &repo_root_text,
+                    ..HookOutcomeDetail::default()
+                },
+                verbose,
+            );
+            return Ok(());
+        }
         initial_failure @ (EnrichmentHttpResult::IndexNotReady
         | EnrichmentHttpResult::RootConflict
         | EnrichmentHttpResult::HttpFailure(_)
+        | EnrichmentHttpResult::TimedOut
+        | EnrichmentHttpResult::NotSent
         | EnrichmentHttpResult::Unavailable) => {
             let initial_index_not_ready =
                 matches!(initial_failure, EnrichmentHttpResult::IndexNotReady);
             let initial_root_conflict =
                 matches!(initial_failure, EnrichmentHttpResult::RootConflict);
-            let initial_http_failure =
-                matches!(initial_failure, EnrichmentHttpResult::HttpFailure(_));
+            let initial_http_status = match initial_failure {
+                EnrichmentHttpResult::HttpFailure(status) => Some(status),
+                _ => None,
+            };
+            let initial_timed_out = matches!(initial_failure, EnrichmentHttpResult::TimedOut);
+            let initial_not_sent = matches!(initial_failure, EnrichmentHttpResult::NotSent);
 
             // Before failing open, try routing the SAME enrichment request
             // through the daemon. A local sidecar may still be loading while a
@@ -527,9 +686,19 @@ pub fn run_hook_with_input_at(
                             "[symforge-hook] sidecar root conflict — attempting daemon fallback before fail-open"
                         );
                     }
-                } else if initial_http_failure {
+                } else if initial_http_status.is_some() {
                     eprintln!(
                         "[symforge-hook] sidecar returned a live HTTP failure — attempting daemon fallback before fail-open"
+                    );
+                } else if initial_timed_out {
+                    eprintln!(
+                        "[symforge-hook] {path} got no answer after {} ms",
+                        started.elapsed().as_millis()
+                    );
+                } else if initial_not_sent {
+                    eprintln!(
+                        "[symforge-hook] {path} was not sent: the budget was spent after {} ms",
+                        started.elapsed().as_millis()
                     );
                 } else {
                     // Probe only transport failures. A 503 already proves the
@@ -559,39 +728,49 @@ pub fn run_hook_with_input_at(
                 }
             }
 
-            let daemon_enriched = if initial_endpoint_is_daemon && initial_index_not_ready {
-                None
+            let daemon_enriched = if initial_endpoint_is_daemon
+                && (initial_index_not_ready || initial_timed_out || initial_not_sent)
+            {
+                Err(DaemonMiss::NotServed)
             } else {
                 let excluded_session_id = initial_endpoint_is_daemon
                     .then_some(effective_session_id.as_deref())
                     .flatten();
-                match try_daemon_fallback(&repo_root, excluded_session_id) {
-                    Some(fallback) => {
-                        let fallback_session_id = fallback.session_id.clone();
-                        let daemon_request_path = proxy_path(path, Some(&fallback.session_id));
-                        if verbose {
-                            eprintln!(
-                                "[symforge-hook] daemon fallback (stale sidecar): \
+                try_daemon_fallback(&daemon, &repo_root, excluded_session_id).map(|fallback| {
+                    let daemon_request_path = proxy_path(path, Some(&fallback.session_id));
+                    if verbose {
+                        eprintln!(
+                            "[symforge-hook] daemon fallback (stale sidecar): \
                                  port={}, session={}",
-                                fallback.daemon_port, fallback.session_id
-                            );
-                        }
-                        Some((
-                            sync_enrichment_http_get_with_timeout(
-                                fallback.daemon_port,
-                                &daemon_request_path,
-                                fallback_query,
-                                DAEMON_FALLBACK_DEADLINE,
-                            ),
-                            fallback_session_id,
-                        ))
+                            fallback.daemon_port, fallback.session_id
+                        );
                     }
-                    None => None,
-                }
+                    (
+                        sync_enrichment_http_get(
+                            fallback.daemon_port,
+                            &daemon_request_path,
+                            fallback_query,
+                            deadline,
+                        ),
+                        fallback.session_id,
+                    )
+                })
             };
+            let daemon_unreachable = matches!(daemon_enriched, Err(DaemonMiss::Unreachable));
+            let refusal =
+                |reason: &'static str, status: Option<u16>, timing: Option<RequestTiming>| {
+                    HookOutcomeDetail {
+                        reason,
+                        endpoint: Some(path),
+                        status,
+                        timing,
+                        project_root: &repo_root_text,
+                        ..HookOutcomeDetail::default()
+                    }
+                };
 
             match daemon_enriched {
-                Some((EnrichmentHttpResult::Success(b), daemon_session_id)) => {
+                Ok((EnrichmentHttpResult::Success(b), daemon_session_id)) => {
                     if verbose {
                         eprintln!(
                             "[symforge-hook] daemon fallback succeeded — \
@@ -600,90 +779,177 @@ pub fn run_hook_with_input_at(
                     }
                     (b, HookOutcome::DaemonFallback, Some(daemon_session_id))
                 }
-                Some((EnrichmentHttpResult::IndexNotReady, daemon_session_id)) => {
+                Ok((EnrichmentHttpResult::Pending, daemon_session_id)) => {
+                    emit_impact_pending(
+                        origin,
+                        event_name,
+                        HookOutcome::DaemonFallback,
+                        Some(&daemon_session_id),
+                        row_lifetime(Some(&daemon_session_id)),
+                        refusal("impact_pending", None, Some(timing(deadline))),
+                        verbose,
+                    );
+                    return Ok(());
+                }
+                Ok((EnrichmentHttpResult::IndexNotReady, daemon_session_id)) => {
                     emit_live_refusal_fail_open(
-                        workflow,
+                        origin,
                         event_name,
                         Some(&daemon_session_id),
                         row_lifetime(Some(&daemon_session_id)),
-                        "index_not_ready",
+                        refusal("index_not_ready", None, None),
                         verbose,
                         &repo_root,
                     );
                     return Ok(());
                 }
-                Some((EnrichmentHttpResult::RootConflict, daemon_session_id)) => {
+                Ok((EnrichmentHttpResult::RootConflict, daemon_session_id)) => {
                     emit_live_refusal_fail_open(
-                        workflow,
+                        origin,
                         event_name,
                         Some(&daemon_session_id),
                         row_lifetime(Some(&daemon_session_id)),
-                        "root_conflict",
+                        refusal("root_conflict", None, None),
                         verbose,
                         &repo_root,
                     );
                     return Ok(());
                 }
-                Some((EnrichmentHttpResult::HttpFailure(_), daemon_session_id)) => {
+                Ok((EnrichmentHttpResult::HttpFailure(status), daemon_session_id)) => {
                     emit_live_refusal_fail_open(
-                        workflow,
+                        origin,
                         event_name,
                         Some(&daemon_session_id),
                         row_lifetime(Some(&daemon_session_id)),
-                        "http_failure",
+                        refusal("http_failure", Some(status), None),
                         verbose,
                         &repo_root,
                     );
                     return Ok(());
                 }
-                Some((EnrichmentHttpResult::Unavailable, _)) | None if initial_index_not_ready => {
+                Ok((
+                    EnrichmentHttpResult::Unavailable
+                    | EnrichmentHttpResult::NotSent
+                    | EnrichmentHttpResult::TimedOut,
+                    _,
+                ))
+                | Err(_)
+                    if initial_index_not_ready =>
+                {
                     emit_live_refusal_fail_open(
-                        workflow,
+                        origin,
                         event_name,
                         effective_session_id.as_deref(),
                         row_lifetime(effective_session_id.as_deref()),
-                        "index_not_ready",
+                        refusal("index_not_ready", None, None),
                         verbose,
                         &repo_root,
                     );
                     return Ok(());
                 }
-                Some((EnrichmentHttpResult::Unavailable, _)) | None if initial_root_conflict => {
+                Ok((
+                    EnrichmentHttpResult::Unavailable
+                    | EnrichmentHttpResult::NotSent
+                    | EnrichmentHttpResult::TimedOut,
+                    _,
+                ))
+                | Err(_)
+                    if initial_root_conflict =>
+                {
                     emit_live_refusal_fail_open(
-                        workflow,
+                        origin,
                         event_name,
                         effective_session_id.as_deref(),
                         row_lifetime(effective_session_id.as_deref()),
-                        "root_conflict",
+                        refusal("root_conflict", None, None),
                         verbose,
                         &repo_root,
                     );
                     return Ok(());
                 }
-                Some((EnrichmentHttpResult::Unavailable, _)) | None if initial_http_failure => {
+                Ok((
+                    EnrichmentHttpResult::Unavailable
+                    | EnrichmentHttpResult::NotSent
+                    | EnrichmentHttpResult::TimedOut,
+                    _,
+                ))
+                | Err(_)
+                    if initial_http_status.is_some() =>
+                {
                     emit_live_refusal_fail_open(
-                        workflow,
+                        origin,
                         event_name,
                         effective_session_id.as_deref(),
                         row_lifetime(effective_session_id.as_deref()),
-                        "http_failure",
+                        refusal("http_failure", initial_http_status, None),
                         verbose,
                         &repo_root,
                     );
                     return Ok(());
                 }
-                Some((EnrichmentHttpResult::Unavailable, _)) | None => {
-                    // Both sidecar and daemon are unreachable: degrade to a
-                    // pass-through, never hang, never error the editor.
+                Ok((EnrichmentHttpResult::TimedOut, daemon_session_id)) => {
+                    emit_live_refusal_fail_open(
+                        origin,
+                        event_name,
+                        Some(&daemon_session_id),
+                        row_lifetime(Some(&daemon_session_id)),
+                        refusal("timeout", None, Some(timing(deadline))),
+                        verbose,
+                        &repo_root,
+                    );
+                    return Ok(());
+                }
+                Ok((EnrichmentHttpResult::Unavailable | EnrichmentHttpResult::NotSent, _))
+                | Err(_)
+                    if initial_not_sent =>
+                {
+                    if verbose {
+                        eprintln!(
+                            "[symforge-hook] outcome=NoSidecar reason=budget_spent_before_request"
+                        );
+                    }
+                    record_hook_outcome_with_detail(
+                        origin,
+                        HookOutcome::NoSidecar,
+                        effective_session_id.as_deref(),
+                        row_lifetime(effective_session_id.as_deref()),
+                        Some(HookOutcomeDetail {
+                            reason: "budget_spent_before_request",
+                            project_root: &repo_root_text,
+                            ..HookOutcomeDetail::default()
+                        }),
+                    );
+                    println!("{}", fail_open_json(event_name));
+                    return Ok(());
+                }
+                Ok((EnrichmentHttpResult::Unavailable | EnrichmentHttpResult::NotSent, _))
+                | Err(_)
+                    if initial_timed_out =>
+                {
+                    emit_live_refusal_fail_open(
+                        origin,
+                        event_name,
+                        effective_session_id.as_deref(),
+                        row_lifetime(effective_session_id.as_deref()),
+                        refusal("timeout", None, Some(timing(first_deadline))),
+                        verbose,
+                        &repo_root,
+                    );
+                    return Ok(());
+                }
+                Ok((EnrichmentHttpResult::Unavailable | EnrichmentHttpResult::NotSent, _))
+                | Err(_) => {
                     if verbose {
                         eprintln!(
                             "[symforge-hook] daemon fallback unavailable — \
                              outcome=NoSidecar reason=sidecar_port_stale"
                         );
                     }
-                    maybe_emit_sidecar_hint(control_state_dir.as_ref());
+                    if daemon_unreachable {
+                        maybe_emit_sidecar_hint(control_state_dir.as_ref());
+                    }
                     record_hook_outcome_with_detail(
-                        workflow,
+                        origin,
                         HookOutcome::NoSidecar,
                         effective_session_id.as_deref(),
                         row_lifetime(effective_session_id.as_deref()),
@@ -691,7 +957,8 @@ pub fn run_hook_with_input_at(
                             reason: "sidecar_port_stale",
                             searched_path: Some(&port_file_path.to_string_lossy()),
                             suggestion: Some("restart_sidecar"),
-                            project_root: &repo_root.to_string_lossy(),
+                            project_root: &repo_root_text,
+                            ..HookOutcomeDetail::default()
                         }),
                     );
                     println!("{}", fail_open_json(event_name));
@@ -707,39 +974,66 @@ pub fn run_hook_with_input_at(
 
     // Step 5/6 — output result JSON.
     record_hook_outcome(
-        workflow,
+        origin,
         outcome,
         outcome_session_id.as_deref(),
         row_lifetime(outcome_session_id.as_deref()),
     );
-    println!("{}", success_json(event_name, &body));
+    let foreign_project = file_project
+        .as_ref()
+        .filter(|found| !body.trim().is_empty() && !found.is_folder(&session_folder));
+    match foreign_project {
+        Some(found) => {
+            let context = format!(
+                "SymForge project: {} (not this session's folder)\n{body}",
+                found.root.display()
+            );
+            println!("{}", success_json(event_name, &context));
+        }
+        None => println!("{}", success_json(event_name, &body)),
+    }
     Ok(())
 }
 
+fn emit_impact_pending(
+    origin: RowOrigin<'_>,
+    event_name: &str,
+    lane: HookOutcome,
+    session_id: Option<&str>,
+    lifetime: Option<&str>,
+    detail: HookOutcomeDetail<'_>,
+    verbose: bool,
+) {
+    if verbose {
+        eprintln!(
+            "[symforge-hook] outcome={} reason=impact_pending — the edit is not published yet",
+            lane.label()
+        );
+    }
+    record_hook_outcome_with_detail(origin, lane, session_id, lifetime, Some(detail));
+    println!("{}", fail_open_json(event_name));
+}
+
 fn emit_live_refusal_fail_open(
-    workflow: HookWorkflow,
+    origin: RowOrigin<'_>,
     event_name: &str,
     session_id: Option<&str>,
     lifetime: Option<&str>,
-    reason: &str,
+    detail: HookOutcomeDetail<'_>,
     verbose: bool,
     repo_root: &std::path::Path,
 ) {
+    let reason = detail.reason;
     if verbose {
         eprintln!("[symforge-hook] outcome=SidecarError reason={reason}");
     }
     // SF-ADOPT-02: persist the refusal reason, not just the outcome lane.
     record_hook_outcome_with_detail(
-        workflow,
+        origin,
         HookOutcome::SidecarError,
         session_id,
         lifetime,
-        Some(HookOutcomeDetail {
-            reason,
-            searched_path: None,
-            suggestion: None,
-            project_root: &repo_root.to_string_lossy(),
-        }),
+        Some(detail),
     );
     // A session that starts while the index is still loading is told so in
     // one line instead of silently getting no context. Only on an observed
@@ -844,140 +1138,6 @@ pub fn event_name_for(subcommand: &HookSubcommand) -> &'static str {
     }
 }
 
-/// Returns a tool-preference suggestion for the given tool, or empty string if
-/// no suggestion applies (e.g. non-source files, unknown tools).
-///
-/// This is the core of the PreToolUse interception: it tells the model which
-/// SymForge tool to use instead of the built-in tool it's about to call.
-fn pre_tool_suggestion(input: &HookInput) -> String {
-    pre_tool_suggestion_for(input, hook_surface())
-}
-
-/// Surface named on the hook command line (`hook --surface X`); the hook
-/// process does not see the MCP env. Unset means Code.
-static HOOK_SURFACE: std::sync::OnceLock<crate::cli::InitSurface> = std::sync::OnceLock::new();
-
-pub fn set_hook_surface(surface: crate::cli::InitSurface) {
-    let _ = HOOK_SURFACE.set(surface);
-}
-
-fn hook_surface() -> crate::cli::InitSurface {
-    HOOK_SURFACE.get().copied().unwrap_or_default()
-}
-
-/// Tool-preference text for `surface`: each surface names only tools it serves.
-fn pre_tool_suggestion_for(input: &HookInput, surface: crate::cli::InitSurface) -> String {
-    let tool = input.tool_name.as_deref().unwrap_or("");
-    let cwd = input.cwd.as_deref().unwrap_or("");
-
-    // Suppress hints for targets outside the workspace root: SymForge cannot
-    // serve paths outside the indexed repo (e.g. %TEMP% task outputs, other
-    // repos), so the hint would be pure noise. Fail-open silent.
-    let target = input
-        .tool_input
-        .as_ref()
-        .and_then(|ti| ti.file_path.as_deref().or(ti.path.as_deref()))
-        .unwrap_or("");
-    if is_outside_workspace(target, cwd) {
-        return String::new();
-    }
-    if tool == "Read" && (is_windowed_read(input) || !read_target_is_large(target, cwd)) {
-        return String::new();
-    }
-
-    let file = extract_file_path(input, cwd);
-    let pattern = input
-        .tool_input
-        .as_ref()
-        .and_then(|ti| ti.pattern.as_deref().or(ti.path.as_deref()))
-        .unwrap_or("");
-
-    let workflow = pre_tool_workflow(input);
-    match surface {
-        crate::cli::InitSurface::Full => full_pre_tool_text(workflow, tool, pattern, &file),
-        crate::cli::InitSurface::Code => code_pre_tool_text(workflow, tool, pattern, &file),
-        crate::cli::InitSurface::Compact => compact_pre_tool_text(workflow, tool, pattern, &file),
-    }
-}
-
-fn full_pre_tool_text(workflow: HookWorkflow, tool: &str, pattern: &str, file: &str) -> String {
-    match workflow {
-        HookWorkflow::SourceSearch if !pattern.is_empty() => format!(
-            "SymForge can answer this more directly. Start with search_text(query=\"{pattern}\") for symbol-aware source matches, or search_symbols(query=\"{pattern}\") if this is likely a symbol name."
-        ),
-        HookWorkflow::SourceSearch => "SymForge can answer this more directly. Prefer search_text for source-code search with enclosing symbol context, or search_symbols when you are searching by name/kind.".to_string(),
-        HookWorkflow::SourceRead if !file.is_empty() => format!(
-            "SymForge can answer this more efficiently. Start with get_file_context(path=\"{file}\") for structure and key references, or get_symbol/get_symbol_context if you only need a specific symbol."
-        ),
-        HookWorkflow::SourceRead => "SymForge can answer this more efficiently. Prefer get_file_context for source-file structure and get_symbol/get_symbol_context for targeted symbol reads.".to_string(),
-        HookWorkflow::CodeEdit => "SymForge MCP is connected. Prefer replace_symbol_body, edit_within_symbol, or batch_edit over Edit for source code modifications — they resolve by symbol name, auto-indent, and re-index atomically.".to_string(),
-        HookWorkflow::PassThrough if tool == "Glob" && !pattern.is_empty() => format!(
-            "SymForge can narrow this faster. Prefer search_files(query=\"{pattern}\") for ranked path discovery, or get_repo_map if you need a project overview first."
-        ),
-        HookWorkflow::PassThrough if tool == "Glob" => "SymForge can narrow this faster. Prefer search_files for ranked path discovery, or get_repo_map for repository overview.".to_string(),
-        _ => String::new(),
-    }
-}
-
-fn code_pre_tool_text(workflow: HookWorkflow, tool: &str, pattern: &str, file: &str) -> String {
-    match workflow {
-        HookWorkflow::SourceSearch if !pattern.is_empty() => format!(
-            "SymForge can answer this more directly. Use code_execute with search_text(query=\"{pattern}\") for symbol-aware source matches, or search_symbols(query=\"{pattern}\") if this is likely a symbol name."
-        ),
-        HookWorkflow::SourceSearch => "SymForge can answer this more directly. Use code_execute with search_text for source-code search with enclosing symbol context, or search_symbols when you are searching by name/kind.".to_string(),
-        HookWorkflow::SourceRead if !file.is_empty() => format!(
-            "SymForge can answer this more efficiently. Use code_execute with file_context(path=\"{file}\") for structure and key references, or get_symbol/symbol_context if you only need a specific symbol."
-        ),
-        HookWorkflow::SourceRead => "SymForge can answer this more efficiently. Use code_execute with file_context for source-file structure and get_symbol/symbol_context for targeted symbol reads.".to_string(),
-        HookWorkflow::CodeEdit => "SymForge MCP is connected. Prefer symforge_edit (op=replace|insert_before|insert_after|edit_within) over Edit for source code modifications — it resolves by symbol name, auto-indents, and re-indexes atomically.".to_string(),
-        HookWorkflow::PassThrough if tool == "Glob" && !pattern.is_empty() => format!(
-            "SymForge can narrow this faster. Use code_execute with search_files(query=\"{pattern}\") for ranked path discovery, or repo_map if you need a project overview first."
-        ),
-        HookWorkflow::PassThrough if tool == "Glob" => "SymForge can narrow this faster. Use code_execute with search_files for ranked path discovery, or repo_map for repository overview.".to_string(),
-        _ => String::new(),
-    }
-}
-
-fn compact_pre_tool_text(workflow: HookWorkflow, tool: &str, pattern: &str, file: &str) -> String {
-    match workflow {
-        HookWorkflow::SourceSearch if !pattern.is_empty() => format!(
-            "SymForge can answer this more directly. Use symforge to find \"{pattern}\" with symbol-aware source matches."
-        ),
-        HookWorkflow::SourceSearch => "SymForge can answer this more directly. Use symforge (find) for source-code search with enclosing symbol context.".to_string(),
-        HookWorkflow::SourceRead if !file.is_empty() => format!(
-            "SymForge can answer this more efficiently. Use symforge (read) on \"{file}\" for structure and key references."
-        ),
-        HookWorkflow::SourceRead => "SymForge can answer this more efficiently. Use symforge (read) for source-file structure and targeted symbol reads.".to_string(),
-        HookWorkflow::CodeEdit => "SymForge MCP is connected. Prefer symforge_edit over Edit for source code modifications — it resolves by symbol name, auto-indents, and re-indexes atomically.".to_string(),
-        HookWorkflow::PassThrough if tool == "Glob" => "SymForge can narrow this faster. Use symforge (find) for ranked path discovery.".to_string(),
-        _ => String::new(),
-    }
-}
-
-/// Classifies the workflow intent behind a pre-tool event.
-///
-/// This helper intentionally preserves current PR 1 behavior:
-/// - source `Read` gets a SymForge suggestion
-/// - docs/config/non-source `Read` remains pass-through
-/// - `Grep` is treated as source search
-/// - `Edit` is treated as code-edit intent
-/// - everything else remains pass-through for now
-fn pre_tool_workflow(input: &HookInput) -> HookWorkflow {
-    let tool = input.tool_name.as_deref().unwrap_or("");
-    let file_path = input
-        .tool_input
-        .as_ref()
-        .and_then(|ti| ti.file_path.as_deref())
-        .unwrap_or("");
-
-    match tool {
-        "Read" if !should_fail_open_read(file_path) => HookWorkflow::SourceRead,
-        "Grep" => HookWorkflow::SourceSearch,
-        "Edit" => HookWorkflow::CodeEdit,
-        _ => HookWorkflow::PassThrough,
-    }
-}
-
 /// Classifies the workflow intent behind a resolved hook subcommand.
 ///
 /// PR 1 does not change endpoint routing with this helper yet; it exists so
@@ -993,8 +1153,7 @@ fn workflow_for_subcommand(subcommand: Option<&HookSubcommand>, input: &HookInpu
         Some(HookSubcommand::SessionStart) => HookWorkflow::RepoStart,
         Some(HookSubcommand::PromptSubmit) => HookWorkflow::PromptContext,
         Some(HookSubcommand::Edit | HookSubcommand::Write) => HookWorkflow::PostEditImpact,
-        Some(HookSubcommand::PreTool) => pre_tool_workflow(input),
-        None => HookWorkflow::PassThrough,
+        Some(HookSubcommand::PreTool) | None => HookWorkflow::PassThrough,
     }
 }
 
@@ -1031,11 +1190,6 @@ fn is_windowed_read(input: &HookInput) -> bool {
         .tool_input
         .as_ref()
         .is_some_and(|ti| ti.offset.is_some() || ti.limit.is_some())
-}
-
-fn read_target_is_large(file_path: &str, cwd: &str) -> bool {
-    std::fs::metadata(std::path::Path::new(cwd).join(file_path))
-        .is_ok_and(|meta| meta.len() >= crate::sidecar::handlers::READ_HOOK_MIN_FILE_BYTES)
 }
 
 /// Returns true when a read should stay conservative and fail open instead of
@@ -1133,6 +1287,11 @@ pub(crate) fn endpoint_for(
     let cwd = input.cwd.as_deref().unwrap_or("");
 
     match subcommand {
+        Some(HookSubcommand::Read | HookSubcommand::Edit | HookSubcommand::Write)
+            if is_outside_workspace(&extract_file_path(input, ""), cwd) =>
+        {
+            None
+        }
         Some(HookSubcommand::Read) if is_windowed_read(input) => None,
         Some(HookSubcommand::Read) => {
             let file = extract_file_path(input, cwd);
@@ -1193,13 +1352,40 @@ pub(crate) fn endpoint_for(
     }
 }
 
-/// Append the hook's repo root (its cwd, canonicalized) as `caller_root` so
+/// Append the call's project root (canonicalized) as `caller_root` so
 /// the sidecar's root guard can 409 a wrong-project answer (dogfood #6 /
 /// spec 012 FR-006b).
-fn append_caller_root(query: String) -> Option<String> {
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let root = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+fn append_caller_root(query: String, root: &Path) -> Option<String> {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     append_caller_root_for_path(query, &root)
+}
+
+fn attributable_file(subcommand: Option<&HookSubcommand>, input: &HookInput) -> Option<PathBuf> {
+    match subcommand {
+        Some(HookSubcommand::Read) if is_windowed_read(input) => None,
+        Some(HookSubcommand::Read | HookSubcommand::Edit | HookSubcommand::Write) => {
+            Some(PathBuf::from(extract_file_path(input, "")))
+        }
+        _ => None,
+    }
+}
+
+fn in_nested_checkout(file: &Path, folder: &Path) -> bool {
+    let file = dunce::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let folder = dunce::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    file.starts_with(&folder)
+        && file
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| *dir != folder.as_path())
+            .any(|dir| dir.join(".git").exists())
+}
+
+fn append_hook_session(query: String, hook_session: Option<&str>) -> String {
+    match hook_session.filter(|id| is_loggable_hook_session(id)) {
+        Some(id) => format!("{query}&hook_session={id}"),
+        None => query,
+    }
 }
 
 fn append_caller_root_for_path(query: String, root: &Path) -> Option<String> {
@@ -1292,7 +1478,7 @@ fn tracked_workflow_name(workflow: HookWorkflow) -> Option<&'static str> {
         HookWorkflow::RepoStart => Some("repo-start"),
         HookWorkflow::PromptContext => Some("prompt-context"),
         HookWorkflow::PostEditImpact => Some("post-edit-impact"),
-        HookWorkflow::CodeEdit | HookWorkflow::PassThrough => None,
+        HookWorkflow::PassThrough => None,
     }
 }
 
@@ -1307,28 +1493,54 @@ fn parse_tracked_workflow(raw: &str) -> Option<HookWorkflow> {
     }
 }
 
-fn record_hook_outcome(
+#[derive(Clone, Copy)]
+struct RowOrigin<'a> {
     workflow: HookWorkflow,
+    hook_session: Option<&'a str>,
+    waited_ms: Option<u128>,
+}
+
+fn record_hook_outcome(
+    origin: RowOrigin<'_>,
     outcome: HookOutcome,
     session_id: Option<&str>,
     lifetime: Option<&str>,
 ) {
-    record_hook_outcome_with_detail(workflow, outcome, session_id, lifetime, None);
+    record_hook_outcome_with_detail(origin, outcome, session_id, lifetime, None);
 }
 
 fn record_hook_outcome_at(
     control_state_dir: &ControlStateDir,
-    workflow: HookWorkflow,
+    origin: RowOrigin<'_>,
     outcome: HookOutcome,
     session_id: Option<&str>,
     lifetime: Option<&str>,
     detail: Option<&HookOutcomeDetail<'_>>,
 ) {
-    let Some(workflow_name) = tracked_workflow_name(workflow) else {
+    let Some(workflow_name) = tracked_workflow_name(origin.workflow) else {
         return;
     };
-    let row = adoption_row(session_id, lifetime, workflow_name, outcome.label(), detail);
+    let stamp = RowStamp {
+        at_ms: unix_millis_now(),
+        hook_session: origin.hook_session,
+        waited_ms: origin.waited_ms,
+    };
+    let row = adoption_row(
+        session_id,
+        lifetime,
+        workflow_name,
+        outcome.label(),
+        stamp,
+        detail,
+    );
     let _ = append_adoption_row(&adoption_log_path(control_state_dir), &row);
+}
+
+fn unix_millis_now() -> Option<u128> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|since_epoch| since_epoch.as_millis())
 }
 
 // ---------------------------------------------------------------------------
@@ -1341,49 +1553,162 @@ struct DaemonFallbackResult {
     session_id: String,
 }
 
-/// Try to find an active daemon session for the given repo root.
-///
-/// Returns `Some(DaemonFallbackResult)` if the daemon is running and has a
-/// session whose canonical_root matches `repo_root`. Returns `None` if the
-/// daemon is unreachable, has no matching project, or any step times out.
-///
-/// Total budget: DAEMON_FALLBACK_DEADLINE (500ms shared across all steps).
-fn try_daemon_fallback(
-    repo_root: &Path,
-    excluded_session_id: Option<&str>,
-) -> Option<DaemonFallbackResult> {
-    let deadline = std::time::Instant::now() + DAEMON_FALLBACK_DEADLINE;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DaemonMiss {
+    Unreachable,
+    NoProject,
+    NotServed,
+}
 
-    // Step 1: Read the daemon port file (~/.symforge/daemon.port).
-    let daemon_port = crate::daemon::read_daemon_port_file().ok()?;
+struct DaemonListing {
+    port: u16,
+    projects: Vec<DaemonProjectEntry>,
+}
 
-    // Step 2: Query GET /v1/projects for the list of active projects.
-    let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
-    let projects_json =
-        sync_http_get_with_timeout(daemon_port, "/v1/projects", String::new(), remaining).ok()?;
+struct DaemonView {
+    deadline: Instant,
+    listing: std::cell::OnceCell<Result<DaemonListing, DaemonMiss>>,
+}
 
-    // Step 3: Parse the projects list and find one matching this repo root.
-    let canon_root = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    // Minimal serde structs for daemon JSON responses.
-    // The daemon returns a JSON array of objects with `canonical_root`,
-    // `project_id`, and `session_count` fields.
-    let projects: Vec<DaemonProjectEntry> = serde_json::from_str(&projects_json).ok()?;
-
-    let matching = projects
-        .iter()
-        .find(|project| daemon_project_matches_native_root(project, &canon_root))?;
-
-    if matching.session_count == 0 {
-        return None;
+impl DaemonView {
+    fn new(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            listing: std::cell::OnceCell::new(),
+        }
     }
 
-    // Step 4: Query GET /v1/projects/{project_id}/sessions to get a session id.
-    let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
-    let sessions_path = format!("/v1/projects/{}/sessions", url_encode(&matching.project_id));
-    let sessions_json =
-        sync_http_get_with_timeout(daemon_port, &sessions_path, String::new(), remaining).ok()?;
+    fn listing(&self) -> Result<&DaemonListing, DaemonMiss> {
+        self.listing_by(self.deadline)
+    }
 
-    let sessions: Vec<DaemonSessionEntry> = serde_json::from_str(&sessions_json).ok()?;
+    fn listing_by(&self, deadline: Instant) -> Result<&DaemonListing, DaemonMiss> {
+        self.listing
+            .get_or_init(|| {
+                let port =
+                    crate::daemon::read_daemon_port_file().map_err(|_| DaemonMiss::Unreachable)?;
+                let projects_json = daemon_get(port, "/v1/projects", deadline)?;
+                let projects =
+                    serde_json::from_str(&projects_json).map_err(|_| DaemonMiss::NotServed)?;
+                Ok(DaemonListing { port, projects })
+            })
+            .as_ref()
+            .map_err(|miss| *miss)
+    }
+
+    fn project_for_file(
+        &self,
+        file: &Path,
+        deadline: Instant,
+    ) -> Result<Option<FileProject>, DaemonMiss> {
+        Ok(listed_project_for_file(
+            &self.listing_by(deadline)?.projects,
+            file,
+        ))
+    }
+
+    fn project_enclosing_folder(&self, folder: &Path) -> Option<FileProject> {
+        self.project_for_file(folder, self.deadline).ok().flatten()
+    }
+}
+
+fn daemon_get(port: u16, path: &str, deadline: Instant) -> Result<String, DaemonMiss> {
+    match sync_http_response_until(port, path, String::new(), deadline) {
+        Ok(response) if (200..=299).contains(&response.status_code) => Ok(response.body),
+        Err(HttpError::ConnectFailed) => Err(DaemonMiss::Unreachable),
+        _ => Err(DaemonMiss::NotServed),
+    }
+}
+
+struct FileProject {
+    root: PathBuf,
+    file: PathBuf,
+}
+
+impl FileProject {
+    fn is_folder(&self, folder: &Path) -> bool {
+        canonical_match_key(&self.root) == canonical_match_key(folder)
+    }
+}
+
+fn canonical_match_key(path: &Path) -> String {
+    normalize_path_for_match(&dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+fn listed_project_for_file(projects: &[DaemonProjectEntry], file: &Path) -> Option<FileProject> {
+    let file = dunce::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let file_key = normalize_path_for_match(&file);
+    let (_, project) = projects
+        .iter()
+        .map(|project| {
+            let root_key = normalize_path_text_for_match(&project.canonical_root, cfg!(windows));
+            (root_key, project)
+        })
+        .filter(|(root_key, _)| {
+            !root_key.is_empty()
+                && file_key
+                    .strip_prefix(root_key.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .max_by_key(|(root_key, _)| root_key.len())?;
+    Some(FileProject {
+        root: PathBuf::from(&project.canonical_root),
+        file,
+    })
+}
+
+const SERVER_START_WAIT: Duration = Duration::from_secs(2);
+
+const SERVER_START_POLL: Duration = Duration::from_millis(100);
+
+fn wait_for_starting_server(
+    control_state_dir: Option<&ControlStateDir>,
+    folder: &Path,
+) -> Option<Duration> {
+    let state_dir = control_state_dir?;
+    let started = Instant::now();
+    let until = started + SERVER_START_WAIT;
+    let mut slept = false;
+    let waited = |slept: bool| slept.then(|| started.elapsed());
+    loop {
+        if read_sidecar_endpoint(state_dir, folder).is_ok() {
+            return waited(slept);
+        }
+        let Some(left) = time_left(until) else {
+            return waited(slept);
+        };
+        let daemon = DaemonView::new(Instant::now() + left.min(SERVER_START_POLL * 2));
+        let root = daemon
+            .project_enclosing_folder(folder)
+            .map_or_else(|| folder.to_path_buf(), |project| project.root);
+        if try_daemon_fallback(&daemon, &root, None).is_ok() {
+            return waited(slept);
+        }
+        std::thread::sleep(SERVER_START_POLL.min(time_left(until).unwrap_or_default()));
+        slept = true;
+    }
+}
+
+fn try_daemon_fallback(
+    daemon: &DaemonView,
+    repo_root: &Path,
+    excluded_session_id: Option<&str>,
+) -> Result<DaemonFallbackResult, DaemonMiss> {
+    let listing = daemon.listing()?;
+    let canon_root = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let matching = listing
+        .projects
+        .iter()
+        .find(|project| daemon_project_matches_native_root(project, &canon_root))
+        .ok_or(DaemonMiss::NoProject)?;
+    if matching.session_count == 0 {
+        return Err(DaemonMiss::NotServed);
+    }
+
+    let sessions_path = format!("/v1/projects/{}/sessions", url_encode(&matching.project_id));
+    let sessions_json = daemon_get(listing.port, &sessions_path, daemon.deadline)?;
+    let sessions: Vec<DaemonSessionEntry> =
+        serde_json::from_str(&sessions_json).map_err(|_| DaemonMiss::NotServed)?;
 
     // A session listed under this project may since have activated another
     // project. Only route through a session whose current active project still
@@ -1395,10 +1720,11 @@ fn try_daemon_fallback(
                 && !session.session_id.trim().is_empty()
                 && excluded_session_id.is_none_or(|excluded| session.session_id.trim() != excluded)
         })
-        .max_by_key(|session| session.last_seen_at_unix_secs)?;
+        .max_by_key(|session| session.last_seen_at_unix_secs)
+        .ok_or(DaemonMiss::NotServed)?;
 
-    Some(DaemonFallbackResult {
-        daemon_port,
+    Ok(DaemonFallbackResult {
+        daemon_port: listing.port,
         session_id: session.session_id.trim().to_string(),
     })
 }
@@ -1434,10 +1760,21 @@ struct HttpResponse {
 #[derive(Debug, PartialEq, Eq)]
 enum EnrichmentHttpResult {
     Success(String),
+    Pending,
     IndexNotReady,
     RootConflict,
     HttpFailure(u16),
+    TimedOut,
+    NotSent,
     Unavailable,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HttpError {
+    ConnectFailed,
+    NotSent,
+    DeadlinePassed,
+    Malformed,
 }
 
 fn normalize_path_text_for_match(path_text: &str, windows: bool) -> String {
@@ -1457,21 +1794,25 @@ fn normalize_path_for_match(path: &Path) -> String {
     normalize_path_text_for_match(&path.to_string_lossy(), cfg!(windows))
 }
 
-fn sync_http_response_with_timeout(
+fn transfer_error(error: std::io::Error) -> HttpError {
+    match error.kind() {
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => HttpError::DeadlinePassed,
+        _ => HttpError::Malformed,
+    }
+}
+
+fn sync_http_response_until(
     port: u16,
     path: &str,
     query: String,
-    timeout: Duration,
-) -> anyhow::Result<HttpResponse> {
-    const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
-    const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
-    const MAX_HTTP_WIRE_BODY_BYTES: usize = 16 * 1024 * 1024;
-
-    let addr = format!("127.0.0.1:{port}");
-    let sock_addr: std::net::SocketAddr = addr.parse()?;
-    let deadline = std::time::Instant::now() + timeout;
-
-    let mut stream = TcpStream::connect_timeout(&sock_addr, timeout)?;
+    deadline: Instant,
+) -> Result<HttpResponse, HttpError> {
+    let remaining = time_left(deadline).ok_or(HttpError::NotSent)?;
+    let mut stream = TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        remaining.min(CONNECT_DEADLINE),
+    )
+    .map_err(|_| HttpError::ConnectFailed)?;
 
     let request_path = if query.is_empty() {
         path.to_string()
@@ -1489,135 +1830,132 @@ fn sync_http_response_with_timeout(
         "GET {request_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_header}Connection: close\r\n\r\n"
     );
 
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    anyhow::ensure!(!remaining.is_zero(), "HTTP request timed out");
-    stream.set_write_timeout(Some(remaining))?;
-    stream.write_all(request.as_bytes())?;
+    let remaining = time_left(deadline).ok_or(HttpError::NotSent)?;
+    stream
+        .set_write_timeout(Some(remaining))
+        .map_err(transfer_error)?;
+    stream
+        .write_all(request.as_bytes())
+        .map_err(transfer_error)?;
 
     let mut response = Vec::new();
     let mut chunk = [0_u8; 8192];
     loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        anyhow::ensure!(!remaining.is_zero(), "HTTP response timed out");
-        stream.set_read_timeout(Some(remaining))?;
+        let remaining = time_left(deadline).ok_or(HttpError::DeadlinePassed)?;
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(transfer_error)?;
         let count = match stream.read(&mut chunk) {
             Ok(count) => count,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(transfer_error(error)),
         };
-        if count > 0 {
-            response.extend_from_slice(&chunk[..count]);
-            anyhow::ensure!(
-                response.len() <= MAX_HTTP_HEADER_BYTES + MAX_HTTP_WIRE_BODY_BYTES,
-                "HTTP response exceeds size limit"
-            );
-        }
-
-        let Some(header_end) = response.windows(4).position(|bytes| bytes == b"\r\n\r\n") else {
-            anyhow::ensure!(
-                response.len() <= MAX_HTTP_HEADER_BYTES,
-                "HTTP headers exceed size limit"
-            );
-            anyhow::ensure!(count != 0, "malformed HTTP response: incomplete headers");
-            continue;
-        };
-        anyhow::ensure!(
-            header_end + 4 <= MAX_HTTP_HEADER_BYTES,
-            "HTTP headers exceed size limit"
-        );
-        let headers = std::str::from_utf8(&response[..header_end])?;
-        let status_line = headers
-            .lines()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("malformed HTTP response: empty headers"))?;
-        let status_code: u16 = status_line
-            .split_whitespace()
-            .nth(1)
-            .ok_or_else(|| anyhow::anyhow!("malformed HTTP status line"))?
-            .parse()
-            .map_err(|_| anyhow::anyhow!("non-numeric HTTP status code"))?;
-
-        let mut content_length = None;
-        let mut transfer_encoding = None;
-        for line in headers.lines().skip(1) {
-            let (name, value) = line
-                .split_once(':')
-                .ok_or_else(|| anyhow::anyhow!("malformed HTTP header"))?;
-            let value = value.trim();
-            if name.eq_ignore_ascii_case("content-length") {
-                let length: usize = value.parse()?;
-                anyhow::ensure!(
-                    content_length.is_none_or(|previous| previous == length),
-                    "conflicting HTTP content lengths"
-                );
-                content_length = Some(length);
-            } else if name.eq_ignore_ascii_case("transfer-encoding") {
-                anyhow::ensure!(
-                    transfer_encoding.is_none(),
-                    "duplicate HTTP transfer encoding"
-                );
-                transfer_encoding = Some(value);
+        response.extend_from_slice(&chunk[..count]);
+        if let Some(parsed) =
+            parse_http_response(&response, count == 0).map_err(|_| HttpError::Malformed)?
+        {
+            if Instant::now() > deadline {
+                return Err(HttpError::DeadlinePassed);
             }
+            return Ok(parsed);
         }
-        anyhow::ensure!(
-            content_length.is_none() || transfer_encoding.is_none(),
-            "ambiguous HTTP body framing"
-        );
-        let body_start = header_end + 4;
-        let wire_body = &response[body_start..];
-        let body = if let Some(encoding) = transfer_encoding {
-            anyhow::ensure!(
-                encoding.eq_ignore_ascii_case("chunked"),
-                "unsupported HTTP transfer encoding"
-            );
-            decode_chunked_body(wire_body, MAX_HTTP_BODY_BYTES)?
-        } else if let Some(length) = content_length {
-            anyhow::ensure!(
-                length <= MAX_HTTP_BODY_BYTES,
-                "HTTP body exceeds size limit"
-            );
-            (wire_body.len() >= length).then(|| wire_body[..length].to_vec())
-        } else if count == 0 {
-            anyhow::ensure!(
-                wire_body.len() <= MAX_HTTP_BODY_BYTES,
-                "HTTP body exceeds size limit"
-            );
-            Some(wire_body.to_vec())
-        } else {
-            anyhow::ensure!(
-                wire_body.len() <= MAX_HTTP_BODY_BYTES,
-                "HTTP body exceeds size limit"
-            );
-            None
-        };
-        if let Some(body) = body {
-            let body = String::from_utf8(body)?;
-            anyhow::ensure!(
-                std::time::Instant::now() <= deadline,
-                "HTTP response timed out"
-            );
-            return Ok(HttpResponse { status_code, body });
-        }
-        anyhow::ensure!(count != 0, "malformed HTTP response: incomplete body");
     }
 }
 
-/// Like `sync_http_get` but with a configurable timeout.
-fn sync_http_get_with_timeout(
-    port: u16,
-    path: &str,
-    query: String,
-    timeout: Duration,
-) -> anyhow::Result<String> {
-    let response = sync_http_response_with_timeout(port, path, query, timeout)?;
-    if !(200..=299).contains(&response.status_code) {
-        anyhow::bail!("HTTP {} from {path}", response.status_code);
+fn parse_http_response(response: &[u8], eof: bool) -> anyhow::Result<Option<HttpResponse>> {
+    const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
+    const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_HTTP_WIRE_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+    anyhow::ensure!(
+        response.len() <= MAX_HTTP_HEADER_BYTES + MAX_HTTP_WIRE_BODY_BYTES,
+        "HTTP response exceeds size limit"
+    );
+    let Some(header_end) = response.windows(4).position(|bytes| bytes == b"\r\n\r\n") else {
+        anyhow::ensure!(
+            response.len() <= MAX_HTTP_HEADER_BYTES,
+            "HTTP headers exceed size limit"
+        );
+        anyhow::ensure!(!eof, "malformed HTTP response: incomplete headers");
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        header_end + 4 <= MAX_HTTP_HEADER_BYTES,
+        "HTTP headers exceed size limit"
+    );
+    let headers = std::str::from_utf8(&response[..header_end])?;
+    let status_line = headers
+        .lines()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("malformed HTTP response: empty headers"))?;
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| anyhow::anyhow!("malformed HTTP status line"))?
+        .parse()
+        .map_err(|_| anyhow::anyhow!("non-numeric HTTP status code"))?;
+
+    let mut content_length = None;
+    let mut transfer_encoding = None;
+    for line in headers.lines().skip(1) {
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("malformed HTTP header"))?;
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            let length: usize = value.parse()?;
+            anyhow::ensure!(
+                content_length.is_none_or(|previous| previous == length),
+                "conflicting HTTP content lengths"
+            );
+            content_length = Some(length);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            anyhow::ensure!(
+                transfer_encoding.is_none(),
+                "duplicate HTTP transfer encoding"
+            );
+            transfer_encoding = Some(value);
+        }
     }
-    Ok(response.body)
+    anyhow::ensure!(
+        content_length.is_none() || transfer_encoding.is_none(),
+        "ambiguous HTTP body framing"
+    );
+    let wire_body = &response[header_end + 4..];
+    let body = if let Some(encoding) = transfer_encoding {
+        anyhow::ensure!(
+            encoding.eq_ignore_ascii_case("chunked"),
+            "unsupported HTTP transfer encoding"
+        );
+        decode_chunked_body(wire_body, MAX_HTTP_BODY_BYTES)?
+    } else if let Some(length) = content_length {
+        anyhow::ensure!(
+            length <= MAX_HTTP_BODY_BYTES,
+            "HTTP body exceeds size limit"
+        );
+        (wire_body.len() >= length).then(|| wire_body[..length].to_vec())
+    } else {
+        anyhow::ensure!(
+            wire_body.len() <= MAX_HTTP_BODY_BYTES,
+            "HTTP body exceeds size limit"
+        );
+        eof.then(|| wire_body.to_vec())
+    };
+    match body {
+        Some(body) => Ok(Some(HttpResponse {
+            status_code,
+            body: String::from_utf8(body)?,
+        })),
+        None => {
+            anyhow::ensure!(!eof, "malformed HTTP response: incomplete body");
+            Ok(None)
+        }
+    }
 }
 
 fn classify_enrichment_response(response: HttpResponse) -> EnrichmentHttpResult {
     match response.status_code {
+        202 => EnrichmentHttpResult::Pending,
         200..=299 => EnrichmentHttpResult::Success(response.body),
         409 => EnrichmentHttpResult::RootConflict,
         503 => EnrichmentHttpResult::IndexNotReady,
@@ -1625,15 +1963,40 @@ fn classify_enrichment_response(response: HttpResponse) -> EnrichmentHttpResult 
     }
 }
 
-fn sync_enrichment_http_get_with_timeout(
+/// Make a synchronous enrichment GET to `127.0.0.1:{port}{path}?{query}`.
+///
+/// Uses a raw `TcpStream` (no HTTP client crate) so there is no async runtime
+/// and the startup cost is near zero. A 503 is kept distinct from transport
+/// failure so an index-loading refusal is not reported as a dead sidecar.
+fn sync_enrichment_http_get(
     port: u16,
     path: &str,
     query: String,
-    timeout: Duration,
+    deadline: Instant,
 ) -> EnrichmentHttpResult {
-    match sync_http_response_with_timeout(port, path, query, timeout) {
+    let Some(timeout) = time_left(deadline) else {
+        return EnrichmentHttpResult::NotSent;
+    };
+    let query = with_impact_budget(path, query, timeout);
+    match sync_http_response_until(port, path, query, deadline) {
         Ok(response) => classify_enrichment_response(response),
-        Err(_) => EnrichmentHttpResult::Unavailable,
+        Err(HttpError::NotSent) => EnrichmentHttpResult::NotSent,
+        Err(HttpError::DeadlinePassed) => EnrichmentHttpResult::TimedOut,
+        Err(HttpError::ConnectFailed | HttpError::Malformed) => EnrichmentHttpResult::Unavailable,
+    }
+}
+
+const IMPACT_ANSWER_MARGIN: Duration = Duration::from_millis(25);
+
+fn with_impact_budget(path: &str, query: String, timeout: Duration) -> String {
+    if !path.ends_with("/impact") {
+        return query;
+    }
+    let budget = timeout.saturating_sub(IMPACT_ANSWER_MARGIN).as_millis();
+    if query.is_empty() {
+        format!("budget_ms={budget}")
+    } else {
+        format!("{query}&budget_ms={budget}")
     }
 }
 
@@ -1687,11 +2050,21 @@ fn decode_chunked_body(raw: &[u8], max_body_bytes: usize) -> anyhow::Result<Opti
 
 /// Structured detail for a fail-open adoption row: why the hook did not route
 /// (SF-ADOPT-02), so `health` can break fail-open down by cause.
+#[derive(Default)]
 struct HookOutcomeDetail<'a> {
     reason: &'a str,
     searched_path: Option<&'a str>,
     suggestion: Option<&'a str>,
+    endpoint: Option<&'a str>,
+    status: Option<u16>,
+    timing: Option<RequestTiming>,
     project_root: &'a str,
+}
+
+#[derive(Clone, Copy)]
+struct RequestTiming {
+    elapsed_ms: u128,
+    budget_ms: u128,
 }
 
 /// Check whether verbose hook diagnostics are enabled.
@@ -1737,19 +2110,19 @@ fn maybe_emit_sidecar_hint(control_state_dir: Option<&ControlStateDir>) {
         return;
     }
 
-    // Write the hint to stderr.
-    eprintln!("[symforge-hook] SymForge sidecar is not running. To enable rich context:");
     eprintln!(
-        "[symforge-hook]   \u{2022} Configure SymForge as an MCP server in your editor settings"
+        "[symforge-hook] No SymForge server answered on 127.0.0.1. Start a session with SymForge configured, or run: {SIDECAR_HINT_COMMAND}"
     );
-    eprintln!("[symforge-hook]   \u{2022} Or run: {SIDECAR_HINT_COMMAND}");
-    eprintln!("[symforge-hook] (This hint appears once per session)");
+    eprintln!("[symforge-hook] (shown at most once every 30 minutes)");
 
-    // Touch / create the marker file so we don't repeat within 30 minutes.
     if let Some(parent) = marker_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(&marker_path, "");
+    let shown_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since_epoch| since_epoch.as_secs())
+        .unwrap_or_default();
+    let _ = std::fs::write(&marker_path, shown_at.to_string());
 }
 
 /// Emit a diagnostic message to stderr explaining why the hook is failing open.
@@ -1782,9 +2155,53 @@ fn emit_no_sidecar_diagnostic(repo_root: &Path, port_file_path: &Path) {
     eprintln!("[symforge-hook]   Hook falling back to pass-through mode.");
 }
 
+const MISSING_SERVER_MARKERS: &str = "hook-missing-server";
+
+const MISSING_SERVER_MARKER_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn first_missing_server_row(hook_session: Option<&str>) -> bool {
+    let (Some(state_dir), Some(session)) = (
+        process_control_state_dir(),
+        hook_session.filter(|id| is_loggable_hook_session(id)),
+    ) else {
+        return true;
+    };
+    let markers = crate::paths::control_state_path(&state_dir, MISSING_SERVER_MARKERS);
+    let claimed = std::fs::create_dir_all(&markers).and_then(|()| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(markers.join(session))
+    });
+    match claimed {
+        Ok(_) => {
+            prune_missing_server_markers(&markers);
+            true
+        }
+        Err(error) => error.kind() != std::io::ErrorKind::AlreadyExists,
+    }
+}
+
+fn prune_missing_server_markers(markers: &Path) {
+    let Ok(entries) = std::fs::read_dir(markers) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let expired = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= MISSING_SERVER_MARKER_TTL);
+        if expired {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Record a hook outcome with optional structured detail for the adoption log.
 fn record_hook_outcome_with_detail(
-    workflow: HookWorkflow,
+    origin: RowOrigin<'_>,
     outcome: HookOutcome,
     session_id: Option<&str>,
     lifetime: Option<&str>,
@@ -1795,7 +2212,7 @@ fn record_hook_outcome_with_detail(
     };
     record_hook_outcome_at(
         &control_state_dir,
-        workflow,
+        origin,
         outcome,
         session_id,
         lifetime,
@@ -1807,17 +2224,36 @@ fn record_hook_outcome_with_detail(
 /// unbounded file. ponytail: one `.1` generation; rows older than that drop.
 const ADOPTION_LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
+const MAX_LOGGED_HOOK_SESSION_LEN: usize = 64;
+
+#[derive(Default, Clone, Copy)]
+struct RowStamp<'a> {
+    at_ms: Option<u128>,
+    hook_session: Option<&'a str>,
+    waited_ms: Option<u128>,
+}
+
+fn is_loggable_hook_session(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_LOGGED_HOOK_SESSION_LEN
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
 /// Build one adoption row, newline included.
 ///
 /// Format (tab-separated; columns after the third are `key=value`, so the
 /// loader reads them in any order and ignores unknown keys):
-///   session \t workflow \t outcome \t lifetime=X [\t reason=X [\t searched_path=X]
-///   [\t suggestion=X] \t project_root=X]
+///   session \t workflow \t outcome \t lifetime=X [\t ts=unix_ms] [\t hook_session=X]
+///   [\t reason=X [\t searched_path=X] [\t suggestion=X] [\t endpoint=X] [\t status=N]
+///   [\t elapsed_ms=N \t budget_ms=N] \t project_root=X]
 fn adoption_row(
     session_id: Option<&str>,
     lifetime: Option<&str>,
     workflow_name: &str,
     outcome_label: &str,
+    stamp: RowStamp<'_>,
     detail: Option<&HookOutcomeDetail<'_>>,
 ) -> String {
     let session = session_id
@@ -1826,6 +2262,15 @@ fn adoption_row(
         .unwrap_or("-");
     let lifetime = lifetime.unwrap_or("-");
     let mut row = format!("{session}\t{workflow_name}\t{outcome_label}\tlifetime={lifetime}");
+    if let Some(at_ms) = stamp.at_ms {
+        row.push_str(&format!("\tts={at_ms}"));
+    }
+    if let Some(hook_session) = stamp.hook_session.filter(|id| is_loggable_hook_session(id)) {
+        row.push_str(&format!("\thook_session={hook_session}"));
+    }
+    if let Some(waited_ms) = stamp.waited_ms {
+        row.push_str(&format!("\twaited_ms={waited_ms}"));
+    }
     if let Some(d) = detail {
         row.push_str(&format!("\treason={}", d.reason));
         if let Some(path) = d.searched_path {
@@ -1833,6 +2278,18 @@ fn adoption_row(
         }
         if let Some(suggestion) = d.suggestion {
             row.push_str(&format!("\tsuggestion={suggestion}"));
+        }
+        if let Some(endpoint) = d.endpoint {
+            row.push_str(&format!("\tendpoint={endpoint}"));
+        }
+        if let Some(status) = d.status {
+            row.push_str(&format!("\tstatus={status}"));
+        }
+        if let Some(timing) = d.timing {
+            row.push_str(&format!(
+                "\telapsed_ms={}\tbudget_ms={}",
+                timing.elapsed_ms, timing.budget_ms
+            ));
         }
         row.push_str(&format!("\tproject_root={}", d.project_root));
     }
@@ -1920,6 +2377,7 @@ fn append_hook_adoption_event_with_detail(
         None,
         workflow_name,
         outcome_label,
+        RowStamp::default(),
         detail.as_ref(),
     );
     append_adoption_row(log_path, &row)
@@ -1934,7 +2392,14 @@ fn append_hook_adoption_event(
 ) -> std::io::Result<()> {
     append_adoption_row(
         log_path,
-        &adoption_row(session_id, None, workflow_name, outcome_label, None),
+        &adoption_row(
+            session_id,
+            None,
+            workflow_name,
+            outcome_label,
+            RowStamp::default(),
+            None,
+        ),
     )
 }
 
@@ -2007,6 +2472,9 @@ fn load_hook_adoption_snapshot_from_path(
         if workflow == HookWorkflow::RepoStart && snapshot.first_repo_start.is_none() {
             snapshot.first_repo_start = Some(outcome);
         }
+        if workflow == HookWorkflow::PostEditImpact && reason == Some("impact_pending") {
+            snapshot.impact_pending += 1;
+        }
         if let Some(counts) = snapshot.counts_mut(workflow) {
             counts.record(outcome);
             if matches!(outcome, HookOutcome::NoSidecar | HookOutcome::SidecarError) {
@@ -2057,15 +2525,6 @@ fn load_hook_adoption_snapshot_at(
     .unwrap_or_default();
     snapshot.scope = Some(format!("session {session}, {lifetime}"));
     snapshot
-}
-
-/// Make a synchronous enrichment GET to `127.0.0.1:{port}{path}?{query}`.
-///
-/// Uses a raw `TcpStream` (no HTTP client crate) so there is no async runtime
-/// and the startup cost is near zero. A 503 is kept distinct from transport
-/// failure so an index-loading refusal is not reported as a dead sidecar.
-fn sync_enrichment_http_get(port: u16, path: &str, query: String) -> EnrichmentHttpResult {
-    sync_enrichment_http_get_with_timeout(port, path, query, HTTP_TIMEOUT)
 }
 
 /// Minimal percent-encoding for query parameter values.
@@ -2248,7 +2707,42 @@ mod tests {
         );
     }
 
-    fn fixture_http_response(response: Vec<u8>, hold_open: bool) -> anyhow::Result<HttpResponse> {
+    #[test]
+    fn a_pending_impact_answer_is_not_context() {
+        assert_eq!(
+            classify_enrichment_response(HttpResponse {
+                status_code: 202,
+                body: "must not be injected".to_string(),
+            }),
+            EnrichmentHttpResult::Pending
+        );
+    }
+
+    #[test]
+    fn impact_requests_carry_the_time_left_minus_the_answer_margin() {
+        let left = Duration::from_millis(300);
+        assert_eq!(
+            with_impact_budget(
+                "/v1/sessions/s/sidecar/impact",
+                "path=a.rs".to_string(),
+                left
+            ),
+            "path=a.rs&budget_ms=275"
+        );
+        assert_eq!(
+            with_impact_budget("/impact", String::new(), Duration::from_millis(10)),
+            "budget_ms=0"
+        );
+        assert_eq!(
+            with_impact_budget("/outline", "path=a.rs".to_string(), left),
+            "path=a.rs"
+        );
+    }
+
+    fn fixture_http_response(
+        response: Vec<u8>,
+        hold_open: bool,
+    ) -> Result<HttpResponse, HttpError> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fixture");
         let port = listener.local_addr().expect("fixture address").port();
         let server = std::thread::spawn(move || {
@@ -2275,11 +2769,11 @@ mod tests {
                 let _ = stream.read(&mut chunk);
             }
         });
-        let result = sync_http_response_with_timeout(
+        let result = sync_http_response_until(
             port,
             "/v1/context",
             String::new(),
-            Duration::from_millis(50),
+            Instant::now() + Duration::from_millis(50),
         );
         server.join().expect("fixture server");
         result
@@ -2333,6 +2827,27 @@ mod tests {
     fn unframed_open_http_response_respects_deadline() {
         let response = b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\npartial";
         assert!(fixture_http_response(response.to_vec(), true).is_err());
+    }
+
+    #[test]
+    fn a_request_with_no_time_left_is_not_sent_rather_than_timed_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let deadline = Instant::now();
+
+        assert_eq!(
+            sync_enrichment_http_get(port, "/outline", String::new(), deadline),
+            EnrichmentHttpResult::NotSent
+        );
+        assert_eq!(
+            sync_http_response_until(port, "/outline", String::new(), deadline),
+            Err(HttpError::NotSent)
+        );
+        assert!(
+            listener.accept().is_err(),
+            "a request with no time left never connects"
+        );
     }
 
     // --- parse_stdin_input ---
@@ -2463,6 +2978,100 @@ mod tests {
             query.contains("src/new.rs"),
             "Write must include file path; got: {query}"
         );
+    }
+
+    #[test]
+    fn network_budget_matches_each_tracked_workflow() {
+        use HookWorkflow::{PostEditImpact, PromptContext, RepoStart, SourceRead, SourceSearch};
+        let ms = Duration::from_millis;
+        let cases = [
+            (PostEditImpact, true, ms(8000)),
+            (SourceRead, true, ms(1000)),
+            (SourceSearch, true, ms(1000)),
+            (PostEditImpact, false, ms(300)),
+            (SourceRead, false, ms(300)),
+            (SourceSearch, false, ms(300)),
+            (RepoStart, false, ms(500)),
+            (RepoStart, true, ms(500)),
+            (PromptContext, false, ms(500)),
+            (PromptContext, true, ms(500)),
+        ];
+        for (workflow, background, expected) in cases {
+            assert_eq!(
+                network_budget(workflow, background),
+                expected,
+                "{workflow:?} background={background}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_failures_keep_refused_and_unanswered_apart() {
+        let closed_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.local_addr().expect("address").port()
+        };
+        assert_eq!(
+            sync_http_response_until(
+                closed_port,
+                "/outline",
+                String::new(),
+                Instant::now() + Duration::from_secs(1)
+            ),
+            Err(HttpError::ConnectFailed)
+        );
+        assert_eq!(
+            sync_http_response_until(
+                closed_port,
+                "/outline",
+                String::new(),
+                Instant::now() + CONNECT_DEADLINE / 4
+            ),
+            Err(HttpError::ConnectFailed),
+            "a port that never accepted is unreachable even when the budget ends before the refusal"
+        );
+
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind silent");
+        let silent_port = silent.local_addr().expect("silent address").port();
+        let started = Instant::now();
+        assert_eq!(
+            sync_http_response_until(
+                silent_port,
+                "/outline",
+                String::new(),
+                started + Duration::from_millis(300)
+            ),
+            Err(HttpError::DeadlinePassed)
+        );
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        drop(silent);
+    }
+
+    #[test]
+    fn test_endpoint_for_file_tools_skip_absolute_paths_outside_the_workspace() {
+        let repo = TempDir::new().unwrap();
+        let elsewhere = TempDir::new().unwrap();
+        let cwd = repo.path().to_string_lossy().into_owned();
+        let outside = elsewhere.path().join("lib.rs");
+        let inside = repo.path().join("src").join("lib.rs");
+        for (tool, subcommand) in [
+            ("Read", HookSubcommand::Read),
+            ("Edit", HookSubcommand::Edit),
+            ("Write", HookSubcommand::Write),
+        ] {
+            let input = make_input(tool, Some(&outside.to_string_lossy()), None, &cwd);
+            assert_eq!(
+                endpoint_for(Some(&subcommand), &input),
+                None,
+                "{tool} of a file outside the workspace has nothing to ask"
+            );
+            let input = make_input(tool, Some(&inside.to_string_lossy()), None, &cwd);
+            let (_, query) = endpoint_for(Some(&subcommand), &input).expect("in-workspace route");
+            assert!(
+                query.contains("path=src/lib.rs"),
+                "{tool} inside the workspace keeps its relative route: {query}"
+            );
+        }
     }
 
     #[test]
@@ -2680,37 +3289,6 @@ mod tests {
 
     // --- helpers ---
 
-    // --- pre_tool_suggestion ---
-
-    #[test]
-    fn test_pre_tool_suggestion_grep_suggests_search_text() {
-        let input = HookInput {
-            tool_name: Some("Grep".to_string()),
-            tool_input: Some(HookToolInput {
-                pattern: Some("helper".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let s = pre_tool_suggestion_for(&input, crate::cli::InitSurface::Full);
-        assert!(s.contains("search_text"), "should suggest search_text: {s}");
-        assert!(
-            s.contains("helper"),
-            "should include the query in the hint: {s}"
-        );
-    }
-
-    fn large_source_repo() -> tempfile::TempDir {
-        let repo = tempfile::TempDir::new().unwrap();
-        std::fs::create_dir_all(repo.path().join("src")).unwrap();
-        std::fs::write(
-            repo.path().join("src").join("main.rs"),
-            "x".repeat(crate::sidecar::handlers::READ_HOOK_MIN_FILE_BYTES as usize),
-        )
-        .unwrap();
-        repo
-    }
-
     fn read_input(
         file_path: &str,
         cwd: &str,
@@ -2726,224 +3304,11 @@ mod tests {
     }
 
     #[test]
-    fn test_pre_tool_suggestion_read_skips_windowed_and_small_reads() {
-        let repo = large_source_repo();
-        std::fs::write(repo.path().join("src").join("small.rs"), "fn small() {}\n").unwrap();
-        let cwd = repo.path().to_string_lossy().into_owned();
-        let full = crate::cli::InitSurface::Full;
-        assert!(
-            !pre_tool_suggestion_for(&read_input("src/main.rs", &cwd, None, None), full).is_empty()
-        );
-        assert_eq!(
-            pre_tool_suggestion_for(&read_input("src/main.rs", &cwd, Some(40), None), full),
-            ""
-        );
-        assert_eq!(
-            pre_tool_suggestion_for(&read_input("src/main.rs", &cwd, None, Some(110)), full),
-            ""
-        );
-        assert_eq!(
-            pre_tool_suggestion_for(&read_input("src/small.rs", &cwd, None, None), full),
-            ""
-        );
-        assert_eq!(
-            pre_tool_suggestion_for(&read_input("src/missing.rs", &cwd, None, None), full),
-            ""
-        );
-    }
-
-    #[test]
     fn test_endpoint_for_windowed_read_asks_nothing() {
         let input = read_input("/abs/src/foo.rs", "/abs", Some(40), Some(70));
         assert_eq!(endpoint_for(Some(&HookSubcommand::Read), &input), None);
         let input = read_input("/abs/src/foo.rs", "/abs", None, Some(70));
         assert_eq!(endpoint_for(Some(&HookSubcommand::Read), &input), None);
-    }
-
-    #[test]
-    fn test_pre_tool_suggestion_read_source_suggests_get_file_context() {
-        let repo = large_source_repo();
-        let input = HookInput {
-            tool_name: Some("Read".to_string()),
-            tool_input: Some(HookToolInput {
-                file_path: Some("src/main.rs".to_string()),
-                ..Default::default()
-            }),
-            cwd: Some(repo.path().to_string_lossy().into_owned()),
-            ..Default::default()
-        };
-        let s = pre_tool_suggestion_for(&input, crate::cli::InitSurface::Full);
-        assert!(
-            s.contains("get_file_context"),
-            "should suggest get_file_context for source: {s}"
-        );
-        assert!(
-            s.contains("src/main.rs"),
-            "should include the path hint: {s}"
-        );
-    }
-
-    #[test]
-    fn test_pre_tool_suggestion_read_markdown_is_empty() {
-        // PR 2 keeps docs/config conservative at hook time.
-        let input = HookInput {
-            tool_name: Some("Read".to_string()),
-            tool_input: Some(HookToolInput {
-                file_path: Some("docs/README.md".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let s = pre_tool_suggestion_for(&input, crate::cli::InitSurface::Full);
-        assert!(
-            s.is_empty(),
-            "should stay pass-through for markdown reads: {s}"
-        );
-    }
-
-    #[test]
-    fn test_pre_tool_suggestion_read_csv_is_empty() {
-        // CSV is still non-source — should not suggest
-        let input = HookInput {
-            tool_name: Some("Read".to_string()),
-            tool_input: Some(HookToolInput {
-                file_path: Some("data/export.csv".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let s = pre_tool_suggestion_for(&input, crate::cli::InitSurface::Full);
-        assert!(s.is_empty(), "should not suggest for .csv files: {s}");
-    }
-
-    #[test]
-    fn test_pre_tool_suggestion_glob_suggests_search_files() {
-        let input = HookInput {
-            tool_name: Some("Glob".to_string()),
-            ..Default::default()
-        };
-        let s = pre_tool_suggestion_for(&input, crate::cli::InitSurface::Full);
-        assert!(
-            s.contains("search_files"),
-            "should suggest search_files: {s}"
-        );
-    }
-
-    #[test]
-    fn test_pre_tool_suggestion_names_only_tools_the_surface_serves() {
-        use crate::cli::InitSurface::{Code, Compact, Full};
-        let grep = HookInput {
-            tool_name: Some("Grep".to_string()),
-            tool_input: Some(HookToolInput {
-                pattern: Some("helper".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let edit = HookInput {
-            tool_name: Some("Edit".to_string()),
-            ..Default::default()
-        };
-        let code = pre_tool_suggestion_for(&grep, Code);
-        assert!(
-            code.contains("code_execute with search_text(query=\"helper\")"),
-            "{code}"
-        );
-        assert!(pre_tool_suggestion_for(&edit, Code).contains("symforge_edit"));
-        assert!(!pre_tool_suggestion_for(&edit, Code).contains("replace_symbol_body"));
-        assert!(pre_tool_suggestion_for(&grep, Compact).contains("symforge"));
-        assert!(!pre_tool_suggestion_for(&grep, Compact).contains("code_execute"));
-        assert!(pre_tool_suggestion_for(&edit, Full).contains("replace_symbol_body"));
-    }
-
-    #[test]
-    fn test_pre_tool_suggestion_edit_suggests_replace_symbol_body() {
-        let input = HookInput {
-            tool_name: Some("Edit".to_string()),
-            ..Default::default()
-        };
-        let s = pre_tool_suggestion_for(&input, crate::cli::InitSurface::Full);
-        assert!(
-            s.contains("replace_symbol_body"),
-            "should suggest replace_symbol_body: {s}"
-        );
-    }
-
-    #[test]
-    fn test_pre_tool_suggestion_read_outside_workspace_is_empty() {
-        // B5: Read of a %TEMP%-style path outside the repo root must not hint —
-        // get_file_context cannot serve paths outside every indexed root.
-        let temp_target = std::env::temp_dir()
-            .join("claude")
-            .join("tasks")
-            .join("1.output");
-        let input = HookInput {
-            tool_name: Some("Read".to_string()),
-            tool_input: Some(HookToolInput {
-                file_path: Some(temp_target.to_string_lossy().into_owned()),
-                ..Default::default()
-            }),
-            cwd: Some("/repo".to_string()),
-            ..Default::default()
-        };
-        let s = pre_tool_suggestion_for(&input, crate::cli::InitSurface::Full);
-        assert!(s.is_empty(), "should not hint outside the workspace: {s}");
-    }
-
-    #[test]
-    fn test_pre_tool_suggestion_read_in_repo_absolute_still_hints() {
-        // In-repo absolute path under cwd keeps the hint. Use a real absolute
-        // path so the check is exercised on every platform.
-        let repo = large_source_repo();
-        let cwd = repo.path().to_path_buf();
-        let target = cwd.join("src").join("main.rs");
-        let input = HookInput {
-            tool_name: Some("Read".to_string()),
-            tool_input: Some(HookToolInput {
-                file_path: Some(target.to_string_lossy().into_owned()),
-                ..Default::default()
-            }),
-            cwd: Some(cwd.to_string_lossy().into_owned()),
-            ..Default::default()
-        };
-        let s = pre_tool_suggestion_for(&input, crate::cli::InitSurface::Full);
-        assert!(
-            s.contains("get_file_context"),
-            "in-repo absolute read should still hint: {s}"
-        );
-    }
-
-    #[test]
-    fn test_pre_tool_suggestion_grep_outside_workspace_is_empty() {
-        // B5: Grep scoped to a directory outside the repo root must not hint.
-        let temp_dir = std::env::temp_dir().join("scratch");
-        let input = HookInput {
-            tool_name: Some("Grep".to_string()),
-            tool_input: Some(HookToolInput {
-                pattern: Some("helper".to_string()),
-                path: Some(temp_dir.to_string_lossy().into_owned()),
-                ..Default::default()
-            }),
-            cwd: Some("/repo".to_string()),
-            ..Default::default()
-        };
-        let s = pre_tool_suggestion_for(&input, crate::cli::InitSurface::Full);
-        assert!(
-            s.is_empty(),
-            "should not hint for grep outside the workspace: {s}"
-        );
-    }
-
-    #[test]
-    fn test_pre_tool_workflow_classifies_source_read() {
-        let input = make_input("Read", Some("/repo/src/lib.rs"), None, "/repo");
-        assert_eq!(pre_tool_workflow(&input), HookWorkflow::SourceRead);
-    }
-
-    #[test]
-    fn test_pre_tool_workflow_leaves_non_source_read_as_passthrough() {
-        let input = make_input("Read", Some("/repo/docs/guide.md"), None, "/repo");
-        assert_eq!(pre_tool_workflow(&input), HookWorkflow::PassThrough);
     }
 
     #[test]
@@ -2983,16 +3348,6 @@ mod tests {
             workflow_for_subcommand(Some(&HookSubcommand::PromptSubmit), &input),
             HookWorkflow::PromptContext
         );
-    }
-
-    #[test]
-    fn test_pre_tool_suggestion_unknown_tool_is_empty() {
-        let input = HookInput {
-            tool_name: Some("Bash".to_string()),
-            ..Default::default()
-        };
-        let s = pre_tool_suggestion_for(&input, crate::cli::InitSurface::Full);
-        assert!(s.is_empty(), "should not suggest for unknown tools: {s}");
     }
 
     #[test]
@@ -3059,7 +3414,14 @@ mod tests {
         let row = |session, workflow, outcome| {
             append_adoption_row(
                 &log_path,
-                &adoption_row(Some(session), Some(&lifetime), workflow, outcome, None),
+                &adoption_row(
+                    Some(session),
+                    Some(&lifetime),
+                    workflow,
+                    outcome,
+                    RowStamp::default(),
+                    None,
+                ),
             )
             .unwrap()
         };
@@ -3102,6 +3464,24 @@ mod tests {
     }
 
     #[test]
+    fn test_adoption_loader_counts_post_edit_answers_given_before_publication() {
+        let tmp = TempDir::new().unwrap();
+        let log_path = tmp.path().join("hook-adoption.log");
+        std::fs::write(
+            &log_path,
+            "s\tpost-edit-impact\trouted\treason=impact_pending\n\
+             s\tpost-edit-impact\tdaemon-fallback\treason=impact_pending\n\
+             s\tpost-edit-impact\trouted\n",
+        )
+        .unwrap();
+        let snapshot = load_hook_adoption_snapshot_from_path(&log_path, Some("s"), None).unwrap();
+        assert_eq!(snapshot.post_edit_impact.routed, 2);
+        assert_eq!(snapshot.post_edit_impact.daemon_fallback, 1);
+        assert_eq!(snapshot.impact_pending, 2);
+        assert!(snapshot.fail_open_reasons.is_empty());
+    }
+
+    #[test]
     fn test_adoption_loader_parses_extra_columns_and_tallies_reasons() {
         let tmp = TempDir::new().unwrap();
         let log_path = tmp.path().join("hook-adoption.log");
@@ -3137,6 +3517,7 @@ mod tests {
                 Some(lifetime),
                 "source-read",
                 outcome,
+                RowStamp::default(),
                 None,
             );
             append_adoption_row(&log_path, &row).unwrap();
@@ -3167,7 +3548,14 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let log_path = tmp.path().join("hook-adoption.log");
         let row = |session, lifetime, outcome| {
-            adoption_row(Some(session), lifetime, "source-read", outcome, None)
+            adoption_row(
+                Some(session),
+                lifetime,
+                "source-read",
+                outcome,
+                RowStamp::default(),
+                None,
+            )
         };
         std::fs::write(
             rotated_adoption_log_path(&log_path),
@@ -3226,6 +3614,7 @@ mod tests {
                             Some("pid:1"),
                             "source-read",
                             "routed",
+                            RowStamp::default(),
                             None,
                         );
                         append_adoption_row(log_path, &line).unwrap();
@@ -3311,15 +3700,15 @@ mod tests {
                         let session = format!("w{writer}");
                         let detail = HookOutcomeDetail {
                             reason: "http_failure",
-                            searched_path: None,
-                            suggestion: None,
                             project_root: long_root,
+                            ..HookOutcomeDetail::default()
                         };
                         let row = adoption_row(
                             Some(&session),
                             Some("pid:1"),
                             "source-read",
                             "sidecar-error",
+                            RowStamp::default(),
                             Some(&detail),
                         );
                         append_adoption_row(log_path, &row).unwrap();
@@ -3336,6 +3725,252 @@ mod tests {
             assert!(columns[0].starts_with('w'), "torn row: {line:.80}");
             assert_eq!(columns[5].len(), "project_root=".len() + 2_000);
         }
+    }
+
+    fn row_column<'a>(row: &'a str, key: &str) -> Option<&'a str> {
+        row.trim_end()
+            .split('\t')
+            .find_map(|column| column.strip_prefix(key)?.strip_prefix('='))
+    }
+
+    #[test]
+    fn adoption_row_stamps_time_and_only_a_clean_claude_session_id() {
+        let input: HookInput =
+            serde_json::from_str(r#"{"tool_name":"Read","session_id":"probe"}"#).unwrap();
+        let now = unix_millis_now().unwrap();
+        let row = adoption_row(
+            Some("s"),
+            None,
+            "source-read",
+            "routed",
+            RowStamp {
+                at_ms: unix_millis_now(),
+                hook_session: input.session_id.as_deref(),
+                waited_ms: None,
+            },
+            None,
+        );
+        let ts: u128 = row_column(&row, "ts").expect("ts column").parse().unwrap();
+        assert!(ts.abs_diff(now) <= 1_000, "ts={ts} now={now}");
+        assert_eq!(row_column(&row, "hook_session"), Some("probe"));
+        assert!(row.starts_with("s\tsource-read\trouted\tlifetime=-\t"));
+
+        let too_long = "a".repeat(MAX_LOGGED_HOOK_SESSION_LEN + 1);
+        for unclean in ["has\ttab", "new\nline", "a b", "", too_long.as_str()] {
+            let row = adoption_row(
+                Some("s"),
+                None,
+                "source-read",
+                "routed",
+                RowStamp {
+                    at_ms: None,
+                    hook_session: Some(unclean),
+                    waited_ms: None,
+                },
+                None,
+            );
+            assert!(
+                !row.contains("hook_session="),
+                "{unclean:?} must not be logged: {row:?}"
+            );
+            assert_eq!(row.matches('\n').count(), 1);
+        }
+        let longest = "a".repeat(MAX_LOGGED_HOOK_SESSION_LEN);
+        assert!(is_loggable_hook_session(&longest));
+    }
+
+    #[test]
+    fn adoption_loader_tallies_are_unchanged_by_stamp_columns() {
+        let tmp = TempDir::new().unwrap();
+        let plain_path = tmp.path().join("plain.log");
+        let stamped_path = tmp.path().join("stamped.log");
+        let detail = HookOutcomeDetail {
+            reason: "timeout",
+            endpoint: Some("/impact"),
+            timing: Some(RequestTiming {
+                elapsed_ms: 8_001,
+                budget_ms: 8_000,
+            }),
+            project_root: "/r",
+            ..HookOutcomeDetail::default()
+        };
+        let rows = [
+            ("s", Some("pid:7"), "source-read", "routed", None),
+            (
+                "s",
+                Some("pid:7"),
+                "post-edit-impact",
+                "sidecar-error",
+                Some(&detail),
+            ),
+            ("s", Some("-"), "repo-start", "no-sidecar", None),
+            ("other", Some("pid:7"), "prompt-context", "routed", None),
+        ];
+        for (session, lifetime, workflow, outcome, detail) in rows {
+            let plain = adoption_row(
+                Some(session),
+                lifetime,
+                workflow,
+                outcome,
+                RowStamp::default(),
+                detail,
+            );
+            let stamped = adoption_row(
+                Some(session),
+                lifetime,
+                workflow,
+                outcome,
+                RowStamp {
+                    at_ms: Some(1_764_590_400_000),
+                    hook_session: Some("claude-session-1"),
+                    waited_ms: Some(1_250),
+                },
+                detail,
+            );
+            append_adoption_row(&plain_path, &plain).unwrap();
+            append_adoption_row(&stamped_path, &stamped).unwrap();
+        }
+        for (session, lifetime) in [(None, None), (Some("s"), None), (Some("s"), Some("pid:7"))] {
+            assert_eq!(
+                load_hook_adoption_snapshot_from_path(&stamped_path, session, lifetime).unwrap(),
+                load_hook_adoption_snapshot_from_path(&plain_path, session, lifetime).unwrap(),
+                "filters {session:?} {lifetime:?}"
+            );
+        }
+        assert!(
+            std::fs::read_to_string(&stamped_path)
+                .unwrap()
+                .contains("\tts=1764590400000\thook_session=claude-session-1\twaited_ms=1250\t")
+        );
+    }
+
+    fn listed(root: &Path) -> DaemonProjectEntry {
+        DaemonProjectEntry {
+            project_id: crate::daemon::project_key(root),
+            canonical_root: crate::paths::normalized_path_string(
+                &dunce::canonicalize(root).unwrap(),
+            ),
+            session_count: 1,
+        }
+    }
+
+    #[test]
+    fn a_file_belongs_to_the_longest_listed_root_including_unlisted_nested_checkouts() {
+        let tmp = TempDir::new().unwrap();
+        let outer = tmp.path().join("outer");
+        let inner = outer.join("libs").join("inner");
+        let unlisted_checkout = outer.join("worktrees").join("w");
+        for folder in [&outer, &inner, &unlisted_checkout] {
+            std::fs::create_dir_all(folder.join("src")).unwrap();
+            std::fs::create_dir_all(folder.join(".git")).unwrap();
+            std::fs::write(folder.join("src").join("a.rs"), "fn a() {}\n").unwrap();
+        }
+        std::fs::write(outer.join("top.rs"), "fn top() {}\n").unwrap();
+        let projects = [listed(&outer), listed(&inner)];
+        let key = |path: &Path| canonical_match_key(path);
+
+        let found = listed_project_for_file(&projects, &inner.join("src").join("a.rs")).unwrap();
+        assert_eq!(key(&found.root), key(&inner));
+        assert_eq!(key(&found.file), key(&inner.join("src").join("a.rs")));
+
+        let found = listed_project_for_file(&projects, &outer.join("top.rs")).unwrap();
+        assert_eq!(
+            key(&found.root),
+            key(&outer),
+            "the root's own .git counts for nothing"
+        );
+        assert!(found.is_folder(&outer));
+        assert!(!found.is_folder(&inner));
+
+        let found = listed_project_for_file(&projects, &unlisted_checkout.join("src").join("a.rs"))
+            .expect("the outer index covers an unlisted checkout nested in it");
+        assert_eq!(key(&found.root), key(&outer));
+        assert!(listed_project_for_file(&projects, &tmp.path().join("elsewhere.rs")).is_none());
+        let sibling = tmp.path().join("outer-sibling");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(sibling.join("b.rs"), "fn b() {}\n").unwrap();
+        assert!(
+            listed_project_for_file(&projects, &sibling.join("b.rs")).is_none(),
+            "a shared name prefix is not containment"
+        );
+    }
+
+    fn answered_view(projects: Vec<DaemonProjectEntry>) -> DaemonView {
+        let view = DaemonView::new(Instant::now());
+        assert!(
+            view.listing
+                .set(Ok(DaemonListing { port: 1, projects }))
+                .is_ok()
+        );
+        view
+    }
+
+    #[test]
+    fn an_unanswered_project_list_is_not_reported_as_an_unlisted_file() {
+        let tmp = TempDir::new().unwrap();
+        let outer = tmp.path().join("outer");
+        std::fs::create_dir_all(outer.join(".git")).unwrap();
+        std::fs::write(outer.join("top.rs"), "fn top() {}\n").unwrap();
+
+        let unanswered = DaemonView::new(Instant::now());
+        assert!(unanswered.listing.set(Err(DaemonMiss::NotServed)).is_ok());
+        assert!(matches!(
+            unanswered.project_for_file(&outer.join("top.rs"), Instant::now()),
+            Err(DaemonMiss::NotServed)
+        ));
+
+        let answered = answered_view(vec![listed(&outer)]);
+        assert!(matches!(
+            answered.project_for_file(&tmp.path().join("elsewhere.rs"), Instant::now()),
+            Ok(None)
+        ));
+        assert!(matches!(
+            answered.project_for_file(&outer.join("top.rs"), Instant::now()),
+            Ok(Some(_))
+        ));
+    }
+
+    #[test]
+    fn a_session_subfolder_resolves_to_its_project_and_nested_checkouts_are_seen_inside_it() {
+        let tmp = TempDir::new().unwrap();
+        let outer = tmp.path().join("outer");
+        let inner = outer.join("libs").join("inner");
+        let own = outer.join("tools").join("own");
+        let frontend = outer.join("frontend");
+        for checkout in [&outer, &inner, &own] {
+            std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        }
+        std::fs::create_dir_all(inner.join("src")).unwrap();
+        std::fs::create_dir_all(&frontend).unwrap();
+        std::fs::write(inner.join("src").join("a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(outer.join("top.rs"), "fn top() {}\n").unwrap();
+        std::fs::write(frontend.join("app.ts"), "export {}\n").unwrap();
+        let view = answered_view(vec![listed(&outer), listed(&inner)]);
+
+        let found = view.project_enclosing_folder(&frontend).unwrap();
+        assert!(
+            found.is_folder(&outer),
+            "a subfolder belongs to its project"
+        );
+        assert!(
+            view.project_enclosing_folder(&own)
+                .is_some_and(|found| found.is_folder(&outer)),
+            "the outer index covers an unlisted checkout nested in it"
+        );
+
+        let nested_file = inner.join("src").join("a.rs");
+        assert!(in_nested_checkout(&nested_file, &outer));
+        assert!(!in_nested_checkout(&outer.join("top.rs"), &outer));
+        assert!(!in_nested_checkout(&frontend.join("app.ts"), &outer));
+        assert!(
+            !in_nested_checkout(&nested_file, &inner),
+            "the session folder's own .git counts for nothing"
+        );
+        let found = view
+            .project_for_file(&nested_file, Instant::now())
+            .unwrap()
+            .unwrap();
+        assert!(found.is_folder(&inner));
     }
 
     // ---- Hook-adoption metric regression tests ----
@@ -3441,7 +4076,11 @@ mod tests {
         let control = ControlStateDir::new(tmp.path().join("control"));
         record_hook_outcome_at(
             &control,
-            HookWorkflow::SourceRead,
+            RowOrigin {
+                workflow: HookWorkflow::SourceRead,
+                hook_session: None,
+                waited_ms: None,
+            },
             HookOutcome::Routed,
             Some("sess-wireup"),
             None,
@@ -3509,6 +4148,7 @@ mod tests {
             searched_path: Some("/repo/.symforge/sidecar.port"),
             suggestion: Some("start_mcp_session"),
             project_root: "/repo",
+            ..HookOutcomeDetail::default()
         };
         append_hook_adoption_event_with_detail(
             &log_path,
@@ -3540,6 +4180,7 @@ mod tests {
             searched_path: Some("/repo/.symforge/sidecar.port"),
             suggestion: Some("restart_sidecar"),
             project_root: "/repo",
+            ..HookOutcomeDetail::default()
         };
         append_hook_adoption_event_with_detail(
             &log_path,
@@ -3612,6 +4253,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sidecar_hint_refreshes_an_expired_marker_once() {
+        let tmp = TempDir::new().unwrap();
+        let control = ControlStateDir::new(tmp.path().join("control"));
+        let marker = crate::paths::control_state_path(&control, HOOK_HINT_MARKER);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, "").unwrap();
+        let two_hours_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+        std::fs::File::options()
+            .write(true)
+            .open(&marker)
+            .unwrap()
+            .set_modified(two_hours_ago)
+            .unwrap();
+
+        maybe_emit_sidecar_hint(Some(&control));
+        let refreshed = std::fs::metadata(&marker).unwrap().modified().unwrap();
+        let age = refreshed.elapsed().unwrap_or_default();
+        assert!(
+            age < Duration::from_secs(2),
+            "an expired marker must be refreshed when the hint prints; age {age:?}"
+        );
+
+        std::thread::sleep(Duration::from_millis(50));
+        maybe_emit_sidecar_hint(Some(&control));
+        assert_eq!(
+            std::fs::metadata(&marker).unwrap().modified().unwrap(),
+            refreshed,
+            "a refreshed marker must suppress the next hint"
+        );
+    }
+
     /// SF-STRESS-020: the sidecar hint must advertise a command the binary
     /// actually accepts. The previous `symforge --stdio` form was rejected by
     /// clap with exit 2, so first-run users following the hint hit an error.
@@ -3645,7 +4318,7 @@ mod tests {
                 ..Default::default()
             }),
             cwd: Some(cwd.to_string()),
-            prompt: None,
+            ..HookInput::default()
         }
     }
 }

@@ -15,11 +15,18 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::protocol::result_status::OutcomeClass;
+
+pub(crate) use backend::execute_op_on_generation_until;
 pub use backend::{
     CodeBackendError, CodeReadBackend, CodeReadCompleteness, CodeReadResult, DaemonCodeBackend,
-    DaemonCodeQueryRequest, DaemonCodeQueryResponse, LocalCodeBackend, execute_op_on_generation,
+    DaemonCodeQueryRequest, DaemonCodeQueryResponse, LocalCodeBackend, WithheldFileEntry,
+    WithheldReason, execute_op_on_generation,
 };
-pub use catalog::{CODE_READ_OPS, CodeReadOp, render_idioms, render_stubs};
+pub use catalog::{
+    CODE_READ_OPS, CODE_TOOL_OPS, CodeReadOp, CodeToolOp, render_idioms, render_stubs,
+    render_stubs_filtered, render_tool_stubs,
+};
 pub use runner::{CodeModeRunner, execute_script};
 
 /// Default maximum total interpreter CPU/wall feed time per script execution (10s).
@@ -42,6 +49,10 @@ pub const MAX_HOST_CALLS_CEILING: usize = 256;
 pub const DEFAULT_MAX_OUTPUT_CHARS: usize = 32_000;
 /// Hard ceiling on inline UTF-8 characters (256 Ki chars).
 pub const MAX_OUTPUT_CHARS_CEILING: usize = 256 * 1024;
+/// Default time one execution may spend waiting for a loading index.
+pub const DEFAULT_READY_WAIT: Duration = Duration::from_secs(5);
+/// Hard ceiling on the per-execution index readiness wait.
+pub const READY_WAIT_CEILING: Duration = Duration::from_secs(10);
 
 /// Resource limits enforced on a single stateless `CodeModeRunner` invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +66,8 @@ pub struct CodeModeLimits {
     /// True for CLI and local stdio MCP; false on shared/HTTP MCP transports.
     pub allow_spill_files: bool,
     pub lean_output: bool,
+    /// Total time one execution may spend retrying calls while the index loads.
+    pub ready_wait: Duration,
 }
 
 impl Default for CodeModeLimits {
@@ -67,6 +80,7 @@ impl Default for CodeModeLimits {
             max_output_chars: DEFAULT_MAX_OUTPUT_CHARS,
             allow_spill_files: true,
             lean_output: false,
+            ready_wait: DEFAULT_READY_WAIT,
         }
     }
 }
@@ -75,10 +89,11 @@ impl CodeModeLimits {
     /// Clamps caller-supplied overrides to hard ceilings and non-zero floors.
     #[must_use]
     pub fn clamped(self) -> Self {
+        let max_feed_duration = self
+            .max_feed_duration
+            .clamp(Duration::from_millis(1), MAX_FEED_DURATION_CEILING);
         Self {
-            max_feed_duration: self
-                .max_feed_duration
-                .clamp(Duration::from_millis(1), MAX_FEED_DURATION_CEILING),
+            max_feed_duration,
             max_memory_bytes: self
                 .max_memory_bytes
                 .clamp(64 * 1024, MAX_MEMORY_BYTES_CEILING),
@@ -89,6 +104,10 @@ impl CodeModeLimits {
             max_output_chars: self.max_output_chars.clamp(256, MAX_OUTPUT_CHARS_CEILING),
             allow_spill_files: self.allow_spill_files,
             lean_output: self.lean_output,
+            ready_wait: self
+                .ready_wait
+                .min(READY_WAIT_CEILING)
+                .min(max_feed_duration),
         }
     }
 }
@@ -140,6 +159,14 @@ pub struct CodeReadNotice {
     pub completeness: CodeReadCompleteness,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub withheld: Vec<crate::protocol::withheld::WithheldMeta>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub omitted_rows_each: bool,
+    #[serde(default, skip_serializing_if = "no_more_calls")]
+    pub more_calls: usize,
+}
+
+fn no_more_calls(count: &usize) -> bool {
+    *count == 0
 }
 
 /// Structured JSON outcome of one `CodeModeRunner` execution.
@@ -162,6 +189,79 @@ pub struct ExecuteOutcome {
     pub total_bytes: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ExecuteErrorInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial: Option<serde_json::Value>,
+    #[serde(skip)]
+    pub failed_calls: usize,
+    #[serde(skip)]
+    pub missed_calls: usize,
+    #[serde(skip)]
+    pub failure_kinds: Vec<String>,
     #[serde(skip)]
     pub lean_text: Option<String>,
+}
+
+impl ExecuteOutcome {
+    #[must_use]
+    pub fn outcome_class(&self) -> OutcomeClass {
+        match self.status {
+            ExecuteStatus::Ok
+                if self.calls > 0 && self.failed_calls + self.missed_calls >= self.calls =>
+            {
+                let all_failed = self.failed_calls >= self.calls;
+                self.failure_kinds
+                    .iter()
+                    .map(|kind| failure_class(kind))
+                    .filter(|class| {
+                        all_failed
+                            || matches!(
+                                class,
+                                OutcomeClass::NotFound
+                                    | OutcomeClass::EmptyResult
+                                    | OutcomeClass::Ambiguous
+                            )
+                    })
+                    .max_by_key(|class| failure_rank(*class))
+                    .unwrap_or(if all_failed {
+                        OutcomeClass::InternalFailure
+                    } else {
+                        OutcomeClass::EmptyResult
+                    })
+            }
+            ExecuteStatus::Ok => OutcomeClass::Found,
+            ExecuteStatus::Error
+                if self
+                    .error
+                    .as_ref()
+                    .is_some_and(|error| error.kind == runner::DAEMON_TRANSPORT) =>
+            {
+                OutcomeClass::InternalFailure
+            }
+            ExecuteStatus::Error => OutcomeClass::InvalidRequest,
+        }
+    }
+}
+
+fn failure_class(kind: &str) -> OutcomeClass {
+    match kind {
+        "not_found" => OutcomeClass::NotFound,
+        runner::EMPTY_RESULT => OutcomeClass::EmptyResult,
+        "ambiguous_symbol" | "incomplete" => OutcomeClass::Ambiguous,
+        "invalid_request" | "invalid_path" | "policy_withheld" | runner::NOT_AVAILABLE => {
+            OutcomeClass::InvalidRequest
+        }
+        _ => OutcomeClass::InternalFailure,
+    }
+}
+
+fn failure_rank(class: OutcomeClass) -> u8 {
+    match class {
+        OutcomeClass::InternalFailure => 4,
+        OutcomeClass::InvalidRequest => 3,
+        OutcomeClass::Ambiguous => 2,
+        OutcomeClass::NotFound => 1,
+        _ => 0,
+    }
 }

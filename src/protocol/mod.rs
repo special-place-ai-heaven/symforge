@@ -7,6 +7,7 @@ pub(crate) mod edit_format;
 pub mod edit_hooks;
 pub mod edit_plan;
 pub(crate) mod edit_tools;
+mod elicitation;
 pub mod explore;
 pub mod format;
 pub mod investigation;
@@ -50,6 +51,17 @@ use rmcp::model::{
 };
 use rmcp::service::RequestContext;
 use rmcp::{ServerHandler, tool_handler};
+
+tokio::task_local! {
+    static CODE_EXECUTE_NO_PROXY_RETRY: bool;
+}
+
+pub(crate) async fn with_code_execute_no_proxy_retry<F, T>(future: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    CODE_EXECUTE_NO_PROXY_RETRY.scope(true, future).await
+}
 
 use crate::domain::{
     CapabilityStatus, CapabilityUnavailableReason, ControlStateDir, ProjectStateDir, StatePlacement,
@@ -214,6 +226,7 @@ pub struct SymForgeServer {
     /// state so local stdio tools can keep using the latest project root after
     /// `index_folder` rebinds the server to a new workspace.
     pub(crate) repo_root: Arc<RwLock<Option<PathBuf>>>,
+    pub(crate) code_mode_activation_lane: Arc<tokio::sync::Mutex<()>>,
     /// Persistence placement selected for the currently bound project.
     ///
     /// Kept beside `repo_root` so checkpoint/reset paths consume the same typed
@@ -306,9 +319,7 @@ pub struct SymForgeServer {
     /// on the one server `/mcp` dispatches through, which routes each call to a
     /// registry entry; the entries themselves carry `None`.
     pub(crate) serve_projects: Option<Arc<serve_projects::ServeProjects>>,
-    /// SEP-2663 (`io.modelcontextprotocol/tasks`) in-memory task store shared
-    /// across every cloned protocol handle (`stdio` and `/mcp` HTTP).
-    pub(crate) task_manager: rmcp::task_manager::TaskManager,
+    confirmations: Arc<elicitation::Confirmations>,
 }
 
 fn default_analytics_db_path(project_state_dir: Option<&ProjectStateDir>) -> PathBuf {
@@ -435,6 +446,7 @@ impl SymForgeServer {
             watcher_info,
             watcher_handle: Arc::new(Mutex::new(None)),
             repo_root: Arc::new(RwLock::new(repo_root)),
+            code_mode_activation_lane: Arc::new(tokio::sync::Mutex::new(())),
             state_placement: Arc::new(RwLock::new(state_placement)),
             control_state_dir: crate::paths::process_control_state_placement()
                 .directory()
@@ -458,7 +470,7 @@ impl SymForgeServer {
             #[cfg(feature = "server")]
             ledger_writes: Arc::new(LedgerWriteTracker::default()),
             serve_projects: None,
-            task_manager: rmcp::task_manager::TaskManager::new(),
+            confirmations: Arc::new(elicitation::Confirmations::default()),
         }
     }
 
@@ -515,6 +527,7 @@ impl SymForgeServer {
             watcher_info: Arc::new(Mutex::new(WatcherInfo::default())),
             watcher_handle: Arc::new(Mutex::new(None)),
             repo_root: Arc::new(RwLock::new(repo_root)),
+            code_mode_activation_lane: Arc::new(tokio::sync::Mutex::new(())),
             state_placement: Arc::new(RwLock::new(state_placement)),
             control_state_dir: Some(daemon_client.control_state_dir().clone()),
             persistence_health: Arc::new(RwLock::new(persistence_health)),
@@ -538,7 +551,7 @@ impl SymForgeServer {
             #[cfg(feature = "server")]
             ledger_writes: Arc::new(LedgerWriteTracker::default()),
             serve_projects: None,
-            task_manager: rmcp::task_manager::TaskManager::new(),
+            confirmations: Arc::new(elicitation::Confirmations::default()),
         }
     }
 
@@ -1355,6 +1368,15 @@ impl SymForgeServer {
             }
         }
 
+        if CODE_EXECUTE_NO_PROXY_RETRY
+            .try_with(|enabled| *enabled)
+            .unwrap_or(false)
+        {
+            return Some(format!(
+                "Error: daemon_transport: {tool_name} failed during its single code_execute attempt; the operation may have run. Check repository state before attempting it again."
+            ));
+        }
+
         if was_degraded {
             // Bounded rediscovery: inside the cooldown, serve locally; past
             // it, fall through to the single-flight reconnect below so a
@@ -1987,6 +2009,10 @@ impl SymForgeServer {
             "health" => call!(health, tools::HealthInput),
             "health_compact" => self.health_compact().await,
             "conventions" => self.conventions().await,
+            "secret_findings" => call!(
+                secret_findings,
+                crate::codemode::backend::SecretFindingsInput
+            ),
             other => format!("dispatch_tool_for_tests: unknown tool '{other}'"),
         }
     }
@@ -2004,8 +2030,12 @@ impl SymForgeServer {
     ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
         // Feature 034: mirror production call_tool withheld scope so unit
         // harnesses observe `symforge/withheld` meta on admission refusals.
-        withheld::with_withheld_scope(self.dispatch_tool_result_for_tests_inner(tool_name, params))
-            .await
+        let mut result = withheld::with_withheld_scope(
+            self.dispatch_tool_result_for_tests_inner(tool_name, params),
+        )
+        .await?;
+        mask_strict_tool_result(&mut result);
+        Ok(result)
     }
 
     async fn dispatch_tool_result_for_tests_inner(
@@ -2070,6 +2100,10 @@ impl SymForgeServer {
                 call_statused!(symforge_edit_facade_tool, crate::stel::StelEditRequest)
             }
             "status" => call_statused!(status_stel_tool, crate::stel::StelStatusRequest),
+            "secret_findings" => call_statused!(
+                secret_findings_tool,
+                crate::codemode::backend::SecretFindingsInput
+            ),
             "secret_remediate" => {
                 call_statused!(
                     secret_remediate_tool,
@@ -2120,10 +2154,6 @@ impl ServerHandler for SymForgeServer {
             .enable_resources();
         if skills::any_skill_allowed_on_current_surface() {
             capabilities = capabilities.enable_skills_with_directory_read();
-        }
-        if self.serve_projects.is_none() && skills::tool_callable_on_current_surface("index_folder")
-        {
-            capabilities = capabilities.enable_tasks();
         }
         let config = ServerConfig::new(capabilities.build()).with_server_info(
             rmcp::model::Implementation::new("symforge", env!("CARGO_PKG_VERSION")),
@@ -2226,37 +2256,6 @@ impl ServerHandler for SymForgeServer {
         std::future::ready(skills::embedded_catalog().read_resource_directory(&request))
     }
 
-    fn get_task(
-        &self,
-        request: rmcp::model::GetTaskParams,
-        _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<rmcp::model::GetTaskResult, rmcp::ErrorData>> + Send + '_ {
-        std::future::ready(
-            self.task_manager
-                .get_task(&request.task_id)
-                .map(rmcp::model::GetTaskResult::new),
-        )
-    }
-
-    fn update_task(
-        &self,
-        request: rmcp::model::UpdateTaskParams,
-        _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<(), rmcp::ErrorData>> + Send + '_ {
-        std::future::ready(
-            self.task_manager
-                .update_task(&request.task_id, request.input_responses),
-        )
-    }
-
-    fn cancel_task(
-        &self,
-        request: rmcp::model::CancelTaskParams,
-        _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<(), rmcp::ErrorData>> + Send + '_ {
-        std::future::ready(self.task_manager.cancel_task(&request.task_id))
-    }
-
     fn read_resource(
         &self,
         request: ReadResourceRequestParams,
@@ -2330,61 +2329,6 @@ impl ServerHandler for SymForgeServer {
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
         surface_probe::enforce_compact_surface(request.name.as_ref())?;
-        // SEP-2663 (`io.modelcontextprotocol/tasks`): only hand off `index_folder`
-        // as an asynchronous task when the client explicitly declared task support
-        // and no multi-repo front refusal applies. Fast read/edit tools remain
-        // synchronous so callers never pay extra polling turns.
-        let client_supports_tasks = context
-            .client_capabilities()
-            .is_some_and(|caps| caps.supports_tasks());
-        if client_supports_tasks
-            && self.serve_projects.is_none()
-            && request.name.as_ref() == "index_folder"
-        {
-            let mut precheck_args = request.arguments.clone();
-            if let Err(mut refusal) =
-                self.refuse_invalid_arguments(request.name.as_ref(), &mut precheck_args)
-            {
-                let evidence = self
-                    .initial_project_evidence_for_call(request.arguments.as_ref())
-                    .await;
-                result_status::with_project_evidence_scope(evidence, async {
-                    result_status::attach_project_evidence_meta(&mut refusal.meta);
-                })
-                .await;
-                return Ok(rmcp::model::CallToolResponse::Complete(refusal));
-            }
-            let server = self.clone();
-            let version = context.protocol_version();
-            let task = self.task_manager.spawn(
-                rmcp::task_manager::TaskOptions::new()
-                    .with_status_message("Indexing workspace folder"),
-                move |task_ctx| {
-                    Box::pin(async move {
-                        if task_ctx.is_cancel_requested() {
-                            return Err(rmcp::task_manager::TaskExit::Cancelled);
-                        }
-                        let mut response = server
-                            .dispatch_gated_tool_call(request, context)
-                            .await
-                            .map_err(rmcp::task_manager::TaskExit::Error)?;
-                        attach_structured_output("index_folder", version.as_ref(), &mut response);
-                        match response {
-                            rmcp::model::CallToolResponse::Complete(result) => Ok(result),
-                            _ => Err(rmcp::task_manager::TaskExit::Error(
-                                rmcp::ErrorData::internal_error(
-                                    "unexpected non-complete inner index_folder response",
-                                    None,
-                                ),
-                            )),
-                        }
-                    })
-                },
-            );
-            return Ok(rmcp::model::CallToolResponse::Task(
-                rmcp::model::CreateTaskResult::new(task),
-            ));
-        }
         let tool = request.name.clone();
         let version = context.protocol_version();
         // #875: a `symforge serve` with operator-fixed repositories routes the
@@ -2395,6 +2339,7 @@ impl ServerHandler for SymForgeServer {
             None => self.dispatch_gated_tool_call(request, context).await?,
         };
         attach_structured_output(tool.as_ref(), version.as_ref(), &mut response);
+        mask_strict_secret_values(&mut response);
         Ok(response)
     }
 
@@ -2495,6 +2440,139 @@ impl ServerHandler for SymForgeServer {
     }
 }
 
+fn mask_strict_secret_values(response: &mut rmcp::model::CallToolResponse) {
+    if let rmcp::model::CallToolResponse::Complete(result) = response {
+        mask_strict_tool_result(result);
+    }
+}
+
+fn mask_strict_tool_result(result: &mut rmcp::model::CallToolResult) {
+    use rmcp::model::{ContentBlock, MetaObject, ResourceContents};
+
+    fn mask_string(text: &mut String) {
+        if let Some(masked) = crate::knowledge::masking::mask_strict(text) {
+            *text = masked;
+        }
+    }
+
+    fn masked_json_string(text: &str) -> Option<String> {
+        crate::knowledge::masking::mask_strict(&format!("={text}")).map(|masked| masked[1..].into())
+    }
+
+    fn mask_json(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(text) => {
+                if let Some(masked) = masked_json_string(text) {
+                    *text = masked;
+                }
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(mask_json),
+            serde_json::Value::Object(fields) => mask_fields(fields),
+            _ => {}
+        }
+    }
+
+    fn mask_fields(fields: &mut serde_json::Map<String, serde_json::Value>) {
+        let mut renamed = Vec::new();
+        fields.retain(|key, value| {
+            mask_json(value);
+            if let Some(masked) = masked_json_string(key) {
+                renamed.push((key.clone(), masked, std::mem::take(value)));
+                false
+            } else {
+                true
+            }
+        });
+        renamed.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        for (_, masked, value) in renamed {
+            let mut key = masked.clone();
+            let mut index = 2;
+            while fields.contains_key(&key) {
+                key = format!("{masked}#{index}");
+                index += 1;
+            }
+            fields.insert(key, value);
+        }
+    }
+
+    fn mask_meta(meta: &mut Option<MetaObject>) {
+        if let Some(meta) = meta {
+            mask_fields(&mut meta.0);
+        }
+    }
+
+    if let Some(value) = &mut result.structured_content {
+        mask_json(value);
+    }
+    mask_meta(&mut result.meta);
+
+    for block in &mut result.content {
+        let (meta, annotations) = match block {
+            ContentBlock::Text(block) => {
+                mask_string(&mut block.text);
+                (&mut block.meta, &mut block.annotations)
+            }
+            ContentBlock::Image(block) => {
+                mask_string(&mut block.mime_type);
+                (&mut block.meta, &mut block.annotations)
+            }
+            ContentBlock::Audio(block) => {
+                mask_string(&mut block.mime_type);
+                (&mut block.meta, &mut block.annotations)
+            }
+            ContentBlock::Resource(block) => {
+                match &mut block.resource {
+                    ResourceContents::TextResourceContents {
+                        uri,
+                        mime_type,
+                        text,
+                        meta,
+                        ..
+                    } => {
+                        mask_string(text);
+                        mask_string(uri);
+                        mime_type.iter_mut().for_each(mask_string);
+                        mask_meta(meta);
+                    }
+                    ResourceContents::BlobResourceContents {
+                        uri,
+                        mime_type,
+                        meta,
+                        ..
+                    } => {
+                        mask_string(uri);
+                        mime_type.iter_mut().for_each(mask_string);
+                        mask_meta(meta);
+                    }
+                    _ => {}
+                }
+                (&mut block.meta, &mut block.annotations)
+            }
+            ContentBlock::ResourceLink(link) => {
+                mask_string(&mut link.uri);
+                mask_string(&mut link.name);
+                link.title.iter_mut().for_each(mask_string);
+                link.description.iter_mut().for_each(mask_string);
+                link.mime_type.iter_mut().for_each(mask_string);
+                for icon in link.icons.iter_mut().flatten() {
+                    mask_string(&mut icon.src);
+                    icon.mime_type.iter_mut().for_each(mask_string);
+                    icon.sizes.iter_mut().flatten().for_each(mask_string);
+                }
+                (&mut link.meta, &mut link.annotations)
+            }
+            _ => continue,
+        };
+        mask_meta(meta);
+        if let Some(last_modified) = annotations
+            .as_mut()
+            .and_then(|annotations| annotations.last_modified.as_mut())
+        {
+            mask_string(last_modified);
+        }
+    }
+}
+
 /// `structuredContent` for a [`surface_probe::STRUCTURED_OUTPUT_TOOLS`] result on
 /// a revision that defines it: a copy of the project evidence this result's
 /// `_meta` already carries, so it reports exactly what the call observed and is
@@ -2553,6 +2631,9 @@ impl SymForgeServer {
                     return Ok(rmcp::model::CallToolResponse::Complete(refusal));
                 }
             };
+        if let Some(response) = elicitation::confirm(self, &request, &context).await {
+            return Ok(response);
+        }
         // The admitted A-019 relay deliberately returns exact legacy renderer
         // bytes with no semantic result status. Record that fact from the typed
         // request before the router consumes it: the central plain-String
@@ -2597,6 +2678,7 @@ impl SymForgeServer {
             .initial_project_evidence_for_call(request.arguments.as_ref())
             .await;
         let tool_name = request.name.clone();
+        let code_request_context = context.clone();
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         // Task 7: bind the selected-project evidence slot for this dispatch,
         // seeded with the LOCAL bound project; the daemon proxy layer
@@ -2606,7 +2688,11 @@ impl SymForgeServer {
             withheld::with_withheld_scope(async {
                 // The outcome the tool's own code decided, when it recorded one.
                 let (response, recorded) =
-                    result_status::with_read_outcome_scope(self.tool_router.call(tcc)).await;
+                    result_status::with_read_outcome_scope(code_mode_tools::with_request_context(
+                        code_request_context,
+                        self.tool_router.call(tcc),
+                    ))
+                    .await;
                 // FR-319 central evidence attachment (plan D1): statused results
                 // already attached evidence inside `into_call_tool_result`
                 // (single-writer wins — this seam never overwrites); plain-String
@@ -2769,6 +2855,82 @@ mod tests {
         match result.content.as_slice() {
             [rmcp::model::ContentBlock::Text(text)] => &text.text,
             other => panic!("expected exactly one text block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn masking_strict_backstop_covers_tool_resource_and_json_strings() {
+        use rmcp::model::{CallToolResult, ContentBlock, MetaObject, Resource};
+        use serde_json::json;
+
+        let token = ["gh", "p_", &"0".repeat(30), "2C8GjS"].concat();
+        let second = ["gh", "o_", &"0".repeat(30), "2C8GjS"].concat();
+        let aws = ["AK", "IA", &"Z".repeat(16)].concat();
+        let stars = "*".repeat(token.len());
+        let media = ContentBlock::image("YWJjZA==", "image/png");
+        let mut result = CallToolResult::success(vec![
+            ContentBlock::embedded_text("symforge://fixture", format!("result {token}")),
+            ContentBlock::resource_link(
+                Resource::new("symforge://fixture", "example")
+                    .with_description(format!("example {token}")),
+            ),
+            media.clone(),
+        ]);
+        result.structured_content = Some(json!({
+            "rows": [{
+                "value": token.clone(),
+                "AWS_ACCESS_KEY_ID": aws.clone(),
+                "count": 1,
+                (token.clone()): 3,
+                (second): 2,
+                (stars.clone()): 1,
+                (aws.clone()): 4
+            }]
+        }));
+        result.meta = Some(MetaObject(
+            serde_json::from_value(json!({"custom": [token.clone(), true]})).unwrap(),
+        ));
+
+        mask_strict_tool_result(&mut result);
+
+        assert_eq!(
+            result.content[0],
+            ContentBlock::embedded_text("symforge://fixture", format!("result {stars}"))
+        );
+        assert_eq!(
+            result.content[1]
+                .as_resource_link()
+                .unwrap()
+                .description
+                .as_deref(),
+            Some(format!("example {stars}").as_str())
+        );
+        assert_eq!(result.content[2], media);
+        assert_eq!(
+            result.structured_content,
+            Some(json!({
+                "rows": [{
+                    "value": stars,
+                    "AWS_ACCESS_KEY_ID": "*".repeat(20),
+                    "count": 1,
+                    (stars.clone()): 1,
+                    (format!("{stars}#2")): 2,
+                    (format!("{stars}#3")): 3,
+                    ("*".repeat(20)): 4
+                }]
+            }))
+        );
+        assert_eq!(
+            result.meta.as_ref().unwrap().0["custom"],
+            json!([stars, true])
+        );
+        for (raw, expected) in [
+            (json!(aws), json!("*".repeat(20))),
+            (json!([aws, true]), json!(["*".repeat(20), true])),
+        ] {
+            result.structured_content = Some(raw);
+            mask_strict_tool_result(&mut result);
+            assert_eq!(result.structured_content, Some(expected));
         }
     }
 
@@ -2993,6 +3155,8 @@ mod tests {
             load_source: "fake-daemon".to_string(),
             index_files: 11,
             index_symbols: 13,
+            stale_because: None,
+            secrets_warning: None,
         };
         let mut headers = HeaderMap::new();
         if state.malformed_evidence_for_tool.as_deref() == Some(tool_name.as_str()) {
@@ -3642,6 +3806,8 @@ mod tests {
             load_source: "truncated-daemon".to_string(),
             index_files: 11,
             index_symbols: 13,
+            stale_because: None,
+            secrets_warning: None,
         };
         let (base_url, server_task) =
             spawn_truncated_project_evidence_server(target_evidence).await;
@@ -3661,6 +3827,8 @@ mod tests {
             load_source: "home-seed".to_string(),
             index_files: 5,
             index_symbols: 8,
+            stale_because: None,
+            secrets_warning: None,
         };
 
         crate::protocol::result_status::with_project_evidence_scope(Some(home_evidence), async {
@@ -3713,6 +3881,8 @@ mod tests {
             load_source: "home-seed".to_string(),
             index_files: 5,
             index_symbols: 8,
+            stale_because: None,
+            secrets_warning: None,
         };
 
         crate::protocol::result_status::with_project_evidence_scope(Some(home_evidence), async {
@@ -3817,9 +3987,19 @@ mod tests {
                 );
             }
 
+            let (checkpoint_body, checkpoint_outcome) = result_status::with_read_outcome_scope(
+                server.proxy_tool_call("checkpoint_now", &serde_json::json!({})),
+            )
+            .await;
+            assert_eq!(checkpoint_body.as_deref(), Some(body));
+            assert_eq!(
+                checkpoint_outcome.map(result_status::ReadOutcome::class),
+                Some(result_status::OutcomeClass::InternalFailure)
+            );
+
             assert_eq!(
                 calls.load(Ordering::Relaxed),
-                3 + crate::stel::planner::FacadeStepTool::ALL.len(),
+                4 + crate::stel::planner::FacadeStepTool::ALL.len(),
             );
             let _ = shutdown.send(());
             server_task.await.expect("fake daemon tool server task");
@@ -3848,6 +4028,8 @@ mod tests {
             load_source: "home-seed".to_string(),
             index_files: 5,
             index_symbols: 8,
+            stale_because: None,
+            secrets_warning: None,
         };
         let cases = [
             serde_json::json!({
@@ -4186,6 +4368,8 @@ mod tests {
             load_source: "memory".to_string(),
             index_files: 1,
             index_symbols: 1,
+            stale_because: None,
+            secrets_warning: None,
         };
         let observed = || {
             repeat::ServeObservation::observed_for_test(repeat::ObservedServe::for_test(
@@ -4599,6 +4783,8 @@ mod tests {
             load_source: "home-seed".to_string(),
             index_files: 5,
             index_symbols: 8,
+            stale_because: None,
+            secrets_warning: None,
         };
         let request = crate::stel::StelRequest {
             query: "who references cfg_if".to_string(),
@@ -4888,6 +5074,8 @@ mod tests {
             load_source: "home-seed".to_string(),
             index_files: 5,
             index_symbols: 8,
+            stale_because: None,
+            secrets_warning: None,
         };
         let request = crate::stel::StelRequest {
             query: "who references cfg_if".to_string(),

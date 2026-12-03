@@ -450,20 +450,20 @@ pub struct ServeObservation(Observation);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Observation {
-    Observed(ObservedServe),
+    Observed(Box<ObservedServe>),
     Unobserved(UnobservedReason),
 }
 
 impl ServeObservation {
     #[cfg(test)]
     pub(crate) fn observed_for_test(serve: ObservedServe) -> Self {
-        Self(Observation::Observed(serve))
+        Self(Observation::Observed(Box::new(serve)))
     }
 
     #[cfg(test)]
     fn observed_serve(&self) -> Option<&ObservedServe> {
         match &self.0 {
-            Observation::Observed(serve) => Some(serve),
+            Observation::Observed(serve) => Some(serve.as_ref()),
             Observation::Unobserved(_) => None,
         }
     }
@@ -506,9 +506,11 @@ impl ServeObservation {
         if evidence.project_id == UNBOUND_PROJECT_ID {
             return Self(Observation::Unobserved(UnobservedReason::ProjectUnbound));
         }
-        let observed = || ObservedServe {
-            evidence: evidence.clone(),
-            body_digest: BodyDigest::of_content(&result.content),
+        let observed = || {
+            Box::new(ObservedServe {
+                evidence: evidence.clone(),
+                body_digest: BodyDigest::of_content(&result.content),
+            })
         };
         Self(match result_status::observed_outcome_class(meta) {
             Some(OutcomeClass::InternalFailure) => {
@@ -575,7 +577,7 @@ impl RepeatTracker {
             return None;
         }
         let current = match observation.0 {
-            Observation::Observed(current) => current,
+            Observation::Observed(current) => *current,
             Observation::Unobserved(_) => {
                 self.runs.remove(&key);
                 return None;
@@ -678,6 +680,8 @@ mod tests {
             load_source: "memory".to_string(),
             index_files: 3,
             index_symbols: 4,
+            stale_because: None,
+            secrets_warning: None,
         }
     }
 

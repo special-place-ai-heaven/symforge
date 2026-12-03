@@ -4,6 +4,7 @@
 //! live here once.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use crate::live_index::LiveIndex;
 use crate::live_index::graph::{CallEdgeEvidence, RiskTier, SymbolId};
@@ -86,6 +87,18 @@ pub(crate) fn compute_detect_impact(
     read_git: &mut GitTextRead<'_>,
     read_worktree: &mut WorktreeTextRead<'_>,
 ) -> Result<ImpactReport, String> {
+    compute_detect_impact_until(live, repo, request, read_git, read_worktree, None)
+}
+
+pub(crate) fn compute_detect_impact_until(
+    live: &LiveIndex,
+    repo: &crate::git::GitRepo,
+    request: &ImpactRequest<'_>,
+    read_git: &mut GitTextRead<'_>,
+    read_worktree: &mut WorktreeTextRead<'_>,
+    deadline: Option<Instant>,
+) -> Result<ImpactReport, String> {
+    check_deadline(deadline)?;
     let requested_depth = request.depth;
     let effective_depth = requested_depth.min(DETECT_IMPACT_MAX_DEPTH);
 
@@ -158,6 +171,7 @@ pub(crate) fn compute_detect_impact(
     // The base ref disclosed in the response header: the resolved default or
     // the explicit caller value; `None` when only `since` was supplied.
     let base_disclosure: Option<String> = base_branch.clone();
+    check_deadline(deadline)?;
 
     let since_trimmed = request.since.map(str::trim).filter(|s| !s.is_empty());
     let (changed_files, seed_base_ref) = if let Some(explicit_paths) = request.paths {
@@ -169,19 +183,30 @@ pub(crate) fn compute_detect_impact(
         (explicit_paths.to_vec(), seed_base_ref)
     } else {
         let (mut paths, seed_base_ref) = match since_trimmed {
-            Some("WORKTREE") => (
-                repo.merge_git_changed_paths(None, Some("WORKTREE"), request.include_untracked)
-                    .map_err(|e| format!("Error: Invalid git ref: {e}"))?,
-                "HEAD".to_string(),
-            ),
+            Some("WORKTREE") => {
+                let mut paths = repo
+                    .changed_paths_from_ref("HEAD")
+                    .map_err(|e| format!("Error: Invalid git ref: {e}"))?;
+                if request.include_untracked {
+                    check_deadline(deadline)?;
+                    paths.extend(
+                        repo.uncommitted_paths()
+                            .map_err(|e| format!("Error: Invalid git ref: {e}"))?,
+                    );
+                }
+                paths.retain(|path| crate::git::is_repo_relative(path));
+                (paths, "HEAD".to_string())
+            }
             Some(since_ref) => {
                 let range = repo
                     .comparison_range_between_refs(since_ref, "HEAD")
                     .map_err(|e| format!("Error: Invalid git ref: {e}"))?;
+                check_deadline(deadline)?;
                 let mut paths = repo
                     .changed_paths_for_comparison(&range)
                     .map_err(|e| format!("Error: Invalid git ref: {e}"))?;
                 if request.include_untracked {
+                    check_deadline(deadline)?;
                     paths.extend(
                         repo.uncommitted_paths()
                             .map_err(|e| format!("Error: Invalid git ref: {e}"))?,
@@ -194,10 +219,12 @@ pub(crate) fn compute_detect_impact(
                     let range = repo
                         .comparison_range_between_refs(base, "HEAD")
                         .map_err(|e| format!("Error: Invalid git ref: {e}"))?;
+                    check_deadline(deadline)?;
                     let mut paths = repo
                         .changed_paths_for_comparison(&range)
                         .map_err(|e| format!("Error: Invalid git ref: {e}"))?;
                     if request.include_untracked {
+                        check_deadline(deadline)?;
                         paths.extend(
                             repo.uncommitted_paths()
                                 .map_err(|e| format!("Error: Invalid git ref: {e}"))?,
@@ -209,10 +236,12 @@ pub(crate) fn compute_detect_impact(
                 }
             }
         };
+        check_deadline(deadline)?;
         paths.sort();
         paths.dedup();
         (paths, seed_base_ref)
     };
+    check_deadline(deadline)?;
 
     // US1 (018) FR-001/FR-002: source-focus the impact seed by default so
     // non-source data files (e.g. untracked JSON) and their key-symbols
@@ -248,6 +277,7 @@ pub(crate) fn compute_detect_impact(
         let guard = live;
         let mut changed_symbols: Vec<crate::live_index::graph::SymbolId> = Vec::new();
         for path in &changed_files {
+            check_deadline(deadline)?;
             let before_len = changed_symbols.len();
             // Kind lookup for the CURRENT symbols comes from the live index;
             // removed symbols (absent from current) default to Function to
@@ -270,20 +300,24 @@ pub(crate) fn compute_detect_impact(
             let base_content = read_git(&seed_base_ref, path)
                 .unwrap_or_default()
                 .unwrap_or_default();
+            check_deadline(deadline)?;
             // Gated: a refusal collapses to "no current content", which
             // seeds conservatively from the index rather than disclosing
             // the demoted file's current symbol names or signatures.
             let current_content = read_worktree(path).unwrap_or_default().unwrap_or_default();
+            check_deadline(deadline)?;
 
             // Unsupported/config languages return None from the extractor;
             // we cannot body-diff them, so fall back to seeding every
             // indexed symbol of the file (the old conservative behavior)
             // rather than silently seeding nothing.
             let base_syms = crate::parsing::extract_symbols_for_diff(&base_content, path);
+            check_deadline(deadline)?;
             let current_syms = crate::parsing::extract_symbols_for_diff(&current_content, path);
             let (Some(base_syms), Some(current_syms)) = (base_syms, current_syms) else {
                 if let Some(file) = guard.files.get(path) {
                     for sym in &file.symbols {
+                        check_deadline(deadline)?;
                         changed_symbols.push(crate::live_index::graph::SymbolId {
                             path: path.clone(),
                             name: sym.name.clone(),
@@ -324,6 +358,7 @@ pub(crate) fn compute_detect_impact(
             // Added (in current, not base) or modified (body hash differs).
             let mut seen = std::collections::HashSet::new();
             for (name, _) in &current_syms {
+                check_deadline(deadline)?;
                 let name = name.as_str();
                 if !seen.insert(name) {
                     continue;
@@ -338,6 +373,7 @@ pub(crate) fn compute_detect_impact(
             // of a deleted symbol still appear in the blast radius.
             let mut seen = std::collections::HashSet::new();
             for (name, _) in &base_syms {
+                check_deadline(deadline)?;
                 let name = name.as_str();
                 if seen.insert(name) && !current_by_name.contains_key(name) {
                     seed(name);
@@ -356,12 +392,16 @@ pub(crate) fn compute_detect_impact(
                 }
             }
         }
-        let graph = crate::live_index::graph::GraphProjection::from_index(guard);
-        let blast_radius = crate::live_index::graph::compute_impact_with_evidence(
+        let graph =
+            crate::live_index::graph::GraphProjection::from_index_with_deadline(guard, deadline)
+                .map_err(|()| impact_timeout_error())?;
+        let blast_radius = crate::live_index::graph::compute_impact_with_evidence_until(
             &graph,
             &changed_symbols,
             effective_depth as u32,
-        );
+            deadline,
+        )
+        .map_err(|()| impact_timeout_error())?;
         (changed_symbols, blast_radius)
     };
 
@@ -401,6 +441,7 @@ pub(crate) fn compute_detect_impact(
             by_file.into_values().collect()
         }
     };
+    check_deadline(deadline)?;
     // Fix 1 (Wave 1, 2026-07-02): keep the most severe blast nodes when the
     // list is capped — sort by risk severity desc, then hop asc, then name.
     blast_entries.sort_by(|a, b| {
@@ -410,6 +451,7 @@ pub(crate) fn compute_detect_impact(
             .then(a.hop.cmp(&b.hop))
             .then_with(|| a.symbol.cmp(&b.symbol))
     });
+    check_deadline(deadline)?;
 
     Ok(ImpactReport {
         changed_files,
@@ -424,13 +466,60 @@ pub(crate) fn compute_detect_impact(
     })
 }
 
+fn check_deadline(deadline: Option<Instant>) -> Result<(), String> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        Err(impact_timeout_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn impact_timeout_error() -> String {
+    "timeout: detect_impact exceeded its wall-clock deadline".to_owned()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::impact_evidence_line_range;
+    use super::{ImpactRequest, compute_detect_impact_until, impact_evidence_line_range};
+    use crate::git::GitRepo;
+    use crate::live_index::LiveIndex;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn impact_evidence_line_range_is_zero_based_and_half_open() {
         assert_eq!(impact_evidence_line_range((3, 3)), [3, 4]);
         assert_eq!(impact_evidence_line_range((3, 5)), [3, 6]);
+    }
+
+    #[test]
+    fn detect_impact_refuses_an_expired_synthetic_deadline() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        git2::Repository::init(repo_dir.path()).expect("init fixture repo");
+        std::fs::write(repo_dir.path().join("lib.rs"), "fn core() {}\n").expect("write fixture");
+        let repo = GitRepo::open(repo_dir.path()).expect("open git repo");
+        let live = LiveIndex::load(repo_dir.path()).expect("load index");
+        let request = ImpactRequest {
+            base_branch: None,
+            since: None,
+            depth: 2,
+            files_scope: false,
+            include_untracked: true,
+            include_data: false,
+            paths: None,
+        };
+        let expired = Instant::now() - Duration::from_millis(1);
+        let result = compute_detect_impact_until(
+            &live.read(),
+            &repo,
+            &request,
+            &mut |_, _| Ok(None),
+            &mut |_| Ok(None),
+            Some(expired),
+        );
+        assert!(
+            result
+                .err()
+                .is_some_and(|error| error.starts_with("timeout:"))
+        );
     }
 }

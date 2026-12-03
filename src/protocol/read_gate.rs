@@ -27,7 +27,7 @@
 //! disk, and [`observe_disk_beneath`], which always does, confined beneath the
 //! workspace root — so a caller states which authority its answer rides on.
 
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use crate::live_index::LiveIndex;
 
@@ -90,7 +90,35 @@ pub(crate) fn observe_disk_beneath_recording(
     relative_path: &str,
     record: &mut dyn FnMut(crate::protocol::withheld::WithheldMeta),
 ) -> Result<Vec<u8>, String> {
-    observe_beneath(live, workspace_root, relative_path, true, record)
+    observe_beneath(live, workspace_root, relative_path, true, None, record)
+}
+
+pub(crate) fn observe_disk_beneath_for_search(
+    live: &LiveIndex,
+    workspace_root: &Path,
+    relative_path: &str,
+    record: &mut dyn FnMut(crate::protocol::withheld::WithheldMeta),
+) -> Result<AdmittedSearchContent, String> {
+    let full_path = contained_full_path(workspace_root, relative_path)?;
+    let real_bytes = disk_read_recording_with_limit(
+        live,
+        relative_path,
+        &full_path,
+        true,
+        Some(crate::knowledge::SECRET_SCAN_MAX_BYTES as u64 + 1),
+        record,
+    )?;
+    let masks = crate::knowledge::masking::compute_masks(
+        live.indexed_root.as_deref(),
+        relative_path,
+        &real_bytes,
+    );
+    Ok(AdmittedSearchContent { real_bytes, masks })
+}
+
+pub(crate) struct AdmittedSearchContent {
+    pub(crate) real_bytes: Vec<u8>,
+    pub(crate) masks: Vec<crate::knowledge::masking::MaskSpan>,
 }
 
 /// [`observe_disk_beneath`] for a sweep that drops the refusal: a recorded
@@ -105,6 +133,7 @@ pub(crate) fn observe_disk_beneath_without_lines(
         workspace_root,
         relative_path,
         false,
+        None,
         &mut crate::protocol::withheld::record_pending_withheld,
     )
 }
@@ -114,8 +143,22 @@ fn observe_beneath(
     workspace_root: &Path,
     relative_path: &str,
     name_lines: bool,
+    limit: Option<u64>,
     record: &mut dyn FnMut(crate::protocol::withheld::WithheldMeta),
 ) -> Result<Vec<u8>, String> {
+    let full_path = contained_full_path(workspace_root, relative_path)?;
+    let bytes =
+        disk_read_recording_with_limit(live, relative_path, &full_path, name_lines, limit, record)?;
+    Ok(
+        crate::index_lifecycle::guidance::read_gate::mask_admitted_bytes(
+            live,
+            relative_path,
+            bytes,
+        ),
+    )
+}
+
+fn contained_full_path(workspace_root: &Path, relative_path: &str) -> Result<PathBuf, String> {
     let candidate = Path::new(relative_path);
     let escapes = candidate.components().any(|component| {
         matches!(
@@ -132,8 +175,7 @@ fn observe_beneath(
     // `refuse_by_policy` inside the gate matches the caller's spelling only and
     // stays syscall-free; the spelling is judged on the resolved path here.
     refuse_disk_spelling(workspace_root, relative_path)?;
-    let full_path = workspace_root.join(candidate);
-    disk_read_recording(live, relative_path, &full_path, name_lines, record)
+    Ok(workspace_root.join(candidate))
 }
 
 /// The refusal for a path under VCS or runtime-state internals (`.git`,
@@ -218,11 +260,7 @@ pub(crate) use crate::index_lifecycle::guidance::read_gate::disk_read_would_refu
 /// callers render the refusal. The `_without_lines` twins the sweeps use never
 /// re-read, since the sweeps drop it.
 pub(crate) fn refuse_by_policy(live: &LiveIndex, relative_path: &str) -> Option<String> {
-    crate::index_lifecycle::guidance::read_gate::refuse_by_policy_with(
-        live,
-        relative_path,
-        &mut crate::protocol::withheld::record_pending_withheld,
-    )
+    crate::index_lifecycle::guidance::read_gate::refuse_by_policy_with(live, relative_path)
 }
 
 pub(crate) fn refuse_by_policy_naming_lines(
@@ -334,6 +372,25 @@ fn disk_read_recording(
     name_lines: bool,
     record: &mut dyn FnMut(crate::protocol::withheld::WithheldMeta),
 ) -> Result<Vec<u8>, String> {
+    let bytes =
+        disk_read_recording_with_limit(live, relative_path, canon_path, name_lines, None, record)?;
+    Ok(
+        crate::index_lifecycle::guidance::read_gate::mask_admitted_bytes(
+            live,
+            relative_path,
+            bytes,
+        ),
+    )
+}
+
+fn disk_read_recording_with_limit(
+    live: &LiveIndex,
+    relative_path: &str,
+    canon_path: &Path,
+    name_lines: bool,
+    limit: Option<u64>,
+    record: &mut dyn FnMut(crate::protocol::withheld::WithheldMeta),
+) -> Result<Vec<u8>, String> {
     // Policy refusals need no bytes, so they run BEFORE the read: a demoted
     // file is never opened for disclosure. Only once refusing, and only for a
     // caller that renders the refusal, does the gate re-read a recorded content
@@ -344,7 +401,7 @@ fn disk_read_recording(
     // classifies with them applied, so a fully dismissed file is recorded
     // admitted, not demoted, and never reaches this refusal.
     let mut evidence_meta = Vec::new();
-    let result = crate::index_lifecycle::guidance::read_gate::disk_read_with(
+    let result = crate::index_lifecycle::guidance::read_gate::disk_read_admitted_with_limit(
         live,
         relative_path,
         canon_path,
@@ -358,6 +415,7 @@ fn disk_read_recording(
             }
         },
         record,
+        limit,
     );
     for meta in evidence_meta {
         record(meta);
@@ -435,7 +493,7 @@ mod tests {
             callers,
             vec![(
                 "protocol/read_gate.rs".to_string(),
-                "disk_read_recording".to_string()
+                "disk_read_recording_with_limit".to_string()
             )],
             "the line re-read must be reached only through the disk-read lane"
         );

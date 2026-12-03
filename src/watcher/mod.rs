@@ -1120,13 +1120,13 @@ pub(crate) fn process_events(
 
     let mut pending_paths: Vec<_> = pending_paths
         .into_values()
-        .map(|pending| {
-            let definitely_missing = matches!(
-                std::fs::symlink_metadata(&pending.absolute_path),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound
-            );
-            (definitely_missing, pending)
-        })
+        .filter_map(
+            |pending| match std::fs::symlink_metadata(&pending.absolute_path) {
+                Ok(metadata) if metadata.is_dir() => None,
+                Ok(_) => Some((false, pending)),
+                Err(error) => Some((error.kind() == std::io::ErrorKind::NotFound, pending)),
+            },
+        )
         .collect();
     pending_paths.sort_by_cached_key(|(definitely_missing, pending)| {
         (
@@ -1807,7 +1807,7 @@ mod tests {
             "a stopped watcher does not wait"
         );
     }
-    use crate::domain::{MetadataOnlyReason, ScoutDecision};
+    use crate::domain::ScoutDecision;
     use std::time::Duration;
     use tempfile::TempDir;
 
@@ -2640,9 +2640,9 @@ mod tests {
     }
 
     #[test]
-    fn watcher_content_policy_withholds_sensitive_bytes_before_publication() {
+    fn watcher_publishes_sensitive_bytes_masked() {
         let tmp = TempDir::new().unwrap();
-        let relative_path = ".env.example";
+        let relative_path = "deploy/runtime.cfg";
         let seed = format!("{}=placeholder\n", ["to", "ken"].concat());
         let absolute_path = create_test_source(tmp.path(), relative_path, seed.as_bytes());
         let shared = crate::live_index::LiveIndex::load(tmp.path()).unwrap();
@@ -2654,43 +2654,26 @@ mod tests {
         let payload = format!("{}={}\n", ["to", "ken"].concat(), runtime_canary());
         std::fs::write(&absolute_path, payload.as_bytes()).unwrap();
         let expected_gen = shared.current_project_generation();
-        assert_eq!(
-            maybe_reindex(
-                relative_path,
-                &absolute_path,
-                &shared,
-                LanguageId::Env,
-                expected_gen,
-            ),
-            ReindexResult::Skipped
+        maybe_reindex(
+            relative_path,
+            &absolute_path,
+            &shared,
+            LanguageId::Env,
+            expected_gen,
         );
 
         let index = shared.read();
-        assert!(
-            index.get_file(relative_path).is_none(),
-            "detector-positive bytes must not remain resident"
-        );
+        let file = index
+            .get_file(relative_path)
+            .expect("detector-positive bytes are published masked");
+        assert_eq!(file.real_bytes(), payload.as_bytes());
+        assert!(!file.masks().is_empty());
         assert!(index.files.values().all(|file| {
             !file
                 .content
                 .windows(runtime_canary().len())
                 .any(|window| window == runtime_canary().as_bytes())
         }));
-        let disposition = index
-            .manifest_entries
-            .iter()
-            .find(|entry| entry.path.normalized_utf8.as_deref() == Some(relative_path))
-            .map(|entry| &entry.disposition)
-            .expect("catalog entry must remain visible");
-        assert!(matches!(
-            disposition,
-            FileDisposition::MetadataOnly {
-                reason: MetadataOnlyReason::SensitiveContent {
-                    rule_ids,
-                    finding_count
-                }
-            } if !rule_ids.is_empty() && *finding_count > 0
-        ));
     }
 
     #[test]
@@ -4227,6 +4210,7 @@ mod tests {
                 coupling_store: None,
                 local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
                 indexed_root: None,
+                restore_unproven_paths: Vec::new(),
             };
             index.update_file(rel_path.to_string(), indexed);
             crate::live_index::SharedIndexHandle::shared(index)
@@ -4306,6 +4290,7 @@ mod tests {
                 coupling_store: None,
                 local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
                 indexed_root: None,
+                restore_unproven_paths: Vec::new(),
             };
             crate::live_index::SharedIndexHandle::shared(index)
         };
@@ -4446,6 +4431,7 @@ mod tests {
                 coupling_store: None,
                 local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
                 indexed_root: None,
+                restore_unproven_paths: Vec::new(),
             };
             crate::live_index::SharedIndexHandle::shared(index)
         };
@@ -4605,6 +4591,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
 
         // SymForge's own gitignored state dir must never be indexed, even though
@@ -4669,6 +4656,85 @@ mod tests {
         assert!(
             index.get_file("src/target/mod.rs").is_some(),
             "a nested source dir named target is ordinary source, as in the walk"
+        );
+    }
+
+    #[test]
+    fn process_events_on_a_directory_leave_a_fresh_index_current() {
+        use crate::live_index::store::LiveIndex;
+
+        let dir = tempfile::TempDir::new().expect("root");
+        std::fs::create_dir_all(dir.path().join("src")).expect("src dir");
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn seed() {}\n").expect("seed");
+        let shared = LiveIndex::load(dir.path()).expect("cold load");
+        assert_eq!(
+            *shared.published_generation().freshness,
+            crate::domain::FreshnessStatus::Current
+        );
+        let authority =
+            crate::live_index::index_lifecycle::activation::project_source_authority(dir.path());
+        let observer = authority.register_observer();
+        let expected_gen = shared.current_project_generation();
+        let watcher_info = Arc::new(Mutex::new(WatcherInfo::default()));
+        let mut trackers = HashMap::new();
+
+        let events = vec![DebouncedEvent {
+            event: notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+                .add_path(dir.path().join("src")),
+            time: Instant::now(),
+        }];
+        process_events(
+            events,
+            dir.path(),
+            &shared,
+            &mut trackers,
+            &watcher_info,
+            &|| false,
+            expected_gen,
+            observer,
+        );
+
+        assert_eq!(
+            *shared.published_generation().freshness,
+            crate::domain::FreshnessStatus::Current,
+            "a change event on a directory names no unreadable file"
+        );
+        assert!(
+            !shared.read().manifest_entries.iter().any(|entry| entry
+                .path
+                .normalized_utf8
+                .as_deref()
+                == Some("src")),
+            "a directory is not a catalogued file"
+        );
+    }
+
+    #[test]
+    fn a_reconcile_sweep_drops_a_directory_catalogued_as_an_unreadable_file() {
+        use crate::live_index::store::LiveIndex;
+
+        let dir = tempfile::TempDir::new().expect("root");
+        std::fs::create_dir_all(dir.path().join("src")).expect("src dir");
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn seed() {}\n").expect("seed");
+        let shared = LiveIndex::load(dir.path()).expect("cold load");
+        read_and_index_observed(
+            "src",
+            &dir.path().join("src"),
+            &shared,
+            None,
+            shared.current_project_generation(),
+        );
+        assert!(matches!(
+            *shared.published_generation().freshness,
+            crate::domain::FreshnessStatus::Degraded { .. }
+        ));
+
+        reconcile_stale_files(dir.path(), &shared);
+
+        assert_eq!(
+            *shared.published_generation().freshness,
+            crate::domain::FreshnessStatus::Current,
+            "a sweep that finds a directory where an unreadable file was catalogued heals it"
         );
     }
 
@@ -4904,6 +4970,7 @@ mod tests {
                 coupling_store: None,
                 local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
                 indexed_root: None,
+                restore_unproven_paths: Vec::new(),
             };
             index.update_file(rel_path.to_string(), indexed);
             crate::live_index::SharedIndexHandle::shared(index)
@@ -4950,6 +5017,7 @@ mod tests {
                 coupling_store: None,
                 local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
                 indexed_root: None,
+                restore_unproven_paths: Vec::new(),
             };
             crate::live_index::SharedIndexHandle::shared(index)
         };

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -406,6 +406,7 @@ pub struct DaemonState {
     control_state_dir: Option<ControlStateDir>,
     /// Concurrency governor — limits parallel tool calls and enforces timeouts.
     governor: crate::sidecar::governor::RequestGovernor,
+    hook_impact_governor: crate::sidecar::governor::RequestGovernor,
     /// Epoch millis of the last completed AUTHENTICATED request — the idle-shutdown signal.
     last_activity_at: AtomicU64,
     /// Authenticated handlers currently in flight. Idle shutdown must not cut
@@ -521,6 +522,7 @@ struct SessionRecord {
     opened_at: SystemTime,
     /// Epoch millis stored atomically so heartbeats only need a read lock.
     last_seen_at: AtomicU64,
+    impact_follow_ups: Arc<crate::sidecar::ImpactFollowUps>,
 }
 
 impl Clone for SessionRecord {
@@ -536,6 +538,7 @@ impl Clone for SessionRecord {
             pid: self.pid,
             opened_at: self.opened_at,
             last_seen_at: AtomicU64::new(self.last_seen_at.load(Ordering::Relaxed)),
+            impact_follow_ups: Arc::clone(&self.impact_follow_ups),
         }
     }
 }
@@ -1176,7 +1179,7 @@ fn default_project_freshness() -> FreshnessStatus {
 // Bump when Code Mode read semantics change incompatibly, even at the same
 // package version. Never use this marker to authorize process replacement.
 const CODE_QUERY_REVISION_HEADER: &str = "x-symforge-code-query-revision";
-const CODE_QUERY_REVISION: &str = "5";
+const CODE_QUERY_REVISION: &str = "6";
 
 fn check_code_query_revision(headers: &HeaderMap) -> anyhow::Result<()> {
     let revisions = headers.get_all(CODE_QUERY_REVISION_HEADER);
@@ -1263,6 +1266,7 @@ struct SessionRuntime {
     /// makes `projects=["*"]` expand only to projects open in this session.
     project_indexes:
         HashMap<String, crate::live_index::index_lifecycle::activation::ProjectRuntimeHandle>,
+    impact_follow_ups: Arc<crate::sidecar::ImpactFollowUps>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1321,6 +1325,7 @@ impl DaemonState {
             auth_token,
             control_state_dir,
             governor: crate::sidecar::governor::RequestGovernor::new(),
+            hook_impact_governor: crate::sidecar::governor::RequestGovernor::new(),
             last_activity_at: AtomicU64::new(now_epoch_millis()),
             active_authenticated_requests: AtomicU64::new(0),
             idle_shutdown: tokio::sync::Notify::new(),
@@ -1696,6 +1701,7 @@ impl DaemonState {
             pid: request.pid,
             opened_at: now,
             last_seen_at: AtomicU64::new(now_epoch_millis()),
+            impact_follow_ups: Default::default(),
         };
         self.sessions.write().insert(session_id.clone(), session);
 
@@ -2651,6 +2657,7 @@ impl DaemonState {
             server,
             working_set: Arc::clone(&session.working_set),
             project_indexes,
+            impact_follow_ups: Arc::clone(&session.impact_follow_ups),
         })
     }
 
@@ -3237,10 +3244,9 @@ impl DaemonSessionClient {
         } else {
             None
         };
-        // Every runnable facade step has a typed read outcome contract. Keep
-        // the proxy membership tied to the planner's generated tool registry.
-        let typed_outcome_tool =
-            crate::stel::planner::FacadeStepTool::from_name(tool_name).is_some();
+        let typed_outcome_tool = crate::stel::planner::FacadeStepTool::from_name(tool_name)
+            .is_some()
+            || tool_name == "checkpoint_now";
         let missing_read_outcome = || {
             typed_outcome_tool.then_some(crate::protocol::result_status::ReadOutcome::Unavailable {
                 retryable: false,
@@ -3341,6 +3347,7 @@ impl DaemonSessionClient {
         Result<crate::codemode::CodeReadResult, crate::codemode::CodeBackendError>,
         Option<crate::protocol::result_status::ProjectEvidence>,
     )> {
+        let timeout = query.timeout_ms.map(Duration::from_millis);
         let request = self
             .http_client
             .post(format!(
@@ -3349,6 +3356,10 @@ impl DaemonSessionClient {
             ))
             .header(CODE_QUERY_REVISION_HEADER, CODE_QUERY_REVISION)
             .json(query);
+        let request = match timeout {
+            Some(timeout) => request.timeout(timeout),
+            None => request,
+        };
         let request = apply_daemon_auth_header(request, self.auth_token.as_deref()).header(
             crate::protocol::surface_probe::CONNECTION_SURFACE_HEADER,
             crate::protocol::surface_probe::surface_profile_label(
@@ -3382,10 +3393,12 @@ impl DaemonSessionClient {
                 value,
                 completeness,
                 withheld,
+                notes,
             } => Ok(crate::codemode::CodeReadResult {
                 value,
                 completeness,
                 withheld,
+                notes,
             }),
             crate::codemode::DaemonCodeQueryResponse::Error { error } => Err(error),
         };
@@ -6049,6 +6062,7 @@ pub(crate) fn private_project_routed_tool(tool_name: &str) -> bool {
             | "status"
             | "context_inventory"
             | "symforge_retrieve"
+            | "secret_findings"
     )
 }
 
@@ -6123,6 +6137,11 @@ fn project_evidence_for_publication(
         load_source: generation.live.load_source().label().to_string(),
         index_files: generation.health.file_count,
         index_symbols: generation.health.symbol_count,
+        stale_because: crate::index_lifecycle::guidance::health::stale_reasons_in_words(
+            &generation.freshness,
+            &generation.live.manifest_entries,
+        ),
+        secrets_warning: None,
     }
 }
 
@@ -6673,7 +6692,7 @@ async fn code_query_handler(
 ) -> Result<axum::response::Response, (StatusCode, String)> {
     use axum::response::IntoResponse;
 
-    let _activity = authorize_daemon_request(&state, &headers).map_err(daemon_auth_error)?;
+    let activity = authorize_daemon_request(&state, &headers).map_err(daemon_auth_error)?;
     if let Err(error) = check_code_query_revision(&headers) {
         return Ok((
             StatusCode::CONFLICT,
@@ -6709,59 +6728,81 @@ async fn code_query_handler(
     };
     let op = req.op;
     let kwargs = req.kwargs;
+    let already_listed = req.already_listed;
+    let deadline = req
+        .timeout_ms
+        .map(|timeout_ms| Instant::now() + Duration::from_millis(timeout_ms.min(90_000)));
     let op_label = format!("code-query/{}", op.as_str());
-    let outcome = state
-        .governor
-        .execute_non_abortable(&op_label, async move {
-            let (res, evidence) = tokio::task::spawn_blocking(move || {
-                runtime.token_stats.record_tool_call(op.as_str());
-                let source_set = runtime.index.data_plane().published_source_set();
-                let generation = source_set.current_generation();
-                let project_name = runtime
-                    .canonical_root
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("project");
-                let evidence = crate::protocol::result_status::ProjectEvidence {
-                    project_id: runtime.project_id.clone(),
-                    project_name: project_name.to_string(),
-                    canonical_root: Some(normalized_path_string(&runtime.canonical_root)),
-                    generation: generation.publication_generation,
-                    index_state: generation.health.status_label().to_string(),
-                    trust: crate::live_index::store::TrustHeadline::of(&generation)
-                        .label()
-                        .to_string(),
-                    load_source: generation.live.load_source().label().to_string(),
-                    index_files: generation.health.file_count,
-                    index_symbols: generation.health.symbol_count,
-                };
-                let server = &runtime.server;
-                let res = crate::codemode::execute_op_on_generation(
-                    op,
-                    kwargs,
-                    &generation,
-                    &source_set,
-                    Some(&runtime.canonical_root),
-                    project_name,
-                    &|path| {
-                        if !op.descriptor().discovery_only {
-                            server.bump_frecency(&[PathBuf::from(path)]);
-                        }
-                    },
-                );
-                (res, evidence)
+    let outcome = tokio::spawn(async move {
+        let _activity = activity;
+        state
+            .governor
+            .execute_non_abortable(&op_label, async move {
+                let (res, evidence) = tokio::task::spawn_blocking(move || {
+                    runtime.token_stats.record_tool_call(op.as_str());
+                    let source_set = runtime.index.data_plane().published_source_set();
+                    let generation = source_set.current_generation();
+                    let project_name = runtime
+                        .canonical_root
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("project");
+                    let evidence = crate::protocol::result_status::ProjectEvidence {
+                        project_id: runtime.project_id.clone(),
+                        project_name: project_name.to_string(),
+                        canonical_root: Some(normalized_path_string(&runtime.canonical_root)),
+                        generation: generation.publication_generation,
+                        index_state: generation.health.status_label().to_string(),
+                        trust: crate::live_index::store::TrustHeadline::of(&generation)
+                            .label()
+                            .to_string(),
+                        load_source: generation.live.load_source().label().to_string(),
+                        index_files: generation.health.file_count,
+                        index_symbols: generation.health.symbol_count,
+                        stale_because:
+                            crate::index_lifecycle::guidance::health::stale_reasons_in_words(
+                                &generation.freshness,
+                                &generation.live.manifest_entries,
+                            ),
+                        secrets_warning: None,
+                    };
+                    let server = &runtime.server;
+                    let res = crate::codemode::execute_op_on_generation_until(
+                        op,
+                        kwargs,
+                        &already_listed,
+                        &generation,
+                        &source_set,
+                        Some(&runtime.canonical_root),
+                        project_name,
+                        &|path| {
+                            if !op.descriptor().discovery_only {
+                                server.bump_frecency(&[PathBuf::from(path)]);
+                            }
+                        },
+                        deadline,
+                    );
+                    (res, evidence)
+                })
+                .await
+                .map_err(|join_err| anyhow::anyhow!("code-query task panicked: {join_err}"))?;
+                Ok::<
+                    (
+                        Result<crate::codemode::CodeReadResult, crate::codemode::CodeBackendError>,
+                        crate::protocol::result_status::ProjectEvidence,
+                    ),
+                    anyhow::Error,
+                >((res, evidence))
             })
             .await
-            .map_err(|join_err| anyhow::anyhow!("code-query task panicked: {join_err}"))?;
-            Ok::<
-                (
-                    Result<crate::codemode::CodeReadResult, crate::codemode::CodeBackendError>,
-                    crate::protocol::result_status::ProjectEvidence,
-                ),
-                anyhow::Error,
-            >((res, evidence))
-        })
-        .await;
+    })
+    .await
+    .map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("code-query supervisor failed: {error}"),
+        )
+    })?;
 
     let (body, response_evidence) = match outcome {
         Ok(Ok((Ok(result), evidence))) => (
@@ -6769,6 +6810,7 @@ async fn code_query_handler(
                 value: result.value,
                 completeness: result.completeness,
                 withheld: result.withheld,
+                notes: result.notes,
             },
             Some(evidence),
         ),
@@ -6873,15 +6915,19 @@ async fn sidecar_outline_handler(
         .session_runtime(&session_id)
         .ok_or(StatusCode::NOT_FOUND)?;
     guard_session_caller_root(&runtime, uri.query())?;
+    let scope = crate::sidecar::handlers::HookScope {
+        hook_session: crate::sidecar::handlers::query_param(uri.query(), "hook_session"),
+    };
     let sidecar = sidecar_state_for_runtime(&runtime);
     state
         .governor
         .execute("sidecar/outline", async move {
             let handle = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
-                handle.block_on(crate::sidecar::handlers::outline_handler(
+                handle.block_on(crate::sidecar::handlers::hook_outline_handler(
                     State(sidecar),
                     Query(params),
+                    Query(scope),
                 ))
             })
             .await
@@ -6903,15 +6949,19 @@ async fn sidecar_impact_handler(
         .session_runtime(&session_id)
         .ok_or(StatusCode::NOT_FOUND)?;
     guard_session_caller_root(&runtime, uri.query())?;
+    let scope = crate::sidecar::handlers::HookScope {
+        hook_session: crate::sidecar::handlers::query_param(uri.query(), "hook_session"),
+    };
     let sidecar = sidecar_state_for_runtime(&runtime);
     state
-        .governor
+        .hook_impact_governor
         .execute("sidecar/impact", async move {
             let handle = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
-                handle.block_on(crate::sidecar::handlers::impact_handler(
+                handle.block_on(crate::sidecar::handlers::hook_impact_handler(
                     State(sidecar),
                     Query(params),
+                    Query(scope),
                 ))
             })
             .await
@@ -6933,15 +6983,19 @@ async fn sidecar_symbol_context_handler(
         .session_runtime(&session_id)
         .ok_or(StatusCode::NOT_FOUND)?;
     guard_session_caller_root(&runtime, uri.query())?;
+    let scope = crate::sidecar::handlers::HookScope {
+        hook_session: crate::sidecar::handlers::query_param(uri.query(), "hook_session"),
+    };
     let sidecar = sidecar_state_for_runtime(&runtime);
     state
         .governor
         .execute("sidecar/symbol-context", async move {
             let handle = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
-                handle.block_on(crate::sidecar::handlers::symbol_context_handler(
+                handle.block_on(crate::sidecar::handlers::hook_symbol_context_handler(
                     State(sidecar),
                     Query(params),
+                    Query(scope),
                 ))
             })
             .await
@@ -6989,15 +7043,19 @@ async fn sidecar_prompt_context_handler(
         .session_runtime(&session_id)
         .ok_or(StatusCode::NOT_FOUND)?;
     guard_session_caller_root(&runtime, uri.query())?;
+    let scope = crate::sidecar::handlers::HookScope {
+        hook_session: crate::sidecar::handlers::query_param(uri.query(), "hook_session"),
+    };
     let sidecar = sidecar_state_for_runtime(&runtime);
     state
         .governor
         .execute("sidecar/prompt-context", async move {
             let handle = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
-                handle.block_on(crate::sidecar::handlers::prompt_context_handler(
+                handle.block_on(crate::sidecar::handlers::hook_prompt_context_handler(
                     State(sidecar),
                     Query(params),
+                    Query(scope),
                 ))
             })
             .await
@@ -7372,6 +7430,11 @@ fn reject_unsupported_cross_project_scoping(
         rank_by: Option<String>,
         #[serde(default)]
         current_file: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "crate::index_lifecycle::guidance::serde_input::lenient_bool"
+        )]
+        include_tests: Option<bool>,
     }
     let peek: ScopePeek = serde_json::from_value(params.clone()).unwrap_or_default();
     let present = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
@@ -7398,6 +7461,9 @@ fn reject_unsupported_cross_project_scoping(
             }
             if present(&peek.direction) {
                 return refuse("direction");
+            }
+            if peek.include_tests == Some(false) {
+                return refuse("include_tests");
             }
         }
         "search_files" => {
@@ -8170,6 +8236,11 @@ async fn execute_tool_call_decoded(
         "inspect_match" => Ok(server
             .inspect_match(Parameters(decode_params::<InspectMatchInput>(params)?))
             .await),
+        "secret_findings" => Ok(server
+            .secret_findings(Parameters(decode_params::<
+                crate::codemode::backend::SecretFindingsInput,
+            >(params)?))
+            .await),
         "search_files" => Ok(server
             .search_files(Parameters(decode_params::<SearchFilesInput>(params)?))
             .await),
@@ -8286,6 +8357,7 @@ fn sidecar_state_for_runtime(runtime: &SessionRuntime) -> SidecarState {
         token_stats: Arc::clone(&runtime.token_stats),
         repo_root: Some(runtime.canonical_root.clone()),
         symbol_cache: Arc::clone(&runtime.symbol_cache),
+        impact_follow_ups: Arc::clone(&runtime.impact_follow_ups),
     }
 }
 
@@ -8551,6 +8623,7 @@ mod code_query_revision_tests {
 
     // Literal wire name to catch accidental changes on either side of the seam.
     const REVISION_HEADER: &str = "x-symforge-code-query-revision";
+    const CURRENT_WIRE_REVISION: &str = "6";
 
     fn peer_reply(revision: Option<&str>, body: impl Serialize) -> Response {
         let mut response = Json(body).into_response();
@@ -8579,8 +8652,23 @@ mod code_query_revision_tests {
             (Some("1"), Some("1"), Some("got 1"), 0, 0),
             (Some("3"), Some("3"), Some("got 3"), 0, 0),
             (Some("4"), Some("4"), Some("got 4"), 0, 0),
-            (Some("5"), None, Some("missing (legacy peer)"), 2, 2),
-            (Some("5"), Some("5"), None, 2, 2),
+            (Some("5"), Some("5"), Some("got 5"), 0, 0),
+            (Some("7"), Some("7"), Some("got 7"), 0, 0),
+            (Some("8"), Some("8"), Some("got 8"), 0, 0),
+            (
+                Some(CURRENT_WIRE_REVISION),
+                None,
+                Some("missing (legacy peer)"),
+                2,
+                2,
+            ),
+            (
+                Some(CURRENT_WIRE_REVISION),
+                Some(CURRENT_WIRE_REVISION),
+                None,
+                2,
+                2,
+            ),
         ] {
             let home = TempDir::new().unwrap();
             let control = ControlStateDir::new(home.path().to_path_buf());
@@ -8688,6 +8776,8 @@ mod code_query_revision_tests {
             op: CodeReadOp::SearchText,
             kwargs: Map::new(),
             project: None,
+            already_listed: Default::default(),
+            timeout_ms: None,
         }
     }
 
@@ -8700,9 +8790,12 @@ mod code_query_revision_tests {
             (Some("1"), None, None),
             (Some("3"), None, None),
             (Some("4"), None, None),
-            (Some("5"), None, Some(0)),
+            (Some("5"), None, None),
+            (Some("7"), None, None),
+            (Some("8"), None, None),
+            (Some(CURRENT_WIRE_REVISION), None, Some(0)),
             (
-                Some("5"),
+                Some(CURRENT_WIRE_REVISION),
                 Some(json!({
                     "omitted_rows": 3, "withheld_files": 1, "unparsed_files": 2,
                     "omitted_rows_inexact": true, "incompatible_grammar_files": 1
@@ -8715,7 +8808,7 @@ mod code_query_revision_tests {
                 post(move |headers: HeaderMap| {
                     let completeness = completeness.clone();
                     async move {
-                        assert_eq!(headers.get(REVISION_HEADER).unwrap(), "5");
+                        assert_eq!(headers.get(REVISION_HEADER).unwrap(), CURRENT_WIRE_REVISION);
                         let mut body = json!({"status": "ok", "value": [{"line": 5}]});
                         if let Some(completeness) = completeness {
                             body["completeness"] = completeness;
@@ -8748,6 +8841,7 @@ mod code_query_revision_tests {
                         omitted_rows_inexact: true,
                         incompatible_grammar_files: 1,
                         truncated_rows: 0,
+                        withheld_listed: Vec::new(),
                     }
                 };
                 assert_eq!(result.completeness, expected);
@@ -8780,8 +8874,21 @@ mod code_query_revision_tests {
             .unwrap();
         let base = format!("http://127.0.0.1:{port}");
         let health = client.get(format!("{base}/health")).send().await.unwrap();
-        assert_eq!(health.headers().get(REVISION_HEADER).unwrap(), "5");
-        for revision in [None, Some("1"), Some("3"), Some("4"), Some("99"), Some("5")] {
+        assert_eq!(
+            health.headers().get(REVISION_HEADER).unwrap(),
+            CURRENT_WIRE_REVISION
+        );
+        for revision in [
+            None,
+            Some("1"),
+            Some("3"),
+            Some("4"),
+            Some("5"),
+            Some("7"),
+            Some("8"),
+            Some("99"),
+            Some(CURRENT_WIRE_REVISION),
+        ] {
             let request = client
                 .post(format!("{base}/v1/sessions/not-a-session/code-query"))
                 .bearer_auth(token)
@@ -8792,12 +8899,15 @@ mod code_query_revision_tests {
                 request
             };
             let response = request.send().await.unwrap();
-            if revision == Some("5") {
+            if revision == Some(CURRENT_WIRE_REVISION) {
                 assert_eq!(response.status(), StatusCode::NOT_FOUND);
                 assert!(response.text().await.unwrap().contains("unknown session"));
             } else {
                 assert_eq!(response.status(), StatusCode::CONFLICT);
-                assert_eq!(response.headers().get(REVISION_HEADER).unwrap(), "5");
+                assert_eq!(
+                    response.headers().get(REVISION_HEADER).unwrap(),
+                    CURRENT_WIRE_REVISION
+                );
                 let message = response.text().await.unwrap();
                 assert!(
                     message.contains("Code Mode daemon protocol mismatch"),
@@ -13032,6 +13142,7 @@ mod tests {
                 pid: Some(777),
                 opened_at: SystemTime::now(),
                 last_seen_at: AtomicU64::new(now_epoch_millis()),
+                impact_follow_ups: Default::default(),
             },
         );
 
@@ -15232,6 +15343,8 @@ mod tests {
             ("path", json!("src/db.rs")),
             ("symbol_kind", json!("fn")),
             ("direction", json!("trait")),
+            ("include_tests", json!(false)),
+            ("include_tests", json!("false")),
         ] {
             let err = reject_unsupported_cross_project_scoping(
                 "find_references",
@@ -15253,6 +15366,14 @@ mod tests {
             )
             .is_ok(),
             "blank path value must not trip the refusal"
+        );
+        assert!(
+            reject_unsupported_cross_project_scoping(
+                "find_references",
+                &json!({ "name": "x", "include_tests": true }),
+            )
+            .is_ok(),
+            "include_tests=true is the cross-project default and must not be refused"
         );
     }
 
@@ -19664,6 +19785,7 @@ mod tests {
                 references: vec![],
                 alias_map: std::collections::HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             },
         );
         assert_eq!(

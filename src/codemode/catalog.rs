@@ -1,4 +1,4 @@
-//! Canonical 15-op read-only Code Mode function catalog, Python stub renderer,
+//! Canonical 16-op read-only Code Mode function catalog, Python stub renderer,
 //! and self-contained agent idioms manual.
 //!
 //! Mutating operations cannot be represented in [`CodeReadOp`].
@@ -24,6 +24,449 @@ pub enum CodeReadOp {
     DiffSymbols,
     DetectImpact,
     SearchKnowledge,
+    SecretFindings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CodeToolOp {
+    Health,
+    CheckpointNow,
+    Explore,
+    ValidateFileSyntax,
+    EditPlan,
+    InvestigationSuggest,
+    ReviewKnowledge,
+    CurateKnowledge,
+    AnalyzeFileImpact,
+    IndexFolder,
+    SecretRemediate,
+    Ask,
+    Conventions,
+    ContextInventory,
+    BatchEdit,
+    BatchInsert,
+    BatchRename,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeToolDescriptor {
+    pub op: CodeToolOp,
+    pub name: &'static str,
+    pub summary: &'static str,
+    pub params: &'static [&'static str],
+    pub required: &'static [&'static str],
+    pub keywords: &'static [&'static str],
+}
+
+impl CodeToolOp {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Health => "health",
+            Self::CheckpointNow => "checkpoint_now",
+            Self::Explore => "explore",
+            Self::ValidateFileSyntax => "validate_file_syntax",
+            Self::EditPlan => "edit_plan",
+            Self::InvestigationSuggest => "investigation_suggest",
+            Self::ReviewKnowledge => "review_knowledge",
+            Self::CurateKnowledge => "curate_knowledge",
+            Self::AnalyzeFileImpact => "analyze_file_impact",
+            Self::IndexFolder => "index_folder",
+            Self::SecretRemediate => "secret_remediate",
+            Self::Ask => "ask",
+            Self::Conventions => "conventions",
+            Self::ContextInventory => "context_inventory",
+            Self::BatchEdit => "batch_edit",
+            Self::BatchInsert => "batch_insert",
+            Self::BatchRename => "batch_rename",
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        CODE_TOOL_OPS
+            .iter()
+            .find(|desc| desc.name == name)
+            .map(|desc| desc.op)
+    }
+
+    #[must_use]
+    pub fn descriptor(self) -> &'static CodeToolDescriptor {
+        CODE_TOOL_OPS
+            .iter()
+            .find(|desc| desc.op == self)
+            .expect("every CodeToolOp has a canonical descriptor")
+    }
+
+    #[must_use]
+    pub const fn is_mutating(self) -> bool {
+        matches!(
+            self,
+            Self::CheckpointNow
+                | Self::CurateKnowledge
+                | Self::AnalyzeFileImpact
+                | Self::IndexFolder
+                | Self::SecretRemediate
+                | Self::BatchEdit
+                | Self::BatchInsert
+                | Self::BatchRename
+        )
+    }
+
+    #[must_use]
+    pub const fn invalidates_generation(self) -> bool {
+        matches!(
+            self,
+            Self::CurateKnowledge
+                | Self::AnalyzeFileImpact
+                | Self::SecretRemediate
+                | Self::BatchEdit
+                | Self::BatchInsert
+                | Self::BatchRename
+        )
+    }
+
+    #[must_use]
+    pub const fn rebinds_project(self) -> bool {
+        matches!(self, Self::IndexFolder)
+    }
+}
+
+pub const CODE_TOOL_OPS: &[CodeToolDescriptor] = &[
+    CodeToolDescriptor {
+        op: CodeToolOp::Health,
+        name: "health",
+        summary: "Inspect repository health, index state, verification and quarantine details.",
+        params: &["quarantine_limit", "quarantine_offset"],
+        required: &[],
+        keywords: &["health", "index", "quarantine", "watcher"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::CheckpointNow,
+        name: "checkpoint_now",
+        summary: "Persist the current index snapshot, optionally verifying it after writing.",
+        params: &["verify_after_write", "export_artifact"],
+        required: &[],
+        keywords: &["checkpoint", "snapshot", "persist", "verify"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::Explore,
+        name: "explore",
+        summary: "Explore a repository concept across symbols, text and files.",
+        params: &[
+            "project",
+            "query",
+            "limit",
+            "depth",
+            "include_noise",
+            "include_vendor",
+            "include_personal_tooling",
+            "language",
+            "path_prefix",
+            "estimate",
+            "max_tokens",
+        ],
+        required: &["query"],
+        keywords: &["explore", "concept", "topic", "discover"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::ValidateFileSyntax,
+        name: "validate_file_syntax",
+        summary: "Validate a file's current syntax against its parser.",
+        params: &["project", "path"],
+        required: &["path"],
+        keywords: &["syntax", "validate", "parse", "file"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::EditPlan,
+        name: "edit_plan",
+        summary: "Plan a symbol or file edit and inspect its references and recommended tools.",
+        params: &["project", "target"],
+        required: &["target"],
+        keywords: &["edit", "plan", "target", "references"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::InvestigationSuggest,
+        name: "investigation_suggest",
+        summary: "Suggest next investigation steps from the current session context.",
+        params: &["project", "focus"],
+        required: &[],
+        keywords: &["investigation", "suggest", "focus", "session"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::ReviewKnowledge,
+        name: "review_knowledge",
+        summary: "Review repository knowledge as a summary, document or remediation plan.",
+        params: &[
+            "mode",
+            "path",
+            "path_prefix",
+            "source_scope",
+            "project",
+            "projects",
+            "limit",
+            "max_tokens",
+        ],
+        required: &["mode"],
+        keywords: &["knowledge", "review", "remediation", "summary"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::CurateKnowledge,
+        name: "curate_knowledge",
+        summary: "Preview or apply hash-bound repository knowledge policy actions. Select the project on code_execute unless HTTP routing already selected it.",
+        params: &[
+            "actions",
+            "if_source_review_hash",
+            "if_manifest_digest",
+            "if_policy_digest",
+            "idempotency_key",
+            "apply",
+            "project",
+        ],
+        required: &[
+            "actions",
+            "if_source_review_hash",
+            "if_manifest_digest",
+            "if_policy_digest",
+        ],
+        keywords: &["knowledge", "curate", "policy", "apply"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::AnalyzeFileImpact,
+        name: "analyze_file_impact",
+        summary: "Analyze one changed file and its historical co-change context.",
+        params: &[
+            "project",
+            "path",
+            "new_file",
+            "include_co_changes",
+            "co_changes_limit",
+            "estimate",
+        ],
+        required: &["path"],
+        keywords: &["impact", "file", "changes", "history"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::IndexFolder,
+        name: "index_folder",
+        summary: "Open or activate a repository root for this server session.",
+        params: &["path", "idempotency_key", "add", "allow_protected_root"],
+        required: &["path"],
+        keywords: &["index", "folder", "root", "open"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::SecretRemediate,
+        name: "secret_remediate",
+        summary: "Preview or apply a secret remediation without returning secret bytes.",
+        params: &[
+            "scope",
+            "finding_ids",
+            "action",
+            "preview",
+            "idempotency_key",
+        ],
+        required: &["scope", "finding_ids", "action"],
+        keywords: &["secret", "remediate", "preview", "externalize"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::Ask,
+        name: "ask",
+        summary: "Ask a natural-language question about the indexed repository.",
+        params: &["project", "query", "max_tokens"],
+        required: &["query"],
+        keywords: &["ask", "question", "natural", "language"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::Conventions,
+        name: "conventions",
+        summary: "Inspect repository conventions inferred from project files.",
+        params: &[],
+        required: &[],
+        keywords: &["conventions", "style", "patterns"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::ContextInventory,
+        name: "context_inventory",
+        summary: "Inspect context loaded and referenced in the current session.",
+        params: &[],
+        required: &[],
+        keywords: &["context", "inventory", "session"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::BatchEdit,
+        name: "batch_edit",
+        summary: "Plan or atomically apply a batch of structural symbol edits.",
+        params: &[
+            "project",
+            "edits",
+            "rewrite",
+            "dry_run",
+            "idempotency_key",
+            "working_directory",
+        ],
+        required: &[],
+        keywords: &["batch", "edit", "rewrite", "mutate"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::BatchInsert,
+        name: "batch_insert",
+        summary: "Insert code before or after a batch of selected symbols.",
+        params: &[
+            "project",
+            "content",
+            "position",
+            "targets",
+            "dry_run",
+            "idempotency_key",
+            "working_directory",
+        ],
+        required: &["content", "position", "targets"],
+        keywords: &["batch", "insert", "mutate"],
+    },
+    CodeToolDescriptor {
+        op: CodeToolOp::BatchRename,
+        name: "batch_rename",
+        summary: "Plan or apply a symbol rename across its references.",
+        params: &[
+            "project",
+            "path",
+            "name",
+            "kind",
+            "symbol_line",
+            "new_name",
+            "dry_run",
+            "idempotency_key",
+            "code_only",
+            "working_directory",
+        ],
+        required: &["path", "name", "new_name"],
+        keywords: &["batch", "rename", "references", "mutate"],
+    },
+];
+
+pub fn render_tool_stubs(
+    query: Option<&str>,
+    limit: Option<usize>,
+    allowed: Option<&std::collections::BTreeSet<String>>,
+) -> String {
+    let trimmed = query.map(str::trim).unwrap_or("");
+    let descriptors: Vec<&CodeToolDescriptor> = CODE_TOOL_OPS
+        .iter()
+        .filter(|desc| allowed.is_none_or(|names| names.contains(desc.name)))
+        .collect();
+    if trimmed.is_empty() {
+        let mut out = String::from("# Stateful MCP tool functions\n");
+        for desc in descriptors {
+            out.push_str(&render_tool_signature(desc));
+            out.push_str(" -> str\n");
+        }
+        return out;
+    }
+    let terms: Vec<String> = trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|term| !term.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let mut scored: Vec<(u32, &CodeToolDescriptor)> = descriptors
+        .into_iter()
+        .filter_map(|desc| {
+            let mut score = 0u32;
+            let name = desc.name.to_ascii_lowercase();
+            let summary = desc.summary.to_ascii_lowercase();
+            for term in &terms {
+                if name == *term {
+                    score += 100;
+                } else if name.contains(term) {
+                    score += 50;
+                }
+                if desc.keywords.iter().any(|keyword| *keyword == term) {
+                    score += 35;
+                }
+                if summary.contains(term)
+                    || desc
+                        .params
+                        .iter()
+                        .any(|param| param.eq_ignore_ascii_case(term))
+                {
+                    score += 10;
+                }
+            }
+            (score > 0).then_some((score, desc))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(b.1.name)));
+    let cap = limit.unwrap_or(5).clamp(1, CODE_TOOL_OPS.len());
+    if scored.is_empty() {
+        let names = CODE_TOOL_OPS
+            .iter()
+            .filter(|desc| allowed.is_none_or(|names| names.contains(desc.name)))
+            .map(|desc| desc.name)
+            .collect::<Vec<_>>();
+        return format!(
+            "# No stateful tool function matched {trimmed:?}. Available functions: {}\n",
+            names.join(", ")
+        );
+    }
+    let mut out = String::from("from typing import Any\n\n");
+    for (index, (_, desc)) in scored.into_iter().take(cap).enumerate() {
+        if index > 0 {
+            out.push_str("\n\n");
+        }
+        out.push_str(&render_tool_signature(desc));
+        out.push_str(" -> str:\n    \"\"\"");
+        out.push_str(desc.summary);
+        out.push_str("\"\"\"\n    ...\n");
+    }
+    out.push('\n');
+    out
+}
+
+fn render_tool_signature(desc: &CodeToolDescriptor) -> String {
+    let params = desc
+        .params
+        .iter()
+        .map(|name| {
+            if desc.required.contains(name) {
+                format!("{name}: Any")
+            } else {
+                format!("{name}: Any = None")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let args = if params.is_empty() {
+        String::new()
+    } else {
+        format!("*, {params}")
+    };
+    format!("def {}({args})", desc.name)
+}
+
+#[cfg(test)]
+mod tool_tests {
+    use super::*;
+
+    #[test]
+    fn code_tool_catalog_names_are_unique_and_round_trip() {
+        let mut names = std::collections::BTreeSet::new();
+        for descriptor in CODE_TOOL_OPS {
+            assert!(names.insert(descriptor.name));
+            assert_eq!(descriptor.op.as_str(), descriptor.name);
+            assert_eq!(CodeToolOp::from_name(descriptor.name), Some(descriptor.op));
+        }
+        assert_eq!(CODE_TOOL_OPS.len(), 17);
+        assert_eq!(CodeToolOp::from_name("symforge_edit"), None);
+    }
+
+    #[test]
+    fn mcp_allowlist_renders_only_canonical_read_functions() {
+        let allowed = ["get_file_content".to_owned()]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        let (rendered, _) = render_stubs_filtered(None, None, Some(&allowed));
+        assert!(rendered.contains("def file_content("));
+        assert!(!rendered.contains("def search_symbols("));
+    }
 }
 
 /// Metadata for one keyword parameter on a sandbox function.
@@ -68,6 +511,7 @@ impl CodeReadOp {
             Self::DiffSymbols => "diff_symbols",
             Self::DetectImpact => "detect_impact",
             Self::SearchKnowledge => "search_knowledge",
+            Self::SecretFindings => "secret_findings",
         }
     }
 
@@ -89,6 +533,7 @@ impl CodeReadOp {
             "diff_symbols" => Some(Self::DiffSymbols),
             "detect_impact" => Some(Self::DetectImpact),
             "search_knowledge" => Some(Self::SearchKnowledge),
+            "secret_findings" => Some(Self::SecretFindings),
             _ => None,
         }
     }
@@ -120,7 +565,7 @@ impl CodeReadOp {
     }
 }
 
-/// All 15 canonical read-only operations exposed in Code Mode.
+/// All 16 canonical read-only operations exposed in Code Mode.
 pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
     CodeOpDescriptor {
         op: CodeReadOp::SearchSymbols,
@@ -192,18 +637,18 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
         discovery_only: false,
         params: &[
             ParamSpec {
-                name: "path",
-                py_type: "str",
-                required: false,
-                default_repr: "\"\"",
-                doc: "Relative file path when reading one symbol.",
-            },
-            ParamSpec {
                 name: "name",
                 py_type: "str",
                 required: false,
                 default_repr: "\"\"",
                 doc: "Symbol name when reading one symbol.",
+            },
+            ParamSpec {
+                name: "path",
+                py_type: "str",
+                required: false,
+                default_repr: "\"\"",
+                doc: "Relative file path when reading one symbol. Omitted: up to 5 definitions of name are served, source then tests then vendor, with a note giving the count.",
             },
             ParamSpec {
                 name: "kind",
@@ -235,7 +680,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
             },
         ],
         return_type: "list[SymbolBody]",
-        typed_dicts: "class SymbolBody(TypedDict):\n    path: str\n    name: str\n    kind: str\n    symbol_line: NotRequired[int]  # 1-based selector for a resolved named symbol; absent for slices and refusals.\n    start_line: int  # First line of returned source, including attached docs; not the symbol_line selector.\n    end_line: int  # Last line returned (inclusive).\n    source: str | None\n    truncated: NotRequired[bool]\n    refusal: str | None\n    withheld_reason: str | None",
+        typed_dicts: "class SymbolBody(TypedDict):\n    path: str\n    name: str\n    kind: str\n    symbol_line: NotRequired[int]  # 1-based selector for a resolved named symbol; absent for slices and refusals.\n    start_line: int  # First line of returned source, including attached docs; not the symbol_line selector.\n    end_line: int  # Last line returned (inclusive).\n    source: str | None\n    truncated: NotRequired[bool]\n    masked_secrets: NotRequired[str]  # present when the returned lines hold secret values shown as '*'\n    refusal: str | None\n    withheld_reason: str | None",
         keywords: &[
             "symbol",
             "body",
@@ -310,15 +755,22 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
                 doc: "Max reference rows per file (default 10, capped at 50); references mode only.",
             },
             ParamSpec {
+                name: "include_tests",
+                py_type: "bool | None",
+                required: false,
+                default_repr: "None",
+                doc: "Include rows from test files (default True, so renames and impact checks stay complete). False drops rows from files the test-path rule marks as tests, in both modes; unlike search_text it keeps rows inside Rust inline #[cfg(test)] modules. Dropped rows are out of scope and not counted in omitted_rows.",
+            },
+            ParamSpec {
                 name: "context",
                 py_type: "int",
                 required: false,
                 default_repr: "0",
-                doc: "Lines (0-20) around each hit, numbered, in the row's `context`.",
+                doc: "Lines (0-20) around each hit, numbered, in the row's `context`; larger values use 20.",
             },
         ],
         return_type: "list[RefHit]",
-        typed_dicts: "class RefHit(TypedDict):\n    path: str\n    line: int\n    text: str\n    enclosing_symbol: str | None\n    enclosing_line: int | None\n    caller_kind: str | None\n    context: NotRequired[str]",
+        typed_dicts: "class RefHit(TypedDict):\n    path: str\n    line: int\n    text: str\n    enclosing_symbol: str | None\n    enclosing_line: int | None\n    caller_kind: str | None\n    context: NotRequired[str]\n    masked_secrets: NotRequired[str]  # present when the shown lines hold secret values shown as '*'",
         keywords: &[
             "references",
             "callers",
@@ -341,7 +793,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
                 py_type: "str",
                 required: true,
                 default_repr: "",
-                doc: "Relative file path whose dependents to list. A path the index does not hold raises not_found; a file catalogued without content (for example skipped for size) returns [] with withheld_files=1.",
+                doc: "Relative file path whose dependents to list. A path the index does not hold returns [] with a not_found note; a file catalogued without content (for example skipped for size) returns [] with withheld_files=1.",
             },
             ParamSpec {
                 name: "name",
@@ -366,7 +818,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
             },
         ],
         return_type: "list[DependentHit]",
-        typed_dicts: "class DependentHit(TypedDict):\n    path: str\n    line: int\n    kind: str\n    name: str\n    text: str",
+        typed_dicts: "class DependentHit(TypedDict):\n    path: str\n    line: int\n    kind: str\n    name: str\n    text: str\n    masked_secrets: NotRequired[str]  # present when the shown lines hold secret values shown as '*'",
         keywords: &[
             "dependents",
             "imports",
@@ -425,7 +877,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
     CodeOpDescriptor {
         op: CodeReadOp::FileContent,
         name: "file_content",
-        summary: "Read exact UTF-8 source lines or slices from a file (secret-gated).",
+        summary: "Read UTF-8 source lines or slices from a file with detected secret values masked.",
         discovery_only: false,
         params: &[
             ParamSpec {
@@ -440,7 +892,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
                 py_type: "int | None",
                 required: false,
                 default_repr: "None",
-                doc: "1-based inclusive start line.",
+                doc: "1-based inclusive start line; 0 is read as 1.",
             },
             ParamSpec {
                 name: "end_line",
@@ -472,13 +924,13 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
             },
         ],
         return_type: "FileContentOut",
-        typed_dicts: "class FileContentOut(TypedDict):\n    path: str\n    content_hash: str\n    content: str\n    approximate_tokens: int",
+        typed_dicts: "class FileContentOut(TypedDict):\n    path: str\n    content_hash: str\n    content: str\n    approximate_tokens: int\n    masked_secrets: NotRequired[str]  # present when the file holds secret values shown as '*': path, line, key and shape of each",
         keywords: &["read", "file", "content", "lines", "raw", "bytes", "source"],
     },
     CodeOpDescriptor {
         op: CodeReadOp::SearchText,
         name: "search_text",
-        summary: "Search code text via literal, regex, or structural AST pattern (does not bump frecency).",
+        summary: "Search indexed text by literal or regex, or code by AST pattern (does not bump frecency).",
         discovery_only: true,
         params: &[
             ParamSpec {
@@ -517,11 +969,25 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
                 doc: "Language filter.",
             },
             ParamSpec {
+                name: "glob",
+                py_type: "str | None",
+                required: false,
+                default_repr: "None",
+                doc: "Repo-relative glob a file must match, e.g. 'src/**/*.ts'; no '/' matches at any depth, like rg -g.",
+            },
+            ParamSpec {
+                name: "exclude_glob",
+                py_type: "str | None",
+                required: false,
+                default_repr: "None",
+                doc: "Repo-relative exclude glob, e.g. '*.spec.ts'; no '/' matches at any depth, like rg -g.",
+            },
+            ParamSpec {
                 name: "include_tests",
                 py_type: "bool | None",
                 required: false,
                 default_repr: "None",
-                doc: "Include test files (default False).",
+                doc: "Include tests (default true for text and regex; false for AST).",
             },
             ParamSpec {
                 name: "case_sensitive",
@@ -535,14 +1001,14 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
                 py_type: "str | None",
                 required: false,
                 default_repr: "None",
-                doc: "Pass 'count' for exact per-file match counts.",
+                doc: "None or 'file': list[TextHit] rows. 'usage' or 'purpose': list[TextHit] without import and comment lines, which are out of scope and not counted in omitted_rows; limit and max_per_file count only the rows that remain. 'symbol' or 'names': list[TextSymbolGroup], one per enclosing symbol per file in first-hit order, built from the rows limit and max_per_file return (context is ignored). 'count': exact per-file match counts as list[TextCountHit].",
             },
             ParamSpec {
                 name: "limit",
                 py_type: "int | None",
                 required: false,
                 default_repr: "None",
-                doc: "Max matches (or max files when group_by='count').",
+                doc: "Max match rows, default 50, clamped to 1..500; symbol groups are built from at most this many rows (with group_by='count': max files, default 200, clamped to 1..1000).",
             },
             ParamSpec {
                 name: "max_per_file",
@@ -556,11 +1022,11 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
                 py_type: "int",
                 required: false,
                 default_repr: "0",
-                doc: "Lines (0-20) around each hit, numbered, in the row's `context`.",
+                doc: "Lines (0-20) around each hit, numbered, in the row's `context`; larger values use 20.",
             },
         ],
-        return_type: "list[TextHit] | list[TextCountHit]",
-        typed_dicts: "class TextHit(TypedDict):\n    path: str\n    line: int\n    preview: str\n    enclosing_symbol: str | None\n    context: NotRequired[str]\n\nclass TextCountHit(TypedDict):\n    path: str\n    count: int",
+        return_type: "list[TextHit] | list[TextSymbolGroup] | list[TextCountHit]",
+        typed_dicts: "class TextHit(TypedDict):\n    path: str\n    line: int\n    preview: str\n    enclosing_symbol: str | None\n    context: NotRequired[str]\n    masked_secrets: NotRequired[str]\n\nclass TextSymbolGroup(TypedDict):\n    path: str\n    enclosing_symbol: str | None  # None groups the file's hits outside any symbol.\n    kind: str | None\n    line_start: int | None\n    line_end: int | None\n    lines: list[int]  # Matching line numbers.\n    hits: int\n\nclass TextCountHit(TypedDict):\n    path: str\n    count: int",
         keywords: &[
             "grep", "text", "search", "regex", "pattern", "ast", "literal", "code",
         ],
@@ -601,7 +1067,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
             },
         ],
         return_type: "list[FileHit]",
-        typed_dicts: "class FileHit(TypedDict):\n    path: str\n    tier: str\n    coupling_score: float | None",
+        typed_dicts: "class FileHit(TypedDict):\n    path: str\n    tier: str\n    coupling_score: float | None\n    withheld_reason: NotRequired[str]  # Present when the file's content is withheld; same values as withheld_listed entries in completeness notices. A metadata_only row without it was not parsed for another reason, for example lockfile or binary.",
         keywords: &["files", "path", "filename", "glob", "locate", "find"],
     },
     CodeOpDescriptor {
@@ -661,7 +1127,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
                 py_type: "str | None",
                 required: false,
                 default_repr: "None",
-                doc: "Disambiguating file path.",
+                doc: "Disambiguating file path. Omitted: the top definition (source, then tests, then vendor) is answered and a note names the others.",
             },
             ParamSpec {
                 name: "symbol_kind",
@@ -919,6 +1385,47 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
             "readme",
         ],
     },
+    CodeOpDescriptor {
+        op: CodeReadOp::SecretFindings,
+        name: "secret_findings",
+        summary: "List hardcoded secret values found in indexed files, most likely real first: path, line, tier, rule, key name and shape, never the value. Every other answer shows these values as '*' of the same length.",
+        discovery_only: true,
+        params: &[
+            ParamSpec {
+                name: "path_prefix",
+                py_type: "str | None",
+                required: false,
+                default_repr: "None",
+                doc: "Restrict to a directory or file (whole path segments).",
+            },
+            ParamSpec {
+                name: "limit",
+                py_type: "int | None",
+                required: false,
+                default_repr: "None",
+                doc: "Max rows, default 100, clamped to 1..1000; total still counts every finding in scope.",
+            },
+            ParamSpec {
+                name: "min_tier",
+                py_type: "str | None",
+                required: false,
+                default_repr: "None",
+                doc: "Keep rows at least this likely to be real: provider, likely, or low (default, every row).",
+            },
+        ],
+        return_type: "SecretFindingsOut",
+        typed_dicts: "class SecretFinding(TypedDict):\n    path: str\n    line: int\n    tier: str  # provider | likely | low\n    id: str | None  # secret_remediate finding_ids; None for files secret by name and for a value found later in the expression the detector matched\n    rule_id: str\n    key: str  # the key name, or '(unnamed)' when nothing name-shaped precedes the value\n    shape: str\n    path_class: str  # source | config | test | fixture | example | docs | i18n\n\nclass SecretFindingsOut(TypedDict):\n    total: int\n    files: int\n    findings: list[SecretFinding]\n    omitted_rows: int\n    below_min_tier: int  # findings in scope left out by min_tier\n    unscanned_count: int  # files the secret detector could not scan; shown whole as '*', not counted in total\n    unscanned_files: list[str]  # up to limit of them\n    dismissed: int | None  # dismissal records in .symforge/secret-dismissals.json for the whole repo; None when it could not be read\n    next_step: str",
+        keywords: &[
+            "secret",
+            "secrets",
+            "credential",
+            "password",
+            "token",
+            "key",
+            "masked",
+            "security",
+        ],
+    },
 ];
 
 fn render_signature_line(desc: &CodeOpDescriptor) -> String {
@@ -967,21 +1474,45 @@ fn render_full_stub(desc: &CodeOpDescriptor) -> String {
 
 /// Renders Python stubs for `code_search` and `symforge code stubs`.
 ///
-/// - When `query` is `None` or blank: returns a compact 1-line signature index of all 15 functions.
+/// - When `query` is `None` or blank: returns a compact 1-line signature index of all 16 functions.
 /// - When `query` is non-empty: ranks matching functions by name/keyword/summary match and renders
 ///   their full `TypedDict` return definitions + keyword-only `def` stubs.
 #[must_use]
 pub fn render_stubs(query: Option<&str>, limit: Option<usize>) -> String {
+    render_stubs_filtered(query, limit, None).0
+}
+
+#[must_use]
+pub fn render_stubs_filtered(
+    query: Option<&str>,
+    limit: Option<usize>,
+    allowed: Option<&std::collections::BTreeSet<String>>,
+) -> (String, usize) {
+    let descriptors: Vec<&CodeOpDescriptor> = CODE_READ_OPS
+        .iter()
+        .filter(|desc| {
+            allowed.is_none_or(|names| {
+                let tool_name = match desc.op {
+                    CodeReadOp::FileContext => "get_file_context",
+                    CodeReadOp::FileContent => "get_file_content",
+                    CodeReadOp::RepoMap => "get_repo_map",
+                    CodeReadOp::SymbolContext => "get_symbol_context",
+                    _ => desc.name,
+                };
+                names.contains(tool_name)
+            })
+        })
+        .collect();
     let trimmed = query.map(str::trim).unwrap_or("");
     if trimmed.is_empty() {
         let mut out = String::from(
-            "# SymForge Code Mode — keyword-only Python functions (pass query to inspect TypedDict return fields)\n",
+            "# SymForge Code Mode — Python functions (pass query to inspect TypedDict return fields)\n",
         );
-        for desc in CODE_READ_OPS {
+        for desc in &descriptors {
             out.push_str(&render_signature_line(desc));
             out.push('\n');
         }
-        return out;
+        return (out, descriptors.len());
     }
 
     let terms: Vec<String> = trimmed
@@ -990,8 +1521,9 @@ pub fn render_stubs(query: Option<&str>, limit: Option<usize>) -> String {
         .map(|t| t.to_ascii_lowercase())
         .collect();
 
-    let mut scored: Vec<(u32, &CodeOpDescriptor)> = CODE_READ_OPS
+    let mut scored: Vec<(u32, &CodeOpDescriptor)> = descriptors
         .iter()
+        .copied()
         .filter_map(|desc| {
             let mut score = 0u32;
             let name_lower = desc.name.to_ascii_lowercase();
@@ -1023,16 +1555,18 @@ pub fn render_stubs(query: Option<&str>, limit: Option<usize>) -> String {
         .collect();
 
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(b.1.name)));
-    let cap = limit.unwrap_or(5).clamp(1, CODE_READ_OPS.len());
+    let cap = limit.unwrap_or(5).clamp(1, descriptors.len().max(1));
 
     if scored.is_empty() {
-        let names: Vec<&str> = CODE_READ_OPS.iter().map(|d| d.name).collect();
-        return format!(
+        let names: Vec<&str> = descriptors.iter().map(|d| d.name).collect();
+        let message = format!(
             "# No Code Mode stub matched {trimmed:?}. Available functions: {}\n# Pass an empty query to list all one-line signatures.\n",
             names.join(", ")
         );
+        return (message, 0);
     }
 
+    let matched = scored.len().min(cap);
     let mut out = String::from("from typing import NotRequired, TypedDict\n\n");
     for (idx, (_, desc)) in scored.into_iter().take(cap).enumerate() {
         if idx > 0 {
@@ -1041,7 +1575,7 @@ pub fn render_stubs(query: Option<&str>, limit: Option<usize>) -> String {
         out.push_str(&render_full_stub(desc));
     }
     out.push('\n');
-    out
+    (out, matched)
 }
 
 /// Renders the self-contained agent manual for `symforge code idioms`.
@@ -1064,16 +1598,17 @@ pub fn render_idioms() -> String {
 - **Multi-step chain / filtering**: `symforge code run script.py`, PowerShell `@' ... '@ | symforge code run -`, or `symforge code run -c \"<python>\"`.\n\
 - **Inspect return fields**: `symforge code stubs <topic>` (e.g. `symforge code stubs references`).\n\
 - **Known source locations**: Return targeted `file_content` windows. Use `symbol_context(bundle=True, ...)` when you also need caller, callee, or type evidence.\n\
-- **Text search**: Use `group_by=\"count\"` only when locations are unnecessary. When returning many hits, group by path in the script to avoid repeating paths.\n\
-- **Partial answers**: search_text, search_symbols, find_references, find_dependents, search_files, get_symbol (token cuts), symbol_context (caps, test rows hidden by include_tests=False, bundle dependencies), file_context (consumers, imports), inspect_match (siblings), repo_map (full max_files), detect_impact (list caps, refused reads, clamped depth) and symbol diffs (same-name symbols) report omissions as host-call completeness notices, even when the script returns a scalar or empty list. A max_tokens cut in file_content or file_context is marked only in the text, and so is the compact repo_map: its budget cut is stated in the text, and its key types list is a top 15 marked with \"...\". Some other cuts carry no notice, so a missing notice is not proof that nothing was left out: the hidden tests module header in a file_context outline, symbol_context implementation suggestions, and directories folded by the depth limit of the repo_map tree view. Omitted rows are known matches. `withheld_files` counts files in the call's search scope that were not searched because they are withheld (policy or size); it repeats across calls with the same scope and is not a count of files with more hits, since those files may or may not contain matches.\n\
+- **Text search**: rows are list[TextHit] by default; `group_by=\"symbol\"` returns list[TextSymbolGroup] (one entry per enclosing symbol with its matching lines), `group_by=\"usage\"` drops import and comment lines, and `group_by=\"count\"` returns exact per-file totals when locations are unnecessary.\n\
+- **Partial answers**: search_text, search_symbols, find_references, find_dependents, search_files, get_symbol (token cuts and incomplete lookups), symbol_context (caps, test rows hidden by include_tests=False, bundle dependencies), file_context (consumers, imports), inspect_match (siblings), repo_map (full max_files), detect_impact (list caps and refused reads), secret_findings (limit) and symbol diffs (same-name symbols) report omissions as host-call completeness notices, even when the script returns a scalar or empty list. A max_tokens cut in file_content or file_context is marked only in the text, and so is the compact repo_map: its budget cut is stated in the text, and its key types list is a top 15 marked with \"...\". Some other cuts carry no notice, so a missing notice is not proof that nothing was left out: the hidden tests module header in a file_context outline, symbol_context implementation suggestions, and directories folded by the depth limit of the repo_map tree view. Omitted rows are known matches. `withheld_files` counts files in the call's search scope that were not searched because the index holds no text for them (too large, not text, or not re-read since a restore; secret values never cause this); it repeats across calls with the same scope and is not a count of files with more hits, since those files may or may not contain matches. Similar calls can fold into an earlier notice with more_calls; omitted_rows and truncated_rows hold the totals unless omitted_rows_each is true. withheld_listed reports up to 10 distinct paths and their reasons across the entire execution. In code_execute lean text the script value ends before the blank line that opens its `Note:` lines or `Host-call completeness:`; the same notices array is also in `_meta[\"symforge/code_execute\"].notices`.\n\
+- **Failed calls are values**: a failing call does not raise. List functions return [] and the others return {{\"error\": kind, \"message\": text}}. Each failure is reported once per execution as a `Note:` line after the value (also `_meta[\"symforge/code_execute\"].notes`, or top-level `notes` in JSON). Only a lost daemon connection, a Python error or a sandbox limit stops the script; the stop text then shows the results of the calls that completed.\n\
 - **Edits**: Mutations NEVER run inside Code Mode; perform edits explicitly after narrowing.\n\
-- **Direct read refusals**: `notices[].withheld` carries sanitized finding IDs, rules, line ranges, shapes, and available actions for scoped `secret_remediate` previews, even when the script catches the error or discards the result. Identical metadata is reported once per execution. `symforge q` errors carry it in `error.withheld`. Source bytes remain withheld.\n\
+- **Hardcoded secrets**: every answer shows a secret value as '*' of the same length, so lines and offsets stay true; `secret_findings()` lists each one (path, line, key, shape, tier, and the `id` a `secret_remediate` preview takes), most likely real first, never the value. `withheld_files` and `withheld_listed` describe files without searchable content. `notices[].withheld` carries direct-read refusal details when available.\n\
 \n\
 ## Sandbox rules & resource caps\n\
-1. **Keyword arguments ONLY**: Every host function requires `fn(key=value)` — positional arguments raise `TypeError`.\n\
+1. **Keywords**: `fn(key=value)`; positional ones bind in order with a note, too many raise `TypeError`.\n\
 2. **Final expression = JSON `value`**: The last top-level expression of the script becomes `\"value\"` in stdout JSON (`print(...)` goes to `\"stdout\"`).\n\
 3. **Pure-Rust Monty subset**: List/dict comprehensions, `for`/`if`/`while`, `def`, slicing, `json`, `re`, `math` work normally. Avoid `yield` generators, `del`, `open()`, `os.*`, network I/O, or third-party imports (zero-egress sandbox raises `PermissionError` / `ModuleNotFoundError`).\n\
-4. **Bounds**: 10s feed CPU/wall budget (30s ceiling), 64 MiB heap (256 MiB ceiling), 150 recursion depth, 64 host calls, 32,000 inline chars (larger outputs write a lossless JSON spill file reported in `spill_path`).\n\
+4. **Bounds**: 10s feed CPU/wall budget (30s ceiling), 64 MiB heap (256 MiB ceiling), 150 recursion depth, 64 host calls (later calls do not run, return [] or an error dict and add one note; past about 8x that many calls and lookups the script stops with suspension_limit), 32,000 inline chars (a larger output is cut where its bulk is, keeping whole rows where it can, with one note naming each cut; JSON output also writes a lossless spill file reported in `spill_path`).\n\
 \n\
 ## Registered read-only functions ({count})\n\
 {fn_list}\n\

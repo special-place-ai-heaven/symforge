@@ -48,7 +48,6 @@ pub fn invoke_pipeline() -> usize {
     )
     .expect("write caller.rs");
 
-    // Secret-bearing credential file that SymForge's path/content admission must withhold.
     std::fs::write(
         root.join(".env"),
         format!(
@@ -174,7 +173,69 @@ bodies = get_symbol(targets=callers)
 }
 
 #[test]
-fn warm_daemon_and_local_backend_return_identical_json_and_withhold_secrets() {
+fn ephemeral_code_cli_leaves_project_state_and_spill_directory_untouched() {
+    let repo = build_fixture_repo();
+    let isolated_home = TempDir::new().unwrap();
+    let spill_dir = TempDir::new().unwrap();
+    let state_dir = repo.path().join(".symforge");
+    let snapshot = state_dir.join("index.bin");
+    std::fs::create_dir(&state_dir).unwrap();
+    std::fs::write(&snapshot, [12]).unwrap();
+
+    let query = hidden_command(symforge_bin())
+        .args([
+            "q",
+            "search_symbols",
+            "-a",
+            "query=compute_rank",
+            "--ephemeral",
+        ])
+        .arg("--root")
+        .arg(repo.path())
+        .env("SYMFORGE_HOME", isolated_home.path())
+        .output()
+        .unwrap();
+    assert!(
+        query.status.success(),
+        "{}",
+        String::from_utf8_lossy(&query.stderr)
+    );
+    let response: Value = serde_json::from_slice(&query.stdout).unwrap();
+    assert_eq!(response["value"][0]["name"], "compute_rank");
+
+    let script = hidden_command(symforge_bin())
+        .args([
+            "code",
+            "run",
+            "-c",
+            "'x' * 2048",
+            "--max-output-chars",
+            "256",
+            "--ephemeral",
+        ])
+        .arg("--root")
+        .arg(repo.path())
+        .env("SYMFORGE_HOME", isolated_home.path())
+        .env("TMPDIR", spill_dir.path())
+        .env("TMP", spill_dir.path())
+        .env("TEMP", spill_dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        script.status.success(),
+        "{}",
+        String::from_utf8_lossy(&script.stderr)
+    );
+    let response: Value = serde_json::from_slice(&script.stdout).unwrap();
+    assert_eq!(response["truncated"], true);
+    assert!(response["spill_path"].is_null());
+    assert_eq!(std::fs::read(snapshot).unwrap(), [12]);
+    assert_eq!(std::fs::read_dir(state_dir).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(spill_dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn warm_daemon_and_local_backend_return_identical_json_and_mask_secrets() {
     let repo = build_fixture_repo();
     let daemon_home = TempDir::new().expect("daemon home");
     let control_state = ControlStateDir::new(daemon_home.path().to_path_buf());
@@ -217,9 +278,9 @@ txt = search_text(query="QueryConfig")
 "#,
                     &backend,
                 );
-                let withheld_out = runner.execute(r#"file_content(path=".env")"#, &backend);
+                let masked_out = runner.execute(r#"file_content(path=".env")"#, &backend);
                 backend.close_best_effort();
-                (chain, withheld_out)
+                (chain, masked_out)
             }
         })
         .await
@@ -257,22 +318,146 @@ txt = search_text(query="QueryConfig")
         "warm daemon and local snapshot backends must return identical JSON values"
     );
 
-    // Secret-withholding parity: neither backend may disclose `.env` secret bytes.
-    assert_eq!(daemon_secret_outcome.status, ExecuteStatus::Error);
-    assert_eq!(local_secret_outcome.status, ExecuteStatus::Error);
-    let daemon_err = daemon_secret_outcome.error.unwrap();
-    let local_err = local_secret_outcome.error.unwrap();
-    assert!(
-        daemon_err.message.contains("policy_withheld")
-            && !daemon_err
-                .message
-                .contains("testfixturekey0123456789abcdef"),
-        "daemon leaked or missed policy refusal: {daemon_err:?}"
+    let fixture = std::fs::read_to_string(repo.path().join(".env")).expect("read fixture");
+    let (key, secret) = fixture
+        .trim_end()
+        .split_once('=')
+        .expect("fixture assignment");
+    let masked_assignment = format!("{key}={}", "*".repeat(secret.len()));
+    for outcome in [&daemon_secret_outcome, &local_secret_outcome] {
+        assert_eq!(outcome.status, ExecuteStatus::Ok);
+        assert!(outcome.notes.is_empty());
+        let serialized = serde_json::to_string(outcome).unwrap();
+        assert!(
+            !serialized.contains(secret),
+            "secret bytes leaked into the outcome"
+        );
+        assert!(
+            serialized.contains(&masked_assignment),
+            "the assignment must be served with the whole value masked"
+        );
+    }
+    assert_eq!(daemon_secret_outcome.value, local_secret_outcome.value);
+}
+
+const NOTE_SCRIPT: &str = "hits = search_symbols(query='compute_rank', limit=500)
+missing = symbol_context(name='ghost_fn_xyz')
+[h['name'] for h in hits]";
+
+#[test]
+fn daemon_and_local_lanes_return_identical_notes() {
+    let repo = build_fixture_repo();
+    let daemon_home = TempDir::new().expect("daemon home");
+    let control_state = ControlStateDir::new(daemon_home.path().to_path_buf());
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    let daemon_outcome = rt.block_on(async {
+        let loopback = std::net::Ipv4Addr::LOCALHOST.to_string();
+        let daemon = spawn_daemon_at(&loopback, &control_state)
+            .await
+            .expect("spawn isolated daemon");
+        let session = connect_existing_session_at(
+            repo.path(),
+            "notes-parity-test",
+            Some(std::process::id()),
+            &control_state,
+        )
+        .await
+        .expect("connect existing")
+        .expect("daemon should be found");
+        let handle = tokio::runtime::Handle::current();
+        let out = tokio::task::spawn_blocking(move || {
+            let backend = DaemonCodeBackend::new_ephemeral(handle, session, None);
+            let out = CodeModeRunner::default().execute(NOTE_SCRIPT, &backend);
+            backend.close_best_effort();
+            out
+        })
+        .await
+        .expect("join blocking");
+        let _ = daemon.shutdown_tx.send(());
+        out
+    });
+    let local_backend = LocalCodeBackend::open_read_only(repo.path()).expect("open local");
+    let local_outcome = CodeModeRunner::default().execute(NOTE_SCRIPT, &local_backend);
+
+    assert_eq!(local_outcome.status, ExecuteStatus::Ok, "{local_outcome:?}");
+    assert_eq!(
+        local_outcome.notes,
+        vec![
+            r#"call 1 search_symbols: "limit" = 500 is above its maximum of 100; 100 was used."#
+                .to_owned(),
+            "call 2 symbol_context: not_found: Symbol 'ghost_fn_xyz' not found in index".to_owned(),
+        ]
     );
+    assert_eq!(daemon_outcome.value, local_outcome.value);
+    assert_eq!(daemon_outcome.notes, local_outcome.notes);
+}
+
+#[test]
+fn symforge_q_prints_notes_field() {
+    let repo = build_fixture_repo();
+    let isolated_home = TempDir::new().expect("isolated home");
+    let q_out = hidden_command(symforge_bin())
+        .args([
+            "q",
+            "search_symbols",
+            "-a",
+            "query=compute_rank",
+            "-a",
+            "limit=500",
+            "--root",
+            repo.path().to_str().unwrap(),
+        ])
+        .env("SYMFORGE_NO_DAEMON", "1")
+        .env("SYMFORGE_HOME", isolated_home.path())
+        .output()
+        .expect("run symforge q");
+    assert!(q_out.status.success(), "{q_out:?}");
+    let parsed: Value = serde_json::from_slice(&q_out.stdout).expect("valid json stdout");
+    assert_eq!(parsed["status"], "ok");
+    assert_eq!(
+        parsed["notes"],
+        json!([r#""limit" = 500 is above its maximum of 100; 100 was used."#])
+    );
+}
+
+#[test]
+fn symforge_q_unknown_arg_succeeds_with_a_note() {
+    let repo = build_fixture_repo();
+    let isolated_home = TempDir::new().expect("isolated home");
+    let out = hidden_command(symforge_bin())
+        .args([
+            "q",
+            "search_symbols",
+            "-a",
+            "query=compute_rank",
+            "-a",
+            "bogus_kwarg=123",
+            "--root",
+            repo.path().to_str().unwrap(),
+        ])
+        .env("SYMFORGE_NO_DAEMON", "1")
+        .env("SYMFORGE_HOME", isolated_home.path())
+        .output()
+        .expect("run symforge q with unknown --arg");
+    assert!(out.status.success(), "{out:?}");
     assert!(
-        local_err.message.contains("policy_withheld")
-            && !local_err.message.contains("testfixturekey0123456789abcdef"),
-        "local leaked or missed policy refusal: {local_err:?}"
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid json stdout");
+    assert_eq!(parsed["status"], "ok", "{parsed}");
+    assert_eq!(parsed["value"][0]["name"], "compute_rank", "{parsed}");
+    let notes = parsed["notes"].as_array().expect("notes");
+    assert_eq!(notes.len(), 1, "{parsed}");
+    let note = notes[0].as_str().unwrap_or("");
+    assert!(
+        note.starts_with("Ignored \"bogus_kwarg\": not an argument") && !note.contains("123"),
+        "{parsed}"
     );
 }
 
@@ -376,40 +561,6 @@ fn cli_q_supports_quote_free_key_value_args_for_windows_and_powershell() {
     assert_eq!(parsed["op"], "search_symbols");
     assert_eq!(parsed["value"][0]["name"], "compute_rank");
 
-    // Unknown argument via `--arg` is rejected cleanly in JSON output.
-    let bad_out = hidden_command(symforge_bin())
-        .args([
-            "q",
-            "search_symbols",
-            "-a",
-            "bogus_kwarg=123",
-            "--root",
-            repo.path().to_str().unwrap(),
-        ])
-        .env("SYMFORGE_NO_DAEMON", "1")
-        .env("SYMFORGE_HOME", isolated_home.path())
-        .output()
-        .expect("run symforge q with unknown --arg");
-    assert!(
-        !bad_out.status.success(),
-        "failed symforge q must exit non-zero so shell callers never mask errors"
-    );
-    assert!(
-        bad_out.stderr.is_empty(),
-        "JSON error responses must keep stderr empty: {}",
-        String::from_utf8_lossy(&bad_out.stderr)
-    );
-    let bad_parsed: Value = serde_json::from_slice(&bad_out.stdout).expect("valid error json");
-    assert_eq!(bad_parsed["status"], "error");
-    assert_eq!(bad_parsed["error"]["kind"], "invalid_request");
-    assert!(
-        bad_parsed["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("bogus_kwarg"),
-        "got: {bad_parsed}"
-    );
-
     // Failed `symforge code run` script also exits non-zero with pure JSON stdout and empty stderr.
     let fail_script_out = hidden_command(symforge_bin())
         .args([
@@ -433,6 +584,35 @@ fn cli_q_supports_quote_free_key_value_args_for_windows_and_powershell() {
         serde_json::from_slice(&fail_script_out.stdout).expect("valid error json");
     assert_eq!(fail_parsed["status"], "error");
     assert_eq!(fail_parsed["error"]["exception_type"], "ZeroDivisionError");
+
+    let no_data_out = hidden_command(symforge_bin())
+        .args([
+            "code",
+            "run",
+            "-c",
+            r#"find_references(name=" ")"#,
+            "--root",
+            repo.path().to_str().unwrap(),
+        ])
+        .env("SYMFORGE_NO_DAEMON", "1")
+        .env("SYMFORGE_HOME", isolated_home.path())
+        .output()
+        .expect("run symforge code run whose only call fails");
+    assert!(
+        !no_data_out.status.success(),
+        "a code run where no call returned data must exit non-zero"
+    );
+    assert!(no_data_out.stderr.is_empty());
+    let no_data_parsed: Value =
+        serde_json::from_slice(&no_data_out.stdout).expect("valid json stdout");
+    assert_eq!(no_data_parsed["status"], "ok");
+    assert!(
+        no_data_parsed["notes"][0]
+            .as_str()
+            .unwrap_or("")
+            .contains("invalid_request: "),
+        "got: {no_data_parsed}"
+    );
 }
 
 #[test]

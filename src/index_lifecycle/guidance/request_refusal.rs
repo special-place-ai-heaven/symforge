@@ -431,6 +431,42 @@ pub(crate) fn decode_strict_wrapped<P: DeserializeOwned>(
     value: Value,
     wrap: &dyn Fn(&Value) -> Option<Value>,
 ) -> Result<P, StrictError> {
+    match decode_collecting(value, wrap)? {
+        (decoded, keys) if keys.is_empty() => Ok(decoded),
+        (_, keys) => Err(StrictError::Unknown(UnknownArguments {
+            keys,
+            incomplete: false,
+        })),
+    }
+}
+
+/// [`decode_strict`] that serves the call without the keys no field consumed: the value
+/// decoded from the rest, and those keys in document order. A key that cannot be placed,
+/// or a search cut at [`MAX_DECODE_ROUNDS`], is still an error.
+pub(crate) fn decode_noting_unknown<P: DeserializeOwned>(
+    value: Value,
+) -> Result<(P, Vec<UnknownKey>), StrictError> {
+    decode_collecting(value, &|_| None)
+}
+
+/// The valid name `key` most likely meant: one that `key` contains, or one within two
+/// edits of it, nearest first.
+pub(crate) fn did_you_mean<'a>(key: &str, valid: &[&'a str]) -> Option<&'a str> {
+    valid
+        .iter()
+        .filter_map(|name| {
+            let distance =
+                super::edit_body::bounded_levenshtein(key, name, usize::MAX).unwrap_or(usize::MAX);
+            (key.contains(name) || distance <= 2).then_some((distance, *name))
+        })
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, name)| name)
+}
+
+fn decode_collecting<P: DeserializeOwned>(
+    value: Value,
+    wrap: &dyn Fn(&Value) -> Option<Value>,
+) -> Result<(P, Vec<UnknownKey>), StrictError> {
     let mut work: Option<Value> = None;
     let mut keys: Vec<UnknownKey> = Vec::new();
     let unknown = |keys: Vec<UnknownKey>, incomplete| {
@@ -444,8 +480,7 @@ pub(crate) fn decode_strict_wrapped<P: DeserializeOwned>(
         let (decoded, ignored) = attempt::<P>(current, wrap);
         let found = if ignored.is_empty() {
             match decoded {
-                Ok(decoded) if keys.is_empty() => return Ok(decoded),
-                Ok(_) => return Err(unknown(keys, false)),
+                Ok(decoded) => return Ok((decoded, in_document_order(&value, keys))),
                 Err(error) => {
                     let placed = unknown_field_in(&error.to_string())
                         .and_then(|(index, key)| place_denied::<P>(index, &key, current, wrap));
@@ -963,6 +998,7 @@ pub(crate) static TOOL_ARGUMENTS: &[(&str, &[&str])] = &[
             "compact",
             "direction",
             "estimate",
+            "include_tests",
             "kind",
             "limit",
             "max_per_file",
@@ -1202,6 +1238,7 @@ pub(crate) static TOOL_ARGUMENTS: &[(&str, &[&str])] = &[
             "whole_word",
         ],
     ),
+    ("secret_findings", &["limit", "min_tier", "path_prefix"]),
     (
         "secret_remediate",
         &[
@@ -1506,6 +1543,29 @@ mod tests {
         name: Option<String>,
         inner: Option<Inner>,
         items: Option<Vec<Inner>>,
+    }
+
+    #[test]
+    fn noting_decode_serves_the_rest_and_names_each_unknown_key() {
+        let (decoded, keys) = decode_noting_unknown::<Closed>(
+            json!({"zz": 1, "name": "n", "items": [{"a": 1, "b": 2}]}),
+        )
+        .expect("served");
+        assert_eq!(decoded.name.as_deref(), Some("n"));
+        let paths: Vec<String> = keys.iter().map(UnknownKey::path).collect();
+        assert_eq!(paths, vec!["items.0.b", "zz"]);
+        assert!(matches!(
+            decode_strict::<Closed>(json!({"zz": 1})),
+            Err(StrictError::Unknown(_))
+        ));
+    }
+
+    #[test]
+    fn did_you_mean_takes_a_contained_or_near_name_only() {
+        let valid = ["glob", "max_per_file", "path", "limit"];
+        assert_eq!(did_you_mean("file_glob", &valid), Some("glob"));
+        assert_eq!(did_you_mean("limt", &valid), Some("limit"));
+        assert_eq!(did_you_mean("file", &valid), None);
     }
 
     fn unknown_of(value: Value) -> UnknownArguments {

@@ -3,7 +3,9 @@
 //! work by every lane an LLM talks to, the MCP server (`protocol::tool_contract`, the
 //! daemon route) and the embed host (`HostRoom::dispatch_wire`, the typed query lane), so
 //! a mistyped `kind` or a `limit` of 0 is refused with the same bytes everywhere instead
-//! of answering a different question.
+//! of answering a different question. Code mode and `symforge q` serve instead: they
+//! judge through [`settle_values`], which sets a value to its nearest bound or removes it
+//! and says so in a note.
 //!
 //! A row refuses a value the handler would otherwise replace with its default, ignore, or
 //! clamp without saying so. Not here: values a handler already refuses with its own text
@@ -264,6 +266,45 @@ pub(crate) static ARGUMENT_VALUES: &[ValueRow] = &[
     row("batch_rename", "symbol_line", POSITIVE),
 ];
 
+pub(crate) const CODE_FILE_CONTEXT_SECTIONS: &[&str] = &["outline", "imports", "consumers"];
+
+static CODE_MODE_VALUES: &[ValueRow] = &[
+    row(
+        "get_file_context",
+        "sections[]",
+        OneOfCaseless(CODE_FILE_CONTEXT_SECTIONS),
+    ),
+    row("search_text", "limit", Range(1, Some(500))).unless("group_by", "count"),
+    row("search_text", "limit", Range(1, Some(1000))).only_if("group_by", "count"),
+    row("search_text", "context", Capped(0, 20)).unless("group_by", "count"),
+    row("find_references", "context", Capped(0, 20)).unless("mode", "implementations"),
+    row("secret_findings", "limit", Capped(1, 1000)),
+    row("search_files", "limit", Capped(1, 100)),
+    row(
+        "detect_impact",
+        "depth",
+        Capped(0, super::impact::DETECT_IMPACT_MAX_DEPTH as u64),
+    ),
+];
+
+fn code_mode_rows(tool: &str) -> impl Iterator<Item = &'static ValueRow> {
+    let replaced = |row: &ValueRow| {
+        CODE_MODE_VALUES
+            .iter()
+            .any(|own| own.tool == row.tool && own.argument == row.argument)
+    };
+    ARGUMENT_VALUES
+        .iter()
+        .filter(move |row| row.tool == tool && !replaced(row))
+        .chain(CODE_MODE_VALUES.iter().filter(move |row| row.tool == tool))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SettledNote {
+    pub argument: String,
+    pub text: String,
+}
+
 /// A required string argument whose empty (or blank) value names nothing: refused, unless
 /// `unless` is given (the call then selects by that argument instead). `defaulted`: the
 /// decoder fills an absent value with `""`, so absence is judged here too; otherwise an
@@ -341,22 +382,189 @@ pub(crate) fn check_values(
     Ok(notes)
 }
 
+/// [`check_values`] for a lane that serves instead of refusing (code mode), judged by code
+/// mode's own limits: a number outside its range is set to the nearest bound, a
+/// `max_tokens` below its minimum and a name outside its closed set are removed (an array
+/// element is dropped, so the handler's default applies), and each change returns one
+/// sentence (one for all the elements one argument drops). A string value is never echoed.
+/// Only a blank required name still refuses.
+pub(crate) fn settle_values(
+    tool: &str,
+    args: &mut Map<String, Value>,
+) -> Result<Vec<SettledNote>, ValueRefusal> {
+    if let Some(text) = blank_name_refusal(tool, args) {
+        return Err(ValueRefusal {
+            text,
+            closed_set: false,
+        });
+    }
+    let mut notes = Vec::new();
+    let mut removals: Vec<String> = Vec::new();
+    for row in code_mode_rows(tool) {
+        if !applies(row.applies, args) {
+            continue;
+        }
+        if let Some((array, _)) = row.argument.split_once("[]") {
+            materialize_array(args, array);
+        }
+        let mut dropped: Vec<String> = Vec::new();
+        for (path, value) in values_of(row.argument, args) {
+            let outside = matches!(row.accepts, Range(..) | Capped(..))
+                .then(|| outside_field(tool, &path, &value))
+                .flatten();
+            let text = match (row.accepts, judge(tool, &path, row.accepts, &value)) {
+                (_, Judged::Valid) if outside.is_none() => continue,
+                (_, Judged::Capped(note)) => {
+                    set_number(args, &path, note.max);
+                    note.plain_sentence()
+                }
+                (OneOf(_) | OneOfCaseless(_), Judged::Refused(_)) if path.contains('.') => {
+                    dropped.push(path);
+                    continue;
+                }
+                (OneOf(values) | OneOfCaseless(values), Judged::Refused(_)) => {
+                    removals.push(path.clone());
+                    format!(
+                        "Ignored \"{path}\": not one of {}; the default was used.",
+                        listed(values)
+                    )
+                }
+                (Range(min, _) | Capped(min, _), _) => {
+                    let Some(number) =
+                        outside.or_else(|| integer(tool, &path, &value).map(i128::from))
+                    else {
+                        continue;
+                    };
+                    if number < i128::from(min) && row.argument == "max_tokens" {
+                        removals.push(path.clone());
+                        format!(
+                            "\"{path}\" = {} is below its minimum of {min}; the default was used.",
+                            capped_key(&number.to_string())
+                        )
+                    } else {
+                        let max = match row.accepts {
+                            Range(_, max) => max,
+                            Capped(_, max) => Some(max),
+                            _ => None,
+                        }
+                        .unwrap_or_else(|| field_max(tool, &path));
+                        let (used, sentence) = clamped(&path, number, min, max);
+                        set_number(args, &path, used);
+                        if number > i128::from(max) && max >= BEYOND_ANY_INDEX {
+                            continue;
+                        }
+                        sentence
+                    }
+                }
+                (OneOf(_) | OneOfCaseless(_), _) => continue,
+            };
+            notes.push(SettledNote {
+                argument: top_level(&path),
+                text,
+            });
+        }
+        if let (Some(first), OneOf(values) | OneOfCaseless(values)) = (dropped.first(), row.accepts)
+        {
+            let paths: Vec<&str> = dropped.iter().map(String::as_str).collect();
+            let outcome = if paths.len() == 1 {
+                "it was dropped"
+            } else {
+                "they were dropped"
+            };
+            notes.push(SettledNote {
+                argument: top_level(first),
+                text: format!(
+                    "Ignored {}: not one of {}; {outcome}.",
+                    listed(&paths),
+                    listed(values)
+                ),
+            });
+            removals.extend(dropped);
+        }
+    }
+    for path in removals.iter().rev() {
+        remove_at(args, path);
+    }
+    Ok(notes)
+}
+
+fn top_level(path: &str) -> String {
+    path.split('.').next().unwrap_or(path).to_owned()
+}
+
+pub(crate) const BEYOND_ANY_INDEX: u64 = u32::MAX as u64;
+
+pub(crate) fn clamped(path: &str, number: i128, min: u64, max: u64) -> (u64, String) {
+    let (used, side) = if number > i128::from(max) {
+        (max, "above its maximum")
+    } else {
+        (min, "below its minimum")
+    };
+    (
+        used,
+        format!(
+            "\"{path}\" = {} is {side} of {used}; {used} was used.",
+            capped_key(&number.to_string())
+        ),
+    )
+}
+
+fn materialize_array(args: &mut Map<String, Value>, array: &str) {
+    if let Some(slot) = args.get_mut(array)
+        && !slot.is_array()
+        && let Some(items) = array_items(slot)
+    {
+        *slot = Value::Array(
+            items
+                .into_iter()
+                .map(|item| element_object(&item).map_or(item, Value::Object))
+                .collect(),
+        );
+    }
+}
+
+fn slot_at<'a>(args: &'a mut Map<String, Value>, path: &str) -> Option<&'a mut Value> {
+    let mut segments = path.split('.');
+    let mut current = args.get_mut(segments.next()?)?;
+    for segment in segments {
+        current = match current {
+            Value::Array(items) => items.get_mut(segment.parse::<usize>().ok()?)?,
+            Value::Object(map) => map.get_mut(segment)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+fn set_number(args: &mut Map<String, Value>, path: &str, number: u64) {
+    if let Some(slot) = slot_at(args, path) {
+        *slot = Value::from(number);
+    }
+}
+
+fn remove_at(args: &mut Map<String, Value>, path: &str) {
+    let Some((parent, last)) = path.rsplit_once('.') else {
+        args.remove(path);
+        return;
+    };
+    match slot_at(args, parent) {
+        Some(Value::Array(items)) => {
+            if let Ok(index) = last.parse::<usize>()
+                && index < items.len()
+            {
+                items.remove(index);
+            }
+        }
+        Some(Value::Object(map)) => {
+            map.remove(last);
+        }
+        _ => {}
+    }
+}
+
 /// [`check_values`]' refusal text only.
 pub(crate) fn value_refusal(tool: &str, args: &Map<String, Value>) -> Option<String> {
     check_values(tool, args).err().map(|refusal| refusal.text)
-}
-
-pub(crate) fn range_refusal(
-    tool: &str,
-    argument: &str,
-    min: u64,
-    max: u64,
-    args: &Map<String, Value>,
-) -> Option<String> {
-    match judge(tool, argument, Range(min, Some(max)), args.get(argument)?) {
-        Judged::Refused(text) => Some(text),
-        Judged::Valid | Judged::Capped(_) => None,
-    }
 }
 
 /// A capped value: the caller sent `requested` for `path`, the tool used `max`.
@@ -369,8 +577,12 @@ pub(crate) struct CapNote {
 
 impl CapNote {
     fn sentence(&self) -> String {
+        format!("Note: {}", self.plain_sentence())
+    }
+
+    pub(crate) fn plain_sentence(&self) -> String {
         format!(
-            "Note: \"{}\" = {} is above its maximum of {}; {} was used.",
+            "\"{}\" = {} is above its maximum of {}; {} was used.",
             self.path,
             capped_key(&self.requested.to_string()),
             self.max,
@@ -484,10 +696,35 @@ fn integer(tool: &str, path: &str, value: &Value) -> Option<u64> {
         Value::String(text) => text.parse::<u64>().ok(),
         _ => None,
     }?;
-    // Every judged number is a `u32` field except the `max_tokens` budgets, which are
-    // `u64` everywhere but the `symforge` facade.
-    let wide = path == "max_tokens" && tool != "symforge";
-    (wide || number <= u64::from(u32::MAX)).then_some(number)
+    (number <= field_max(tool, path)).then_some(number)
+}
+
+// Every judged number is a `u32` field except the `max_tokens` budgets, which are
+// `u64` everywhere but the `symforge` facade.
+fn field_max(tool: &str, path: &str) -> u64 {
+    if path == "max_tokens" && tool != "symforge" {
+        u64::MAX
+    } else {
+        u64::from(u32::MAX)
+    }
+}
+
+fn outside_field(tool: &str, path: &str, value: &Value) -> Option<i128> {
+    let number = match value {
+        Value::Number(number) => number
+            .as_i64()
+            .map(i128::from)
+            .or_else(|| number.as_u64().map(i128::from))
+            .or_else(|| {
+                number
+                    .as_f64()
+                    .filter(|float| float.fract() == 0.0)
+                    .map(|float| float as i128)
+            }),
+        Value::String(text) => text.parse::<i128>().ok(),
+        _ => None,
+    }?;
+    (number < 0 || number > i128::from(field_max(tool, path))).then_some(number)
 }
 
 enum Judged {
@@ -559,6 +796,41 @@ mod tests {
 
     fn refusal(tool: &str, args: Value) -> Option<String> {
         value_refusal(tool, args.as_object().expect("object"))
+    }
+
+    #[test]
+    fn settling_drops_unknown_elements_and_fields_and_clamps_numbers() {
+        let mut args = json!({
+            "sections": "[\"zz-one\", \"outline\", \"zz-two\"]",
+            "max_tokens": "0"
+        })
+        .as_object()
+        .cloned()
+        .expect("object");
+        let notes = settle_values("get_file_context", &mut args).expect("served");
+        assert_eq!(args["sections"], json!(["outline"]));
+        assert!(!args.contains_key("max_tokens"), "{args:?}");
+        let texts: Vec<&str> = notes.iter().map(|note| note.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "\"max_tokens\" = 0 is below its minimum of 1; the default was used.",
+                "Ignored \"sections.0\", \"sections.2\": not one of \"outline\", \"imports\", \
+                 \"consumers\"; they were dropped.",
+            ]
+        );
+        assert_eq!(notes[1].argument, "sections");
+
+        let mut args = json!({ "targets": [{ "path": "a.rs", "name": "x", "kind": "zz" }] })
+            .as_object()
+            .cloned()
+            .expect("object");
+        let notes = settle_values("get_symbol", &mut args).expect("served");
+        assert_eq!(args["targets"], json!([{ "path": "a.rs", "name": "x" }]));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+
+        let mut args = json!({ "name": " " }).as_object().cloned().expect("object");
+        assert!(settle_values("find_references", &mut args).is_err());
     }
 
     #[test]

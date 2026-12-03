@@ -65,6 +65,7 @@ fn make_file(path: &str, content: &[u8], symbols: Vec<SymbolRecord>) -> (String,
             references: vec![],
             alias_map: std::collections::HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         },
     )
 }
@@ -96,6 +97,7 @@ fn make_index(files: Vec<(String, IndexedFile)>) -> LiveIndex {
         coupling_store: None,
         local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
         indexed_root: None,
+        restore_unproven_paths: Vec::new(),
     };
     index.rebuild_path_indices();
     index
@@ -545,6 +547,7 @@ fn test_search_text_result_view_group_by_symbol_keeps_duplicate_names_separate()
                 matches: vec![
                     search::TextLineMatch {
                         line_number: 2,
+                        matched_mask_key: false,
                         line: "needle alpha".to_string(),
                         enclosing_symbol: Some(search::EnclosingMatchSymbol {
                             name: "connect".to_string(),
@@ -555,6 +558,7 @@ fn test_search_text_result_view_group_by_symbol_keeps_duplicate_names_separate()
                     },
                     search::TextLineMatch {
                         line_number: 5,
+                        matched_mask_key: false,
                         line: "needle beta".to_string(),
                         enclosing_symbol: Some(search::EnclosingMatchSymbol {
                             name: "connect".to_string(),
@@ -732,6 +736,7 @@ fn make_knowledge_file(path: &str, content: &[u8]) -> (String, IndexedFile) {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         },
     )
 }
@@ -1161,6 +1166,7 @@ fn test_health_report_empty_state() {
         coupling_store: None,
         local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
         indexed_root: None,
+        restore_unproven_paths: Vec::new(),
     };
     let result = health_report(&index);
     assert!(result.contains("Status: Empty"), "got: {result}");
@@ -3233,7 +3239,7 @@ fn test_empty_index_recovery_hint_is_surface_aware() {
         "compact hint must not tell an LLM to re-launch (it cannot): {compact}"
     );
     assert!(
-        compact.contains("SYMFORGE_SURFACE=full"),
+        compact.contains("SYMFORGE_SURFACE=code"),
         "compact hint must name the documented opt-out: {compact}"
     );
     // The `Index not loaded.` prefix is load-bearing: edit/search/golden-replay
@@ -3382,6 +3388,7 @@ fn make_file_with_refs(
             references,
             alias_map: std::collections::HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         },
     )
 }
@@ -3413,6 +3420,7 @@ fn make_index_with_reverse(files: Vec<(String, IndexedFile)>) -> LiveIndex {
         coupling_store: None,
         local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
         indexed_root: None,
+        restore_unproven_paths: Vec::new(),
     };
     index.rebuild_reverse_index();
     index.rebuild_path_indices();
@@ -3705,6 +3713,7 @@ fn test_find_references_compact_view_never_renders_declaration_source_text() {
             header: Some("fn target() {}".to_string()),
         }],
         target_indexed_file_parse_coverage_complete: true,
+        test_references_excluded: None,
     };
     let result = find_references_compact_view(&view, "target", &OutputLimits::default());
     assert!(
@@ -4484,6 +4493,26 @@ fn test_format_hook_adoption_shows_workflow_totals_and_first_repo_start() {
 }
 
 #[test]
+fn test_format_hook_adoption_separates_post_edit_answers_given_before_publication() {
+    let snap = crate::cli::hook::HookAdoptionSnapshot {
+        post_edit_impact: crate::cli::hook::WorkflowAdoptionCounts {
+            routed: 5,
+            no_sidecar: 0,
+            sidecar_error: 0,
+            daemon_fallback: 0,
+        },
+        impact_pending: 2,
+        ..Default::default()
+    };
+
+    let result = format_hook_adoption(&snap);
+    assert!(
+        result.contains("Post-edit impact: routed 5, pending 2 (no impact shown yet)"),
+        "health must separate answered-with-impact from answered-pending: {result}"
+    );
+}
+
+#[test]
 fn test_format_hook_adoption_marks_no_sidecar_fail_open_as_mostly_benign() {
     let snap = crate::cli::hook::HookAdoptionSnapshot {
         source_read: crate::cli::hook::WorkflowAdoptionCounts {
@@ -4847,6 +4876,7 @@ fn make_file_with_lang(
             references: vec![],
             alias_map: std::collections::HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         },
     )
 }

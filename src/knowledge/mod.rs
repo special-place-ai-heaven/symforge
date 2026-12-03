@@ -8,6 +8,17 @@ pub(crate) mod curation_contract;
 #[cfg(test)]
 mod f3_admission_tests;
 mod markdown_boundary;
+mod mask_gate;
+mod mask_report;
+mod mask_restore;
+pub(crate) mod mask_values;
+pub mod masking;
+#[cfg(test)]
+mod masking_tests;
+#[cfg(test)]
+mod placeholder_form_tests;
+mod placeholder_forms;
+mod provider_tokens;
 mod python_lookup;
 pub(crate) mod review;
 pub(crate) mod review_contract;
@@ -76,7 +87,8 @@ pub fn decode_searchable_text(bytes: &[u8]) -> Result<DecodedText<'_>, std::str:
 /// lookups admit previously withheld code, requiring admissions to be re-scouted.
 /// Bumped to 12: parser-owned YAML flow values and punctuation outside complete
 /// Markdown code spans admit markers that policy 11 mistook for credential text.
-pub const SECRET_POLICY_VERSION: u32 = 12;
+/// Bumped to 13: see docs/solutions/secret-detector-code-false-positives.md.
+pub const SECRET_POLICY_VERSION: u32 = 14;
 pub const SECRET_SCAN_MAX_BYTES: usize = crate::domain::index::METADATA_ONLY_CODE_BYTES as usize;
 /// The one reserved rule id every [`DetectorFailure`] collapses onto. Public so
 /// the disclosure gate can tell an indeterminate verdict — which a reindex
@@ -84,6 +96,8 @@ pub const SECRET_SCAN_MAX_BYTES: usize = crate::domain::index::METADATA_ONLY_COD
 pub const INDETERMINATE_RULE_ID: &str = "secret.detector.indeterminate";
 const CONTEXT_ASSIGNMENT_RULE_ID: &str = "secret.context-assignment";
 const URI_CREDENTIALS_RULE_ID: &str = "secret.uri-credentials";
+const AUTHORIZATION_RULE_ID: &str = "secret.authorization-header";
+const PROVIDER_TOKEN_RULE_ID: &str = "secret.provider-token";
 /// Mirrors the `{8,}` payload floor inside that rule's pattern.
 const CONTEXT_ASSIGNMENT_MIN_PAYLOAD: usize = 8;
 /// Bytes of right-hand-side expression the exemption test will read. Five to six
@@ -260,13 +274,20 @@ pub fn scan_secret_spans(path: &str, bytes: &[u8]) -> SecretSpansScan {
                     reason: DetectorFailure::Internal,
                 };
             };
-            let match_start = context_assignment_match_start(
-                rule.id,
-                bytes,
-                captures
-                    .get(0)
-                    .map_or(secret.start(), |whole| whole.start()),
-            );
+            let whole_start = captures
+                .get(0)
+                .map_or(secret.start(), |whole| whole.start());
+            let rule_id = if rule.id == PROVIDER_TOKEN_RULE_ID {
+                let Some(id) =
+                    provider_tokens::issued_rule_id(secret.as_bytes(), &bytes[..whole_start])
+                else {
+                    continue;
+                };
+                id
+            } else {
+                rule.id
+            };
+            let match_start = context_assignment_match_start(rule.id, bytes, whole_start);
             if rule.id == CONTEXT_ASSIGNMENT_RULE_ID
                 && (yaml_placeholder::placeholder_ends_at_mapping_value(
                     path,
@@ -286,26 +307,19 @@ pub fn scan_secret_spans(path: &str, bytes: &[u8]) -> SecretSpansScan {
                 continue;
             }
             if rule.placeholders_allowed
-                && (is_placeholder_capture(
+                && capture_is_placeholder(
+                    rule.id,
                     bytes,
                     secret.start()..secret.end(),
                     scan_path,
                     &source_syntax,
-                ) || is_angle_placeholder(
-                    bytes,
-                    secret.start(),
-                    relaxed.then_some(secret.end()),
-                ))
-            {
-                if right_hand_side_continuation(
-                    bytes,
-                    secret.start(),
-                    secret.end(),
-                    relaxed.then_some(rust),
                 )
-                .is_some_and(|from| {
-                    !expression_carries_quoted_payload(bytes, from, false, scan_path)
-                }) {
+            {
+                if right_hand_side_continuation(bytes, secret.start(), secret.end(), rust, relaxed)
+                    .is_some_and(|from| {
+                        !expression_carries_quoted_payload(bytes, from, false, scan_path)
+                    })
+                {
                     continue;
                 }
             } else if (rule.id == CONTEXT_ASSIGNMENT_RULE_ID
@@ -334,17 +348,15 @@ pub fn scan_secret_spans(path: &str, bytes: &[u8]) -> SecretSpansScan {
                 .filter(|byte| **byte == b'\n')
                 .count();
             cursor = secret.start();
-            if spans.len() < FINDING_LINE_RANGES_KEPT {
-                let line_1based = u32::try_from(line.saturating_add(1)).unwrap_or(u32::MAX);
-                spans.push(SecretMatchSpan {
-                    rule_id: rule.id,
-                    line_start: line_1based,
-                    line_end: line_1based,
-                    shape: describe_secret_shape(secret.as_bytes(), rule.id),
-                    value_start: secret.start(),
-                    value_end: secret.end(),
-                });
-            }
+            let line_1based = u32::try_from(line.saturating_add(1)).unwrap_or(u32::MAX);
+            spans.push(SecretMatchSpan {
+                rule_id,
+                line_start: line_1based,
+                line_end: line_1based,
+                shape: describe_secret_shape(secret.as_bytes(), rule_id),
+                value_start: secret.start(),
+                value_end: secret.end(),
+            });
         }
     }
     SecretSpansScan::Spans(spans)
@@ -367,23 +379,16 @@ fn compile_secret_rules() -> Result<Vec<SecretRule>, DetectorFailure> {
         (
             "secret.private-key-envelope",
             &[b"PRIVATE KEY"],
-            r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----",
+            r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----",
             0,
             false,
         ),
         (
-            "secret.authorization-header",
+            AUTHORIZATION_RULE_ID,
             &[b"authorization"],
             r"(?i)authorization[ \t]*[:=][ \t]*(?:bearer|basic)[ \t]+([A-Za-z0-9._~+/=-]{8,})",
             1,
-            false,
-        ),
-        (
-            "secret.provider-token",
-            &[b"gh"],
-            r"gh[pousr]_[A-Za-z0-9]{36,}",
-            0,
-            false,
+            true,
         ),
         (
             CONTEXT_ASSIGNMENT_RULE_ID,
@@ -409,14 +414,21 @@ fn compile_secret_rules() -> Result<Vec<SecretRule>, DetectorFailure> {
         (
             URI_CREDENTIALS_RULE_ID,
             &[b"://"],
-            r"://[^/\s:@]+:([^@\s/]{4,})@",
+            r"://[^/\s:@]*:([^@\s/]{4,})@",
             1,
             false,
         ),
     ];
 
+    let providers = provider_tokens::DEFINITIONS
+        .iter()
+        .map(|(keywords, pattern, capture)| {
+            (PROVIDER_TOKEN_RULE_ID, *keywords, *pattern, *capture, false)
+        });
     definitions
         .iter()
+        .copied()
+        .chain(providers)
         .map(
             |(id, keywords, pattern, secret_capture, placeholders_allowed)| {
                 regex::bytes::Regex::new(pattern)
@@ -424,12 +436,39 @@ fn compile_secret_rules() -> Result<Vec<SecretRule>, DetectorFailure> {
                         id,
                         keywords,
                         pattern,
-                        secret_capture: *secret_capture,
-                        placeholders_allowed: *placeholders_allowed,
+                        secret_capture,
+                        placeholders_allowed,
                     })
                     .map_err(|_| DetectorFailure::PolicyCompilation)
             },
         )
+        .collect()
+}
+
+const STRICT_RULE_IDS: &[&str] = &["secret.private-key-envelope", PROVIDER_TOKEN_RULE_ID];
+
+pub(crate) fn strict_secret_matches(bytes: &[u8]) -> Vec<(&'static str, std::ops::Range<usize>)> {
+    let Ok(rules) = SECRET_RULES.get_or_init(compile_secret_rules) else {
+        return Vec::new();
+    };
+    rules
+        .iter()
+        .filter(|rule| STRICT_RULE_IDS.contains(&rule.id))
+        .filter(|rule| {
+            rule.keywords
+                .iter()
+                .any(|keyword| contains_ascii_case_insensitive(bytes, keyword))
+        })
+        .flat_map(|rule| {
+            rule.pattern
+                .captures_iter(bytes)
+                .filter_map(move |captures| {
+                    let found = captures.get(rule.secret_capture)?;
+                    (rule.id != PROVIDER_TOKEN_RULE_ID
+                        || provider_tokens::is_issued_shape(found.as_bytes()))
+                    .then(|| (rule.id, found.range()))
+                })
+        })
         .collect()
 }
 
@@ -457,6 +496,13 @@ fn is_placeholder(value: &[u8]) -> bool {
     let Ok(value) = std::str::from_utf8(value) else {
         return false;
     };
+    let unquoted = value.trim_matches(|character: char| matches!(character, '"' | '\'' | '`'));
+    if placeholder_forms::is_redaction_marker(unquoted)
+        || placeholder_forms::is_name_reference(unquoted)
+        || placeholder_forms::is_prefixed_fill_in(unquoted)
+    {
+        return true;
+    }
     let normalized = value
         .trim_matches(|character: char| {
             matches!(character, '"' | '\'' | '`' | '<' | '>' | '[' | ']')
@@ -481,6 +527,24 @@ fn is_placeholder(value: &[u8]) -> bool {
         || is_placeholder_only_expression(&normalized)
 }
 
+fn capture_is_placeholder(
+    rule_id: &str,
+    bytes: &[u8],
+    value_span: std::ops::Range<usize>,
+    scan_path: ScanPath,
+    syntax: &std::cell::OnceCell<AssignmentSyntax>,
+) -> bool {
+    if rule_id == AUTHORIZATION_RULE_ID {
+        return placeholder_forms::is_fill_in(&bytes[value_span]);
+    }
+    is_placeholder_capture(bytes, value_span.clone(), scan_path, syntax)
+        || is_angle_placeholder(
+            bytes,
+            value_span.start,
+            scan_path.relaxed.then_some(value_span.end),
+        )
+}
+
 fn is_placeholder_capture(
     bytes: &[u8],
     value_span: std::ops::Range<usize>,
@@ -488,7 +552,9 @@ fn is_placeholder_capture(
     syntax: &std::cell::OnceCell<AssignmentSyntax>,
 ) -> bool {
     let value = &bytes[value_span.clone()];
-    if is_placeholder(value) {
+    if is_placeholder(value)
+        || placeholder_forms::cut_expansion_is_placeholder(bytes, value_span.clone())
+    {
         return true;
     }
     if !scan_path.rust {
@@ -689,7 +755,8 @@ fn assignment_value_looks_like_credential(
                 bytes,
                 value_start,
                 value_start + value.len(),
-                scan_path.relaxed.then_some(scan_path.rust),
+                scan_path.rust,
+                scan_path.relaxed,
             )
             .is_none_or(|from| expression_carries_quoted_payload(bytes, from, false, scan_path));
     }
@@ -710,25 +777,53 @@ fn assignment_value_looks_like_credential(
 /// `<<FILL_IN:`. Resuming there would start the walk inside the literal, so the
 /// walk resumes past that literal's closing quote instead — and `None` (never
 /// exempt) when the line ends before the quote closes.
+///
+/// A quote at `capture_end` with no quote of the SAME kind just before the
+/// capture is not proof of a closing quote: on every path class the line is
+/// read to decide whether a literal is open there (see
+/// docs/solutions/secret-detector-code-false-positives.md).
 fn right_hand_side_continuation(
     bytes: &[u8],
     capture_start: usize,
     capture_end: usize,
-    quote_parity: Option<bool>,
+    rust: bool,
+    relaxed: bool,
 ) -> Option<usize> {
     let opener = capture_start
         .checked_sub(1)
         .and_then(|index| bytes.get(index).copied())
         .filter(|byte| matches!(byte, b'"' | b'\'' | b'`'));
-    match (opener, bytes.get(capture_end)) {
-        (_, Some(b'"' | b'\'' | b'`')) => Some(capture_end + 1),
+    match (opener, bytes.get(capture_end).copied()) {
+        (Some(open), Some(close)) if open == close => Some(capture_end + 1),
+        (_, Some(b'"' | b'\'' | b'`')) => continuation_at_end_quote(bytes, capture_end, rust),
         (Some(quote), _) => {
             closing_delimiter_after(bytes, capture_end, quote).map(|close| close + 1)
         }
-        (None, _) => quote_parity
-            .and_then(|rust| enclosing_literal_end(bytes, capture_end, rust))
+        (None, _) => relaxed
+            .then(|| enclosing_literal_end(bytes, capture_start, capture_end, rust))
+            .flatten()
             .unwrap_or(Some(capture_end)),
     }
+}
+
+fn continuation_at_end_quote(bytes: &[u8], capture_end: usize, rust: bool) -> Option<usize> {
+    let close = match literal_open_at(bytes, capture_end, rust) {
+        Some(None) => {
+            let glued = unescaped_delimiter_after(bytes, capture_end + 1, bytes[capture_end])
+                .is_some_and(|partner| partner > capture_end + 1);
+            return Some(if glued { capture_end } else { capture_end + 1 });
+        }
+        Some(Some(open)) => unescaped_delimiter_after(bytes, capture_end, open),
+        None => None,
+    };
+    let fence_end = close.unwrap_or_else(|| {
+        bytes[capture_end..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(bytes.len(), |offset| capture_end + offset)
+    });
+    (!span_fences_payload(&bytes[capture_end..fence_end]))
+        .then_some(close.map_or(fence_end, |close| close + 1))
 }
 
 fn unescaped_delimiter_after(bytes: &[u8], from: usize, delimiter: u8) -> Option<usize> {
@@ -765,9 +860,16 @@ fn sole_open_delimiter(bytes: &[u8], at: usize, rust: bool) -> Option<u8> {
     }
 }
 
-fn enclosing_literal_end(bytes: &[u8], capture_end: usize, rust: bool) -> Option<Option<usize>> {
+fn enclosing_literal_end(
+    bytes: &[u8],
+    capture_start: usize,
+    capture_end: usize,
+    rust: bool,
+) -> Option<Option<usize>> {
     let delimiter = sole_open_delimiter(bytes, capture_end, rust)?;
-    let close = unescaped_delimiter_after(bytes, capture_end, delimiter)?;
+    let Some(close) = unescaped_delimiter_after(bytes, capture_end, delimiter) else {
+        return (bytes.get(capture_start) == Some(&delimiter)).then_some(None);
+    };
     if span_fences_payload(&bytes[capture_end..close]) {
         return Some(None);
     }
@@ -844,18 +946,22 @@ fn is_angle_placeholder(bytes: &[u8], start: usize, code_capture_end: Option<usi
         || is_placeholder(interior)
 }
 
-/// uri-credentials exemption: the URI documents a SHAPE rather than carrying a
-/// credential. BOTH halves must be placeholders: the userinfo password (`pass`,
-/// `password`, `pw`, `secret`, all `x`, or a generic placeholder), whole-capture
-/// only, AND the host (`host`, `localhost`, `example.*`, `<...>`, `${...}`). A
-/// placeholder-looking password on a real host (`admin:changeme@prod-db`) is a
-/// real, if weak, credential and stays flagged.
 fn uri_credentials_are_placeholder(
     bytes: &[u8],
     userinfo_start: usize,
     userinfo_end: usize,
 ) -> bool {
     let userinfo = &bytes[userinfo_start..userinfo_end];
+    let user_end = userinfo_start.saturating_sub(1);
+    let user_start = bytes[..user_end]
+        .iter()
+        .rposition(|byte| *byte == b'/')
+        .map_or(0, |index| index + 1);
+    if placeholder_forms::uri_password_is_reference(userinfo)
+        && placeholder_forms::uri_user_is_word_like(&bytes[user_start..user_end])
+    {
+        return true;
+    }
     let placeholder_userinfo = is_placeholder(userinfo)
         || matches!(
             userinfo.to_ascii_lowercase().as_slice(),
@@ -1378,6 +1484,39 @@ fn proven_literal_end(
 /// comment, a raw-string hash count) reports "inside", which fails closed.
 fn match_is_inside_string_literal(bytes: &[u8], value_start: usize, rust: bool) -> bool {
     open_literal_delimiters(bytes, value_start, rust).contains(&true)
+}
+
+fn literal_open_at(bytes: &[u8], at: usize, rust: bool) -> Option<Option<u8>> {
+    let window_start = at.saturating_sub(QUOTE_PARITY_LINE_BOUND);
+    if window_start > 0 && !bytes[window_start..at].contains(&b'\n') {
+        return None;
+    }
+    let line_start = bytes[..at]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |index| index + 1);
+    let mut open = None;
+    let mut index = line_start;
+    while index < at {
+        let byte = bytes[index];
+        match (open, byte) {
+            (_, b'\\') => {
+                index += 2;
+                continue;
+            }
+            (None, b'\'')
+                if rust
+                    && bytes
+                        .get(index + 1)
+                        .is_some_and(|next| next.is_ascii_alphabetic() || *next == b'_')
+                    && bytes.get(index + 2) != Some(&b'\'') => {}
+            (None, b'"' | b'\'' | b'`') => open = Some(byte),
+            (Some(quote), _) if byte == quote => open = None,
+            _ => {}
+        }
+        index += 1;
+    }
+    Some(open)
 }
 
 fn open_literal_delimiters(bytes: &[u8], value_start: usize, rust: bool) -> [bool; 3] {
@@ -1984,13 +2123,20 @@ pub fn scan_secret_bytes(path: &str, bytes: &[u8]) -> SecretScan {
                     reason: DetectorFailure::Internal,
                 };
             };
-            let match_start = context_assignment_match_start(
-                rule.id,
-                bytes,
-                captures
-                    .get(0)
-                    .map_or(secret.start(), |whole| whole.start()),
-            );
+            let whole_start = captures
+                .get(0)
+                .map_or(secret.start(), |whole| whole.start());
+            let rule_id = if rule.id == PROVIDER_TOKEN_RULE_ID {
+                let Some(id) =
+                    provider_tokens::issued_rule_id(secret.as_bytes(), &bytes[..whole_start])
+                else {
+                    continue;
+                };
+                id
+            } else {
+                rule.id
+            };
+            let match_start = context_assignment_match_start(rule.id, bytes, whole_start);
             if rule.id == CONTEXT_ASSIGNMENT_RULE_ID
                 && (yaml_placeholder::placeholder_ends_at_mapping_value(
                     path,
@@ -2010,16 +2156,13 @@ pub fn scan_secret_bytes(path: &str, bytes: &[u8]) -> SecretScan {
                 continue;
             }
             if rule.placeholders_allowed
-                && (is_placeholder_capture(
+                && capture_is_placeholder(
+                    rule.id,
                     bytes,
                     secret.start()..secret.end(),
                     scan_path,
                     &source_syntax,
-                ) || is_angle_placeholder(
-                    bytes,
-                    secret.start(),
-                    relaxed.then_some(secret.end()),
-                ))
+                )
             {
                 // The CAPTURE is a placeholder — but that exempts the capture,
                 // not the expression it sits in. A placeholder in one operand
@@ -2028,15 +2171,11 @@ pub fn scan_secret_bytes(path: &str, bytes: &[u8]) -> SecretScan {
                 // outside the literal this capture closed. Same withdrawal test
                 // the code-expression exemption answers to, applied at the one
                 // boundary both exemptions pass through.
-                if right_hand_side_continuation(
-                    bytes,
-                    secret.start(),
-                    secret.end(),
-                    relaxed.then_some(rust),
-                )
-                .is_some_and(|from| {
-                    !expression_carries_quoted_payload(bytes, from, false, scan_path)
-                }) {
+                if right_hand_side_continuation(bytes, secret.start(), secret.end(), rust, relaxed)
+                    .is_some_and(|from| {
+                        !expression_carries_quoted_payload(bytes, from, false, scan_path)
+                    })
+                {
                     continue;
                 }
             } else if (rule.id == CONTEXT_ASSIGNMENT_RULE_ID
@@ -2061,8 +2200,8 @@ pub fn scan_secret_bytes(path: &str, bytes: &[u8]) -> SecretScan {
                 continue;
             }
             finding_count = finding_count.saturating_add(1);
-            if !rule_ids.contains(&rule.id) {
-                rule_ids.push(rule.id);
+            if !rule_ids.contains(&rule_id) {
+                rule_ids.push(rule_id);
             }
             line += bytes[cursor..secret.start()]
                 .iter()
@@ -2077,10 +2216,10 @@ pub fn scan_secret_bytes(path: &str, bytes: &[u8]) -> SecretScan {
             if findings.len() < FINDING_LINE_RANGES_KEPT {
                 let line_1based = u32::try_from(line.saturating_add(1)).unwrap_or(u32::MAX);
                 findings.push(SecretFindingDescriptor {
-                    rule_id: rule.id,
+                    rule_id,
                     line_start: line_1based,
                     line_end: line_1based,
-                    shape: describe_secret_shape(secret.as_bytes(), rule.id),
+                    shape: describe_secret_shape(secret.as_bytes(), rule_id),
                 });
             }
         }
@@ -2199,43 +2338,10 @@ pub enum StableContentAdmission {
 }
 
 pub fn classify_stable_content(
-    path: &str,
-    targets: crate::domain::IndexTargets,
-    bytes: &[u8],
-) -> StableContentAdmission {
-    classify_stable_content_with(path, targets, bytes, scan_secret_bytes)
-}
-
-/// [`classify_stable_content`] with the dismissal store at `root` applied: a
-/// content-rule verdict whose EVERY finding is dismissed (path + rule + line
-/// content digest) is admitted. A changed line, a new finding elsewhere, an
-/// indeterminate scan, a sensitive path, or an unloadable store stays withheld.
-/// Every working-tree publication route uses this, so a dismissed file gets
-/// symbols and search hits, not only raw reads.
-pub fn classify_stable_content_for_root(
-    root: &std::path::Path,
-    path: &str,
-    targets: crate::domain::IndexTargets,
-    bytes: &[u8],
-) -> StableContentAdmission {
-    classify_stable_content_with(path, targets, bytes, |path, bytes| {
-        secret_dismissals::scan_with_dismissals(root, path, bytes)
-    })
-}
-
-/// `_targets` is retained so every publication route keeps declaring what it is
-/// publishing, but no admission decision reads it any more: encoding validation
-/// used to be gated on `includes_knowledge()`, which silently exempted every
-/// code language (Ruling 4).
-pub fn classify_stable_content_with<F>(
-    path: &str,
+    _path: &str,
     _targets: crate::domain::IndexTargets,
     bytes: &[u8],
-    scan: F,
-) -> StableContentAdmission
-where
-    F: FnOnce(&str, &[u8]) -> SecretScan,
-{
+) -> StableContentAdmission {
     if let Some(pointer) = detect_lfs_pointer(bytes) {
         return StableContentAdmission::MetadataOnly(
             crate::domain::MetadataOnlyReason::LfsPointer {
@@ -2244,41 +2350,21 @@ where
             },
         );
     }
-    // Every Tier-1 publication route funnels through here — cold load
-    // (`live_index::store`), watcher reindex (`watcher`), local-ref blob lane
-    // (`live_index::local_ref_scout`) and post-edit reindex
-    // (`protocol::edit::reindex_after_write`) — so this is where the WHOLE byte
-    // buffer is encoding-validated. It is deliberately NOT gated on
-    // `targets.includes_knowledge()`: that is FALSE for every code language, and
-    // the binary sniff clips at `BINARY_SNIFF_BYTES`, so a code file whose first
-    // invalid byte lands past the clip was published and served from memory
-    // without any encoding check at all. Read-time lanes gain nothing here:
-    // content already in the index was validated once, before `IndexedFile`
-    // existed.
     if decode_searchable_text(bytes).is_err() {
         return StableContentAdmission::MetadataOnly(
             crate::domain::MetadataOnlyReason::UnsupportedTextEncoding,
         );
     }
-    match scan(path, bytes) {
-        SecretScan::Clean => StableContentAdmission::Admitted,
-        SecretScan::Sensitive {
-            rule_ids,
-            finding_count,
-            ..
-        } => StableContentAdmission::MetadataOnly(
-            crate::domain::MetadataOnlyReason::SensitiveContent {
-                rule_ids: rule_ids.into_iter().map(ToOwned::to_owned).collect(),
-                finding_count,
-            },
-        ),
-        SecretScan::Indeterminate { .. } => StableContentAdmission::MetadataOnly(
-            crate::domain::MetadataOnlyReason::SensitiveContent {
-                rule_ids: vec![INDETERMINATE_RULE_ID.to_string()],
-                finding_count: 0,
-            },
-        ),
-    }
+    StableContentAdmission::Admitted
+}
+
+pub fn classify_stable_content_for_root(
+    _root: &std::path::Path,
+    path: &str,
+    targets: crate::domain::IndexTargets,
+    bytes: &[u8],
+) -> StableContentAdmission {
+    classify_stable_content(path, targets, bytes)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2409,7 +2495,7 @@ pub fn project_markdown_sections(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{IndexTargets, MetadataOnlyReason};
+    use crate::domain::IndexTargets;
 
     fn runtime_canary() -> String {
         ["runtime", "-", "canary", "-", "segment"].concat()
@@ -2435,28 +2521,6 @@ mod tests {
         assert_eq!(decoded.text, "α\r\nlast");
         assert_eq!(decoded.leading_bytes, 3);
         assert!(decode_searchable_text(&[0xff, 0xfe, b'x']).is_err());
-    }
-
-    #[test]
-    fn detector_failure_fails_closed_and_discards_transient_bytes() {
-        let bytes = b"clean candidate".to_vec();
-        let decision = classify_stable_content_with(
-            "notes/guide.txt",
-            IndexTargets::Knowledge,
-            &bytes,
-            |_path, _bytes| SecretScan::Indeterminate {
-                reason: DetectorFailure::Internal,
-            },
-        );
-        drop(bytes);
-
-        assert!(matches!(
-            decision,
-            StableContentAdmission::MetadataOnly(MetadataOnlyReason::SensitiveContent {
-                finding_count: 0,
-                ..
-            })
-        ));
     }
 
     #[derive(Debug)]
@@ -2872,14 +2936,11 @@ mod tests {
                 [&apikey, " = [\"placeholder\", \"", &v, "\"]"].concat(),
                 MxVerdict::Sensitive(1),
             ),
-            // Parity addendum (beyond spec §6, sizes the C1/C2 backstop and
-            // what the D4 mate check would close): unquoted capture before a
-            // fence; apostrophe inside a double-quoted placeholder literal.
             (
                 "X3 js unquoted capture before fence",
                 "src/probe.js",
                 ["const ", &token, " = placeholder\"", &v, "\", \"x"].concat(),
-                MxVerdict::Clean,
+                MxVerdict::Sensitive(1),
             ),
             (
                 "X1 js apostrophe in placeholder literal",
@@ -2892,7 +2953,7 @@ mod tests {
                     "\", \"x",
                 ]
                 .concat(),
-                MxVerdict::Clean,
+                MxVerdict::Sensitive(1),
             ),
         ]
     }
@@ -4153,7 +4214,15 @@ mod tests {
         let apikey = mx_apikey();
         let real = mx_real();
         let sk = ["sk-", &real, &real].concat();
-        let ghp = ["gh", "p_", &real, &real[..16]].concat();
+        let ghp_body = [&real, &real[..10]].concat();
+        let ghp_sum = provider_tokens::base62_checksum(ghp_body.as_bytes());
+        let ghp = [
+            "gh",
+            "p_",
+            &ghp_body,
+            std::str::from_utf8(&ghp_sum).unwrap(),
+        ]
+        .concat();
         let pem = [
             "-----BEGIN RSA ",
             "PRIVATE KEY-----\nMIIEowIBAAKCAQEA",
@@ -4224,6 +4293,31 @@ mod tests {
                 "uri real password",
                 "src/probe.rs",
                 ["let url = \"postgres://user:", &real, "@db/prod\";\n"].concat(),
+                URI_CREDENTIALS_RULE_ID,
+            ),
+            (
+                "cut shell default with real value",
+                "docker-compose.yml",
+                [
+                    "      - DB_PASS",
+                    "WORD=${DB_PASS",
+                    "WORD:-x ",
+                    &real,
+                    "}\n",
+                ]
+                .concat(),
+                CONTEXT_ASSIGNMENT_RULE_ID,
+            ),
+            (
+                "redaction framing around real value",
+                "src/probe.py",
+                [&apikey, " = \"[value hidden: ", &real, "]\"\n"].concat(),
+                CONTEXT_ASSIGNMENT_RULE_ID,
+            ),
+            (
+                "uri angle around real value",
+                "src/probe.rs",
+                ["let url = \"postgres://user:<", &real, ">@db/prod\";\n"].concat(),
                 URI_CREDENTIALS_RULE_ID,
             ),
             // The false-positive shapes, placeholder replaced by a real value.
@@ -4342,6 +4436,18 @@ mod tests {
                     "{id}: expected {rule}, got {:?}",
                     scan_kind(&other)
                 )),
+            }
+            if masking::classify_finding_path(path).holds_real_values()
+                || STRICT_RULE_IDS.contains(&rule)
+            {
+                let shown = masking::mask_text(None, path, body.into_bytes());
+                if real
+                    .as_bytes()
+                    .windows(8)
+                    .any(|window| shown.windows(8).any(|seen| seen == window))
+                {
+                    failures.push(format!("{id}: value still visible after masking"));
+                }
             }
         }
         assert!(failures.is_empty(), "true positives missed: {failures:?}");
@@ -4469,5 +4575,108 @@ mod tests {
                 && unit.path == result.relative_path
                 && unit.content_hash == result.content_hash
         }));
+    }
+
+    #[test]
+    fn secret_detector_locations_match_ripgrep_on_synthetic_fixtures() {
+        use std::io::Write;
+        use std::process::Stdio;
+        use std::time::Instant;
+
+        let password_key = ["pass", "word"].concat();
+        let password = ["Zq8r", "Lm3v", "Tx7w", "Pk2n", "Hy5s"].concat();
+        let token_key = ["api", "_", "key"].concat();
+        let token = ["Br6c", "Vn4x", "Jm9p", "Fs2k", "Wd7h"].concat();
+        let path = "config/first.json";
+        let body = format!(
+            "{{\"{password_key}\":\"{password}\"}}\n{{\"{token_key}\":\"{token}\"}}\nordinary text\n"
+        );
+        let detector_started = Instant::now();
+        let detector_locations = match scan_secret_bytes(path, body.as_bytes()) {
+            SecretScan::Sensitive { findings, .. } => findings
+                .into_iter()
+                .map(|finding| (path.to_owned(), finding.line_start))
+                .collect::<Vec<_>>(),
+            _ => panic!("secret detector did not report synthetic findings"),
+        };
+        let detector_elapsed = detector_started.elapsed();
+        assert_eq!(
+            detector_locations,
+            vec![(path.to_owned(), 1), (path.to_owned(), 2)],
+            "detector fixture locations changed"
+        );
+
+        let pattern = r#"(?i)(?:password|api[_-]?key)["']?\s*[:=]\s*["'][^"'\n]{8,}["']"#;
+        let rg_started = Instant::now();
+        let child = crate::process_util::hidden_command("rg")
+            .args([
+                "--no-config",
+                "--no-heading",
+                "--with-filename",
+                "--line-number",
+                "--only-matching",
+                "--replace",
+                "",
+                "--color",
+                "never",
+                "--regexp",
+                pattern,
+                "--",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        if child
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            && std::env::var_os("SYMFORGE_REQUIRE_RG").is_none()
+        {
+            eprintln!("secret ripgrep parity skipped: ripgrep unavailable");
+            return;
+        }
+        let mut child = child.expect("start ripgrep for secret parity");
+        child
+            .stdin
+            .take()
+            .expect("open ripgrep input")
+            .write_all(body.as_bytes())
+            .expect("write synthetic ripgrep input");
+        let output = child
+            .wait_with_output()
+            .expect("observe ripgrep completion");
+        let rg_elapsed = rg_started.elapsed();
+        assert!(
+            output.status.success(),
+            "ripgrep failed on synthetic fixture with status {:?}",
+            output.status.code()
+        );
+        let rg_locations = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|record| {
+                let mut fields = record.splitn(3, ':');
+                assert!(
+                    fields.next() == Some("<stdin>"),
+                    "unexpected ripgrep input label"
+                );
+                let line = fields.next().and_then(|line| line.parse::<u32>().ok());
+                assert!(
+                    fields.next() == Some(""),
+                    "ripgrep output must omit matched values"
+                );
+                (path.to_owned(), line.expect("ripgrep line number output"))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rg_locations, detector_locations,
+            "ripgrep locations differ from detector"
+        );
+        eprintln!(
+            "synthetic secret parity timings: detector={}us rg={}us locations={}",
+            detector_elapsed.as_micros(),
+            rg_elapsed.as_micros(),
+            detector_locations.len()
+        );
     }
 }

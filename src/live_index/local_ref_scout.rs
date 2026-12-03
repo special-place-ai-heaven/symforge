@@ -20,6 +20,7 @@
 //! composing the `worktrees`/`local_refs`/`all` source scopes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 use std::sync::Arc;
 
 use git2::{ObjectType, Repository};
@@ -302,11 +303,6 @@ fn classify_ref_blob(entry: &RefBlobEntry, bytes: &[u8]) -> RefBlobRoute {
     // only scans CONTENT, so a committed `.env`/private key whose bytes do not
     // trip the content scanner must still be withheld here, or the ref-blob path
     // would index a secret the disk path refuses.
-    if let Some(rule_id) = crate::knowledge::sensitive_path_rule(&entry.relative_path) {
-        return RefBlobRoute::Withheld(MetadataOnlyReason::SensitivePath {
-            rule_id: rule_id.to_string(),
-        });
-    }
     // L-R10/L-G04 admission parity (finding D1): the filesystem scout also routes
     // every entry through `classify_admission`'s PATH+SIZE tiers (dependency
     // lockfile, denylisted extension, oversize) and an 8 KB binary sniff. Run the
@@ -362,15 +358,18 @@ pub(crate) fn route_ref_blob(entry: &RefBlobEntry, bytes: Vec<u8>) -> RefBlobIng
             language,
             classification,
         } => {
-            let result = process_file_with_classification(
-                &entry.relative_path,
-                &bytes,
-                language,
-                classification,
-            );
+            let file =
+                IndexedFile::from_admitted_bytes(None, &entry.relative_path, bytes, |bytes| {
+                    process_file_with_classification(
+                        &entry.relative_path,
+                        bytes,
+                        language,
+                        classification,
+                    )
+                });
             RefBlobIngest::Indexed {
                 targets,
-                file: Box::new(IndexedFile::from_parse_result(result, bytes)),
+                file: Box::new(file),
             }
         }
     }
@@ -391,7 +390,7 @@ pub fn build_ref_source_index(
 ) -> Result<LiveIndex, String> {
     let blobs = materialize_ingest_blobs(repository, catalog)?;
     Ok(LiveIndex::from_source_files(
-        route_catalog_files(catalog, &blobs).files,
+        route_catalog_files(repository.workdir(), catalog, &blobs).files,
     ))
 }
 
@@ -413,7 +412,11 @@ struct RefRouteOutcome {
 /// parse, re-mapped to each path; the same object under a different
 /// classification re-derives its own parse (L-R14). Path-dependent admission
 /// (secret/LFS/encoding) still runs per path via the shared adapters.
-fn route_catalog_files(catalog: &LocalRefCatalog, blobs: &RefBlobBytes) -> RefRouteOutcome {
+fn route_catalog_files(
+    root: Option<&Path>,
+    catalog: &LocalRefCatalog,
+    blobs: &RefBlobBytes,
+) -> RefRouteOutcome {
     let mut files: HashMap<String, Arc<IndexedFile>> = HashMap::new();
     // Key: object id + classification + language + the two path-selected grammar
     // flavors (`.tsx` vs `.ts`; the `.h` C/C++ disambiguation branch). Same bytes
@@ -443,6 +446,24 @@ fn route_catalog_files(catalog: &LocalRefCatalog, blobs: &RefBlobBytes) -> RefRo
         // disambiguation — so two same-language paths can need different parses.
         // ponytail: mirrors exactly the two path-grammar branches in
         // `process_file_with_classification`; add a key field if a third appears.
+        if !crate::knowledge::masking::compute_masks(root, &entry.relative_path, bytes).is_empty() {
+            parses_performed += 1;
+            let file = IndexedFile::from_admitted_bytes(
+                root,
+                &entry.relative_path,
+                bytes.to_vec(),
+                |bytes| {
+                    process_file_with_classification(
+                        &entry.relative_path,
+                        bytes,
+                        language,
+                        classification,
+                    )
+                },
+            );
+            files.insert(entry.relative_path.clone(), Arc::new(file));
+            continue;
+        }
         let is_tsx = LanguageId::is_tsx_path(&entry.relative_path);
         let is_c_header = LanguageId::is_c_header_path(&entry.relative_path);
         let key = (
@@ -474,9 +495,37 @@ fn route_catalog_files(catalog: &LocalRefCatalog, blobs: &RefBlobBytes) -> RefRo
             Arc::new(IndexedFile::from_parse_result(result, bytes.to_vec())),
         );
     }
+    mask_repeated_values(root, &mut files);
     RefRouteOutcome {
         files,
         parses_performed,
+    }
+}
+
+fn mask_repeated_values(root: Option<&Path>, files: &mut HashMap<String, Arc<IndexedFile>>) {
+    let base = root.and_then(crate::knowledge::mask_values::known_values);
+    let Some(known) = crate::knowledge::mask_values::collect_known_values(
+        base.as_deref(),
+        files
+            .iter()
+            .filter(|(_, file)| !file.masks().is_empty())
+            .map(|(path, file)| (path.as_str(), file.real_bytes(), file.masks())),
+    ) else {
+        return;
+    };
+    for (path, file) in files.iter_mut() {
+        if !known.is_match(path, file.real_bytes()) {
+            continue;
+        }
+        let masks = crate::knowledge::masking::compute_masks_known(
+            root,
+            path,
+            file.real_bytes(),
+            Some(&known),
+        );
+        if masks.as_slice() != file.masks() {
+            *file = Arc::new(file.with_masks(masks));
+        }
     }
 }
 
@@ -1199,7 +1248,7 @@ mod tests {
     }
 
     #[test]
-    fn withholds_secret_positive_blob_as_metadata_only() {
+    fn secret_positive_blob_is_indexed_masked() {
         let dir = tempfile::tempdir().expect("tempdir");
         // Envelope assembled at runtime so no key-shaped literal enters this
         // file; the bytes are unchanged, and a mis-assembled envelope would
@@ -1209,15 +1258,18 @@ mod tests {
             "-----BEGIN RSA {envelope}-----\nMIIBOgIBAAJBAK\n-----END RSA {envelope}-----\n"
         );
         let secret = secret.as_bytes();
-        let outcome = route_single(dir.path(), "config/key.txt", secret);
-        assert!(
-            matches!(outcome, RefBlobIngest::Withheld(_)),
-            "secret-positive ref blob must be withheld, got {outcome:?}"
-        );
+        match route_single(dir.path(), "config/key.txt", secret) {
+            RefBlobIngest::Indexed { file, .. } => {
+                assert_eq!(file.content.len(), secret.len());
+                assert!(!String::from_utf8_lossy(&file.content).contains("MIIBOgIBAAJBAK"));
+                assert_eq!(file.real_bytes(), secret);
+            }
+            other => panic!("secret-positive ref blob must be indexed masked, got {other:?}"),
+        }
     }
 
     #[test]
-    fn builds_queryable_ref_source_index_excluding_withheld_blobs() {
+    fn builds_queryable_ref_source_index_with_masked_secret_blobs() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
         init_repo(root);
@@ -1253,8 +1305,9 @@ mod tests {
             "routed knowledge blob must be indexed"
         );
         assert!(
-            !index.files.contains_key("config/key.txt"),
-            "secret-withheld blob must never enter the index"
+            !String::from_utf8_lossy(&index.files["config/key.txt"].content)
+                .contains("MIIBOgIBAAJBAK"),
+            "a secret blob enters the index only masked"
         );
         assert!(
             index.files["src/lib.rs"]
@@ -1527,7 +1580,7 @@ mod tests {
             "identical bytes share one object id"
         );
 
-        let outcome = route_catalog_files(&catalog, &blobs);
+        let outcome = route_catalog_files(Some(root), &catalog, &blobs);
         assert_eq!(
             outcome.files.len(),
             3,
@@ -1541,6 +1594,37 @@ mod tests {
             outcome.files["two.rs"].relative_path, "two.rs",
             "each mapping keeps its own path label"
         );
+    }
+
+    #[test]
+    fn a_value_masked_in_one_ref_file_is_masked_where_another_repeats_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        init_repo(root);
+        let value = ["Qz7Xk", "R2vTm", "9WbN4", "refs", "pLs8H", "dJ3cY"].concat();
+        let key = ["API", "_KEY"].concat();
+        let app = format!("{key} = \"{value}\"\n");
+        let other = format!("EXPECTED = \"{value}\"\n");
+        commit_files(
+            root,
+            &[("app.py", app.as_bytes()), ("other.py", other.as_bytes())],
+            "initial",
+        );
+        let repository = git2::Repository::open(root).expect("open");
+        let catalog =
+            scout_local_ref(&repository, "HEAD", &LocalRefScoutBudget::default()).expect("scout");
+        let blobs = materialize_ingest_blobs(&repository, &catalog).expect("materialize");
+
+        let outcome = route_catalog_files(Some(root), &catalog, &blobs);
+        let file = &outcome.files["other.py"];
+        assert!(
+            !file
+                .content
+                .windows(value.len())
+                .any(|window| window == value.as_bytes()),
+            "the ref copy serves a value masked in another ref file"
+        );
+        assert_eq!(file.real_bytes(), other.as_bytes());
     }
 
     #[test]
@@ -1564,7 +1648,7 @@ mod tests {
             "identical bytes share one object id"
         );
 
-        let outcome = route_catalog_files(&catalog, &blobs);
+        let outcome = route_catalog_files(Some(root), &catalog, &blobs);
         assert_eq!(outcome.files.len(), 2, "both paths are mapped");
         assert_eq!(
             outcome.parses_performed, 2,
@@ -2134,7 +2218,7 @@ mod tests {
     }
 
     #[test]
-    fn sensitive_path_blob_is_withheld_by_path_even_when_content_is_clean() {
+    fn sensitive_path_blob_is_indexed_with_its_name_rule_mask() {
         // L-R10 secret parity (finding A): a committed `.env`/private-key blob is
         // withheld as metadata-only by PATH alone — exactly as the filesystem scout
         // does (src/discovery/mod.rs) — even when its bytes never trip the CONTENT
@@ -2171,16 +2255,17 @@ mod tests {
         };
 
         match route(".env") {
-            RefBlobIngest::Withheld(MetadataOnlyReason::SensitivePath { rule_id }) => {
-                assert_eq!(rule_id, "path.environment-credentials");
+            RefBlobIngest::Indexed { file, .. } => {
+                assert_eq!(file.content, env_bytes, "a placeholder value stays visible");
             }
-            other => panic!("`.env` must be withheld by sensitive path, got {other:?}"),
+            other => panic!("`.env` must be indexed, got {other:?}"),
         }
         match route(".ssh/id_ed25519") {
-            RefBlobIngest::Withheld(MetadataOnlyReason::SensitivePath { rule_id }) => {
-                assert_eq!(rule_id, "path.private-key-material");
+            RefBlobIngest::Indexed { file, .. } => {
+                assert_eq!(file.masks()[0].rule_id, "path.private-key-material");
+                assert!(!String::from_utf8_lossy(&file.content).contains("benign"));
             }
-            other => panic!("`id_ed25519` must be withheld by sensitive path, got {other:?}"),
+            other => panic!("`id_ed25519` must be indexed masked, got {other:?}"),
         }
         // Identical env bytes at a NON-sensitive path are admitted: the content is
         // clean, so only the sensitive PATH withholds — filesystem-scout parity.
@@ -2190,13 +2275,10 @@ mod tests {
         );
 
         let index = build_ref_source_index(&repository, &catalog).expect("build index");
+        assert!(index.files.contains_key(".env"));
         assert!(
-            !index.files.contains_key(".env"),
-            "the sensitive `.env` blob must never enter the ref index"
-        );
-        assert!(
-            !index.files.contains_key(".ssh/id_ed25519"),
-            "the private-key blob must never enter the ref index"
+            !String::from_utf8_lossy(&index.files[".ssh/id_ed25519"].content).contains("benign"),
+            "the private-key blob enters the ref index only masked"
         );
         assert!(
             index.files.contains_key("src/lib.rs"),

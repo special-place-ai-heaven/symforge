@@ -242,13 +242,10 @@ impl Scope {
         let prefix = scope_prefix(request.path_prefix.as_deref())?;
         let glob = match request.glob.as_deref().filter(|glob| !glob.is_empty()) {
             None => None,
-            Some(glob) => Some(
-                globset::GlobBuilder::new(glob)
-                    .literal_separator(true)
-                    .build()
+            Some(glob) => {
+                crate::live_index::search::text_glob_matcher(&glob_separators_to_slash(glob))
                     .map_err(|error| refusal(format_args!("invalid `glob` '{glob}': {error}")))?
-                    .compile_matcher(),
-            ),
+            }
         };
         if let Some(language) = language
             && crate::parsing::ast_grep::SgLang::from_language_id(&language, false).is_none()
@@ -307,6 +304,22 @@ impl Scope {
         }
         withheld
     }
+}
+
+fn glob_separators_to_slash(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match (ch, chars.peek()) {
+            ('\\', Some('[' | ']' | '{' | '}' | '!' | '\\')) => {
+                out.push('\\');
+                out.extend(chars.next());
+            }
+            ('\\', _) => out.push('/'),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Every indexed file `request` would search, in path order: the embed

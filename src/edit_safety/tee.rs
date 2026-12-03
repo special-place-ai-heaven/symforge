@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::domain::ProjectStateDir;
+use crate::gitignore_hygiene::{GitVisibilityRefusal, write_git_hidden_copy};
 use crate::paths::{ensure_project_state_dir, project_state_path};
 
 /// Maximum number of edit snapshots retained in `.symforge/tee/`. Newer
@@ -209,7 +210,14 @@ impl Tee {
         };
 
         let tee_path = tee_dir.join(snapshot_file_name(original_path));
-        if let Err(err) = fs::copy(original_path, &tee_path) {
+        let copied = fs::File::open(original_path)
+            .map_err(anyhow::Error::from)
+            .and_then(|file| write_git_hidden_copy(&tee_path, file));
+        if let Err(error) = copied {
+            let err = match error.downcast::<GitVisibilityRefusal>() {
+                Ok(refusal) => return Err(io::Error::other(refusal)),
+                Err(error) => error,
+            };
             return Ok(TeeSnapshot::Warning {
                 original_path: original_path.to_path_buf(),
                 message: format!(

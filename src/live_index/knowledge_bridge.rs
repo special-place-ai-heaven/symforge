@@ -2659,26 +2659,28 @@ mod tests {
     }
 
     #[test]
-    fn secret_positive_knowledge_content_creates_no_bridge_evidence() {
+    fn secret_positive_knowledge_content_bridges_only_masked_text() {
         let root = TempDir::new().unwrap();
         write(root.path(), "src/lib.rs", "pub fn launch() {}\n");
         let canary = ["runtime", "-", "bridge", "-", "canary"].concat();
         write(
             root.path(),
             "docs/guide.md",
-            &format!("{}={canary}\nCall `launch`.\n", ["to", "ken"].concat()),
+            &format!(
+                "-----BEGIN RSA {k}-----\n{canary}\n-----END RSA {k}-----\nCall `launch`.\n",
+                k = ["PRIVATE", " KEY"].concat()
+            ),
         );
 
         let shared = LiveIndex::load(root.path()).unwrap();
         let published = shared.published_generation();
-        assert!(published.bridge.cards.is_empty());
-        assert!(published.bridge.forward.is_empty());
-        assert!(
-            published
-                .live
-                .capture_file_content_view("docs/guide.md")
-                .is_none()
-        );
+        assert!(!format!("{:?}", published.bridge.cards).contains(&canary));
+        assert!(!format!("{:?}", published.bridge.forward).contains(&canary));
+        let view = published
+            .live
+            .capture_file_content_view("docs/guide.md")
+            .expect("a secret-bearing doc is indexed and served masked");
+        assert!(!String::from_utf8_lossy(&view.content).contains(&canary));
     }
 
     #[test]

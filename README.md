@@ -74,7 +74,7 @@ Prerequisite for prebuilt binaries: Node.js 18+ and npm on **Windows x64** (`sym
 npm install -g symforge
 symforge --version
 symforge init                            # register installed MCP clients
-symforge init --code-skill               # also write symforge-code/SKILL.md (Claude, Codex, OMP)
+symforge init --code-skill               # also install the shell-only symforge-code skill
 symforge init --code-skill --skill-only  # zero-MCP setup: write SKILL.md only, touch no MCP config
 ```
 
@@ -99,9 +99,9 @@ Details: [Install and Client Setup, Install](https://github.com/special-place-ai
 
 ## Code Mode and CLI
 
-Loading all 40 MCP schemas costs ~16.5k tokens up front (`66,181 B`), and chaining discovery -> references -> symbol bodies over individual MCP calls spends a full model turn per step. V12 eliminates both costs with a **100% pure-Rust bytecode VM** (`monty`, compiled straight into the `symforge` binary—**no Python runtime or interpreter is installed or spawned**; Python-subset syntax is simply the compact query grammar the LLM writes):
+Code Mode chains discovery, references, and symbol reads in one call. The Python-subset scripts run in Monty, a Rust bytecode VM compiled into the SymForge binary.
 
-1. **MCP `code` surface** (`SYMFORGE_SURFACE=code` or `symforge serve --surface code`): advertises 4 tools (`code_search`, `code_execute`, `symforge_edit`, `status`) in **3,980 B** (~995 tokens, **−94.0%** vs `full`).
+1. **MCP Code Mode** is the default. Use `code_search` to discover keyword arguments and `code_execute` to run a script. `symforge_edit` and `status` are available as direct calls.
 2. **Shell CLI + `SKILL.md`** (`symforge init --code-skill --skill-only`): zero MCP tools, invoking `symforge q` for single queries and `symforge code run` for multi-step scripts against the warm daemon (`/v1/sessions/{id}/code-query`, preserving `ProjectEvidence`) or read-only `.symforge/index.bin`.
 
 <p align="center">
@@ -125,13 +125,19 @@ targets = [{"path": r["path"], "name": r["enclosing_symbol"]} for r in refs[:3] 
 PY
 ```
 
-Inspect signatures and `TypedDict` return shapes with `symforge code stubs [QUERY] [--limit N]` and chaining patterns with `symforge code idioms`. The sandbox exposes **15 keyword-only read operations** (`search_symbols`, `get_symbol`, `find_references`, `find_dependents`, `file_context`, `file_content`, `search_text`, `search_files`, `repo_map`, `symbol_context`, `inspect_match`, `what_changed`, `diff_symbols`, `detect_impact`, `search_knowledge`). It has **zero filesystem, network, environment, or subprocess access** (`import os` fails with `PermissionError`), enforces `10s` CPU/wall (`30s` ceiling), `64 MiB` memory (`256 MiB` ceiling), recursion depth `150` (`200` ceiling), `64` host calls (`256` ceiling), and `16,000` inline chars (spilling full JSON to a temp file locally; disabled on HTTP `serve`), passes every read through `admit_disk_read`, never bumps frecency on discovery ops, and emits single-line JSON on `stdout` with exit code `1` whenever `"status": "error"`.
+Inspect signatures and `TypedDict` return shapes with `symforge code stubs [QUERY] [--limit N]` and chaining patterns with `symforge code idioms`. The shell runner exposes **16 keyword-only read operations** (`search_symbols`, `get_symbol`, `find_references`, `find_dependents`, `file_context`, `file_content`, `search_text`, `search_files`, `repo_map`, `symbol_context`, `inspect_match`, `what_changed`, `diff_symbols`, `detect_impact`, `search_knowledge`, `secret_findings`).
+
+The VM has no direct filesystem, network, environment, or subprocess access. Its feed budget defaults to `10s` and is capped at `30s`. The script wall budget consulted by `detect_impact` defaults to `30s` and is capped at `90s`. Other defaults include `64 MiB` of memory, recursion depth `150`, `64` host calls, and `32,000` inline characters. Larger values are cut with notes, and local JSON output can spill to a file. Disk reads go through `admit_disk_read`, and discovery calls leave frecency unchanged. The shell runner emits single-line JSON on `stdout` and exits with code `1` when `"status": "error"`.
 
 Details: [Tool Reference, Code Mode and CLI](https://github.com/special-place-ai-heaven/symforge/wiki/Tool-Reference#code-mode-and-cli).
 
 ## Clients
 
-`symforge init` supports 13 MCP clients: `claude`, `claude-desktop`, `codex`, `gemini`, `grok`, `kilo-code`, `cursor`, `omp`, `cline`, `roo`, `vscode`, `copilot`, `continue`. Bare `symforge init` (`--client all`) configures installed user-scope clients, prints `skipped:` for absent ones (always including `skipped: Kilo Code ...`), and never writes workspace-local configs (`kilo-code`, `roo`, `vscode`, `continue`) unless you name `--client <name>` inside that repository. `symforge init --scan` previews HTTP attach state without writing (`--apply --serve-url <URL>` writes it). `--code-skill` writes `symforge-code/SKILL.md` into `~/.claude/skills/` (honoring `CLAUDE_CONFIG_DIR`), `~/.codex/skills/`, and `~/.omp/agent/skills/`.
+`symforge init` supports 13 MCP clients: `claude`, `claude-desktop`, `codex`, `gemini`, `grok`, `kilo-code`, `cursor`, `omp`, `cline`, `roo`, `vscode`, `copilot`, `continue`. Bare `symforge init` (`--client all`) configures installed user-scope clients, prints `skipped:` for absent ones (always including `skipped: Kilo Code ...`), and never writes workspace-local configs (`kilo-code`, `roo`, `vscode`, `continue`) unless you name `--client <name>` inside that repository. `symforge init --scan` previews HTTP attach state without writing (`--apply --serve-url <URL>` writes it).
+
+For code-mode installations in Claude Code, Codex, Oh My Pi and OpenCode, init installs `code-mode`, `safe-refactor`, `security-review`, and `triage-debug` in the harness's skills directory. These files match the skills served over MCP and work when the client cannot discover MCP skills. `code_search` introduces the workflows before listing tool signatures. Add `--code-skill` for the separate shell-only `symforge-code` skill.
+
+After upgrades, the Claude Code session-start hook refreshes the versioned SymForge blocks in the user-level `CLAUDE.md` and `AGENTS.md` and their managed workflow skill files. The next session loads the refreshed instructions.
 
 Top-level CLI subcommands: `init`, `code` (`run`, `stubs`, `idioms`), `q` (alias `query`), `serve` (Streamable HTTP `/mcp` + `/admin`, default `[IP_ADDRESS]:8787`), `daemon`, `setup`, `admin`, `hook`, `trust`, `analytics`, and `update`.
 
@@ -139,31 +145,14 @@ Details: [Configure a client](https://github.com/special-place-ai-heaven/symforg
 
 ## Tools and surfaces
 
-`SymForgeServer` registers **43 tools** across four `SYMFORGE_SURFACE` (`serve --surface`) profiles, alongside the zero-MCP CLI skill:
+- **`code`** (default) advertises four MCP tools. `code_search` lists function signatures and `code_execute` runs them. `symforge_edit` and `status` are direct calls.
+- **`full`** advertises the same four tools and accepts legacy direct calls by name.
+- **`core`** advertises 13 tools. Legacy tools can still be called by name.
+- **`compact`** advertises three tools. Call `symforge`, `symforge_edit`, or `status`.
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/diagrams/symforge-surface-scale-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./docs/diagrams/symforge-surface-scale-light.svg">
-    <img alt="SymForge Upfront Schema Cost by Surface Profile" src="./docs/diagrams/symforge-surface-scale-dark.svg" width="100%">
-  </picture>
-</p>
+Update clients that discover granular tools through `tools/list` to use `code_search` and `code_execute`. For example, replace a direct `get_file_content` call with a `code_execute` script containing `file_content(path="src/lib.rs")`. Use `code_search` to look up the signatures for indexing, checkpointing, knowledge review and curation, and batch edits.
 
-- **CLI + `SKILL.md`** (`symforge init --code-skill --skill-only`, **0 MCP tools**, `0 B` upfront): shell `symforge code run` and `symforge q` with zero MCP schema tokens.
-- **`full`** (default, **40 tools**, `66,181 B` / ~16.5k tok): 6 resources, 4 resource templates, 8 prompts; omits `symforge`, `code_search`, and `code_execute`.
-- **`code`** (**4 tools**: `code_search`, `code_execute`, `symforge_edit`, `status`; **3,980 B** / ~995 tok): 2 resources (`symforge://tools/catalog`, `symforge://glossary`), 0 templates, 8 prompts; dispatch-rejects unlisted tools.
-- **`core`** (**13 tools**, ~28.2 KB: `status`, `get_repo_map`, `get_file_context`, `get_file_content`, `search_text`, `search_symbols`, `get_symbol`, `find_references`, `replace_symbol_body`, `edit_within_symbol`, `batch_edit`, `index_folder`, `symforge_retrieve`): 6 resources, 4 templates, 8 prompts; unlisted full-surface tools stay callable by name (`symforge` still refuses outside `compact`).
-- **`compact`** (**3 tools**: `symforge`, `symforge_edit`, `status`; **4,552 B**): 6 resources, 4 templates, 8 prompts; dispatch-rejects unlisted tools.
-
-| Group | Full-surface tools (40) |
-|---|---|
-| **Orient** | `health` · `health_compact` · `status` · `get_repo_map` · `explore` · `ask` · `conventions` · `context_inventory` · `investigation_suggest` |
-| **Read** | `get_file_context` · `get_file_content` · `get_symbol` · `get_symbol_context` · `inspect_match` |
-| **Search** | `search_symbols` · `search_text` · `search_files` · `symforge_retrieve` |
-| **Knowledge** | `search_knowledge` · `review_knowledge` · `curate_knowledge` |
-| **Trace impact** | `find_references` · `find_dependents` · `what_changed` · `diff_symbols` · `analyze_file_impact` · `detect_impact` · `validate_file_syntax` |
-| **Edit** | `edit_plan` · `replace_symbol_body` · `edit_within_symbol` · `insert_symbol` · `delete_symbol` · `batch_edit` · `batch_insert` · `batch_rename` · `symforge_edit` · `secret_remediate` |
-| **Index** | `index_folder` · `checkpoint_now` |
+Code Mode can read and preview by default. To authorize a write from a script, the operator allows both the entry point and the operation, for example `SYMFORGE_TOOLS=code_search,code_execute,batch_edit`. The same edit preconditions apply. If an operation needs multi-round confirmation, use its allow-listed direct call.
 
 The protocol layer runs on vendored `rmcp 3.10.0`, serving MCP **2026-07-28** alongside `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` from a frozen allow-list.
 
@@ -201,9 +190,9 @@ Details: [Embedding the Engine, Build and dependency](https://github.com/special
   </picture>
 </p>
 
-Under V11's **preventive index lifecycle**, incomplete observations never publish as current and unverified answers declare their state. **Snapshot format 11** (`SNAPSHOT_FORMAT_VERSION = 11`) binds the secret-dismissal store digest (format 10) plus a full-payload SHA-256 checksum; snapshots below format 11 are refused before decode (V10 format-7 seeds keep rollback copies under `.symforge/v11/quarantine/index-snapshots/`), and secret-withheld files report rule IDs and line numbers in `_meta["symforge/withheld"]` without exposing secret bytes.
+Under V11's **preventive index lifecycle**, incomplete observations never publish as current and unverified answers declare their state. **Snapshot format 11** (`SNAPSHOT_FORMAT_VERSION = 11`) binds the secret-dismissal store digest (format 10) plus a full-payload SHA-256 checksum; snapshots below format 11 are refused before decode (V10 format-7 seeds keep rollback copies under `.symforge/v11/quarantine/index-snapshots/`). Files holding secret values stay indexed and searchable: every answer shows each value as `*` of the same length, edits write the real value back, `secret_findings()` lists path, line, rule and shape, and `status` leads with a warning while any likely-real (provider or likely tier) values are present.
 
-**Recovery:** `checkpoint_now(verify_after_write=true)` writes and verifies byte-for-byte; `health` or `health_compact` report load source, verification state, and mismatch paths; corrupt or incompatible snapshots move to `.symforge/quarantine/index-snapshots/`. To force a cold rebuild from source, start the server with `SYMFORGE_INDEX_FOLDER_RESET=1`, call `index_folder`, and unset the variable afterwards; use `index_folder` reset when health, verification, or quarantine evidence shows the snapshot is not a valid recovery source. `repair_index` is intentionally retired; `get_index_run` and `cancel_index_run` remain retired. No durable run IDs are exposed: recovery is a sequence you drive, not a job you poll.
+**Recovery:** `checkpoint_now(verify_after_write=true)` writes and verifies byte-for-byte; `health` or `health_compact` report load source, verification state, and mismatch paths; corrupt or incompatible snapshots move to `.symforge/quarantine/index-snapshots/`, where only the two newest of each reason are kept. A new commit, a branch switch, or a clean tree turning dirty in the same checkout keeps the snapshot: it is rebound to the current source, every indexed file is hashed against disk and the background verify re-reads each one that differs, withheld and skipped files are re-checked for size and presence, and git history signals restart as pending after a commit change. To force a cold rebuild from source, start the server with `SYMFORGE_INDEX_FOLDER_RESET=1`, call `index_folder`, and unset the variable afterwards; use `index_folder` reset when health, verification, or quarantine evidence shows the snapshot is not a valid recovery source. `repair_index` is intentionally retired; `get_index_run` and `cancel_index_run` remain retired. No durable run IDs are exposed: recovery is a sequence you drive, not a job you poll.
 
 Details: [Runtime Model, Index lifecycle (V11)](https://github.com/special-place-ai-heaven/symforge/wiki/Runtime-Model#index-lifecycle-v11) and [Recovery](https://github.com/special-place-ai-heaven/symforge/wiki/Runtime-Model#recovery).
 
@@ -222,8 +211,8 @@ Workspace state lives under `.symforge/`: `index.bin` and `quarantine/`, pre-wri
 | Variable | Effect |
 |---|---|
 | `SYMFORGE_HOME` | Control-plane home for daemon metadata and locks (default `~/.symforge`) |
-| `SYMFORGE_SURFACE` | MCP surface profile: `full` (40 tools, default), `code` (4 tools), `core` (13 tools), or `compact` (3 tools). `serve --surface` overrides it for that process; `symforge init` records any active value in the client's `env` block |
-| `SYMFORGE_TOOLS` | Per-process allow-list of comma-separated full-surface tool names or topic groups (`read`, `edit`, `knowledge`, `impact`, `service`); `serve --tools <list>` overrides it. Filters `full` (not a read-only sandbox: `secret_remediate`, `index_folder`, and `curate_knowledge` write outside `edit`), conflicts with `SYMFORGE_SURFACE=code`/`core`/`compact`, fails startup on `serve` when empty/unknown, and does not govern hooks, CLI, or `embed` |
+| `SYMFORGE_SURFACE` | MCP surface profile. `code` (default) and `full` advertise four tools. `core` advertises 13 and `compact` advertises three. `serve --surface` overrides it for that process; `symforge init` records any active value in the client's `env` block |
+| `SYMFORGE_TOOLS` | Per-process allow-list of tool names or topic groups (`read`, `edit`, `knowledge`, `impact`, `service`). `serve --tools <list>` overrides it. An explicit allow-list advertises the chosen tools and takes precedence over `SYMFORGE_SURFACE`. Authorizing writes inside `code_execute` requires naming both `code_execute` and the operation. Hooks, the CLI, and `embed` have their own entry points |
 | `SYMFORGE_NO_DAEMON` | Any value other than empty, `0`, or `false` forces local in-process mode (`symforge init` sets `1` for Codex on Linux) |
 | `SYMFORGE_DAEMON_AUTH_TOKEN` | Bearer token required by the daemon on every route except `/health` (generated at daemon start when unset) |
 | `SYMFORGE_INDEXING_THREADS` | Worker count for each of the two rayon pools (indexing and query, up to 2× workers total); useful on tight-RAM hosts and PID-1 containers |

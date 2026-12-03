@@ -1075,6 +1075,13 @@ pub struct IndexedFile {
     /// Used by the freshness guard to detect files that changed on disk after indexing.
     /// Zero means mtime was not recorded (indexed before this field was added).
     pub mtime_secs: u64,
+    pub secrets: Option<Box<FileSecrets>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileSecrets {
+    pub unmasked: Box<[u8]>,
+    pub masks: Box<[crate::knowledge::masking::MaskSpan]>,
 }
 
 /// When a file's disk content was last found equal to its indexed content by
@@ -1227,7 +1234,59 @@ impl IndexedFile {
             references,
             alias_map,
             mtime_secs: 0,
+            secrets: None,
         }
+    }
+
+    pub fn from_admitted_bytes(
+        root: Option<&Path>,
+        relative_path: &str,
+        real: Vec<u8>,
+        parse: impl FnOnce(&[u8]) -> FileProcessingResult,
+    ) -> Self {
+        let masks = crate::knowledge::masking::compute_masks(root, relative_path, &real);
+        Self::from_masked_parse(real, masks, parse)
+    }
+
+    fn from_masked_parse(
+        real: Vec<u8>,
+        masks: Vec<crate::knowledge::masking::MaskSpan>,
+        parse: impl FnOnce(&[u8]) -> FileProcessingResult,
+    ) -> Self {
+        if masks.is_empty() {
+            return Self::from_parse_result(parse(&real), real);
+        }
+        let masked = crate::knowledge::masking::apply_masks(&real, &masks);
+        let mut file = Self::from_parse_result(parse(&masked), masked);
+        file.content_hash = crate::hash::digest_hex(&real);
+        file.secrets = Some(Box::new(FileSecrets {
+            unmasked: real.into_boxed_slice(),
+            masks: masks.into_boxed_slice(),
+        }));
+        file
+    }
+
+    pub fn real_bytes(&self) -> &[u8] {
+        self.secrets
+            .as_ref()
+            .map_or(self.content.as_slice(), |secrets| &secrets.unmasked)
+    }
+
+    pub fn masks(&self) -> &[crate::knowledge::masking::MaskSpan] {
+        self.secrets.as_ref().map_or(&[], |secrets| &secrets.masks)
+    }
+
+    pub(crate) fn with_masks(&self, masks: Vec<crate::knowledge::masking::MaskSpan>) -> Self {
+        let (language, classification) = (self.language, self.classification);
+        Self::from_masked_parse(self.real_bytes().to_vec(), masks, |bytes| {
+            crate::parsing::process_file_with_classification(
+                &self.relative_path,
+                bytes,
+                language,
+                classification,
+            )
+        })
+        .with_mtime(self.mtime_secs)
     }
 
     /// Set the mtime recorded at index time. Call after `from_parse_result` for
@@ -2390,6 +2449,7 @@ pub struct LiveIndex {
     /// across `\\?\` prefixes, trailing separators, and separator/case
     /// differences. See `SymForgeServer::ensure_local_index`.
     pub(crate) indexed_root: Option<PathBuf>,
+    pub(crate) restore_unproven_paths: Vec<String>,
 }
 
 /// Lightweight snapshot of a symbol for pre-update diffing in `analyze_file_impact`.
@@ -2400,6 +2460,16 @@ pub struct LiveIndex {
 pub struct PreUpdateSnapshot {
     pub content: Vec<u8>,
     pub symbols: Vec<PreUpdateSymbol>,
+}
+
+pub(crate) enum PublishedContent {
+    WriterBusy,
+    NotPublished,
+    ProjectMoved,
+    Published {
+        published: Arc<PublishedGeneration>,
+        pre_update: Option<PreUpdateSnapshot>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -2493,10 +2563,11 @@ pub struct SharedIndexHandle {
     freshness_status: ArcSwap<FreshnessStatus>,
     /// Serializes writers — only one mutation in flight at a time.
     write_mutex: Mutex<()>,
-    /// Serializes impact analyses that share this index. Watcher publications
-    /// remain concurrent, but two hook/tool requests cannot regress the
-    /// sidecar's per-file baseline cache out of order.
+    /// Serializes the MCP `analyze_file_impact` path. Watcher publications and
+    /// hook impact answers do not take it: a hook answer stores the symbols of
+    /// the published content it checked, after that publication.
     impact_mutex: tokio::sync::Mutex<()>,
+    publications: tokio::sync::watch::Sender<u64>,
     published_state: ArcSwap<PublishedIndexState>,
     /// Publish-versioning counter for `PublishedIndexState`; bumped on every publish.
     next_generation: AtomicU64,
@@ -2867,6 +2938,7 @@ impl SharedIndexHandle {
             freshness_status: ArcSwap::new(Arc::new(freshness_status)),
             write_mutex: Mutex::new(()),
             impact_mutex: tokio::sync::Mutex::new(()),
+            publications: tokio::sync::watch::Sender::new(0),
             published_state: ArcSwap::new(published_state),
             next_generation: AtomicU64::new(1),
             project_generation: AtomicU64::new(0),
@@ -3386,7 +3458,7 @@ impl SharedIndexHandle {
             .iter()
             .position(|existing| existing.path == entry.path)
         {
-            Some(position) if plan.entries[position] == entry => false,
+            Some(position) if same_scouted_file(&plan.entries[position], &entry) => false,
             Some(position) => {
                 plan.entries[position] = entry;
                 true
@@ -3404,6 +3476,28 @@ impl SharedIndexHandle {
             return Ok(None);
         }
         Ok(Some(Arc::new(plan)))
+    }
+
+    fn scout_plan_holds_entry_locked(
+        &self,
+        entry: &crate::domain::ScoutedEntry,
+        live: &LiveIndex,
+    ) -> bool {
+        self.forget_readable_unreadable_counts_locked(live);
+        let Some(current) = self.scout_plan.load_full() else {
+            return true;
+        };
+        let held = current
+            .entries
+            .iter()
+            .find(|existing| existing.path == entry.path)
+            .is_some_and(|existing| same_scouted_file(existing, entry));
+        if !held {
+            return false;
+        }
+        let degraded_required = discovery::observation_degrades_coverage(&current)
+            || manifest_requires_degraded_coverage(live, &self.settled_unreadable_paths());
+        degraded_required == (current.coverage == crate::domain::CoverageStatus::Degraded)
     }
 
     fn scout_plan_without_path_locked(
@@ -3828,6 +3922,43 @@ impl SharedIndexHandle {
 
     pub fn published_generation(&self) -> Arc<PublishedGeneration> {
         self.published_source_set.load_full().current_generation()
+    }
+
+    pub(crate) fn subscribe_publications(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.publications.subscribe()
+    }
+
+    pub(crate) fn take_pre_update_for_published_content(
+        &self,
+        path: &str,
+        expected_gen: u64,
+        content_hash: &str,
+        wait: Duration,
+    ) -> PublishedContent {
+        let Some(_wg) = self.write_mutex.try_lock_for(wait) else {
+            return PublishedContent::WriterBusy;
+        };
+        if self.project_generation.load(Ordering::Acquire) != expected_gen {
+            return PublishedContent::ProjectMoved;
+        }
+        let published = self.published_generation();
+        if published
+            .live
+            .files
+            .get(path)
+            .is_none_or(|file| file.content_hash != content_hash)
+        {
+            return PublishedContent::NotPublished;
+        }
+        let pre_update = self
+            .pre_update_snapshots
+            .lock()
+            .remove(path)
+            .map(|stored| stored.snapshot);
+        PublishedContent::Published {
+            published,
+            pre_update,
+        }
     }
 
     pub fn published_source_set(&self) -> Arc<PublishedSourceSet> {
@@ -4779,15 +4910,8 @@ impl SharedIndexHandle {
         }
 
         let current = self.live.load_full();
-        let mut live = (*current).clone();
-        let mut live_changed = false;
         let file = current.files.get(path)?;
-        if file.mtime_secs != new_mtime && new_mtime != 0 {
-            let mut updated = (**file).clone();
-            updated.mtime_secs = new_mtime;
-            live.files.insert(path.to_string(), Arc::new(updated));
-            live_changed = true;
-        }
+        let live_changed = file.mtime_secs != new_mtime && new_mtime != 0;
         let parse_status = match &file.parse_status {
             ParseStatus::Parsed => crate::domain::index::ParseStatus::Parsed,
             ParseStatus::PartialParse { .. } => crate::domain::index::ParseStatus::PartialParse,
@@ -4806,6 +4930,18 @@ impl SharedIndexHandle {
             .manifest_entries
             .iter()
             .any(|entry| entry == &manifest_entry);
+        if !live_changed
+            && !manifest_changed
+            && self.scout_plan_holds_entry_locked(&scouted, &current)
+        {
+            return Some(self.published_generation());
+        }
+        let mut live = (*current).clone();
+        if live_changed {
+            let mut updated = (**file).clone();
+            updated.mtime_secs = new_mtime;
+            live.files.insert(path.to_string(), Arc::new(updated));
+        }
         if manifest_changed {
             live.upsert_manifest_entry(manifest_entry);
         }
@@ -5181,7 +5317,7 @@ impl SharedIndexHandle {
             && self.scout_plan.load_full().is_some_and(|plan| {
                 plan.entries
                     .iter()
-                    .any(|entry| entry.path == scouted.path && entry == &scouted)
+                    .any(|entry| same_scouted_file(entry, &scouted))
             });
         if already_published {
             return Some(self.published_generation());
@@ -5619,7 +5755,7 @@ impl SharedIndexHandle {
             .collect();
         for entry in entries {
             match positions.get(&entry.path) {
-                Some(&position) if plan.entries[position] == entry => {}
+                Some(&position) if same_scouted_file(&plan.entries[position], &entry) => {}
                 Some(&position) => {
                     plan.entries[position] = entry;
                     changed = true;
@@ -5869,6 +6005,7 @@ impl SharedIndexHandle {
         after_live_swap();
         self.published_state.store(published_state);
         self.published_source_set.store(published_source_set);
+        self.publications.send_replace(generation);
         if let Some(owner) = deferred_owner {
             info!("publication/knowledge bridge deferred on cold publish (loading)");
             spawn_deferred_knowledge_publication_inner(&owner, true);
@@ -6532,6 +6669,25 @@ fn scouted_entry_path(entry: &crate::domain::ScoutedEntry) -> &str {
 /// Sweeps a path must stay `Unreadable` before it stops holding coverage
 /// degraded (SF-ADOPT-01). ponytail: fixed constant; the owner left N open.
 pub(crate) const UNREADABLE_SETTLE_SWEEPS: u32 = 3;
+
+fn same_scouted_file(
+    held: &crate::domain::ScoutedEntry,
+    seen: &crate::domain::ScoutedEntry,
+) -> bool {
+    let crate::domain::ScoutedEntry {
+        path,
+        absolute_path: _,
+        stamp,
+        language,
+        classification,
+        decision,
+    } = held;
+    *path == seen.path
+        && *stamp == seen.stamp
+        && *language == seen.language
+        && *classification == seen.classification
+        && *decision == seen.decision
+}
 
 /// `settled` holds `Unreadable` paths that survived
 /// [`UNREADABLE_SETTLE_SWEEPS`] consecutive sweeps: they no longer degrade
@@ -7197,12 +7353,20 @@ fn admit_and_parse_entries(
                 let relative_path = entry.relative_path.clone();
                 let classification =
                     FileClassification::for_indexed_path(&relative_path, planned.targets);
-                let result = parsing::process_file_with_classification(
+                let indexed = IndexedFile::from_admitted_bytes(
+                    Some(source_scope.as_ref()),
                     &relative_path,
-                    &bytes,
-                    language,
-                    classification,
-                );
+                    bytes,
+                    |bytes| {
+                        parsing::process_file_with_classification(
+                            &relative_path,
+                            bytes,
+                            language,
+                            classification,
+                        )
+                    },
+                )
+                .with_mtime(mtime_secs);
                 note_reload_parsed(&source_scope);
                 pause_after_parse_for_test(&source_scope, cancel);
                 if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
@@ -7219,9 +7383,8 @@ fn admit_and_parse_entries(
                         },
                     );
                 }
-                let indexed = IndexedFile::from_parse_result(result, bytes).with_mtime(mtime_secs);
                 note_reload_symbols(&source_scope, indexed.symbols.len() as u64);
-                debug_assert_eq!(crate::hash::digest(&indexed.content), accepted_hash);
+                debug_assert_eq!(crate::hash::digest(indexed.real_bytes()), accepted_hash);
                 let resident_bytes = u64::try_from(indexed.content.len()).unwrap_or(u64::MAX);
                 if !staged_accounting.handoff(resident_bytes, permit) {
                     let decision =
@@ -7505,10 +7668,12 @@ impl LiveIndex {
             // Record the normalized root this fresh index was built from so a
             // later project switch invalidates it (root-mismatch reload).
             indexed_root: Some(normalize_root(root)),
+            restore_unproven_paths: Vec::new(),
         };
         let phase = Instant::now();
         index.rebuild_reverse_index();
         index.rebuild_path_indices();
+        index.mask_shared_values(None);
         let derived_elapsed = phase.elapsed();
 
         // The honest number: everything from scout to queryable-in-memory.
@@ -7569,6 +7734,7 @@ impl LiveIndex {
             // is therefore a mismatch, which is the desired behaviour (the next
             // local fallback reloads from the current root).
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         }
     }
 
@@ -7603,6 +7769,7 @@ impl LiveIndex {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         index.rebuild_reverse_index();
         index.rebuild_path_indices();
@@ -7938,6 +8105,8 @@ impl LiveIndex {
         self.manifest_entries = data.manifest_entries;
         self.coupling_store = data.coupling_store;
         self.indexed_root = Some(data.indexed_root);
+        self.restore_unproven_paths = Vec::new();
+        self.mask_shared_values(None);
     }
 
     fn from_reload_data(data: ReloadData) -> Self {
@@ -7977,6 +8146,17 @@ impl LiveIndex {
     /// a snapshot-verify batch on a large repository.
     fn update_file_with_manifest(&mut self, path: String, file: IndexedFile, manifest: bool) {
         self.release_unverified(&path);
+        let manifest_entry = manifest.then(|| self.derived_manifest_entry(&path, &file));
+        self.replace_row(path.clone(), file, manifest_entry);
+        self.mask_shared_values(Some(&path));
+    }
+
+    fn replace_row(
+        &mut self,
+        path: String,
+        file: IndexedFile,
+        manifest_entry: Option<CatalogEntry>,
+    ) {
         // Capture old reference names BEFORE replacing the file, so we can
         // clean up stale reverse index entries after the insert.
         let old_ref_names: Vec<String> = self
@@ -7985,7 +8165,6 @@ impl LiveIndex {
             .map(|f| f.references.iter().map(|r| r.name.clone()).collect())
             .unwrap_or_default();
         let had_existing = !old_ref_names.is_empty() || self.files.contains_key(&path);
-        let manifest_entry = manifest.then(|| self.derived_manifest_entry(&path, &file));
         let callable_facts = super::callable_values::file_facts(&file);
 
         // SAFETY: Insert the new file into the primary store FIRST.
@@ -8026,13 +8205,65 @@ impl LiveIndex {
         }
         self.trigram_index.update_file(
             &path,
-            old_row.as_ref().map(|row| row.content.as_slice()),
-            &self.files[&path].content,
+            old_row.as_ref().map(|row| row.real_bytes()),
+            self.files[&path].real_bytes(),
         );
         self.insert_reverse_index_for_path(&path);
         self.insert_path_indices_for_path(&path);
         self.is_empty = false;
         self.loaded_at_system = SystemTime::now();
+    }
+
+    pub(crate) fn mask_shared_values(&mut self, changed: Option<&str>) {
+        let Some(root) = self.indexed_root.clone() else {
+            return;
+        };
+        let fresh = match changed {
+            Some(path) => match self.files.get_key_value(path) {
+                Some((path, file)) => crate::knowledge::mask_values::register_masked_values(
+                    &root,
+                    [(path.as_str(), file.real_bytes(), file.masks())],
+                ),
+                None => return,
+            },
+            None => crate::knowledge::mask_values::register_masked_values(
+                &root,
+                self.files
+                    .iter()
+                    .filter(|(_, file)| !file.masks().is_empty())
+                    .map(|(path, file)| (path.as_str(), file.real_bytes(), file.masks())),
+            ),
+        };
+        if fresh.is_empty() {
+            return;
+        }
+        let known_values = crate::knowledge::mask_values::known_values(&root);
+        let mut candidates: std::collections::BTreeSet<String> = fresh
+            .iter()
+            .flat_map(|value| self.trigram_index.search(value, &self.files))
+            .collect();
+        candidates.extend(
+            self.files
+                .iter()
+                .filter(|(path, file)| {
+                    crate::knowledge::mask_values::may_contain_escaped_json(path, file.real_bytes())
+                        && known_values
+                            .as_ref()
+                            .is_some_and(|known| known.is_match(path, file.real_bytes()))
+                })
+                .map(|(path, _)| path.clone()),
+        );
+        for path in candidates {
+            let Some(file) = self.files.get(&path) else {
+                continue;
+            };
+            let masks =
+                crate::knowledge::masking::compute_masks(Some(&root), &path, file.real_bytes());
+            if masks.as_slice() != file.masks() {
+                let remasked = file.with_masks(masks);
+                self.replace_row(path, remasked, None);
+            }
+        }
     }
 
     /// The catalog entry `update_file` writes for `file`, keeping the routing
@@ -8141,7 +8372,7 @@ impl LiveIndex {
         let Some(row) = self.files.remove(path) else {
             return false;
         };
-        self.trigram_index.remove_file(path, Some(&row.content));
+        self.trigram_index.remove_file(path, Some(row.real_bytes()));
         self.remove_path_indices_for_path(path);
         true
     }
@@ -10880,6 +11111,65 @@ mod tests {
     }
 
     #[test]
+    fn a_scouted_file_is_the_same_whatever_spelling_its_absolute_path_has() {
+        let project = TempDir::new().unwrap();
+        write_file(
+            project.path(),
+            "src/a.rs",
+            "fn a() {}
+",
+        );
+        let shared = LiveIndex::load(project.path()).unwrap();
+        let held = shared
+            .scout_plan()
+            .expect("cold scout plan")
+            .entries
+            .iter()
+            .find(|entry| entry.path.normalized_utf8.as_deref() == Some("src/a.rs"))
+            .expect("scout entry")
+            .clone();
+        let mut seen = held.clone();
+        seen.absolute_path = Some(PathBuf::from("another/spelling/of/src/a.rs"));
+        assert!(same_scouted_file(&held, &seen));
+        seen.stamp.size += 1;
+        assert!(!same_scouted_file(&held, &seen));
+    }
+
+    #[test]
+    fn an_untouched_entry_is_held_while_a_scout_issue_degrades_coverage() {
+        let project = TempDir::new().unwrap();
+        write_file(
+            project.path(),
+            "src/a.rs",
+            "fn a() {}
+",
+        );
+        let shared = LiveIndex::load(project.path()).unwrap();
+        let mut plan = (*shared.scout_plan().expect("cold scout plan")).clone();
+        let entry = plan
+            .entries
+            .iter()
+            .find(|entry| entry.path.normalized_utf8.as_deref() == Some("src/a.rs"))
+            .expect("scout entry")
+            .clone();
+        plan.issues.push(crate::domain::ScoutIssue {
+            path_id: None,
+            safe_path: Some("src/locked".to_string()),
+            kind: crate::domain::ScoutIssueKind::DirectoryEntryUnreadable {
+                kind: crate::domain::AccessErrorKind::PermissionDenied,
+            },
+            safe_message: "unreadable directory".to_string(),
+        });
+        plan.coverage = crate::domain::CoverageStatus::Degraded;
+        shared.scout_plan.store(Some(Arc::new(plan)));
+
+        assert!(
+            shared.scout_plan_holds_entry_locked(&entry, &shared.live.load_full()),
+            "a plan issue already degrades coverage; an untouched file must take the fast path"
+        );
+    }
+
+    #[test]
     fn healed_observation_restores_current_freshness() {
         let project = TempDir::new().unwrap();
         let path = "src/retained.rs";
@@ -11500,6 +11790,7 @@ mod tests {
             references: vec![],
             alias_map: std::collections::HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         }
     }
 
@@ -11523,6 +11814,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         }
     }
 
@@ -11695,6 +11987,7 @@ mod tests {
             references: vec![],
             alias_map: std::collections::HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         index.update_file("src/foo.rs".to_string(), file1);
 
@@ -11711,6 +12004,7 @@ mod tests {
             references: vec![],
             alias_map: std::collections::HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         index.update_file("src/foo.rs".to_string(), file2);
 
@@ -11837,6 +12131,7 @@ mod tests {
             references: refs,
             alias_map: std::collections::HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         }
     }
 
@@ -12833,12 +13128,13 @@ mod tests {
     }
 
     #[test]
-    fn sensitive_files_remain_catalog_only_with_zero_value_leakage() {
+    fn sensitive_files_are_indexed_masked_with_zero_value_leakage() {
         let tmp = TempDir::new().unwrap();
         let canary = runtime_canary();
         let password_kw = ["pass", "word"].concat();
         let token_kw = ["to", "ken"].concat();
-        write_file(tmp.path(), ".env", &format!("{password_kw}={canary}\n"));
+        let env_text = format!("{password_kw}={canary}\n");
+        write_file(tmp.path(), ".env", &env_text);
         write_file(
             tmp.path(),
             "notes/guide.txt",
@@ -12847,34 +13143,23 @@ mod tests {
 
         let shared = LiveIndex::load(tmp.path()).expect("sensitive fixture must load safely");
         let index = shared.read();
-        assert!(index.get_file(".env").is_none());
-        assert!(index.get_file("notes/guide.txt").is_none());
-
-        let env = index
-            .manifest_entries
-            .iter()
-            .find(|entry| entry.path.normalized_utf8.as_deref() == Some(".env"))
-            .expect("sensitive path must remain cataloged");
-        assert!(matches!(
-            env.disposition,
-            FileDisposition::MetadataOnly {
-                reason: MetadataOnlyReason::SensitivePath { .. }
-            }
-        ));
-        assert!(env.content_hash.is_none());
-
-        let content = index
-            .manifest_entries
-            .iter()
-            .find(|entry| entry.path.normalized_utf8.as_deref() == Some("notes/guide.txt"))
-            .expect("detector-positive content must remain cataloged");
-        assert!(matches!(
-            content.disposition,
-            FileDisposition::MetadataOnly {
-                reason: MetadataOnlyReason::SensitiveContent { .. }
-            }
-        ));
-        assert!(content.content_hash.is_none());
+        for path in [".env", "notes/guide.txt"] {
+            let file = index
+                .get_file(path)
+                .unwrap_or_else(|| panic!("{path} must be indexed"));
+            assert!(!file.masks().is_empty(), "{path} must carry its masks");
+            assert!(
+                !file
+                    .content
+                    .windows(canary.len())
+                    .any(|window| window == canary.as_bytes()),
+                "{path} must be served masked"
+            );
+        }
+        assert_eq!(
+            index.get_file(".env").unwrap().real_bytes(),
+            env_text.as_bytes()
+        );
 
         let serialized = serde_json::to_vec(&index.manifest_entries).unwrap();
         assert!(
@@ -12884,91 +13169,484 @@ mod tests {
         );
     }
 
-    /// The Display-level tests in `domain::index` pin the WORDING of
-    /// `PolicyWithheld`; they cannot catch a regression that stops producing it.
-    /// This asserts the production projection itself, on entries minted by a
-    /// real admission run: both security variants must reach
-    /// `SkipReason::PolicyWithheld`, and neither may reach
-    /// `SkipReason::UnsupportedLanguage` — the false language verdict that made
-    /// a detector hit on valid source look like a broken grammar.
+    fn shared_value(seed: &str) -> String {
+        ["Qz7Xk", "R2vTm", "9WbN4", seed, "pLs8H", "dJ3cY"].concat()
+    }
+
+    fn holds_value(bytes: &[u8], value: &str) -> bool {
+        bytes
+            .windows(value.len())
+            .any(|window| window == value.as_bytes())
+    }
+
+    fn admitted(root: &Path, path: &str, text: &str) -> IndexedFile {
+        IndexedFile::from_admitted_bytes(Some(root), path, text.as_bytes().to_vec(), |bytes| {
+            crate::parsing::process_file(path, bytes, LanguageId::Python)
+        })
+    }
+
     #[test]
-    fn security_demotions_project_to_policy_withheld_not_a_language_verdict() {
+    fn a_masked_value_is_masked_in_every_file_that_repeats_it() {
         let tmp = TempDir::new().unwrap();
-        let canary = runtime_canary();
-        let password_kw = ["pass", "word"].concat();
-        let token_kw = ["to", "ken"].concat();
-        write_file(tmp.path(), ".env", &format!("{password_kw}={canary}\n"));
-        // A .rs path CANNOT match a sensitive path rule, so this entry can only
-        // be a content-detector demotion — the exact case TestPilot hit on
-        // valid TypeScript.
+        let value = shared_value("load");
+        let key = ["API", "_KEY"].concat();
+        write_file(tmp.path(), "src/app.py", &format!("{key} = \"{value}\"\n"));
         write_file(
             tmp.path(),
-            "src/config.rs",
-            &format!("let {token_kw} = \"{canary}\";\n"),
+            "src/other.py",
+            &format!("EXPECTED = \"{value}\"\n"),
         );
 
-        let shared = LiveIndex::load(tmp.path()).expect("sensitive fixture must load safely");
+        let shared = LiveIndex::load(tmp.path()).unwrap();
         let index = shared.read();
+        let other = index.get_file("src/other.py").unwrap();
+        assert!(!holds_value(&other.content, &value));
+        assert_eq!(other.content.len(), other.real_bytes().len());
+        let masks = other.masks();
+        assert_eq!(masks.len(), 1, "{masks:?}");
+        assert_eq!(masks[0].line, 1);
+        assert!(
+            masks[0].shape.starts_with("same value as src/app.py:1, "),
+            "{masks:?}"
+        );
+    }
 
-        for path in [".env", "src/config.rs"] {
-            let entry = index
-                .manifest_entries
+    #[test]
+    fn a_masked_json_value_is_masked_in_raw_and_decoded_repeats() {
+        use crate::live_index::search::{
+            SearchScope, TextDisplayLine, TextSearchOptions, search_text_with_options,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let value = format!("{}\"\\{}\"", shared_value("origin"), shared_value("copy"));
+        let encoded = serde_json::to_string(&value).unwrap();
+        let encoded_body = &encoded[1..encoded.len() - 1];
+        let key = ["API", "_KEY"].concat();
+        let origin = format!("{{\"{key}\": {encoded}}}\n");
+        let target = format!("ALIAS_MARKER {encoded_body}\r\nALIAS_MARKER {value}\r\n");
+        write_file(tmp.path(), "config/app.json", &origin);
+        write_file(tmp.path(), "notes/copy.txt", &target);
+
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let index = shared.read();
+        let source = index.get_file("config/app.json").unwrap();
+        let copy = index.get_file("notes/copy.txt").unwrap();
+        assert!(
+            source
+                .masks()
                 .iter()
-                .find(|entry| entry.path.normalized_utf8.as_deref() == Some(path))
-                .unwrap_or_else(|| panic!("{path} must remain cataloged"));
-            assert!(
-                matches!(
-                    entry.disposition,
-                    FileDisposition::MetadataOnly {
-                        reason: MetadataOnlyReason::SensitivePath { .. }
-                            | MetadataOnlyReason::SensitiveContent { .. }
-                    }
-                ),
-                "{path} must be a security demotion, got {:?}",
-                entry.disposition
-            );
+                .any(|mask| mask.key_name.as_deref() == Some(key.as_str()))
+        );
+        assert!(!holds_value(&source.content, encoded_body));
+        assert_eq!(copy.content.len(), target.len());
+        assert!(!holds_value(&copy.content, encoded_body));
+        assert!(!holds_value(&copy.content, &value));
 
-            let decision = compatibility_admission_decision(entry)
-                .unwrap_or_else(|| panic!("{path} is Tier-2, so it must project a decision"));
-            assert_eq!(
-                decision.reason,
-                Some(SkipReason::PolicyWithheld),
-                "{path} must project to PolicyWithheld"
+        let options = TextSearchOptions {
+            search_scope: SearchScope::All,
+            context: Some(1),
+            ..TextSearchOptions::default()
+        };
+        let result =
+            search_text_with_options(&index, Some("ALIAS_MARKER"), None, false, &options).unwrap();
+        assert_eq!(result.total_matches, 2);
+        let found = &result.files[0];
+        for line in &found.matches {
+            assert!(line.line.starts_with("ALIAS_MARKER "));
+            assert!(!line.line.contains(&value));
+            assert!(!line.line.contains(encoded_body));
+        }
+        let context = found.rendered_lines.as_ref().unwrap();
+        assert_eq!(context.len(), 2);
+        for line in context {
+            let TextDisplayLine::Line(line) = line else {
+                panic!("expected a numbered search line");
+            };
+            assert!(line.line.starts_with("ALIAS_MARKER "));
+            assert!(!line.line.contains(&value));
+            assert!(!line.line.contains(encoded_body));
+        }
+    }
+
+    #[test]
+    fn alternate_json_escapes_share_masks_on_cold_load() {
+        let tmp = TempDir::new().unwrap();
+        let value = format!("{}/{}", shared_value("a"), shared_value("b"));
+        let origin = value.replace('/', r"\/");
+        let alias = value.replace('/', r"\u002F");
+        let key = ["API", "_KEY"].concat();
+        write_file(
+            tmp.path(),
+            "config/source.json",
+            &format!("{{\"{key}\":\"{origin}\"}}\n"),
+        );
+        let copy = format!("{{\"display\":\"{alias}\"}}\n");
+        write_file(tmp.path(), "config/copy.json", &copy);
+
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let live = shared.read();
+        let source = live.get_file("config/source.json").unwrap();
+        assert!(
+            source
+                .masks()
+                .iter()
+                .any(|mask| mask.key_name.as_deref() == Some(&key))
+        );
+        let target = live.get_file("config/copy.json").unwrap();
+        assert_eq!(target.content.len(), copy.len());
+        assert!(holds_value(target.real_bytes(), &alias));
+        assert!(
+            !holds_value(&target.content, &alias),
+            "alternate JSON spelling was served"
+        );
+        let start = copy.find(&alias).unwrap();
+        assert_eq!(
+            target.masks()[0].start..target.masks()[0].end,
+            start..start + alias.len()
+        );
+    }
+
+    #[test]
+    fn alternate_json_escapes_share_masks_after_index_updates() {
+        let tmp = TempDir::new().unwrap();
+        let value = format!("{}/{}", shared_value("c"), shared_value("d"));
+        let alias = value.replace('/', r"\u002f");
+        let copy = format!("{{\"display\":\"{alias}\"}}\n");
+        write_file(tmp.path(), "config/before.json", &copy);
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        assert!(holds_value(
+            &shared
+                .read()
+                .get_file("config/before.json")
+                .unwrap()
+                .content,
+            &alias
+        ));
+
+        let update = |path: &str, content: &str| {
+            write_file(tmp.path(), path, content);
+            let file = IndexedFile::from_admitted_bytes(
+                Some(tmp.path()),
+                path,
+                content.as_bytes().to_vec(),
+                |bytes| crate::parsing::process_file(path, bytes, LanguageId::Json),
             );
-            assert_ne!(
-                decision.reason,
-                Some(SkipReason::UnsupportedLanguage),
-                "{path} must never be reported as a language problem"
+            shared.update_file(path.to_owned(), file);
+        };
+        let key = ["API", "_KEY"].concat();
+        update(
+            "config/source.json",
+            &format!("{{\"{key}\":\"{value}\"}}\n"),
+        );
+        update("config/after.json", &copy);
+
+        let live = shared.read();
+        for path in ["config/before.json", "config/after.json"] {
+            let target = live.get_file(path).unwrap();
+            assert!(holds_value(target.real_bytes(), &alias));
+            assert!(
+                !holds_value(&target.content, &alias),
+                "{path} served an alternate JSON spelling"
             );
         }
     }
 
     #[test]
+    fn a_masked_value_reaches_files_indexed_before_and_after_it() {
+        let tmp = TempDir::new().unwrap();
+        let value = shared_value("late");
+        let key = ["API", "_KEY"].concat();
+        write_file(
+            tmp.path(),
+            "src/before.py",
+            &format!("EXPECTED = \"{value}\"\n"),
+        );
+        write_file(tmp.path(), "src/plain.py", "x = 1\n");
+
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        assert!(holds_value(
+            &shared.read().get_file("src/before.py").unwrap().content,
+            &value
+        ));
+        let app = format!("{key} = \"{value}\"\n");
+        write_file(tmp.path(), "src/app.py", &app);
+        shared.update_file(
+            "src/app.py".to_string(),
+            admitted(tmp.path(), "src/app.py", &app),
+        );
+        let after = format!("assert token == \"{value}\"\n");
+        write_file(tmp.path(), "src/after.py", &after);
+        shared.update_file(
+            "src/after.py".to_string(),
+            admitted(tmp.path(), "src/after.py", &after),
+        );
+
+        let index = shared.read();
+        for path in ["src/app.py", "src/before.py", "src/after.py"] {
+            let file = index.get_file(path).unwrap();
+            assert!(
+                !holds_value(&file.content, &value),
+                "{path} serves the value"
+            );
+            assert!(
+                holds_value(file.real_bytes(), &value),
+                "{path} lost its real bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_masked_for_a_repeated_value_is_parsed_from_its_masked_bytes() {
+        let tmp = TempDir::new().unwrap();
+        let value = shared_value("pars");
+        let key = ["API", "_KEY"].concat();
+        write_file(tmp.path(), "src/app.py", &format!("{key} = \"{value}\"\n"));
+        write_file(
+            tmp.path(),
+            "notes/rotate.md",
+            &format!("# Rotate {value}\n\nBody text.\n"),
+        );
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let index = shared.read();
+        let notes = index.get_file("notes/rotate.md").unwrap();
+        assert!(!holds_value(&notes.content, &value));
+        let names: Vec<&str> = notes.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(
+            names.iter().all(|name| !name.contains(&value)),
+            "a symbol name keeps the value"
+        );
+        assert!(
+            names.iter().any(|name| name.contains("*****")),
+            "the heading symbol comes from the masked bytes: {} symbols",
+            names.len()
+        );
+    }
+
+    #[test]
+    fn a_human_chosen_password_from_a_secret_by_name_file_is_masked_where_it_repeats() {
+        let tmp = TempDir::new().unwrap();
+        let password = ["correct", "horse", "battery"].concat();
+        let db_key = ["DB_PASS", "WORD"].concat();
+        let postgres_key = ["POSTGRES_PASS", "WORD"].concat();
+        write_file(tmp.path(), ".env", &format!("{db_key}={password}\n"));
+        let compose = format!(
+            "services:\n  db:\n    environment:\n      {postgres_key}: {password}\n      BACKUP_NAME: {password}_backup\n"
+        );
+        write_file(tmp.path(), "docker-compose.yml", &compose);
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let index = shared.read();
+        let served = String::from_utf8(
+            index
+                .get_file("docker-compose.yml")
+                .unwrap()
+                .content
+                .clone(),
+        )
+        .unwrap();
+        assert!(
+            served.contains(&format!(
+                "POSTGRES_PASSWORD: {}\n",
+                "*".repeat(password.len())
+            )),
+            "the repeated password is served"
+        );
+        assert!(
+            served.contains(&format!("BACKUP_NAME: {password}_backup\n")),
+            "a longer word that only contains the password is masked"
+        );
+    }
+
+    #[test]
+    fn a_plain_url_password_is_masked_where_it_repeats_as_a_whole_word_only() {
+        let tmp = TempDir::new().unwrap();
+        let password = ["sun", "flowers"].concat();
+        write_file(
+            tmp.path(),
+            "tests/fixtures/conf.py",
+            &format!(
+                "url = \"{}admin:{password}@db.internal.corp/app\"\n",
+                "postgres://"
+            ),
+        );
+        let label = password.as_str();
+        let garden = format!("{password}_planted = 3\nlabel = \"{label}\"\n");
+        write_file(tmp.path(), "src/garden.py", &garden);
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let index = shared.read();
+        assert!(
+            !index
+                .get_file("tests/fixtures/conf.py")
+                .unwrap()
+                .masks()
+                .is_empty()
+        );
+        let served =
+            String::from_utf8(index.get_file("src/garden.py").unwrap().content.clone()).unwrap();
+        assert!(
+            served.starts_with(&format!("{password}_planted = 3\n")),
+            "an identifier that contains the password is masked"
+        );
+        assert!(
+            served.ends_with(&format!("label = \"{}\"\n", "*".repeat(password.len()))),
+            "the repeated password is served"
+        );
+    }
+
+    #[test]
+    fn short_credential_literals_are_masked_at_whole_word_repeats() {
+        let tmp = TempDir::new().unwrap();
+        let key = ["DB_PASS", "WORD"].concat();
+        let short = ["q7", "ev"].concat();
+        let short_uri = ["04", "27"].concat();
+        let alias = short_uri.as_str();
+        write_file(tmp.path(), ".env", &format!("{key}={short}\n"));
+        write_file(
+            tmp.path(),
+            "connection.py",
+            &format!("url = \"{}:{short_uri}@db.internal.corp/0\"\n", "redis://"),
+        );
+        write_file(
+            tmp.path(),
+            "references.py",
+            &format!("{short}_name = \"{short}\"\nalias = \"{alias}\"\n"),
+        );
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let index = shared.read();
+        for path in [".env", "connection.py"] {
+            assert!(!index.get_file(path).unwrap().masks().is_empty());
+        }
+        let copies = index.get_file("references.py").unwrap();
+        let expected = format!("{short}_name = \"****\"\nalias = \"****\"\n");
+        assert!(
+            copies.content == expected.as_bytes(),
+            "short repeats remain visible"
+        );
+    }
+
+    #[test]
+    fn a_plain_or_short_value_in_a_secret_by_name_file_is_not_hunted_elsewhere() {
+        let tmp = TempDir::new().unwrap();
+        write_file(
+            tmp.path(),
+            ".env",
+            "APP_ENV=production-eu\nDB_USER=deploy7\n",
+        );
+        let app = "region = \"production-eu\"\nuser = \"deploy7\"\n";
+        write_file(tmp.path(), "src/app.py", app);
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let index = shared.read();
+        assert!(!index.get_file(".env").unwrap().masks().is_empty());
+        let file = index.get_file("src/app.py").unwrap();
+        assert!(file.masks().is_empty(), "{:?}", file.masks());
+        assert_eq!(file.content, app.as_bytes());
+    }
+
+    #[test]
+    fn a_masked_value_moved_out_of_its_credential_line_stays_masked() {
+        let tmp = TempDir::new().unwrap();
+        let value = shared_value("move");
+        let key = ["API", "_KEY"].concat();
+        write_file(
+            tmp.path(),
+            "src/app.py",
+            &format!("{key} = \"{value}\"\nx = 1\n"),
+        );
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        assert!(
+            !shared
+                .read()
+                .get_file("src/app.py")
+                .unwrap()
+                .masks()
+                .is_empty()
+        );
+
+        let moved = format!("client = Client(\"{value}\")\nx = 1\n");
+        write_file(tmp.path(), "src/app.py", &moved);
+        shared.update_file(
+            "src/app.py".to_string(),
+            admitted(tmp.path(), "src/app.py", &moved),
+        );
+
+        let index = shared.read();
+        let file = index.get_file("src/app.py").unwrap();
+        assert!(!holds_value(&file.content, &value));
+        assert_eq!(file.real_bytes(), moved.as_bytes());
+        assert_eq!(file.masks()[0].key_name.as_deref(), Some(key.as_str()));
+    }
+
+    #[test]
+    fn an_edit_keeping_a_masked_twin_run_writes_the_real_value_back() {
+        let tmp = TempDir::new().unwrap();
+        let value = shared_value("edit");
+        let key = ["API", "_KEY"].concat();
+        write_file(tmp.path(), "src/app.py", &format!("{key} = \"{value}\"\n"));
+        write_file(
+            tmp.path(),
+            "src/other.py",
+            &format!("EXPECTED = \"{value}\"\nx = 1\n"),
+        );
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let served = String::from_utf8(
+            shared
+                .read()
+                .get_file("src/other.py")
+                .unwrap()
+                .content
+                .clone(),
+        )
+        .unwrap();
+        assert!(!served.contains(&value));
+
+        let edited = served.replace("x = 1", "x = 2");
+        let path = tmp.path().join("src/other.py");
+        crate::edit_safety::atomic_write::atomic_write_file(
+            tmp.path(),
+            None,
+            &path,
+            edited.as_bytes(),
+        )
+        .expect("a kept masked run is written back");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("EXPECTED = \"{value}\"\nx = 2\n")
+        );
+    }
+
+    #[test]
     fn safe_template_path_still_runs_content_detector() {
         let tmp = TempDir::new().unwrap();
-        let canary = runtime_canary();
+        let kind = "PRIVATE";
+        let canary = "synthetic-key-block-body";
         let password_kw = ["pass", "word"].concat();
+        let credential = runtime_canary();
+        let placeholder = format!("{password_kw}=example\n");
+        let assignments = format!("{placeholder}{password_kw}={credential}\n");
         write_file(
             tmp.path(),
             ".env.example",
-            &format!("{password_kw}={canary}\n"),
+            &format!(
+                "{assignments}-----BEGIN {kind} KEY-----\n{canary}\n-----END {kind} KEY-----\n"
+            ),
         );
 
         let shared = LiveIndex::load(tmp.path()).expect("safe template fixture must load");
         let index = shared.read();
-        let entry = index
-            .manifest_entries
-            .iter()
-            .find(|entry| entry.path.normalized_utf8.as_deref() == Some(".env.example"))
-            .expect("template must remain cataloged");
-        assert!(matches!(
-            entry.disposition,
-            FileDisposition::MetadataOnly {
-                reason: MetadataOnlyReason::SensitiveContent { .. }
-            }
-        ));
-        assert!(entry.content_hash.is_none());
-        assert!(index.get_file(".env.example").is_none());
+        let file = index
+            .get_file(".env.example")
+            .expect("a template is indexed like any text file");
+        assert_eq!(file.masks().len(), 2);
+        assert_eq!(file.masks()[0].rule_id, "secret.context-assignment");
+        assert_eq!(file.masks()[1].rule_id, "secret.private-key-envelope");
+        let expected = format!(
+            "{placeholder}{password_kw}={}\n-----BEGIN {kind} KEY-----\n{}\n-----END {kind} KEY-----\n",
+            "*".repeat(credential.len()),
+            "*".repeat(canary.len())
+        );
+        assert!(
+            file.content == expected.as_bytes(),
+            "the placeholder must remain visible and both credential shapes must be masked"
+        );
     }
 
     #[test]

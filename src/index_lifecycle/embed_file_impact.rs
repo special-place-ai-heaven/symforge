@@ -213,7 +213,7 @@ mod authority_reader_tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn withheld_file_lines_come_from_the_authority_reader_not_the_index_root() {
+    fn masked_file_impact_reads_no_evidence_through_the_index_root() {
         super::super::guidance::read_gate::clear_ambient_evidence_paths_for_tests();
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("config")).unwrap();
@@ -252,7 +252,7 @@ mod authority_reader_tests {
             panic!("unexpected output");
         };
         assert!(
-            report.rendered.contains("matched 1 time at line 3"),
+            !report.rendered.contains("withheld") && !report.rendered.contains("S3cretValue9xAb"),
             "got: {}",
             report.rendered
         );

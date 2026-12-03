@@ -47,6 +47,8 @@ pub struct ImpactParams {
     pub path: String,
     /// If `true`, treat this as a new-file indexing request (HOOK-06).
     pub new_file: Option<bool>,
+    #[serde(default)]
+    pub budget_ms: Option<u64>,
 }
 
 pub(crate) struct ImpactToolOutput {
@@ -70,6 +72,12 @@ pub struct SymbolContextParams {
 #[derive(Clone, Deserialize, Serialize)]
 pub struct PromptContextParams {
     pub text: String,
+}
+
+#[derive(Clone, Default, Deserialize)]
+pub struct HookScope {
+    #[serde(default)]
+    pub hook_session: Option<String>,
 }
 
 struct PromptFileHint {
@@ -410,34 +418,11 @@ fn published_sidecar_index_is_queryable(
 /// degraded-but-queryable index, naming the reasons the gate observed.
 pub(crate) fn sidecar_staleness_marker(
     freshness: &crate::domain::FreshnessStatus,
+    entries: &[crate::domain::CatalogEntry],
 ) -> Option<String> {
-    let crate::domain::FreshnessStatus::Degraded { reason_codes, .. } = freshness else {
-        return None;
-    };
-    // Word each cause by what it means; only an observation failure has
-    // files for health to name.
-    let causes: Vec<&str> = reason_codes
-        .iter()
-        .map(|reason| match reason {
-            crate::domain::FreshnessReason::ObservationFailed => {
-                "some files could not be read or changed while being read (health names unreadable files)"
-            }
-            crate::domain::FreshnessReason::ReconciliationPending => {
-                "a reconcile sweep has not yet covered the whole tree"
-            }
-            crate::domain::FreshnessReason::WatcherUnavailable => "the file watcher is unavailable",
-            crate::domain::FreshnessReason::SnapshotVerificationFailed => {
-                "snapshot verification failed"
-            }
-            crate::domain::FreshnessReason::DerivedPublicationPending => {
-                "derived data publication is pending"
-            }
-            crate::domain::FreshnessReason::CatalogEntryCapacityExceeded
-            | crate::domain::FreshnessReason::CatalogMetadataCapacityExceeded => {
-                "the catalog capacity was exceeded"
-            }
-        })
-        .collect();
+    use crate::index_lifecycle::guidance::health;
+    let pointer = format!("{} names them", health::FULL_SURFACE_HEALTH_TOOL);
+    let causes = health::stale_reason_parts(freshness, entries, Some(&pointer))?;
     Some(format!(
         "[symforge: index may be stale — {}]",
         causes.join("; ")
@@ -615,10 +600,21 @@ pub async fn outline_handler(
     State(state): State<SidecarState>,
     Query(params): Query<OutlineParams>,
 ) -> Result<String, StatusCode> {
+    hook_outline_handler(State(state), Query(params), Query(HookScope::default())).await
+}
+
+pub async fn hook_outline_handler(
+    State(state): State<SidecarState>,
+    Query(params): Query<OutlineParams>,
+    Query(scope): Query<HookScope>,
+) -> Result<String, StatusCode> {
     let fence = require_queryable_sidecar_index(&state)?;
     let result = outline_hook_text(&state, &params, &fence);
     let published = capture_queryable_sidecar_generation(&state, &fence)?;
-    with_staleness_marker(&published, result)
+    with_staleness_marker(
+        &published,
+        with_impact_follow_ups(&state, &fence, &scope, result),
+    )
 }
 
 /// Workflow adapter for source-code reads/orientation.
@@ -736,14 +732,282 @@ pub async fn impact_handler(
     State(state): State<SidecarState>,
     Query(params): Query<ImpactParams>,
 ) -> Result<String, StatusCode> {
+    hook_impact_handler(State(state), Query(params), Query(HookScope::default())).await
+}
+
+pub async fn hook_impact_handler(
+    State(state): State<SidecarState>,
+    Query(params): Query<ImpactParams>,
+    Query(scope): Query<HookScope>,
+) -> Result<String, StatusCode> {
     let fence = require_queryable_sidecar_index(&state)?;
-    let impact_index = state.index.data_plane().clone();
-    let _impact_guard = impact_index.lock_impact_analysis().await;
     let published = capture_queryable_sidecar_generation(&state, &fence)?;
-    let result = impact_hook_text(state.clone(), &params, &fence).await;
+    let result = impact_hook_text(&state, &params, &fence, &scope).await;
     let result =
         finish_impact_response_at_fence(&state, &fence, with_withheld_note(&state, result));
-    with_staleness_marker(&published, result)
+    with_staleness_marker(
+        &published,
+        with_impact_follow_ups(&state, &fence, &scope, result),
+    )
+}
+
+const HOOK_IMPACT_DEFAULT_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+const HOOK_IMPACT_MAX_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn with_impact_follow_ups(
+    state: &SidecarState,
+    fence: &SidecarQueryFence,
+    scope: &HookScope,
+    result: Result<String, StatusCode>,
+) -> Result<String, StatusCode> {
+    let text = result?;
+    let Some(hook_session) = scope.hook_session.as_deref() else {
+        return Ok(text);
+    };
+    let mut notes = delivered_impact_follow_ups(state, fence, hook_session);
+    if notes.is_empty() {
+        return Ok(text);
+    }
+    if !text.is_empty() {
+        notes.push(text);
+    }
+    Ok(notes.join("\n\n"))
+}
+
+fn delivered_impact_follow_ups(
+    state: &SidecarState,
+    fence: &SidecarQueryFence,
+    hook_session: &str,
+) -> Vec<String> {
+    let claimed = state
+        .impact_follow_ups
+        .claim(hook_session, &fence.indexed_root);
+    if claimed.entries.is_empty() {
+        return Vec::new();
+    }
+    let shared = state.index.data_plane().clone();
+    let mut notes = Vec::new();
+    for entry in claimed.entries.iter().cloned() {
+        let disk = file_impact::DiskObservation::Content {
+            hash: entry.content_hash.clone(),
+            byte_len: entry.byte_len,
+        };
+        let mut cache = SidecarImpactCache {
+            state,
+            expected_generation: fence.project_generation,
+        };
+        let answer = file_impact::impact_from_publication(
+            &shared,
+            &fence.indexed_root,
+            &entry.path,
+            entry.new_file,
+            fence.project_generation,
+            &disk,
+            std::time::Duration::ZERO,
+            &mut cache,
+            &mut hook_impact_refusal,
+        );
+        let render = match answer {
+            Ok(file_impact::PublishedImpact::Ready(render)) => render,
+            Ok(file_impact::PublishedImpact::NoBaseline(_)) => continue,
+            _ => {
+                state.impact_follow_ups.restore(&claimed, entry);
+                continue;
+            }
+        };
+        let text = apply_impact_stats(state, HOOK_RENDER_OPTIONS, render).text;
+        let heading = format!("── Impact: {} ──\n", entry.path);
+        let body = text.strip_prefix(&heading).unwrap_or(&text);
+        notes.push(format!("Impact of your edit to {}: {body}", entry.path));
+    }
+    notes
+}
+
+fn hook_impact_refusal(live: &crate::live_index::LiveIndex, relative: &str) -> Option<String> {
+    crate::index_lifecycle::guidance::read_gate::refuse_by_policy_naming_lines_with(
+        live,
+        relative,
+        &mut |_| {},
+    )
+}
+
+fn impact_status(failure: file_impact::ImpactFailure) -> StatusCode {
+    match failure {
+        file_impact::ImpactFailure::NotFound => StatusCode::NOT_FOUND,
+        file_impact::ImpactFailure::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+fn impact_request_path(root: &std::path::Path, requested: &str) -> Result<String, StatusCode> {
+    let requested = std::path::Path::new(requested);
+    let absolute = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        root.join(requested)
+    };
+    let relative =
+        crate::watcher::normalize_event_path(&absolute, root).ok_or(StatusCode::BAD_REQUEST)?;
+    let normalized_path = crate::live_index::query::normalize_path_query(&relative);
+    if normalized_path.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    crate::protocol::tools::safe_repo_path_for_freshen(root, &normalized_path)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok(normalized_path)
+}
+
+async fn impact_hook_text(
+    state: &SidecarState,
+    params: &ImpactParams,
+    fence: &SidecarQueryFence,
+    scope: &HookScope,
+) -> Result<String, StatusCode> {
+    let root = fence.indexed_root.clone();
+    let path = impact_request_path(&root, &params.path)?;
+    let new_file = params.new_file.unwrap_or(false);
+    let generation = fence.project_generation;
+    let budget = params
+        .budget_ms
+        .map_or(HOOK_IMPACT_DEFAULT_BUDGET, std::time::Duration::from_millis)
+        .min(HOOK_IMPACT_MAX_BUDGET);
+    let deadline = tokio::time::Instant::now() + budget;
+    let shared = state.index.data_plane().clone();
+    let mut publications = shared.subscribe_publications();
+    let observer = shared.clone();
+    let observed_root = root.clone();
+    let observed_path = path.clone();
+    let mut observation = tokio::task::spawn_blocking(move || {
+        file_impact::observe_disk(&observer, &observed_root, &observed_path)
+    });
+    let disk = match tokio::time::timeout_at(deadline, &mut observation).await {
+        Ok(Ok(disk)) => std::sync::Arc::new(disk),
+        Ok(Err(_)) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Err(_) => {
+            let continuation_state = state.clone();
+            let continuation_root = root.clone();
+            let continuation_path = path.clone();
+            let continuation_session = scope.hook_session.clone();
+            tokio::spawn(async move {
+                let Ok(observation) = observation.await else {
+                    return;
+                };
+                let shared = continuation_state.index.data_plane().clone();
+                if shared.current_project_generation() != generation {
+                    return;
+                }
+                let should_admit = match observation {
+                    file_impact::DiskObservation::Content { hash, byte_len } => {
+                        if let Some(hook_session) = continuation_session.as_deref() {
+                            continuation_state.impact_follow_ups.record(
+                                hook_session,
+                                &continuation_root,
+                                &continuation_path,
+                                &hash,
+                                byte_len,
+                                new_file,
+                            );
+                        }
+                        true
+                    }
+                    file_impact::DiskObservation::Unread { .. } => {
+                        let published = shared.published_generation();
+                        published.project_generation == generation
+                            && published.live.get_file(&continuation_path).is_some()
+                    }
+                    file_impact::DiskObservation::Missing
+                    | file_impact::DiskObservation::Unreadable => false,
+                };
+                if !should_admit {
+                    return;
+                }
+                if shared.current_project_generation() != generation {
+                    return;
+                }
+                let admit_path = continuation_path;
+                let admit_abs = continuation_root.join(&admit_path);
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::watcher::admit_and_index_single_path_with_receipt(
+                        &admit_path,
+                        &admit_abs,
+                        &shared,
+                        generation,
+                    )
+                })
+                .await;
+            });
+            return Err(StatusCode::ACCEPTED);
+        }
+    };
+    let mut admission_started = false;
+    loop {
+        let worker = state.clone();
+        let worker_root = root.clone();
+        let worker_path = path.clone();
+        let worker_disk = std::sync::Arc::clone(&disk);
+        let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let answer = tokio::task::spawn_blocking(move || {
+            let shared = worker.index.data_plane().clone();
+            let mut cache = SidecarImpactCache {
+                state: &worker,
+                expected_generation: generation,
+            };
+            file_impact::impact_from_publication(
+                &shared,
+                &worker_root,
+                &worker_path,
+                new_file,
+                generation,
+                &worker_disk,
+                wait,
+                &mut cache,
+                &mut hook_impact_refusal,
+            )
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(impact_status)?;
+        if let file_impact::PublishedImpact::Ready(render)
+        | file_impact::PublishedImpact::NoBaseline(render) = answer
+        {
+            state.impact_follow_ups.forget(&root, &path);
+            return Ok(apply_impact_stats(state, HOOK_RENDER_OPTIONS, render).text);
+        }
+        if !admission_started {
+            admission_started = true;
+            let admit_shared = shared.clone();
+            let admit_path = path.clone();
+            let admit_abs = root.join(&path);
+            tokio::task::spawn_blocking(move || {
+                crate::watcher::admit_and_index_single_path_with_receipt(
+                    &admit_path,
+                    &admit_abs,
+                    &admit_shared,
+                    generation,
+                )
+            });
+        }
+        let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let published = !wait.is_zero()
+            && matches!(
+                tokio::time::timeout(wait, publications.changed()).await,
+                Ok(Ok(()))
+            );
+        if !published {
+            if let (Some(hook_session), file_impact::DiskObservation::Content { hash, byte_len }) =
+                (scope.hook_session.as_deref(), disk.as_ref())
+            {
+                state.impact_follow_ups.record(
+                    hook_session,
+                    &root,
+                    &path,
+                    hash,
+                    *byte_len,
+                    new_file,
+                );
+            }
+            return Err(StatusCode::ACCEPTED);
+        }
+    }
 }
 
 /// Leads a hook enrichment with the files the snapshot verify withheld, so a
@@ -774,12 +1038,15 @@ fn with_staleness_marker(
     published: &crate::live_index::PublishedGeneration,
     result: Result<String, StatusCode>,
 ) -> Result<String, StatusCode> {
-    result.map(
-        |text| match sidecar_staleness_marker(published.freshness.as_ref()) {
+    result.map(|text| {
+        match sidecar_staleness_marker(
+            published.freshness.as_ref(),
+            &published.live.manifest_entries,
+        ) {
             Some(marker) if !text.is_empty() => format!("{marker}\n{text}"),
             _ => text,
-        },
-    )
+        }
+    })
 }
 
 fn finish_impact_response_at_fence(
@@ -832,25 +1099,6 @@ pub(crate) async fn impact_tool_text(
     result
 }
 
-async fn impact_hook_text(
-    state: SidecarState,
-    params: &ImpactParams,
-    fence: &SidecarQueryFence,
-) -> Result<String, StatusCode> {
-    let root = fence.indexed_root.clone();
-    let published = capture_sidecar_generation_at_fence(&state, fence)?;
-    impact_text(
-        state,
-        params,
-        HOOK_RENDER_OPTIONS,
-        root,
-        fence.project_generation,
-        published,
-    )
-    .await
-    .map(|output| output.text)
-}
-
 async fn impact_text(
     state: SidecarState,
     params: &ImpactParams,
@@ -862,22 +1110,7 @@ async fn impact_text(
     if state.index.data_plane().current_project_generation() != expected_generation {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    let requested = std::path::Path::new(&params.path);
-    let absolute = if requested.is_absolute() {
-        requested.to_path_buf()
-    } else {
-        root.join(requested)
-    };
-    let relative =
-        crate::watcher::normalize_event_path(&absolute, &root).ok_or(StatusCode::BAD_REQUEST)?;
-    let normalized_path = crate::live_index::query::normalize_path_query(&relative);
-    if normalized_path.is_empty() {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    // Both branches below publish this caller-supplied path into the index, so
-    // it takes the same alias refusal as every other caller-path entry point.
-    crate::protocol::tools::safe_repo_path_for_freshen(&root, &normalized_path)
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let normalized_path = impact_request_path(&root, &params.path)?;
 
     let is_new_file = params.new_file.unwrap_or(false);
     let worker = state.clone();
@@ -903,22 +1136,20 @@ async fn impact_text(
                 )
             },
             &mut cache,
-            &mut |live, relative| {
-                crate::index_lifecycle::guidance::read_gate::refuse_by_policy_naming_lines_with(
-                    live,
-                    relative,
-                    &mut |_| {},
-                )
-            },
+            &mut hook_impact_refusal,
         )
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|failure| match failure {
-        file_impact::ImpactFailure::NotFound => StatusCode::NOT_FOUND,
-        file_impact::ImpactFailure::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
-    })?;
+    .map_err(impact_status)?;
+    Ok(apply_impact_stats(&state, options, render))
+}
 
+fn apply_impact_stats(
+    state: &SidecarState,
+    options: RenderOptions,
+    render: file_impact::ImpactRender,
+) -> ImpactToolOutput {
     let mut text = render.text;
     match render.stats {
         file_impact::ImpactStats::None => {}
@@ -940,10 +1171,10 @@ async fn impact_text(
             }
         }
     }
-    Ok(ImpactToolOutput {
+    ImpactToolOutput {
         text,
         published: render.published,
-    })
+    }
 }
 
 /// The sidecar's generation-checked symbol cache as the impact engine's
@@ -982,10 +1213,21 @@ pub async fn symbol_context_handler(
     State(state): State<SidecarState>,
     Query(params): Query<SymbolContextParams>,
 ) -> Result<String, StatusCode> {
+    hook_symbol_context_handler(State(state), Query(params), Query(HookScope::default())).await
+}
+
+pub async fn hook_symbol_context_handler(
+    State(state): State<SidecarState>,
+    Query(params): Query<SymbolContextParams>,
+    Query(scope): Query<HookScope>,
+) -> Result<String, StatusCode> {
     let fence = require_queryable_sidecar_index(&state)?;
     let result = symbol_context_hook_text(&state, &params, &fence);
     let published = capture_queryable_sidecar_generation(&state, &fence)?;
-    with_staleness_marker(&published, with_withheld_note(&state, result))
+    with_staleness_marker(
+        &published,
+        with_impact_follow_ups(&state, &fence, &scope, with_withheld_note(&state, result)),
+    )
 }
 
 /// Workflow adapter for search-hit expansion and quick caller/context reads.
@@ -1130,7 +1372,10 @@ fn repo_map_text(state: &SidecarState, fence: &SidecarQueryFence) -> Result<Stri
 pub(crate) fn repo_map_text_for_generation(
     generation: &crate::live_index::PublishedGeneration,
 ) -> Result<String, StatusCode> {
-    Ok(crate::index_lifecycle::guidance::read_context::repo_map_text_for_generation(generation))
+    Ok(crate::knowledge::masking::with_secrets_headline(
+        generation.live.secrets_headline(),
+        crate::index_lifecycle::guidance::read_context::repo_map_text_for_generation(generation),
+    ))
 }
 /// `GET /prompt-context?text=<prompt>` — derive compact context from a user prompt.
 ///
@@ -1143,10 +1388,21 @@ pub async fn prompt_context_handler(
     State(state): State<SidecarState>,
     Query(params): Query<PromptContextParams>,
 ) -> Result<String, StatusCode> {
+    hook_prompt_context_handler(State(state), Query(params), Query(HookScope::default())).await
+}
+
+pub async fn hook_prompt_context_handler(
+    State(state): State<SidecarState>,
+    Query(params): Query<PromptContextParams>,
+    Query(scope): Query<HookScope>,
+) -> Result<String, StatusCode> {
     let fence = require_queryable_sidecar_index(&state)?;
     let result = prompt_context_hook_text(&state, &params, &fence).await;
     let published = capture_queryable_sidecar_generation(&state, &fence)?;
-    with_staleness_marker(&published, with_withheld_note(&state, result))
+    with_staleness_marker(
+        &published,
+        with_impact_follow_ups(&state, &fence, &scope, with_withheld_note(&state, result)),
+    )
 }
 
 /// Workflow adapter for prompt-context narrowing.
@@ -1950,6 +2206,7 @@ mod tests {
             references,
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         }
     }
 
@@ -1990,6 +2247,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         }
     }
 
@@ -2093,6 +2351,7 @@ mod tests {
             token_stats: TokenStats::new(),
             repo_root: None,
             symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
         }
     }
 
@@ -2111,6 +2370,7 @@ mod tests {
             token_stats: TokenStats::new(),
             repo_root: None,
             symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
         }
     }
 
@@ -2125,6 +2385,7 @@ mod tests {
             token_stats: TokenStats::new(),
             repo_root: Some(repo_root),
             symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
         }
     }
 
@@ -2147,6 +2408,7 @@ mod tests {
             token_stats: TokenStats::new(),
             repo_root: Some(project_a.path().to_path_buf()),
             symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
         };
 
         let source_authority = freshen_sidecar_path_if_stale_at_generation(
@@ -2430,6 +2692,7 @@ mod tests {
             token_stats: TokenStats::new(),
             repo_root: None,
             symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
         };
         let published = state.index.data_plane().published_generation();
         assert_eq!(published.health.status_label(), "Ready");
@@ -2449,12 +2712,33 @@ mod tests {
         .await
         .expect("Ready index with one unreadable file must answer 200");
         assert!(
-            text.starts_with("[symforge: index may be stale"),
+            text.starts_with(
+                "[symforge: index may be stale \u{2014} 1 file could not be read (the `health` \
+                 tool on the full surface names them)"
+            ),
             "got:\n{text}"
         );
         assert!(
             text.contains("the SymForge file outline for main.rs,"),
             "got:\n{text}"
+        );
+    }
+
+    #[test]
+    fn staleness_marker_names_each_reason_once() {
+        let marker = sidecar_staleness_marker(
+            &crate::domain::FreshnessStatus::Degraded {
+                last_valid_content_generation: 0,
+                reason_codes: vec![
+                    crate::domain::FreshnessReason::CatalogEntryCapacityExceeded,
+                    crate::domain::FreshnessReason::CatalogMetadataCapacityExceeded,
+                ],
+            },
+            &[],
+        );
+        assert_eq!(
+            marker.as_deref(),
+            Some("[symforge: index may be stale \u{2014} the catalog capacity was exceeded]")
         );
     }
 
@@ -2500,7 +2784,14 @@ mod tests {
             text.starts_with("[symforge: index may be stale"),
             "hook text must lead with the staleness marker; got:\n{text}"
         );
-        assert!(text.contains("could not be read"), "got:\n{text}");
+        assert!(
+            text.starts_with(
+                "[symforge: index may be stale \u{2014} some files could not be read or changed \
+                 while being read; a reconcile sweep has not yet covered the whole tree]\n"
+            ),
+            "got:\n{text}"
+        );
+        assert!(!text.contains("health"), "got:\n{text}");
         assert!(
             text.contains("the SymForge file outline for src/foo.rs,"),
             "enrichment body must follow; got:\n{text}"
@@ -2784,6 +3075,7 @@ mod tests {
             Query(ImpactParams {
                 path: "src/foo.rs".to_string(),
                 new_file: Some(false),
+                budget_ms: None,
             }),
         )
         .await
@@ -2795,6 +3087,7 @@ mod tests {
             Query(ImpactParams {
                 path: "src/new.rs".to_string(),
                 new_file: Some(true),
+                budget_ms: None,
             }),
         )
         .await
@@ -2907,6 +3200,7 @@ mod tests {
             token_stats: TokenStats::new(),
             repo_root: None,
             symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
         };
         let error = outline_handler(
             State(state),
@@ -3078,6 +3372,7 @@ mod tests {
         let params = ImpactParams {
             path: abs_path_str.clone(),
             new_file: Some(true),
+            budget_ms: None,
         };
 
         // The handler uses cwd.join(path), so with abs path it resolves correctly.
@@ -3089,7 +3384,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn impact_entry_points_share_the_index_single_flight_lock() {
+    async fn direct_tool_impact_waits_for_the_index_single_flight_lock() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("src")).unwrap();
         std::fs::write(tmp.path().join("src/db.rs"), "pub fn connect() {}\n").unwrap();
@@ -3102,33 +3397,6 @@ mod tests {
         let state = make_state_with_root(vec![("src/db.rs", file)], tmp.path().to_path_buf());
 
         let held = state.index.data_plane().lock_impact_analysis().await;
-        let http_state = state.clone();
-        let mut http = tokio::spawn(async move {
-            impact_handler(
-                State(http_state),
-                Query(ImpactParams {
-                    path: "src/db.rs".to_string(),
-                    new_file: None,
-                }),
-            )
-            .await
-        });
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(25), &mut http)
-                .await
-                .is_err(),
-            "HTTP impact must wait for the shared index lock"
-        );
-        drop(held);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(2), http)
-                .await
-                .expect("HTTP impact completes after lock release")
-                .expect("HTTP impact task joins")
-                .is_ok()
-        );
-
-        let held = state.index.data_plane().lock_impact_analysis().await;
         let tool_state = state.clone();
         let mut tool = tokio::spawn(async move {
             impact_tool_text(
@@ -3136,6 +3404,7 @@ mod tests {
                 &ImpactParams {
                     path: "src/db.rs".to_string(),
                     new_file: None,
+                    budget_ms: None,
                 },
             )
             .await
@@ -3154,6 +3423,437 @@ mod tests {
                 .expect("direct-tool impact task joins")
                 .is_ok()
         );
+    }
+
+    fn loaded_state(root: &std::path::Path) -> SidecarState {
+        let shared = LiveIndex::load(root).expect("project index");
+        SidecarState {
+            index: crate::live_index::index_lifecycle::activation::ProjectRuntimeHandle::bind(
+                shared,
+            ),
+            token_stats: TokenStats::new(),
+            repo_root: Some(root.to_path_buf()),
+            symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
+        }
+    }
+
+    fn hook_impact_params(path: &str) -> ImpactParams {
+        ImpactParams {
+            path: path.to_string(),
+            new_file: None,
+            budget_ms: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn hook_impact_refuses_a_path_outside_the_root_without_waiting_for_the_impact_lock() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("src")).unwrap();
+        std::fs::write(project.path().join("src/db.rs"), "pub fn connect() {}\n").unwrap();
+        let state = loaded_state(project.path());
+
+        let held = state.index.data_plane().lock_impact_analysis().await;
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            impact_handler(
+                State(state.clone()),
+                Query(hook_impact_params("../outside.rs")),
+            ),
+        )
+        .await;
+        drop(held);
+        assert_eq!(
+            answer.expect("a refused path must not wait for the impact lock"),
+            Err(StatusCode::BAD_REQUEST)
+        );
+    }
+
+    #[test]
+    fn release_review_medium_hook_impact_deadline_includes_disk_observation() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join("src")).unwrap();
+        std::fs::write(project.path().join("src/db.rs"), "pub fn connect() {}\n").unwrap();
+        let state = loaded_state(project.path());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel();
+            let occupant = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                blocked.recv().unwrap();
+            });
+            ready.await.unwrap();
+            let params = ImpactParams {
+                budget_ms: Some(20),
+                ..hook_impact_params("src/db.rs")
+            };
+            let answer = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                impact_handler(State(state), Query(params)),
+            )
+            .await;
+            release.send(()).unwrap();
+            occupant.await.unwrap();
+
+            assert_eq!(
+                answer.expect("disk observation must honor the request deadline"),
+                Err(StatusCode::ACCEPTED)
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_review_medium_disk_observation_refuses_fifo() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join("src")).unwrap();
+        std::fs::write(project.path().join("src/lib.rs"), "pub fn target() {}\n").unwrap();
+        let state = loaded_state(project.path());
+        let root = project.path().to_path_buf();
+        assert!(
+            crate::process_util::hidden_command("mkfifo")
+                .arg(root.join("src/late.rs"))
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let shared = state.index.data_plane().clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let observation = file_impact::observe_disk(&shared, &root, "src/late.rs");
+            let _ = send.send(observation);
+        });
+        let observation = receive
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("a FIFO must not block disk observation");
+        worker.join().unwrap();
+        assert!(matches!(
+            observation,
+            file_impact::DiskObservation::Unreadable
+        ));
+    }
+
+    #[tokio::test]
+    async fn hook_impact_answers_a_published_edit_without_the_lock_or_a_publication() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("src")).unwrap();
+        let source = project.path().join("src/db.rs");
+        std::fs::write(&source, "pub fn connect() {}\n").unwrap();
+        let state = loaded_state(project.path());
+        let shared = state.index.data_plane().clone();
+
+        std::fs::write(
+            &source,
+            "pub fn connect() { let retries = 3; }\npub fn close() {}\n",
+        )
+        .unwrap();
+        let receipt = crate::watcher::admit_and_index_single_path_with_receipt(
+            "src/db.rs",
+            &source,
+            &shared,
+            shared.current_project_generation(),
+        );
+        assert!(matches!(
+            receipt.outcome,
+            crate::live_index::single_file::ReindexOutcome::Reindexed
+        ));
+        let published_before = shared.published_generation().publication_generation;
+
+        let held = shared.lock_impact_analysis().await;
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            impact_handler(State(state.clone()), Query(hook_impact_params("src/db.rs"))),
+        )
+        .await;
+        drop(held);
+        let text = answer
+            .expect("an edit the watcher already published must not wait for the impact lock")
+            .expect("impact answer");
+        assert!(text.contains("[Added]   fn close"), "{text}");
+        assert!(text.contains("[Changed] fn connect"), "{text}");
+        assert_eq!(
+            shared.published_generation().publication_generation,
+            published_before,
+            "answering from the published copy must not publish"
+        );
+    }
+
+    async fn serve_hook_routes(state: SidecarState) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = crate::sidecar::router::build_router(state, "127.0.0.1", None);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        port
+    }
+
+    async fn hook_get(port: u16, path_and_query: &str) -> (u16, String) {
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://127.0.0.1:{port}{path_and_query}"))
+            .send()
+            .await
+            .unwrap();
+        (response.status().as_u16(), response.text().await.unwrap())
+    }
+
+    struct PendingEditProject {
+        project: tempfile::TempDir,
+        port: u16,
+        state: SidecarState,
+    }
+
+    async fn project_with_a_pending_edit(session: Option<&str>) -> PendingEditProject {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("src")).unwrap();
+        let source = project.path().join("src/db.rs");
+        std::fs::write(&source, "pub fn connect() {}\n").unwrap();
+        std::fs::write(project.path().join("src/other.rs"), "pub fn other() {}\n").unwrap();
+        let state = loaded_state(project.path());
+        let shared = state.index.data_plane().clone();
+        let port = serve_hook_routes(state.clone()).await;
+        std::fs::write(&source, "pub fn connect() {}\npub fn close() {}\n").unwrap();
+        let mut publications = shared.subscribe_publications();
+        let session = session.map_or(String::new(), |id| format!("&hook_session={id}"));
+        let (status, _) = hook_get(
+            port,
+            &format!("/impact?path=src/db.rs&budget_ms=0{session}"),
+        )
+        .await;
+        assert_eq!(status, 202, "the edit is not published yet");
+        tokio::time::timeout(std::time::Duration::from_secs(5), publications.changed())
+            .await
+            .expect("the pending answer starts publishing the edit")
+            .expect("publication signal");
+        let _ = shared.peek_pre_update_snapshot_at_generation(
+            "src/db.rs",
+            shared.current_project_generation(),
+        );
+        PendingEditProject {
+            project,
+            port,
+            state,
+        }
+    }
+
+    async fn hook_outline_of_other(port: u16, session: &str) -> String {
+        let (status, body) = hook_get(
+            port,
+            &format!("/outline?path=src/other.rs&hook_session={session}"),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        body
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hook_follow_up_reaches_only_the_session_that_made_the_edit_and_only_once() {
+        let pending = project_with_a_pending_edit(Some("session-a")).await;
+
+        let other_session = hook_outline_of_other(pending.port, "session-b").await;
+        assert!(
+            !other_session.contains("Impact of your edit"),
+            "a different Claude Code session did not make this edit: {other_session}"
+        );
+        let (_, unscoped) = hook_get(pending.port, "/outline?path=src/other.rs").await;
+        assert!(!unscoped.contains("Impact of your edit"), "{unscoped}");
+
+        let next = hook_outline_of_other(pending.port, "session-a").await;
+        assert!(
+            next.starts_with("Impact of your edit to src/db.rs: "),
+            "{next}"
+        );
+        assert!(next.contains("[Added]   fn close"), "{next}");
+        let after = hook_outline_of_other(pending.port, "session-a").await;
+        assert!(!after.contains("Impact of your edit"), "{after}");
+        drop(pending.project);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hook_follow_up_says_nothing_when_another_reader_took_the_copy_from_before_the_edit() {
+        let pending = project_with_a_pending_edit(Some("session-a")).await;
+        let shared = pending.state.index.data_plane().clone();
+        let taken = shared.take_pre_update_snapshot_at_generation(
+            "src/db.rs",
+            shared.current_project_generation(),
+        );
+        assert!(
+            taken.is_some(),
+            "the publication kept a copy from before the edit"
+        );
+
+        let next = hook_outline_of_other(pending.port, "session-a").await;
+        assert!(
+            !next.contains("Impact of your edit"),
+            "without the copy from before the edit the change cannot be shown: {next}"
+        );
+        assert!(!next.contains("unchanged"), "{next}");
+        drop(pending.project);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hook_impact_without_a_hook_session_records_no_follow_up() {
+        let pending = project_with_a_pending_edit(None).await;
+
+        let next = hook_outline_of_other(pending.port, "session-a").await;
+        assert!(!next.contains("Impact of your edit"), "{next}");
+        drop(pending.project);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn hook_follow_up_is_delivered_once_to_answers_that_run_at_the_same_time() {
+        let pending = project_with_a_pending_edit(Some("session-a")).await;
+
+        let tasks: Vec<_> = (0..16)
+            .map(|_| tokio::spawn(hook_outline_of_other(pending.port, "session-a")))
+            .collect();
+        let mut answers = Vec::new();
+        for task in tasks {
+            answers.push(task.await.unwrap());
+        }
+
+        let notes: Vec<&String> = answers
+            .iter()
+            .filter(|answer| answer.contains("Impact of your edit"))
+            .collect();
+        assert_eq!(notes.len(), 1, "{answers:#?}");
+        assert!(notes[0].contains("[Added]   fn close"), "{}", notes[0]);
+        drop(pending.project);
+    }
+
+    #[tokio::test]
+    async fn hook_impact_answers_a_metadata_only_file_from_its_size_without_reading_it() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("src")).unwrap();
+        std::fs::write(project.path().join("src/db.rs"), "pub fn connect() {}\n").unwrap();
+        std::fs::write(project.path().join("Cargo.lock"), "# lock\n").unwrap();
+        let state = loaded_state(project.path());
+        let shared = state.index.data_plane().clone();
+
+        assert!(matches!(
+            file_impact::observe_disk(&shared, project.path(), "Cargo.lock"),
+            file_impact::DiskObservation::Unread { byte_len: 7 }
+        ));
+        assert!(matches!(
+            file_impact::observe_disk(&shared, project.path(), "src/db.rs"),
+            file_impact::DiskObservation::Content { byte_len: 20, .. }
+        ));
+        let text = impact_handler(
+            State(state.clone()),
+            Query(hook_impact_params("Cargo.lock")),
+        )
+        .await
+        .expect("impact answer");
+        assert!(text.contains("Tier 2 (metadata only)"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn hook_impact_answers_an_unchanged_file_without_a_publication() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("src")).unwrap();
+        std::fs::write(project.path().join("src/db.rs"), "pub fn connect() {}\n").unwrap();
+        let state = loaded_state(project.path());
+        let shared = state.index.data_plane().clone();
+        let published_before = shared.published_generation().publication_generation;
+
+        let text = impact_handler(State(state.clone()), Query(hook_impact_params("src/db.rs")))
+            .await
+            .expect("impact answer");
+
+        assert!(text.contains("Status: indexed and unchanged"), "{text}");
+        assert_eq!(
+            shared.published_generation().publication_generation,
+            published_before,
+            "an unchanged file must not publish"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "latency measurement on a synthetic 2,000-file index; run with --ignored --nocapture"]
+    async fn hook_impact_latency_on_a_large_index() {
+        const FILES: usize = 2_000;
+        const SYMBOLS_PER_FILE: usize = 30;
+        let project = tempfile::tempdir().unwrap();
+        for file in 0..FILES {
+            let dir = project.path().join(format!("src/m{:02}", file % 40));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut body = String::new();
+            for symbol in 0..SYMBOLS_PER_FILE {
+                body.push_str(&format!(
+                    "pub fn f_{file}_{symbol}() -> usize {{ g_{symbol}() + {symbol} }}\n"
+                ));
+            }
+            std::fs::write(dir.join(format!("f{file}.rs")), body).unwrap();
+        }
+        let loaded = std::time::Instant::now();
+        let state = loaded_state(project.path());
+        let shared = state.index.data_plane().clone();
+        println!(
+            "load: {} files, {} symbols in {:?}",
+            shared.read().file_count(),
+            shared.read().symbol_count(),
+            loaded.elapsed()
+        );
+        let relative = "src/m07/f7.rs";
+        let source = project.path().join(relative);
+        let generation = shared.current_project_generation();
+
+        let mut hash_skip = Vec::new();
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            crate::watcher::admit_and_index_single_path_with_receipt(
+                relative, &source, &shared, generation,
+            );
+            hash_skip.push(started.elapsed());
+        }
+        println!("unchanged-file publication: {hash_skip:?}");
+
+        let mut unchanged = Vec::new();
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            let answer =
+                impact_handler(State(state.clone()), Query(hook_impact_params(relative))).await;
+            unchanged.push((started.elapsed(), answer.is_ok()));
+        }
+        println!("hook impact, unchanged file: {unchanged:?}");
+
+        let mut edited = Vec::new();
+        for revision in 0..5 {
+            std::fs::write(
+                &source,
+                format!("pub fn f_7_edit_{revision}() -> usize {{ {revision} }}\n"),
+            )
+            .unwrap();
+            let started = std::time::Instant::now();
+            let answer =
+                impact_handler(State(state.clone()), Query(hook_impact_params(relative))).await;
+            edited.push((started.elapsed(), answer.map(|text| text.len())));
+        }
+        println!("hook impact, edited file (no watcher): {edited:?}");
+
+        let mut watcher_first = Vec::new();
+        for revision in 0..5 {
+            std::fs::write(
+                &source,
+                format!("pub fn f_7_watched_{revision}() -> usize {{ {revision} }}\n"),
+            )
+            .unwrap();
+            crate::watcher::admit_and_index_single_path_with_receipt(
+                relative, &source, &shared, generation,
+            );
+            let started = std::time::Instant::now();
+            let answer =
+                impact_handler(State(state.clone()), Query(hook_impact_params(relative))).await;
+            watcher_first.push((started.elapsed(), answer.map(|text| text.len())));
+        }
+        println!("hook impact, edit already published: {watcher_first:?}");
     }
 
     // -----------------------------------------------------------------------
@@ -3187,6 +3887,7 @@ mod tests {
         let params = ImpactParams {
             path: "src/db.rs".to_string(),
             new_file: None,
+            budget_ms: None,
         };
 
         // The handler will try to read src/db.rs from disk (cwd). Since the file
@@ -3225,6 +3926,7 @@ mod tests {
         let params = ImpactParams {
             path: "src/ghost.rs".to_string(),
             new_file: None,
+            budget_ms: None,
         };
         let result = impact_handler(State(state), Query(params)).await;
         assert!(result.is_ok(), "handler must tolerate the watcher race");
@@ -3377,6 +4079,7 @@ mod tests {
         let params = ImpactParams {
             path: "src/foo.rs".to_string(),
             new_file: None,
+            budget_ms: None,
         };
         let result = impact_handler(State(state), Query(params))
             .await
@@ -3401,6 +4104,122 @@ mod tests {
                 "caller in a file that does NOT reference the parent type must be filtered out; got:\n{result}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_impact_handler_callers_leave_out_import_lines() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(
+            tmp.path().join("src/shapes.rs"),
+            "pub fn area() -> u32 {\n    1\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("src/report.rs"),
+            "use crate::shapes::area;\n\npub fn total() -> u32 {\n    area() + 1\n}\n",
+        )
+        .unwrap();
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        assert!(
+            shared
+                .read()
+                .get_file("src/report.rs")
+                .is_some_and(|file| file.references.iter().any(|reference| {
+                    reference.name == "area" && reference.kind == ReferenceKind::Import
+                })),
+            "the fixture must index the use line as an import of area"
+        );
+        std::fs::write(
+            tmp.path().join("src/shapes.rs"),
+            "pub fn area() -> u32 {\n    2 + 3\n}\n",
+        )
+        .unwrap();
+        let state = SidecarState {
+            index: crate::live_index::index_lifecycle::activation::ProjectRuntimeHandle::bind(
+                shared,
+            ),
+            token_stats: TokenStats::new(),
+            repo_root: Some(tmp.path().to_path_buf()),
+            symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
+        };
+
+        let result = impact_handler(
+            State(state),
+            Query(ImpactParams {
+                path: "src/shapes.rs".to_string(),
+                new_file: None,
+                budget_ms: Some(5_000),
+            }),
+        )
+        .await
+        .expect("handler returns Ok");
+
+        assert!(
+            result.contains("Callers of area():\n    src/report.rs  line 4"),
+            "the call site stays in the list; got:\n{result}"
+        );
+        assert!(
+            !result.contains("src/report.rs  line 1"),
+            "a use line imports the name and calls nothing; got:\n{result}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_impact_handler_keeps_the_re_export_of_a_removed_symbol() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(
+            tmp.path().join("src/shapes.rs"),
+            "pub fn area() -> u32 {\n    1\n}\n\npub fn side() -> u32 {\n    2\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("src/lib.rs"),
+            "pub use crate::shapes::area;\n",
+        )
+        .unwrap();
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        assert!(
+            shared
+                .read()
+                .get_file("src/lib.rs")
+                .is_some_and(|file| file.references.iter().any(|reference| {
+                    reference.name == "area" && reference.kind == ReferenceKind::Import
+                })),
+            "the fixture must index the re-export as an import of area"
+        );
+        std::fs::write(
+            tmp.path().join("src/shapes.rs"),
+            "pub fn side() -> u32 {\n    2\n}\n",
+        )
+        .unwrap();
+        let state = SidecarState {
+            index: crate::live_index::index_lifecycle::activation::ProjectRuntimeHandle::bind(
+                shared,
+            ),
+            token_stats: TokenStats::new(),
+            repo_root: Some(tmp.path().to_path_buf()),
+            symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
+        };
+
+        let result = impact_handler(
+            State(state),
+            Query(ImpactParams {
+                path: "src/shapes.rs".to_string(),
+                new_file: None,
+                budget_ms: Some(5_000),
+            }),
+        )
+        .await
+        .expect("handler returns Ok");
+
+        assert!(
+            result.contains("Callers of area():\n    src/lib.rs  line 1 (import)"),
+            "the re-export of a removed function stops compiling; got:\n{result}"
+        );
     }
 
     /// A single missing-file observation retains the last-valid index record;
@@ -3430,6 +4249,7 @@ mod tests {
         let params = ImpactParams {
             path: "src/db.rs".to_string(),
             new_file: None,
+            budget_ms: None,
         };
 
         // File doesn't exist on disk — impact must fail open without deleting
@@ -3487,7 +4307,7 @@ mod tests {
             .await
             .unwrap();
         assert!(result.contains("src/main.rs"), "should contain the file");
-        assert!(result.contains("line 5"), "should show line number");
+        assert!(result.contains("line 6"), "should show line number");
         assert!(
             result.contains("whole-file read") || result.contains("windowed read"),
             "should have footer: {result}"
@@ -3501,7 +4321,7 @@ mod tests {
             "got: {result}"
         );
         assert!(
-            result.contains("Evidence: symbol token `process` anchored at src/main.rs:5"),
+            result.contains("Evidence: symbol token `process` anchored at src/main.rs:6"),
             "got: {result}"
         );
     }
@@ -3515,6 +4335,7 @@ mod tests {
             "src/a.rs",
             vec![],
             vec![
+                make_reference("target", ReferenceKind::Call, 1),
                 make_reference("target", ReferenceKind::Call, 1),
                 make_reference("target", ReferenceKind::Call, 2),
                 make_reference("target", ReferenceKind::Call, 3),
@@ -3544,7 +4365,7 @@ mod tests {
             .unwrap();
         assert!(
             result.contains(
-                "Evidence: symbol token `target` anchored at src/a.rs:1, src/a.rs:2, src/a.rs:3 (+3 more files)"
+                "Evidence: symbol token `target` anchored at src/a.rs:2, src/a.rs:3, src/a.rs:4 (+3 more files)"
             ),
             "evidence must flag caller files the anchor cap left unnamed; got: {result}"
         );
@@ -3555,6 +4376,103 @@ mod tests {
                 "body must list {file}; got: {result}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_symbol_context_anchors_lead_with_definition_and_skip_repeated_lines() {
+        let project = tempfile::tempdir().unwrap();
+        let mut settings: Vec<String> = (1..=12).map(|n| format!("# note {n}")).collect();
+        settings.push("API_LIMIT = 5".to_string());
+        settings.extend((14..=39).map(|n| format!("# note {n}")));
+        settings.extend(
+            [
+                "class Limiter:",
+                "    def cap(self):",
+                "        return max(API_LIMIT, 1)",
+                "",
+                "def build():",
+                "    return make(Limiter)",
+            ]
+            .map(str::to_string),
+        );
+        std::fs::create_dir_all(project.path().join("web")).unwrap();
+        std::fs::create_dir_all(project.path().join("tests")).unwrap();
+        std::fs::write(
+            project.path().join("web/settings.py"),
+            settings.join("\n") + "\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.path().join("tests/test_settings.py"),
+            "from web.settings import API_LIMIT, Limiter\n\n\ndef test_limit():\n    assert pick(API_LIMIT, API_LIMIT) == same(Limiter, Limiter)\ndef test_again():\n    assert pick(API_LIMIT)\n",
+        )
+        .unwrap();
+        let state = SidecarState {
+            index: crate::live_index::index_lifecycle::activation::ProjectRuntimeHandle::bind(
+                LiveIndex::load(project.path()).unwrap(),
+            ),
+            token_stats: TokenStats::new(),
+            repo_root: None,
+            symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
+        };
+
+        for (name, anchors) in [
+            (
+                "API_LIMIT",
+                "web/settings.py:42, tests/test_settings.py:1, tests/test_settings.py:5",
+            ),
+            (
+                "Limiter",
+                "web/settings.py:40 (definition), web/settings.py:45, tests/test_settings.py:1",
+            ),
+        ] {
+            let params = SymbolContextParams {
+                name: name.to_string(),
+                file: None,
+                path: None,
+                symbol_kind: None,
+                symbol_line: None,
+            };
+            let result = symbol_context_handler(State(state.clone()), Query(params))
+                .await
+                .unwrap();
+            assert!(
+                result.contains(&format!(
+                    "Evidence: symbol token `{name}` anchored at {anchors}\n"
+                )),
+                "anchors must be 1-based, unique per line, and lead with a known definition; got: {result}"
+            );
+        }
+
+        let unreferenced = symbol_context_handler(
+            State(state.clone()),
+            Query(SymbolContextParams {
+                name: "build".to_string(),
+                file: None,
+                path: None,
+                symbol_kind: None,
+                symbol_line: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            unreferenced.contains(
+                "Evidence: symbol token `build` defined at web/settings.py:44 with no indexed reference anchors\n"
+            ),
+            "a defined but unreferenced symbol names its definition and no anchors; got: {unreferenced}"
+        );
+        assert!(
+            unreferenced.contains(
+                "No references found in the index (only dynamic/external usage, if any).\n"
+            ),
+            "a symbol the index shows defined must not be called possibly not a symbol; got: {unreferenced}"
+        );
+        assert!(
+            !unreferenced.contains("not a symbol"),
+            "got: {unreferenced}"
+        );
     }
 
     #[tokio::test]
@@ -3584,14 +4502,16 @@ mod tests {
         let result = symbol_context_handler(State(state), Query(params))
             .await
             .unwrap();
-        // Should show at most 10 matches (either via our cap-at-10 note, or via budget truncation).
-        // Count the number of "line 1" occurrences to verify we don't show more than 10.
-        let match_count = result.matches("line 1").count();
+        let match_count = result.matches("line 2").count();
         assert!(
-            match_count <= 10,
-            "should show at most 10 matches, got {}: {}",
+            (1..=10).contains(&match_count),
+            "should show between 1 and 10 one-based rows, got {}: {}",
             match_count,
             result
+        );
+        assert!(
+            result.contains(".rs:2 (+7 more files)\n"),
+            "the cap keeps exactly 10 reference files; got: {result}"
         );
         // Should indicate there are more matches (via "showing" or "truncated").
         assert!(
@@ -3640,6 +4560,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.rs",
@@ -3740,6 +4661,7 @@ mod tests {
             token_stats: TokenStats::new(),
             repo_root: None,
             symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
         };
 
         let map = repo_map_handler(State(state)).await.unwrap();
@@ -3786,6 +4708,33 @@ mod tests {
     }
 
     #[test]
+    fn session_start_map_leads_with_the_secrets_warning() {
+        let project = tempfile::tempdir().expect("project");
+        std::fs::create_dir_all(project.path().join("src")).expect("src");
+        std::fs::write(project.path().join("src/model.rs"), "pub struct Model;\n").expect("src");
+        let value = "Qm7XkR2vTz9WbN4pLs8HdJ3cYf";
+        std::fs::write(
+            project.path().join(".env"),
+            format!("{}={value}\n", ["DB_PASS", "WORD"].concat()),
+        )
+        .expect("env");
+        let shared = LiveIndex::load(project.path()).expect("index");
+        let map = repo_map_text_for_generation(&shared.published_source_set().current_generation())
+            .expect("map");
+        assert!(
+            map.starts_with("WARNING: hardcoded secret values in 1 file (1 value)"),
+            "{map}"
+        );
+        assert!(!map.contains(value), "{map}");
+
+        std::fs::remove_file(project.path().join(".env")).expect("remove");
+        shared.reload(project.path()).expect("reload");
+        let map = repo_map_text_for_generation(&shared.published_source_set().current_generation())
+            .expect("map");
+        assert!(!map.contains("WARNING: hardcoded"), "{map}");
+    }
+
+    #[test]
     fn repo_map_from_captured_generation_never_mixes_a_later_publication() {
         let project = tempfile::tempdir().expect("project");
         std::fs::create_dir_all(project.path().join("src")).expect("src");
@@ -3820,6 +4769,7 @@ mod tests {
             token_stats: TokenStats::new(),
             repo_root: Some(project.path().to_path_buf()),
             symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
         };
         let captured = shared.published_source_set().current_generation();
 
@@ -3860,6 +4810,7 @@ mod tests {
             token_stats: TokenStats::new(),
             repo_root: Some(project.path().to_path_buf()),
             symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
         };
         let captured = shared.published_source_set().current_generation();
 
@@ -4071,6 +5022,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.rs",
@@ -4360,6 +5312,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.rs",
@@ -4509,6 +5462,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![("src/db.rs", target), ("src/service.rs", dependent)]);
 
@@ -4600,6 +5554,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![("src/db.rs", target), ("src/service.rs", dependent)]);
 
@@ -4663,6 +5618,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![("src/db.rs", target), ("src/service.rs", dependent)]);
 
@@ -4726,6 +5682,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.rs",
@@ -4809,6 +5766,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.rs",
@@ -4893,6 +5851,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.rs",
@@ -4974,6 +5933,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.rs",
@@ -5026,6 +5986,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "src/app.ts".to_string(),
@@ -5057,6 +6018,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.ts",
@@ -5111,6 +6073,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "src/app.ts".to_string(),
@@ -5142,6 +6105,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.ts",
@@ -5193,6 +6157,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.ts",
@@ -5240,6 +6205,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "src/app.ts".to_string(),
@@ -5271,6 +6237,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.ts",
@@ -5339,6 +6306,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "src/app.ts".to_string(),
@@ -5370,6 +6338,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![
             ("src/utils/index.ts", target),
@@ -5429,6 +6398,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.rs",
@@ -5502,6 +6472,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = make_indexed_file(
             "src/other.rs",
@@ -5639,6 +6610,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "pkg/service.py".to_string(),
@@ -5670,6 +6642,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = IndexedFile {
             relative_path: "pkg/other.py".to_string(),
@@ -5684,6 +6657,7 @@ mod tests {
             references: vec![make_reference("connect", ReferenceKind::Call, 1)],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![
             ("pkg/db.py", target),
@@ -5725,6 +6699,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "src/app.ts".to_string(),
@@ -5756,6 +6731,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = IndexedFile {
             relative_path: "src/other.ts".to_string(),
@@ -5770,6 +6746,7 @@ mod tests {
             references: vec![make_reference("connect", ReferenceKind::Call, 1)],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![
             ("src/utils/index.ts", target),
@@ -5815,6 +6792,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "src/app.ts".to_string(),
@@ -5846,6 +6824,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = IndexedFile {
             relative_path: "src/other.ts".to_string(),
@@ -5860,6 +6839,7 @@ mod tests {
             references: vec![make_reference("connect", ReferenceKind::Call, 1)],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![
             ("src/utils/index.ts", target),
@@ -5906,6 +6886,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "pkg/service.py".to_string(),
@@ -5937,6 +6918,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = IndexedFile {
             relative_path: "pkg/other.py".to_string(),
@@ -5951,6 +6933,7 @@ mod tests {
             references: vec![make_reference("connect", ReferenceKind::Call, 1)],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![
             ("pkg/db.py", target),
@@ -5993,6 +6976,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "src/app.ts".to_string(),
@@ -6024,6 +7008,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = IndexedFile {
             relative_path: "src/other.ts".to_string(),
@@ -6038,6 +7023,7 @@ mod tests {
             references: vec![make_reference("connect", ReferenceKind::Call, 1)],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![
             ("src/utils/index.ts", target),
@@ -6083,6 +7069,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "pkg/service.py".to_string(),
@@ -6114,6 +7101,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let unrelated = IndexedFile {
             relative_path: "pkg/other.py".to_string(),
@@ -6128,6 +7116,7 @@ mod tests {
             references: vec![make_reference("connect", ReferenceKind::Call, 1)],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![
             ("pkg/db.py", target),
@@ -6177,6 +7166,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "pkg/service.py".to_string(),
@@ -6208,6 +7198,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![("pkg/db.py", target), ("pkg/service.py", dependent)]);
 
@@ -6245,6 +7236,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let dependent = IndexedFile {
             relative_path: "src/app.ts".to_string(),
@@ -6276,6 +7268,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![
             ("src/utils/index.ts", target),
@@ -6473,6 +7466,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let test_dependent = IndexedFile {
             relative_path: "tests/helper.rs".to_string(),
@@ -6504,6 +7498,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![
             ("src/db.rs", src_target),
@@ -6575,6 +7570,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let test_dependent = IndexedFile {
             relative_path: "tests/helper.py".to_string(),
@@ -6606,6 +7602,7 @@ mod tests {
             ],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let state = make_state(vec![
             ("src/db.rs", src_target),
@@ -6802,6 +7799,7 @@ mod tests {
             token_stats: TokenStats::new(),
             repo_root: Some(dir.path().to_path_buf()),
             symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+            impact_follow_ups: Default::default(),
         };
 
         let leaked = workflow_source_read_handler(

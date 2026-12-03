@@ -121,12 +121,18 @@ fn search_text_compaction_query(query: Option<&str>, terms: Option<&[String]>) -
 fn maybe_compact_text_search_result(
     result: &mut Result<search::TextSearchResult, search::TextSearchError>,
     query: &str,
+    input: &super::search_contract::SearchTextInput,
 ) {
     if query.trim().is_empty() {
         return;
     }
     if let Ok(text) = result {
-        super::compression::compact_text_search_result(text, query);
+        super::compression::compact_text_search_result(
+            text,
+            query,
+            input.max_per_file,
+            input.limit,
+        );
     }
 }
 
@@ -237,82 +243,6 @@ pub(crate) struct TextSearchExecution {
     /// Count mode only: matches `include_tests=true` would add, measured by a
     /// second run. `None` when not measured.
     pub hidden_test_matches: Option<usize>,
-    /// Zero-hit code search only: matches the same query has in documentation files.
-    pub hidden_documentation: Option<HiddenDocumentation>,
-}
-
-/// Matches a zero-hit code search missed because they sit in documentation files, which
-/// `search_text` does not search.
-pub(crate) struct HiddenDocumentation {
-    pub matches: usize,
-    /// The count stopped at the scan cap: there may be more.
-    pub capped: bool,
-    pub files: Vec<String>,
-}
-
-/// Matches counted per documentation rerun; a count that reaches it prints as `N+`.
-const HIDDEN_DOCUMENTATION_SCAN_CAP: usize = 1_000;
-
-impl TextSearchExecution {
-    /// One paragraph naming the documentation matches and the call that shows them.
-    pub(crate) fn hidden_documentation_note(&self) -> Option<String> {
-        let hidden = self.hidden_documentation.as_ref()?;
-        let query = self.effective_query.as_deref()?;
-        let count = if hidden.capped {
-            format!("{}+", hidden.matches)
-        } else {
-            hidden.matches.to_string()
-        };
-        let noun = if hidden.matches == 1 && !hidden.capped {
-            "match"
-        } else {
-            "matches"
-        };
-        // `search_knowledge` matches literal text, so a regex gets the count alone.
-        let next = if self.is_regex {
-            "search_knowledge matches literal text, so a regex cannot be passed to it".to_string()
-        } else {
-            format!("Next: search_knowledge(query={})", json_string(query))
-        };
-        Some(format!(
-            "{count} {noun} in documentation ({}); search_text() searches code only. {next}",
-            hidden.files.join(", "),
-        ))
-    }
-}
-
-fn json_string(text: &str) -> String {
-    serde_json::to_string(text).unwrap_or_else(|_| format!("\"{text}\""))
-}
-
-/// Run `rerun` over documentation (knowledge) files with the search's own filters and
-/// count what it finds. `None` when nothing matches or the run failed.
-fn hidden_documentation_matches(
-    options: &search::TextSearchOptions,
-    rerun: impl FnOnce(
-        &search::TextSearchOptions,
-    ) -> Result<search::TextSearchResult, search::TextSearchError>,
-) -> Option<HiddenDocumentation> {
-    let mut docs = options.clone();
-    docs.search_scope = search::SearchScope::Text;
-    docs.language_filter = Some(LanguageId::Markdown);
-    docs.total_limit = HIDDEN_DOCUMENTATION_SCAN_CAP;
-    docs.max_per_file = HIDDEN_DOCUMENTATION_SCAN_CAP;
-    let found = rerun(&docs).ok()?;
-    let matches: usize = found.files.iter().map(|file| file.matches.len()).sum();
-    if matches == 0 {
-        return None;
-    }
-    Some(HiddenDocumentation {
-        matches,
-        capped: matches >= HIDDEN_DOCUMENTATION_SCAN_CAP,
-        files: found
-            .files
-            .iter()
-            .take(3)
-            .map(|file| file.path.clone())
-            .collect(),
-    })
 }
 
 /// Shared request semantics above the indexed text/AST search engine. Transport
@@ -321,7 +251,7 @@ pub(crate) fn execute_text_search(
     generation: &crate::live_index::PublishedGeneration,
     input: &super::search_contract::SearchTextInput,
 ) -> Result<TextSearchExecution, String> {
-    execute_text_search_inner(generation, input, None)
+    execute_text_search_inner(generation, input, None, true, None)
 }
 
 pub(crate) fn execute_text_search_for_code_mode(
@@ -333,13 +263,28 @@ pub(crate) fn execute_text_search_for_code_mode(
         (!input.include_vendor.unwrap_or(false) && crate::live_index::query::is_vendor_path(path))
             || refuse(path)
     };
-    execute_text_search_inner(generation, input, Some(&refuse))
+    execute_text_search_inner(generation, input, Some(&refuse), false, None)
+}
+
+pub(crate) fn execute_text_search_for_code_mode_with_file(
+    generation: &crate::live_index::PublishedGeneration,
+    input: &super::search_contract::SearchTextInput,
+    refuse: &dyn Fn(&str) -> bool,
+    file: &crate::live_index::IndexedFile,
+) -> Result<TextSearchExecution, String> {
+    let refuse = |path: &str| {
+        (!input.include_vendor.unwrap_or(false) && crate::live_index::query::is_vendor_path(path))
+            || refuse(path)
+    };
+    execute_text_search_inner(generation, input, Some(&refuse), false, Some(file))
 }
 
 fn execute_text_search_inner(
     generation: &crate::live_index::PublishedGeneration,
     input: &super::search_contract::SearchTextInput,
     refuse: Option<&dyn Fn(&str) -> bool>,
+    compact: bool,
+    additional_file: Option<&crate::live_index::IndexedFile>,
 ) -> Result<TextSearchExecution, String> {
     use super::search_contract::search_text_options_from_input;
     let index = &generation.live;
@@ -409,8 +354,8 @@ fn execute_text_search_inner(
                 result
             }),
         );
-        if !count_mode {
-            maybe_compact_text_search_result(&mut result, pattern);
+        if compact && !count_mode {
+            maybe_compact_text_search_result(&mut result, pattern, input);
         }
         if include_body {
             attach_symbol_bodies(index, &mut result);
@@ -440,7 +385,6 @@ fn execute_text_search_inner(
             auto_corrected_regex: false,
             effective_query: Some(pattern.to_owned()),
             hidden_test_matches,
-            hidden_documentation: None,
         });
     }
     let mut is_regex = input.regex.unwrap_or(false);
@@ -453,9 +397,6 @@ fn execute_text_search_inner(
     {
         is_regex = true;
         auto_detected_regex = true;
-        if input.include_tests.is_none() {
-            options.noise_policy.include_tests = true;
-        }
     }
     if options.ranked {
         let temporal = &generation.code_signals.temporal;
@@ -474,14 +415,27 @@ fn execute_text_search_inner(
         }
     }
     let run = |query: Option<&str>, opts: &search::TextSearchOptions| {
-        finish(search::search_text_with_admission(
-            index,
-            query,
-            input.terms.as_deref(),
-            is_regex,
-            opts,
-            refuse,
-        ))
+        let result = if let Some(file) = additional_file {
+            search::search_text_with_admission_and_file(
+                index,
+                query,
+                input.terms.as_deref(),
+                is_regex,
+                opts,
+                refuse,
+                file,
+            )
+        } else {
+            search::search_text_with_admission(
+                index,
+                query,
+                input.terms.as_deref(),
+                is_regex,
+                opts,
+                refuse,
+            )
+        };
+        finish(result)
     };
     let mut result = run(input.query.as_deref(), &options);
     let mut effective_query = input.query.clone();
@@ -500,10 +454,19 @@ fn execute_text_search_inner(
             auto_corrected_regex = true;
         }
     }
-    if !auto_corrected_regex && !count_mode {
+    if compact
+        && !auto_corrected_regex
+        && !count_mode
+        && !result.as_ref().is_ok_and(|text| {
+            text.files
+                .iter()
+                .flat_map(|file| &file.matches)
+                .any(|line| line.matched_mask_key)
+        })
+    {
         let compaction =
             search_text_compaction_query(input.query.as_deref(), input.terms.as_deref());
-        maybe_compact_text_search_result(&mut result, &compaction);
+        maybe_compact_text_search_result(&mut result, &compaction, input);
     }
     if include_body {
         attach_symbol_bodies(index, &mut result);
@@ -515,11 +478,6 @@ fn execute_text_search_inner(
             })
         })
         .flatten();
-    // FR-029: a code search with no match still says what the documentation holds.
-    let hidden_documentation = (!count_mode
-        && matches!(&result, Ok(found) if found.files.is_empty()))
-    .then(|| hidden_documentation_matches(&options, |opts| run(effective_query.as_deref(), opts)))
-    .flatten();
     Ok(TextSearchExecution {
         result,
         options,
@@ -530,7 +488,6 @@ fn execute_text_search_inner(
         auto_corrected_regex,
         effective_query,
         hidden_test_matches,
-        hidden_documentation,
     })
 }
 
@@ -770,7 +727,11 @@ pub(crate) fn append_untracked_file_diagnostic(output: &mut String, paths: &[Str
     }
 }
 
-fn untracked_text_path_allowed(path: &str, options: &search::TextSearchOptions) -> bool {
+fn untracked_text_path_allowed(
+    path: &str,
+    options: &search::TextSearchOptions,
+    globs: &search::CompiledTextGlobFilters,
+) -> bool {
     let classification = FileClassification::for_code_path(path);
     options.path_scope.matches(path)
         && options.search_scope.allows(&classification)
@@ -782,27 +743,7 @@ fn untracked_text_path_allowed(path: &str, options: &search::TextSearchOptions) 
             .language_filter
             .as_ref()
             .is_none_or(|language| language_for_path(path).as_ref() == Some(language))
-        && untracked_text_globs_allow(path, options)
-}
-
-fn untracked_text_globs_allow(path: &str, options: &search::TextSearchOptions) -> bool {
-    let include_matches = match options.glob.as_deref() {
-        Some(pattern) => globset::GlobBuilder::new(pattern)
-            .literal_separator(false)
-            .build()
-            .map(|glob| glob.compile_matcher().is_match(path))
-            .unwrap_or(false),
-        None => true,
-    };
-    let exclude_matches = match options.exclude_glob.as_deref() {
-        Some(pattern) => globset::GlobBuilder::new(pattern)
-            .literal_separator(false)
-            .build()
-            .map(|glob| glob.compile_matcher().is_match(path))
-            .unwrap_or(false),
-        None => false,
-    };
-    include_matches && !exclude_matches
+        && globs.matches(path)
 }
 
 fn whole_word_contains(haystack: &str, needle: &str) -> bool {
@@ -892,9 +833,12 @@ pub(crate) fn matching_untracked_paths_for_search_text(
     options: &search::TextSearchOptions,
     admit: &mut dyn FnMut(&str) -> Result<Option<String>, String>,
 ) -> Vec<String> {
+    let Ok(globs) = search::compile_text_glob_filters(options) else {
+        return Vec::new();
+    };
     untracked_paths_not_in_index(repo, live)
         .into_iter()
-        .filter(|path| untracked_text_path_allowed(path, options))
+        .filter(|path| untracked_text_path_allowed(path, options, &globs))
         .filter(|path| {
             admit(path).ok().flatten().is_some_and(|content| {
                 untracked_text_matches(&content, query, terms, is_regex, options)
@@ -1028,12 +972,12 @@ pub(crate) fn render_search_text_output(
                 result.unparsed_files,
             ),
             &search_scope_summary(
+                options.search_scope,
                 &options.path_scope,
                 options.language_filter.as_ref(),
                 &options.noise_policy,
                 options.include_personal_tooling,
-                options.glob.as_deref(),
-                options.exclude_glob.as_deref(),
+                (options.glob.as_deref(), options.exclude_glob.as_deref()),
                 options.ranked,
             ),
             &search_text_evidence(result),
@@ -1118,12 +1062,12 @@ pub(crate) fn render_symbol_search(
             ),
             &search_completeness_label(result.overflow_count, execution.suppressed_by_noise, 0),
             &search_scope_summary(
+                options.search_scope,
                 &options.path_scope,
                 options.language_filter.as_ref(),
                 &options.noise_policy,
                 options.include_personal_tooling,
-                None,
-                None,
+                (None, None),
                 false,
             ),
             &search_symbols_evidence(result),
@@ -1231,5 +1175,51 @@ mod tests {
             );
             assert!(callers.iter().all(|caller| caller.line == 2));
         }
+    }
+
+    #[test]
+    fn untracked_sweep_uses_the_same_glob_rule() {
+        let options = search::TextSearchOptions {
+            glob: Some("src/*.rs".to_string()),
+            ..search::TextSearchOptions::for_current_code_search()
+        };
+        let globs = search::compile_text_glob_filters(&options).unwrap();
+        assert!(globs.matches("src/a.rs"));
+        assert!(!globs.matches("src/x/y.rs"));
+        let any_depth = search::TextSearchOptions {
+            glob: Some("*.rs".to_string()),
+            exclude_glob: Some("/lib.rs".to_string()),
+            ..search::TextSearchOptions::for_current_code_search()
+        };
+        let globs = search::compile_text_glob_filters(&any_depth).unwrap();
+        assert!(globs.matches("src/x/y.rs"));
+        assert!(globs.matches("src/lib.rs"));
+        assert!(!globs.matches("lib.rs"));
+    }
+
+    #[test]
+    fn untracked_sweep_admits_paths_by_the_glob_rule() {
+        let options = search::TextSearchOptions {
+            glob: Some("src/*.rs".to_string()),
+            ..search::TextSearchOptions::for_current_code_search()
+        };
+        let globs = search::compile_text_glob_filters(&options).unwrap();
+        assert!(untracked_text_path_allowed("src/a.rs", &options, &globs));
+        assert!(!untracked_text_path_allowed("src/x/y.rs", &options, &globs));
+        let directory = search::TextSearchOptions {
+            exclude_glob: Some("src/old".to_string()),
+            ..search::TextSearchOptions::for_current_code_search()
+        };
+        let globs = search::compile_text_glob_filters(&directory).unwrap();
+        assert!(!untracked_text_path_allowed(
+            "src/old/a.rs",
+            &directory,
+            &globs
+        ));
+        assert!(untracked_text_path_allowed(
+            "src/new/a.rs",
+            &directory,
+            &globs
+        ));
     }
 }

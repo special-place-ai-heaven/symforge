@@ -403,7 +403,7 @@ fn room_session_retrieval_is_isolated_and_reset_expires_handles() {
 }
 
 #[test]
-fn withheld_file_refusal_carries_only_redacted_shared_metadata() {
+fn file_with_a_secret_value_is_served_masked() {
     let root = tempfile::tempdir().unwrap();
     git2::Repository::init(root.path()).unwrap();
     let synthetic = ["S3", "cret", "Value", "9xAb"].concat();
@@ -418,7 +418,7 @@ fn withheld_file_refusal_carries_only_redacted_shared_metadata() {
         HostRights::read_only(),
         HostLimits::default(),
     );
-    let refusal = room
+    let served = room
         .dispatch(
             &HostRequest::Query {
                 request: QueryRequest::FileContent(FileContentRequest {
@@ -429,15 +429,10 @@ fn withheld_file_refusal_carries_only_redacted_shared_metadata() {
             },
             &room.control().unwrap(),
         )
-        .expect_err("sensitive source must be withheld");
-    let metadata = refusal.withheld.as_ref().expect("shared redacted findings");
-    assert_eq!(metadata.path, "config.json");
-    assert!(!metadata.findings.is_empty());
-    assert!(
-        !serde_json::to_string(&refusal)
-            .unwrap()
-            .contains(&synthetic)
-    );
+        .expect("a file with a secret value is served masked");
+    let served = serde_json::to_string(&served).unwrap();
+    assert!(!served.contains(&synthetic), "{served}");
+    assert!(served.contains("password"), "{served}");
 }
 
 #[test]

@@ -65,6 +65,7 @@ fn edit_refusal(tool: &str, error: &EditError) -> SymforgeEditAnswer {
         EditError::Edit(_) => OutcomeClass::InvalidRequest,
     };
     let kind = match error {
+        EditError::Edit(EditErrorKind::MaskedValueRefused { message }) => message.clone(),
         EditError::Edit(kind) => format!("{kind:?}"),
         EditError::Source(refusal) => format!("{:?}", refusal.kind()),
     };
@@ -117,10 +118,15 @@ fn arg(args: &serde_json::Value, key: &str) -> String {
 /// its original anchor in any phase: a just-applied edit is still being
 /// republished by the worker when its post-image is read back.
 fn current_bytes(handle: &EmbeddedSourceHandle, path: &str) -> Option<Vec<u8>> {
-    handle
+    let bytes = handle
         .source_authority()?
         .read_regular_beneath_anchor(Path::new(path), crate::knowledge::SECRET_SCAN_MAX_BYTES)
-        .ok()?
+        .ok()??;
+    Some(crate::knowledge::masking::mask_text(
+        handle.source_root().as_deref(),
+        path,
+        bytes,
+    ))
 }
 
 impl EmbeddedSourceHandle {

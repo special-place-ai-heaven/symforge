@@ -945,7 +945,8 @@ impl HostRefusal {
                 let message = match &kind {
                     Kind::ProjectConfigTrustEnforced { message }
                     | Kind::StructuralRewriteRefused { message }
-                    | Kind::ProjectWideMutationRefused { message } => Some(message.clone()),
+                    | Kind::ProjectWideMutationRefused { message }
+                    | Kind::MaskedValueRefused { message } => Some(message.clone()),
                     _ => None,
                 };
                 let (host_kind, name) = match kind {
@@ -962,6 +963,9 @@ impl HostRefusal {
                         (HostRefusalKind::SourceUnavailable, "StaleGeneration")
                     }
                     Kind::StaleContent => (HostRefusalKind::SourceUnavailable, "StaleContent"),
+                    Kind::MaskedValueRefused { .. } => {
+                        (HostRefusalKind::InvalidRequest, "MaskedValueRefused")
+                    }
                     _ => (HostRefusalKind::InvalidRequest, "EditRefused"),
                 };
                 let mut refusal = Self::new(host_kind);

@@ -78,6 +78,7 @@ fn make_rust_file(path: &str, fn_name: &str) -> IndexedFile {
         references: vec![],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     }
 }
 
@@ -483,6 +484,7 @@ async fn hook_round_trip() -> Duration {
     run_hook_with_input_at(
         HookInput::default(),
         Some(&HookSubcommand::SessionStart),
+        false,
         Some(control_state),
     )
     .expect("run_hook_with_input_at must succeed");
@@ -823,6 +825,7 @@ async fn test_prompt_context_endpoint_extensionless_path_line_hint_disambiguates
         references: vec![],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let test_target = IndexedFile {
         relative_path: "tests/db.py".to_string(),
@@ -846,6 +849,7 @@ async fn test_prompt_context_endpoint_extensionless_path_line_hint_disambiguates
         references: vec![],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let src_dependent = IndexedFile {
         relative_path: "src/service.rs".to_string(),
@@ -886,6 +890,7 @@ async fn test_prompt_context_endpoint_extensionless_path_line_hint_disambiguates
         ],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let unrelated = IndexedFile {
         relative_path: "src/other.rs".to_string(),
@@ -916,6 +921,7 @@ async fn test_prompt_context_endpoint_extensionless_path_line_hint_disambiguates
         }],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let index = build_shared_index(vec![src_target, test_target, src_dependent, unrelated]);
     let handle = spawn_sidecar(
@@ -995,6 +1001,7 @@ async fn test_prompt_context_endpoint_module_alias_line_hint_disambiguates_exact
         references: vec![],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let test_target = IndexedFile {
         relative_path: "tests/db.py".to_string(),
@@ -1018,6 +1025,7 @@ async fn test_prompt_context_endpoint_module_alias_line_hint_disambiguates_exact
         references: vec![],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let src_dependent = IndexedFile {
         relative_path: "src/service.rs".to_string(),
@@ -1058,6 +1066,7 @@ async fn test_prompt_context_endpoint_module_alias_line_hint_disambiguates_exact
         ],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let unrelated = IndexedFile {
         relative_path: "src/other.rs".to_string(),
@@ -1088,6 +1097,7 @@ async fn test_prompt_context_endpoint_module_alias_line_hint_disambiguates_exact
         }],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let index = build_shared_index(vec![src_target, test_target, src_dependent, unrelated]);
     let handle = spawn_sidecar(
@@ -1155,6 +1165,7 @@ async fn test_prompt_context_endpoint_module_alias_without_line_prefers_exact_fi
         references: vec![],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let test_target = IndexedFile {
         relative_path: "tests/db.py".to_string(),
@@ -1178,6 +1189,7 @@ async fn test_prompt_context_endpoint_module_alias_without_line_prefers_exact_fi
         references: vec![],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let src_dependent = IndexedFile {
         relative_path: "src/service.rs".to_string(),
@@ -1218,6 +1230,7 @@ async fn test_prompt_context_endpoint_module_alias_without_line_prefers_exact_fi
         ],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let unrelated = IndexedFile {
         relative_path: "src/other.rs".to_string(),
@@ -1248,6 +1261,7 @@ async fn test_prompt_context_endpoint_module_alias_without_line_prefers_exact_fi
         }],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let index = build_shared_index(vec![src_target, test_target, src_dependent, unrelated]);
     let handle = spawn_sidecar(
@@ -1315,6 +1329,7 @@ async fn test_prompt_context_endpoint_slash_module_alias_without_line_prefers_ex
         references: vec![],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let dependent = IndexedFile {
         relative_path: "src/app.ts".to_string(),
@@ -1355,6 +1370,7 @@ async fn test_prompt_context_endpoint_slash_module_alias_without_line_prefers_ex
         ],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let unrelated = IndexedFile {
         relative_path: "src/other.ts".to_string(),
@@ -1385,6 +1401,7 @@ async fn test_prompt_context_endpoint_slash_module_alias_without_line_prefers_ex
         }],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let index = build_shared_index(vec![target, dependent, unrelated]);
     let handle = spawn_sidecar(
@@ -1464,6 +1481,7 @@ async fn test_prompt_context_endpoint_slash_module_alias_line_hint_disambiguates
         references: vec![],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let dependent = IndexedFile {
         relative_path: "src/app.ts".to_string(),
@@ -1504,6 +1522,7 @@ async fn test_prompt_context_endpoint_slash_module_alias_line_hint_disambiguates
         ],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let unrelated = IndexedFile {
         relative_path: "src/other.ts".to_string(),
@@ -1534,6 +1553,7 @@ async fn test_prompt_context_endpoint_slash_module_alias_line_hint_disambiguates
         }],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let index = build_shared_index(vec![target, dependent, unrelated]);
     let handle = spawn_sidecar(
@@ -1619,6 +1639,7 @@ async fn test_prompt_context_endpoint_qualified_symbol_alias_prefers_exact_selec
         ],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let unrelated = IndexedFile {
         relative_path: "src/other.rs".to_string(),
@@ -1649,6 +1670,7 @@ async fn test_prompt_context_endpoint_qualified_symbol_alias_prefers_exact_selec
         }],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let index = build_shared_index(vec![target, dependent, unrelated]);
     let handle = spawn_sidecar(
@@ -1712,6 +1734,7 @@ async fn test_prompt_context_endpoint_dotted_qualified_symbol_alias_prefers_exac
         references: vec![],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let dependent = IndexedFile {
         relative_path: "pkg/service.py".to_string(),
@@ -1752,6 +1775,7 @@ async fn test_prompt_context_endpoint_dotted_qualified_symbol_alias_prefers_exac
         ],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let unrelated = IndexedFile {
         relative_path: "pkg/other.py".to_string(),
@@ -1782,6 +1806,7 @@ async fn test_prompt_context_endpoint_dotted_qualified_symbol_alias_prefers_exac
         }],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let index = build_shared_index(vec![target, dependent, unrelated]);
     let handle = spawn_sidecar(
@@ -1845,6 +1870,7 @@ async fn test_prompt_context_endpoint_slash_qualified_symbol_alias_prefers_exact
         references: vec![],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let dependent = IndexedFile {
         relative_path: "src/app.ts".to_string(),
@@ -1885,6 +1911,7 @@ async fn test_prompt_context_endpoint_slash_qualified_symbol_alias_prefers_exact
         ],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let unrelated = IndexedFile {
         relative_path: "src/other.ts".to_string(),
@@ -1915,6 +1942,7 @@ async fn test_prompt_context_endpoint_slash_qualified_symbol_alias_prefers_exact
         }],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let index = build_shared_index(vec![target, dependent, unrelated]);
     let handle = spawn_sidecar(
@@ -1991,6 +2019,7 @@ async fn test_prompt_context_endpoint_slash_qualified_symbol_alias_line_hint_dis
         references: vec![],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let dependent = IndexedFile {
         relative_path: "src/app.ts".to_string(),
@@ -2031,6 +2060,7 @@ async fn test_prompt_context_endpoint_slash_qualified_symbol_alias_line_hint_dis
         ],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let unrelated = IndexedFile {
         relative_path: "src/other.ts".to_string(),
@@ -2061,6 +2091,7 @@ async fn test_prompt_context_endpoint_slash_qualified_symbol_alias_line_hint_dis
         }],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let index = build_shared_index(vec![target, dependent, unrelated]);
     let handle = spawn_sidecar(
@@ -2141,6 +2172,7 @@ async fn test_prompt_context_endpoint_dotted_qualified_symbol_alias_line_hint_di
         references: vec![],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let dependent = IndexedFile {
         relative_path: "pkg/service.py".to_string(),
@@ -2181,6 +2213,7 @@ async fn test_prompt_context_endpoint_dotted_qualified_symbol_alias_line_hint_di
         ],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let unrelated = IndexedFile {
         relative_path: "pkg/other.py".to_string(),
@@ -2211,6 +2244,7 @@ async fn test_prompt_context_endpoint_dotted_qualified_symbol_alias_line_hint_di
         }],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let index = build_shared_index(vec![target, dependent, unrelated]);
     let handle = spawn_sidecar(
@@ -2296,6 +2330,7 @@ async fn test_prompt_context_endpoint_combined_hint_uses_exact_selector() {
         ],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let unrelated = IndexedFile {
         relative_path: "src/other.rs".to_string(),
@@ -2326,6 +2361,7 @@ async fn test_prompt_context_endpoint_combined_hint_uses_exact_selector() {
         }],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let index = build_shared_index(vec![target, dependent, unrelated]);
     let handle = spawn_sidecar(
@@ -2401,6 +2437,7 @@ async fn test_prompt_context_endpoint_line_hint_disambiguates_exact_selector() {
         references: vec![],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let dependent = IndexedFile {
         relative_path: "src/service.rs".to_string(),
@@ -2441,6 +2478,7 @@ async fn test_prompt_context_endpoint_line_hint_disambiguates_exact_selector() {
         ],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let index = build_shared_index(vec![target, dependent]);
     let handle = spawn_sidecar(
@@ -2516,6 +2554,7 @@ async fn test_prompt_context_endpoint_path_line_hint_disambiguates_exact_selecto
         references: vec![],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let dependent = IndexedFile {
         relative_path: "src/service.rs".to_string(),
@@ -2556,6 +2595,7 @@ async fn test_prompt_context_endpoint_path_line_hint_disambiguates_exact_selecto
         ],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let index = build_shared_index(vec![target, dependent]);
     let handle = spawn_sidecar(
@@ -2631,6 +2671,7 @@ async fn test_prompt_context_endpoint_basename_line_hint_disambiguates_exact_sel
         references: vec![],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let dependent = IndexedFile {
         relative_path: "src/service.rs".to_string(),
@@ -2671,6 +2712,7 @@ async fn test_prompt_context_endpoint_basename_line_hint_disambiguates_exact_sel
         ],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let index = build_shared_index(vec![target, dependent]);
     let handle = spawn_sidecar(
@@ -2746,6 +2788,7 @@ async fn test_prompt_context_endpoint_extensionless_alias_line_hint_disambiguate
         references: vec![],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let dependent = IndexedFile {
         relative_path: "src/service.rs".to_string(),
@@ -2786,6 +2829,7 @@ async fn test_prompt_context_endpoint_extensionless_alias_line_hint_disambiguate
         ],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let unrelated = IndexedFile {
         relative_path: "src/other.rs".to_string(),
@@ -2816,6 +2860,7 @@ async fn test_prompt_context_endpoint_extensionless_alias_line_hint_disambiguate
         }],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     };
     let index = build_shared_index(vec![target, dependent, unrelated]);
     let handle = spawn_sidecar(

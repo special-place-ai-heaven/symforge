@@ -72,12 +72,12 @@ missing-crate error as a code defect until the build directory is known clean.
 
 ## CI Gates
 
-- PR CI runs version sync, `cargo fmt --check`,
-  `cargo clippy --all-targets -- -D warnings`, the full Rust test suite,
-  `cargo build --release`, and npm tests.
-- The `rust` job is compile-dominated (~25 min wall as_of 2026-08-05; the suite
-  itself is ~3.5 min). **Do not re-add the four-key `Swatinem/rust-cache`
-  configuration** — it was tried and MEASURED SLOWER, then reverted. Warm
+- PR CI (as_of 2026-12-03) runs version sync and npm tests. Code changes also run
+  `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, the Rust
+  suite through nextest, and `cargo build --release`.
+- The former `rust` job was compile-dominated in measurements on 2026-08-05
+  (~25 min wall, including ~3.5 min for tests). **Do not re-add the four-key
+  `Swatinem/rust-cache` configuration** — it was tried and MEASURED SLOWER, then reverted. Warm
   restore: `rust` 24m57s -> 25m36s, `darwin-serve-port` 2m59s -> 4m13s,
   `embed-build` 2m43s -> 2m52s, `embed-musl` flat. Four jobs, all
   neutral-to-worse.
@@ -94,13 +94,13 @@ missing-crate error as a code defect until the build directory is known clean.
   grammars, vendored libgit2 via cmake, bundled sqlite).
   **Untested and possibly viable:** a single shared-key across the ubuntu jobs,
   or `cache-targets: false` (registry only). Neither was measured.
-- CI runs `clippy --all-targets` WITHOUT a preceding `cargo check`: clippy is a
+- CI (as_of 2026-12-03) runs `clippy --all-targets` WITHOUT a preceding `cargo check`: clippy is a
   strict superset (same rustc checks, more lints, more targets) and cannot reuse
   a `cargo check` pass, so running both compiled the graph twice for one answer.
 - `cargo build --release` is NOT droppable from PR CI: the tool-correctness
   harness runs `verify-tools.cjs --bin target/release/symforge`.
-- **`ci.yml` push trigger is `branches: [main]` plus `pull_request` (as_of
-  2026-11-05).** Every merge to `main` gets a push CI run, so the
+- **`ci.yml` push trigger is `branches: [main]` alongside `pull_request` (as_of
+  2026-12-03).** Every merge to `main` gets a push CI run, so the
   `Validate pushed commit subjects` step (`conventional_commits.py
   check-push-range`) is armed. Feature branches get CI only through their PR
   (or `workflow_dispatch`); a branch pushed without a PR gets no CI run.
@@ -109,10 +109,16 @@ missing-crate error as a code defect until the build directory is known clean.
   push CI unreachable (0 push runs). `aaab84e1` armed it with `branches: ["**"]`,
   which ran the full CI twice per PR push — `push` (group `refs/heads/<branch>`)
   and `pull_request` (`refs/pull/<N>/merge`) never cancel each other. Narrowed to
-  `[main]` on 2026-11-05 to drop that duplicate. A PR should therefore show ONE
-  `rust` / `windows-native` set; two means the trigger regressed.
-- Scheduled and manual CI additionally run ignored performance smoke coverage:
-  `test_load_perf_1000_files` and `calibrate_current_repo_smoke`.
+  `[main]` on 2026-11-05 to drop that duplicate. A PR update should produce one
+  CI run.
+- The `Cancel run after failure` step requests cancellation of the whole run
+  after a job step fails (as_of 2026-12-03). Add `ci-full` to the PR before
+  triggering the run to skip cancellation and let eligible jobs finish. The
+  condition reads the labels captured in the pull-request event.
+- `serial-suite` and `performance-smoke` run on the schedule or on manual
+  dispatch with `full_suite: true` (as_of 2026-12-03).
+- Windows jobs always use GitHub-hosted runners (`windows-latest` in
+  `execution/ci_plan.py`, as_of 2026-12-03).
 - Full real-repo coupling calibration is operator-triggered with
   `SYMFORGE_CALIBRATION_REPOS`; standard CI must not depend on local paths.
 
@@ -215,9 +221,9 @@ Helper: `execution/prove_release_owed.py`.
 
 ## Architecture
 
-Rust MCP server providing symbol-aware code and repository-knowledge navigation, review, curation, and editing tools. The **default** MCP `tools/list` surface **advertises 40 tools** while **41 are registered** (as_of 2026-10-10; was 39/40 until `secret_remediate` landed in #745 on 2026-10-01). Registration count: `#[tool(` attribute sites — 33 in `tools.rs` + 7 in `edit_tools.rs` + 1 in `secret_remediate.rs` — equal to the 41 names in `SYMFORGE_TOOL_NAMES` (including `health_compact`, `search_knowledge`, `review_knowledge`, `curate_knowledge`, and `secret_remediate`), pinned by `test_client_allow_lists_match_registered_tool_surface`. The advertised count is one lower because `list_tools_for_profile` filters the compact-only `symforge` facade out of the full profile (`src/protocol/surface_probe.rs:173`) — `symforge_retrieve` is its full-surface equivalent. Do not "fix" a client reporting 40; that is correct. the compact-3 surface (`symforge`, `symforge_edit`, `status`) is a documented opt-in escape hatch via `SYMFORGE_SURFACE=compact`, with backward-compat aliases for removed tools in `src/daemon.rs`. Resources and prompts are first-class protocol surfaces, not side notes.
+Rust MCP server for symbol-aware code navigation, repository knowledge, and editing. IX-16 retired the granular `tools/list` (as_of 2026-12-03). The default `code` profile and `SYMFORGE_SURFACE=full` advertise four tools (`code_search`, `code_execute`, `symforge_edit`, and `status`), pinned by `code_surface_advertises_four_tools_under_4800_bytes_and_gates_legacy_tools` in [`tests/codemode_mcp_surface.rs`](tests/codemode_mcp_surface.rs) and `surface_full_advertises_code_mode` in [`tests/surface_default.rs`](tests/surface_default.rs). The `full` compatibility profile still accepts granular calls by name. The profile tests in [`src/protocol/surface_probe.rs`](src/protocol/surface_probe.rs) pin `core` at 13 tools, `compact` at three, and `meta` at one. `SYMFORGE_TOOLS` advertises only the selected tools and authorizes nested writes only when both `code_execute` and the operation are allowed. The internal router and client permission registry retain 44 names, pinned by `all_expected_tools_are_registered` and `no_unexpected_tools_registered` in [`tests/conformance.rs`](tests/conformance.rs) and `test_client_allow_lists_match_registered_tool_surface` in [`src/cli/init.rs`](src/cli/init.rs). Resources, prompts, and skills are first-class protocol surfaces.
 
-Protocol (as_of 2026-08-04, spec 025; rmcp patch level re-verified 2026-09-30 against `Cargo.lock`): rmcp 3.5.0 serving MCP 2026-07-28 alongside every legacy revision; the advertised set is a frozen allow-list in `supported_protocol_versions()` (`src/protocol/mod.rs`) — extend deliberately, never let a dependency bump widen it. rmcp is vendored with a lifecycle patch (`vendor/rmcp/SYMFORGE-PATCH.md`: discover-then-initialize sessions no longer demand per-request `_meta`), and because `[patch]` is ignored by crates.io installs, `cargo install symforge` keeps that bug until upstream ships the fix. Static list surfaces carry SEP-2549 cache hints (1h, `Public`); `resources/read` is pinned `ttl_ms=0`/`Private` (INV-4). **Mixed-surface deployment warning (FR-311c)**: `CacheScope::Public` on `tools/list` assumes ONE surface configuration per HTTP origin — operators fronting a full-surface and a compact-surface symforge under one origin must not share a public cache, or full-surface tool schemas leak to compact-deployment clients (the dispatch gate blocks the calls, not the schema disclosure). Legacy roots binding (`bind_workspace_from_client_roots`) is on a deletion clock: when rmcp removes the deprecated Roots API (`Peer::list_roots`), that function is deleted and clients are directed to `index_folder`.
+Protocol (as_of 2026-12-03, spec 025) uses vendored rmcp 3.10.0, as pinned in `Cargo.lock`, to serve MCP 2026-07-28 alongside every legacy revision; the advertised set is a frozen allow-list in `supported_protocol_versions()` (`src/protocol/mod.rs`) — extend deliberately, never let a dependency bump widen it. rmcp is vendored with a lifecycle patch (`vendor/rmcp/SYMFORGE-PATCH.md`: discover-then-initialize sessions no longer demand per-request `_meta`), and because `[patch]` is ignored by crates.io installs, `cargo install symforge` keeps that bug until upstream ships the fix. Static list surfaces carry SEP-2549 cache hints (1h, `Public`); `resources/read` is pinned `ttl_ms=0`/`Private` (INV-4). **Mixed-surface deployment warning (FR-311c)**: `CacheScope::Public` on `tools/list` assumes ONE surface configuration per HTTP origin — operators serving different profiles or allow-lists under one HTTP origin must use separate public caches so clients receive the tools for their connection. Legacy roots binding (`bind_workspace_from_client_roots`) is on a deletion clock: when rmcp removes the deprecated Roots API (`Peer::list_roots`), that function is deleted and clients are directed to `index_folder`.
 
 Key source files:
 - `src/protocol/tools.rs` — Tool handlers, input structs, tests
@@ -301,14 +307,13 @@ recoverable; a confidently wrong answer is not.
 
 ## Tool Consolidation Pattern
 
-When merging tools A into B:
-1. Add new params to B's input struct (with `#[serde(default)]`)
-2. Add mode branch in B's handler
-3. Remove `#[tool]` attribute from A (keep the method for internal use)
-4. Add backward-compat alias in `src/daemon.rs` `execute_tool_call`
-5. Remove A from `SYMFORGE_TOOL_NAMES` in `src/cli/init.rs`
-6. Update cross-reference descriptions in other tools
-7. Update tests: add new field initializers, add mode-specific tests
+When moving a granular tool into Code Mode:
+
+1. Register the Python function signature and result shape with `code_search`.
+2. Reuse the handler and preserve project routing, admission, and mutation safeguards.
+3. Keep the compatibility handler and its registration while legacy direct calls need it. When retiring a registration, update `SYMFORGE_TOOL_NAMES` and any supported daemon aliases.
+4. Update routing guidance and add a test that calls the function through `code_execute`.
+5. Check the advertised tool names and schema budget with the surface tests.
 
 <!-- SPECKIT START -->
 For additional context about technologies to be used, project structure,

@@ -1,12 +1,12 @@
 use std::collections::HashSet;
 
-use crate::domain::{ReferenceKind, ReferenceRecord, SymbolKind};
+use crate::domain::{ReferenceKind, ReferenceRecord, SymbolKind, SymbolRecord};
 
 use super::disambiguation::{
     SymbolSelectorMatch, is_receiver_method_call, resolve_symbol_selector,
 };
 use super::query::is_filtered_name;
-use super::store::LiveIndex;
+use super::store::{IndexedFile, LiveIndex};
 /// One compact reference entry rendered inside a context-bundle section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextBundleReferenceView {
@@ -130,8 +130,6 @@ impl LiveIndex {
         symbol_line: Option<u32>,
         section_cap: usize,
     ) -> ContextBundleView {
-        use crate::domain::ReferenceKind;
-
         let Some(file) = self.get_file(path) else {
             return ContextBundleView::FileNotFound {
                 path: path.to_string(),
@@ -160,7 +158,18 @@ impl LiveIndex {
                 };
             }
         };
+        self.capture_context_bundle_for_symbol(path, file, name, sym_idx, sym_rec, section_cap)
+    }
 
+    pub(crate) fn capture_context_bundle_for_symbol(
+        &self,
+        path: &str,
+        file: &IndexedFile,
+        name: &str,
+        sym_idx: usize,
+        sym_rec: &SymbolRecord,
+        section_cap: usize,
+    ) -> ContextBundleView {
         let (start, end) = sym_rec.context_span(file.language);
         let clamped_end = end.min(file.content.len());
         let clamped_start = start.min(clamped_end);

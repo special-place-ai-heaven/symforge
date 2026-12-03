@@ -8,9 +8,12 @@
 //!    authenticated local SymForge daemon without spawning a background daemon.
 //! 3. Closures / mock backends for isolated sandbox containment tests.
 
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
+use crate::live_index::disambiguation::find_candidates_cascade;
 use crate::live_index::query::{SymbolSelectorMatch, resolve_symbol_selector};
 use crate::live_index::store::{IndexState, LiveIndex, PublishedGeneration, PublishedSourceSet};
 use crate::live_index::{
@@ -30,15 +33,22 @@ pub struct CodeBackendError {
     pub message: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub withheld: Vec<WithheldMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 impl CodeBackendError {
     #[must_use]
     pub fn invalid_args(message: impl Into<String>) -> Self {
+        let message: String = message.into();
         Self {
             kind: "invalid_request".to_owned(),
-            message: message.into(),
+            message: match message.strip_prefix("invalid_request: ") {
+                Some(rest) => rest.to_owned(),
+                None => message,
+            },
             withheld: Vec::new(),
+            notes: Vec::new(),
         }
     }
 
@@ -48,6 +58,7 @@ impl CodeBackendError {
             kind: kind.into(),
             message: message.into(),
             withheld: Vec::new(),
+            notes: Vec::new(),
         }
     }
 }
@@ -69,12 +80,16 @@ pub struct DaemonCodeQueryRequest {
     pub kwargs: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub already_listed: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 /// Observed omissions from one row-producing call, separate from its script value.
 /// `omitted_rows` counts observed eligible rows clipped by limits, not withheld
 /// files. It is only a lower bound when `omitted_rows_inexact` is true.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeReadCompleteness {
     pub omitted_rows: usize,
     pub withheld_files: usize,
@@ -88,7 +103,11 @@ pub struct CodeReadCompleteness {
     /// Returned rows whose source was cut by a token budget.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub truncated_rows: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withheld_listed: Vec<WithheldFileEntry>,
 }
+
+pub use crate::live_index::search::{WithheldFileEntry, WithheldReason};
 
 fn is_false(flag: &bool) -> bool {
     !*flag
@@ -100,10 +119,9 @@ fn is_zero(count: &usize) -> bool {
 
 impl CodeReadCompleteness {
     pub fn is_empty(&self) -> bool {
-        Self {
-            incompatible_grammar_files: 0,
-            ..*self
-        } == Self::default()
+        let mut probe = self.clone();
+        probe.incompatible_grammar_files = 0;
+        probe == Self::default()
     }
 }
 
@@ -112,6 +130,7 @@ pub struct CodeReadResult {
     pub value: Value,
     pub completeness: CodeReadCompleteness,
     pub withheld: Vec<WithheldMeta>,
+    pub notes: Vec<String>,
 }
 
 /// Wire reply returned by `POST /v1/sessions/{session_id}/code-query`.
@@ -124,6 +143,8 @@ pub enum DaemonCodeQueryResponse {
         completeness: CodeReadCompleteness,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         withheld: Vec<WithheldMeta>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        notes: Vec<String>,
     },
     Error {
         error: CodeBackendError,
@@ -142,13 +163,27 @@ pub trait CodeReadBackend: Send + Sync {
         &self,
         op: CodeReadOp,
         kwargs: Map<String, Value>,
+        _already_listed: &BTreeSet<String>,
     ) -> Result<CodeReadResult, CodeBackendError> {
         self.execute_op(op, kwargs).map(|value| CodeReadResult {
             value,
             completeness: CodeReadCompleteness::default(),
             withheld: Vec::new(),
+            notes: Vec::new(),
         })
     }
+
+    fn execute_op_with_deadline(
+        &self,
+        op: CodeReadOp,
+        kwargs: Map<String, Value>,
+        already_listed: &BTreeSet<String>,
+        _deadline: Instant,
+    ) -> Result<CodeReadResult, CodeBackendError> {
+        self.execute_op_with_completeness(op, kwargs, already_listed)
+    }
+
+    fn invalidate_cached_generation(&self) {}
 }
 
 impl<F> CodeReadBackend for F
@@ -170,6 +205,7 @@ pub struct LocalCodeBackend {
     repo_root: Option<PathBuf>,
     project_name: String,
     project_state_dir: Option<crate::domain::ProjectStateDir>,
+    expected_project_generation: Option<u64>,
     pinned_snapshot: Mutex<Option<(Arc<PublishedGeneration>, Arc<PublishedSourceSet>)>>,
 }
 
@@ -186,23 +222,46 @@ impl LocalCodeBackend {
             repo_root,
             project_name: project_name.into(),
             project_state_dir,
+            expected_project_generation: None,
             pinned_snapshot: Mutex::new(None),
         }
     }
 
-    fn snapshot_pair(&self) -> (Arc<PublishedGeneration>, Arc<PublishedSourceSet>) {
+    pub(crate) fn for_project_generation(mut self, generation: u64) -> Self {
+        self.expected_project_generation = Some(generation);
+        self
+    }
+
+    fn snapshot_pair(
+        &self,
+    ) -> Result<(Arc<PublishedGeneration>, Arc<PublishedSourceSet>), CodeBackendError> {
         let mut slot = self.pinned_snapshot.lock();
         if let Some(pair) = slot.as_ref() {
-            return (Arc::clone(&pair.0), Arc::clone(&pair.1));
+            return Ok((Arc::clone(&pair.0), Arc::clone(&pair.1)));
         }
         let source_set = self.index.published_source_set();
         let generation = source_set.current_generation();
-        *slot = Some((Arc::clone(&generation), Arc::clone(&source_set)));
-        (generation, source_set)
+        if self
+            .expected_project_generation
+            .is_some_and(|expected| expected != generation.project_generation)
+        {
+            return Err(CodeBackendError::refusal(
+                "project_routing",
+                "active project changed during code_execute; start a fresh script",
+            ));
+        }
+        if generation.live.index_state() == IndexState::Ready {
+            *slot = Some((Arc::clone(&generation), Arc::clone(&source_set)));
+        }
+        Ok((generation, source_set))
     }
     /// Loads a repository root in-process without spawning a daemon:
     /// restores `.symforge/index.bin` when valid, or builds in-memory read-only.
     pub fn open_read_only(root: &Path) -> anyhow::Result<Self> {
+        Self::open(root, false)
+    }
+
+    pub(crate) fn open(root: &Path, ephemeral: bool) -> anyhow::Result<Self> {
         let canonical = root.canonicalize()?;
         let binding = match crate::discovery::resolve_root_candidate(
             &canonical,
@@ -217,18 +276,23 @@ impl LocalCodeBackend {
                 );
             }
         };
-        let state_placement = crate::discovery::resolve_state_placement(&binding);
+        let state_placement = if ephemeral {
+            crate::domain::StatePlacement::MemoryOnly { failures: vec![] }
+        } else {
+            crate::discovery::resolve_state_placement(&binding)
+        };
         let project_state_dir = state_placement.directory().cloned();
         let source_authority =
             crate::index_lifecycle::activation::project_source_authority(&binding.canonical_root);
 
-        let shared: SharedIndex = if let Some(snapshot) =
-            crate::live_index::persist::load_snapshot_bound(
-                &binding.canonical_root,
-                &state_placement,
-                &source_authority,
-            )
-            .map_err(|r| anyhow::anyhow!("snapshot load refused: {r:?}"))?
+        let shared: SharedIndex = if ephemeral {
+            LiveIndex::load(&binding.canonical_root)?
+        } else if let Some(snapshot) = crate::live_index::persist::load_snapshot_bound(
+            &binding.canonical_root,
+            &state_placement,
+            &source_authority,
+        )
+        .map_err(|r| anyhow::anyhow!("snapshot load refused: {r:?}"))?
         {
             let snapshot_mtimes: std::collections::HashMap<String, u64> = snapshot
                 .files
@@ -307,7 +371,7 @@ impl CodeReadBackend for LocalCodeBackend {
         op: CodeReadOp,
         kwargs: Map<String, Value>,
     ) -> Result<Value, CodeBackendError> {
-        self.execute_op_with_completeness(op, kwargs)
+        self.execute_op_with_completeness(op, kwargs, &BTreeSet::new())
             .map(|result| result.value)
     }
 
@@ -315,17 +379,44 @@ impl CodeReadBackend for LocalCodeBackend {
         &self,
         op: CodeReadOp,
         kwargs: Map<String, Value>,
+        already_listed: &BTreeSet<String>,
     ) -> Result<CodeReadResult, CodeBackendError> {
-        let (generation, source_set) = self.snapshot_pair();
+        let (generation, source_set) = self.snapshot_pair()?;
         execute_op_on_generation(
             op,
             kwargs,
+            already_listed,
             &generation,
             &source_set,
             self.repo_root.as_deref(),
             &self.project_name,
             &|path| self.bump_commitment_frecency(path),
         )
+    }
+
+    fn execute_op_with_deadline(
+        &self,
+        op: CodeReadOp,
+        kwargs: Map<String, Value>,
+        already_listed: &BTreeSet<String>,
+        deadline: Instant,
+    ) -> Result<CodeReadResult, CodeBackendError> {
+        let (generation, source_set) = self.snapshot_pair()?;
+        execute_op_on_generation_until(
+            op,
+            kwargs,
+            already_listed,
+            &generation,
+            &source_set,
+            self.repo_root.as_deref(),
+            &self.project_name,
+            &|path| self.bump_commitment_frecency(path),
+            Some(deadline),
+        )
+    }
+
+    fn invalidate_cached_generation(&self) {
+        self.pinned_snapshot.lock().take();
     }
 }
 
@@ -334,20 +425,49 @@ impl CodeReadBackend for LocalCodeBackend {
 /// Shared by `LocalCodeBackend`, the daemon `/code-query` handler, and local MCP
 /// `SYMFORGE_SURFACE=code` so warm-daemon and local-fallback modes produce
 /// byte-identical structured JSON.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_op_on_generation(
     op: CodeReadOp,
     kwargs: Map<String, Value>,
+    already_listed: &BTreeSet<String>,
     generation: &Arc<PublishedGeneration>,
     source_set: &Arc<PublishedSourceSet>,
     repo_root: Option<&Path>,
     project_name: &str,
     on_commitment_read: &dyn Fn(&str),
 ) -> Result<CodeReadResult, CodeBackendError> {
+    execute_op_on_generation_until(
+        op,
+        kwargs,
+        already_listed,
+        generation,
+        source_set,
+        repo_root,
+        project_name,
+        on_commitment_read,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_op_on_generation_until(
+    op: CodeReadOp,
+    kwargs: Map<String, Value>,
+    already_listed: &BTreeSet<String>,
+    generation: &Arc<PublishedGeneration>,
+    source_set: &Arc<PublishedSourceSet>,
+    repo_root: Option<&Path>,
+    project_name: &str,
+    on_commitment_read: &dyn Fn(&str),
+    deadline: Option<Instant>,
+) -> Result<CodeReadResult, CodeBackendError> {
     let mut completeness = CodeReadCompleteness::default();
     let mut withheld = Vec::new();
+    let mut notes = Vec::new();
     let value = execute_value_on_generation(
         op,
         kwargs,
+        already_listed,
         generation,
         source_set,
         repo_root,
@@ -355,6 +475,8 @@ pub fn execute_op_on_generation(
         on_commitment_read,
         &mut completeness,
         &mut withheld,
+        &mut notes,
+        deadline,
     )
     .map_err(|mut error| {
         for meta in std::mem::take(&mut withheld) {
@@ -362,12 +484,14 @@ pub fn execute_op_on_generation(
                 error.withheld.push(meta);
             }
         }
+        error.notes = std::mem::take(&mut notes);
         error
     })?;
     Ok(CodeReadResult {
         value,
         completeness,
         withheld,
+        notes,
     })
 }
 
@@ -375,6 +499,7 @@ pub fn execute_op_on_generation(
 fn execute_value_on_generation(
     op: CodeReadOp,
     mut kwargs: Map<String, Value>,
+    already_listed: &BTreeSet<String>,
     generation: &Arc<PublishedGeneration>,
     source_set: &Arc<PublishedSourceSet>,
     repo_root: Option<&Path>,
@@ -382,12 +507,18 @@ fn execute_value_on_generation(
     on_commitment_read: &dyn Fn(&str),
     completeness: &mut CodeReadCompleteness,
     withheld: &mut Vec<WithheldMeta>,
+    notes: &mut Vec<String>,
+    deadline: Option<Instant>,
 ) -> Result<Value, CodeBackendError> {
     // Strip optional caller `project` if present after routing.
     kwargs.remove("project");
 
     match generation.live.index_state() {
-        IndexState::Ready => {}
+        IndexState::Ready => {
+            if generation.live.file_count() == 0 {
+                notes.push(format!("{NO_FILES_INDEXED}."));
+            }
+        }
         IndexState::Loading => {
             return Err(CodeBackendError::refusal(
                 "index_loading",
@@ -397,7 +528,13 @@ fn execute_value_on_generation(
         IndexState::Empty => {
             return Err(CodeBackendError::refusal(
                 "index_empty",
-                "index is empty; index the repository first",
+                match generation.live.local_empty_reason() {
+                    Some(reason) if reason == crate::cli::entry::NO_SAFE_ROOT_REASON => format!(
+                        "the index is empty: {reason}; set SYMFORGE_WORKSPACE_ROOT to the project path in this client's MCP config, then reconnect"
+                    ),
+                    Some(reason) => format!("the index is empty: {reason}"),
+                    None => "the index holds no files".to_owned(),
+                },
             ));
         }
         IndexState::CircuitBreakerTripped { summary } => {
@@ -408,11 +545,19 @@ fn execute_value_on_generation(
         }
     }
 
-    validate_op_contract(op, &mut kwargs)?;
+    for param in op.descriptor().params {
+        if param.py_type.starts_with("list[dict]")
+            && let Some(lone) = kwargs.get_mut(param.name).filter(|v| v.is_object())
+        {
+            *lone = Value::Array(vec![lone.take()]);
+        }
+    }
+    notes.extend(validate_op_contract(op, &mut kwargs)?);
 
     match op {
         CodeReadOp::SearchSymbols => {
-            let input: crate::protocol::tools::SearchSymbolsInput = decode_op_args(op, kwargs)?;
+            let input: crate::protocol::tools::SearchSymbolsInput =
+                decode_op_args(op, kwargs, notes)?;
             if let Some(q) = input.query.as_deref()
                 && crate::knowledge::guard_query(q).is_err()
             {
@@ -431,7 +576,7 @@ fn execute_value_on_generation(
                 .map_err(CodeBackendError::invalid_args)?;
 
             completeness.omitted_rows = exec.result.overflow_count;
-            completeness.withheld_files = crate::live_index::search::count_code_mode_withheld(
+            let withheld_paths = crate::live_index::search::code_mode_withheld_in_scope(
                 &generation.live,
                 &crate::live_index::search::TextSearchOptions {
                     path_scope: exec.options.path_scope,
@@ -445,6 +590,7 @@ fn execute_value_on_generation(
                 false,
             )
             .map_err(|err| CodeBackendError::invalid_args(format!("{err:?}")))?;
+            note_withheld(completeness, already_listed, generation, withheld_paths);
             let mut out = Vec::with_capacity(exec.result.hits.len());
             for hit in &exec.result.hits {
                 let tier = match hit.tier {
@@ -474,73 +620,141 @@ fn execute_value_on_generation(
         }
 
         CodeReadOp::GetSymbol => {
-            let input: crate::protocol::tools::GetSymbolInput = decode_op_args(op, kwargs)?;
-            let targets: Vec<crate::protocol::tools::SymbolTarget> =
-                if let Some(list) = input.targets {
-                    if list.is_empty() {
-                        return Err(CodeBackendError::invalid_args(
-                            "targets must not be empty when provided",
-                        ));
-                    }
-                    let cap = crate::index_lifecycle::guidance::read_contract::MAX_SYMBOL_TARGETS;
-                    if list.len() > cap {
-                        return Err(CodeBackendError::invalid_args(format!(
-                            "targets length {} exceeds maximum of {cap}",
-                            list.len()
-                        )));
-                    }
-                    list
-                } else {
-                    if input.name.trim().is_empty() {
-                        return Err(CodeBackendError::invalid_args(
-                            "get_symbol requires `name` (with optional `path`) or `targets=[...]`",
-                        ));
-                    }
-                    let path = if input.path.trim().is_empty() {
-                        let candidates =
-                        crate::index_lifecycle::guidance::reference_read::symbol_candidate_paths(
-                            &generation.live,
-                            &input.name,
-                        );
-                        match candidates.len() {
-                            1 => candidates.into_iter().next().expect("1 candidate"),
-                            0 => {
-                                return Ok(json!([{
-                                    "path": "",
-                                    "name": input.name,
-                                    "kind": input.kind.unwrap_or_default(),
-                                    "start_line": 0,
-                                    "end_line": 0,
-                                    "source": Value::Null,
-                                    "refusal": "not_found",
-                                    "withheld_reason": Value::Null,
-                                }]));
-                            }
-                            _ => {
-                                return Err(CodeBackendError::refusal(
-                                    "ambiguous_symbol",
+            let (input, dropped): (crate::protocol::tools::GetSymbolInput, _) =
+                decode_op_args_and_drops(op, kwargs, notes)?;
+            if input.name.trim().is_empty()
+                && input.targets.as_ref().is_none_or(Vec::is_empty)
+                && let Some((name, reason)) = dropped.iter().find(|(name, _)| *name == "targets")
+            {
+                return Err(CodeBackendError::invalid_args(format!(
+                    "\"{name}\" could not be read: {reason}. Signature: {}",
+                    op.signature_one_liner()
+                )));
+            }
+            notes.extend(dropped_notes(dropped));
+            let mut owned_note: Option<DefinitionsNote> = None;
+            let mut listed_targets = input.targets.filter(|list| !list.is_empty());
+            let cap = crate::index_lifecycle::guidance::read_contract::MAX_SYMBOL_TARGETS;
+            if let Some(list) = listed_targets.as_mut()
+                && list.len() > cap
+            {
+                notes.push(format!(
+                    "\"targets\" has {} entries, above its maximum of {cap}; the first {cap} were served.",
+                    list.len()
+                ));
+                list.truncate(cap);
+            }
+            let targets: Vec<crate::protocol::tools::SymbolTarget> = if let Some(list) =
+                listed_targets
+            {
+                list
+            } else {
+                if input.name.trim().is_empty() {
+                    return Err(CodeBackendError::invalid_args(
+                        "get_symbol requires `name` (with optional `path`) or `targets=[...]`",
+                    ));
+                }
+                if input.path.trim().is_empty() {
+                    let definitions = ranked_definitions(
+                        &generation.live,
+                        &input.name,
+                        input.kind.as_deref(),
+                        input.symbol_line,
+                    );
+                    if definitions.is_empty() {
+                        let withheld: std::collections::HashSet<String> =
+                            code_mode_withheld(generation)
+                                .manifest
+                                .iter()
+                                .filter_map(|&index| generation.live.manifest_entries.get(index))
+                                .filter_map(|entry| {
+                                    let path = entry.path.normalized_utf8.as_deref()?;
+                                    crate::domain::IndexTargets::for_path(
+                                        path,
+                                        entry.language.as_ref(),
+                                    )
+                                    .includes_code()
+                                    .then(|| path.to_owned())
+                                })
+                                .collect();
+                        let near = near_symbols(generation, &input.name);
+                        let refusal = if withheld.is_empty() {
+                            if !near.is_empty() {
+                                notes.push(with_near(
                                     format!(
-                                        "symbol '{}' exists in multiple files ({}); pass `path`",
+                                        "\"{}\"{} not found",
                                         input.name,
-                                        candidates.join(", ")
+                                        filter_suffix(input.kind.as_deref(), input.symbol_line)
                                     ),
+                                    &near,
                                 ));
                             }
-                        }
-                    } else {
-                        crate::index_lifecycle::guidance::read_gate::normalize_requested_path(
-                            &input.path,
-                        )
-                    };
-                    vec![crate::protocol::tools::SymbolTarget {
+                            "not_found"
+                        } else {
+                            note_withheld(
+                                completeness,
+                                already_listed,
+                                generation,
+                                withheld.iter().map(String::as_str),
+                            );
+                            notes.push(with_near(
+                                "No indexed definition was found. Withheld code files could contain one, so this lookup is incomplete".to_owned(),
+                                &near,
+                            ));
+                            "incomplete"
+                        };
+                        return Ok(json!([{
+                            "path": "",
+                            "name": input.name,
+                            "kind": input.kind.unwrap_or_default(),
+                            "start_line": 0,
+                            "end_line": 0,
+                            "source": Value::Null,
+                            "refusal": refusal,
+                            "withheld_reason": Value::Null,
+                        }]));
+                    }
+                    if definitions.len() > 1 {
+                        let first = &definitions[0].0;
+                        let single_file =
+                            definitions.iter().all(|(path, _)| path == first).then(|| {
+                                let one_line = definitions
+                                    .iter()
+                                    .all(|(_, line)| *line == definitions[0].1);
+                                (first.clone(), one_line)
+                            });
+                        owned_note = Some((input.name.clone(), definitions.len(), single_file));
+                    }
+                    let mut locations = definitions;
+                    locations.dedup();
+                    readable_first(
+                        locations,
+                        SHOWN_DEFINITIONS,
+                        search_refusal_predicate(generation),
+                    )
+                    .into_iter()
+                    .map(|(path, line)| crate::protocol::tools::SymbolTarget {
                         path,
+                        name: Some(input.name.clone()),
+                        kind: input.kind.clone(),
+                        symbol_line: Some(line),
+                        start_byte: None,
+                        end_byte: None,
+                    })
+                    .collect()
+                } else {
+                    vec![crate::protocol::tools::SymbolTarget {
+                        path: crate::index_lifecycle::guidance::read_gate::normalize_requested_path(
+                            &input.path,
+                        ),
                         name: Some(input.name),
                         kind: input.kind,
                         symbol_line: input.symbol_line,
                         start_byte: None,
                         end_byte: None,
                     }]
-                };
+                }
+            };
 
             let max_bytes = input
                 .max_tokens
@@ -550,8 +764,9 @@ fn execute_value_on_generation(
                               name: &str,
                               kind: &str,
                               symbol_line: Option<u32>,
-                              content: &[u8],
+                              file: &crate::live_index::IndexedFile,
                               (start, end): (usize, usize)| {
+                let content = file.content.as_slice();
                 let start = start.min(content.len());
                 let end = end.clamp(start, content.len());
                 let mut source = String::from_utf8_lossy(&content[start..end]).into_owned();
@@ -583,12 +798,26 @@ fn execute_value_on_generation(
                 if truncated {
                     row["truncated"] = json!(true);
                 }
+                if let Some(note) = crate::knowledge::masking::masked_values_header(
+                    path,
+                    content,
+                    file.masks(),
+                    Some((
+                        u32::try_from(start_line).unwrap_or(u32::MAX),
+                        u32::try_from(end_line).unwrap_or(u32::MAX),
+                    )),
+                ) {
+                    row["masked_secrets"] = json!(note);
+                }
                 on_commitment_read(path);
                 row
             };
 
             let mut results = Vec::with_capacity(targets.len());
-            for target in targets {
+            let mut unselected: Vec<String> = Vec::new();
+            let mut withheld_targets = BTreeSet::new();
+            let mut near_lookups = 0;
+            for (index, target) in targets.into_iter().enumerate() {
                 let norm_path =
                     crate::index_lifecycle::guidance::read_gate::normalize_requested_path(
                         &target.path,
@@ -612,6 +841,38 @@ fn execute_value_on_generation(
                     continue;
                 }
                 let Some(file) = generation.live.get_file(&norm_path) else {
+                    if let Some(metadata) = crate::live_index::search::withheld_catalog_entries(
+                        &generation.live,
+                        code_mode_withheld(generation),
+                        |path| path == norm_path,
+                    )
+                    .into_iter()
+                    .next()
+                    {
+                        withheld_targets.insert(norm_path.clone());
+                        results.push(json!({
+                            "path": norm_path,
+                            "name": target.name.unwrap_or_default(),
+                            "kind": target.kind.unwrap_or_default(),
+                            "start_line": 0,
+                            "end_line": 0,
+                            "source": Value::Null,
+                            "refusal": "policy_withheld",
+                            "withheld_reason": metadata.reason.as_str(),
+                        }));
+                        continue;
+                    }
+                    if near_lookups < NEAR_MATCHES {
+                        near_lookups += 1;
+                        let near = near_paths(generation, &norm_path);
+                        if !near.is_empty() {
+                            notes.push(
+                                crate::index_lifecycle::guidance::file_read::not_found_file_with_suggestions(
+                                    &norm_path, &near,
+                                ),
+                            );
+                        }
+                    }
                     results.push(json!({
                         "path": norm_path,
                         "name": target.name.unwrap_or_default(),
@@ -638,11 +899,27 @@ fn execute_value_on_generation(
                                 &sym.name,
                                 &sym.kind.to_string(),
                                 Some(sym.line_range.0 + 1),
-                                &file.content,
+                                file,
                                 span,
                             ));
                         }
                         SymbolSelectorMatch::NotFound => {
+                            if near_lookups < NEAR_MATCHES {
+                                near_lookups += 1;
+                                let near = near_symbols(generation, sym_name);
+                                if !near.is_empty() {
+                                    notes.push(with_near(
+                                        format!(
+                                            "\"{sym_name}\"{} not found in {norm_path}",
+                                            filter_suffix(
+                                                target.kind.as_deref(),
+                                                target.symbol_line
+                                            )
+                                        ),
+                                        &near,
+                                    ));
+                                }
+                            }
                             results.push(json!({
                                 "path": norm_path,
                                 "name": sym_name,
@@ -655,16 +932,36 @@ fn execute_value_on_generation(
                             }));
                         }
                         SymbolSelectorMatch::Ambiguous(_) => {
-                            results.push(json!({
-                                "path": norm_path,
-                                "name": sym_name,
-                                "kind": target.kind.unwrap_or_default(),
-                                "start_line": 0,
-                                "end_line": 0,
-                                "source": Value::Null,
-                                "refusal": "ambiguous_symbol",
-                                "withheld_reason": Value::Null,
-                            }));
+                            let candidates = find_candidates_cascade(
+                                file,
+                                sym_name,
+                                target.kind.as_deref(),
+                                target.symbol_line,
+                            );
+                            let total = candidates.len();
+                            let one_line = candidates
+                                .iter()
+                                .all(|(_, sym)| sym.line_range.0 == candidates[0].1.line_range.0);
+                            for (_idx, sym) in candidates.into_iter().take(SHOWN_DEFINITIONS) {
+                                let span = sym.display_span(Some(file.language));
+                                results.push(source_row(
+                                    &norm_path,
+                                    &sym.name,
+                                    &sym.kind.to_string(),
+                                    Some(sym.line_range.0 + 1),
+                                    file,
+                                    span,
+                                ));
+                            }
+                            if owned_note.is_none() {
+                                notes.push(definitions_note(
+                                    sym_name,
+                                    total,
+                                    total.min(SHOWN_DEFINITIONS),
+                                    Some(&norm_path),
+                                    one_line,
+                                ));
+                            }
                         }
                     }
                 } else if let Some(sb) = target.start_byte {
@@ -674,14 +971,55 @@ fn execute_value_on_generation(
                         "",
                         "slice",
                         None,
-                        &file.content,
+                        file,
                         (sb as usize, end),
                     ));
                 } else {
-                    return Err(CodeBackendError::invalid_args(
-                        "each target requires `name` or `start_byte`",
-                    ));
+                    unselected.push(format!("\"targets.{index}\""));
+                    results.push(json!({
+                        "path": norm_path,
+                        "name": "",
+                        "kind": target.kind.unwrap_or_default(),
+                        "start_line": 0,
+                        "end_line": 0,
+                        "source": Value::Null,
+                        "refusal": "invalid_request",
+                        "withheld_reason": Value::Null,
+                    }));
                 }
+            }
+            if let Some((name, total, single_file)) = owned_note {
+                let (single_file, one_line) = single_file.unzip();
+                let shown = results
+                    .iter()
+                    .filter(|row| row["source"].is_string())
+                    .count();
+                notes.push(definitions_note(
+                    &name,
+                    total,
+                    shown,
+                    single_file.as_deref(),
+                    one_line.unwrap_or(false),
+                ));
+            }
+            if !unselected.is_empty() {
+                let (verb, rows) = if unselected.len() == 1 {
+                    ("needs", "a refusal row")
+                } else {
+                    ("need", "refusal rows")
+                };
+                notes.push(format!(
+                    "{} {verb} \"name\" or \"start_byte\"; returned {rows}.",
+                    unselected.join(", ")
+                ));
+            }
+            if !withheld_targets.is_empty() {
+                note_withheld(
+                    completeness,
+                    already_listed,
+                    generation,
+                    withheld_targets.iter().map(String::as_str),
+                );
             }
             completeness.truncated_rows = results
                 .iter()
@@ -692,9 +1030,10 @@ fn execute_value_on_generation(
 
         CodeReadOp::FindReferences => {
             let context = take_hit_context(&mut kwargs)?;
-            let input: crate::protocol::tools::FindReferencesInput = decode_op_args(op, kwargs)?;
+            let input: crate::protocol::tools::FindReferencesInput =
+                decode_op_args(op, kwargs, notes)?;
             if input.name.trim().is_empty() {
-                return Err(CodeBackendError::invalid_args("name must be non-empty"));
+                return Err(needs_argument(op, "name"));
             }
             if crate::knowledge::guard_query(&input.name).is_err() {
                 return Err(CodeBackendError::refusal(
@@ -704,27 +1043,33 @@ fn execute_value_on_generation(
             }
             let live = &generation.live;
             let refuse = search_refusal_predicate(generation);
+            let out_of_scope =
+                |path: &str| input.include_tests == Some(false) && live.file_path_is_test(path);
             if input.mode.as_deref() == Some("implementations") {
-                if context > 0 {
-                    return Err(CodeBackendError::invalid_args(
-                        "context applies to mode='references' only",
-                    ));
-                }
                 let cap = input.limit.unwrap_or(200).clamp(1, 500) as usize;
                 let impls = generation
                     .live
                     .capture_implementations_view(&input.name, input.direction.as_deref());
                 let mut refused =
                     withheld_reference_corpus(live, code_mode_withheld(generation), None, None);
+                refused.retain(|path| !out_of_scope(path));
                 let mut entries = impls.entries;
                 entries.retain(|entry| {
+                    if out_of_scope(&entry.file_path) {
+                        return false;
+                    }
                     let admitted = !refuse(&entry.file_path);
                     if !admitted {
                         refused.insert(entry.file_path.clone());
                     }
                     admitted
                 });
-                completeness.withheld_files = refused.len();
+                note_withheld(
+                    completeness,
+                    already_listed,
+                    generation,
+                    refused.iter().map(String::as_str),
+                );
                 completeness.omitted_rows = entries.len().saturating_sub(cap);
                 let rows: Vec<Value> = entries
                     .into_iter()
@@ -791,12 +1136,16 @@ fn execute_value_on_generation(
                 .map(|f| f.language);
             let mut withheld =
                 withheld_reference_corpus(live, code_mode_withheld(generation), target_lang, None);
+            withheld.retain(|path| !out_of_scope(path));
             let mut selected = Vec::new();
             let mut shown_files = 0;
             for path in
                 live.order_find_references_file_paths_fair(by_file.keys().cloned().collect())
             {
                 let mut refs = by_file.remove(&path).expect("ordered reference path");
+                if out_of_scope(&path) {
+                    continue;
+                }
                 if refuse(&path) {
                     withheld.insert(path);
                     continue;
@@ -811,7 +1160,12 @@ fn execute_value_on_generation(
                 refs.sort_by_key(|(_, r)| (r.line_range.0, r.byte_range.0));
                 selected.extend(refs.into_iter().take(keep));
             }
-            completeness.withheld_files = withheld.len();
+            note_withheld(
+                completeness,
+                already_listed,
+                generation,
+                withheld.iter().map(String::as_str),
+            );
             let view = live.build_find_references_view(
                 &selected,
                 limits.total_hits,
@@ -845,13 +1199,19 @@ fn execute_value_on_generation(
                             "enclosing_line": enc_line,
                             "caller_kind": enc_kind,
                         });
+                        let mut window = (ref_line.line_number, ref_line.line_number);
                         if context > 0 {
                             row["context"] = Value::String(numbered_window(
                                 hit.context_lines
                                     .iter()
                                     .map(|l| (l.line_number as usize, l.text.as_str())),
                             ));
+                            for line in &hit.context_lines {
+                                window.0 = window.0.min(line.line_number);
+                                window.1 = window.1.max(line.line_number);
+                            }
                         }
+                        attach_masked_note(&mut row, live, &file.file_path, window);
                         out.push(row);
                     }
                 }
@@ -860,7 +1220,8 @@ fn execute_value_on_generation(
         }
 
         CodeReadOp::FindDependents => {
-            let input: crate::protocol::tools::FindDependentsInput = decode_op_args(op, kwargs)?;
+            let input: crate::protocol::tools::FindDependentsInput =
+                decode_op_args(op, kwargs, notes)?;
             let norm_path =
                 crate::index_lifecycle::guidance::read_gate::normalize_requested_path(&input.path);
             if let Some(refusal) = direct_read_refusal(&generation.live, &norm_path) {
@@ -874,10 +1235,7 @@ fn execute_value_on_generation(
                     completeness.withheld_files = 1;
                     return Ok(Value::Array(Vec::new()));
                 }
-                return Err(CodeBackendError::refusal(
-                    "not_found",
-                    format!("File not in the index: {norm_path}"),
-                ));
+                return Err(file_not_found(generation, &norm_path));
             };
             let refuse = search_refusal_predicate(generation);
             let mut withheld = withheld_reference_corpus(
@@ -901,12 +1259,7 @@ fn execute_value_on_generation(
                         .live
                         .get_file(&file.file_path)
                         .is_some_and(|dep_file| {
-                            check_bytes_admission(
-                                &generation.live,
-                                &file.file_path,
-                                &dep_file.content,
-                            )
-                            .is_some()
+                            check_bytes_admission(&file.file_path, &dep_file.content).is_some()
                         })
                 {
                     withheld.insert(file.file_path);
@@ -920,16 +1273,28 @@ fn execute_value_on_generation(
                 };
                 completeness.omitted_rows += lines.len() - keep;
                 for line in lines.into_iter().take(keep) {
-                    out.push(json!({
+                    let mut row = json!({
                         "path": file.file_path,
                         "line": line.line_number,
                         "kind": line.kind,
                         "name": line.name,
                         "text": line.line_content,
-                    }));
+                    });
+                    attach_masked_note(
+                        &mut row,
+                        live,
+                        &file.file_path,
+                        (line.line_number, line.line_number),
+                    );
+                    out.push(row);
                 }
             }
-            completeness.withheld_files = withheld.len();
+            note_withheld(
+                completeness,
+                already_listed,
+                generation,
+                withheld.iter().map(String::as_str),
+            );
             Ok(Value::Array(out))
         }
 
@@ -938,34 +1303,27 @@ fn execute_value_on_generation(
                 .get("include_tests")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let input: crate::protocol::tools::GetFileContextInput = decode_op_args(op, kwargs)?;
-            if let Some(secs) = crate::protocol::read_tools::visible_sections(&input.sections) {
-                for sec in &secs {
-                    if !matches!(sec.as_str(), "outline" | "imports" | "consumers") {
-                        return Err(CodeBackendError::invalid_args(
-                            "invalid_request: file_context sections in Code Mode must be chosen from: \"outline\", \"imports\", \"consumers\".",
-                        ));
-                    }
-                }
-            }
+            let input: crate::protocol::tools::GetFileContextInput =
+                decode_op_args(op, kwargs, notes)?;
+            let served_sections = crate::protocol::read_tools::visible_sections(&input.sections)
+                .map(|secs| {
+                    secs.into_iter()
+                        .map(|sec| sec.to_ascii_lowercase())
+                        .collect::<Vec<_>>()
+                })
+                .filter(|kept| !kept.is_empty());
             let norm_path =
                 crate::index_lifecycle::guidance::read_gate::normalize_requested_path(&input.path);
             if let Some(refusal) = direct_read_refusal(&generation.live, &norm_path) {
                 return Err(refusal);
             }
             let Some(file) = generation.live.get_file(&norm_path) else {
-                return Err(CodeBackendError::refusal(
-                    "not_found",
-                    format!("File not found: {norm_path}"),
-                ));
+                return Err(file_not_found(generation, &norm_path));
             };
             let raw_tokens =
                 crate::stel::handler::estimate_tokens_from_bytes(file.content.len() as u64);
             // Build structured outline + imports + consumers directly from IndexedFile & LiveIndex
-            let selected: Vec<String> = crate::protocol::read_tools::visible_sections(
-                &input.sections,
-            )
-            .unwrap_or_else(|| {
+            let selected: Vec<String> = served_sections.unwrap_or_else(|| {
                 vec![
                     "outline".to_owned(),
                     "imports".to_owned(),
@@ -1012,13 +1370,19 @@ fn execute_value_on_generation(
             if selected.iter().any(|s| s == "consumers") {
                 let deps = generation.live.capture_find_dependents_view(&norm_path);
                 completeness.omitted_rows += deps.files.len().saturating_sub(30);
-                completeness.withheld_files = withheld_reference_corpus(
-                    &generation.live,
-                    code_mode_withheld(generation),
-                    Some(file.language),
-                    Some(&norm_path),
-                )
-                .len();
+                note_withheld(
+                    completeness,
+                    already_listed,
+                    generation,
+                    withheld_reference_corpus(
+                        &generation.live,
+                        code_mode_withheld(generation),
+                        Some(file.language),
+                        Some(&norm_path),
+                    )
+                    .iter()
+                    .map(String::as_str),
+                );
                 if !deps.files.is_empty() {
                     let consumer_paths: Vec<String> = deps
                         .files
@@ -1047,7 +1411,7 @@ fn execute_value_on_generation(
 
         CodeReadOp::FileContent => {
             let mut input: crate::protocol::tools::GetFileContentInput =
-                decode_op_args(op, kwargs)?;
+                decode_op_args(op, kwargs, notes)?;
             input.path =
                 crate::index_lifecycle::guidance::read_gate::normalize_requested_path(&input.path);
             crate::protocol::read_tools::normalize_file_content_aliases(&mut input)
@@ -1059,11 +1423,16 @@ fn execute_value_on_generation(
             let options = crate::protocol::read_tools::file_content_options_from_input(&input)
                 .map_err(CodeBackendError::invalid_args)?;
 
-            let bytes: Vec<u8> = if let Some(file) = generation.live.get_file(&input.path) {
+            let indexed = generation.live.get_file(&input.path);
+            let bytes: Vec<u8> = if let Some(file) = indexed {
                 file.content.clone()
             } else if let Some(root) = repo_root {
-                let _canon = crate::protocol::edit::safe_repo_path(root, &input.path)
-                    .map_err(|msg| CodeBackendError::refusal("invalid_path", msg))?;
+                if crate::index_lifecycle::guidance::read_gate::resolve_repo_path(root, &input.path)
+                    .map_err(|msg| CodeBackendError::refusal("invalid_path", msg))?
+                    .is_none()
+                {
+                    return Err(file_not_found(generation, &input.path));
+                }
                 let mut metadata = Vec::new();
                 crate::protocol::read_gate::observe_disk_beneath_recording(
                     generation.live.as_ref(),
@@ -1075,12 +1444,10 @@ fn execute_value_on_generation(
                     kind: "policy_withheld".to_string(),
                     message,
                     withheld: metadata,
+                    notes: Vec::new(),
                 })?
             } else {
-                return Err(CodeBackendError::refusal(
-                    "not_found",
-                    format!("File not found: {}", input.path),
-                ));
+                return Err(file_not_found(generation, &input.path));
             };
 
             let content_hash = crate::hash::digest_hex(&bytes);
@@ -1096,39 +1463,221 @@ fn execute_value_on_generation(
             let approx_tokens =
                 crate::stel::handler::estimate_tokens_from_bytes(rendered.len() as u64);
             on_commitment_read(&input.path);
-            Ok(json!({
+            let mut out = json!({
                 "path": input.path,
                 "content_hash": content_hash,
                 "content": rendered,
                 "approximate_tokens": approx_tokens,
-            }))
+            });
+            if let Some(note) = indexed.and_then(|file| {
+                crate::knowledge::masking::masked_values_header(
+                    &file.relative_path,
+                    &file.content,
+                    file.masks(),
+                    None,
+                )
+            }) {
+                out["masked_secrets"] = json!(note);
+            }
+            Ok(out)
         }
 
         CodeReadOp::SearchText => {
-            let input: crate::protocol::tools::SearchTextInput = decode_op_args(op, kwargs)?;
-            if let Some(q) = input.query.as_deref()
-                && crate::knowledge::guard_query(q).is_err()
+            let mut input: crate::protocol::tools::SearchTextInput =
+                decode_op_args(op, kwargs, notes)?;
+            if let Some(negated) =
+                crate::index_lifecycle::guidance::filters::negated_glob_as_exclude(
+                    input.glob.as_deref(),
+                    None,
+                )
             {
-                return Err(CodeBackendError::refusal(
-                    "policy_withheld",
-                    "sensitive query rejected by repository safety policy",
-                ));
+                let exclude = input
+                    .exclude_glob
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty());
+                let sensitive = [Some(negated), exclude]
+                    .into_iter()
+                    .flatten()
+                    .any(|pattern| crate::knowledge::guard_query(pattern).is_err());
+                notes.push(match (sensitive, exclude) {
+                    (true, Some(_)) => "Treated the negated glob as a second exclude_glob.".to_owned(),
+                    (true, None) => "Treated the negated glob as an exclude_glob.".to_owned(),
+                    (false, Some(exclude)) => format!(
+                        "Treated glob \"!{negated}\" as a second exclude_glob next to \"{exclude}\"."
+                    ),
+                    (false, None) => {
+                        format!("Treated glob \"!{negated}\" as exclude_glob \"{negated}\".")
+                    }
+                });
+            }
+            let row_limit = input.limit;
+            let per_file = input.max_per_file.unwrap_or(5) as usize;
+            let drop_noise = matches!(input.group_by.as_deref(), Some("usage" | "purpose"));
+            if drop_noise {
+                input.limit = Some(u32::MAX);
+                input.max_per_file = Some(u32::MAX);
             }
             let refused = search_refusal_predicate(generation);
-            let exec = crate::index_lifecycle::guidance::search::execute_text_search_for_code_mode(
-                generation, &input, &refused,
-            )
-            .map_err(CodeBackendError::invalid_args)?;
-            let res = exec
-                .result
-                .map_err(|e| CodeBackendError::invalid_args(format!("{e:?}")))?;
-            completeness.withheld_files = crate::live_index::search::count_code_mode_withheld(
-                &generation.live,
-                &exec.options,
-                code_mode_withheld(generation),
-                exec.structural,
-            )
-            .map_err(|e| CodeBackendError::invalid_args(format!("{e:?}")))?;
+            let search_in = |input: &crate::protocol::tools::SearchTextInput| {
+                let code_refused = |path: &str| {
+                    (!input.include_vendor.unwrap_or(false)
+                        && crate::live_index::query::is_vendor_path(path))
+                        || refused(path)
+                };
+                let exec =
+                    crate::index_lifecycle::guidance::search::execute_text_search_for_code_mode(
+                        generation, input, &refused,
+                    )
+                    .map_err(CodeBackendError::invalid_args)?;
+                let additional_file = if !exec.structural
+                    && exec.result.is_ok()
+                    && let Some(root) = repo_root
+                    && let Some((path, entry)) = exact_metadata_only_search_file(
+                        &generation.live,
+                        input,
+                        &exec.options,
+                        &code_refused,
+                    ) {
+                    let mut metadata = Vec::new();
+                    let admitted = crate::protocol::read_gate::observe_disk_beneath_for_search(
+                        generation.live.as_ref(),
+                        root,
+                        &path,
+                        &mut |meta| metadata.push(meta),
+                    )
+                    .map_err(|message| CodeBackendError {
+                        kind: if metadata.is_empty() {
+                            "unavailable".to_string()
+                        } else {
+                            "policy_withheld".to_string()
+                        },
+                        message,
+                        withheld: metadata,
+                        notes: Vec::new(),
+                    })?;
+                    if crate::discovery::is_binary_content(&admitted.real_bytes)
+                        || crate::knowledge::detect_lfs_pointer(&admitted.real_bytes).is_some()
+                    {
+                        return Err(CodeBackendError::refusal(
+                            "policy_withheld",
+                            format!("{path} [error: content is not searchable text]"),
+                        ));
+                    }
+                    let byte_len = admitted.real_bytes.len() as u64;
+                    let content_hash = crate::hash::digest_hex(&admitted.real_bytes);
+                    let (content, secrets) = if admitted.masks.is_empty() {
+                        (admitted.real_bytes, None)
+                    } else {
+                        let masked = crate::knowledge::masking::apply_masks(
+                            &admitted.real_bytes,
+                            &admitted.masks,
+                        );
+                        (
+                            masked,
+                            Some(Box::new(crate::live_index::store::FileSecrets {
+                                unmasked: admitted.real_bytes.into_boxed_slice(),
+                                masks: admitted.masks.into_boxed_slice(),
+                            })),
+                        )
+                    };
+                    let additional_file = crate::live_index::IndexedFile {
+                        relative_path: path,
+                        language: entry.language.unwrap_or(crate::domain::LanguageId::Text),
+                        classification: entry.classification,
+                        byte_len,
+                        content_hash,
+                        content,
+                        symbols: Vec::new(),
+                        parse_status: crate::live_index::store::ParseStatus::Failed {
+                            error: "metadata-only search".to_string(),
+                        },
+                        parse_diagnostic: None,
+                        references: Vec::new(),
+                        alias_map: Default::default(),
+                        mtime_secs: 0,
+                        secrets,
+                    };
+                    Some(additional_file)
+                } else {
+                    None
+                };
+                let exec = if let Some(additional_file) = additional_file.as_ref() {
+                    crate::index_lifecycle::guidance::search::execute_text_search_for_code_mode_with_file(
+                        generation,
+                        input,
+                        &refused,
+                        additional_file,
+                    )
+                    .map_err(CodeBackendError::invalid_args)?
+                } else {
+                    exec
+                };
+                Ok((exec, additional_file))
+            };
+            let (mut exec, mut additional_file) = search_in(&input)?;
+            if !exec.structural
+                && (input.include_generated.is_none() || input.include_vendor.is_none())
+                && matches!(&exec.result, Ok(found) if found.files.iter().all(|file| file.matches.is_empty()))
+            {
+                input.include_generated.get_or_insert(true);
+                input.include_vendor.get_or_insert(true);
+                let (wide, wide_additional_file) = search_in(&input)?;
+                if matches!(&wide.result, Ok(found) if found.files.iter().any(|file| !file.matches.is_empty()))
+                {
+                    notes.push(SKIPPED_CLASSES_SERVED.to_owned());
+                    exec = wide;
+                    additional_file = wide_additional_file;
+                }
+            }
+            let res = exec.result.map_err(|e| match e {
+                crate::live_index::search::TextSearchError::EmptyQueryOrTerms => {
+                    needs_argument(op, "query")
+                }
+                crate::live_index::search::TextSearchError::InvalidRegex {
+                    ref pattern, ..
+                }
+                | crate::live_index::search::TextSearchError::InvalidStructuralPattern {
+                    ref pattern,
+                    ..
+                } if crate::knowledge::guard_query(pattern).is_err() => {
+                    CodeBackendError::invalid_args(
+                        "Search pattern is invalid; pattern details were omitted.",
+                    )
+                }
+                crate::live_index::search::TextSearchError::UnsupportedStructuralLanguage {
+                    ref pattern,
+                    ..
+                } if crate::knowledge::guard_query(pattern).is_err() => {
+                    CodeBackendError::invalid_args(
+                        "No supported grammar was found in the structural search scope.",
+                    )
+                }
+                crate::live_index::search::TextSearchError::InvalidGlob {
+                    field,
+                    ref pattern,
+                    ..
+                } if crate::knowledge::guard_query(pattern).is_err() => {
+                    CodeBackendError::invalid_args(format!(
+                        "Invalid glob for `{field}`; pattern details were omitted."
+                    ))
+                }
+                other => CodeBackendError::invalid_args(
+                    crate::index_lifecycle::guidance::search_render::text_search_error_text(&other),
+                ),
+            })?;
+            note_withheld(
+                completeness,
+                already_listed,
+                generation,
+                crate::live_index::search::code_mode_withheld_in_scope(
+                    &generation.live,
+                    &exec.options,
+                    code_mode_withheld(generation),
+                    exec.structural,
+                )
+                .map_err(|error| CodeBackendError::invalid_args(format!("{error:?}")))?,
+            );
             completeness.unparsed_files = res.unparsed_files;
             completeness.omitted_rows_inexact = res.unparsed_files != 0;
             completeness.incompatible_grammar_files = exec.incompatible_grammar_files;
@@ -1155,14 +1704,28 @@ fn execute_value_on_generation(
                 return Ok(Value::Array(counts));
             }
 
-            let cap = input.limit.unwrap_or(50).clamp(1, 500) as usize;
-            let available: usize = res.files.iter().map(|file| file.matches.len()).sum();
-            completeness.omitted_rows = res.overflow_count + available.saturating_sub(cap);
+            let cap = row_limit.unwrap_or(50).clamp(1, 500) as usize;
+            let in_scope = |m: &crate::live_index::search::TextLineMatch| {
+                !(drop_noise && crate::index_lifecycle::guidance::source::is_noise_line(&m.line))
+            };
+            let available: usize = res
+                .files
+                .iter()
+                .map(|file| file.matches.iter().filter(|m| in_scope(m)).count())
+                .sum();
+            let by_symbol = matches!(input.group_by.as_deref(), Some("symbol" | "names"));
             let mut out = Vec::new();
+            let mut groups: Vec<Value> = Vec::new();
+            let mut taken = 0usize;
             for file in res.files {
-                for m in file.matches {
-                    if out.len() >= cap {
+                for (in_file, m) in file.matches.into_iter().filter(|m| in_scope(m)).enumerate() {
+                    if taken >= cap || in_file >= per_file {
                         break;
+                    }
+                    taken += 1;
+                    if by_symbol {
+                        push_symbol_group(&mut groups, &file.path, &m);
+                        continue;
                     }
                     let mut row = json!({
                         "path": file.path,
@@ -1170,6 +1733,15 @@ fn execute_value_on_generation(
                         "preview": m.line,
                         "enclosing_symbol": m.enclosing_symbol.map(|s| s.name),
                     });
+                    let line = u32::try_from(m.line_number).unwrap_or(u32::MAX);
+                    let reach = input.context.unwrap_or(0);
+                    attach_masked_note_with_file(
+                        &mut row,
+                        &generation.live,
+                        &file.path,
+                        (line.saturating_sub(reach), line.saturating_add(reach)),
+                        additional_file.as_ref(),
+                    );
                     if let Some(n) = input.context.filter(|n| *n > 0) {
                         row["context"] = Value::String(numbered_window(
                             file.rendered_lines
@@ -1187,25 +1759,24 @@ fn execute_value_on_generation(
                     }
                     out.push(row);
                 }
-                if out.len() >= cap {
+                if taken >= cap {
                     break;
                 }
             }
-            Ok(Value::Array(out))
+            completeness.omitted_rows = res.overflow_count + available - taken;
+            Ok(Value::Array(if by_symbol { groups } else { out }))
         }
 
         CodeReadOp::SearchFiles => {
-            let input: crate::protocol::tools::SearchFilesInput = decode_op_args(op, kwargs)?;
+            let input: crate::protocol::tools::SearchFilesInput =
+                decode_op_args(op, kwargs, notes)?;
             let q = input.query.trim();
             if q.is_empty() {
-                return Err(CodeBackendError::invalid_args("query must be non-empty"));
+                return Err(needs_argument(op, "query"));
             }
-            let scope = match input.path_prefix.as_deref().map(str::trim) {
-                Some(p) if !p.is_empty() => {
-                    crate::live_index::search::PathScope::Prefix(p.to_owned())
-                }
-                _ => crate::live_index::search::PathScope::Any,
-            };
+            let scope = crate::index_lifecycle::guidance::filters::normalize_path_prefix(
+                input.path_prefix.as_deref(),
+            );
             if input.resolve == Some(true) {
                 let view = generation
                     .live
@@ -1215,7 +1786,7 @@ fn execute_value_on_generation(
                         input.include_personal_tooling.unwrap_or(false),
                         &scope,
                     );
-                return Ok(match view {
+                let rows = match view {
                     SearchFilesResolveView::Resolved { path } => json!([{
                         "path": path,
                         "tier": "strong_path",
@@ -1240,7 +1811,8 @@ fn execute_value_on_generation(
                         )
                     }
                     _ => json!([]),
-                });
+                };
+                return Ok(with_withheld_reasons(generation, rows));
             }
 
             let limit = input.limit.unwrap_or(20).clamp(1, 100) as usize;
@@ -1285,11 +1857,16 @@ fn execute_value_on_generation(
                 }
                 _ => Vec::new(),
             };
-            Ok(Value::Array(out))
+            Ok(with_withheld_reasons(generation, Value::Array(out)))
+        }
+
+        CodeReadOp::SecretFindings => {
+            let input: SecretFindingsInput = decode_op_args(op, kwargs, notes)?;
+            secret_findings_value(&generation.live, repo_root, &input, completeness)
         }
 
         CodeReadOp::RepoMap => {
-            let input: crate::protocol::tools::GetRepoMapInput = decode_op_args(op, kwargs)?;
+            let input: crate::protocol::tools::GetRepoMapInput = decode_op_args(op, kwargs, notes)?;
             let detail = input.detail.as_deref().unwrap_or("compact");
             let max_files = input.max_files.unwrap_or(200) as usize;
             let clean_prefix = input
@@ -1380,53 +1957,130 @@ fn execute_value_on_generation(
                 .get("include_tests")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let input: crate::protocol::tools::GetSymbolContextInput = decode_op_args(op, kwargs)?;
+            let input: crate::protocol::tools::GetSymbolContextInput =
+                decode_op_args(op, kwargs, notes)?;
             if input.name.trim().is_empty() {
-                return Err(CodeBackendError::invalid_args("name must be non-empty"));
+                return Err(needs_argument(op, "name"));
             }
+            let mut other_files: Vec<String> = Vec::new();
             let target_path = if let Some(p) = input.path.as_deref().or(input.file.as_deref()) {
                 crate::index_lifecycle::guidance::read_gate::normalize_requested_path(p)
             } else {
-                let candidates =
-                    crate::index_lifecycle::guidance::reference_read::symbol_candidate_paths(
-                        &generation.live,
-                        &input.name,
-                    );
-                match candidates.len() {
-                    1 => candidates.into_iter().next().expect("1 candidate"),
-                    0 => {
-                        return Err(CodeBackendError::refusal(
-                            "not_found",
-                            format!("Symbol '{}' not found in index", input.name),
-                        ));
-                    }
-                    _ => {
-                        return Err(CodeBackendError::refusal(
-                            "ambiguous_symbol",
-                            format!(
-                                "Symbol '{}' is defined in multiple files ({}); pass `path`",
-                                input.name,
-                                candidates.join(", ")
-                            ),
-                        ));
+                let mut candidates: Vec<String> = Vec::new();
+                for (path, _line) in ranked_definitions(
+                    &generation.live,
+                    &input.name,
+                    input.symbol_kind.as_deref(),
+                    input.symbol_line,
+                ) {
+                    if candidates.last() != Some(&path) {
+                        candidates.push(path);
                     }
                 }
+                if candidates.is_empty() {
+                    return Err(symbol_not_found(
+                        generation,
+                        &input.name,
+                        format!(
+                            "Symbol '{}'{} not found in index",
+                            input.name,
+                            filter_suffix(input.symbol_kind.as_deref(), input.symbol_line)
+                        ),
+                    ));
+                }
+                let top = candidates
+                    .iter()
+                    .position(|path| direct_read_refusal(&generation.live, path).is_none())
+                    .unwrap_or(0);
+                let chosen = candidates.remove(top);
+                let refused = search_refusal_predicate(generation);
+                other_files = candidates
+                    .into_iter()
+                    .filter(|path| !refused(path))
+                    .collect();
+                chosen
             };
             if let Some(refusal) = direct_read_refusal(&generation.live, &target_path) {
                 return Err(refusal);
             }
             const CODE_MODE_CALLERS_CAP: usize = 100;
             const CODE_MODE_SECTION_CAP: usize = 20;
-            let view = generation.live.capture_context_bundle_view_with_cap(
-                &target_path,
-                &input.name,
-                input.symbol_kind.as_deref(),
-                input.symbol_line,
-                usize::MAX,
-            );
+            let capture = |symbol_line: Option<u32>| {
+                generation.live.capture_context_bundle_view_with_cap(
+                    &target_path,
+                    &input.name,
+                    input.symbol_kind.as_deref(),
+                    symbol_line,
+                    usize::MAX,
+                )
+            };
+            let mut view = capture(input.symbol_line);
+            let mut other_lines: Vec<u32> = Vec::new();
+            if let ContextBundleView::AmbiguousSymbol {
+                candidate_lines, ..
+            } = &view
+                && let Some((first, rest)) = candidate_lines.split_first()
+            {
+                let first_line = first + 1;
+                other_lines = rest.iter().map(|line| line + 1).collect();
+                view = capture(Some(first_line));
+                if matches!(view, ContextBundleView::AmbiguousSymbol { .. })
+                    && let Some(file) = generation.live.get_file(&target_path)
+                    && let Some(&(sym_idx, sym_rec)) = find_candidates_cascade(
+                        file,
+                        &input.name,
+                        input.symbol_kind.as_deref(),
+                        Some(first_line),
+                    )
+                    .first()
+                {
+                    view = generation.live.capture_context_bundle_for_symbol(
+                        &target_path,
+                        file,
+                        &input.name,
+                        sym_idx,
+                        sym_rec,
+                        usize::MAX,
+                    );
+                }
+            }
             match view {
                 ContextBundleView::Found(found) => {
                     on_commitment_read(&target_path);
+                    let answered_line = found.line_range.0 + 1;
+                    let answered = format!("{}:{answered_line}", found.file_path);
+                    if !other_files.is_empty() {
+                        let same_file = if other_lines.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", {} times in {target_path}", other_lines.len() + 1)
+                        };
+                        notes.push(format!(
+                            "\"{}\" is defined in {} files{same_file}; answered for {answered}. Others: {}. Pass path= to choose.",
+                            input.name,
+                            other_files.len() + 1,
+                            listed_with_more(&other_files)
+                        ));
+                    } else if !other_lines.is_empty()
+                        && other_lines.iter().all(|line| *line == answered_line)
+                    {
+                        notes.push(format!(
+                            "\"{}\" is defined {} times on {answered}; answered for the first.",
+                            input.name,
+                            other_lines.len() + 1
+                        ));
+                    } else if !other_lines.is_empty() {
+                        let others: Vec<String> = other_lines
+                            .iter()
+                            .map(|line| format!("{target_path}:{line}"))
+                            .collect();
+                        notes.push(format!(
+                            "\"{}\" is defined {} times in {target_path}; answered for {answered}. Others: {}. Pass symbol_line= to choose.",
+                            input.name,
+                            others.len() + 1,
+                            listed_with_more(&others)
+                        ));
+                    }
                     let is_test_entry = |path: &str| -> bool {
                         generation
                             .live
@@ -1510,12 +2164,8 @@ fn execute_value_on_generation(
                                     return false;
                                 }
                                 if let Some(dep_file) = generation.live.get_file(&d.file_path)
-                                    && check_bytes_admission(
-                                        &generation.live,
-                                        &d.file_path,
-                                        &dep_file.content,
-                                    )
-                                    .is_some()
+                                    && check_bytes_admission(&d.file_path, &dep_file.content)
+                                        .is_some()
                                 {
                                     return false;
                                 }
@@ -1538,7 +2188,12 @@ fn execute_value_on_generation(
                     } else {
                         Vec::new()
                     };
-                    completeness.withheld_files = withheld.len();
+                    note_withheld(
+                        completeness,
+                        already_listed,
+                        generation,
+                        withheld.iter().map(String::as_str),
+                    );
                     Ok(json!({
                         "path": found.file_path,
                         "name": input.name,
@@ -1557,33 +2212,77 @@ fn execute_value_on_generation(
                     "ambiguous_symbol",
                     format!(
                         "Ambiguous symbol '{}' in {} at lines {:?}; pass `symbol_line`",
-                        input.name, target_path, candidate_lines
+                        input.name,
+                        target_path,
+                        candidate_lines
+                            .iter()
+                            .map(|line| line + 1)
+                            .collect::<Vec<_>>()
                     ),
                 )),
-                ContextBundleView::FileNotFound { path } => Err(CodeBackendError::refusal(
-                    "not_found",
-                    format!("File not found: {path}"),
-                )),
-                ContextBundleView::SymbolNotFound { name, .. } => Err(CodeBackendError::refusal(
-                    "not_found",
-                    format!("Symbol '{name}' not found in {target_path}"),
+                ContextBundleView::FileNotFound { path } => Err(file_not_found(generation, &path)),
+                ContextBundleView::SymbolNotFound { name, .. } => Err(symbol_not_found(
+                    generation,
+                    &name,
+                    format!(
+                        "Symbol '{name}'{} not found in {target_path}",
+                        filter_suffix(input.symbol_kind.as_deref(), input.symbol_line)
+                    ),
                 )),
             }
         }
 
         CodeReadOp::InspectMatch => {
-            let input: crate::protocol::tools::InspectMatchInput = decode_op_args(op, kwargs)?;
+            let requested_line = kwargs.get("line").and_then(integer_of);
+            let line_cap = requested_line
+                .filter(|line| *line < 1 || *line > i128::from(u32::MAX))
+                .map(|line| {
+                    crate::index_lifecycle::guidance::argument_values::clamped(
+                        "line",
+                        line,
+                        1,
+                        u64::from(u32::MAX),
+                    )
+                });
+            if let Some((used, _)) = &line_cap {
+                kwargs.insert("line".to_owned(), json!(used));
+            }
+            let input: crate::protocol::tools::InspectMatchInput =
+                decode_op_args(op, kwargs, notes)?;
             let norm_path =
                 crate::index_lifecycle::guidance::read_gate::normalize_requested_path(&input.path);
             if let Some(refusal) = direct_read_refusal(&generation.live, &norm_path) {
                 return Err(refusal);
             }
-            match generation.live.capture_inspect_match_view(
+            let mut view = generation.live.capture_inspect_match_view(
                 &norm_path,
                 input.line,
                 input.context,
                 input.sibling_limit,
-            ) {
+            );
+            if let InspectMatchView::LineOutOfBounds {
+                path,
+                line,
+                total_lines,
+            } = &view
+                && let Ok(last) = u32::try_from(*total_lines)
+                && last > 0
+                && *line > last
+            {
+                let shown = requested_line.unwrap_or(i128::from(*line));
+                notes.push(format!(
+                    "\"line\" = {shown} is past the end of {path} ({total_lines} lines); {last} was used."
+                ));
+                view = generation.live.capture_inspect_match_view(
+                    &norm_path,
+                    last,
+                    input.context,
+                    input.sibling_limit,
+                );
+            } else if let Some((_, sentence)) = line_cap {
+                notes.push(sentence);
+            }
+            match view {
                 InspectMatchView::Found(found) => {
                     on_commitment_read(&norm_path);
                     completeness.omitted_rows = found.siblings_overflow;
@@ -1611,10 +2310,7 @@ fn execute_value_on_generation(
                         })).collect::<Vec<_>>(),
                     }))
                 }
-                InspectMatchView::FileNotFound { path } => Err(CodeBackendError::refusal(
-                    "not_found",
-                    format!("File not found: {path}"),
-                )),
+                InspectMatchView::FileNotFound { path } => Err(file_not_found(generation, &path)),
                 InspectMatchView::LineOutOfBounds {
                     path,
                     line,
@@ -1626,7 +2322,8 @@ fn execute_value_on_generation(
         }
 
         CodeReadOp::WhatChanged => {
-            let input: crate::protocol::tools::WhatChangedInput = decode_op_args(op, kwargs)?;
+            let input: crate::protocol::tools::WhatChangedInput =
+                decode_op_args(op, kwargs, notes)?;
             let options = crate::index_lifecycle::guidance::changes::WhatChangedOptions {
                 since: input.since,
                 git_ref: input.git_ref.as_deref(),
@@ -1784,7 +2481,8 @@ fn execute_value_on_generation(
         }
 
         CodeReadOp::DiffSymbols => {
-            let input: crate::protocol::tools::DiffSymbolsInput = decode_op_args(op, kwargs)?;
+            let input: crate::protocol::tools::DiffSymbolsInput =
+                decode_op_args(op, kwargs, notes)?;
             let root = repo_root.ok_or_else(|| {
                 CodeBackendError::refusal("git_unavailable", "no repository root attached")
             })?;
@@ -1901,7 +2599,7 @@ fn execute_value_on_generation(
                 #[serde(default)]
                 paths: Option<Vec<String>>,
             }
-            let input: CodeDetectImpactArgs = decode_op_args(op, kwargs)?;
+            let input: CodeDetectImpactArgs = decode_op_args(op, kwargs, notes)?;
             let root = repo_root.ok_or_else(|| {
                 CodeBackendError::refusal("git_unavailable", "no repository root attached")
             })?;
@@ -1922,7 +2620,7 @@ fn execute_value_on_generation(
             let refuse = search_refusal_predicate(generation);
             let mut refused_git = std::collections::HashSet::new();
             let mut refused_worktree = std::collections::HashSet::new();
-            let report = crate::index_lifecycle::guidance::impact::compute_detect_impact(
+            let report = crate::index_lifecycle::guidance::impact::compute_detect_impact_until(
                 &generation.live,
                 &repo,
                 &req,
@@ -1943,8 +2641,15 @@ fn execute_value_on_generation(
                             refused_worktree.insert(path.to_owned());
                         })
                 },
+                deadline,
             )
-            .map_err(CodeBackendError::invalid_args)?;
+            .map_err(|message| {
+                if let Some(message) = message.strip_prefix("timeout: ") {
+                    CodeBackendError::refusal("timeout", message)
+                } else {
+                    CodeBackendError::invalid_args(message)
+                }
+            })?;
 
             let cap = crate::index_lifecycle::guidance::impact::DETECT_IMPACT_MAX_RETURNED;
             refused_git.extend(refused_worktree);
@@ -1994,7 +2699,8 @@ fn execute_value_on_generation(
         }
 
         CodeReadOp::SearchKnowledge => {
-            let input: crate::protocol::tools::SearchKnowledgeInput = decode_op_args(op, kwargs)?;
+            let input: crate::protocol::tools::SearchKnowledgeInput =
+                decode_op_args(op, kwargs, notes)?;
             let projection = crate::knowledge::search::search_scoped_projection(source_set, &input)
                 .map_err(CodeBackendError::invalid_args)?;
             let rendered =
@@ -2029,6 +2735,208 @@ fn execute_value_on_generation(
     }
 }
 
+fn withheld_catalog_entries(
+    generation: &PublishedGeneration,
+    keep: impl Fn(&str) -> bool,
+) -> Vec<WithheldFileEntry> {
+    crate::live_index::search::withheld_catalog_entries(
+        &generation.live,
+        code_mode_withheld(generation),
+        keep,
+    )
+}
+
+fn with_withheld_reasons(generation: &PublishedGeneration, mut rows: Value) -> Value {
+    let reasons: std::collections::HashMap<String, WithheldReason> = {
+        let paths: std::collections::HashSet<&str> = rows
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["path"].as_str())
+            .collect();
+        withheld_catalog_entries(generation, |path| paths.contains(path))
+            .into_iter()
+            .map(|entry| (entry.path, entry.reason))
+            .collect()
+    };
+    for row in rows.as_array_mut().into_iter().flatten() {
+        let reason = row["path"]
+            .as_str()
+            .and_then(|path| reasons.get(path))
+            .copied();
+        if let Some(reason) = reason {
+            row["withheld_reason"] = json!(reason);
+        }
+    }
+    rows
+}
+
+const SECRET_FINDINGS_DEFAULT_LIMIT: u32 = 100;
+const SECRET_FINDINGS_MAX_LIMIT: u32 = 1000;
+const SECRET_FINDINGS_UNNAMED: &str = "(unnamed)";
+const SECRET_FINDINGS_NEXT_STEP: &str = "Move each value out of the code into an environment variable or a secret store and read it from there; secret_remediate with a row's id previews that change for you (action \"externalize\"). A value checked and found harmless can be dismissed by the operator.";
+const SECRET_BY_NAME_NEXT_STEP: &str = "Rows in files secret by name (.env files, key and credential files, infrastructure state) need no move: the file itself is where such values live. Make sure git ignores the file; if git already tracks it, take it out of git with git rm --cached <path> and keep the file local.";
+const SECRET_FINDINGS_NONE: &str = "No masked secret values in the indexed files in scope.";
+
+struct SecretFindingsCounts<'a> {
+    listed: usize,
+    by_name: usize,
+    below: usize,
+    unscanned: usize,
+    scope_files: usize,
+    unverified: usize,
+    prefix: Option<&'a str>,
+}
+
+fn secret_findings_next_step(counts: &SecretFindingsCounts<'_>) -> String {
+    let mut step = if counts.listed > 0 {
+        let mut parts = Vec::new();
+        if counts.listed > counts.by_name {
+            parts.push(SECRET_FINDINGS_NEXT_STEP);
+        }
+        if counts.by_name > 0 {
+            parts.push(SECRET_BY_NAME_NEXT_STEP);
+        }
+        parts.join(" ")
+    } else if let Some(prefix) = counts.prefix.filter(|_| counts.scope_files == 0) {
+        format!(
+            "No indexed file is under {prefix}, so nothing was checked. Give path_prefix as a \
+             file or folder relative to the repository root, such as src or src/config.py."
+        )
+    } else if counts.below > 0 {
+        format!(
+            "{} less likely masked value(s) in scope were left out by min_tier; call \
+             secret_findings() without min_tier to list them.",
+            counts.below
+        )
+    } else if counts.unscanned > 0 {
+        format!(
+            "No masked secret values in the scanned files in scope, but the secret detector could \
+             not scan {} file(s) listed in unscanned_files: their whole content is shown \
+             as '*' and no value in them was checked. Check those files by hand outside SymForge.",
+            counts.unscanned
+        )
+    } else {
+        SECRET_FINDINGS_NONE.to_string()
+    };
+    if counts.unverified > 0 {
+        step.push_str(&format!(
+            " {} file(s) in scope restored from the index snapshot are not verified since the \
+             snapshot restore and were left out; they are listed again once a re-read verifies \
+             them.",
+            counts.unverified
+        ));
+    }
+    step
+}
+
+#[derive(Debug, Default, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct SecretFindingsInput {
+    /// Relative file or folder.
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    /// Max rows (default 100, max 1000).
+    #[schemars(with = "Option<u32>")]
+    #[serde(
+        default,
+        deserialize_with = "crate::index_lifecycle::guidance::serde_input::lenient_u32"
+    )]
+    pub limit: Option<u32>,
+    /// provider, likely or low (default).
+    #[serde(default)]
+    pub min_tier: Option<String>,
+}
+
+pub fn secret_findings_report(
+    live: &crate::live_index::LiveIndex,
+    repo_root: Option<&Path>,
+    input: &SecretFindingsInput,
+) -> Result<Value, String> {
+    use crate::knowledge::masking::{MaskTier, classify_finding_path, mask_tier};
+    let floor = match input.min_tier.as_deref() {
+        None => MaskTier::Low,
+        Some(label) => MaskTier::from_label(label).ok_or_else(|| {
+            format!(
+                "secret_findings: min_tier must be one of {}",
+                MaskTier::ALL.map(MaskTier::label).join(", ")
+            )
+        })?,
+    };
+    let prefix = input.path_prefix.as_deref();
+    let (scope_files, unverified) = live.secret_scope(prefix);
+    let found = live.secret_findings(prefix);
+    let unscanned: std::collections::BTreeSet<&str> = found
+        .iter()
+        .filter(|(_, mask)| mask.rule_id == crate::knowledge::INDETERMINATE_RULE_ID)
+        .map(|(path, _)| *path)
+        .collect();
+    let (rows, below): (Vec<_>, Vec<_>) = found
+        .into_iter()
+        .filter(|(path, _)| !unscanned.contains(path))
+        .map(|(path, mask)| (path, mask, mask_tier(path, mask)))
+        .partition(|(_, _, tier)| *tier <= floor);
+    let limit = input
+        .limit
+        .unwrap_or(SECRET_FINDINGS_DEFAULT_LIMIT)
+        .clamp(1, SECRET_FINDINGS_MAX_LIMIT) as usize;
+    let files = rows
+        .iter()
+        .map(|(path, _, _)| *path)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let findings: Vec<Value> = rows
+        .iter()
+        .take(limit)
+        .map(|(path, mask, tier)| {
+            json!({
+                "path": path,
+                "line": mask.line,
+                "tier": tier.label(),
+                "path_class": classify_finding_path(path).label(),
+                "id": mask.finding_id,
+                "rule_id": mask.rule_id,
+                "key": mask.key_name.as_deref().unwrap_or(SECRET_FINDINGS_UNNAMED),
+                "shape": mask.shape,
+            })
+        })
+        .collect();
+    let dismissed = repo_root.and_then(crate::knowledge::secret_dismissals::dismissal_count);
+    Ok(json!({
+        "total": rows.len(),
+        "files": files,
+        "findings": findings,
+        "omitted_rows": rows.len().saturating_sub(limit),
+        "below_min_tier": below.len(),
+        "unscanned_count": unscanned.len(),
+        "unscanned_files": unscanned.iter().take(limit).collect::<Vec<_>>(),
+        "dismissed": dismissed,
+        "next_step": secret_findings_next_step(&SecretFindingsCounts {
+            listed: rows.len(),
+            by_name: rows
+                .iter()
+                .filter(|(path, _, _)| crate::knowledge::sensitive_path_rule(path).is_some())
+                .count(),
+            below: below.len(),
+            unscanned: unscanned.len(),
+            scope_files,
+            unverified,
+            prefix: prefix.map(str::trim).filter(|prefix| !prefix.is_empty()),
+        }),
+    }))
+}
+
+fn secret_findings_value(
+    live: &crate::live_index::LiveIndex,
+    repo_root: Option<&Path>,
+    input: &SecretFindingsInput,
+    completeness: &mut CodeReadCompleteness,
+) -> Result<Value, CodeBackendError> {
+    let report =
+        secret_findings_report(live, repo_root, input).map_err(CodeBackendError::invalid_args)?;
+    completeness.omitted_rows = report["omitted_rows"].as_u64().unwrap_or(0) as usize;
+    Ok(report)
+}
+
 fn protocol_tool_name(op: CodeReadOp) -> &'static str {
     match op {
         CodeReadOp::FileContext => "get_file_context",
@@ -2039,34 +2947,101 @@ fn protocol_tool_name(op: CodeReadOp) -> &'static str {
     }
 }
 
+fn push_symbol_group(
+    groups: &mut Vec<Value>,
+    path: &str,
+    m: &crate::live_index::search::TextLineMatch,
+) {
+    let enclosing = m.enclosing_symbol.as_ref();
+    let name = enclosing.map(|s| s.name.as_str());
+    let start = enclosing.map(|s| s.line_range.0 + 1);
+    let end = enclosing.map(|s| s.line_range.1 + 1);
+    let existing = groups.iter_mut().find(|group| {
+        group["path"] == path
+            && group["enclosing_symbol"].as_str() == name
+            && group["kind"].as_str() == enclosing.map(|s| s.kind.as_str())
+            && group["line_start"].as_u64() == start.map(u64::from)
+            && group["line_end"].as_u64() == end.map(u64::from)
+    });
+    if let Some(group) = existing {
+        group["hits"] = json!(group["hits"].as_u64().unwrap_or(0) + 1);
+        if let Some(lines) = group["lines"].as_array_mut() {
+            lines.push(json!(m.line_number));
+        }
+        return;
+    }
+    groups.push(json!({
+        "path": path,
+        "enclosing_symbol": name,
+        "kind": enclosing.map(|s| s.kind.as_str()),
+        "line_start": start,
+        "line_end": end,
+        "lines": [m.line_number],
+        "hits": 1,
+    }));
+}
+
 fn validate_op_contract(
     op: CodeReadOp,
     kwargs: &mut Map<String, Value>,
-) -> Result<(), CodeBackendError> {
+) -> Result<Vec<String>, CodeBackendError> {
     let tool = protocol_tool_name(op);
-    if let Err(refusal) =
-        crate::index_lifecycle::guidance::argument_values::check_values(tool, kwargs)
-    {
-        return Err(CodeBackendError::invalid_args(refusal.text));
-    }
-    if matches!(op, CodeReadOp::FindReferences | CodeReadOp::SearchText)
-        && let Some(refusal) = crate::index_lifecycle::guidance::argument_values::range_refusal(
-            tool,
-            "context",
-            0,
-            u64::from(MAX_HIT_CONTEXT_LINES),
-            kwargs,
-        )
-    {
-        return Err(CodeBackendError::invalid_args(refusal));
-    }
+    let mut notes: Vec<String> = drop_unused_context(op, kwargs).into_iter().collect();
+    notes.extend(crate::protocol::tool_contract::drop_outside_mode(
+        tool, kwargs,
+    ));
+    let settled = crate::index_lifecycle::guidance::argument_values::settle_values(tool, kwargs)
+        .map_err(|refusal| {
+            CodeBackendError::invalid_args(match near_name_hint(op, kwargs) {
+                Some(hint) => format!("{} {hint}", refusal.text),
+                None => refusal.text,
+            })
+        })?;
+    notes.extend(settled.into_iter().map(|note| note.text));
     if let Err(refusal) = crate::protocol::tool_contract::apply_conditions(tool, kwargs) {
         return Err(CodeBackendError::invalid_args(refusal));
     }
-    Ok(())
+    Ok(notes)
 }
 
-const MAX_HIT_CONTEXT_LINES: u32 = 20;
+fn near_name_hint(op: CodeReadOp, kwargs: &Map<String, Value>) -> Option<String> {
+    use crate::index_lifecycle::guidance::request_refusal::{capped_key, did_you_mean};
+
+    let valid: Vec<&str> = op.descriptor().params.iter().map(|p| p.name).collect();
+    let absent: Vec<&str> = valid
+        .iter()
+        .copied()
+        .filter(|name| !kwargs.contains_key(*name))
+        .collect();
+    kwargs
+        .keys()
+        .filter(|key| !valid.contains(&key.as_str()))
+        .find_map(|key| {
+            did_you_mean(key, &absent).map(|near| {
+                format!(
+                    "\"{}\" is not an argument; did you mean \"{near}\"?",
+                    capped_key(key)
+                )
+            })
+        })
+}
+
+fn drop_unused_context(op: CodeReadOp, kwargs: &mut Map<String, Value>) -> Option<String> {
+    let (controller, mode) = match op {
+        CodeReadOp::FindReferences => ("mode", "implementations"),
+        CodeReadOp::SearchText => ("group_by", "count"),
+        _ => return None,
+    };
+    if kwargs.get(controller).and_then(Value::as_str) != Some(mode) {
+        return None;
+    }
+    let given = kwargs.remove("context")?;
+    let no_op = matches!(
+        crate::index_lifecycle::guidance::serde_input::lenient_u32(given),
+        Ok(None | Some(0))
+    );
+    (!no_op).then(|| format!("Ignored \"context\": not used when {controller} is \"{mode}\"."))
+}
 
 fn take_hit_context(kwargs: &mut Map<String, Value>) -> Result<usize, CodeBackendError> {
     kwargs
@@ -2079,6 +3054,33 @@ fn take_hit_context(kwargs: &mut Map<String, Value>) -> Result<usize, CodeBacken
         .map_err(|e| CodeBackendError::invalid_args(e.to_string()))
 }
 
+fn attach_masked_note(row: &mut Value, live: &LiveIndex, path: &str, lines: (u32, u32)) {
+    attach_masked_note_with_file(row, live, path, lines, None);
+}
+
+fn attach_masked_note_with_file(
+    row: &mut Value,
+    live: &LiveIndex,
+    path: &str,
+    lines: (u32, u32),
+    additional_file: Option<&crate::live_index::IndexedFile>,
+) {
+    if let Some(note) = live
+        .get_file(path)
+        .or_else(|| additional_file.filter(|file| file.relative_path == path))
+        .and_then(|file| {
+            crate::knowledge::masking::masked_values_header(
+                path,
+                &file.content,
+                file.masks(),
+                Some(lines),
+            )
+        })
+    {
+        row["masked_secrets"] = json!(note);
+    }
+}
+
 fn numbered_window<'a>(lines: impl Iterator<Item = (usize, &'a str)>) -> String {
     lines
         .map(|(number, text)| format!("{number}: {text}"))
@@ -2089,27 +3091,381 @@ fn numbered_window<'a>(lines: impl Iterator<Item = (usize, &'a str)>) -> String 
 fn decode_op_args<T: serde::de::DeserializeOwned>(
     op: CodeReadOp,
     kwargs: Map<String, Value>,
+    notes: &mut Vec<String>,
 ) -> Result<T, CodeBackendError> {
+    let (decoded, dropped) = decode_op_args_and_drops(op, kwargs, notes)?;
+    notes.extend(dropped_notes(dropped));
+    Ok(decoded)
+}
+
+fn dropped_notes(dropped: Vec<DroppedArgument>) -> impl Iterator<Item = String> {
+    dropped
+        .into_iter()
+        .map(|(name, reason)| format!("Ignored \"{name}\": {reason}; the default was used."))
+}
+
+fn decode_op_args_and_drops<T: serde::de::DeserializeOwned>(
+    op: CodeReadOp,
+    kwargs: Map<String, Value>,
+    notes: &mut Vec<String>,
+) -> Result<(T, Vec<DroppedArgument>), CodeBackendError> {
     use crate::index_lifecycle::guidance::request_refusal::{
-        StrictError, decode_strict, unknown_arguments_refusal,
+        StrictError, capped_key, did_you_mean, unknown_arguments_refusal,
     };
 
-    match decode_strict::<T>(Value::Object(kwargs)) {
-        Ok(decoded) => Ok(decoded),
+    let valid: Vec<&str> = op.descriptor().params.iter().map(|p| p.name).collect();
+    let given: Vec<&str> = valid
+        .iter()
+        .copied()
+        .filter(|name| kwargs.contains_key(*name))
+        .collect();
+    let (outcome, dropped) = decode_dropping_unreadable::<T>(op, kwargs, notes)?;
+    let absent: Vec<&str> = valid
+        .iter()
+        .copied()
+        .filter(|name| !given.contains(name) || dropped.iter().any(|(param, _)| param == *name))
+        .collect();
+    match outcome {
+        Ok((decoded, unknown)) => {
+            let mut unmatched: Vec<String> = Vec::new();
+            for key in &unknown {
+                let shown = capped_key(&key.path());
+                notes.push(match key.0.as_slice() {
+                    [top] => match did_you_mean(top, &absent) {
+                        Some(near) => {
+                            format!(
+                                "Ignored \"{shown}\": not an argument; did you mean \"{near}\"?"
+                            )
+                        }
+                        None => {
+                            unmatched.push(format!("\"{shown}\""));
+                            continue;
+                        }
+                    },
+                    [parent, ..] => format!(
+                        "Ignored \"{shown}\": not a field of \"{}\".",
+                        capped_key(parent)
+                    ),
+                    [] => format!("Ignored \"{shown}\": not an argument."),
+                });
+            }
+            if !unmatched.is_empty() {
+                let kind = if unmatched.len() == 1 {
+                    "not an argument"
+                } else {
+                    "not arguments"
+                };
+                notes.push(format!(
+                    "Ignored {}: {kind}; valid arguments: {}.",
+                    unmatched.join(", "),
+                    valid.join(", ")
+                ));
+            }
+            Ok((decoded, dropped))
+        }
         Err(StrictError::Unknown(unknown)) => {
-            let valid: Vec<String> = op
-                .descriptor()
-                .params
-                .iter()
-                .map(|p| p.name.to_owned())
-                .collect();
+            let valid: Vec<String> = valid.iter().map(|name| (*name).to_owned()).collect();
             Err(CodeBackendError::invalid_args(format!(
                 "{} Signature: {}",
                 unknown_arguments_refusal(op.as_str(), &unknown, &valid),
                 op.signature_one_liner()
             )))
         }
-        Err(StrictError::Decode(err)) => Err(CodeBackendError::invalid_args(err.to_string())),
+        Err(StrictError::Decode(err)) => Err(CodeBackendError::invalid_args(format!(
+            "{} Signature: {}",
+            crate::index_lifecycle::guidance::request_refusal::decode_failure_text(
+                op.as_str(),
+                &err.to_string(),
+                &[],
+            ),
+            op.signature_one_liner()
+        ))),
+    }
+}
+
+type StrictDecode<T> = Result<
+    (
+        T,
+        Vec<crate::index_lifecycle::guidance::request_refusal::UnknownKey>,
+    ),
+    crate::index_lifecycle::guidance::request_refusal::StrictError,
+>;
+
+type DroppedArgument = (String, String);
+
+fn decode_dropping_unreadable<T: serde::de::DeserializeOwned>(
+    op: CodeReadOp,
+    mut kwargs: Map<String, Value>,
+    notes: &mut Vec<String>,
+) -> Result<(StrictDecode<T>, Vec<DroppedArgument>), CodeBackendError> {
+    use crate::index_lifecycle::guidance::request_refusal::{
+        StrictError, decode_noting_unknown, redact_values,
+    };
+
+    let params = op.descriptor().params;
+    let missing = |error: &StrictError| match error {
+        StrictError::Decode(err) => err
+            .to_string()
+            .strip_prefix("missing field `")
+            .and_then(|rest| rest.split('`').next())
+            .map(str::to_owned),
+        StrictError::Unknown(_) => None,
+    };
+    let outcome = decode_noting_unknown::<T>(Value::Object(kwargs.clone()));
+    let Err(error) = &outcome else {
+        return Ok((outcome, Vec::new()));
+    };
+    if let Some(name) = missing(error) {
+        return Err(needs_argument(op, &name));
+    }
+    let optional: Vec<(String, &'static str)> = kwargs
+        .keys()
+        .filter_map(|key| match params.iter().find(|p| p.name == key) {
+            Some(param) if param.required => None,
+            Some(param) => Some((key.clone(), param.py_type)),
+            None => Some((key.clone(), "")),
+        })
+        .collect();
+    let mut base = kwargs.clone();
+    for (name, _) in &optional {
+        base.remove(name);
+    }
+    let base_outcome = match decode_noting_unknown::<T>(Value::Object(base.clone())) {
+        Err(base_error) => {
+            if let Some(name) = missing(&base_error) {
+                return Err(needs_argument(op, &name));
+            }
+            cap_required_integers::<T>(op, &mut base, &mut kwargs, notes)
+        }
+        decoded => decoded,
+    };
+    match base_outcome {
+        Ok((_, unknown)) => {
+            for key in &unknown {
+                if let [top] = key.0.as_slice() {
+                    base.remove(top);
+                }
+            }
+        }
+        Err(_) => {
+            if let Some(param) = params
+                .iter()
+                .find(|p| p.required && kwargs.get(p.name).is_some_and(|v| !fits(p.py_type, v)))
+            {
+                return Err(CodeBackendError::invalid_args(format!(
+                    "\"{}\" is not {}. Signature: {}",
+                    param.name,
+                    py_type_phrase(param.py_type),
+                    op.signature_one_liner()
+                )));
+            }
+            return Ok((outcome, Vec::new()));
+        }
+    }
+    let mut dropped = Vec::new();
+    for (name, py_type) in optional {
+        let Some(value) = kwargs.get(&name).cloned() else {
+            continue;
+        };
+        if let Err(err) = decode_noting_unknown::<T>(Value::Object(with(&base, &name, &value))) {
+            if let Some((used, sentence)) = within_integer_type::<T>(&base, &name, &value, false) {
+                kwargs.insert(name, json!(used));
+                notes.extend(sentence);
+                continue;
+            }
+            kwargs.remove(&name);
+            let reason = if !fits(py_type, &value) {
+                format!("not {}", py_type_phrase(py_type))
+            } else if let Some(min) = integer_of(&value)
+                .filter(|n| *n < 0)
+                .and_then(|n| lowest_integer::<T>(&base, &name, n))
+            {
+                format!("below its minimum of {min}")
+            } else {
+                match err {
+                    StrictError::Decode(err) => redact_values(&err.to_string()),
+                    StrictError::Unknown(unknown) => redact_values(&unknown.to_string()),
+                }
+            };
+            dropped.push((name, reason));
+        }
+    }
+    Ok((decode_noting_unknown::<T>(Value::Object(kwargs)), dropped))
+}
+
+fn cap_required_integers<T: serde::de::DeserializeOwned>(
+    op: CodeReadOp,
+    base: &mut Map<String, Value>,
+    kwargs: &mut Map<String, Value>,
+    notes: &mut Vec<String>,
+) -> StrictDecode<T> {
+    let mut trial = base.clone();
+    let mut capped = Vec::new();
+    for param in op.descriptor().params.iter().filter(|p| p.required) {
+        if let Some(value) = trial.get(param.name).cloned()
+            && let Some((used, sentence)) =
+                within_integer_type::<T>(&trial, param.name, &value, true)
+        {
+            trial.insert(param.name.to_owned(), json!(used));
+            capped.push((param.name, used, sentence));
+        }
+    }
+    let outcome = crate::index_lifecycle::guidance::request_refusal::decode_noting_unknown::<T>(
+        Value::Object(trial.clone()),
+    );
+    if outcome.is_ok() {
+        for (name, used, sentence) in capped {
+            kwargs.insert(name.to_owned(), json!(used));
+            notes.extend(sentence);
+        }
+        *base = trial;
+    }
+    outcome
+}
+
+fn with(base: &Map<String, Value>, name: &str, value: &Value) -> Map<String, Value> {
+    let mut trial = base.clone();
+    trial.insert(name.to_owned(), value.clone());
+    trial
+}
+
+fn takes<T: serde::de::DeserializeOwned>(
+    base: &Map<String, Value>,
+    name: &str,
+    value: Value,
+) -> bool {
+    crate::index_lifecycle::guidance::request_refusal::decode_noting_unknown::<T>(Value::Object(
+        with(base, name, &value),
+    ))
+    .is_ok()
+}
+
+fn integer_of(value: &Value) -> Option<i128> {
+    match value {
+        Value::Number(number) => number
+            .as_i64()
+            .map(i128::from)
+            .or_else(|| number.as_u64().map(i128::from)),
+        Value::String(text) => text.trim().parse::<i128>().ok(),
+        _ => None,
+    }
+}
+
+fn lowest_integer<T: serde::de::DeserializeOwned>(
+    base: &Map<String, Value>,
+    name: &str,
+    number: i128,
+) -> Option<i64> {
+    let decodes =
+        |bound: i128| i64::try_from(bound).is_ok_and(|bound| takes::<T>(base, name, json!(bound)));
+    let (mut rejected, mut accepted) = (number.max(i128::from(i64::MIN)), 0i128);
+    if !decodes(accepted) {
+        return None;
+    }
+    if decodes(rejected) {
+        if rejected == number {
+            return None;
+        }
+        accepted = rejected;
+    }
+    while accepted - rejected > 1 {
+        let middle = rejected + (accepted - rejected) / 2;
+        if decodes(middle) {
+            accepted = middle;
+        } else {
+            rejected = middle;
+        }
+    }
+    i64::try_from(accepted).ok()
+}
+
+fn within_integer_type<T: serde::de::DeserializeOwned>(
+    base: &Map<String, Value>,
+    name: &str,
+    value: &Value,
+    negative_to_zero: bool,
+) -> Option<(u64, Option<String>)> {
+    let number = integer_of(value)?;
+    let decodes = |bound: u64| takes::<T>(base, name, json!(bound));
+    let max = if number < 0 {
+        (negative_to_zero && !takes::<T>(base, name, json!(-1)) && decodes(0))
+            .then_some(u64::MAX)?
+    } else {
+        let requested = u64::try_from(number).unwrap_or(u64::MAX);
+        let (mut accepted, mut rejected) = (0u64, requested);
+        if !decodes(accepted) {
+            return None;
+        }
+        if decodes(rejected) {
+            if i128::from(requested) == number {
+                return None;
+            }
+            accepted = rejected;
+        }
+        while rejected - accepted > 1 {
+            let middle = accepted + (rejected - accepted) / 2;
+            if decodes(middle) {
+                accepted = middle;
+            } else {
+                rejected = middle;
+            }
+        }
+        accepted
+    };
+    let (used, sentence) =
+        crate::index_lifecycle::guidance::argument_values::clamped(name, number, 0, max);
+    Some((
+        used,
+        (number < 0 || max < crate::index_lifecycle::guidance::argument_values::BEYOND_ANY_INDEX)
+            .then_some(sentence),
+    ))
+}
+
+const SKIPPED_CLASSES_SERVED: &str = "Rows matched after including generated or vendored files.";
+
+fn needs_argument(op: CodeReadOp, name: &str) -> CodeBackendError {
+    CodeBackendError::invalid_args(format!(
+        "{} needs \"{name}\". Signature: {}",
+        op.as_str(),
+        op.signature_one_liner()
+    ))
+}
+
+fn py_type_phrase(py_type: &str) -> String {
+    let base = py_type.split(" | ").next().unwrap_or(py_type);
+    match base.split('[').next().unwrap_or(base) {
+        "int" => "an integer".to_owned(),
+        "bool" => "a boolean".to_owned(),
+        "str" => "a string".to_owned(),
+        "list" => match base.strip_prefix("list[").and_then(|s| s.strip_suffix(']')) {
+            Some("str") => "a list of strings".to_owned(),
+            Some("dict") => "a list of dicts".to_owned(),
+            _ => "a list".to_owned(),
+        },
+        "dict" => "a dict".to_owned(),
+        other => format!("a {other}"),
+    }
+}
+
+fn fits(py_type: &str, value: &Value) -> bool {
+    match py_type.split(" | ").next().unwrap_or(py_type) {
+        "str" => value.is_string(),
+        "int" => {
+            value.is_i64()
+                || value.is_u64()
+                || value
+                    .as_str()
+                    .is_some_and(|s| s.trim().parse::<i128>().is_ok())
+        }
+        "bool" => value.is_boolean(),
+        "list[str]" => value
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string)),
+        "list[dict]" => value
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_object)),
+        base if base.starts_with("list") => value.is_array(),
+        _ => true,
     }
 }
 
@@ -2165,80 +3521,39 @@ fn withheld_reference_corpus(
         .collect()
 }
 
-fn path_refused_without_catalog(live: &LiveIndex, path: &str) -> bool {
-    live.unverified_since_restore(path).is_some()
-        || crate::knowledge::sensitive_path_rule(path).is_some()
-        || crate::discovery::path_is_hard_scope_excluded(Path::new(path))
-}
-
-// Bulk equivalent of the read gate's path, manifest and restore checks.
-// Index the sensitive dispositions once: the single-file lookup scans the manifest.
-fn build_code_mode_withheld(live: &LiveIndex) -> crate::live_index::search::CodeModeWithheld {
-    let sensitive = live.capture_sensitive_admission_paths();
-    let rule = |path: &str| sensitive.contains(path) || path_refused_without_catalog(live, path);
-    let refused_entries =
-        crate::live_index::store::ordered_parallel_map(&live.manifest_entries, |entry| {
-            entry
-                .path
-                .normalized_utf8
-                .as_deref()
-                .is_some_and(|path| rule(&normalized_path(path)))
-        });
-    let mut catalog = crate::live_index::search::CodeModeWithheld::default();
-    let mut refused_targets = std::collections::HashMap::new();
-    for ((i, entry), refused) in live
-        .manifest_entries
-        .iter()
-        .enumerate()
-        .zip(refused_entries)
-    {
-        let Some(path) = entry.path.normalized_utf8.as_deref() else {
-            continue;
-        };
-        let path = normalized_path(path).into_owned();
-        if refused || crate::live_index::search::catalog_content_is_withheld(&entry.disposition) {
-            catalog.manifest.push(i);
-        }
-        if refused {
-            if let crate::domain::FileDisposition::Indexed { targets, .. } = &entry.disposition {
-                refused_targets.insert(path.clone(), *targets);
-            }
-            catalog.refused.insert(path.clone());
-        }
-        catalog.known.insert(path);
+fn note_withheld<'a>(
+    completeness: &mut CodeReadCompleteness,
+    already_listed: &BTreeSet<String>,
+    generation: &PublishedGeneration,
+    paths: impl IntoIterator<Item = &'a str>,
+) {
+    let mut paths: Vec<&str> = paths.into_iter().collect();
+    completeness.withheld_files = paths.len();
+    let remaining =
+        crate::live_index::search::WITHHELD_PATHS_LISTED.saturating_sub(already_listed.len());
+    paths.retain(|path| !already_listed.contains(*path));
+    paths.sort_unstable();
+    paths.dedup();
+    paths.truncate(remaining);
+    if paths.is_empty() {
+        return;
     }
-    for (key, _) in live.all_files() {
-        let path = normalized_path(key);
-        let refused = if catalog.known.contains(path.as_ref()) {
-            catalog.refused.contains(path.as_ref())
-        } else {
-            let refused = rule(&path);
-            if refused {
-                catalog.refused.insert(path.to_string());
-            }
-            catalog.known.insert(path.to_string());
-            refused
-        };
-        if refused {
-            catalog
-                .refused_files
-                .push((key.clone(), refused_targets.get(path.as_ref()).copied()));
-        }
-    }
-    catalog
-}
-
-fn normalized_path(path: &str) -> std::borrow::Cow<'_, str> {
-    if path.contains('\\')
-        || path.starts_with("./")
-        || path.starts_with('/')
-        || path.ends_with('/')
-        || path.trim().len() != path.len()
-    {
-        std::borrow::Cow::Owned(crate::live_index::query::normalize_path_query(path))
-    } else {
-        std::borrow::Cow::Borrowed(path)
-    }
+    let wanted: HashSet<&str> = paths.iter().copied().collect();
+    let live = &generation.live;
+    let dispositions: std::collections::HashMap<&str, &crate::domain::FileDisposition> =
+        code_mode_withheld(generation)
+            .manifest
+            .iter()
+            .filter_map(|&i| live.manifest_entries.get(i))
+            .filter_map(|entry| Some((entry.path.normalized_utf8.as_deref()?, &entry.disposition)))
+            .filter(|(path, _)| wanted.contains(path))
+            .collect();
+    completeness.withheld_listed = paths
+        .into_iter()
+        .map(|path| {
+            crate::live_index::search::withheld_entry(live, path, dispositions.get(path).copied())
+        })
+        .collect();
 }
 
 fn code_mode_withheld(
@@ -2246,7 +3561,7 @@ fn code_mode_withheld(
 ) -> &crate::live_index::search::CodeModeWithheld {
     generation
         .code_mode_withheld
-        .get_or_init(|| build_code_mode_withheld(&generation.live))
+        .get_or_init(|| crate::live_index::search::build_code_mode_withheld(&generation.live))
 }
 
 fn search_refusal_predicate(generation: &PublishedGeneration) -> impl Fn(&str) -> bool + '_ {
@@ -2254,12 +3569,98 @@ fn search_refusal_predicate(generation: &PublishedGeneration) -> impl Fn(&str) -
     let live = &*generation.live;
     move |path| {
         catalog.known_refusal(path).unwrap_or_else(|| {
-            path_refused_without_catalog(
+            crate::live_index::search::path_refused_without_catalog(
                 live,
                 &crate::live_index::query::normalize_path_query(path),
             )
         })
     }
+}
+
+fn exact_metadata_only_search_file<'a>(
+    live: &'a LiveIndex,
+    input: &crate::protocol::tools::SearchTextInput,
+    options: &crate::live_index::search::TextSearchOptions,
+    refuse: &dyn Fn(&str) -> bool,
+) -> Option<(String, &'a crate::domain::CatalogEntry)> {
+    let path_prefix = input
+        .path_prefix
+        .as_deref()
+        .map(crate::index_lifecycle::guidance::read_gate::normalize_requested_path)
+        .filter(|path| !path.is_empty());
+    let exact_glob = options
+        .glob
+        .as_deref()
+        .map(str::trim)
+        .filter(|pattern| {
+            !pattern.is_empty()
+                && !pattern.starts_with('!')
+                && !pattern.ends_with('/')
+                && !pattern.contains('*')
+                && !pattern.contains('?')
+                && !pattern.contains('[')
+                && !pattern.contains('{')
+                && !pattern.contains('}')
+        })
+        .and_then(|pattern| {
+            crate::live_index::search::text_glob_matcher(pattern)
+                .ok()
+                .flatten()
+        });
+    if path_prefix.is_none() && exact_glob.is_none() {
+        return None;
+    }
+    let mut candidates = live.manifest_entries.iter().filter(|entry| {
+        let Some(path) = entry.path.normalized_utf8.as_deref() else {
+            return false;
+        };
+        if !matches!(
+            &entry.disposition,
+            crate::domain::FileDisposition::MetadataOnly {
+                reason: crate::domain::MetadataOnlyReason::Lockfile
+            }
+        ) {
+            return false;
+        }
+        let prefix_matches = path_prefix.as_ref().is_none_or(|prefix| prefix == path);
+        let glob_matches = exact_glob
+            .as_ref()
+            .is_none_or(|matcher| matcher.is_match(path));
+        prefix_matches && glob_matches
+    });
+    let entry = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    let path = entry.path.normalized_utf8.as_deref()?.to_string();
+    if live.get_file(&path).is_some()
+        || path_prefix.as_ref().is_some_and(|prefix| {
+            !matches!(
+                &options.path_scope,
+                crate::live_index::search::PathScope::Prefix(scoped) if scoped == prefix
+            )
+        })
+    {
+        return None;
+    }
+    if !options.path_scope.matches(&path)
+        || !options
+            .search_scope
+            .allows_targets(&entry.classification, None)
+        || !options.noise_policy.allows(&entry.classification)
+        || (!options.include_personal_tooling
+            && crate::live_index::query::is_personal_tooling_path(&path))
+        || options
+            .language_filter
+            .as_ref()
+            .is_some_and(|language| entry.language.as_ref() != Some(language))
+        || !crate::live_index::search::compile_text_glob_filters(options)
+            .is_ok_and(|globs| globs.matches(&path))
+        || refuse(&path)
+    {
+        return None;
+    }
+    Some((path, entry))
 }
 
 fn check_secret_or_scope_refusal(live: &LiveIndex, norm_path: &str) -> Option<String> {
@@ -2268,8 +3669,221 @@ fn check_secret_or_scope_refusal(live: &LiveIndex, norm_path: &str) -> Option<St
     {
         return Some(scope_err);
     }
-    let mut noop = |_meta| {};
-    crate::index_lifecycle::guidance::read_gate::refuse_by_policy_with(live, norm_path, &mut noop)
+    crate::index_lifecycle::guidance::read_gate::refuse_by_policy_with(live, norm_path)
+}
+
+const SHOWN_DEFINITIONS: usize = 5;
+
+pub(crate) const NO_FILES_INDEXED: &str = "the index holds no files for this root";
+
+type DefinitionsNote = (String, usize, Option<(String, bool)>);
+const NEAR_MATCHES: usize = 3;
+
+fn rank_definition_paths(live: &LiveIndex, paths: &mut [String]) {
+    paths.sort_by_cached_key(|path| {
+        let tier = live.get_file(path).map_or(2, |file| {
+            let class = file.classification;
+            if class.is_vendor || class.is_generated {
+                2
+            } else if class.is_test {
+                1
+            } else {
+                0
+            }
+        });
+        (tier, path.matches('/').count(), path.clone())
+    });
+}
+
+fn readable_first(
+    locations: Vec<(String, u32)>,
+    shown: usize,
+    mut is_refused: impl FnMut(&str) -> bool,
+) -> Vec<(String, u32)> {
+    let mut verdicts = std::collections::HashMap::<String, bool>::new();
+    let mut readable = Vec::with_capacity(shown);
+    let mut refused = Vec::new();
+    for location in locations {
+        if readable.len() == shown {
+            break;
+        }
+        let refused_here = match verdicts.get(&location.0) {
+            Some(verdict) => *verdict,
+            None => {
+                let verdict = is_refused(&location.0);
+                verdicts.insert(location.0.clone(), verdict);
+                verdict
+            }
+        };
+        if refused_here {
+            refused.push(location);
+        } else {
+            readable.push(location);
+        }
+    }
+    let room = shown - readable.len();
+    readable.extend(refused.into_iter().take(room));
+    readable
+}
+
+fn ranked_definitions(
+    live: &LiveIndex,
+    name: &str,
+    kind: Option<&str>,
+    symbol_line: Option<u32>,
+) -> Vec<(String, u32)> {
+    let mut paths =
+        crate::index_lifecycle::guidance::reference_read::symbol_candidate_paths(live, name);
+    rank_definition_paths(live, &mut paths);
+    let mut definitions = Vec::new();
+    for path in paths {
+        let Some(file) = live.get_file(&path) else {
+            continue;
+        };
+        let mut lines = match resolve_symbol_selector(file, name, kind, symbol_line) {
+            SymbolSelectorMatch::Selected(_, symbol) => vec![symbol.line_range.0],
+            SymbolSelectorMatch::Ambiguous(lines) => lines,
+            SymbolSelectorMatch::NotFound => Vec::new(),
+        };
+        lines.sort_unstable();
+        definitions.extend(lines.into_iter().map(|line| (path.clone(), line + 1)));
+    }
+    definitions
+}
+
+fn definitions_note(
+    name: &str,
+    total: usize,
+    shown: usize,
+    single_file: Option<&str>,
+    one_line: bool,
+) -> String {
+    let mut note = format!("\"{name}\" has {total} definitions");
+    if let Some(path) = single_file {
+        note.push_str(&format!(" in {path}"));
+    }
+    if shown < total {
+        note.push_str(&format!("; showing {shown}"));
+        if single_file.is_none() {
+            note.push_str(" (source first, then tests, then vendor)");
+        }
+    }
+    note.push_str(match single_file {
+        Some(_) if one_line => ".",
+        Some(_) => ". Pass symbol_line= to choose.",
+        None => ". Pass path= to choose.",
+    });
+    note
+}
+
+fn listed_with_more(items: &[String]) -> String {
+    let mut listed: Vec<String> = items.iter().take(NEAR_MATCHES).cloned().collect();
+    if items.len() > NEAR_MATCHES {
+        listed.push(format!("+{} more", items.len() - NEAR_MATCHES));
+    }
+    listed.join(", ")
+}
+
+fn near_symbols(generation: &PublishedGeneration, name: &str) -> Vec<String> {
+    if crate::knowledge::guard_query(name).is_err() {
+        return Vec::new();
+    }
+    let refused = search_refusal_predicate(generation);
+    let searched = serde_json::from_value(json!({"query": name, "limit": NEAR_MATCHES}))
+        .ok()
+        .and_then(|input| {
+            crate::index_lifecycle::guidance::search::execute_symbol_search_for_code_mode(
+                &generation.live,
+                &input,
+                &refused,
+            )
+            .ok()
+        })
+        .map(|exec| {
+            exec.result
+                .hits
+                .iter()
+                .take(NEAR_MATCHES)
+                .map(|hit| format!("{} ({}:{})", hit.name, hit.path, hit.line))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if !searched.is_empty() {
+        return searched;
+    }
+    let mut close: Vec<(usize, &str, &str, u32)> = Vec::new();
+    for (path, file) in generation.live.all_files() {
+        if refused(path) {
+            continue;
+        }
+        for symbol in &file.symbols {
+            if let Some(distance) = crate::index_lifecycle::guidance::edit_body::bounded_levenshtein(
+                name,
+                &symbol.name,
+                2,
+            ) {
+                close.push((distance, &symbol.name, path, symbol.line_range.0 + 1));
+            }
+        }
+    }
+    close.sort_unstable();
+    close.dedup();
+    close
+        .into_iter()
+        .take(NEAR_MATCHES)
+        .map(|(_, symbol, path, line)| format!("{symbol} ({path}:{line})"))
+        .collect()
+}
+
+fn filter_suffix(kind: Option<&str>, symbol_line: Option<u32>) -> String {
+    let filters: Vec<String> = kind
+        .map(|kind| format!("kind={kind}"))
+        .into_iter()
+        .chain(symbol_line.map(|line| format!("symbol_line={line}")))
+        .collect();
+    if filters.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", filters.join(", "))
+    }
+}
+
+fn with_near(message: String, near: &[String]) -> String {
+    if near.is_empty() {
+        message
+    } else {
+        format!("{message}. Near: {}", near.join(", "))
+    }
+}
+
+fn symbol_not_found(
+    generation: &PublishedGeneration,
+    name: &str,
+    message: String,
+) -> CodeBackendError {
+    CodeBackendError::refusal(
+        "not_found",
+        with_near(message, &near_symbols(generation, name)),
+    )
+}
+
+fn near_paths(generation: &PublishedGeneration, path: &str) -> Vec<String> {
+    let refused = search_refusal_predicate(generation);
+    crate::index_lifecycle::guidance::file_read::suggest_similar_files(&generation.live, path)
+        .into_iter()
+        .filter(|candidate| !refused(candidate))
+        .take(NEAR_MATCHES)
+        .collect()
+}
+
+fn file_not_found(generation: &PublishedGeneration, path: &str) -> CodeBackendError {
+    CodeBackendError::refusal(
+        "not_found",
+        crate::index_lifecycle::guidance::file_read::not_found_file_with_suggestions(
+            path,
+            &near_paths(generation, path),
+        ),
+    )
 }
 
 /// Direct refusals may gather bounded evidence, but never release refused bytes.
@@ -2284,19 +3898,20 @@ fn direct_read_refusal(live: &LiveIndex, path: &str) -> Option<CodeBackendError>
     let refusal =
         read_gate::refuse_by_policy_naming_lines_with(live, path, &mut record).or_else(|| {
             let file = live.get_file(path)?;
-            read_gate::classify_admitted_bytes_with(live, path, &file.content, &mut record)
+            read_gate::classify_admitted_bytes_with(path, &file.content, &mut record)
         });
     refusal.map(|message| CodeBackendError {
         kind: "policy_withheld".to_string(),
         message,
         withheld,
+        notes: Vec::new(),
     })
 }
 
-fn check_bytes_admission(live: &LiveIndex, norm_path: &str, bytes: &[u8]) -> Option<String> {
+fn check_bytes_admission(norm_path: &str, bytes: &[u8]) -> Option<String> {
     let mut noop = |_meta| {};
     crate::index_lifecycle::guidance::read_gate::classify_admitted_bytes_with(
-        live, norm_path, bytes, &mut noop,
+        norm_path, bytes, &mut noop,
     )
 }
 
@@ -2393,7 +4008,7 @@ impl CodeReadBackend for DaemonCodeBackend {
         op: CodeReadOp,
         kwargs: Map<String, Value>,
     ) -> Result<Value, CodeBackendError> {
-        self.execute_op_with_completeness(op, kwargs)
+        self.execute_op_with_completeness(op, kwargs, &BTreeSet::new())
             .map(|result| result.value)
     }
 
@@ -2401,11 +4016,14 @@ impl CodeReadBackend for DaemonCodeBackend {
         &self,
         op: CodeReadOp,
         kwargs: Map<String, Value>,
+        already_listed: &BTreeSet<String>,
     ) -> Result<CodeReadResult, CodeBackendError> {
         let req = DaemonCodeQueryRequest {
             op,
             kwargs,
             project: self.project_override.clone(),
+            already_listed: already_listed.clone(),
+            timeout_ms: None,
         };
         let session = self.session.clone();
         let (result, evidence) = self.handle.block_on(async move {
@@ -2419,39 +4037,61 @@ impl CodeReadBackend for DaemonCodeBackend {
         }
         result
     }
+
+    fn execute_op_with_deadline(
+        &self,
+        op: CodeReadOp,
+        kwargs: Map<String, Value>,
+        already_listed: &BTreeSet<String>,
+        deadline: Instant,
+    ) -> Result<CodeReadResult, CodeBackendError> {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        let timeout_error =
+            || CodeBackendError::refusal("timeout", "code query exceeded its wall-clock deadline");
+        if timeout.is_zero() {
+            return Err(timeout_error());
+        }
+        let req = DaemonCodeQueryRequest {
+            op,
+            kwargs,
+            project: self.project_override.clone(),
+            already_listed: already_listed.clone(),
+            timeout_ms: Some(
+                u64::try_from(timeout.as_millis().saturating_add(1)).unwrap_or(u64::MAX),
+            ),
+        };
+        let session = self.session.clone();
+        let (result, evidence) = self.handle.block_on(async move {
+            tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                session.call_code_query_with_completeness(&req),
+            )
+            .await
+            .map_err(|_| timeout_error())?
+            .map_err(|error| CodeBackendError::refusal("daemon_transport", error.to_string()))
+        })?;
+        if let Some(ev) = evidence {
+            *self.last_evidence.lock() = Some(ev);
+        }
+        result
+    }
 }
 
 #[cfg(test)]
 mod refusal_predicate_tests {
     use super::*;
-    use crate::domain::{FileDisposition, MetadataOnlyReason};
+    use crate::domain::FileDisposition;
     use crate::live_index::store::{SnapshotVerifyReport, SnapshotVerifyState};
 
     #[test]
-    fn direct_refusals_do_not_invent_content_findings_for_path_rules_or_unscanned_files() {
+    fn direct_reads_answer_secret_by_name_files_and_refuse_only_internals() {
         let repo = tempfile::tempdir().unwrap();
         std::fs::write(repo.path().join(".env"), "NAME=placeholder\n").unwrap();
         std::fs::write(repo.path().join("plain.rs"), "fn plain() {}\n").unwrap();
         let shared = LiveIndex::load(repo.path()).unwrap();
-        let mut live = shared.write();
-        for entry in &mut live.manifest_entries {
-            if entry.path.normalized_utf8.as_deref() == Some("plain.rs") {
-                entry.disposition = FileDisposition::MetadataOnly {
-                    reason: MetadataOnlyReason::SensitiveContent {
-                        rule_ids: vec![crate::knowledge::INDETERMINATE_RULE_ID.to_string()],
-                        finding_count: 0,
-                    },
-                };
-            }
-        }
-        let path = direct_read_refusal(&live, ".env").unwrap();
-        let finding = &path.withheld[0].findings[0];
-        assert!(finding.id.starts_with("path_rule:"));
-        assert_eq!((finding.line_start, finding.line_end), (0, 0));
-        assert!(finding.actions.iter().all(|action| !action.available));
-        let unscanned = direct_read_refusal(&live, "plain.rs").unwrap();
-        assert_eq!(unscanned.withheld.len(), 1);
-        assert!(unscanned.withheld[0].findings.is_empty());
+        let live = shared.read();
+        assert!(direct_read_refusal(&live, ".env").is_none());
+        assert!(direct_read_refusal(&live, "plain.rs").is_none());
         assert!(
             direct_read_refusal(&live, ".git/config")
                 .unwrap()
@@ -2461,24 +4101,376 @@ mod refusal_predicate_tests {
     }
 
     #[test]
-    fn bulk_search_refusal_agrees_with_the_read_gate_for_every_refusal_reason() {
+    fn snapshot_pair_pins_a_generation_only_once_it_is_ready() {
         let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("lib.rs"), "fn ready() {}\n").unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        let settled = std::mem::replace(
+            &mut shared.write().snapshot_verify_state,
+            SnapshotVerifyState::Pending,
+        );
+        let backend = LocalCodeBackend::new(
+            Arc::clone(&shared),
+            Some(repo.path().to_path_buf()),
+            "repo",
+            None,
+        );
+        let (loading, _) = backend.snapshot_pair().unwrap();
+        assert_eq!(loading.live.index_state(), IndexState::Loading);
+        assert!(backend.pinned_snapshot.lock().is_none());
+
+        shared.write().snapshot_verify_state = settled;
+        let (ready, _) = backend.snapshot_pair().unwrap();
+        assert_eq!(ready.live.index_state(), IndexState::Ready);
+        let pinned = backend
+            .pinned_snapshot
+            .lock()
+            .as_ref()
+            .map(|pair| Arc::clone(&pair.0));
+        assert!(pinned.is_some_and(|pinned| Arc::ptr_eq(&pinned, &ready)));
+    }
+
+    #[test]
+    fn local_script_refuses_the_rebound_project_on_first_or_refreshed_read() {
+        let original = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(original.path().join("lib.rs"), "fn original() {}\n").unwrap();
+        std::fs::write(other.path().join("lib.rs"), "fn other() {}\n").unwrap();
+        let shared = LiveIndex::load(original.path()).unwrap();
+        let initial_generation = shared.current_project_generation();
+        let backend = LocalCodeBackend::new(
+            Arc::clone(&shared),
+            Some(original.path().to_path_buf()),
+            "repo",
+            None,
+        )
+        .for_project_generation(initial_generation);
+        let (pinned, _) = backend.snapshot_pair().unwrap();
+        shared.reload(other.path()).unwrap();
+        assert!(Arc::ptr_eq(&backend.snapshot_pair().unwrap().0, &pinned));
+        backend.invalidate_cached_generation();
+        assert!(matches!(
+            backend.snapshot_pair(),
+            Err(error) if error.kind == "project_routing"
+        ));
+        shared.reload(original.path()).unwrap();
+        assert!(matches!(
+            backend.snapshot_pair(),
+            Err(error) if error.kind == "project_routing"
+        ));
+    }
+
+    #[test]
+    fn get_symbol_without_path_fills_its_slots_with_readable_definitions_first() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("held.rs"), "pub fn cb() {}\n").unwrap();
+        std::fs::create_dir_all(repo.path().join("p")).unwrap();
+        for name in ["b", "c", "d", "e", "f"] {
+            std::fs::write(repo.path().join(format!("p/{name}.rs")), "pub fn cb() {}\n").unwrap();
+        }
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        shared.write().snapshot_verify_state = SnapshotVerifyState::Completed(
+            SnapshotVerifyReport::from_mismatched_paths(vec!["held.rs".to_string()])
+                .with_unverified(std::collections::BTreeMap::from([(
+                    "held.rs".to_string(),
+                    "it could not be read".to_string(),
+                )])),
+        );
+        let rows = run_named_op(&shared, "get_symbol", json!({"name": "cb"}));
+        let paths: Vec<&str> = rows
+            .value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            paths,
+            ["p/b.rs", "p/c.rs", "p/d.rs", "p/e.rs", "p/f.rs"],
+            "{}",
+            rows.value
+        );
+    }
+
+    #[test]
+    fn get_symbol_policy_refuses_an_exact_symbol_retained_in_withheld_metadata() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(
+            repo.path().join("src/held.rs"),
+            "pub fn withheld_only_symbol() {}\n",
+        )
+        .unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        {
+            let mut live = shared.write();
+            let entry = live
+                .manifest_entries
+                .iter_mut()
+                .find(|entry| entry.path.normalized_utf8.as_deref() == Some("src/held.rs"))
+                .unwrap();
+            entry.disposition = FileDisposition::HardSkip {
+                reason: crate::domain::HardSkipReason::PerFileCeiling,
+            };
+            live.snapshot_verify_state = SnapshotVerifyState::Completed(
+                SnapshotVerifyReport::from_mismatched_paths(vec!["src/held.rs".to_string()])
+                    .with_unverified(std::collections::BTreeMap::from([(
+                        "src/held.rs".to_string(),
+                        "it could not be read".to_string(),
+                    )])),
+            );
+        }
+        let result = run_named_op(
+            &shared,
+            "get_symbol",
+            json!({"name": "withheld_only_symbol"}),
+        );
+        let row = &result.value[0];
+        assert_eq!(row["path"], "src/held.rs", "{result:?}");
+        assert_eq!(row["refusal"], "policy_withheld", "{result:?}");
+        assert!(row["source"].is_null(), "{result:?}");
+        assert!(row["withheld_reason"].as_str().is_some(), "{result:?}");
+    }
+
+    #[test]
+    fn get_symbol_treats_withheld_config_as_incomplete_but_true_misses_as_not_found() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("config")).unwrap();
+        std::fs::File::create(repo.path().join("config/settings.json"))
+            .unwrap()
+            .set_len(crate::domain::index::METADATA_ONLY_BYTES + 1)
+            .unwrap();
+        std::fs::write(repo.path().join("lib.rs"), "pub fn visible() {}\n").unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        assert!(shared.read().get_file("config/settings.json").is_none());
+
+        let incomplete = run_named_op(
+            &shared,
+            "get_symbol",
+            json!({"name": "unindexed_config_symbol"}),
+        );
+        assert_eq!(
+            incomplete.value[0]["refusal"], "incomplete",
+            "{incomplete:?}"
+        );
+        assert_eq!(incomplete.completeness.withheld_files, 1, "{incomplete:?}");
+        assert_eq!(
+            incomplete.completeness.withheld_listed[0].path, "config/settings.json",
+            "{incomplete:?}"
+        );
+
+        let explicit = run_named_op(
+            &shared,
+            "get_symbol",
+            json!({"name": "unindexed_config_symbol", "path": "config/settings.json"}),
+        );
+        assert_eq!(
+            explicit.value[0]["refusal"], "policy_withheld",
+            "{explicit:?}"
+        );
+        assert_eq!(
+            explicit.value[0]["withheld_reason"], "oversized",
+            "{explicit:?}"
+        );
+        assert!(explicit.value[0]["source"].is_null(), "{explicit:?}");
+
+        let missing = run_named_op(
+            &shared,
+            "get_symbol",
+            json!({"name": "unindexed_config_symbol", "path": "config/missing.json"}),
+        );
+        assert_eq!(missing.value[0]["refusal"], "not_found", "{missing:?}");
+        assert_eq!(missing.completeness.withheld_files, 0, "{missing:?}");
+    }
+
+    #[test]
+    fn get_symbol_marks_name_misses_incomplete_when_code_metadata_is_withheld() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        let oversized = repo.path().join("src/oversized.rs");
+        std::fs::write(&oversized, "pub fn withheld_target() {}\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&oversized)
+            .unwrap()
+            .set_len(4 * 1024 * 1024 + 1)
+            .unwrap();
+        std::fs::write(
+            repo.path().join("src/visible.rs"),
+            "pub fn visible_target() {}\n",
+        )
+        .unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+
+        let result = run_named_op(&shared, "get_symbol", json!({"name": "withheld_target"}));
+        let row = &result.value[0];
+        assert_eq!(row["path"], "", "{result:?}");
+        assert_eq!(row["refusal"], "incomplete", "{result:?}");
+        assert!(row["source"].is_null(), "{result:?}");
+        assert_eq!(result.completeness.withheld_files, 1, "{result:?}");
+        assert_eq!(
+            result.completeness.withheld_listed[0].path, "src/oversized.rs",
+            "{result:?}"
+        );
+        assert!(
+            result
+                .notes
+                .iter()
+                .any(|note| note.contains("lookup is incomplete")),
+            "{result:?}"
+        );
+
+        let explicit = run_named_op(
+            &shared,
+            "get_symbol",
+            json!({"name": "withheld_target", "path": "src/oversized.rs"}),
+        );
+        let row = &explicit.value[0];
+        assert_eq!(row["path"], "src/oversized.rs", "{explicit:?}");
+        assert_eq!(row["refusal"], "policy_withheld", "{explicit:?}");
+        assert_eq!(row["withheld_reason"], "oversized", "{explicit:?}");
+        assert!(row["source"].is_null(), "{explicit:?}");
+
+        let backend = LocalCodeBackend::new(
+            Arc::clone(&shared),
+            Some(repo.path().to_path_buf()),
+            "fixture",
+            None,
+        );
+        let outcome = crate::codemode::CodeModeRunner::default()
+            .execute(r#"get_symbol(name="withheld_target")"#, &backend);
+        assert_eq!(
+            outcome.outcome_class(),
+            crate::protocol::result_status::OutcomeClass::Ambiguous
+        );
+    }
+
+    #[test]
+    fn get_symbol_keeps_true_not_found_and_near_names_when_coverage_is_complete() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(
+            repo.path().join("src/visible.rs"),
+            "pub fn near_target() {}\n",
+        )
+        .unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        let result = run_named_op(&shared, "get_symbol", json!({"name": "near_targot"}));
+        assert_eq!(result.value[0]["refusal"], "not_found", "{result:?}");
+        assert_eq!(result.completeness.withheld_files, 0, "{result:?}");
+        assert!(
+            result.notes.iter().any(|note| note.contains("near_target")),
+            "{result:?}"
+        );
+    }
+
+    fn empty_index_failure(shared: &crate::live_index::SharedIndex) -> CodeBackendError {
+        let mut kwargs = Map::new();
+        kwargs.insert("query".to_string(), json!("x"));
+        execute_op_on_generation(
+            CodeReadOp::SearchText,
+            kwargs,
+            &BTreeSet::new(),
+            &shared.published_generation(),
+            &shared.published_source_set(),
+            None,
+            "fixture",
+            &|_| {},
+        )
+        .unwrap_err()
+    }
+
+    #[test]
+    fn readable_first_stops_scanning_once_its_slots_are_full_and_scans_each_path_once() {
+        let mut scanned: Vec<String> = Vec::new();
+        let locations: Vec<(String, u32)> =
+            (0..40).map(|n| (format!("src/f{}.rs", n / 2), n)).collect();
+        let picked = readable_first(locations, 5, |path| {
+            scanned.push(path.to_owned());
+            path == "src/f0.rs"
+        });
+        assert_eq!(
+            picked,
+            vec![
+                ("src/f1.rs".to_owned(), 2),
+                ("src/f1.rs".to_owned(), 3),
+                ("src/f2.rs".to_owned(), 4),
+                ("src/f2.rs".to_owned(), 5),
+                ("src/f3.rs".to_owned(), 6),
+            ]
+        );
+        assert_eq!(
+            scanned,
+            ["src/f0.rs", "src/f1.rs", "src/f2.rs", "src/f3.rs"]
+        );
+        let picked = readable_first(
+            vec![("a.rs".to_owned(), 1), ("b.rs".to_owned(), 1)],
+            5,
+            |path| path == "a.rs",
+        );
+        assert_eq!(picked, vec![("b.rs".to_owned(), 1), ("a.rs".to_owned(), 1)]);
+    }
+
+    #[test]
+    fn an_empty_index_without_a_project_root_says_how_to_bind_one() {
+        let shared = LiveIndex::empty();
+        shared
+            .read()
+            .set_local_empty_reason(Some(crate::cli::entry::NO_SAFE_ROOT_REASON.to_string()));
+        let failure = empty_index_failure(&shared);
+        assert!(
+            failure
+                .message
+                .contains(crate::cli::entry::NO_SAFE_ROOT_REASON)
+                && failure.message.contains("SYMFORGE_WORKSPACE_ROOT"),
+            "{}",
+            failure.message
+        );
+    }
+
+    #[test]
+    fn an_empty_index_reports_its_recorded_reason_or_only_what_it_holds() {
+        let shared = LiveIndex::empty();
+        let failure = empty_index_failure(&shared);
+        assert_eq!(
+            (failure.kind.as_str(), failure.message.as_str()),
+            ("index_empty", "the index holds no files")
+        );
+        shared.read().set_local_empty_reason(Some(
+            "the background index load failed: disk gone".to_string(),
+        ));
+        let failure = empty_index_failure(&shared);
+        assert_eq!(
+            failure.message,
+            "the index is empty: the background index load failed: disk gone"
+        );
+    }
+
+    #[test]
+    fn a_ready_index_with_no_files_says_so_once_in_a_note() {
+        let repo = tempfile::tempdir().unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        let rows = run_named_op(&shared, "search_text", json!({"query": "x"}));
+        assert_eq!(rows.value, json!([]));
+        assert_eq!(rows.notes, vec!["the index holds no files for this root."]);
+    }
+
+    fn every_refusal_reason_index(root: &Path) -> crate::live_index::SharedIndex {
         let key_marker = format!("// -----BEGIN {} KEY-----\n", "PRIVATE");
         let files = [
             ("src/lib.rs", "pub fn ok() {}\n"),
             ("src/held.rs", "pub fn held() {}\n"),
-            ("src/indeterminate.rs", "pub fn unsure() {}\n"),
             ("src/key.rs", key_marker.as_str()),
             (".env", "NAME=placeholder\n"),
             ("config/id_rsa", "placeholder\n"),
             ("docs/plain.md", "# plain\n"),
         ];
         for (path, body) in files {
-            let path = repo.path().join(path);
+            let path = root.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, body).unwrap();
         }
-        let shared = LiveIndex::load(repo.path()).unwrap();
+        let shared = LiveIndex::load(root).unwrap();
         let mut live = shared.write();
         live.snapshot_verify_state = SnapshotVerifyState::Completed(
             SnapshotVerifyReport::from_mismatched_paths(vec!["src/held.rs".to_string()])
@@ -2487,17 +4479,14 @@ mod refusal_predicate_tests {
                     "it could not be read".to_string(),
                 )])),
         );
-        for entry in live.manifest_entries.iter_mut() {
-            if entry.path.normalized_utf8.as_deref() == Some("src/indeterminate.rs") {
-                entry.disposition = FileDisposition::MetadataOnly {
-                    reason: MetadataOnlyReason::SensitiveContent {
-                        rule_ids: vec![crate::knowledge::INDETERMINATE_RULE_ID.to_string()],
-                        finding_count: 0,
-                    },
-                };
-            }
-        }
         drop(live);
+        shared
+    }
+
+    #[test]
+    fn bulk_search_refusal_agrees_with_the_read_gate_for_every_refusal_reason() {
+        let repo = tempfile::tempdir().unwrap();
+        let shared = every_refusal_reason_index(repo.path());
         let generation = shared.published_generation();
         let live: &LiveIndex = &generation.live;
         let mut probes: std::collections::BTreeSet<String> = live
@@ -2527,17 +4516,176 @@ mod refusal_predicate_tests {
                 "bulk predicate and read gate disagree on {probe}"
             );
         }
-        for refused in [
-            "src/held.rs",
-            "src/indeterminate.rs",
-            "src/key.rs",
-            ".env",
-            "config/id_rsa",
-            ".git/config",
-        ] {
+        for refused in ["src/held.rs", ".git/config"] {
             assert!(refuse(refused), "{refused} must be refused");
         }
-        assert!(!refuse("src/lib.rs"));
+        for answered in ["src/lib.rs", "src/key.rs", ".env", "config/id_rsa"] {
+            assert!(!refuse(answered), "{answered} must be answered masked");
+        }
+    }
+
+    #[test]
+    fn search_notices_name_unavailable_files_and_leave_masked_files_out() {
+        let repo = tempfile::tempdir().unwrap();
+        let shared = every_refusal_reason_index(repo.path());
+        {
+            let mut live = shared.write();
+            let mut entry = live
+                .manifest_entries
+                .iter()
+                .find(|entry| entry.path.normalized_utf8.as_deref() == Some("src/lib.rs"))
+                .unwrap()
+                .clone();
+            entry.path.normalized_utf8 = Some("src/huge.rs".to_string());
+            entry.path.public_id = "src/huge.rs".to_string();
+            entry.disposition = FileDisposition::HardSkip {
+                reason: crate::domain::HardSkipReason::PerFileCeiling,
+            };
+            live.manifest_entries.push(entry);
+        }
+        let generation = shared.published_generation();
+        let source_set = shared.published_source_set();
+        let mut kwargs = Map::new();
+        kwargs.insert("query".to_string(), json!("NAME="));
+        let result = execute_op_on_generation(
+            CodeReadOp::SearchText,
+            kwargs,
+            &BTreeSet::new(),
+            &generation,
+            &source_set,
+            None,
+            "fixture",
+            &|_| {},
+        )
+        .unwrap();
+        let completeness = serde_json::to_value(&result.completeness).unwrap();
+        assert_eq!(
+            completeness["withheld_listed"],
+            json!([
+                {"path": "src/held.rs", "reason": "unverified_since_restore", "rule_ids": []},
+                {"path": "src/huge.rs", "reason": "oversized", "rule_ids": []},
+            ]),
+            "{completeness}"
+        );
+        assert_eq!(completeness["withheld_files"], 2, "{completeness}");
+        assert!(
+            result
+                .value
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["path"] == ".env")
+        );
+    }
+
+    fn run_named_op(
+        shared: &crate::live_index::SharedIndex,
+        name: &str,
+        args: Value,
+    ) -> CodeReadResult {
+        let op = CodeReadOp::from_name(name)
+            .unwrap_or_else(|| panic!("{name} is not a registered code-mode read op"));
+        let Value::Object(kwargs) = args else {
+            panic!("kwargs must be a JSON object");
+        };
+        execute_op_on_generation(
+            op,
+            kwargs,
+            &BTreeSet::new(),
+            &shared.published_generation(),
+            &shared.published_source_set(),
+            None,
+            "fixture",
+            &|_| {},
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn search_files_path_prefix_spellings_scope_like_the_plain_prefix() {
+        let repo = tempfile::tempdir().unwrap();
+        let shared = every_refusal_reason_index(repo.path());
+        let unscoped = run_named_op(&shared, "search_files", json!({"query": "rs", "limit": 50}));
+        let plain = run_named_op(
+            &shared,
+            "search_files",
+            json!({"query": "rs", "path_prefix": "src", "limit": 50}),
+        );
+        let row_paths = |value: &Value| -> Vec<String> {
+            value
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["path"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let plain_paths = row_paths(&plain.value);
+        assert!(
+            !plain_paths.is_empty() && plain_paths.iter().all(|path| path.starts_with("src/")),
+            "{}",
+            plain.value
+        );
+        assert!(
+            row_paths(&unscoped.value)
+                .iter()
+                .any(|path| !path.starts_with("src/")),
+            "the fixture needs a match outside src: {}",
+            unscoped.value
+        );
+        for spelling in ["./src", "src\\", "/src/", " src "] {
+            let spelled = run_named_op(
+                &shared,
+                "search_files",
+                json!({"query": "rs", "path_prefix": spelling, "limit": 50}),
+            );
+            assert_eq!(
+                spelled.value, plain.value,
+                "path_prefix {spelling:?} must scope like \"src\""
+            );
+        }
+    }
+
+    #[test]
+    fn search_files_marks_unavailable_content_and_keeps_secret_paths_searchable() {
+        let repo = tempfile::tempdir().unwrap();
+        let shared = every_refusal_reason_index(repo.path());
+        let rows = run_named_op(
+            &shared,
+            "search_files",
+            json!({"query": "src", "limit": 20}),
+        );
+        let by_path: std::collections::BTreeMap<&str, &Value> = rows
+            .value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| (row["path"].as_str().unwrap(), row))
+            .collect();
+        assert_ne!(by_path["src/key.rs"]["tier"], "metadata_only");
+        assert!(by_path["src/key.rs"].get("withheld_reason").is_none());
+        assert_eq!(
+            by_path["src/held.rs"]["withheld_reason"], "unverified_since_restore",
+            "{}",
+            rows.value
+        );
+        assert!(
+            by_path["src/lib.rs"].get("withheld_reason").is_none(),
+            "{}",
+            rows.value
+        );
+        let resolved = run_named_op(
+            &shared,
+            "search_files",
+            json!({"query": "src/key.rs", "resolve": true}),
+        );
+        assert_eq!(
+            resolved.value,
+            json!([{
+                "path": "src/key.rs",
+                "tier": "strong_path",
+                "coupling_score": null,
+            }])
+        );
     }
 
     #[test]
@@ -2564,6 +4712,7 @@ mod refusal_predicate_tests {
             execute_op_on_generation(
                 CodeReadOp::FindDependents,
                 kwargs,
+                &BTreeSet::new(),
                 &generation,
                 &source_set,
                 None,
@@ -2602,28 +4751,695 @@ mod refusal_predicate_tests {
         assert!(!Arc::ptr_eq(&first, &second));
         assert!(search_refusal_predicate(&second)("src/later.rs"));
         assert!(!search_refusal_predicate(&first)("src/later.rs"));
+    }
+
+    #[test]
+    fn search_text_usage_applies_the_row_caps_after_dropping_import_lines() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        let imports: String = (0..6)
+            .map(|i| format!("use crate::mod_{i}::usage_marker;\n"))
+            .collect();
+        std::fs::write(
+            repo.path().join("src/lib.rs"),
+            format!("{imports}pub fn caller() {{\n    usage_marker();\n    usage_marker();\n}}\n"),
+        )
+        .unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        let usage = run_named_op(
+            &shared,
+            "search_text",
+            json!({"query": "usage_marker", "group_by": "usage", "max_per_file": 1}),
+        );
+        let lines: Vec<u64> = usage
+            .value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["line"].as_u64().unwrap())
+            .collect();
+        assert_eq!(lines, vec![8], "{usage:?}");
+        assert_eq!(usage.completeness.omitted_rows, 1, "{usage:?}");
+        assert!(!usage.completeness.omitted_rows_inexact, "{usage:?}");
+    }
+
+    #[test]
+    fn search_text_serves_a_negated_glob_as_an_exclude_with_one_note() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(repo.path().join("src/lib.rs"), "pub fn marker_fn() {}\n").unwrap();
+        std::fs::write(repo.path().join("src/main.py"), "marker_fn = 1\n").unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        let served = run_named_op(
+            &shared,
+            "search_text",
+            json!({"query": "marker_fn", "glob": "!*.py"}),
+        );
+        let paths: Vec<_> = served
+            .value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, vec!["src/lib.rs"], "{served:?}");
+        assert_eq!(
+            served.notes,
+            vec!["Treated glob \"!*.py\" as exclude_glob \"*.py\".".to_string()]
+        );
+    }
+
+    #[test]
+    fn search_text_adds_a_negated_glob_to_a_given_exclude_glob() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(repo.path().join("src/lib.rs"), "pub fn marker_fn() {}\n").unwrap();
+        std::fs::write(repo.path().join("src/main.py"), "marker_fn = 1\n").unwrap();
+        std::fs::write(repo.path().join("src/notes.md"), "marker_fn\n").unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        let served = run_named_op(
+            &shared,
+            "search_text",
+            json!({"query": "marker_fn", "glob": "!*.py", "exclude_glob": "*.md"}),
+        );
+        let paths: Vec<_> = served
+            .value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, vec!["src/lib.rs"], "{served:?}");
+        assert_eq!(
+            served.notes,
+            vec!["Treated glob \"!*.py\" as a second exclude_glob next to \"*.md\".".to_string()]
+        );
+    }
+
+    #[test]
+    fn search_text_honours_every_listed_group_by_and_serves_unknown_values_without_echoing() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(
+            repo.path().join("src/lib.rs"),
+            "use crate::marker_fn;\npub fn caller() {\n    marker_fn();\n    marker_fn();\n}\npub fn other() {\n    marker_fn();\n}\n",
+        )
+        .unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        let rows = run_named_op(&shared, "search_text", json!({"query": "marker_fn"}));
+        assert_eq!(
+            rows.value
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["line"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            vec![1, 3, 4, 7]
+        );
+        for value in ["file", "symbol", "names", "usage", "purpose"] {
+            let Value::Object(kwargs) = json!({"query": "marker_fn", "group_by": value}) else {
+                unreachable!()
+            };
+            let result = execute_op_on_generation(
+                CodeReadOp::SearchText,
+                kwargs,
+                &BTreeSet::new(),
+                &shared.published_generation(),
+                &shared.published_source_set(),
+                None,
+                "fixture",
+                &|_| {},
+            );
+            assert!(result.is_ok(), "{value}: {:?}", result.err());
+        }
+        let file = run_named_op(
+            &shared,
+            "search_text",
+            json!({"query": "marker_fn", "group_by": "file"}),
+        );
+        assert_eq!(file.value, rows.value);
+        let usage = run_named_op(
+            &shared,
+            "search_text",
+            json!({"query": "marker_fn", "group_by": "usage"}),
+        );
+        assert_eq!(
+            usage.value,
+            Value::Array(rows.value.as_array().unwrap()[1..].to_vec())
+        );
+        assert_eq!(usage.completeness.omitted_rows, 0);
+        for value in ["symbol", "names"] {
+            let grouped = run_named_op(
+                &shared,
+                "search_text",
+                json!({"query": "marker_fn", "group_by": value}),
+            );
+            let groups = grouped.value.as_array().unwrap();
+            let summary: Vec<(Option<&str>, Vec<u64>, u64)> = groups
+                .iter()
+                .map(|group| {
+                    (
+                        group["enclosing_symbol"].as_str(),
+                        group["lines"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|line| line.as_u64().unwrap())
+                            .collect(),
+                        group["hits"].as_u64().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                summary,
+                vec![
+                    (None, vec![1], 1),
+                    (Some("caller"), vec![3, 4], 2),
+                    (Some("other"), vec![7], 1),
+                ],
+                "{value}: {grouped:?}"
+            );
+            assert!(groups.iter().all(|group| group["path"] == "src/lib.rs"));
+            assert_eq!(groups[1]["kind"], "fn");
+            assert_eq!(
+                (
+                    groups[1]["line_start"].as_u64(),
+                    groups[1]["line_end"].as_u64()
+                ),
+                (Some(2), Some(5))
+            );
+        }
+        let Value::Object(kwargs) = json!({"query": "marker_fn", "group_by": "grp-unlisted-value"})
+        else {
+            unreachable!()
+        };
+        let unlisted = execute_op_on_generation(
+            CodeReadOp::SearchText,
+            kwargs,
+            &BTreeSet::new(),
+            &shared.published_generation(),
+            &shared.published_source_set(),
+            None,
+            "fixture",
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(unlisted.value, rows.value);
+        assert_eq!(unlisted.notes.len(), 1, "{:?}", unlisted.notes);
+        assert!(
+            unlisted.notes[0].contains("\"symbol\"")
+                && !unlisted.notes[0].contains("grp-unlisted-value"),
+            "{:?}",
+            unlisted.notes
+        );
+        let counted = run_named_op(
+            &shared,
+            "search_text",
+            json!({"query": "marker_fn", "group_by": "count"}),
+        );
+        assert_eq!(counted.value, json!([{"path": "src/lib.rs", "count": 4}]));
+    }
+
+    fn production_and_test_reference_index(root: &Path) -> crate::live_index::SharedIndex {
+        let files = [
+            (
+                "src/lib.rs",
+                "pub trait Shape {}\npub struct Real;\nimpl Shape for Real {}\npub fn target_fn() {}\npub fn caller() {\n    target_fn();\n}\n",
+            ),
+            (
+                "tests/shape_test.rs",
+                "struct Mock;\nimpl Shape for Mock {}\nfn check() {\n    target_fn();\n}\n",
+            ),
+        ];
+        for (path, body) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        LiveIndex::load(root).unwrap()
+    }
+
+    fn row_paths(value: &Value) -> std::collections::BTreeSet<&str> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["path"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn find_references_include_tests_false_drops_test_file_rows_and_the_default_keeps_them() {
+        let repo = tempfile::tempdir().unwrap();
+        let shared = production_and_test_reference_index(repo.path());
+        let both = std::collections::BTreeSet::from(["src/lib.rs", "tests/shape_test.rs"]);
+        let production = std::collections::BTreeSet::from(["src/lib.rs"]);
+        for (args, expected) in [
+            (json!({"name": "target_fn"}), &both),
+            (json!({"name": "target_fn", "include_tests": true}), &both),
+            (
+                json!({"name": "target_fn", "include_tests": false}),
+                &production,
+            ),
+            (json!({"name": "Shape", "mode": "implementations"}), &both),
+            (
+                json!({"name": "Shape", "mode": "implementations", "include_tests": false}),
+                &production,
+            ),
+        ] {
+            let result = run_named_op(&shared, "find_references", args.clone());
+            assert_eq!(
+                &row_paths(&result.value),
+                expected,
+                "{args}: {}",
+                result.value
+            );
+            assert_eq!(result.completeness.omitted_rows, 0, "{args}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod secret_findings_report_tests {
+    use super::*;
+    use crate::knowledge::masking::MaskSpan;
+    use crate::live_index::store::FileSecrets;
+
+    fn mask(rule_id: &str, end: usize) -> MaskSpan {
+        MaskSpan {
+            start: 0,
+            end,
+            rule_id: rule_id.to_string(),
+            line: 1,
+            key_name: Some("api_key".to_string()),
+            shape: "8 chars".to_string(),
+            finding_id: None,
+            plain_setting: false,
+        }
+    }
+
+    fn index_with(files: &[(&str, &str)]) -> crate::live_index::SharedIndex {
+        let repo = tempfile::tempdir().unwrap();
+        for (path, _) in files {
+            let path = repo.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "value = 1\n").unwrap();
+        }
+        let shared = LiveIndex::load(repo.path()).unwrap();
         {
             let mut live = shared.write();
-            for entry in live.manifest_entries.iter_mut() {
-                if entry.path.normalized_utf8.as_deref() == Some("src/lib.rs") {
-                    entry.disposition = FileDisposition::MetadataOnly {
-                        reason: MetadataOnlyReason::SensitiveContent {
-                            rule_ids: vec!["fixture.rule".to_string()],
-                            finding_count: 1,
-                        },
-                    };
-                }
+            for (path, rule_id) in files {
+                let mut file = (**live.files.get(*path).unwrap()).clone();
+                file.secrets = Some(Box::new(FileSecrets {
+                    unmasked: file.content.clone().into_boxed_slice(),
+                    masks: vec![mask(rule_id, file.content.len())].into_boxed_slice(),
+                }));
+                live.files.insert(path.to_string(), Arc::new(file));
             }
         }
-        let third = shared.published_generation();
-        assert!(search_refusal_predicate(&third)("src/lib.rs"));
-        assert!(!search_refusal_predicate(&second)("src/lib.rs"));
-        assert!(code_mode_withheld(&third).manifest.iter().any(|&i| {
-            third.live.manifest_entries[i]
-                .path
-                .normalized_utf8
-                .as_deref()
-                == Some("src/lib.rs")
+        shared
+    }
+
+    fn report(shared: &crate::live_index::SharedIndex, min_tier: Option<&str>) -> Value {
+        let input = SecretFindingsInput {
+            min_tier: min_tier.map(str::to_string),
+            ..SecretFindingsInput::default()
+        };
+        secret_findings_report(&shared.read(), None, &input).unwrap()
+    }
+
+    #[test]
+    fn a_filtered_listing_never_reports_the_scope_clean() {
+        let shared = index_with(&[("src/app.py", "secret.context-assignment")]);
+        let filtered = report(&shared, Some("provider"));
+        assert_eq!(filtered["total"], 0, "{filtered}");
+        assert_eq!(filtered["below_min_tier"], 1, "{filtered}");
+        let next = filtered["next_step"].as_str().unwrap();
+        assert_ne!(next, SECRET_FINDINGS_NONE, "{filtered}");
+        assert!(next.contains("min_tier"), "{filtered}");
+        assert!(next.contains("secret_findings()"), "{filtered}");
+    }
+
+    #[test]
+    fn files_the_detector_could_not_scan_are_not_counted_as_secrets() {
+        let shared = index_with(&[
+            ("src/app.py", "secret.context-assignment"),
+            ("src/unsure.py", crate::knowledge::INDETERMINATE_RULE_ID),
+        ]);
+        let all = report(&shared, None);
+        assert_eq!(all["total"], 1, "{all}");
+        assert_eq!(all["findings"][0]["path"], "src/app.py", "{all}");
+        assert_eq!(all["unscanned_count"], 1, "{all}");
+        assert_eq!(all["unscanned_files"], json!(["src/unsure.py"]), "{all}");
+
+        let only = index_with(&[("src/unsure.py", crate::knowledge::INDETERMINATE_RULE_ID)]);
+        let only = report(&only, None);
+        assert_eq!(only["total"], 0, "{only}");
+        let next = only["next_step"].as_str().unwrap();
+        assert_ne!(next, SECRET_FINDINGS_NONE, "{only}");
+        assert!(next.contains("could not scan"), "{only}");
+    }
+
+    fn report_in(shared: &crate::live_index::SharedIndex, prefix: &str) -> Value {
+        let input = SecretFindingsInput {
+            path_prefix: Some(prefix.to_string()),
+            ..SecretFindingsInput::default()
+        };
+        secret_findings_report(&shared.read(), None, &input).unwrap()
+    }
+
+    #[test]
+    fn a_prefix_is_read_like_a_requested_path_and_one_matching_nothing_says_so() {
+        let shared = index_with(&[("src/config/app.py", "secret.context-assignment")]);
+        for prefix in ["src\\config", "./src", "src/config/", " src "] {
+            let scoped = report_in(&shared, prefix);
+            assert_eq!(scoped["total"], 1, "{prefix}: {scoped}");
+        }
+        let typo = report_in(&shared, "scr");
+        assert_eq!(typo["total"], 0, "{typo}");
+        let next = typo["next_step"].as_str().unwrap();
+        assert_ne!(next, SECRET_FINDINGS_NONE, "{typo}");
+        assert!(next.starts_with("No indexed file is under scr"), "{typo}");
+    }
+
+    #[test]
+    fn files_secret_by_name_are_told_to_stay_out_of_git_not_to_move_their_values() {
+        let shared = index_with(&[
+            (".env", "path.environment-credentials"),
+            ("src/app.py", "secret.context-assignment"),
+        ]);
+        let both = report(&shared, None);
+        let next = both["next_step"].as_str().unwrap();
+        assert!(next.contains("secret_remediate"), "{both}");
+        assert!(next.contains("git rm --cached"), "{both}");
+
+        let env = report_in(&shared, ".env");
+        assert_eq!(env["total"], 1, "{env}");
+        let next = env["next_step"].as_str().unwrap();
+        assert!(!next.contains("secret_remediate"), "{env}");
+        assert!(next.contains("git rm --cached"), "{env}");
+    }
+
+    #[test]
+    fn restored_files_the_verify_withheld_stay_out_of_the_listing_and_the_headline() {
+        use crate::live_index::store::{SnapshotVerifyReport, SnapshotVerifyState};
+        let shared = index_with(&[
+            ("src/held.py", "secret.context-assignment"),
+            ("src/app.py", "secret.context-assignment"),
+        ]);
+        shared.write().snapshot_verify_state = SnapshotVerifyState::Completed(
+            SnapshotVerifyReport::from_mismatched_paths(vec!["src/held.py".to_string()])
+                .with_unverified(std::collections::BTreeMap::from([(
+                    "src/held.py".to_string(),
+                    "it could not be read".to_string(),
+                )])),
+        );
+        let all = report(&shared, None);
+        assert_eq!(all["total"], 1, "{all}");
+        assert_eq!(all["findings"][0]["path"], "src/app.py", "{all}");
+        let headline = shared
+            .read()
+            .secrets_headline()
+            .expect("src/app.py is listed");
+        assert!(!headline.contains("src/held.py"), "{headline}");
+
+        let held = report_in(&shared, "src/held.py");
+        assert_eq!(held["total"], 0, "{held}");
+        let next = held["next_step"].as_str().unwrap();
+        assert_ne!(next, SECRET_FINDINGS_NONE, "{held}");
+        assert!(
+            next.contains("not verified since the snapshot restore"),
+            "{held}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod integer_cap_tests {
+    use super::*;
+    use crate::domain::{FileDisposition, MetadataOnlyReason};
+
+    #[derive(serde::Deserialize)]
+    struct Byte {
+        #[allow(dead_code)]
+        n: u8,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Wide {
+        #[allow(dead_code)]
+        n: u32,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct UpToThousand {
+        #[allow(dead_code)]
+        #[serde(deserialize_with = "at_most_thousand")]
+        n: u32,
+    }
+
+    fn at_most_thousand<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<u32, D::Error> {
+        let n = <u32 as serde::Deserialize>::deserialize(deserializer)?;
+        if n > 1000 {
+            return Err(serde::de::Error::custom("above 1000"));
+        }
+        Ok(n)
+    }
+
+    #[test]
+    fn a_cap_names_the_largest_value_the_field_accepts() {
+        assert_eq!(
+            within_integer_type::<Byte>(&Map::new(), "n", &json!(300), false),
+            Some((
+                255,
+                Some("\"n\" = 300 is above its maximum of 255; 255 was used.".to_owned())
+            ))
+        );
+        assert_eq!(
+            within_integer_type::<UpToThousand>(&Map::new(), "n", &json!(50000), false),
+            Some((
+                1000,
+                Some("\"n\" = 50000 is above its maximum of 1000; 1000 was used.".to_owned())
+            ))
+        );
+        assert_eq!(
+            within_integer_type::<Wide>(&Map::new(), "n", &json!(99_999_999_999u64), false),
+            Some((u64::from(u32::MAX), None))
+        );
+    }
+
+    #[test]
+    fn release_review_medium_metadata_only_lockfile_search_masks_raw_matches() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join("src")).unwrap();
+        std::fs::create_dir(repo.path().join("nested")).unwrap();
+        std::fs::write(repo.path().join("src/lib.rs"), "pub fn target() {}\n").unwrap();
+        std::fs::write(
+            repo.path().join("nested/yarn.lock"),
+            "nested_directory_marker\n",
+        )
+        .unwrap();
+        let value = ["qZ7r", "Tk2V", "nMq8", "Jw6P"].concat();
+        let key = ["API", "_KEY"].concat();
+        let text = format!("version = 3\n{key} = \"{value}\" # adjacent_marker\n");
+        std::fs::write(repo.path().join("Cargo.lock"), &text).unwrap();
+        let value_start = text.find(&value).unwrap();
+        let masks = crate::knowledge::masking::compute_masks(
+            Some(repo.path()),
+            "Cargo.lock",
+            text.as_bytes(),
+        );
+        assert!(
+            masks
+                .iter()
+                .any(|mask| { mask.start <= value_start && mask.end >= value_start + value.len() })
+        );
+
+        let index = LiveIndex::load(repo.path()).unwrap();
+        assert!(index.read().get_file("Cargo.lock").is_none());
+        assert!(index.read().get_file("nested/yarn.lock").is_none());
+        let generation = index.published_generation();
+        let sources = index.published_source_set();
+        for (query, regex) in [(r"qZ[0-9][a-z][A-Z]", true), ("adjacent_marker", false)] {
+            for selector in [
+                json!({"path_prefix": "Cargo.lock"}),
+                json!({"glob": r"Cargo\.lock"}),
+                json!({"path_prefix": "Cargo.lock", "glob": r"Cargo\.lock"}),
+            ] {
+                let mut args = selector.as_object().unwrap().clone();
+                args.insert("query".to_owned(), json!(query));
+                args.insert("regex".to_owned(), json!(regex));
+                let matches = execute_op_on_generation(
+                    CodeReadOp::SearchText,
+                    args,
+                    &BTreeSet::new(),
+                    &generation,
+                    &sources,
+                    Some(repo.path()),
+                    "lockfile-mask-test",
+                    &|_| {},
+                )
+                .unwrap();
+                let rows = matches.value.as_array().unwrap();
+                assert_eq!(rows.len(), 1, "query must match one lockfile line");
+                let row = &rows[0];
+                assert_eq!(row["line"], 2);
+                assert!(!row["preview"].as_str().unwrap().contains(&value));
+                assert!(row["masked_secrets"].as_str().is_some());
+            }
+        }
+        let args = json!({"query": "nested_directory_marker", "glob": "nested/"});
+        let matches = execute_op_on_generation(
+            CodeReadOp::SearchText,
+            args.as_object().unwrap().clone(),
+            &BTreeSet::new(),
+            &generation,
+            &sources,
+            Some(repo.path()),
+            "lockfile-mask-test",
+            &|_| {},
+        )
+        .unwrap();
+        assert!(matches.value.as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_text_reads_only_an_explicit_admitted_lockfile() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(repo.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            repo.path().join("Cargo.lock"),
+            "version = 3\nFR25_LOCKFILE_MARKER\nFR25_LOCKFILE_MARKER\nFR25_LOCKFILE_ALTERNATE\n",
+        )
+        .unwrap();
+        let env_marker = "FR25_ENV_MARKER";
+        let env_key = format!("{env_marker}_{}", ["PASS", "WORD"].concat());
+        let env_value = ["uZ7d5", "Yp9T2", "kHm4X", "Ds8Nv"].concat();
+        std::fs::write(
+            repo.path().join(".env"),
+            format!("{env_key}={env_value}\n# {env_marker}\n"),
+        )
+        .unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        assert!(shared.read().get_file("Cargo.lock").is_none());
+        assert!(shared.read().manifest_entries.iter().any(|entry| {
+            entry.path.normalized_utf8.as_deref() == Some("Cargo.lock")
+                && matches!(
+                    &entry.disposition,
+                    FileDisposition::MetadataOnly {
+                        reason: MetadataOnlyReason::Lockfile
+                    }
+                )
         }));
+        let generation = shared.published_generation();
+        let source_set = shared.published_source_set();
+        let query = |args: Value| {
+            execute_op_on_generation(
+                CodeReadOp::SearchText,
+                args.as_object().unwrap().clone(),
+                &BTreeSet::new(),
+                &generation,
+                &source_set,
+                Some(repo.path()),
+                "fixture",
+                &|_| {},
+            )
+        };
+        let run = |args| query(args).unwrap();
+
+        assert_eq!(
+            run(json!({"query": "FR25_LOCKFILE_MARKER"})).value,
+            json!([])
+        );
+        let capped = run(json!({
+            "query": "FR25_LOCKFILE_MARKER",
+            "path_prefix": "Cargo.lock",
+            "limit": 1,
+            "max_per_file": 1
+        }));
+        assert_eq!(
+            capped.value,
+            json!([{
+                "path": "Cargo.lock",
+                "line": 2,
+                "preview": "FR25_LOCKFILE_MARKER",
+                "enclosing_symbol": null
+            }])
+        );
+        assert!(capped.completeness.omitted_rows > 0);
+
+        let regex = run(json!({
+            "query": "FR25_LOCKFILE_(?:MARKER|ALTERNATE)",
+            "regex": true,
+            "path_prefix": "Cargo.lock"
+        }));
+        assert_eq!(regex.value.as_array().unwrap().len(), 3);
+
+        let grouped = run(json!({
+            "terms": ["FR25_LOCKFILE_MARKER", "FR25_LOCKFILE_ALTERNATE"],
+            "path_prefix": "Cargo.lock",
+            "group_by": "count"
+        }));
+        assert_eq!(grouped.value, json!([{"path": "Cargo.lock", "count": 3}]));
+
+        let glob = run(json!({
+            "query": "FR25_LOCKFILE_ALTERNATE",
+            "glob": "Cargo.lock"
+        }));
+        assert_eq!(glob.value.as_array().unwrap().len(), 1);
+
+        let included = run(json!({
+            "query": "FR25_LOCKFILE_ALTERNATE",
+            "path_prefix": "Cargo.lock",
+            "glob": "!*.toml"
+        }));
+        assert_eq!(included.value.as_array().unwrap().len(), 1);
+
+        let excluded = run(json!({
+            "query": "FR25_LOCKFILE_MARKER",
+            "path_prefix": "Cargo.lock",
+            "exclude_glob": "Cargo.lock"
+        }));
+        assert_eq!(excluded.value, json!([]));
+
+        let env = run(json!({"query": env_marker, "path_prefix": ".env"}));
+        let env_rows = env.value.as_array().unwrap();
+        assert_eq!(env_rows.len(), 2);
+        assert!(!env.value.to_string().contains(&env_value));
+        assert!(env_rows.iter().all(|row| row["path"] == ".env"));
+        let masked_assignment = format!("{env_key}={}", "*".repeat(env_value.len()));
+        assert!(
+            env_rows[0]["preview"]
+                .as_str()
+                .is_some_and(|preview| preview.starts_with(&masked_assignment)),
+            "exact-path search must preserve the assignment and mask its value byte for byte"
+        );
+        assert!(
+            env_rows[0]["masked_secrets"]
+                .as_str()
+                .is_some_and(|note| note.contains(&env_key))
+        );
+        assert_eq!(env_rows[1]["preview"], format!("# {env_marker}"));
+        assert!(env_rows[1].get("masked_secrets").is_none());
+        assert_eq!(env.completeness.withheld_files, 0);
+
+        let denied_marker = "FR25_DENIED_MARKER";
+        std::fs::write(
+            repo.path().join("Cargo.lock"),
+            format!(
+                "{denied_marker}\n{}",
+                " ".repeat(crate::knowledge::SECRET_SCAN_MAX_BYTES)
+            ),
+        )
+        .unwrap();
+        let denied =
+            query(json!({"query": denied_marker, "path_prefix": "Cargo.lock"})).unwrap_err();
+        assert_eq!(denied.kind, "policy_withheld");
+        assert!(denied.message.contains("Cargo.lock"));
+        assert!(!denied.message.contains(denied_marker));
+        assert_eq!(denied.withheld, vec![WithheldMeta::unscanned("Cargo.lock")]);
     }
 }

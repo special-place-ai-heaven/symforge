@@ -215,7 +215,13 @@ impl DeferredStdioServer {
         // refuses it, ready or not: its router is the shell's.
         super::surface_probe::enforce_compact_surface(request.name.as_ref())?;
         if !self.shell.tool_router.has_route(request.name.as_ref()) {
-            return Err(ErrorData::invalid_params("tool not found", None));
+            let tools = self.shell.tool_router.list_all();
+            let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+            let message = match super::tool_contract::did_you_mean(request.name.as_ref(), &names) {
+                Some(near) => format!("tool '{}' not found; did you mean '{near}'?", request.name),
+                None => "tool not found".to_owned(),
+            };
+            return Err(ErrorData::invalid_params(message, None));
         }
         let diagnostic = matches!(
             request.name.as_ref(),
@@ -408,36 +414,6 @@ impl ServerHandler for DeferredStdioServer {
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::ReadResourceDirectoryResult, ErrorData> {
         self.shell.read_resource_directory(request, context).await
-    }
-
-    async fn get_task(
-        &self,
-        request: rmcp::model::GetTaskParams,
-        context: RequestContext<RoleServer>,
-    ) -> Result<rmcp::model::GetTaskResult, ErrorData> {
-        self.ready_server().await?.get_task(request, context).await
-    }
-
-    async fn update_task(
-        &self,
-        request: rmcp::model::UpdateTaskParams,
-        context: RequestContext<RoleServer>,
-    ) -> Result<(), ErrorData> {
-        self.ready_server()
-            .await?
-            .update_task(request, context)
-            .await
-    }
-
-    async fn cancel_task(
-        &self,
-        request: rmcp::model::CancelTaskParams,
-        context: RequestContext<RoleServer>,
-    ) -> Result<(), ErrorData> {
-        self.ready_server()
-            .await?
-            .cancel_task(request, context)
-            .await
     }
 
     async fn call_tool(
@@ -725,6 +701,23 @@ mod tests {
             status["result"]["_meta"]["symforge/project_evidence"]["bound"],
             json!(false),
             "{status}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_names_the_nearest_registered_tool() {
+        let _surface = crate::protocol::surface_probe::SurfaceEnvVarGuard::set(
+            "SYMFORGE_SURFACE",
+            Some("full"),
+        );
+        let (front, _startup) = DeferredStdioServer::new(Path::new("/work/large-repo"));
+        let mut client = connect(front.with_readiness_wait(Duration::from_millis(50)));
+        client.initialize().await;
+        let reply = client.call(2, "get_symbl", None).await;
+        let message = reply["error"]["message"].as_str().expect("error message");
+        assert!(
+            message.contains("get_symbl") && message.contains("did you mean 'get_symbol'?"),
+            "{reply}"
         );
     }
 
@@ -1193,7 +1186,7 @@ mod tests {
         let status = client.call(4, "status", None).await;
         let text = tool_text(&status);
         assert!(
-            text.contains("tools_allowed: 3 of 40: get_symbol, search_text, status"),
+            text.contains("tools_allowed: 3 of 43: get_symbol, search_text, status"),
             "{text}"
         );
         assert!(text.contains("tools_allowed_unknown: bogus"), "{text}");
@@ -1305,9 +1298,29 @@ mod tests {
         params
     }
 
+    #[tokio::test]
+    async fn ledger_mcp_6_unknown_skill_file_is_invalid_params_on_every_revision() {
+        for revision in REVISIONS {
+            let (front, _startup) = DeferredStdioServer::new(Path::new("/work/repo"));
+            let mut client = connect(front);
+            open_at(&mut client, revision).await;
+            let reply = client
+                .request(
+                    2,
+                    "resources/read",
+                    with_meta(
+                        json!({"uri": "skill://code-mode/references/absent.md"}),
+                        revision,
+                    ),
+                )
+                .await;
+            assert_eq!(reply["error"]["code"], -32602, "{revision}: {reply}");
+        }
+    }
+
     /// No revision is offered a capability this server cannot honour: no
     /// logging, no resource subscriptions, no list-changed notifications, and
-    /// only the exact SEP-2640 skills + SEP-2663 tasks extensions on `full`.
+    /// only the SEP-2640 skills extension on `full`.
     #[tokio::test]
     async fn every_revision_is_offered_exactly_tools_prompts_and_resources() {
         use crate::protocol::surface_probe::SurfaceEnvVarGuard;
@@ -1336,14 +1349,7 @@ mod tests {
                 .map(String::as_str)
                 .collect();
             ext_keys.sort_unstable();
-            assert_eq!(
-                ext_keys,
-                [
-                    "io.modelcontextprotocol/skills",
-                    "io.modelcontextprotocol/tasks"
-                ],
-                "{revision}"
-            );
+            assert_eq!(ext_keys, ["io.modelcontextprotocol/skills"], "{revision}");
             for (area, flag) in [
                 ("tools", "listChanged"),
                 ("prompts", "listChanged"),
@@ -1358,10 +1364,6 @@ mod tests {
         }
     }
 
-    /// 2025-06-18+ lists an `outputSchema` on exactly the structured tools and
-    /// answers them with `structuredContent` that validates against it: the
-    /// `_meta` project evidence, copied. Older revisions see neither, and every
-    /// revision gets the same `status` text.
     #[tokio::test]
     async fn structured_output_is_served_only_to_revisions_that_define_it() {
         use crate::protocol::surface_probe::{STRUCTURED_OUTPUT_TOOLS, SurfaceEnvVarGuard};
@@ -1379,18 +1381,20 @@ mod tests {
                 .request(2, "tools/list", with_meta(json!({}), revision))
                 .await;
             let tools = list["result"]["tools"].as_array().expect("tools");
-            let mut schema_of = std::collections::HashMap::new();
+            let names: Vec<_> = tools
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, crate::stel::CODE_TOOL_NAMES, "{revision}");
             for tool in tools {
                 let name = tool["name"].as_str().unwrap();
-                let structured = STRUCTURED_OUTPUT_TOOLS.contains(&name);
-                match tool.get("outputSchema") {
-                    Some(schema) => {
-                        assert!(defines && structured, "{revision} {name}: {schema}");
-                        assert_eq!(schema, &json!({"type": "object"}), "{revision} {name}");
-                        schema_of.insert(name.to_string(), schema.clone());
-                    }
-                    None => assert!(!(defines && structured), "{revision} {name}"),
-                }
+                let expected_schema =
+                    (defines && name == "status").then(|| json!({"type": "object"}));
+                assert_eq!(
+                    tool.get("outputSchema"),
+                    expected_schema.as_ref(),
+                    "{revision} {name}"
+                );
             }
 
             for (id, tool) in (3u64..).zip(STRUCTURED_OUTPUT_TOOLS) {
@@ -1405,8 +1409,6 @@ mod tests {
                 assert_ne!(result["isError"], json!(true), "{revision} {tool}: {reply}");
                 if defines {
                     let structured = &result["structuredContent"];
-                    // The schema is `{"type": "object"}`: validating is the type check.
-                    assert_eq!(schema_of[tool]["type"], json!("object"));
                     assert!(structured.is_object(), "{revision} {tool}: {reply}");
                     assert_eq!(
                         structured, &result["_meta"]["symforge/project_evidence"],

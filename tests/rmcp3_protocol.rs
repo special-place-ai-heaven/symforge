@@ -227,6 +227,260 @@ fn evidence_of(result: &Value) -> &Value {
         .unwrap_or_else(|| panic!("result must carry {EVIDENCE_KEY}: {result}"))
 }
 
+#[tokio::test]
+async fn ledger_mcp_4_legacy_confirmations_block_large_work_when_declined() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let _lock = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let workspace = tempfile::tempdir().unwrap();
+    let source = workspace.path().join("lib.rs");
+    let original = "pub fn target() {}\n";
+    std::fs::write(&source, original).unwrap();
+    let large_root = tempfile::tempdir().unwrap();
+    for n in 0..1_001 {
+        std::fs::write(large_root.path().join(format!("source{n}.rs")), original).unwrap();
+    }
+
+    let insertion = format!(
+        "pub fn inserted() {{\n{}}}\n",
+        "    let _ = 1;\n".repeat(201)
+    );
+    for supports_form in [true, false] {
+        let server = SymForgeServer::new(
+            LiveIndex::empty(),
+            "confirmation-test".to_string(),
+            Arc::new(Mutex::new(WatcherInfo::default())),
+            None,
+            None,
+        );
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let server_task = tokio::spawn(async move {
+            let running = rmcp::serve_server(server, server_io).await.unwrap();
+            let _ = running.waiting().await;
+        });
+        let (reader, mut writer) = tokio::io::split(client_io);
+        let mut lines = BufReader::new(reader).lines();
+        let mut capabilities = json!({});
+        if supports_form {
+            capabilities["elicitation"] = json!({});
+        }
+        let mut calls = vec![
+            (
+                1,
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-11-25",
+                    "clientInfo": {"name": "confirmation-test", "version": "0.1.0"},
+                    "capabilities": capabilities
+                }),
+                false,
+            ),
+            (
+                2,
+                "tools/call",
+                json!({
+                    "name": "index_folder", "arguments": {"path": workspace.path()}
+                }),
+                false,
+            ),
+            (
+                3,
+                "tools/call",
+                json!({
+                    "name": "insert_symbol", "arguments": {
+                        "path": "lib.rs", "name": "target", "content": insertion,
+                        "dry_run": "true"
+                    }
+                }),
+                false,
+            ),
+            (
+                4,
+                "tools/call",
+                json!({
+                    "name": "insert_symbol", "arguments": {
+                        "path": "lib.rs", "name": "target", "content": insertion
+                    }
+                }),
+                supports_form,
+            ),
+        ];
+        if supports_form {
+            calls.push((
+                5,
+                "tools/call",
+                json!({
+                    "name": "index_folder", "arguments": {"path": large_root.path()}
+                }),
+                true,
+            ));
+        }
+        for (id, method, params, expect_prompt) in calls {
+            let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+            writer
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut saw_prompt = false;
+            loop {
+                let line =
+                    tokio::time::timeout(std::time::Duration::from_secs(8), lines.next_line())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                if frame["method"] == "elicitation/create" {
+                    assert!(expect_prompt, "{frame}");
+                    assert!(!saw_prompt);
+                    saw_prompt = true;
+                    assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+                    let decline = json!({
+                        "jsonrpc": "2.0", "id": frame["id"], "result": {"action": "decline"}
+                    });
+                    writer
+                        .write_all(format!("{decline}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                if frame["id"] == id {
+                    assert_eq!(
+                        saw_prompt, expect_prompt,
+                        "unexpected confirmation for request {id}: {frame}"
+                    );
+                    if expect_prompt {
+                        assert_eq!(frame["result"]["isError"], true, "{frame}");
+                        assert!(
+                            frame["result"]["content"][0]["text"]
+                                .as_str()
+                                .is_some_and(|text| text.contains("Confirmation was declined")),
+                            "{frame}"
+                        );
+                    } else {
+                        assert!(frame["error"].is_null(), "{frame}");
+                        assert_ne!(frame["result"]["isError"], true, "{frame}");
+                    }
+                    break;
+                }
+            }
+            if id == 1 {
+                writer
+                    .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(&source)
+                .unwrap()
+                .contains("fn inserted"),
+            !supports_form
+        );
+        assert!(!large_root.path().join(".symforge").exists());
+        drop(writer);
+        drop(lines);
+        server_task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn ledger_mcp_4_modern_confirmation_is_bound_to_the_original_edit_and_single_use() {
+    let _lock = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let workspace = tempfile::tempdir().unwrap();
+    let source = workspace.path().join("lib.rs");
+    let original = format!(
+        "pub fn target() {{}}\npub fn callers() {{\n{}}}\n",
+        "    target();\n".repeat(21)
+    );
+    std::fs::write(&source, &original).unwrap();
+    let server = start_server(test_runtime()).await;
+    let mut client = McpHttpClient::new(server.mcp_url());
+    let mut headers = modern_headers("tools/call");
+    headers.push(("Mcp-Name", "index_folder"));
+    let indexed = client
+        .call(
+            "tools/call",
+            with_modern_meta(json!({
+                "name": "index_folder", "arguments": {"path": workspace.path()},
+            })),
+            &headers,
+        )
+        .await;
+    assert_ne!(indexed["isError"], true, "{indexed}");
+    let mut rename_headers = modern_headers("tools/call");
+    rename_headers.push(("Mcp-Name", "batch_rename"));
+    let mut rename = with_modern_meta(json!({
+        "name": "batch_rename",
+        "arguments": {"path": "lib.rs", "name": "target", "new_name": "renamed"},
+    }));
+    rename["_meta"]["io.modelcontextprotocol/clientCapabilities"] =
+        json!({"elicitation": {"form": {}}});
+    let rename_prompt = client.call("tools/call", rename, &rename_headers).await;
+    assert_eq!(
+        rename_prompt["resultType"], "input_required",
+        "{rename_prompt}"
+    );
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+
+    let mut headers = modern_headers("tools/call");
+    headers.push(("Mcp-Name", "symforge_edit"));
+    let body = format!(
+        "pub fn inserted() {{\n{}}}\n",
+        "    let _ = 1;\n".repeat(201)
+    );
+    let mut request = with_modern_meta(json!({
+        "name": "symforge_edit",
+        "arguments": {
+            "path": "lib.rs", "symbol": "target", "op": "insert_after",
+            "body": body, "apply": false,
+        },
+    }));
+    request["_meta"]["io.modelcontextprotocol/clientCapabilities"] = json!({
+        "elicitation": {"form": {}},
+    });
+    let preview = client.call("tools/call", request.clone(), &headers).await;
+    assert_eq!(preview["resultType"], "complete", "{preview}");
+    assert_ne!(preview["isError"], true, "{preview}");
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+
+    request["arguments"]["apply"] = json!(true);
+    let prompt = client.call("tools/call", request.clone(), &headers).await;
+    assert_eq!(prompt["resultType"], "input_required", "{prompt}");
+    assert_eq!(
+        prompt["inputRequests"]["confirm"]["method"], "elicitation/create",
+        "{prompt}"
+    );
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+
+    request["requestState"] = prompt["requestState"].clone();
+    request["inputResponses"] = json!({"confirm": {"action": "accept"}});
+    let mut without_capability = request.clone();
+    without_capability["_meta"]["io.modelcontextprotocol/clientCapabilities"] = json!({});
+    let refusal = client
+        .call("tools/call", without_capability, &headers)
+        .await;
+    assert_eq!(refusal["isError"], true, "{refusal}");
+    let mut changed = request.clone();
+    changed["arguments"]["body"] = json!("pub fn different() {}");
+    let refusal = client.call("tools/call", changed, &headers).await;
+    assert_eq!(refusal["isError"], true, "{refusal}");
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+
+    let applied = client.call("tools/call", request.clone(), &headers).await;
+    assert_eq!(applied["resultType"], "complete", "{applied}");
+    assert_ne!(applied["isError"], true, "{applied}");
+    let after = std::fs::read_to_string(&source).unwrap();
+    assert_eq!(after.matches("fn inserted").count(), 1);
+    let replay = client.call("tools/call", request, &headers).await;
+    assert_eq!(replay["isError"], true, "{replay}");
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), after);
+
+    server.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // SC-310 — negotiation
 // ---------------------------------------------------------------------------
@@ -1098,17 +1352,15 @@ async fn result_type_present_for_modern_stripped_for_legacy() {
 }
 
 // ---------------------------------------------------------------------------
-// SEP-2640 Skills over MCP & SEP-2663 Negotiated Tasks
+// SEP-2640 Skills over MCP
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn sep2640_skills_and_sep2663_negotiated_index_folder_tasks_over_http() {
+async fn sep2640_skills_over_http() {
     let _lock = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
     let _surface = stel_surface_env::set_symforge_surface("full");
     let server = start_server(test_runtime()).await;
     let mut client = McpHttpClient::new(server.mcp_url());
-
-    // 1. server/discover advertises both io.modelcontextprotocol/skills and tasks.
     let discover = client
         .call(
             "server/discover",
@@ -1121,12 +1373,6 @@ async fn sep2640_skills_and_sep2663_negotiated_index_folder_tasks_over_http() {
         true,
         "discover must advertise SEP-2640 skills with directoryRead: {discover}"
     );
-    assert!(
-        discover["capabilities"]["extensions"]["io.modelcontextprotocol/tasks"].is_object(),
-        "discover must advertise SEP-2663 tasks: {discover}"
-    );
-
-    // 2. skills/list, skills/get, resources/directory/read, and skill:// resources/read.
     let skills = client
         .call(
             "skills/list",
@@ -1137,9 +1383,21 @@ async fn sep2640_skills_and_sep2663_negotiated_index_folder_tasks_over_http() {
     assert_eq!(skills["resultType"], "complete");
     assert_eq!(skills["cacheScope"], "public");
     let skill_items = skills["skills"].as_array().expect("skills array");
-    assert_eq!(skill_items.len(), 3);
+    let names: Vec<_> = skill_items
+        .iter()
+        .map(|skill| skill["frontmatter"]["name"].as_str().expect("skill name"))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "code-mode",
+            "safe-refactor",
+            "security-review",
+            "triage-debug"
+        ]
+    );
 
-    let code_mode_uri = "skill://symforge-code-mode/SKILL.md";
+    let code_mode_uri = "skill://code-mode/SKILL.md";
     let got = client
         .call(
             "skills/get",
@@ -1147,12 +1405,12 @@ async fn sep2640_skills_and_sep2663_negotiated_index_folder_tasks_over_http() {
             &modern_headers("skills/get"),
         )
         .await;
-    assert_eq!(got["skill"]["frontmatter"]["name"], "symforge-code-mode");
+    assert_eq!(got["skill"]["frontmatter"]["name"], "code-mode");
 
     let dir_read = client
         .call(
             "resources/directory/read",
-            with_modern_meta(json!({"uri": "skill://symforge-code-mode/references"})),
+            with_modern_meta(json!({"uri": "skill://code-mode/references"})),
             &modern_headers("resources/directory/read"),
         )
         .await;
@@ -1174,7 +1432,47 @@ async fn sep2640_skills_and_sep2663_negotiated_index_folder_tasks_over_http() {
             .is_some_and(|t| t.contains("# SymForge Code Mode Playbook"))
     );
 
-    // 3. Without tasks capability, index_folder stays synchronous (resultType: "complete").
+    let legacy_uri = "skill://symforge-code-mode/SKILL.md";
+    let (_, legacy_get) = client
+        .call_raw(
+            "skills/get",
+            with_modern_meta(json!({"uri": legacy_uri})),
+            &modern_headers("skills/get"),
+        )
+        .await;
+    assert_eq!(legacy_get["error"]["code"], -32602, "{legacy_get}");
+
+    let mut legacy_headers = modern_headers("resources/read");
+    legacy_headers.push(("Mcp-Name", legacy_uri));
+    let alias = client
+        .call(
+            "resources/read",
+            with_modern_meta(json!({"uri": legacy_uri})),
+            &legacy_headers,
+        )
+        .await;
+    assert_eq!(alias["contents"][0]["text"], read_md["contents"][0]["text"]);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn ledger_mcp_3_index_folder_stays_synchronous_when_client_offers_tasks() {
+    let _lock = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let server = start_server(test_runtime()).await;
+    let mut client = McpHttpClient::new(server.mcp_url());
+    let discover = client
+        .call(
+            "server/discover",
+            json!({"_meta": modern_meta()}),
+            &modern_headers("server/discover"),
+        )
+        .await;
+    assert!(
+        discover["capabilities"]["extensions"]["io.modelcontextprotocol/tasks"].is_null(),
+        "full surface must not advertise tasks: {discover}"
+    );
     let tmp_ws = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         tmp_ws.path().join("lib.rs"),
@@ -1197,9 +1495,6 @@ async fn sep2640_skills_and_sep2663_negotiated_index_folder_tasks_over_http() {
         .await;
     assert_eq!(sync_index["resultType"], "complete", "{sync_index}");
 
-    // 4. With tasks capability, fast tools (`status`) still return synchronously,
-    //    whereas `index_folder` returns CreateTaskResult (`resultType: "task"`)
-    //    and resolves via `tasks/get`.
     let tasks_meta = json!({
         "io.modelcontextprotocol/protocolVersion": MODERN_VERSION,
         "io.modelcontextprotocol/clientCapabilities": {
@@ -1238,57 +1533,33 @@ async fn sep2640_skills_and_sep2663_negotiated_index_folder_tasks_over_http() {
             &index_headers,
         )
         .await;
-    assert_eq!(created["resultType"], "task", "{created}");
-    let task_id = created["taskId"]
-        .as_str()
-        .expect("CreateTaskResult must carry taskId")
-        .to_string();
-
-    let mut final_task = Value::Null;
-    let mut get_task_headers = modern_headers("tasks/get");
-    get_task_headers.push(("Mcp-Name", task_id.as_str()));
-    for _ in 0..50 {
-        let polled = client
-            .call(
-                "tasks/get",
-                json!({
-                    "_meta": tasks_meta.clone(),
-                    "taskId": task_id,
-                }),
-                &get_task_headers,
-            )
-            .await;
-        if polled["status"] == "completed" {
-            final_task = polled;
-            break;
-        }
-        assert_ne!(polled["status"], "failed", "task failed: {polled}");
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    assert_eq!(final_task["status"], "completed", "{final_task}");
+    assert_eq!(created["resultType"], "complete", "{created}");
     assert!(
-        final_task["result"]["content"][0]["text"]
+        created["content"][0]["text"]
             .as_str()
-            .is_some_and(|t| t.contains("Indexed ")),
-        "completed task must embed index_folder CallToolResult: {final_task}"
+            .is_some_and(|text| text.contains("Indexed ")),
+        "result must report completed indexing: {created}"
     );
-    assert_eq!(
-        evidence_of(&final_task["result"])["index_state"],
-        "Ready",
-        "completed task result must retain bound project_evidence: {final_task}"
-    );
-    assert_eq!(evidence_of(&final_task["result"])["index_files"], 1);
+    assert_eq!(evidence_of(&created)["index_state"], "Ready");
+    assert_eq!(evidence_of(&created)["index_files"], 1);
 
+    let mut task_headers = modern_headers("tasks/get");
+    task_headers.push(("Mcp-Name", "unknown-task"));
+    let (_, reply) = client
+        .call_raw(
+            "tasks/get",
+            json!({"_meta": tasks_meta, "taskId": "unknown-task"}),
+            &task_headers,
+        )
+        .await;
+    assert_eq!(reply["error"]["code"], -32601, "{reply}");
     server.shutdown().await;
 }
 
 #[tokio::test]
-async fn sep2640_and_sep2663_capability_and_surface_honesty_across_profiles() {
+async fn skills_and_retired_tasks_capabilities_across_profiles() {
     let _lock = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
 
-    // Default `code` surface: Skills over MCP IS advertised (all 3 Code Mode
-    // skills callable), whereas Tasks is NOT advertised because `index_folder`
-    // is gated off on `code` surface.
     {
         let _surface = stel_surface_env::set_symforge_surface("code");
         let server = start_server(test_runtime()).await;
@@ -1306,7 +1577,7 @@ async fn sep2640_and_sep2663_capability_and_surface_honesty_across_profiles() {
         );
         assert!(
             discover["capabilities"]["extensions"]["io.modelcontextprotocol/tasks"].is_null(),
-            "code surface must not advertise tasks when index_folder is gated: {discover}"
+            "code surface must not advertise tasks: {discover}"
         );
 
         // Unknown pagination cursor on skills/list must fail with -32602.
@@ -1321,7 +1592,6 @@ async fn sep2640_and_sep2663_capability_and_surface_honesty_across_profiles() {
         server.shutdown().await;
     }
 
-    // `compact` surface: neither Code Mode skills nor `index_folder` tasks are callable.
     {
         let _surface = stel_surface_env::set_symforge_surface("compact");
         let server = start_server(test_runtime()).await;

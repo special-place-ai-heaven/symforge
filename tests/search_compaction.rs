@@ -65,31 +65,69 @@ async fn search_text_compaction_preserves_error_lines_and_discloses_truncation()
     );
 }
 
-#[tokio::test]
-async fn search_text_compaction_caps_many_files() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let root: PathBuf = dir.path().to_path_buf();
-    for i in 0..30 {
-        let path = root.join(format!("src/file_{i:02}.rs"));
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("parent");
-        }
-        fs::write(&path, format!("fn match_me_{i}() {{}}\n")).expect("write");
-    }
+fn server_at(root: PathBuf) -> SymForgeServer {
     let shared = LiveIndex::load(&root).expect("load");
-    let server = SymForgeServer::new(
+    SymForgeServer::new(
         shared,
         "search_compaction_caps".to_string(),
         std::sync::Arc::new(parking_lot::Mutex::new(WatcherInfo::default())),
         Some(root),
         None,
-    );
-    let out = server
+    )
+}
+
+#[tokio::test]
+async fn search_text_file_cap_applies_only_when_the_caller_passes_no_limit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root: PathBuf = dir.path().to_path_buf();
+    fs::create_dir_all(root.join("src")).expect("src dir");
+    for i in 0..30 {
+        fs::write(
+            root.join(format!("src/file_{i:02}.rs")),
+            format!("fn match_me_{i}() {{}}\n"),
+        )
+        .expect("write");
+    }
+    let server = server_at(root);
+    let file_headers = |out: &str| out.lines().filter(|l| l.starts_with("src/file_")).count();
+
+    let default_caps = server
+        .dispatch_tool_for_tests("search_text", json!({ "query": "match_me" }))
+        .await;
+    assert_eq!(file_headers(&default_caps), 20, "{default_caps}");
+
+    let explicit_limit = server
         .dispatch_tool_for_tests("search_text", json!({ "query": "match_me", "limit": 500 }))
         .await;
-    let file_headers = out.matches("file_").count();
-    assert!(
-        file_headers <= 25,
-        "expected file cap near 20, saw ~{file_headers} file mentions"
-    );
+    assert_eq!(file_headers(&explicit_limit), 30, "{explicit_limit}");
+}
+
+#[tokio::test]
+async fn search_text_explicit_max_per_file_raises_the_per_file_cap() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root: PathBuf = dir.path().to_path_buf();
+    fs::create_dir_all(root.join("src")).expect("src dir");
+    let body: String = (0..30)
+        .map(|i| format!("pub fn r{i}() {{ let row_probe = {i}; }}\n"))
+        .collect();
+    fs::write(root.join("src/rows.rs"), body).expect("write");
+    let server = server_at(root);
+    let rows = |out: &str| {
+        out.lines()
+            .filter(|l| l.contains("let row_probe ="))
+            .count()
+    };
+
+    let explicit = server
+        .dispatch_tool_for_tests(
+            "search_text",
+            json!({ "query": "row_probe", "max_per_file": 30 }),
+        )
+        .await;
+    assert_eq!(rows(&explicit), 30, "{explicit}");
+
+    let default_caps = server
+        .dispatch_tool_for_tests("search_text", json!({ "query": "row_probe" }))
+        .await;
+    assert_eq!(rows(&default_caps), 5, "{default_caps}");
 }

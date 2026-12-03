@@ -1,10 +1,10 @@
 //! Shared reference/dependent evidence, bounded rendering, and qualification.
 use super::reference_contract::FindReferencesInput;
-use crate::domain::ReferenceKind;
+use crate::domain::{ReferenceKind, ReferenceRecord};
 use crate::live_index::qualified_usages::QualifiedUsage;
 use crate::live_index::{
-    FindDependentsView, FindReferencesView, ImplementationsView, LiveIndex,
-    ReferenceContextLineView, ReferenceFileView, ReferenceHitView,
+    DependentFileView, DependentLineView, FindDependentsView, FindReferencesView,
+    ImplementationsView, LiveIndex, ReferenceContextLineView, ReferenceFileView, ReferenceHitView,
 };
 use std::collections::HashSet;
 
@@ -49,15 +49,62 @@ pub fn find_references_result(index: &LiveIndex, name: &str, kind_filter: Option
     find_references_result_view(&view, name, &limits)
 }
 
+type EmittedHits<'a> = (&'a ReferenceFileView, Vec<&'a ReferenceHitView>, usize);
+
+fn emitted_hits<'a>(view: &'a FindReferencesView, limits: &OutputLimits) -> Vec<EmittedHits<'a>> {
+    let mut total_emitted = 0usize;
+    let mut shown = Vec::new();
+    for file in view.files.iter().take(limits.max_files) {
+        if total_emitted >= limits.total_hits {
+            break;
+        }
+        let budget = limits.max_per_file.min(limits.total_hits - total_emitted);
+        let hits: Vec<_> = file.hits.iter().take(budget).collect();
+        total_emitted += hits.len();
+        let truncated = file.hits.len() - hits.len();
+        shown.push((file, hits, truncated));
+    }
+    shown
+}
+
+pub fn find_references_shown_lines<'a>(
+    view: &'a FindReferencesView,
+    limits: &OutputLimits,
+) -> Vec<(&'a str, Vec<u32>)> {
+    let text_lines = |start: u32, text: &str| {
+        start..start.saturating_add(u32::try_from(text.lines().count()).unwrap_or(u32::MAX))
+    };
+    let mut shown: Vec<(&str, Vec<u32>)> = view
+        .target_candidates
+        .iter()
+        .filter_map(|candidate| {
+            let header = candidate.header.as_deref()?;
+            let start = candidate.line_range.0.saturating_add(1);
+            Some((candidate.path.as_str(), text_lines(start, header).collect()))
+        })
+        .collect();
+    for (file, hits, _) in emitted_hits(view, limits) {
+        let lines = file
+            .caller_declarations
+            .iter()
+            .flat_map(|declaration| text_lines(declaration.line_number, &declaration.text))
+            .chain(
+                hits.iter()
+                    .flat_map(|hit| hit.context_lines.iter().map(|line| line.line_number)),
+            )
+            .collect();
+        shown.push((file.file_path.as_str(), lines));
+    }
+    shown
+}
+
 pub fn find_references_result_view(
     view: &FindReferencesView,
     name: &str,
     limits: &OutputLimits,
 ) -> String {
     if view.total_refs == 0 {
-        let mut lines = vec![format!(
-            "No references found for \"{name}\". Either the name is misspelled (try search_symbols(query={name})), it has no callers (public API, entry point, or dead code), or you wanted implementors (try find_references with mode=implementations)."
-        )];
+        let mut lines = vec![no_references_line(view, name)];
         append_reference_target_candidates(&mut lines, view, true);
         return lines.join("\n");
     }
@@ -92,20 +139,10 @@ pub fn find_references_result_view(
         );
     }
 
-    let mut total_emitted = 0usize;
-    for file in view.files.iter().take(limits.max_files) {
-        if total_emitted >= limits.total_hits {
-            break;
-        }
+    for (file, hits, truncated_hits) in emitted_hits(view, limits) {
         lines.push(file.file_path.clone());
         append_caller_declarations(&mut lines, file, true);
-        let mut hit_count = 0usize;
-        let mut truncated_hits = 0usize;
-        for hit in &file.hits {
-            if hit_count >= limits.max_per_file || total_emitted >= limits.total_hits {
-                truncated_hits += 1;
-                continue;
-            }
+        for hit in hits {
             for line in &hit.context_lines {
                 if line.is_reference_line {
                     if let Some(annotation) = &line.enclosing_annotation {
@@ -120,8 +157,6 @@ pub fn find_references_result_view(
                     lines.push(format!("  {}: {}", line.line_number, line.text));
                 }
             }
-            hit_count += 1;
-            total_emitted += 1;
         }
         if truncated_hits > 0 {
             lines.push(format!("  ... and {truncated_hits} more references"));
@@ -257,9 +292,7 @@ pub fn find_references_compact_view(
     limits: &OutputLimits,
 ) -> String {
     if view.total_refs == 0 {
-        let mut lines = vec![format!(
-            "No references found for \"{name}\". Either the name is misspelled (try search_symbols(query={name})), it has no callers (public API, entry point, or dead code), or you wanted implementors (try find_references with mode=implementations)."
-        )];
+        let mut lines = vec![no_references_line(view, name)];
         append_reference_target_candidates(&mut lines, view, false);
         return lines.join("\n");
     }
@@ -286,28 +319,16 @@ pub fn find_references_compact_view(
         ));
     }
 
-    let mut total_emitted = 0usize;
-    for file in view.files.iter().take(limits.max_files) {
-        if total_emitted >= limits.total_hits {
-            break;
-        }
+    for (file, hits, truncated_hits) in emitted_hits(view, limits) {
         lines.push(file.file_path.clone());
         append_caller_declarations(&mut lines, file, false);
-        let mut hit_count = 0usize;
-        let mut truncated_hits = 0usize;
-        for hit in &file.hits {
-            if hit_count >= limits.max_per_file || total_emitted >= limits.total_hits {
-                truncated_hits += 1;
-                continue;
-            }
+        for hit in hits {
             for line in &hit.context_lines {
                 if line.is_reference_line {
                     let annotation = line.enclosing_annotation.as_deref().unwrap_or("");
                     lines.push(format!("  :{} {}", line.line_number, annotation));
                 }
             }
-            hit_count += 1;
-            total_emitted += 1;
         }
         if truncated_hits > 0 {
             lines.push(format!("  ... and {truncated_hits} more"));
@@ -329,7 +350,7 @@ pub fn implementations_result_view(
     limits: &OutputLimits,
 ) -> String {
     if view.entries.is_empty() {
-        return format!("No implementations found for \"{name}\"");
+        return no_implementations_line(view, name);
     }
 
     let total = view.entries.len();
@@ -376,6 +397,31 @@ pub fn find_dependents_result(index: &LiveIndex, path: &str) -> String {
     find_dependents_result_view(&view, path, &OutputLimits::default())
 }
 
+fn shown_dependents<'a>(
+    view: &'a FindDependentsView,
+    limits: &OutputLimits,
+) -> impl Iterator<Item = (&'a DependentFileView, &'a [DependentLineView])> {
+    let max_per_file = limits.max_per_file;
+    view.files
+        .iter()
+        .take(limits.max_files)
+        .map(move |file| (file, &file.lines[..file.lines.len().min(max_per_file)]))
+}
+
+pub fn find_dependents_shown_lines<'a>(
+    view: &'a FindDependentsView,
+    limits: &OutputLimits,
+) -> Vec<(&'a str, Vec<u32>)> {
+    shown_dependents(view, limits)
+        .map(|(file, lines)| {
+            (
+                file.file_path.as_str(),
+                lines.iter().map(|line| line.line_number).collect(),
+            )
+        })
+        .collect()
+}
+
 pub fn find_dependents_result_view(
     view: &FindDependentsView,
     path: &str,
@@ -396,11 +442,11 @@ pub fn find_dependents_result_view(
     ];
     lines.push(String::new()); // blank line
 
-    for file in view.files.iter().take(limits.max_files) {
+    for (file, shown) in shown_dependents(view, limits) {
         lines.push(file.file_path.clone());
         let total_refs = file.lines.len();
-        let shown_refs = total_refs.min(limits.max_per_file);
-        for line in file.lines.iter().take(limits.max_per_file) {
+        let shown_refs = shown.len();
+        for line in shown {
             lines.push(format!(
                 "  {}: {}   [{}]",
                 line.line_number, line.line_content, line.kind
@@ -616,6 +662,7 @@ pub(crate) fn find_references_match_type_label(
 
 pub(crate) fn find_references_scope_summary(input: &FindReferencesInput, mode: &str) -> String {
     let mut parts = Vec::new();
+    let tests_excluded = input.include_tests == Some(false);
     if mode == "implementations" {
         parts.push(format!(
             "repo-wide implementations for symbol token `{}`",
@@ -625,6 +672,9 @@ pub(crate) fn find_references_scope_summary(input: &FindReferencesInput, mode: &
             "direction `{}`",
             input.direction.as_deref().unwrap_or("auto")
         ));
+        if tests_excluded {
+            parts.push("test files excluded".to_string());
+        }
         return parts.join("; ");
     }
 
@@ -640,6 +690,9 @@ pub(crate) fn find_references_scope_summary(input: &FindReferencesInput, mode: &
     }
     if let Some(reference_kind) = input.kind.as_deref().filter(|kind| *kind != "all") {
         parts.push(format!("reference kind `{reference_kind}`"));
+    }
+    if tests_excluded {
+        parts.push("test files excluded".to_string());
     }
     parts.join("; ")
 }
@@ -759,6 +812,91 @@ pub(crate) fn should_collect_qualified_usages(input: &FindReferencesInput) -> bo
             input.kind.as_deref(),
             None | Some("all") | Some("type_usage")
         )
+}
+
+pub(crate) fn drop_test_file_references<'a>(
+    index: &LiveIndex,
+    include_tests: Option<bool>,
+    refs: &mut Vec<(&'a str, &'a ReferenceRecord)>,
+    usages: &mut Vec<QualifiedUsage>,
+) -> Option<usize> {
+    if include_tests != Some(false) {
+        return None;
+    }
+    let mut dropped = HashSet::new();
+    refs.retain(|(path, reference)| {
+        let test = index.file_path_is_test(path);
+        if test {
+            dropped.insert(((*path).to_owned(), reference.byte_range));
+        }
+        !test
+    });
+    usages.retain(|usage| {
+        let test = index.file_path_is_test(&usage.file_path);
+        if test {
+            dropped.insert((usage.file_path.clone(), usage.byte_range));
+        }
+        !test
+    });
+    Some(dropped.len())
+}
+
+pub(crate) fn drop_test_file_implementations(
+    index: &LiveIndex,
+    include_tests: Option<bool>,
+    view: &mut ImplementationsView,
+) {
+    if include_tests == Some(false) {
+        let before = view.entries.len();
+        view.entries
+            .retain(|entry| !index.file_path_is_test(&entry.file_path));
+        view.test_implementations_excluded = Some(before - view.entries.len());
+    }
+}
+
+fn tests_excluded_clause(dropped: usize, noun: &str) -> String {
+    let plural = if dropped == 1 { "" } else { "s" };
+    format!(" outside test files (include_tests=false dropped {dropped} test-file {noun}{plural})")
+}
+
+pub(crate) fn no_implementations_line(view: &ImplementationsView, name: &str) -> String {
+    let scope = view
+        .test_implementations_excluded
+        .map(|dropped| tests_excluded_clause(dropped, "implementation"))
+        .unwrap_or_default();
+    format!("No implementations found for \"{name}\"{scope}")
+}
+
+fn no_references_line(view: &FindReferencesView, name: &str) -> String {
+    let causes = format!(
+        "Either the name is misspelled (try search_symbols(query={name})), it has no callers (public API, entry point, or dead code), or you wanted implementors (try find_references with mode=implementations)."
+    );
+    match view.test_references_excluded {
+        None => format!("No references found for \"{name}\". {causes}"),
+        Some(0) => format!(
+            "No references found for \"{name}\"{}. {causes}",
+            tests_excluded_clause(0, "reference")
+        ),
+        Some(dropped) => format!(
+            "No references found for \"{name}\"{}.",
+            tests_excluded_clause(dropped, "reference")
+        ),
+    }
+}
+
+pub(crate) fn text_search_fallback_note(
+    view: &FindReferencesView,
+    name: &str,
+    files: usize,
+) -> String {
+    let scope = if view.test_references_excluded.is_some() {
+        " outside test files"
+    } else {
+        ""
+    };
+    format!(
+        "\n\nNote: no indexed references found{scope}, but search_text found {files} file(s) containing \"{name}\". The index may miss qualified-path calls (e.g., module::{name}()). Use search_text(query=\"{name}\") for full coverage."
+    )
 }
 
 pub(crate) fn qualified_usage_hit_view(usage: &QualifiedUsage) -> ReferenceHitView {

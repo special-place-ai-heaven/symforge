@@ -2610,6 +2610,11 @@ impl EmbeddedSourceHandle {
         Some(Arc::clone(&self.binding.as_ref()?.authority))
     }
 
+    #[cfg(feature = "embed")]
+    pub(super) fn source_root(&self) -> Option<PathBuf> {
+        Some(self.binding.as_ref()?.root.clone())
+    }
+
     /// This source's durable STEL ledger under `policy`, opened on first use
     /// in the binding's own state placement.
     #[cfg(feature = "embed")]

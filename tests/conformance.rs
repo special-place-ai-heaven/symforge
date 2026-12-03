@@ -71,6 +71,7 @@ const EXPECTED_TOOLS: &[&str] = &[
     "symforge",
     "symforge_edit",
     "secret_remediate",
+    "secret_findings",
     "code_search",
     "code_execute",
 ];
@@ -647,13 +648,13 @@ fn all_tools_have_annotations() {
         "conventions",
         "edit_plan",
         "investigation_suggest",
+        "secret_findings",
         "context_inventory",
         "symforge_retrieve",
         "health_compact",
         "status",
         "symforge",
         "code_search",
-        "code_execute",
     ];
 
     const DESTRUCTIVE_WRITE: &[&str] = &[
@@ -662,6 +663,7 @@ fn all_tools_have_annotations() {
         "batch_edit",
         "batch_rename",
         "symforge_edit",
+        "code_execute",
     ];
 
     const ADDITIVE_WRITE: &[&str] = &["insert_symbol", "edit_within_symbol", "batch_insert"];

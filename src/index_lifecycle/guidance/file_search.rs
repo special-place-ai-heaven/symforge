@@ -776,7 +776,7 @@ pub(crate) fn rank_files_with_frecency(
         let path_scope = normalize_path_prefix(input.path_prefix.as_deref());
         let view = guard.capture_search_files_view_with_noise(
             &input.query,
-            input.limit.unwrap_or(20) as usize,
+            input.limit.unwrap_or(20).clamp(1, 50) as usize,
             input.current_file.as_deref(),
             coupling_context,
             include_vendor,
@@ -788,7 +788,7 @@ pub(crate) fn rank_files_with_frecency(
             // (noise hidden WITHIN the requested prefix, not repo-wide).
             let unfiltered = guard.capture_search_files_view_with_noise(
                 &input.query,
-                input.limit.unwrap_or(20) as usize,
+                input.limit.unwrap_or(20).clamp(1, 50) as usize,
                 input.current_file.as_deref(),
                 coupling_context,
                 true,

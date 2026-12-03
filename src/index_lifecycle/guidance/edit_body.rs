@@ -710,7 +710,13 @@ fn has_separator_prefix(requested: &str, candidate: &str) -> bool {
     matches!(candidate_chars.next(), Some(ch) if !ch.is_alphanumeric())
 }
 
-fn bounded_levenshtein(left: &str, right: &str, max_distance: usize) -> Option<usize> {
+pub(crate) fn bounded_levenshtein(left: &str, right: &str, max_distance: usize) -> Option<usize> {
+    let byte_gap = left.len().abs_diff(right.len());
+    if byte_gap > max_distance.saturating_mul(4)
+        || (byte_gap > max_distance && left.is_ascii() && right.is_ascii())
+    {
+        return None;
+    }
     let left_chars = left.chars().collect::<Vec<_>>();
     let right_chars = right.chars().collect::<Vec<_>>();
     if left_chars.len().abs_diff(right_chars.len()) > max_distance {
@@ -729,6 +735,9 @@ fn bounded_levenshtein(left: &str, right: &str, max_distance: usize) -> Option<u
             current[right_index + 1] = deletion.min(insertion).min(substitution);
         }
         std::mem::swap(&mut previous, &mut current);
+        if previous.iter().all(|&distance| distance > max_distance) {
+            return None;
+        }
     }
 
     let distance = previous[right_chars.len()];
@@ -827,5 +836,22 @@ pub(crate) fn edit_within_refusal(
         output
     } else {
         "Error: edit target rejected by safety policy.".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bounded_levenshtein;
+
+    #[test]
+    fn bounded_levenshtein_early_exits_keep_the_full_table_answer() {
+        assert_eq!(bounded_levenshtein("sample", "smaple", 2), Some(2));
+        assert_eq!(bounded_levenshtein("ab", "ab\u{1F600}", 2), Some(1));
+        assert_eq!(bounded_levenshtein("abc", "abcdef", 2), None);
+        assert_eq!(bounded_levenshtein("aaaa", "bbbb", 2), None);
+        assert_eq!(
+            bounded_levenshtein("kitten", "sitting", usize::MAX),
+            Some(3)
+        );
     }
 }

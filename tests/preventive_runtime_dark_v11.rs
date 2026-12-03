@@ -1877,7 +1877,7 @@ fn full_source_set_matches_reviewed_darkness_baseline() {
 // test shards add only nextest's `--partition` selector. Three cargo lines out,
 // three in, none a doctest lane; census still 91/53/2.
 const WORKFLOW_FINGERPRINTS: &[(&str, &str)] = &[
-    ("ci.yml", "8183f93cd4f3e020:47016"),
+    ("ci.yml", "ed307fea886a9e61:50938"),
     // Refreshed 2026-11-30 for release.yml runner-plan, ci_prepare, zccache 1.15.6,
     // nextest, and verified release-please version-bump skip; census 100/50/2, no doctests.
     ("release.yml", "8dfb504d74dd681f:125714"),
@@ -1954,8 +1954,6 @@ const CARGO_LINES: &[(&str, usize)] = &[
     ("echo \"CARGO_BUILD_JOBS=$jobs\" >> \"$GITHUB_ENV\"", 12),
     // PowerShell string items the Windows jobs append to GITHUB_ENV.
     (r#""CARGO_BUILD_JOBS=$([Math]::Min($cpus, 8))""#, 2),
-    (r#""CARGO_HOME=$root\cargo-home""#, 1),
-    (r#""CARGO_TARGET_DIR=$root\target""#, 1),
     // A path to the machine's rustup binary and a download URL for the
     // prebuilt nextest binary: data, not commands.
     (
@@ -2967,8 +2965,8 @@ fn no_gate_builds_doctests() {
     let distinct: std::collections::BTreeSet<_> = seen.iter().collect();
     assert_eq!(
         (seen.len(), distinct.len(), files),
-        (100, 50, 2),
-        "the CI workflows hold one hundred cargo-mentioning lines, fifty \
+        (98, 48, 2),
+        "the CI workflows hold ninety-eight cargo-mentioning lines, forty-eight \
          of them distinct, across two workflow files; this walk saw {:?}. A gate \
          added, removed, reworded, or a workflow file added — reconcile \
          CARGO_LINES with the workflows deliberately, never by loosening this \

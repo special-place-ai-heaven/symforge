@@ -290,6 +290,14 @@ impl<'a> DependentCandidates<'a> {
                 .entry(stem.to_string())
                 .or_default()
                 .push(path.as_str());
+            let file_path = std::path::Path::new(path);
+            if file.language == LanguageId::Rust
+                && file_path.file_name().and_then(|name| name.to_str()) == Some("mod.rs")
+                && let Some(module) = file_path.parent().and_then(|parent| parent.file_name())
+                && let Some(module) = module.to_str()
+            {
+                key_owners.entry(module.to_string()).or_default().push(path);
+            }
             if let Some(module_path) = resolve_module_path(path, &file.language) {
                 if let Some(tail) = module_path.strip_prefix("crate::") {
                     key_owners.entry(tail.to_string()).or_default().push(path);
@@ -422,12 +430,13 @@ fn find_reexporters<'a>(
         }
         for reference in &file.references {
             if matches_target_import(
-                &file.language,
+                files,
+                file,
                 target_language,
-                file_path.as_str(),
                 reference,
                 target_stem,
                 target_module_path,
+                target_path,
             ) && is_pub_use_import(file, reference)
             {
                 reexporters.push(file_path.as_str());
@@ -1158,13 +1167,16 @@ pub(crate) fn import_languages_compatible(
 }
 
 fn matches_target_import(
-    importer_language: &LanguageId,
+    files: &HashMap<String, Arc<IndexedFile>>,
+    importer: &IndexedFile,
     target_language: &LanguageId,
-    importer_path: &str,
     reference: &ReferenceRecord,
     stem: &str,
     module_path: Option<&str>,
+    target_path: &str,
 ) -> bool {
+    let importer_language = &importer.language;
+    let importer_path = importer.relative_path.as_str();
     if reference.kind != ReferenceKind::Import {
         return false;
     }
@@ -1195,6 +1207,12 @@ fn matches_target_import(
         };
     }
 
+    if importer.language == LanguageId::Rust
+        && let Some(matches) =
+            rust_root_import_matches_module(files, importer, reference, target_path)
+    {
+        return matches;
+    }
     matches_target_stem(&reference.name, stem)
         || reference
             .qualified_name
@@ -1205,6 +1223,79 @@ fn matches_target_import(
             })
             .unwrap_or(false)
         || matches_target_module(target_language, &reference.name, module_path)
+}
+
+fn rust_root_import_matches_module(
+    files: &HashMap<String, Arc<IndexedFile>>,
+    importer: &IndexedFile,
+    reference: &ReferenceRecord,
+    target_path: &str,
+) -> Option<bool> {
+    let path = std::path::Path::new(&importer.relative_path);
+    if !matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some("lib.rs" | "main.rs")
+    ) || reference.enclosing_symbol_index.is_some()
+        || !matches!(importer.parse_status, super::store::ParseStatus::Parsed)
+    {
+        return None;
+    }
+    let text = reference
+        .qualified_name
+        .as_deref()
+        .unwrap_or(&reference.name);
+    let text = text
+        .strip_prefix("crate::")
+        .or_else(|| text.strip_prefix("self::"))
+        .unwrap_or(text);
+    let mut segments = text.split("::");
+    let module = segments.next()?;
+    let leaf = segments.next()?;
+    if segments.next().is_some() {
+        return None;
+    }
+    let mut declarations = importer.symbols.iter().filter(|symbol| {
+        symbol.kind == SymbolKind::Module && symbol.depth == 0 && symbol.name == module
+    });
+    let declaration = declarations.next()?;
+    if declarations.next().is_some() || importer.content.windows(4).any(|bytes| bytes == b"path") {
+        return None;
+    }
+    let (start, end) = declaration.item_byte_range?;
+    let item = importer.content.get(start as usize..end as usize)?;
+    if item.contains(&b'{') || !item.ends_with(b";") {
+        return None;
+    }
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new(""));
+    let flat = parent
+        .join(format!("{module}.rs"))
+        .to_string_lossy()
+        .replace('\\', "/");
+    let nested = parent
+        .join(module)
+        .join("mod.rs")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let expected = match (files.contains_key(&flat), files.contains_key(&nested)) {
+        (true, false) => flat.as_str(),
+        (false, true) => nested.as_str(),
+        (true, true) => return Some(false),
+        (false, false) => return None,
+    };
+    if target_path == expected {
+        return Some(true);
+    }
+    if let Some(target) = files.get(target_path)
+        && (target.symbols.is_empty()
+            || target.symbols.iter().any(|symbol| symbol.name == leaf)
+            || target
+                .references
+                .iter()
+                .any(|reference| is_pub_use_import(target, reference)))
+    {
+        return None;
+    }
+    Some(false)
 }
 
 /// Resolve a Python relative from-import (e.g. `.b`, `..pkg.mod`) to an absolute
@@ -1915,6 +2006,7 @@ pub struct FindReferencesView {
     pub target_candidate_count: usize,
     pub target_candidates: Vec<ReferenceTargetCandidateView>,
     pub target_indexed_file_parse_coverage_complete: bool,
+    pub test_references_excluded: Option<usize>,
 }
 
 /// One entry in an implementations-mode `find_references` result.
@@ -1934,6 +2026,7 @@ pub struct ImplementationEntryView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImplementationsView {
     pub entries: Vec<ImplementationEntryView>,
+    pub test_implementations_excluded: Option<usize>,
 }
 
 /// A sibling symbol at the same depth within the same file.
@@ -2105,6 +2198,63 @@ impl LiveIndex {
         self.files.iter().map(|(path, file)| (path, file.as_ref()))
     }
 
+    fn secret_scope_files(
+        &self,
+        path_prefix: Option<&str>,
+    ) -> impl Iterator<Item = (&String, &IndexedFile)> + '_ {
+        let prefix = path_prefix
+            .map(normalize_path_query)
+            .filter(|prefix| !prefix.is_empty());
+        self.all_files().filter(move |(path, _)| {
+            prefix.as_deref().is_none_or(|prefix| {
+                path.as_str() == prefix
+                    || path
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+        })
+    }
+
+    /// Indexed files under `path_prefix`, and how many of them a completed
+    /// snapshot verify still withholds.
+    pub fn secret_scope(&self, path_prefix: Option<&str>) -> (usize, usize) {
+        self.secret_scope_files(path_prefix)
+            .fold((0, 0), |(files, unverified), (path, _)| {
+                (
+                    files + 1,
+                    unverified + usize::from(self.unverified_since_restore(path).is_some()),
+                )
+            })
+    }
+
+    pub fn secret_findings(
+        &self,
+        path_prefix: Option<&str>,
+    ) -> Vec<(&str, &crate::knowledge::masking::MaskSpan)> {
+        let mut rows: Vec<_> = self
+            .secret_scope_files(path_prefix)
+            .filter(|(path, _)| self.unverified_since_restore(path).is_none())
+            .flat_map(|(path, file)| file.masks().iter().map(move |mask| (path.as_str(), mask)))
+            .collect();
+        rows.sort_by_cached_key(|(path, mask)| {
+            (
+                crate::knowledge::masking::mask_tier(path, mask),
+                *path,
+                mask.start,
+            )
+        });
+        rows
+    }
+
+    pub fn secrets_headline(&self) -> Option<String> {
+        crate::knowledge::masking::secrets_headline(
+            self.files
+                .iter()
+                .filter(|(path, _)| self.unverified_since_restore(path).is_none())
+                .map(|(path, file)| (path.as_str(), file.masks())),
+        )
+    }
+
     /// Iterate Tier-2 metadata-only skipped paths as `(path, reason_label)`.
     ///
     /// Tier-3 hard-skipped files (and any future tiers) are excluded — only
@@ -2144,27 +2294,6 @@ impl LiveIndex {
                 normalize_path_query(super::store::scouted_catalog_path(&entry.path)) == path
             })
             .map(|entry| &entry.disposition)
-    }
-
-    /// Snapshot of the recorded security demotions for a bulk read of this
-    /// publication. A caller must still check the current path rule, hard
-    /// scope and restore state, and use the byte gate where required.
-    pub(crate) fn capture_sensitive_admission_paths(&self) -> HashSet<String> {
-        use crate::domain::{FileDisposition, MetadataOnlyReason};
-
-        self.manifest_entries
-            .iter()
-            .filter(|entry| {
-                matches!(
-                    entry.disposition,
-                    FileDisposition::MetadataOnly {
-                        reason: MetadataOnlyReason::SensitivePath { .. }
-                            | MetadataOnlyReason::SensitiveContent { .. },
-                    }
-                )
-            })
-            .map(|entry| normalize_path_query(super::store::scouted_catalog_path(&entry.path)))
-            .collect()
     }
 
     /// Paths eligible for the Tier-2 textual sweep: ONLY oversized first-party
@@ -2518,7 +2647,7 @@ impl LiveIndex {
         path_scope: &PathScope,
         include_tests: bool,
     ) -> SearchFilesView {
-        let limit = limit.clamp(1, 50);
+        let limit = limit.clamp(1, 100);
         let normalized_query = normalize_path_query(query);
         if normalized_query.is_empty() {
             return SearchFilesView::EmptyQuery;
@@ -3013,7 +3142,10 @@ impl LiveIndex {
                 .then(a.line.cmp(&b.line))
         });
 
-        ImplementationsView { entries }
+        ImplementationsView {
+            entries,
+            test_implementations_excluded: None,
+        }
     }
 
     pub fn capture_find_references_view_for_symbol(
@@ -3347,7 +3479,7 @@ impl LiveIndex {
         refs
     }
 
-    fn file_path_is_test(&self, file_path: &str) -> bool {
+    pub(crate) fn file_path_is_test(&self, file_path: &str) -> bool {
         self.get_file(file_path)
             .map(|file| file.classification.is_test)
             .unwrap_or_else(|| FileClassification::for_code_path(file_path).is_test)
@@ -3628,6 +3760,7 @@ impl LiveIndex {
             target_candidate_count,
             target_candidates: visible_target_candidates,
             target_indexed_file_parse_coverage_complete,
+            test_references_excluded: None,
         }
     }
 
@@ -3726,7 +3859,10 @@ impl LiveIndex {
         let implementations = if wants("implementations") {
             self.capture_implementations_view(name, None)
         } else {
-            ImplementationsView { entries: vec![] }
+            ImplementationsView {
+                entries: vec![],
+                test_implementations_excluded: None,
+            }
         };
 
         TraceSymbolView::Found(Box::new(TraceSymbolFoundView {
@@ -3777,6 +3913,18 @@ impl LiveIndex {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        let excerpt = crate::knowledge::masking::with_masked_values_header(
+            crate::knowledge::masking::masked_values_header(
+                &file.relative_path,
+                &file.content,
+                file.masks(),
+                Some((
+                    u32::try_from(start).unwrap_or(u32::MAX),
+                    u32::try_from(end).unwrap_or(u32::MAX),
+                )),
+            ),
+            excerpt,
+        );
 
         // 2. Find enclosing symbol (deepest symbol containing the line).
         // `line` input is 1-based, symbol ranges are 0-based inclusive.
@@ -4356,12 +4504,13 @@ impl LiveIndex {
                 .iter()
                 .filter(|reference| {
                     matches_target_import(
-                        &file.language,
+                        &self.files,
+                        file,
                         &target_language,
-                        file_path.as_str(),
                         reference,
                         stem,
                         module_path.as_deref(),
+                        target_path,
                     )
                 })
                 .collect();
@@ -4517,12 +4666,13 @@ impl LiveIndex {
                         .iter()
                         .filter(|reference| {
                             matches_target_import(
-                                &file.language,
+                                &self.files,
+                                file,
                                 &target_language,
-                                file_path.as_str(),
                                 reference,
                                 re_stem,
                                 re_module_path.as_deref(),
+                                reexporter_path,
                             )
                         })
                         .collect();
@@ -4640,6 +4790,7 @@ mod tests {
             references: vec![],
             alias_map: std::collections::HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         }
     }
 
@@ -4694,6 +4845,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         // Rebuild the reverse index so xref query tests work.
         index.rebuild_reverse_index();
@@ -4762,6 +4914,7 @@ mod tests {
             references: refs,
             alias_map,
             mtime_secs: 0,
+            secrets: None,
         }
     }
 
@@ -4785,6 +4938,7 @@ mod tests {
             references: refs,
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         }
     }
 
@@ -7562,6 +7716,7 @@ impl Actor for MyActor {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         assert!(!index.is_ready());
     }
@@ -7602,6 +7757,7 @@ impl Actor for MyActor {
             coupling_store: None,
             local_empty_reason: Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
 
         match index.index_state() {
@@ -8261,6 +8417,185 @@ impl Actor for MyActor {
     }
 
     // --- find_dependents_for_file ---
+
+    fn make_parsed_rust_file(path: &str, source: &str) -> IndexedFile {
+        let (symbols, has_error, _, references, alias_map) =
+            crate::parsing::parse_source(source, &LanguageId::Rust, false).unwrap();
+        assert!(!has_error, "{path}");
+        let mut file =
+            make_file_with_refs_and_content(path, LanguageId::Rust, source, references, symbols);
+        file.alias_map = alias_map;
+        file
+    }
+
+    #[test]
+    fn test_find_dependents_rust_root_module_identity() {
+        let vendor_modules = [
+            "vendor/rmcp/src/service.rs",
+            "vendor/rmcp/src/service/mod.rs",
+        ];
+        for (root, modules) in [
+            ("vendor/rmcp/src/lib.rs", vendor_modules),
+            ("vendor/rmcp/src/main.rs", vendor_modules),
+            (
+                "src/bin/tool/main.rs",
+                ["src/bin/tool/service.rs", "src/bin/tool/service/mod.rs"],
+            ),
+        ] {
+            for module in modules {
+                for visibility in ["pub ", ""] {
+                    let fixture = "tests/fixtures/rust/service.rs";
+                    let root_source = format!(
+                        "#[cfg(any(feature = \"client\", feature = \"server\"))]\npub mod service;\n{visibility}use service::Svc;\n"
+                    );
+                    let index = make_index(
+                        vec![
+                            (root, make_parsed_rust_file(root, &root_source)),
+                            (module, make_parsed_rust_file(module, "pub struct Svc;")),
+                            (
+                                fixture,
+                                make_parsed_rust_file(fixture, "pub struct OrderSnapshot;"),
+                            ),
+                            (
+                                "src/lib.rs",
+                                make_parsed_rust_file(
+                                    "src/lib.rs",
+                                    "pub mod watcher; pub mod consumer;",
+                                ),
+                            ),
+                            (
+                                "src/watcher.rs",
+                                make_parsed_rust_file("src/watcher.rs", "pub struct WatcherInfo;"),
+                            ),
+                            (
+                                "src/consumer.rs",
+                                make_parsed_rust_file(
+                                    "src/consumer.rs",
+                                    "use crate::watcher::WatcherInfo; fn peek(_: WatcherInfo) {}",
+                                ),
+                            ),
+                        ],
+                        false,
+                    );
+                    assert!(
+                        index.find_dependents_for_file(fixture).is_empty(),
+                        "{root} {module} {visibility}"
+                    );
+                    assert!(
+                        index
+                            .find_dependents_for_file(module)
+                            .iter()
+                            .any(|(path, _)| *path == root),
+                        "{root} {module} {visibility}"
+                    );
+                    let batch = index.find_dependents_for_files(&[module, fixture]);
+                    assert!(batch[0].iter().any(|(path, _)| *path == root));
+                    assert!(batch[1].is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_find_dependents_rust_root_module_rejects_flat_directory_conflict() {
+        let root = "vendor/rmcp/src/lib.rs";
+        let flat = "vendor/rmcp/src/service.rs";
+        let nested = "vendor/rmcp/src/service/mod.rs";
+        let source = "pub mod service; use service::Svc;";
+        let index = make_index(
+            vec![
+                (root, make_parsed_rust_file(root, source)),
+                (flat, make_parsed_rust_file(flat, "pub struct Svc;")),
+                (nested, make_parsed_rust_file(nested, "pub struct Svc;")),
+            ],
+            false,
+        );
+        assert!(
+            index
+                .find_dependents_for_file(flat)
+                .iter()
+                .all(|(path, _)| *path != root)
+        );
+        assert!(
+            index
+                .find_dependents_for_file(nested)
+                .iter()
+                .all(|(path, _)| *path != root)
+        );
+        let batch = index.find_dependents_for_files(&[flat, nested]);
+        assert!(batch[0].iter().all(|(path, _)| *path != root));
+        assert!(batch[1].iter().all(|(path, _)| *path != root));
+    }
+
+    #[test]
+    fn test_find_dependents_rust_root_module_preserves_uncertain_bindings() {
+        let fixture = "tests/fixtures/rust/service.rs";
+        let path_attributes =
+            include_str!("../../tests/fixtures/rust/root-module-path-attributes.txt").lines();
+        assert_eq!(path_attributes.clone().count(), 3);
+        for declaration in path_attributes.chain(["mod service { pub struct OrderSnapshot; }", ""])
+        {
+            let source = format!(
+                "{declaration}\nuse service::OrderSnapshot; fn read(_: OrderSnapshot) {{}}"
+            );
+            let index = make_index(
+                vec![
+                    ("src/lib.rs", make_parsed_rust_file("src/lib.rs", &source)),
+                    (
+                        "src/service.rs",
+                        make_parsed_rust_file("src/service.rs", "pub struct Other;"),
+                    ),
+                    (
+                        fixture,
+                        make_parsed_rust_file(fixture, "pub struct OrderSnapshot;"),
+                    ),
+                ],
+                false,
+            );
+            assert!(
+                index
+                    .find_dependents_for_file(fixture)
+                    .iter()
+                    .any(|(path, _)| *path == "src/lib.rs"),
+                "{declaration}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_find_dependents_rust_root_module_preserves_exported_names() {
+        let fixture = "tests/fixtures/rust/service.rs";
+        for target_source in [
+            "pub struct Svc;",
+            "pub struct Other;\npub use other::Svc;",
+            "",
+        ] {
+            let index = make_index(
+                vec![
+                    (
+                        "vendor/rmcp/src/lib.rs",
+                        make_parsed_rust_file(
+                            "vendor/rmcp/src/lib.rs",
+                            "pub mod service; pub use service::Svc;",
+                        ),
+                    ),
+                    (
+                        "vendor/rmcp/src/service.rs",
+                        make_parsed_rust_file("vendor/rmcp/src/service.rs", "pub struct Svc;"),
+                    ),
+                    (fixture, make_parsed_rust_file(fixture, target_source)),
+                ],
+                false,
+            );
+            assert!(
+                index
+                    .find_dependents_for_file(fixture)
+                    .iter()
+                    .any(|(path, _)| *path == "vendor/rmcp/src/lib.rs"),
+                "{target_source}"
+            );
+        }
+    }
 
     #[test]
     fn test_find_dependents_for_file_returns_importer() {

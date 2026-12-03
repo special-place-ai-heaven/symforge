@@ -159,17 +159,22 @@ pub fn code_surface_tools() -> Vec<rmcp::model::Tool> {
     };
     let mut search = surface_tool(
         "code_search",
-        "Discover Python read functions and TypedDict return types for code_execute. Omit query for 1-line index.",
+        "Discover Python function signatures and return types for code_execute. Omit query for the index.",
         schema_object::<crate::protocol::code_mode_tools::CodeSearchInput>(),
     );
     search.annotations = read_only();
 
     let mut execute = surface_tool(
         "code_execute",
-        "Run one zero-egress Python script chaining read-only index queries; returns the final value as lean text (tables, raw strings).",
+        "Run a sandboxed Python script with SymForge functions. Explicit host calls can edit files or change index state. Returns the final value as lean text.",
         schema_object::<crate::protocol::code_mode_tools::CodeExecuteInput>(),
     );
-    execute.annotations = read_only();
+    let mut execute_annotations = rmcp::model::ToolAnnotations::default();
+    execute_annotations.read_only_hint = Some(false);
+    execute_annotations.destructive_hint = Some(true);
+    execute_annotations.idempotent_hint = Some(false);
+    execute_annotations.open_world_hint = Some(false);
+    execute.annotations = Some(execute_annotations);
 
     vec![
         search,

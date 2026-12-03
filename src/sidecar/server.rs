@@ -185,6 +185,7 @@ pub async fn spawn_sidecar(
         token_stats: Arc::clone(&token_stats),
         repo_root,
         symbol_cache: Arc::new(RwLock::new(HashMap::new())),
+        impact_follow_ups: Default::default(),
     };
 
     // Bearer only when the listener is NonLoopbackAuthenticated.

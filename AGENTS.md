@@ -133,7 +133,7 @@ Current v8.14.0 recovery contract:
   snapshot verification state, and mismatch summaries.
 - Bad or version-incompatible snapshots are preserved under
   `.symforge/quarantine/index-snapshots/` with metadata instead of being served
-  silently.
+  silently; only the two newest of each reason are kept.
 - Use `index_folder` reset when the active index must be rebuilt from source
   after health, verification, or quarantine evidence shows a snapshot is not a
   valid recovery source.
@@ -143,26 +143,13 @@ Current v8.14.0 recovery contract:
 
 ## MCP Surface
 
-The shipped v8.14.0 MCP surface includes tools, resources, and prompts. Do not
-design for tools only.
+The MCP surface includes tools, resources, prompts, and workflow skills.
 
-The **default** `tools/list` surface is the full **39-tool** surface below
-(including `health_compact`). The compact-3 surface — `symforge`,
-`symforge_edit`, `status` — is a documented opt-in escape hatch via
-`SYMFORGE_SURFACE=compact`:
-
-- Runtime and index: `health`, `health_compact`, `status`, `index_folder`,
-  `checkpoint_now`, `analyze_file_impact`, `detect_impact`, `what_changed`,
-  `diff_symbols`, `validate_file_syntax`
-- Read and search: `get_repo_map`, `get_file_context`, `get_file_content`,
-  `get_symbol`, `get_symbol_context`, `inspect_match`, `search_symbols`,
-  `search_text`, `search_files`, `search_knowledge`, `review_knowledge`,
-  `find_references`, `find_dependents`, `symforge_retrieve`
-- Guidance: `explore`, `ask`, `conventions`, `edit_plan`,
-  `context_inventory`, `investigation_suggest`
-- Structural edits: `replace_symbol_body`, `edit_within_symbol`,
-  `insert_symbol`, `delete_symbol`, `batch_edit`, `batch_insert`,
-  `batch_rename`, `symforge_edit`, `curate_knowledge`
+The default `tools/list` advertises `code_search`, `code_execute`,
+`symforge_edit`, and `status`. Use `code_search` to discover signatures and
+`code_execute` to call them. Explicit `SYMFORGE_SURFACE=full` advertises the
+same four tools and accepts legacy direct calls by name. Compatibility
+listings are available with `SYMFORGE_SURFACE=core` and `SYMFORGE_SURFACE=compact`.
 
 Ranking signal invariants:
 - `search_symbols`, `search_text`, `search_files`, `explore`, `ask`, and

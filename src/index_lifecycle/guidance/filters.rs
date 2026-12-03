@@ -65,25 +65,19 @@ pub(crate) fn normalize_search_text_glob(input: Option<&str>) -> Option<String> 
     input
         .map(str::trim)
         .filter(|pattern| !pattern.is_empty())
-        .map(|pattern| {
-            let normalized = pattern
-                .replace('\\', "/")
-                .trim_start_matches("./")
-                .trim_start_matches('/')
-                .to_string();
-            // Auto-prefix bare filenames (no glob chars, no path separators)
-            // so "foo.rs" matches "**/foo.rs" instead of failing silently.
-            if !normalized.contains('*')
-                && !normalized.contains('/')
-                && !normalized.contains('?')
-                && !normalized.contains('[')
-            {
-                format!("**/{normalized}")
-            } else {
-                normalized
-            }
-        })
-        .filter(|pattern| !pattern.is_empty())
+        .map(str::to_owned)
+}
+
+pub(crate) fn negated_glob_as_exclude<'a>(
+    glob: Option<&'a str>,
+    exclude_glob: Option<&str>,
+) -> Option<&'a str> {
+    if exclude_glob.is_some_and(|exclude| !exclude.trim().is_empty()) {
+        return None;
+    }
+    glob.map(str::trim)
+        .and_then(|glob| glob.strip_prefix('!'))
+        .filter(|rest| !rest.is_empty())
 }
 
 /// Attempt to fix double-escaped regex character classes (e.g., `\\s` -> `\s`).

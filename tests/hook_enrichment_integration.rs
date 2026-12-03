@@ -109,6 +109,7 @@ fn make_rust_file_with_symbols(path: &str, symbols: Vec<(&str, SymbolKind)>) -> 
         references: vec![],
         alias_map: HashMap::new(),
         mtime_secs: 0,
+        secrets: None,
     }
 }
 

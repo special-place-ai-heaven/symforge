@@ -86,7 +86,14 @@ pub fn symbol_detail_from_indexed_file_with(
 
     match resolve_symbol_selector(file, name, kind_filter, symbol_line) {
         SymbolSelectorMatch::Selected(_idx, sym) => {
-            render_selected_symbol_body(&file.content, Some(file.language), sym, line_numbers)
+            let (start, end) = sym.display_span(Some(file.language));
+            let (start, end) = clamp_code_slice_range(file.content.len(), start, Some(end));
+            with_masked_values_header(
+                file,
+                start,
+                end,
+                render_selected_symbol_body(&file.content, Some(file.language), sym, line_numbers),
+            )
         }
         SymbolSelectorMatch::NotFound => {
             // D18: loud not-found. Do NOT silently substitute a content-anchored
@@ -198,7 +205,8 @@ pub fn code_slice_from_indexed_file(
     // len (no out-of-range panic) even for untrusted caller-supplied byte offsets.
     // `code_slice_view` decodes via `String::from_utf8_lossy`. Keep `content` as
     // `Vec<u8>` (not `String`) to preserve this no-panic invariant.
-    code_slice_view(&file.relative_path, &file.content[start..end])
+    let body = code_slice_view(&file.relative_path, &file.content[start..end]);
+    with_masked_values_header(file, start, end, body)
 }
 
 /// Byte-slice read with the `get_symbol` `line_numbers` rule (see
@@ -211,7 +219,37 @@ pub fn code_slice_from_indexed_file_with(
     line_numbers: Option<bool>,
 ) -> String {
     let (start, end) = clamp_code_slice_range(file.content.len(), start_byte, end_byte);
-    code_slice_view_with(&file.relative_path, &file.content, start, end, line_numbers)
+    with_masked_values_header(
+        file,
+        start,
+        end,
+        code_slice_view_with(&file.relative_path, &file.content, start, end, line_numbers),
+    )
+}
+
+pub(crate) fn with_masked_values_header(
+    file: &IndexedFile,
+    start: usize,
+    end: usize,
+    body: String,
+) -> String {
+    if file.masks().is_empty() {
+        return body;
+    }
+    let (first, last) = displayed_line_range(&file.content, start, &file.content[start..end]);
+    let lines = (
+        u32::try_from(first).unwrap_or(u32::MAX),
+        u32::try_from(last).unwrap_or(u32::MAX),
+    );
+    crate::knowledge::masking::with_masked_values_header(
+        crate::knowledge::masking::masked_values_header(
+            &file.relative_path,
+            &file.content,
+            file.masks(),
+            Some(lines),
+        ),
+        body,
+    )
 }
 
 /// `code_slice_view` over `content[start..end]` (already clamped), numbering

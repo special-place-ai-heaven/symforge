@@ -32,8 +32,8 @@ use serde_json::Value;
 
 pub(crate) use crate::index_lifecycle::guidance::argument_values::value_refusal;
 pub(crate) use crate::index_lifecycle::guidance::request_refusal::{
-    ABSENT, ModeSelection, StrictError, When, decode_strict, from_value_noting, note_keys_of,
-    unknown_arguments_refusal,
+    ABSENT, ModeSelection, StrictError, When, decode_strict, did_you_mean, from_value_noting,
+    note_keys_of, unknown_arguments_refusal,
 };
 use crate::index_lifecycle::guidance::request_refusal::{
     condition_refusal, conflicting_selection_refusal, current_value, literal, normalized,
@@ -366,6 +366,11 @@ pub(crate) static TOOL_CONTRACTS: &[ToolContract] = &[
         r#"{"path":"src/short.rs","symbol":"SHORT_A","op":"replace","body":"pub const SHORT_A: u32 = 1;"}"#,
     ),
     row(
+        "secret_findings",
+        "hardcoded secret values by path and line, never the value",
+        r#"{"min_tier":"likely"}"#,
+    ),
+    row(
         "secret_remediate",
         "remediation preview or result, never secret bytes",
         r#"{"scope":"repo","finding_ids":["{finding_id}"],"action":"externalize"}"#,
@@ -490,6 +495,7 @@ probe_table! {
     ("symforge_retrieve", SymforgeRetrieveInput),
     ("status", StelStatusRequest),
     ("symforge_edit", StelEditRequest),
+    ("secret_findings", crate::codemode::backend::SecretFindingsInput),
     ("secret_remediate", SecretRemediateInput),
     ("code_search", CodeSearchInput),
     ("code_execute", CodeExecuteInput),
@@ -659,6 +665,77 @@ fn apply_rows(
         ));
     }
     Ok(selected)
+}
+
+/// [`apply_conditions`]' second pass for a lane that serves instead of refusing (code
+/// mode): every argument given outside its mode is removed, judged against the call as
+/// sent, and each group of arguments removed for one reason returns one line. An argument
+/// that selects its mode when the caller chose none is left for [`apply_conditions`].
+pub(crate) fn drop_outside_mode(tool: &str, args: &mut JsonObject) -> Vec<String> {
+    match contract_for(tool) {
+        Some(contract) => drop_rows(contract.conditions, args),
+        None => Vec::new(),
+    }
+}
+
+fn drop_rows(rows: &[Condition], args: &mut JsonObject) -> Vec<String> {
+    let mut groups: Vec<(String, Vec<&'static str>)> = Vec::new();
+    for condition in rows {
+        if !is_given(args.get(condition.argument)) || holds(&condition.applies_when, args) {
+            continue;
+        }
+        let controller = controller_of(&condition.applies_when);
+        let controller_absent = current_value(args, controller) == ABSENT;
+        if controller_absent
+            && (condition.on_mismatch == SelectMode
+                || condition
+                    .adaptive_with
+                    .is_some_and(|other| is_given(args.get(other))))
+        {
+            continue;
+        }
+        let reason = outside_mode_reason(&condition.applies_when);
+        match groups.iter_mut().find(|(seen, _)| *seen == reason) {
+            Some((_, arguments)) => arguments.push(condition.argument),
+            None => groups.push((reason, vec![condition.argument])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(reason, arguments)| {
+            for argument in &arguments {
+                args.remove(*argument);
+            }
+            let named: Vec<String> = arguments.iter().map(|a| format!("\"{a}\"")).collect();
+            format!("Ignored {}: {reason}.", named.join(", "))
+        })
+        .collect()
+}
+
+fn outside_mode_reason(when: &When) -> String {
+    let listed = |values: &[&str]| {
+        values
+            .iter()
+            .map(|v| {
+                if *v == ABSENT {
+                    "omitted".to_string()
+                } else {
+                    format!("\"{v}\"")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" or ")
+    };
+    match when {
+        When::Equals(controller, values) => {
+            format!("used only when {controller} is {}", listed(values))
+        }
+        When::Unless(controller, values) => {
+            format!("not used when {controller} is {}", listed(values))
+        }
+        When::Absent(controller) => format!("not used when \"{controller}\" is given"),
+        When::Present(controller) => format!("used only with \"{controller}\""),
+    }
 }
 
 /// The valid top-level arguments of a tool: the properties of its published schema.
@@ -1054,6 +1131,32 @@ mod tests {
             run(serde_json::json!({ "max_files": 5, "max_tokens": 100, "depth": 2 }));
         assert!(result.unwrap().is_empty());
         assert!(!args.contains_key("detail"));
+    }
+
+    #[test]
+    fn serving_lane_leaves_a_selecting_argument_for_mode_selection() {
+        const ROWS: &[Condition] = &[Condition {
+            argument: "limit",
+            applies_when: When::Equals("flag", &["true"]),
+            on_mismatch: OnMismatch::SelectMode,
+            adaptive_with: None,
+        }];
+        let mut args: JsonObject =
+            serde_json::from_value(serde_json::json!({ "limit": 5 })).unwrap();
+        assert!(drop_rows(ROWS, &mut args).is_empty());
+        assert_eq!(args["limit"], 5);
+        assert_eq!(
+            apply_rows("synthetic", ROWS, &mut args).unwrap()[0].argument,
+            "limit"
+        );
+
+        let mut args: JsonObject =
+            serde_json::from_value(serde_json::json!({ "limit": 5, "flag": "false" })).unwrap();
+        assert_eq!(
+            drop_rows(ROWS, &mut args),
+            vec!["Ignored \"limit\": used only when flag is \"true\".".to_owned()]
+        );
+        assert!(!args.contains_key("limit"));
     }
 
     /// The published description of every conditioned argument names the argument that

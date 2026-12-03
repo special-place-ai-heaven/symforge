@@ -41,9 +41,11 @@ pub(crate) use crate::edit_safety::structural::{
 #[cfg(test)]
 pub(crate) use crate::edit_safety::atomic_write::install_write_interleave_hook;
 pub(crate) use crate::edit_safety::atomic_write::{
-    AtomicWriteReport, GuardedWriteOutcome, atomic_write_file, format_tee_snapshot_suffix,
-    guarded_atomic_write_file,
+    AtomicWriteReport, GuardedWriteOutcome, atomic_write_file_expected, format_tee_snapshot_suffix,
+    guarded_atomic_write_file_expected,
 };
+#[cfg(test)]
+pub(crate) use crate::edit_safety::atomic_write::{atomic_write_file, guarded_atomic_write_file};
 use crate::index_lifecycle::guidance::edit_body::append_response_suffix_to_first_summary;
 
 fn commit_protocol_batch_images(
@@ -52,8 +54,11 @@ fn commit_protocol_batch_images(
     images: &[crate::edit_safety::batch_commit::StagedImage],
     operation: &str,
 ) -> Result<(), String> {
-    use crate::edit_safety::batch_commit::{BatchAbort, ProtocolBatchIo, commit_staged};
+    use crate::edit_safety::batch_commit::{
+        BatchAbort, ProtocolBatchIo, commit_staged, refuse_unrestorable_masked_runs,
+    };
 
+    refuse_unrestorable_masked_runs(images).map_err(|reason| format!("Write refused: {reason}"))?;
     let mut io = ProtocolBatchIo {
         repo_root,
         project_state_dir,
@@ -129,9 +134,14 @@ pub(crate) fn reindex_after_write(
         }
     };
 
-    debug_assert_eq!(
-        written,
-        on_disk.as_slice(),
+    debug_assert!(
+        written == on_disk.as_slice()
+            || crate::knowledge::masking::masked_image_eq(
+                index.read().indexed_root.as_deref(),
+                relative_path,
+                &on_disk,
+                written,
+            ),
         "reindex_after_write: disk content differs from written buffer for {}",
         abs_path.display()
     );
@@ -171,8 +181,12 @@ pub(crate) fn reindex_after_write(
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let result = crate::parsing::process_file(relative_path, &on_disk, language);
-    let indexed = IndexedFile::from_parse_result(result, on_disk).with_mtime(mtime_secs);
+    let root = index.read().indexed_root.clone();
+    let indexed =
+        IndexedFile::from_admitted_bytes(root.as_deref(), relative_path, on_disk, |bytes| {
+            crate::parsing::process_file(relative_path, bytes, language)
+        })
+        .with_mtime(mtime_secs);
     index.update_file(relative_path.to_string(), indexed);
 }
 
@@ -223,15 +237,25 @@ pub(crate) fn rebase_edit_base_for_reroute(
             resolved.target_path.display()
         )
     })?;
-    if target_bytes == file.content {
+    if target_bytes == file.real_bytes() {
         return Ok(EditBase {
             file,
             rebased: false,
         });
     }
-    let result = crate::parsing::process_file(&file.relative_path, &target_bytes, file.language);
+    let language = file.language;
+    let root = crate::live_index::single_file::project_root_from_paths(
+        &resolved.indexed_path,
+        &file.relative_path,
+    );
+    let rebased = IndexedFile::from_admitted_bytes(
+        root.as_deref(),
+        &file.relative_path,
+        target_bytes,
+        |bytes| crate::parsing::process_file(&file.relative_path, bytes, language),
+    );
     Ok(EditBase {
-        file: std::sync::Arc::new(IndexedFile::from_parse_result(result, target_bytes)),
+        file: std::sync::Arc::new(rebased),
         rebased: true,
     })
 }
@@ -299,7 +323,18 @@ pub(crate) fn guard_batch_reroute_divergence(
             resolved.target_path.display()
         )
     })?;
-    if target_bytes == indexed_content || line_ending_insensitive_eq(&target_bytes, indexed_content)
+    let target_root = resolved
+        .target_path
+        .ancestors()
+        .nth(Path::new(relative_path).components().count());
+    if target_bytes == indexed_content
+        || line_ending_insensitive_eq(&target_bytes, indexed_content)
+        || crate::knowledge::masking::masked_image_eq(
+            target_root,
+            relative_path,
+            &target_bytes,
+            indexed_content,
+        )
     {
         return Ok(target_bytes);
     }
@@ -1298,6 +1333,8 @@ fn commit_batch_files(
             owner_only: false,
         })
         .collect::<Vec<_>>();
+    crate::edit_safety::batch_commit::refuse_unrestorable_masked_runs(&images)
+        .map_err(|reason| format!("Write refused: {reason}"))?;
     let mut io = crate::edit_safety::batch_commit::ProtocolBatchIo {
         repo_root,
         project_state_dir,
@@ -2358,6 +2395,7 @@ mod tests {
             references: Vec::new(),
             alias_map: std::collections::HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         }
     }
 
@@ -4125,6 +4163,7 @@ mod tests {
             references: refs,
             alias_map: std::collections::HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         }
     }
 
@@ -5595,5 +5634,115 @@ fn uses_it() { Widget::default(); }
             matches!(out_b, GuardedWriteOutcome::Written(_)),
             "distinct-file write B must commit"
         );
+    }
+}
+
+#[cfg(test)]
+mod masked_batch_tests {
+    use super::*;
+    use crate::edit_safety::batch_commit::StagedImage;
+
+    fn secret_source(value: &str, tail: &str) -> (String, String) {
+        let key = ["api", "_key"].concat();
+        (
+            format!("{key} = \"{value}\"\n{tail}"),
+            format!("{key} = \"{}\"\n{tail}", "*".repeat(value.len())),
+        )
+    }
+
+    #[test]
+    fn protocol_batch_refuses_a_cut_masked_run_before_any_file_is_written() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let value = ["Hn4Pw", "T8sLq", "2VxZr", "6KmYc", "bG9Fd", "j3Ra"].concat();
+        let (real, masked) = secret_source(&value, "y = 1\n");
+        std::fs::write(root.path().join("a.py"), b"x = 1\n").expect("write first source");
+        std::fs::write(root.path().join("b.py"), &real).expect("write second source");
+        let key = ["api", "_key"].concat();
+        let images = [
+            StagedImage {
+                relative: PathBuf::from("a.py"),
+                absolute: root.path().join("a.py"),
+                original: Some(b"x = 1\n".to_vec()),
+                replacement: b"x = 2\n".to_vec(),
+                owner_only: false,
+            },
+            StagedImage {
+                relative: PathBuf::from("b.py"),
+                absolute: root.path().join("b.py"),
+                original: Some(masked.into_bytes()),
+                replacement: format!("{key} = \"abc{}\"\ny = 2\n", "*".repeat(value.len() - 3))
+                    .into_bytes(),
+                owner_only: false,
+            },
+        ];
+        let error = commit_protocol_batch_images(root.path(), None, &images, "batch insert")
+            .expect_err("a cut masked run refuses the batch");
+        assert!(error.contains("Nothing was written"), "{error}");
+        assert!(!error.contains("ROLLED BACK"), "{error}");
+        assert!(!error.contains(&value[..8]), "{error}");
+        assert_eq!(std::fs::read(root.path().join("a.py")).unwrap(), b"x = 1\n");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("b.py")).unwrap(),
+            real
+        );
+    }
+
+    #[test]
+    fn rerouted_batch_accepts_a_worktree_file_whose_only_difference_is_a_masked_value() {
+        let indexed_root = tempfile::tempdir().expect("indexed root");
+        let worktree_root = tempfile::tempdir().expect("worktree root");
+        let value = ["Qz7Xk", "R2vTm", "9WbN4", "pLs8H", "dJ3cY", "w6Ft"].concat();
+        let (real, masked) = secret_source(&value, "x = 1\n");
+        let target = worktree_root.path().join("app.py");
+        std::fs::write(&target, &real).expect("write worktree source");
+        let resolved = crate::worktree::ResolvedTarget {
+            target_path: target,
+            indexed_path: indexed_root.path().join("app.py"),
+            rerouted: true,
+        };
+        let original = guard_batch_reroute_divergence(&resolved, masked.as_bytes(), "app.py")
+            .expect("a masked value is not a divergence");
+        assert_eq!(original, real.as_bytes());
+
+        let (other, _) = secret_source(&value, "x = 2\n");
+        std::fs::write(&resolved.target_path, other).expect("diverge worktree source");
+        let error = guard_batch_reroute_divergence(&resolved, masked.as_bytes(), "app.py")
+            .expect_err("a real divergence is still refused");
+        assert!(error.contains("diverged"), "{error}");
+    }
+
+    #[test]
+    fn rerouted_edit_base_masks_a_value_known_from_the_indexed_root() {
+        let indexed_root = tempfile::tempdir().expect("indexed root");
+        let worktree_root = tempfile::tempdir().expect("worktree root");
+        let value = ["Qz7Xk", "R2vTm", "9WbN4", "rbse", "pLs8H", "dJ3cY"].concat();
+        let key = ["API", "_KEY"].concat();
+        std::fs::write(
+            indexed_root.path().join("app.py"),
+            format!("{key} = \"{value}\"\n"),
+        )
+        .expect("write indexed source");
+        std::fs::write(indexed_root.path().join("other.py"), "x = 1\n").expect("write other");
+        let shared = crate::live_index::LiveIndex::load(indexed_root.path()).expect("load");
+        let file = std::sync::Arc::new(shared.read().get_file("other.py").unwrap().clone());
+        let target = worktree_root.path().join("other.py");
+        let other = format!("EXPECTED = \"{value}\"\n");
+        std::fs::write(&target, &other).expect("write worktree copy");
+        let resolved = crate::worktree::ResolvedTarget {
+            target_path: target,
+            indexed_path: indexed_root.path().join("other.py"),
+            rerouted: true,
+        };
+        let base = rebase_edit_base_for_reroute(file, &resolved).expect("rebase");
+        assert!(base.rebased);
+        assert!(
+            !base
+                .file
+                .content
+                .windows(value.len())
+                .any(|window| window == value.as_bytes()),
+            "the rebased worktree copy serves a value masked in the indexed root"
+        );
+        assert_eq!(base.file.real_bytes(), other.as_bytes());
     }
 }

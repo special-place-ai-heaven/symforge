@@ -1401,3 +1401,27 @@ fn renew_lease_extends_live_lease_and_refuses_stale_foreign_or_expired() {
     assert_eq!(inspected.state, ReplayState::Uncertain);
     assert!(inspected.uncertain_since().is_some());
 }
+
+#[test]
+fn masked_post_image_is_a_safe_outcome_and_a_clear_value_is_not() {
+    let key = ["api", "_key"].concat();
+    let masked = format!("def probe():\n    {key} = \"{}\"\n", "*".repeat(29));
+    assert!(
+        ReplayOutcome::from_response_and_post_image(
+            OutcomeKind::Applied,
+            b"applied",
+            masked.as_bytes()
+        )
+        .is_ok()
+    );
+    let clear = [
+        b"-----BEGIN RSA ".as_slice(),
+        b"PRIVATE KEY-----\nMIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/FL+/oEaL\n-----END RSA ",
+        b"PRIVATE KEY-----\n",
+    ]
+    .concat();
+    assert!(matches!(
+        ReplayOutcome::from_response_and_post_image(OutcomeKind::Applied, b"applied", &clear),
+        Err(ReplayError::UnsafeOutcome)
+    ));
+}

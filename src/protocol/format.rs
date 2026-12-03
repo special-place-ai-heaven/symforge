@@ -497,8 +497,9 @@ pub fn not_indexed_skipped_file(
 /// Simple edit-distance score for fuzzy matching (lower is closer).
 pub use crate::index_lifecycle::guidance::reference_read::{
     find_dependents_compact_view, find_dependents_dot, find_dependents_mermaid,
-    find_dependents_result, find_dependents_result_view, find_references_compact_view,
-    find_references_result, find_references_result_view, implementations_result_view,
+    find_dependents_result, find_dependents_result_view, find_dependents_shown_lines,
+    find_references_compact_view, find_references_result, find_references_result_view,
+    find_references_shown_lines, implementations_result_view,
 };
 
 #[cfg(test)]
@@ -582,22 +583,16 @@ pub fn loading_guard_message_for(state: &SnapshotVerifyState, cold_bootstrap: bo
 /// for that message, computed from the **active** [`SurfaceProfile`], never a
 /// fixed string.
 ///
-/// - [`SurfaceProfile::Compact`]: names only operator-actionable recovery that
-///   actually works from a cold / home-cwd start — set `SYMFORGE_WORKSPACE_ROOT`
-///   or run `symforge init`, then reconnect — plus the documented
-///   `SYMFORGE_SURFACE=full` opt-out. MUST NOT mention `index_folder` (gated),
-///   and MUST NOT tell an LLM to "re-launch" (it cannot relaunch its own server).
-///   The `Index not loaded.` prefix is load-bearing — empty-index classifiers
-///   in tools/edit/golden-replay detect the guard by it.
-/// - [`SurfaceProfile::Core`] / [`SurfaceProfile::Full`] / [`SurfaceProfile::Meta`]: `index_folder` is
-///   callable, so the hint may name it directly.
 pub fn empty_index_recovery_hint(profile: SurfaceProfile) -> String {
     match profile {
-        SurfaceProfile::Compact | SurfaceProfile::Code => {
-            "Index not loaded. SymForge has no resolvable project \
+        SurfaceProfile::Compact => "Index not loaded. SymForge has no resolvable project \
              root. To recover, set SYMFORGE_WORKSPACE_ROOT to the project path in this client's \
              MCP config, or run `symforge init` for this harness, then reconnect. \
-             (SYMFORGE_SURFACE=full exposes the full tool surface for manual indexing.)"
+             Switch to SYMFORGE_SURFACE=code for manual indexing."
+            .to_string(),
+        SurfaceProfile::Code => {
+            "Index not loaded. Set SYMFORGE_WORKSPACE_ROOT and reconnect, or ask the operator to \
+             allow code_execute and index_folder via SYMFORGE_TOOLS before indexing in code_execute."
                 .to_string()
         }
         SurfaceProfile::Core | SurfaceProfile::Full | SurfaceProfile::Meta => {
@@ -898,13 +893,16 @@ pub(crate) fn format_hook_adoption(snap: &HookAdoptionSnapshot) -> String {
     }
 
     let mut push_workflow_line =
-        |label: &str, counts: &crate::cli::hook::WorkflowAdoptionCounts| {
+        |label: &str, counts: &crate::cli::hook::WorkflowAdoptionCounts, pending: usize| {
             if counts.total() == 0 {
                 return;
             }
             let mut parts = vec![format!("routed {}", counts.routed)];
             if counts.daemon_fallback > 0 {
                 parts.push(format!("daemon fallback {}", counts.daemon_fallback));
+            }
+            if pending > 0 {
+                parts.push(format!("pending {pending} (no impact shown yet)"));
             }
             if counts.fail_open() > 0 && counts.no_sidecar > 0 {
                 parts.push(format!("no sidecar {}", counts.no_sidecar));
@@ -915,11 +913,15 @@ pub(crate) fn format_hook_adoption(snap: &HookAdoptionSnapshot) -> String {
             lines.push(format!("{label}: {}", parts.join(", ")));
         };
 
-    push_workflow_line("Source read", &snap.source_read);
-    push_workflow_line("Source search", &snap.source_search);
-    push_workflow_line("Repo start", &snap.repo_start);
-    push_workflow_line("Prompt context", &snap.prompt_context);
-    push_workflow_line("Post-edit impact", &snap.post_edit_impact);
+    push_workflow_line("Source read", &snap.source_read, 0);
+    push_workflow_line("Source search", &snap.source_search, 0);
+    push_workflow_line("Repo start", &snap.repo_start, 0);
+    push_workflow_line("Prompt context", &snap.prompt_context, 0);
+    push_workflow_line(
+        "Post-edit impact",
+        &snap.post_edit_impact,
+        snap.impact_pending,
+    );
 
     if let Some(first) = snap.first_repo_start {
         lines.push(format!("First repo start: {}", first.label()));

@@ -444,7 +444,45 @@ pub fn ensure_project_state_dir(state_dir: &ProjectStateDir) -> io::Result<()> {
                 state_dir.as_path().display()
             ),
         )
-    })
+    })?;
+    ensure_state_dir_gitignore(state_dir.as_path())
+}
+
+fn state_dir_gitignore_error(path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!(
+            "writing {} so the state folder, which holds real file bytes, stays out of git: {error}",
+            path.display()
+        ),
+    )
+}
+
+const STATE_DIR_GITIGNORE: &[u8] =
+    b"*\n!.gitignore\n!index.bin.zst\n!artifact.json\n!secret-dismissals.json\n";
+
+pub fn ensure_state_dir_gitignore(dir: &Path) -> io::Result<()> {
+    let path = dir.join(".gitignore");
+    let dir = cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())
+        .map_err(|error| state_dir_gitignore_error(&path, error))?;
+    ensure_state_dir_gitignore_beneath(&dir)
+        .map_err(|error| state_dir_gitignore_error(&path, error))
+}
+
+pub(crate) fn ensure_state_dir_gitignore_beneath(dir: &cap_std::fs::Dir) -> io::Result<()> {
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = match dir.open_with(".gitignore", &options) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let written = std::io::Write::write_all(&mut file, STATE_DIR_GITIGNORE);
+    drop(file);
+    if written.is_err() {
+        let _ = dir.remove_file(".gitignore");
+    }
+    written
 }
 
 /// Ensure the resolved project-state owner, then return one bare database path.
@@ -831,6 +869,16 @@ mod tests {
     use super::*;
 
     use tempfile::TempDir;
+
+    #[test]
+    fn ensuring_the_project_state_dir_writes_its_gitignore() {
+        let tmp = TempDir::new().unwrap();
+        let state = ProjectStateDir::new(tmp.path().join(".symforge"));
+        ensure_project_state_dir(&state).unwrap();
+        let rules = std::fs::read_to_string(state.as_path().join(".gitignore"))
+            .expect("every state write leaves the state dir ignored by git");
+        assert!(rules.starts_with("*\n"), "{rules}");
+    }
 
     #[test]
     fn network_path_text_refuses_unc_and_accepts_drive_paths() {

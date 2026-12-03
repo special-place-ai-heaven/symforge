@@ -75,6 +75,7 @@ pub enum SearchScope {
     #[default]
     Code,
     Text,
+    KnowledgeOnly,
     Binary,
 }
 
@@ -83,7 +84,7 @@ impl SearchScope {
         match self {
             Self::All => true,
             Self::Code => matches!(classification.class, FileClass::Code),
-            Self::Text => matches!(classification.class, FileClass::Text),
+            Self::Text | Self::KnowledgeOnly => matches!(classification.class, FileClass::Text),
             Self::Binary => matches!(classification.class, FileClass::Binary),
         }
     }
@@ -100,6 +101,7 @@ impl SearchScope {
             (Self::All, _) => true,
             (Self::Code, Some(targets)) => targets.includes_code(),
             (Self::Text, Some(targets)) => targets.includes_knowledge(),
+            (Self::KnowledgeOnly, Some(targets)) => matches!(targets, IndexTargets::Knowledge),
             (Self::Binary, _) => matches!(classification.class, FileClass::Binary),
             (_, None) => self.allows(classification),
         }
@@ -243,14 +245,14 @@ impl CodeModeWithheld {
     }
 }
 
-/// Count refused files in the actual code-search scope, independently of hits.
-/// Manifest-only entries have no searchable bytes; this is not a match count.
-pub(crate) fn count_code_mode_withheld(
-    index: &LiveIndex,
+/// Refused files in the actual code-search scope, independently of hits.
+/// Manifest-only entries have no searchable bytes; this is not a match set.
+pub(crate) fn code_mode_withheld_in_scope<'a>(
+    index: &'a LiveIndex,
     options: &TextSearchOptions,
-    catalog: &CodeModeWithheld,
+    catalog: &'a CodeModeWithheld,
     structural: bool,
-) -> Result<usize, TextSearchError> {
+) -> Result<HashSet<&'a str>, TextSearchError> {
     let globs = compile_text_glob_filters(options)?;
     let path_in_scope = |path: &str| {
         options.path_scope.matches(path)
@@ -308,10 +310,189 @@ pub(crate) fn count_code_mode_withheld(
             withheld.insert(path.as_str());
         }
     }
-    Ok(withheld.len())
+    Ok(withheld)
 }
 
 pub(crate) const WITHHELD_PATHS_LISTED: usize = 10;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WithheldFileEntry {
+    pub path: String,
+    pub reason: WithheldReason,
+    pub rule_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WithheldReason {
+    SensitivePath,
+    SensitiveContent,
+    ContentNotInspected,
+    Oversized,
+    UnverifiedSinceRestore,
+    ScopeExcluded,
+    Unclassified,
+}
+
+impl WithheldReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SensitivePath => "sensitive_path",
+            Self::SensitiveContent => "sensitive_content",
+            Self::ContentNotInspected => "content_not_inspected",
+            Self::Oversized => "oversized",
+            Self::UnverifiedSinceRestore => "unverified_since_restore",
+            Self::ScopeExcluded => "scope_excluded",
+            Self::Unclassified => "unclassified",
+        }
+    }
+}
+
+pub(crate) fn withheld_catalog_entries(
+    live: &LiveIndex,
+    catalog: &CodeModeWithheld,
+    keep: impl Fn(&str) -> bool,
+) -> Vec<WithheldFileEntry> {
+    let mut held: std::collections::BTreeMap<&str, Option<&crate::domain::FileDisposition>> =
+        catalog
+            .manifest
+            .iter()
+            .filter_map(|&i| live.manifest_entries.get(i))
+            .filter_map(|entry| {
+                Some((
+                    entry.path.normalized_utf8.as_deref()?,
+                    Some(&entry.disposition),
+                ))
+            })
+            .filter(|(path, _)| keep(path))
+            .collect();
+    for (path, _) in &catalog.refused_files {
+        if keep(path) {
+            held.entry(path.as_str()).or_insert(None);
+        }
+    }
+    held.into_iter()
+        .map(|(path, disposition)| withheld_entry(live, path, disposition))
+        .collect()
+}
+
+pub(crate) fn withheld_entry(
+    live: &LiveIndex,
+    path: &str,
+    disposition: Option<&crate::domain::FileDisposition>,
+) -> WithheldFileEntry {
+    use crate::domain::{FileDisposition, HardSkipReason, MetadataOnlyReason};
+    let (reason, rule_ids) = match disposition {
+        Some(FileDisposition::MetadataOnly {
+            reason: MetadataOnlyReason::SensitivePath { rule_id },
+        }) => (WithheldReason::SensitivePath, vec![rule_id.clone()]),
+        Some(FileDisposition::MetadataOnly {
+            reason: MetadataOnlyReason::SensitiveContent { rule_ids, .. },
+        }) => {
+            let reason = if rule_ids
+                .iter()
+                .any(|id| id == crate::knowledge::INDETERMINATE_RULE_ID)
+            {
+                WithheldReason::ContentNotInspected
+            } else {
+                WithheldReason::SensitiveContent
+            };
+            (reason, rule_ids.clone())
+        }
+        Some(
+            FileDisposition::MetadataOnly {
+                reason: MetadataOnlyReason::OversizedData,
+            }
+            | FileDisposition::HardSkip {
+                reason: HardSkipReason::PerFileCeiling,
+            },
+        ) => (WithheldReason::Oversized, Vec::new()),
+        _ if live.unverified_since_restore(path).is_some() => {
+            (WithheldReason::UnverifiedSinceRestore, Vec::new())
+        }
+        _ if crate::discovery::path_is_hard_scope_excluded(Path::new(path)) => {
+            (WithheldReason::ScopeExcluded, Vec::new())
+        }
+        _ => (WithheldReason::Unclassified, Vec::new()),
+    };
+    WithheldFileEntry {
+        path: path.to_string(),
+        reason,
+        rule_ids,
+    }
+}
+
+pub(crate) fn path_refused_without_catalog(live: &LiveIndex, path: &str) -> bool {
+    live.unverified_since_restore(path).is_some()
+        || crate::discovery::path_is_hard_scope_excluded(Path::new(path))
+}
+
+pub(crate) fn build_code_mode_withheld(live: &LiveIndex) -> CodeModeWithheld {
+    let rule = |path: &str| path_refused_without_catalog(live, path);
+    let refused_entries =
+        crate::live_index::store::ordered_parallel_map(&live.manifest_entries, |entry| {
+            entry
+                .path
+                .normalized_utf8
+                .as_deref()
+                .is_some_and(|path| rule(&normalized_path(path)))
+        });
+    let mut catalog = CodeModeWithheld::default();
+    let mut refused_targets = std::collections::HashMap::new();
+    for ((i, entry), refused) in live
+        .manifest_entries
+        .iter()
+        .enumerate()
+        .zip(refused_entries)
+    {
+        let Some(path) = entry.path.normalized_utf8.as_deref() else {
+            continue;
+        };
+        let path = normalized_path(path).into_owned();
+        if refused || catalog_content_is_withheld(&entry.disposition) {
+            catalog.manifest.push(i);
+        }
+        if refused {
+            if let crate::domain::FileDisposition::Indexed { targets, .. } = &entry.disposition {
+                refused_targets.insert(path.clone(), *targets);
+            }
+            catalog.refused.insert(path.clone());
+        }
+        catalog.known.insert(path);
+    }
+    for (key, _) in live.all_files() {
+        let path = normalized_path(key);
+        let refused = if catalog.known.contains(path.as_ref()) {
+            catalog.refused.contains(path.as_ref())
+        } else {
+            let refused = rule(&path);
+            if refused {
+                catalog.refused.insert(path.to_string());
+            }
+            catalog.known.insert(path.to_string());
+            refused
+        };
+        if refused {
+            catalog
+                .refused_files
+                .push((key.clone(), refused_targets.get(path.as_ref()).copied()));
+        }
+    }
+    catalog
+}
+
+fn normalized_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if path.contains('\\')
+        || path.starts_with("./")
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.trim().len() != path.len()
+    {
+        std::borrow::Cow::Owned(crate::live_index::query::normalize_path_query(path))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    }
+}
 
 fn with_excluded_knowledge_count(
     mut result: TextSearchResult,
@@ -877,6 +1058,7 @@ pub struct TextLineMatch {
     pub line_number: usize,
     pub line: String,
     pub enclosing_symbol: Option<EnclosingMatchSymbol>,
+    pub(crate) matched_mask_key: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1007,20 +1189,22 @@ pub enum TextSearchError {
     },
 }
 
-struct CompiledTextGlobFilters {
+pub(crate) struct CompiledTextGlobFilters {
     include: Option<GlobMatcher>,
-    exclude: Option<GlobMatcher>,
+    exclude: Vec<GlobMatcher>,
 }
 
 impl CompiledTextGlobFilters {
-    fn matches(&self, path: &str) -> bool {
+    pub(crate) fn matches(&self, path: &str) -> bool {
         self.include
             .as_ref()
             .is_none_or(|include| include.is_match(path))
-            && self
-                .exclude
-                .as_ref()
-                .is_none_or(|exclude| !exclude.is_match(path))
+            && self.exclude.iter().all(|exclude| {
+                !exclude.is_match(path)
+                    && !path
+                        .rmatch_indices('/')
+                        .any(|(end, _)| exclude.is_match(&path[..end]))
+            })
     }
 }
 
@@ -1291,6 +1475,69 @@ pub(crate) fn search_text_with_admission(
     options: &TextSearchOptions,
     refuse: Option<&dyn Fn(&str) -> bool>,
 ) -> Result<TextSearchResult, TextSearchError> {
+    search_text_with_admission_mode(index, query, terms, regex, options, refuse, true)
+}
+
+pub(crate) fn search_text_with_admission_and_file(
+    index: &LiveIndex,
+    query: Option<&str>,
+    terms: Option<&[String]>,
+    regex: bool,
+    options: &TextSearchOptions,
+    refuse: Option<&dyn Fn(&str) -> bool>,
+    file: &crate::live_index::IndexedFile,
+) -> Result<TextSearchResult, TextSearchError> {
+    search_text_with_admission_inputs(
+        index,
+        query,
+        terms,
+        regex,
+        options,
+        refuse,
+        TextSearchAdditional {
+            use_regex_trigrams: true,
+            file: Some(file),
+        },
+    )
+}
+
+fn search_text_with_admission_mode(
+    index: &LiveIndex,
+    query: Option<&str>,
+    terms: Option<&[String]>,
+    regex: bool,
+    options: &TextSearchOptions,
+    refuse: Option<&dyn Fn(&str) -> bool>,
+    use_regex_trigrams: bool,
+) -> Result<TextSearchResult, TextSearchError> {
+    search_text_with_admission_inputs(
+        index,
+        query,
+        terms,
+        regex,
+        options,
+        refuse,
+        TextSearchAdditional {
+            use_regex_trigrams,
+            file: None,
+        },
+    )
+}
+
+struct TextSearchAdditional<'a> {
+    use_regex_trigrams: bool,
+    file: Option<&'a crate::live_index::IndexedFile>,
+}
+
+fn search_text_with_admission_inputs(
+    index: &LiveIndex,
+    query: Option<&str>,
+    terms: Option<&[String]>,
+    regex: bool,
+    options: &TextSearchOptions,
+    refuse: Option<&dyn Fn(&str) -> bool>,
+    additional: TextSearchAdditional<'_>,
+) -> Result<TextSearchResult, TextSearchError> {
     let compiled_globs = compile_text_glob_filters(options)?;
     let targets_by_path = indexed_targets_by_path(index);
     let case_sensitive = options.case_sensitive.unwrap_or(regex);
@@ -1333,20 +1580,41 @@ pub(crate) fn search_text_with_admission(
             }
         };
 
+        let mandatory_paths = additional
+            .use_regex_trigrams
+            .then(|| regex_candidate_paths(index, pattern, case_sensitive))
+            .flatten();
+        let mut paths: Vec<String> = mandatory_paths.map_or_else(
+            || index.all_files().map(|(path, _)| path.clone()).collect(),
+            |paths| paths.into_iter().collect(),
+        );
+        if let Some(file) = additional.file
+            && !paths.iter().any(|path| path == &file.relative_path)
+        {
+            paths.push(file.relative_path.clone());
+        }
         let mut candidate_paths = Vec::new();
         let mut suppressed_candidate_paths = Vec::new();
-        for (path, file) in index.all_files() {
-            if !file_matches_text_base_scope(path, file, options, &compiled_globs, &targets_by_path)
-            {
+        for path in paths {
+            let Some(file) = search_file(index, additional.file, &path) else {
+                continue;
+            };
+            if !file_matches_text_base_scope(
+                &path,
+                file,
+                options,
+                &compiled_globs,
+                &targets_by_path,
+            ) {
                 continue;
             }
-            if refuse.is_some_and(|refuse| refuse(path)) {
+            if refuse.is_some_and(|refuse| refuse(&path)) {
                 continue;
             }
-            if file_hidden_by_search_policy(path, file, options) {
-                suppressed_candidate_paths.push(path.clone());
+            if file_hidden_by_search_policy(&path, file, options) {
+                suppressed_candidate_paths.push(path);
             } else {
-                candidate_paths.push(path.clone());
+                candidate_paths.push(path);
             }
         }
         let label = format!("regex '{pattern}'");
@@ -1354,9 +1622,11 @@ pub(crate) fn search_text_with_admission(
             index,
             candidate_paths,
             |line| regex.is_match(line),
-            label.clone(),
+            label,
             options,
             &compiled_globs,
+            &HashMap::new(),
+            additional.file,
         );
         result.suppressed_by_noise =
             result
@@ -1365,8 +1635,8 @@ pub(crate) fn search_text_with_admission(
                     index,
                     suppressed_candidate_paths,
                     |line| regex.is_match(line),
-                    label,
-                    options,
+                    &HashMap::new(),
+                    additional.file,
                 ));
         return Ok(result);
     }
@@ -1399,6 +1669,22 @@ pub(crate) fn search_text_with_admission(
             } else {
                 candidate_paths.insert(path);
             }
+        }
+    }
+    if let Some(file) = additional.file
+        && file_matches_text_base_scope(
+            &file.relative_path,
+            file,
+            options,
+            &compiled_globs,
+            &targets_by_path,
+        )
+        && !refuse.is_some_and(|refuse| refuse(&file.relative_path))
+    {
+        if file_hidden_by_search_policy(&file.relative_path, file, options) {
+            suppressed_candidate_paths.insert(file.relative_path.clone());
+        } else {
+            candidate_paths.insert(file.relative_path.clone());
         }
     }
 
@@ -1496,13 +1782,24 @@ pub(crate) fn search_text_with_admission(
         }
     };
 
+    let mask_key_hits = collect_mask_key_hits(
+        index,
+        &normalized_terms,
+        case_sensitive,
+        options,
+        &compiled_globs,
+        refuse,
+        &mut candidate_paths,
+    );
     let mut result = collect_text_matches(
         index,
         candidate_paths.into_iter().collect(),
         |line| line_matches(line),
-        label.clone(),
+        label,
         opts,
         &compiled_globs,
+        &mask_key_hits,
+        additional.file,
     );
     result.suppressed_by_noise =
         result
@@ -1511,18 +1808,122 @@ pub(crate) fn search_text_with_admission(
                 index,
                 suppressed_candidate_paths.into_iter().collect(),
                 |line| line_matches(line),
-                label,
-                opts,
+                &mask_key_hits,
+                additional.file,
             ));
     Ok(result)
+}
+
+struct MaskKeyHits {
+    also_search_text: bool,
+    lines: HashSet<usize>,
+}
+
+fn collect_mask_key_hits(
+    index: &LiveIndex,
+    terms: &[String],
+    case_sensitive: bool,
+    options: &TextSearchOptions,
+    glob_filters: &CompiledTextGlobFilters,
+    refuse: Option<&dyn Fn(&str) -> bool>,
+    candidate_paths: &mut HashSet<String>,
+) -> HashMap<String, MaskKeyHits> {
+    if matches!(
+        options.search_scope,
+        SearchScope::Text | SearchScope::Binary
+    ) || !terms.iter().any(|term| {
+        term.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    }) {
+        return HashMap::new();
+    }
+    let mut hits = HashMap::new();
+    for (path, file) in index.all_files() {
+        if file.masks().is_empty()
+            || !file_matches_text_path(path, file, options, glob_filters)
+            || file_hidden_by_search_policy(path, file, options)
+            || refuse.is_some_and(|refuse| refuse(path))
+        {
+            continue;
+        }
+        let lines: HashSet<usize> = file
+            .masks()
+            .iter()
+            .filter(|mask| {
+                mask.key_name.as_ref().is_some_and(|key| {
+                    terms.iter().any(|term| {
+                        if case_sensitive {
+                            term == key
+                        } else {
+                            term.eq_ignore_ascii_case(key)
+                        }
+                    })
+                })
+            })
+            .flat_map(|mask| {
+                let (first, last) = crate::knowledge::masking::line_span(&file.content, mask);
+                first as usize..=last as usize
+            })
+            .collect();
+        if !lines.is_empty() {
+            let also_search_text = !candidate_paths.insert(path.clone());
+            hits.insert(
+                path.clone(),
+                MaskKeyHits {
+                    also_search_text,
+                    lines,
+                },
+            );
+        }
+    }
+    hits
+}
+
+fn regex_candidate_paths(
+    index: &LiveIndex,
+    pattern: &str,
+    case_sensitive: bool,
+) -> Option<HashSet<String>> {
+    if !case_sensitive {
+        return None;
+    }
+    let hir = regex_syntax::Parser::new().parse(pattern).ok()?;
+    let extracted = regex_syntax::hir::literal::Extractor::new().extract(&hir);
+    let literals = extracted.literals()?;
+    if literals.is_empty() || literals.iter().any(|literal| literal.as_bytes().len() < 3) {
+        return None;
+    }
+    if literals.iter().any(|literal| {
+        std::str::from_utf8(literal.as_bytes())
+            .ok()
+            .is_none_or(|literal| literal.contains('\u{FFFD}'))
+    }) {
+        return None;
+    }
+    Some(
+        literals
+            .iter()
+            .flat_map(|literal| index.trigram_index.search(literal.as_bytes(), &index.files))
+            .collect(),
+    )
+}
+
+fn search_file<'a>(
+    index: &'a LiveIndex,
+    additional_file: Option<&'a crate::live_index::IndexedFile>,
+    path: &str,
+) -> Option<&'a crate::live_index::IndexedFile> {
+    index
+        .get_file(path)
+        .or_else(|| additional_file.filter(|file| file.relative_path == path))
 }
 
 fn count_suppressed_text_matches<F>(
     index: &LiveIndex,
     candidate_paths: Vec<String>,
     mut is_match: F,
-    _label: String,
-    _options: &TextSearchOptions,
+    mask_key_hits: &HashMap<String, MaskKeyHits>,
+    additional_file: Option<&crate::live_index::IndexedFile>,
 ) -> usize
 where
     F: FnMut(&str) -> bool,
@@ -1533,14 +1934,16 @@ where
 
     let mut suppressed = 0usize;
     for path in candidate_paths {
-        let Some(file) = index.get_file(&path) else {
+        let Some(file) = search_file(index, additional_file, &path) else {
             continue;
         };
-        let content_str = String::from_utf8_lossy(&file.content);
+        let content_str = String::from_utf8_lossy(file.real_bytes());
 
-        for line in content_str.lines() {
+        let mask_hits = mask_key_hits.get(&path);
+        for (line_idx, line) in content_str.lines().enumerate() {
             let line = line.trim_end_matches('\r');
-            if !is_match(line) {
+            if mask_hits.is_some_and(|hits| hits.lines.contains(&(line_idx + 1))) || !is_match(line)
+            {
                 continue;
             }
             suppressed = suppressed.saturating_add(1);
@@ -1559,11 +1962,20 @@ fn file_matches_text_base_scope(
     glob_filters: &CompiledTextGlobFilters,
     targets_by_path: &HashMap<&str, IndexTargets>,
 ) -> bool {
-    options.path_scope.matches(path)
-        && glob_filters.matches(path)
+    file_matches_text_path(path, file, options, glob_filters)
         && options
             .search_scope
             .allows_targets(&file.classification, targets_by_path.get(path).copied())
+}
+
+fn file_matches_text_path(
+    path: &str,
+    file: &crate::live_index::IndexedFile,
+    options: &TextSearchOptions,
+    glob_filters: &CompiledTextGlobFilters,
+) -> bool {
+    options.path_scope.matches(path)
+        && glob_filters.matches(path)
         && options
             .language_filter
             .as_ref()
@@ -1784,7 +2196,7 @@ fn search_structural_impl(
             let key = (lang, LanguageId::is_tsx_path(path));
             let compiled_pattern = compiled_patterns.get(&key)?.as_ref().ok()?;
             crate::parsing::ast_grep::structural_search_bounded(
-                std::str::from_utf8(&file.content).ok()?,
+                std::str::from_utf8(file.real_bytes()).ok()?,
                 compiled_pattern,
                 file_deadline,
                 STRUCTURAL_SEARCH_MAX_FILE_MATCHES,
@@ -1843,7 +2255,8 @@ fn search_structural_impl(
                 }
                 matches.push(TextLineMatch {
                     line_number: line_idx + 1,
-                    line: structural_display_line(sm),
+                    line: masked_structural_line(file, sm),
+                    matched_mask_key: false,
                     enclosing_symbol: file
                         .symbols
                         .iter()
@@ -1901,6 +2314,40 @@ fn search_structural_impl(
 }
 
 /// First line of the matched text plus a summary of its captures.
+fn masked_display_line(
+    file: &crate::live_index::IndexedFile,
+    line_idx: usize,
+    line: &str,
+    shown: &str,
+) -> String {
+    if line == shown {
+        return truncate_display_line(shown);
+    }
+    let line_number = u32::try_from(line_idx + 1).unwrap_or(u32::MAX);
+    match crate::knowledge::masking::line_span_note(&file.content, file.masks(), line_number) {
+        Some(note) => format!("{}  {note}", truncate_display_line(shown)),
+        None => truncate_display_line(shown),
+    }
+}
+
+fn masked_structural_line(
+    file: &crate::live_index::IndexedFile,
+    sm: &crate::parsing::ast_grep::StructuralMatch,
+) -> String {
+    if file.masks().is_empty() {
+        return structural_display_line(sm);
+    }
+    let masked = file
+        .content
+        .get(sm.start_byte..sm.end_byte)
+        .map(String::from_utf8_lossy)
+        .unwrap_or_default();
+    if masked == sm.text {
+        return structural_display_line(sm);
+    }
+    masked.lines().next().unwrap_or_default().to_string()
+}
+
 fn structural_display_line(sm: &crate::parsing::ast_grep::StructuralMatch) -> String {
     let first_line = sm.text.lines().next().unwrap_or(&sm.text);
     if sm.captures.is_empty() {
@@ -1921,12 +2368,26 @@ fn structural_display_line(sm: &crate::parsing::ast_grep::StructuralMatch) -> St
     format!("{first_line}  // {}", caps.join(", "))
 }
 
-fn compile_text_glob_filters(
+pub(crate) fn compile_text_glob_filters(
     options: &TextSearchOptions,
 ) -> Result<CompiledTextGlobFilters, TextSearchError> {
+    let negated = options
+        .glob
+        .as_deref()
+        .map(str::trim)
+        .and_then(|glob| glob.strip_prefix('!'))
+        .filter(|rest| !rest.is_empty());
+    let include = match negated {
+        Some(_) => None,
+        None => compile_text_glob("glob", options.glob.as_deref())?,
+    };
+    let exclude = [
+        compile_text_glob("glob", negated)?,
+        compile_text_glob("exclude_glob", options.exclude_glob.as_deref())?,
+    ];
     Ok(CompiledTextGlobFilters {
-        include: compile_text_glob("glob", options.glob.as_deref())?,
-        exclude: compile_text_glob("exclude_glob", options.exclude_glob.as_deref())?,
+        include,
+        exclude: exclude.into_iter().flatten().collect(),
     })
 }
 
@@ -1938,16 +2399,40 @@ fn compile_text_glob(
         return Ok(None);
     };
 
-    let glob = GlobBuilder::new(pattern)
-        .literal_separator(true)
-        .build()
-        .map_err(|error| TextSearchError::InvalidGlob {
-            field,
-            pattern: pattern.to_string(),
-            error: error.to_string(),
-        })?;
+    text_glob_matcher(pattern).map_err(|error| TextSearchError::InvalidGlob {
+        field,
+        pattern: pattern.to_string(),
+        error: error.to_string(),
+    })
+}
 
-    Ok(Some(glob.compile_matcher()))
+pub(crate) fn text_glob_matcher(pattern: &str) -> Result<Option<GlobMatcher>, globset::Error> {
+    let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+    let (body, rooted) = match pattern.strip_prefix('/') {
+        Some(rest) => (rest, true),
+        None => (pattern, false),
+    };
+    let stem = body.trim_end_matches('/');
+    if stem.is_empty() {
+        return Ok(None);
+    }
+    let base = if rooted || stem.contains('/') {
+        stem.to_string()
+    } else {
+        format!("**/{stem}")
+    };
+    let pattern = if stem.len() == body.len() {
+        base
+    } else {
+        format!("{base}/**")
+    };
+    Ok(Some(
+        GlobBuilder::new(&pattern)
+            .literal_separator(true)
+            .backslash_escape(true)
+            .build()?
+            .compile_matcher(),
+    ))
 }
 
 fn compile_literal_whole_word_matcher(terms: &[String], case_sensitive: bool) -> regex::Regex {
@@ -2038,11 +2523,12 @@ fn attach_text_match_context(
     index: &LiveIndex,
     options: &TextSearchOptions,
     file_matches: &mut TextFileMatches,
+    additional_file: Option<&crate::live_index::IndexedFile>,
 ) {
     let Some(context) = options.context else {
         return;
     };
-    let Some(file) = index.get_file(&file_matches.path) else {
+    let Some(file) = search_file(index, additional_file, &file_matches.path) else {
         return;
     };
     let content_str = String::from_utf8_lossy(&file.content);
@@ -2053,6 +2539,7 @@ fn attach_text_match_context(
     ));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_text_matches<F>(
     index: &LiveIndex,
     candidate_paths: Vec<String>,
@@ -2060,6 +2547,8 @@ fn collect_text_matches<F>(
     label: String,
     options: &TextSearchOptions,
     glob_filters: &CompiledTextGlobFilters,
+    mask_key_hits: &HashMap<String, MaskKeyHits>,
+    additional_file: Option<&crate::live_index::IndexedFile>,
 ) -> TextSearchResult
 where
     F: Fn(&str) -> bool + Sync,
@@ -2067,6 +2556,7 @@ where
     struct PathMatchBucket {
         path: String,
         visible_count: usize,
+        mask_key_count: usize,
         matches: Vec<TextLineMatch>,
     }
 
@@ -2075,8 +2565,11 @@ where
     // scan independently on the query pool; the buckets are then totally
     // ordered below (count, then unique path), so the scan order is invisible.
     let scans = crate::live_index::store::ordered_parallel_map(&candidate_paths, |path| {
-        let file = index.get_file(path)?;
+        let file = search_file(index, additional_file, path)?;
         let content_str = String::from_utf8_lossy(&file.content);
+        let real_str = String::from_utf8_lossy(file.real_bytes());
+        let mask_hits = mask_key_hits.get(path);
+        let also_search_text = mask_hits.is_none_or(|hits| hits.also_search_text);
 
         // Pre-compute Rust test module line ranges for noise filtering.
         let test_ranges: Vec<(u32, u32)> =
@@ -2089,11 +2582,15 @@ where
         let mut visible_count = 0usize;
         let mut suppressed = 0usize;
         let mut matches: Vec<TextLineMatch> = Vec::new();
-        for (line_idx, line) in content_str.lines().enumerate() {
+        let mut key_matches: Vec<TextLineMatch> = Vec::new();
+        for (line_idx, (line, shown)) in real_str.lines().zip(content_str.lines()).enumerate() {
             let line = line.trim_end_matches('\r');
-            if !is_match(line) {
+            let matched_mask_key =
+                mask_hits.is_some_and(|hits| hits.lines.contains(&(line_idx + 1)));
+            if !(matched_mask_key || (also_search_text && is_match(line))) {
                 continue;
             }
+            let shown = shown.trim_end_matches('\r');
             // Skip matches inside Rust #[cfg(test)] modules.
             if !test_ranges.is_empty() {
                 let line_num = line_idx as u32;
@@ -2106,10 +2603,16 @@ where
                 }
             }
             visible_count += 1;
-            if matches.len() < options.max_per_file {
-                matches.push(TextLineMatch {
+            let picked = if matched_mask_key {
+                &mut key_matches
+            } else {
+                &mut matches
+            };
+            if picked.len() < options.max_per_file {
+                picked.push(TextLineMatch {
                     line_number: line_idx + 1,
-                    line: truncate_display_line(line),
+                    line: masked_display_line(file, line_idx, line, shown),
+                    matched_mask_key,
                     enclosing_symbol: file
                         .symbols
                         .iter()
@@ -2127,13 +2630,16 @@ where
                 });
             }
         }
-        Some((suppressed, visible_count, matches))
+        let mask_key_count = key_matches.len();
+        matches.truncate(options.max_per_file.saturating_sub(mask_key_count));
+        key_matches.extend(matches);
+        Some((suppressed, visible_count, mask_key_count, key_matches))
     });
     let mut buckets: Vec<PathMatchBucket> = Vec::new();
     let mut suppressed_by_noise: usize = 0;
     let mut all_visible_matches: usize = 0;
     for (path, scan) in candidate_paths.into_iter().zip(scans) {
-        let Some((suppressed, visible_count, matches)) = scan else {
+        let Some((suppressed, visible_count, mask_key_count, matches)) = scan else {
             continue;
         };
         suppressed_by_noise += suppressed;
@@ -2142,6 +2648,7 @@ where
             buckets.push(PathMatchBucket {
                 path,
                 visible_count,
+                mask_key_count,
                 matches,
             });
         }
@@ -2149,13 +2656,13 @@ where
 
     // Sort by match count descending, alphabetical tiebreak.
     buckets.sort_by(|a, b| {
-        b.visible_count
-            .cmp(&a.visible_count)
+        b.mask_key_count
+            .cmp(&a.mask_key_count)
+            .then_with(|| b.visible_count.cmp(&a.visible_count))
             .then_with(|| a.path.cmp(&b.path))
     });
 
     let mut files: Vec<TextFileMatches> = Vec::new();
-    let mut total_matches = 0usize;
 
     // When ranked, collect from all files (up to a safety cap) so the ranker
     // can reorder across the full set.  The total_limit is applied *after*
@@ -2163,42 +2670,17 @@ where
     // exhaust the budget before diverse but important files are visited.
     const RANKED_FILE_CAP: usize = 500;
 
-    for (file_idx, mut bucket) in buckets.into_iter().enumerate() {
-        if options.ranked {
-            if file_idx >= RANKED_FILE_CAP {
-                break;
-            }
-        } else if total_matches >= options.total_limit {
+    for (file_idx, bucket) in buckets.into_iter().enumerate() {
+        if options.ranked && file_idx >= RANKED_FILE_CAP && bucket.mask_key_count == 0 {
             break;
         }
-
-        let per_file_limit = if options.ranked {
-            options.max_per_file
-        } else {
-            let remaining_total = options.total_limit.saturating_sub(total_matches);
-            options.max_per_file.min(remaining_total)
-        };
-
-        if per_file_limit == 0 {
-            break;
-        }
-
-        if bucket.matches.len() > per_file_limit {
-            bucket.matches.truncate(per_file_limit);
-        }
-
         if !bucket.matches.is_empty() {
-            total_matches += bucket.matches.len();
-            let mut file_matches = TextFileMatches {
+            files.push(TextFileMatches {
                 path: bucket.path,
                 matches: bucket.matches,
                 rendered_lines: None,
                 callers: None,
-            };
-            if !options.ranked {
-                attach_text_match_context(index, options, &mut file_matches);
-            }
-            files.push(file_matches);
+            });
         }
     }
 
@@ -2213,28 +2695,16 @@ where
                 compute_importance_score(a, match_count_max, &index.reverse_index, churn_a);
             let score_b =
                 compute_importance_score(b, match_count_max, &index.reverse_index, churn_b);
-            score_b
-                .partial_cmp(&score_a)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            b.matches[0]
+                .matched_mask_key
+                .cmp(&a.matches[0].matched_mask_key)
+                .then_with(|| score_b.total_cmp(&score_a))
         });
-
-        // Truncate to total_limit *after* ranking so the most important files
-        // survive regardless of their raw match count.
-        let mut remaining = options.total_limit;
-        files.retain_mut(|f| {
-            if remaining == 0 {
-                return false;
-            }
-            if f.matches.len() > remaining {
-                f.matches.truncate(remaining);
-            }
-            remaining -= f.matches.len();
-            true
-        });
-        total_matches = files.iter().map(|f| f.matches.len()).sum();
-        for file_matches in &mut files {
-            attach_text_match_context(index, options, file_matches);
-        }
+    }
+    cap_text_matches(&mut files, options.total_limit);
+    let total_matches = files.iter().map(|file| file.matches.len()).sum();
+    for file in &mut files {
+        attach_text_match_context(index, options, file, additional_file);
     }
 
     let mut result = TextSearchResult {
@@ -2258,6 +2728,32 @@ where
     result.withheld_policy_paths = policy_paths;
     result.withheld_size_files = size;
     result
+}
+
+fn cap_text_matches(files: &mut Vec<TextFileMatches>, limit: usize) {
+    let key_count = files
+        .iter()
+        .flat_map(|file| &file.matches)
+        .filter(|line| line.matched_mask_key)
+        .count();
+    let mut remaining_keys = key_count.min(limit);
+    let mut remaining_text = limit - remaining_keys;
+    files.retain_mut(|file| {
+        file.matches.retain(|line| {
+            let remaining = if line.matched_mask_key {
+                &mut remaining_keys
+            } else {
+                &mut remaining_text
+            };
+            if *remaining == 0 {
+                return false;
+            }
+            *remaining -= 1;
+            true
+        });
+        file.matches.sort_unstable_by_key(|line| line.line_number);
+        !file.matches.is_empty()
+    });
 }
 
 fn build_context_rendered_lines(
@@ -2416,6 +2912,24 @@ pub fn reorder_hits_by_frecency_fusion(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn withheld_reason_label_matches_its_wire_name() {
+        for reason in [
+            WithheldReason::SensitivePath,
+            WithheldReason::SensitiveContent,
+            WithheldReason::ContentNotInspected,
+            WithheldReason::Oversized,
+            WithheldReason::UnverifiedSinceRestore,
+            WithheldReason::ScopeExcluded,
+            WithheldReason::Unclassified,
+        ] {
+            assert_eq!(
+                serde_json::to_value(reason).unwrap(),
+                serde_json::Value::String(reason.as_str().to_owned())
+            );
+        }
+    }
+
     use std::collections::HashMap;
     use std::time::{Duration, Instant, SystemTime};
 
@@ -2459,6 +2973,7 @@ mod tests {
                 references: Vec::new(),
                 alias_map: HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             },
         )
     }
@@ -2497,6 +3012,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         index.rebuild_path_indices();
         index
@@ -2965,6 +3481,112 @@ mod tests {
         assert_eq!(result.files[0].matches[0].line_number, 1);
         assert_eq!(result.files[1].path, "src/b.rs");
         assert_eq!(result.overflow_count, 0);
+    }
+
+    #[test]
+    fn masking_key_search_returns_shell_and_continuation_lines_before_ordinary_hits() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let key = ["DEMO", "TOKEN"].join("_");
+        let value = ["8z_", "N!", "v6C", "r+w", "9As", "2Lm"].concat();
+        std::fs::write(tmp.path().join("setup.sh"), format!("{key}=\"{value}\"\n")).unwrap();
+        std::fs::write(
+            tmp.path().join("references.py"),
+            format!("{key}\n").repeat(20),
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join(".env"), format!("{key}: |\n  {value}\n")).unwrap();
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let index = shared.read();
+        assert!(
+            index
+                .get_file("setup.sh")
+                .unwrap()
+                .masks()
+                .iter()
+                .any(|mask| { mask.line == 1 && mask.key_name.as_deref() == Some(key.as_str()) })
+        );
+        assert!(
+            index
+                .get_file(".env")
+                .unwrap()
+                .masks()
+                .iter()
+                .any(|mask| { mask.line == 2 && mask.key_name.as_deref() == Some(key.as_str()) })
+        );
+        let options = TextSearchOptions {
+            total_limit: 2,
+            max_per_file: 1,
+            ..TextSearchOptions::for_current_code_search()
+        };
+        let result = search_text_with_options(&index, Some(&key), None, false, &options).unwrap();
+        let hits: Vec<_> = result
+            .files
+            .iter()
+            .flat_map(|file| {
+                file.matches
+                    .iter()
+                    .map(|line| (file.path.as_str(), line.line_number))
+            })
+            .collect();
+        assert_eq!(hits, [(".env", 2), ("setup.sh", 1)]);
+        assert!(
+            result
+                .files
+                .iter()
+                .flat_map(|file| &file.matches)
+                .all(|line| {
+                    line.line.contains(&"*".repeat(value.len())) && !line.line.contains(&value)
+                })
+        );
+    }
+
+    #[test]
+    fn masking_key_search_respects_file_and_inline_test_noise() {
+        use crate::knowledge::masking::{MaskSpan, apply_masks};
+        use crate::live_index::store::FileSecrets;
+
+        let key = ["DEMO", "TOKEN"].join("_");
+        let value = "fixture-only";
+        let content = format!("{key} =\n{value}\n");
+        let masked_file = |path, symbols| {
+            let (path, mut file) = make_file(path, &content, symbols);
+            let start = key.len() + 3;
+            let masks = [MaskSpan {
+                start,
+                end: start + value.len(),
+                rule_id: "fixture".into(),
+                line: 2,
+                key_name: Some(key.clone()),
+                shape: String::new(),
+                finding_id: None,
+                plain_setting: false,
+            }];
+            let masked = apply_masks(&file.content, &masks);
+            file.secrets = Some(Box::new(FileSecrets {
+                unmasked: std::mem::replace(&mut file.content, masked).into_boxed_slice(),
+                masks: Box::new(masks),
+            }));
+            (path, file)
+        };
+        let mut inline_test = make_symbol("tests", SymbolKind::Module, 0);
+        inline_test.line_range.1 = 1;
+        let index = make_index(vec![
+            masked_file("generated/example.rs", vec![]),
+            masked_file("src/inline.rs", vec![inline_test]),
+        ]);
+        let mut options = TextSearchOptions::for_current_code_search();
+        let hidden = search_text_with_options(&index, Some(&key), None, false, &options).unwrap();
+        assert_eq!(hidden.total_matches, 0);
+
+        options.noise_policy.include_generated = true;
+        options.noise_policy.include_tests = true;
+        let shown = search_text_with_options(&index, Some(&key), None, false, &options).unwrap();
+        assert_eq!(shown.files.len(), 2);
+        assert!(shown.files.iter().all(|file| {
+            file.matches
+                .iter()
+                .any(|line| line.line_number == 2 && line.matched_mask_key)
+        }));
     }
 
     #[test]
@@ -3975,6 +4597,7 @@ mod tests {
             path: "a.rs".to_string(),
             matches: vec![TextLineMatch {
                 line_number: 10,
+                matched_mask_key: false,
                 line: "let x = 1;".to_string(),
                 enclosing_symbol: Some(EnclosingMatchSymbol {
                     name: "dead_code_fn".to_string(),
@@ -3991,6 +4614,7 @@ mod tests {
             path: "b.rs".to_string(),
             matches: vec![TextLineMatch {
                 line_number: 5,
+                matched_mask_key: false,
                 line: "let y = 2;".to_string(),
                 enclosing_symbol: Some(EnclosingMatchSymbol {
                     name: "popular_fn".to_string(),
@@ -4036,6 +4660,7 @@ mod tests {
             path: "c.rs".to_string(),
             matches: vec![TextLineMatch {
                 line_number: 1,
+                matched_mask_key: false,
                 line: "test".to_string(),
                 enclosing_symbol: Some(EnclosingMatchSymbol {
                     name: "some_fn".to_string(),
@@ -4218,6 +4843,7 @@ mod tests {
             references: Vec::new(),
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let index = make_index(vec![("Cargo.toml".to_string(), file)]);
 
@@ -4270,6 +4896,7 @@ mod tests {
             references: Vec::new(),
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         // TOML file — sorts before src/a.rs, so without syntax-wins logic
         // its "not supported" error would populate first_*_error first.
@@ -4287,6 +4914,7 @@ mod tests {
             references: Vec::new(),
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let index = make_index(vec![
             ("Cargo.toml".to_string(), toml_file),
@@ -4567,6 +5195,7 @@ mod tests {
                 matches.push(TextLineMatch {
                     line_number: line_idx + 1,
                     line: display,
+                    matched_mask_key: false,
                     enclosing_symbol: file
                         .symbols
                         .iter()
@@ -5021,5 +5650,270 @@ mod tests {
                 .flat_map(|file| &file.matches)
                 .any(|found| found.line.contains('\u{212A}'))
         );
+    }
+
+    fn glob_search_paths(
+        paths: &[&str],
+        glob: Option<&str>,
+        exclude_glob: Option<&str>,
+    ) -> Vec<String> {
+        let index = make_index(
+            paths
+                .iter()
+                .map(|path| {
+                    make_file(
+                        path,
+                        "needle
+",
+                        Vec::new(),
+                    )
+                })
+                .collect(),
+        );
+        let options = TextSearchOptions {
+            glob: glob.map(str::to_string),
+            exclude_glob: exclude_glob.map(str::to_string),
+            ..TextSearchOptions::for_current_code_search()
+        };
+        let mut found: Vec<String> =
+            search_text_with_options(&index, Some("needle"), None, false, &options)
+                .expect("search should work")
+                .files
+                .into_iter()
+                .map(|file| file.path)
+                .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn glob_without_slash_matches_at_any_depth() {
+        let found = glob_search_paths(
+            &["lib.rs", "src/a.rs", "src/x/y.rs", "src/b.ts"],
+            Some("*.rs"),
+            None,
+        );
+        assert_eq!(found, vec!["lib.rs", "src/a.rs", "src/x/y.rs"]);
+    }
+
+    #[test]
+    fn glob_with_slash_is_anchored_and_star_stays_in_one_directory() {
+        let found = glob_search_paths(
+            &["src/a.rs", "src/x/y.rs", "a/src/b.rs"],
+            Some("src/*.rs"),
+            None,
+        );
+        assert_eq!(found, vec!["src/a.rs"]);
+    }
+
+    #[test]
+    fn leading_slash_anchors_to_root() {
+        let found = glob_search_paths(&["lib.rs", "src/lib.rs"], Some("/lib.rs"), None);
+        assert_eq!(found, vec!["lib.rs"]);
+    }
+
+    #[test]
+    fn negated_glob_and_exclude_glob_both_exclude() {
+        let found = glob_search_paths(
+            &["a.ts", "web/b.test.ts", "docs/c.md", "README.md"],
+            Some("!*.test.ts"),
+            Some("*.md"),
+        );
+        assert_eq!(found, vec!["a.ts"]);
+    }
+
+    #[test]
+    fn exclude_glob_without_slash_excludes_nested_files() {
+        let found = glob_search_paths(&["app.ts", "web/x/b.ts", "src/a.rs"], None, Some("*.ts"));
+        assert_eq!(found, vec!["src/a.rs"]);
+    }
+
+    #[test]
+    fn exclude_glob_naming_a_directory_drops_everything_under_it() {
+        let paths = [
+            "legacy/x.rs",
+            "a/legacy/y.rs",
+            "src/old/a.rs",
+            "src/old/deep/b.rs",
+            "src/main.rs",
+        ];
+        assert_eq!(
+            glob_search_paths(&paths, None, Some("legacy")),
+            vec!["src/main.rs", "src/old/a.rs", "src/old/deep/b.rs"]
+        );
+        assert_eq!(
+            glob_search_paths(&paths, None, Some("src/old")),
+            vec!["a/legacy/y.rs", "legacy/x.rs", "src/main.rs"]
+        );
+    }
+
+    #[test]
+    fn release_review_medium_preserves_ripgrep_glob_escapes() {
+        let paths = ["Cargo.toml", "nested/Cargo.toml", "Cargo/.toml"];
+        assert_eq!(
+            glob_search_paths(&paths, Some(r"Cargo\.toml"), None),
+            vec!["Cargo.toml", "nested/Cargo.toml"]
+        );
+    }
+
+    #[test]
+    fn backslash_escapes_glob_brackets_without_becoming_a_path_separator() {
+        let paths = [
+            "app/[id]/page.tsx",
+            "app/i/page.tsx",
+            "src/a.rs",
+            "src/x/b.rs",
+        ];
+        assert_eq!(
+            glob_search_paths(&paths, Some(r"app/\[id\]/*.tsx"), None),
+            vec!["app/[id]/page.tsx"]
+        );
+        assert_eq!(
+            glob_search_paths(&paths, Some(r"src\*.rs"), None),
+            Vec::<&str>::new()
+        );
+    }
+
+    #[test]
+    fn exclude_glob_with_no_stem_filters_nothing() {
+        let paths = ["lib.rs", "src/a.rs"];
+        assert_eq!(
+            glob_search_paths(&paths, None, Some("/")),
+            vec!["lib.rs", "src/a.rs"]
+        );
+        assert_eq!(
+            glob_search_paths(&paths, None, Some("./")),
+            vec!["lib.rs", "src/a.rs"]
+        );
+    }
+
+    #[test]
+    fn regex_trigram_candidates_preserve_results_and_narrow_scans() {
+        let index = make_index(vec![
+            make_file("src/needle.rs", "needle appears here\n", Vec::new()),
+            make_file("src/alpha.rs", "alpha then omega\n", Vec::new()),
+            make_file("src/foo.rs", "foo value\n", Vec::new()),
+            make_file("src/bar.rs", "bar value\n", Vec::new()),
+            make_file("src/config.rs", "configuration loaded\n", Vec::new()),
+            make_file("src/one.rs", "oneEnd\n", Vec::new()),
+            make_file("src/two.rs", "twoEnd\n", Vec::new()),
+            make_file("src/unicode.rs", "\u{212A}ey value\n", Vec::new()),
+            make_file(
+                "dist/generated.js",
+                "needle in generated output\n",
+                Vec::new(),
+            ),
+            make_file("src/decoy.rs", "unrelated content\n", Vec::new()),
+        ]);
+        let candidates = regex_candidate_paths(&index, "needle.*", true)
+            .expect("a mandatory three-byte prefix should use the index");
+        assert_eq!(
+            candidates,
+            HashSet::from(["dist/generated.js".to_string(), "src/needle.rs".to_string()])
+        );
+
+        for pattern in [
+            "needle.*",
+            "alpha.*omega",
+            "foo|bar",
+            "config?uration",
+            "(?:one|two)End",
+            "(?i)needle",
+            "(?i)key",
+            "(?-i:needle)",
+            ".*suffix",
+            "ab.*",
+        ] {
+            let options = TextSearchOptions {
+                noise_policy: NoisePolicy {
+                    include_generated: false,
+                    ..NoisePolicy::default()
+                },
+                ..TextSearchOptions::default()
+            };
+            assert_eq!(
+                search_text_with_admission_mode(
+                    &index,
+                    Some(pattern),
+                    None,
+                    true,
+                    &options,
+                    None,
+                    true,
+                ),
+                search_text_with_admission_mode(
+                    &index,
+                    Some(pattern),
+                    None,
+                    true,
+                    &options,
+                    None,
+                    false,
+                ),
+                "pattern {pattern:?}"
+            );
+        }
+        let inline_case_insensitive = search_text_with_options(
+            &index,
+            Some("(?i)key"),
+            None,
+            true,
+            &TextSearchOptions::default(),
+        )
+        .expect("inline case-insensitive regex");
+        assert!(inline_case_insensitive.total_matches > 0);
+        assert!(
+            inline_case_insensitive
+                .files
+                .iter()
+                .flat_map(|file| &file.matches)
+                .any(|found| found.line.contains('\u{212A}'))
+        );
+
+        let suppressed = search_text_with_options(
+            &index,
+            Some("needle.*"),
+            None,
+            true,
+            &TextSearchOptions {
+                noise_policy: NoisePolicy {
+                    include_generated: false,
+                    ..NoisePolicy::default()
+                },
+                ..TextSearchOptions::default()
+            },
+        )
+        .expect("regex with suppressed generated files");
+        assert!(suppressed.suppressed_by_noise > 0);
+
+        let (path, mut invalid_utf8) = make_file("src/invalid.rs", "", Vec::new());
+        invalid_utf8.content = b"\xffneedle\n".to_vec();
+        let invalid_index = make_index(vec![(path, invalid_utf8)]);
+        assert!(regex_candidate_paths(&invalid_index, "\u{FFFD}needle", true).is_none());
+        let lossy_result = search_text_with_options(
+            &invalid_index,
+            Some("\u{FFFD}needle"),
+            None,
+            true,
+            &TextSearchOptions::default(),
+        )
+        .expect("lossy UTF-8 regex");
+        assert_eq!(lossy_result.total_matches, 1);
+
+        let long_prefix = "a".repeat(98);
+        let query = format!("{long_prefix}\u{FFFD}needle");
+        let (path, mut long_invalid_utf8) = make_file("src/long-invalid.rs", "", Vec::new());
+        long_invalid_utf8.content = [long_prefix.as_bytes(), b"\xffneedle\n"].concat();
+        let long_invalid_index = make_index(vec![(path, long_invalid_utf8)]);
+        assert!(regex_candidate_paths(&long_invalid_index, &query, true).is_none());
+        let long_lossy_result = search_text_with_options(
+            &long_invalid_index,
+            Some(&query),
+            None,
+            true,
+            &TextSearchOptions::default(),
+        )
+        .expect("long lossy UTF-8 regex");
+        assert_eq!(long_lossy_result.total_matches, 1);
     }
 }

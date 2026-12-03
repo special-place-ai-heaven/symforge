@@ -185,18 +185,18 @@ const AUTHORITY_FREE_INGRESS: &[(&str, &str, &str)] = &[
         "hook:PreTool",
         "Still ingress — PreToolUse ran and the process returned `Ok(())`; choosing no output is \
          fail-open without Current (hooks assertion 3), not a non-event, so NON_INGRESS_EXCEPTIONS \
-         would be wrong. But no branch fits: it is handled before `endpoint_for` and makes no \
-         sidecar call on any path (hook.rs:257-276). `read_sidecar_endpoint` is a liveness gate on \
-         control state — not RuntimeHealthObserved, which INV-HEALTH scopes to committed-vs-attempt \
-         fields — and it writes nothing, so not StateWriteAuthorized. `pre_tool_suggestion` formats \
-         the stdin `tool_name`/path strings; it pins no publication and observes no source bytes, \
-         so neither GenerationLeased nor DiskObserved. hooks assertion 1 leaves each hook its exact \
-         branch, and this one has none.",
+         would be wrong. But no branch fits: `run_hook_with_input_at` returns for it before reading \
+         any state — no descriptor scan, no control-state read, no sidecar or daemon call, no \
+         output, no write. It pins no publication, observes no source bytes and no runtime health, \
+         and writes nothing, so neither GenerationLeased, DiskObserved, RuntimeHealthObserved nor \
+         StateWriteAuthorized. init no longer installs it; the subcommand stays so entries written \
+         by older versions do not error. hooks assertion 1 leaves each hook its exact branch, and \
+         this one has none.",
     ),
     (
         "prompts",
         "symforge-admin",
-        "V10 does not fetch: the handler emits instruction text and attaches `PromptMessage::new_resource_link` URIs for the CLIENT to read. A resource link is not a `resources/read` inside `get_prompt`, and the linked resources carry their own overlay rows - leasing the prompt for naming a URI would tell Slice 4 to take a ProjectQueryLease in a handler that never fetches, and would double-count the resource. No handler reaches `self.index` or a published generation. Frozen prompts assertions 1 and 3 govern how generation-backed CONTEXT is selected when a prompt fetches it; the half that matches this tree is that static prompt text carries no publication authority, so 1 and 3 are a stated residual for T066 rather than a lease that does not happen. This one also probes `resolve_running_dashboard_url` off the runtime (prompts.rs:284) - operator-server LIVENESS, the `hook:PreTool` shape, not INV-HEALTH's committed-vs-attempt fields, so not RuntimeHealthObserved.",
+        "V10 does not fetch: the handler emits instruction text and attaches `PromptMessage::new_resource_link` URIs for the CLIENT to read. A resource link is not a `resources/read` inside `get_prompt`, and the linked resources carry their own overlay rows - leasing the prompt for naming a URI would tell Slice 4 to take a ProjectQueryLease in a handler that never fetches, and would double-count the resource. No handler reaches `self.index` or a published generation. Frozen prompts assertions 1 and 3 govern how generation-backed CONTEXT is selected when a prompt fetches it; the half that matches this tree is that static prompt text carries no publication authority, so 1 and 3 are a stated residual for T066 rather than a lease that does not happen. This one also probes `resolve_running_dashboard_url` off the runtime (prompts.rs:284) - operator-server LIVENESS, not INV-HEALTH's committed-vs-attempt fields, so not RuntimeHealthObserved.",
     ),
     (
         "prompts",

@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use crate::domain::{SymbolKind, SymbolRecord};
 use crate::live_index::single_file::{ReindexOutcome, ReindexReceipt};
-use crate::live_index::store::{IndexedFile, PublicationFence, SharedIndex};
+use crate::live_index::store::{
+    IndexedFile, PreUpdateSnapshot, PublicationFence, PublishedContent, SharedIndex,
+};
 use crate::live_index::{LiveIndex, PublishedGeneration};
 
 /// Lightweight snapshot of a symbol used to detect pre/post-edit changes.
@@ -306,7 +308,7 @@ fn impact_skipped_text(
     // "Use get_file_content" must never point at a read the gate will refuse.
     let raw_read_advice = if let Some(refusal) = &withheld {
         refusal.as_str()
-    } else if super::read_gate::disk_read_would_refuse(&published.live, path, view.size) {
+    } else if super::read_gate::disk_read_would_refuse(view.size) {
         "Its contents are withheld by the admission policy — get_file_content will refuse \
          this file."
     } else {
@@ -347,6 +349,235 @@ fn impact_receipt_publication(
         return Ok(Arc::clone(baseline));
     }
     Err(ImpactFailure::Unavailable)
+}
+
+fn pre_update_baseline(pre: PreUpdateSnapshot) -> (Vec<SymbolSnapshot>, Option<Vec<u8>>) {
+    let symbols = pre
+        .symbols
+        .into_iter()
+        .map(|s| SymbolSnapshot {
+            name: s.name,
+            kind: s.kind,
+            line_range: s.line_range,
+            byte_range: s.byte_range,
+        })
+        .collect();
+    (symbols, Some(pre.content))
+}
+
+pub(crate) enum DiskObservation {
+    Content { hash: String, byte_len: u64 },
+    Unread { byte_len: u64 },
+    Missing,
+    Unreadable,
+}
+
+pub(crate) fn observe_disk(shared: &SharedIndex, root: &Path, path: &str) -> DiskObservation {
+    let abs_path = root.join(path);
+    let byte_len = match std::fs::metadata(&abs_path) {
+        Ok(metadata) => metadata.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return DiskObservation::Missing;
+        }
+        Err(_) => return DiskObservation::Unreadable,
+    };
+    if byte_len > crate::domain::index::HARD_SKIP_BYTES {
+        return DiskObservation::Unread { byte_len };
+    }
+    let published = shared.published_generation();
+    if !published.live.files.contains_key(path) && skipped_at_size(&published.live, path, byte_len)
+    {
+        return DiskObservation::Unread { byte_len };
+    }
+    let read_limit = crate::domain::index::HARD_SKIP_BYTES.saturating_add(1);
+    match crate::index_lifecycle::guidance::read_gate::read_regular_file_limited(
+        &abs_path,
+        Some(read_limit),
+    ) {
+        Ok(bytes) if bytes.len() as u64 > crate::domain::index::HARD_SKIP_BYTES => {
+            DiskObservation::Unread {
+                byte_len: bytes.len() as u64,
+            }
+        }
+        Ok(bytes) => DiskObservation::Content {
+            hash: crate::hash::digest_hex(&bytes),
+            byte_len: bytes.len() as u64,
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => DiskObservation::Missing,
+        Err(_) => DiskObservation::Unreadable,
+    }
+}
+
+pub(crate) enum PublishedImpact {
+    Ready(ImpactRender),
+    NoBaseline(ImpactRender),
+    NotYet,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn impact_from_publication(
+    shared: &SharedIndex,
+    root: &Path,
+    path: &str,
+    new_file: bool,
+    expected_generation: u64,
+    disk: &DiskObservation,
+    wait: std::time::Duration,
+    cache: &mut dyn ImpactSymbolCache,
+    refuse: &mut ImpactRefusal<'_>,
+) -> Result<PublishedImpact, ImpactFailure> {
+    if shared.current_project_generation() != expected_generation {
+        return Err(ImpactFailure::Unavailable);
+    }
+    let published = shared.published_generation();
+    let (hash, byte_len) = match disk {
+        DiskObservation::Content { hash, byte_len } => (Some(hash.as_str()), *byte_len),
+        DiskObservation::Unread { byte_len } => (None, *byte_len),
+        DiskObservation::Missing if new_file => return Err(ImpactFailure::NotFound),
+        DiskObservation::Missing => {
+            let previous = published
+                .live
+                .get_file(path)
+                .map_or(0, |file| file.symbols.len());
+            return Ok(PublishedImpact::Ready(not_found_render(
+                root, path, published, previous,
+            )));
+        }
+        DiskObservation::Unreadable => {
+            let text = if new_file {
+                format!(
+                    "Not indexed: {path} is temporarily unreadable; last-valid state was retained."
+                )
+            } else {
+                format!(
+                    "── Impact: {path} ──
+Status: temporarily unreadable — last-valid state retained"
+                )
+            };
+            return Ok(PublishedImpact::Ready(ImpactRender {
+                text,
+                published,
+                stats: ImpactStats::None,
+            }));
+        }
+    };
+    let Some(hash) = hash.filter(|hash| {
+        published
+            .live
+            .files
+            .get(path)
+            .is_some_and(|file| file.content_hash == *hash)
+    }) else {
+        return Ok(
+            match settled_skip_text(shared, &published, path, byte_len, refuse) {
+                Some(text) => PublishedImpact::Ready(ImpactRender {
+                    text,
+                    published,
+                    stats: ImpactStats::None,
+                }),
+                None => PublishedImpact::NotYet,
+            },
+        );
+    };
+    let (published, pre_update) =
+        match shared.take_pre_update_for_published_content(path, expected_generation, hash, wait) {
+            PublishedContent::WriterBusy | PublishedContent::NotPublished => {
+                return Ok(PublishedImpact::NotYet);
+            }
+            PublishedContent::ProjectMoved => return Err(ImpactFailure::Unavailable),
+            PublishedContent::Published {
+                published,
+                pre_update,
+            } => (published, pre_update),
+        };
+    if new_file {
+        return render_new_file(&published, path, cache).map(PublishedImpact::Ready);
+    }
+    let (post_symbols, post_content) = {
+        let file = published
+            .live
+            .get_file(path)
+            .ok_or(ImpactFailure::NotFound)?;
+        (symbol_snapshots(file), file.content.clone())
+    };
+    let Some(pre) = pre_update else {
+        return render_edit_diff(
+            path,
+            post_symbols.clone(),
+            Some(post_content.clone()),
+            &published,
+            post_symbols,
+            post_content,
+            true,
+            cache,
+        )
+        .map(PublishedImpact::NoBaseline);
+    };
+    let (pre_symbols, pre_content) = pre_update_baseline(pre);
+    render_edit_diff(
+        path,
+        pre_symbols,
+        pre_content,
+        &published,
+        post_symbols,
+        post_content,
+        false,
+        cache,
+    )
+    .map(PublishedImpact::Ready)
+}
+
+fn settled_skip_text(
+    shared: &SharedIndex,
+    published: &PublishedGeneration,
+    path: &str,
+    byte_len: u64,
+    refuse: &mut ImpactRefusal<'_>,
+) -> Option<String> {
+    let relative = Path::new(path);
+    let excluded = crate::discovery::path_is_hard_scope_excluded(relative)
+        || shared.is_source_excluded(relative)
+        || published.live.is_path_gitignored(path);
+    let settled = excluded || skipped_at_size(&published.live, path, byte_len);
+    settled.then(|| impact_skipped_text(published, path, refuse))
+}
+
+fn skipped_at_size(live: &LiveIndex, path: &str, byte_len: u64) -> bool {
+    live.capture_admission_tier_lookup_view(path)
+        .is_some_and(|view| {
+            view.tier != crate::domain::index::AdmissionTier::Normal && view.size == Some(byte_len)
+        })
+}
+
+fn not_found_render(
+    root: &Path,
+    path: &str,
+    published: Arc<PublishedGeneration>,
+    prev_symbol_count: usize,
+) -> ImpactRender {
+    // The embed lane's root carries the `\\?\` verbatim prefix; MCP's does not.
+    let root_display = dunce::simplified(root).display().to_string();
+    let has_index_record = published.live.get_file(path).is_some();
+    let (status, detail) = if has_index_record {
+        (
+            "last-valid index state retained pending watcher confirmation",
+            format!("Previously indexed symbols: {prev_symbol_count}."),
+        )
+    } else {
+        (
+            "no index record remains; watcher confirmation pending",
+            "No prior symbol count was observed.".to_string(),
+        )
+    };
+    ImpactRender {
+        text: format!(
+            "── Impact: {path} ──
+Status: not found under {root_display} — {status}
+{detail}"
+        ),
+        published,
+        stats: ImpactStats::None,
+    }
 }
 
 fn symbol_snapshots(file: &IndexedFile) -> Vec<SymbolSnapshot> {
@@ -413,9 +644,6 @@ fn new_file_impact(
         }
     }
 
-    // Build symbol kind breakdown.
-    let mut kind_counts: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
     let published = receipt
         .published
         .as_ref()
@@ -423,6 +651,25 @@ fn new_file_impact(
     if published.project_generation != expected_generation {
         return Err(ImpactFailure::Unavailable);
     }
+    let render = render_new_file(published, path, cache)?;
+    if receipt.snapshot_created {
+        let replacement = PublicationFence::from_published(published);
+        let _ = shared.take_pre_update_snapshot_for_publication_at_generation(
+            path,
+            expected_generation,
+            replacement,
+        );
+    }
+    Ok(render)
+}
+
+fn render_new_file(
+    published: &Arc<PublishedGeneration>,
+    path: &str,
+    cache: &mut dyn ImpactSymbolCache,
+) -> Result<ImpactRender, ImpactFailure> {
+    let mut kind_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     let (language, post_symbols) = {
         let file = published
             .live
@@ -445,14 +692,6 @@ fn new_file_impact(
         kind_parts.join(", ")
     };
 
-    if receipt.snapshot_created {
-        let replacement = PublicationFence::from_published(published);
-        let _ = shared.take_pre_update_snapshot_for_publication_at_generation(
-            path,
-            expected_generation,
-            replacement,
-        );
-    }
     // The next edit must diff against the newly indexed file, not an empty
     // baseline that would report every existing symbol as added.
     cache.store(path, post_symbols)?;
@@ -538,17 +777,7 @@ fn edit_impact(
     let pre_snapshot_replacement = pre_update.as_ref().map(|(_, replacement)| *replacement);
     let (pre_symbols, pre_content): (Vec<SymbolSnapshot>, Option<Vec<u8>>) = {
         if let Some((pre, _)) = pre_update {
-            let symbols = pre
-                .symbols
-                .into_iter()
-                .map(|s| SymbolSnapshot {
-                    name: s.name,
-                    kind: s.kind,
-                    line_range: s.line_range,
-                    byte_range: s.byte_range,
-                })
-                .collect();
-            (symbols, Some(pre.content))
+            pre_update_baseline(pre)
         } else if let Some(file) = shared.read().get_file(path).cloned() {
             (symbol_snapshots(&file), Some(file.content))
         } else if let Some(cached) = cache.get(path)? {
@@ -557,9 +786,6 @@ fn edit_impact(
             (Vec::new(), None)
         }
     };
-
-    // File byte_len before re-indexing (content baseline comes from `pre_content` above).
-    let file_bytes_pre: u64 = pre_content.as_ref().map_or(0, |b| b.len() as u64);
 
     let abs_path = root.join(path);
     let receipt = admit(path, &abs_path);
@@ -596,28 +822,7 @@ fn edit_impact(
             // One latency-bounded observation cannot distinguish a durable
             // deletion from delete→recreate disk ABA. Retain last-valid state;
             // the watcher retry/reconciliation path owns confirmed removal.
-            let prev_symbol_count = pre_symbols.len();
-            // The embed lane's root carries the `\\?\` verbatim prefix; MCP's does not.
-            let root_display = dunce::simplified(root).display().to_string();
-            let has_index_record = published.live.get_file(path).is_some();
-            let (status, detail) = if has_index_record {
-                (
-                    "last-valid index state retained pending watcher confirmation",
-                    format!("Previously indexed symbols: {prev_symbol_count}."),
-                )
-            } else {
-                (
-                    "no index record remains; watcher confirmation pending",
-                    "No prior symbol count was observed.".to_string(),
-                )
-            };
-            return Ok(ImpactRender {
-                text: format!(
-                    "── Impact: {path} ──\nStatus: not found under {root_display} — {status}\n{detail}"
-                ),
-                published,
-                stats: ImpactStats::None,
-            });
+            return Ok(not_found_render(root, path, published, pre_symbols.len()));
         }
     }
 
@@ -656,6 +861,30 @@ fn edit_impact(
             replacement,
         );
     }
+    render_edit_diff(
+        path,
+        pre_symbols,
+        pre_content,
+        post_generation,
+        post_symbols,
+        post_content,
+        matches!(receipt.outcome, ReindexOutcome::HashSkip),
+        cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_edit_diff(
+    path: &str,
+    pre_symbols: Vec<SymbolSnapshot>,
+    pre_content: Option<Vec<u8>>,
+    post_generation: &Arc<PublishedGeneration>,
+    post_symbols: Vec<SymbolSnapshot>,
+    post_content: Vec<u8>,
+    content_identical: bool,
+    cache: &mut dyn ImpactSymbolCache,
+) -> Result<ImpactRender, ImpactFailure> {
+    let file_bytes_pre: u64 = pre_content.as_ref().map_or(0, |b| b.len() as u64);
     let file_bytes: u64 = (post_content.len() as u64).max(file_bytes_pre);
 
     // Compute symbol diff using positional proximity for duplicate name+kind pairs.
@@ -707,7 +936,7 @@ fn edit_impact(
     lines.push(format!("── Impact: {} ──", path));
 
     if added.is_empty() && changed.is_empty() && removed.is_empty() {
-        let basis = if matches!(receipt.outcome, ReindexOutcome::HashSkip) {
+        let basis = if content_identical {
             "re-read from disk; content hash identical to the indexed copy"
         } else {
             "re-read from disk; no symbol added, changed or removed"
@@ -742,13 +971,16 @@ fn edit_impact(
         // types is rare, and carrying parent_type through SymbolSnapshot would
         // widen the schema for a corner case. Revisit if the false positive
         // surfaces in real usage.
-        let impacted: Vec<&SymbolSnapshot> =
-            changed.iter().chain(removed.iter()).copied().collect();
+        let impacted: Vec<(&SymbolSnapshot, bool)> = changed
+            .iter()
+            .map(|sym| (*sym, false))
+            .chain(removed.iter().map(|sym| (*sym, true)))
+            .collect();
         if !impacted.is_empty() {
             let guard = post_generation.live.as_ref();
             let post_file = guard.get_file(path);
             let mut callers_lines: Vec<String> = Vec::new();
-            for sym in &impacted {
+            for (sym, is_removed) in &impacted {
                 // Derive the parent impl/class type for this symbol, if any.
                 // Look the symbol up in the POST-edit file by name+byte_range so
                 // overloaded names do not confuse the walker.
@@ -770,20 +1002,23 @@ fn edit_impact(
                     });
 
                 let callers = guard.find_references_for_name(&sym.name, None, false);
-                let external: Vec<_> = callers
+                let is_import = |kind| kind == crate::domain::ReferenceKind::Import;
+                let mut external: Vec<_> = callers
                     .iter()
-                    .filter(|(fp, _)| *fp != path)
+                    .filter(|(fp, r)| *fp != path && (*is_removed || !is_import(r.kind)))
                     .filter(|(fp, _)| match &type_files {
                         Some(tf) => tf.contains(*fp),
                         None => true,
                     })
-                    .take(5)
                     .collect();
+                external.sort_by_key(|(_, r)| is_import(r.kind));
+                external.truncate(5);
                 if !external.is_empty() {
                     callers_lines.push(format!("  Callers of {}():", sym.name));
                     for (caller_file, r) in &external {
+                        let note = if is_import(r.kind) { " (import)" } else { "" };
                         callers_lines.push(format!(
-                            "    {}  line {}",
+                            "    {}  line {}{note}",
                             caller_file,
                             r.line_range.0 + 1
                         ));

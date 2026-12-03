@@ -26,12 +26,13 @@ class RunnerChoice(unittest.TestCase):
     def test_trusted_events_default_to_self_hosted(self):
         chosen = self.choose()
         self.assertEqual(chosen["linux"][0], ci_plan.SELF_HOSTED["linux"])
-        # The one Windows runner may be busy; unknown status means hosted.
-        self.assertEqual(chosen["windows"][0], "windows-latest")
-        free = self.choose(online={"linux": True, "windows": True})
-        self.assertEqual(free["windows"][0], ci_plan.SELF_HOSTED["windows"])
-        busy = self.choose(online={"linux": True, "windows": False})
-        self.assertEqual(busy["windows"][0], "windows-latest")
+
+    def test_windows_always_uses_hosted(self):
+        for event in ("push", "pull_request", "schedule", "workflow_dispatch"):
+            for online in (True, False, None):
+                with self.subTest(event=event, online=online):
+                    windows = self.choose(event=event, online={"linux": True, "windows": online})["windows"]
+                    self.assertEqual(windows, ("windows-latest", "Windows jobs always use GitHub-hosted runners"))
 
     def test_fork_pull_requests_never_reach_self_hosted(self):
         for head in ("someone/symforge", ""):
@@ -51,19 +52,20 @@ class RunnerChoice(unittest.TestCase):
 
     def test_label_variable_and_offline_pool_choose_hosted(self):
         self.assertEqual(self.choose(event="pull_request", labels=["ci-hosted"])["linux"][0], "ubuntu-latest")
-        self.assertEqual(self.choose(setting="hosted")["windows"][0], "windows-latest")
+        self.assertEqual(self.choose(setting="hosted")["linux"][0], "ubuntu-latest")
+        self.assertEqual(self.choose(setting=" HOSTED-LINUX ")["linux"][0], "ubuntu-latest")
         only_windows = self.choose(setting="hosted-windows", online={"linux": True, "windows": True})
         self.assertEqual(only_windows["windows"][0], "windows-latest")
         self.assertEqual(only_windows["linux"][0], ci_plan.SELF_HOSTED["linux"])
         offline = self.choose(online={"linux": False, "windows": True})
         self.assertEqual(offline["linux"][0], "ubuntu-latest")
-        self.assertEqual(offline["windows"][0], ci_plan.SELF_HOSTED["windows"])
+        self.assertEqual(offline["windows"][0], "windows-latest")
 
     def test_non_pull_request_events_render_labels_as_null(self):
         for event in ("push", "schedule", "workflow_dispatch"):
             self.assertEqual(ci_plan.pull_request_labels({"EVENT_NAME": event, "PR_LABELS": "null"}), [])
 
-    def test_scheduled_runs_keep_off_the_workstation(self):
+    def test_scheduled_runs_use_self_hosted_linux(self):
         chosen = self.choose(event="schedule")
         self.assertEqual(chosen["windows"][0], "windows-latest")
         self.assertEqual(chosen["linux"][0], ci_plan.SELF_HOSTED["linux"])

@@ -102,11 +102,15 @@ struct InitPaths {
 impl InitPaths {
     fn from_current_environment(home: &std::path::Path, working_dir: &std::path::Path) -> Self {
         let windows_appdata = std::env::var_os("APPDATA").map(PathBuf::from);
-        Self::from_home_working_dir_and_desktop_config(
+        let mut paths = Self::from_home_working_dir_and_desktop_config(
             home,
             working_dir,
             claude_desktop_config_path(home, windows_appdata),
-        )
+        );
+        let claude_dir = claude_config_dir(home);
+        paths.claude_settings = claude_dir.join("settings.json");
+        paths.claude_memory = claude_dir.join("CLAUDE.md");
+        paths
     }
 
     fn from_home_working_dir_and_desktop_config(
@@ -261,6 +265,7 @@ const LEGACY_SEEDED_CODEX_TOOL_TIMEOUT_SEC: i64 = 120;
 const LEGACY_SEEDED_GEMINI_TIMEOUT_MS: u64 = 120_000;
 const SYMFORGE_GUIDANCE_START: &str = "<!-- SYMFORGE START -->";
 const SYMFORGE_GUIDANCE_END: &str = "<!-- SYMFORGE END -->";
+const SYMFORGE_GUIDANCE_VERSION: &str = "<!-- symforge-version: ";
 
 /// Entry point called by main.rs for `symforge init`.
 fn resolve_init_home_dir() -> anyhow::Result<PathBuf> {
@@ -309,7 +314,7 @@ fn read_surface_choice(
     loop {
         let _ = writeln!(
             out,
-            "Choose the SymForge surface:\n  1) Code mode (default)  2) MCP full  3) MCP compact\n[1-3, Enter = 1]: "
+            "Choose the SymForge surface:\n  1) Code mode (default)  2) Legacy direct-call compatibility  3) MCP compact\n[1-3, Enter = 1]: "
         );
         let mut line = String::new();
         if input.read_line(&mut line).unwrap_or(0) == 0 {
@@ -617,6 +622,7 @@ fn sync_single_omp_profile(
     })?;
     let prof_surface = effective_surface(prof_mcp);
     let prof_agents_md = prof_agent.join("AGENTS.md");
+    install_workflow_skills(&prof_agents_md, prof_surface)?;
     let guidance_sync = sync_guidance_markdown(&prof_agents_md, &guidance_block(prof_surface))?;
     if guidance_sync != ConfigSync::Unchanged {
         eprintln!(
@@ -983,10 +989,7 @@ pub fn install_code_skill_for_client(
     let body = render_symforge_code_skill_markdown(&bin_display);
     let mut targets: Vec<PathBuf> = Vec::new();
 
-    let claude_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir.join(".claude"));
+    let claude_config_dir = claude_config_dir(home_dir);
     let claude_installed = claude_config_dir.is_dir() || home_dir.join(".claude.json").exists();
     if client == InitClient::Claude || (client == InitClient::All && claude_installed) {
         targets.push(
@@ -1043,6 +1046,76 @@ pub fn install_code_skill_for_client(
     Ok(targets)
 }
 
+fn claude_config_dir(home: &std::path::Path) -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".claude"))
+}
+
+fn usable_skill_directory(path: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn managed_skill_file_writable(path: &std::path::Path) -> std::io::Result<bool> {
+    const MARKER: &[u8] = b"<!-- SYMFORGE MANAGED SKILL -->";
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {
+            let contents = std::fs::read(path)?;
+            let mut lines = contents
+                .split(|byte| *byte == b'\n')
+                .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+            match lines.next() {
+                Some(b"---") => Ok(lines
+                    .skip_while(|line| *line != b"---")
+                    .skip(1)
+                    .find(|line| !line.is_empty())
+                    == Some(MARKER)),
+                first => Ok(first == Some(MARKER)),
+            }
+        }
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn install_workflow_skills(guidance: &std::path::Path, surface: InitSurface) -> anyhow::Result<()> {
+    let Some(config_dir) = guidance.parent().filter(|_| surface == InitSurface::Code) else {
+        return Ok(());
+    };
+    let root = config_dir.join("skills");
+    if !usable_skill_directory(&root)? {
+        return Ok(());
+    }
+    for spec in crate::protocol::skills::EMBEDDED_SPECS {
+        let dir = root.join(spec.name);
+        let skill = dir.join("SKILL.md");
+        if !usable_skill_directory(&dir)? || !managed_skill_file_writable(&skill)? {
+            continue;
+        }
+        std::fs::create_dir_all(&dir)?;
+        crate::cli::harness_apply::atomic_write(&skill, spec.skill_md.as_bytes())
+            .with_context(|| format!("writing {}", skill.display()))?;
+        let references = dir.join("references");
+        if !spec.references.is_empty() && usable_skill_directory(&references)? {
+            std::fs::create_dir_all(&references)?;
+            for &(name, body) in spec.references {
+                let path = references.join(name);
+                if managed_skill_file_writable(&path)? {
+                    crate::cli::harness_apply::atomic_write(&path, body.as_bytes())
+                        .with_context(|| format!("writing {}", path.display()))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn sanitize_double_quoted_shell_cmd(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -1095,7 +1168,7 @@ refs = find_references(name=\"target_fn\", kind=\"call\")\n\
 '@ | & \"{safe_cmd}\" code run -\n\
 ```\n\n\
 ## 3. Discover Stubs & Idioms\n\
-- Compact 1-line index of all 15 read functions: `\"{safe_cmd}\" code stubs`\n\
+- Compact 1-line index of all 16 read functions: `\"{safe_cmd}\" code stubs`\n\
 - Full `TypedDict` return schemas for a topic: `\"{safe_cmd}\" code stubs references`\n\
 - Full Monty subset rules & examples: `\"{safe_cmd}\" code idioms`\n"
     )
@@ -1293,7 +1366,11 @@ fn run_init_with_paths(
         "Claude Code",
         "claude",
         &paths.claude_settings,
-        harness::harness_installed(HarnessId::ClaudeCode, &paths.claude_config),
+        harness::harness_installed(HarnessId::ClaudeCode, &paths.claude_config)
+            || paths
+                .claude_settings
+                .parent()
+                .is_some_and(std::path::Path::is_dir),
     ) {
         let mcp_sync = sync_claude_mcp_server(&paths.claude_config, &binary_path_str)?;
         eprintln!(
@@ -1302,6 +1379,7 @@ fn run_init_with_paths(
             paths.claude_config.display()
         );
         let surface = effective_surface(&paths.claude_config);
+        install_workflow_skills(&paths.claude_memory, surface)?;
 
         let hooks_sync = sync_hooks_into_settings_for(
             &paths.claude_settings,
@@ -1372,10 +1450,9 @@ fn run_init_with_paths(
             paths.codex_config.display()
         );
 
-        let guidance_sync = sync_guidance_markdown(
-            &paths.codex_agents,
-            &guidance_block(effective_surface(&paths.codex_config)),
-        )?;
+        let surface = effective_surface(&paths.codex_config);
+        install_workflow_skills(&paths.codex_agents, surface)?;
+        let guidance_sync = sync_guidance_markdown(&paths.codex_agents, &guidance_block(surface))?;
         eprintln!(
             "Codex guidance {} {}",
             guidance_sync.guidance_verb(),
@@ -1542,6 +1619,7 @@ fn run_init_with_paths(
             paths.opencode_config.display()
         );
         let surface = effective_surface(&paths.opencode_config);
+        install_workflow_skills(&paths.opencode_agents, surface)?;
         // OpenCode v2 falls back to `~/.claude/CLAUDE.md` when `~/.config/opencode/AGENTS.md`
         // is absent; creating a stub file would shadow the user's shared rules.
         let inherits_shared_rules = !paths.opencode_agents.exists()
@@ -1664,6 +1742,7 @@ fn run_init_with_paths(
             paths.omp_config.display()
         );
         let surface = effective_surface(&paths.omp_config);
+        install_workflow_skills(&paths.omp_agents, surface)?;
         let guidance_sync = sync_guidance_markdown(&paths.omp_agents, &guidance_block(surface))?;
         eprintln!(
             "Oh My Pi guidance {} {}",
@@ -1771,7 +1850,6 @@ pub fn merge_hooks_into_settings(
     merge_hooks_into_settings_for(settings_path, binary_path, InitSurface::Code)
 }
 
-/// [`merge_hooks_into_settings`] with the hook nudges rendered for `surface`.
 pub fn merge_hooks_into_settings_for(
     settings_path: &std::path::Path,
     binary_path: &std::path::Path,
@@ -1856,6 +1934,7 @@ pub(crate) const SYMFORGE_TOOL_NAMES: &[&str] = &[
     "mcp__symforge__symforge",
     "mcp__symforge__symforge_edit",
     "mcp__symforge__secret_remediate",
+    "mcp__symforge__secret_findings",
     "mcp__symforge__code_search",
     "mcp__symforge__code_execute",
 ];
@@ -1893,6 +1972,7 @@ const CLAUDE_ALWAYS_ALLOW: &[&str] = &[
     "batch_rename",
     "batch_insert",
     "secret_remediate",
+    "secret_findings",
     "ask",
     "conventions",
     "edit_plan",
@@ -1931,8 +2011,7 @@ pub fn merge_symforge_hooks(settings: &mut Value, binary_path: &str) {
     merge_symforge_hooks_for(settings, binary_path, InitSurface::Code);
 }
 
-/// [`merge_symforge_hooks`] with the pre-tool nudge rendered for `surface`.
-pub fn merge_symforge_hooks_for(settings: &mut Value, binary_path: &str, surface: InitSurface) {
+pub fn merge_symforge_hooks_for(settings: &mut Value, binary_path: &str, _surface: InitSurface) {
     // Ensure `hooks` key is an object.
     if !settings["hooks"].is_object() {
         settings["hooks"] = json!({});
@@ -1940,7 +2019,6 @@ pub fn merge_symforge_hooks_for(settings: &mut Value, binary_path: &str, surface
 
     // Build fresh symforge entries.
     let post_tool_use_entries = build_post_tool_use_entries(binary_path);
-    let pre_tool_use_entries = build_pre_tool_use_entries(binary_path, surface);
     let session_start_entries = build_session_start_entries(binary_path);
     let user_prompt_submit_entries = build_user_prompt_submit_entries(binary_path);
 
@@ -1949,7 +2027,7 @@ pub fn merge_symforge_hooks_for(settings: &mut Value, binary_path: &str, surface
             .as_object_mut()
             .expect("hooks is an object");
         merge_event_entries(hooks, "PostToolUse", post_tool_use_entries);
-        merge_event_entries(hooks, "PreToolUse", pre_tool_use_entries);
+        remove_symforge_entries(hooks, "PreToolUse");
         merge_event_entries(hooks, "SessionStart", session_start_entries);
         merge_event_entries(hooks, "UserPromptSubmit", user_prompt_submit_entries);
     }
@@ -1964,24 +2042,7 @@ pub fn merge_symforge_hooks_for(settings: &mut Value, binary_path: &str, surface
 fn build_post_tool_use_entries(binary_path: &str) -> Vec<Value> {
     vec![json!({
         "matcher": "Read|Edit|Write|Grep",
-        "hooks": [{"type": "command", "command": format!("{binary_path} hook"), "timeout": 5}]
-    })]
-}
-
-fn build_pre_tool_use_entries(binary_path: &str, surface: InitSurface) -> Vec<Value> {
-    // Single entry matching all tools where SymForge can help.
-    // The pre-tool handler reads tool_name from stdin and outputs a suggestion.
-    // When the SymForge sidecar is already running (agent actively using MCP
-    // tools), the hint is suppressed to avoid noise — see run_hook() in hook.rs.
-    // The hook process does not see the MCP env, so the surface rides on the
-    // command line; absent means Code.
-    let surface_arg = match surface {
-        InitSurface::Code => String::new(),
-        other => format!(" --surface {}", other.as_str()),
-    };
-    vec![json!({
-        "matcher": "Grep|Read|Glob|Edit",
-        "hooks": [{"type": "command", "command": format!("{binary_path} hook pre-tool{surface_arg}"), "timeout": 2}]
+        "hooks": [{"type": "command", "command": format!("{binary_path} hook --background"), "timeout": 10, "async": true}]
     })]
 }
 
@@ -2002,45 +2063,84 @@ fn build_user_prompt_submit_entries(binary_path: &str) -> Vec<Value> {
 // Merge helpers
 // ---------------------------------------------------------------------------
 
+fn is_symforge_hook(hook: &Value) -> bool {
+    hook["command"]
+        .as_str()
+        .is_some_and(|cmd| cmd.contains("symforge") && cmd.contains(" hook"))
+}
+
 /// Returns `true` if a hook entry array contains a symforge hook command.
 fn is_symforge_entry(entry: &Value) -> bool {
-    if let Some(hooks) = entry["hooks"].as_array() {
-        hooks.iter().any(|h| {
-            h["command"]
-                .as_str()
-                .map(|cmd| cmd.contains("symforge") && cmd.contains(" hook"))
-                .unwrap_or(false)
-        })
-    } else {
-        false
-    }
+    entry["hooks"]
+        .as_array()
+        .is_some_and(|hooks| hooks.iter().any(is_symforge_hook))
 }
 
 /// Merge `new_entries` into the `event_key` array of the hooks object.
 ///
-/// Existing symforge entries (identified by `is_symforge_entry`) are filtered
-/// out before appending the fresh entries, which achieves idempotency.
+/// Existing symforge hooks are removed from their entries (an entry left with
+/// no hooks is dropped) before appending the fresh entries, which achieves
+/// idempotency without losing a user hook that shared an entry.
 fn merge_event_entries(
     hooks: &mut serde_json::Map<String, Value>,
     event_key: &str,
-    new_entries: Vec<Value>,
+    mut new_entries: Vec<Value>,
 ) {
     let existing: Vec<Value> = hooks
         .get(event_key)
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let raised = existing
+        .iter()
+        .filter_map(|entry| entry["hooks"].as_array())
+        .flatten()
+        .filter(|hook| is_symforge_hook(hook))
+        .filter_map(|hook| hook["timeout"].as_u64())
+        .max();
+    let mut retained = without_symforge_hooks(existing);
+    if let Some(raised) = raised {
+        for hook in new_entries
+            .iter_mut()
+            .filter_map(|entry| entry["hooks"].as_array_mut())
+            .flatten()
+        {
+            if hook["timeout"]
+                .as_u64()
+                .is_some_and(|default| raised > default)
+            {
+                hook["timeout"] = raised.into();
+            }
+        }
+    }
 
-    // Keep only non-symforge entries.
-    let mut retained: Vec<Value> = existing
-        .into_iter()
-        .filter(|e| !is_symforge_entry(e))
-        .collect();
-
-    // Append fresh symforge entries at the end.
     retained.extend(new_entries);
-
     hooks.insert(event_key.to_string(), Value::Array(retained));
+}
+
+fn remove_symforge_entries(hooks: &mut serde_json::Map<String, Value>, event_key: &str) {
+    let Some(entries) = hooks.get_mut(event_key).and_then(Value::as_array_mut) else {
+        return;
+    };
+    let before = entries.len();
+    *entries = without_symforge_hooks(std::mem::take(entries));
+    if entries.is_empty() && before > 0 {
+        hooks.remove(event_key);
+    }
+}
+
+fn without_symforge_hooks(entries: Vec<Value>) -> Vec<Value> {
+    entries
+        .into_iter()
+        .filter_map(|mut entry| {
+            if !is_symforge_entry(&entry) {
+                return Some(entry);
+            }
+            let hooks = entry["hooks"].as_array_mut()?;
+            hooks.retain(|hook| !is_symforge_hook(hook));
+            (!hooks.is_empty()).then_some(entry)
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -3707,10 +3807,10 @@ fn upsert_markdown_block(existing: &str, guidance_block: &str) -> String {
 
 const CODE_GUIDANCE_BODY: &str = r##"## SymForge MCP — code mode
 
-SymForge runs in code mode: every read operation is a function inside `code_execute`.
+SymForge runs in code mode. Discover functions with `code_search` and run them inside `code_execute`.
 
 - `code_search` — exact signatures; omit `query` to list all operations.
-- `code_execute` — a Python script; every read operation is a pre-bound global called with keyword arguments only; end with the value to return.
+- `code_execute` — a Python script with pre-bound read functions. Prefer keyword arguments and end with the value to return. Positional arguments bind in signature order. Look for `Note:` lines for bound positional or ignored unknown arguments.
 - `symforge_edit` — structural edits (`op=replace|insert_before|insert_after|edit_within`).
 - `status` — index health.
 
@@ -3724,13 +3824,18 @@ refs = find_references(name="parse_config")
 |---|---|
 | Repo overview | `repo_map` (`detail="compact"` first on large repos) |
 | Before reading a file | `file_context` — outline/imports/consumers; `file_content` only when exact text is needed |
-| Before grepping | `search_text(group_by="symbol")` |
+| Before grepping | `search_text` (rows carry `enclosing_symbol`; `group_by="count"` for per-file totals) |
+| Shell search or print of indexed source (rg, git grep, cat) | `search_text` / `file_context` / `get_symbol`; the shell bypasses the index |
 | Find a function/class/type | `search_symbols`; exact source via `get_symbol` |
 | Callers / usage | `find_references`, `find_dependents`; deep dive via `symbol_context` |
 | Editing a symbol | `symforge_edit` (a tool, not `code_execute`) |
 | Change impact | `detect_impact` / `diff_symbols` |
 | Resuming work | `what_changed` |
 | Docs / knowledge | `search_knowledge` |
+
+`timeout_ms` defaults to 10,000 ms and caps at 30,000. Split scripts at 64 host calls. Results above 32,000 characters are cut with notes. Local stdio JSON can also provide `spill_path`. Set `search_text` `max_per_file` (default 5) and `limit` to control search rows. Check host-call completeness after the result or in `_meta["symforge/code_execute"].notices` for omitted rows and gaps in coverage.
+
+Preview edits with `apply=false` (the default), then commit the reviewed edit with `apply=true`. On `replace`, use the exact original symbol source as `if_match` to guard against concurrent edits.
 
 Raw reads (`file_content`/Read) remain correct for docs/configs where literal wording matters, unindexed files, and SymForge errors — say so when falling back."##;
 
@@ -3739,13 +3844,15 @@ Raw reads (`file_content`/Read) remain correct for docs/configs where literal wo
 /// no host-file section numbers.
 const FULL_GUIDANCE_BODY: &str = r#"## SymForge MCP — task-to-tool map
 
+Use `code_search` and `code_execute` to discover and run functions. Clients with explicit legacy names can also make direct calls.
+
 Direct tools:
 
 | Task | Call |
 |---|---|
 | Repo overview | `get_repo_map` (low detail first on large repos) |
 | Before reading a file | `get_file_context` — outline/imports/consumers; full read only when exact text is needed |
-| Before grepping | `search_text` (`group_by='symbol'`, `follow_refs=true`) |
+| Before grepping | `search_text` (use match rows to locate source, or `group_by="count"` for per-file totals) |
 | Find a function/class/type | `search_symbols`; exact source via `get_symbol` |
 | Callers / callees / usage | `find_references`; deep dive via `get_symbol_context` |
 | Before writing new code | `conventions` — match the project's patterns |
@@ -3774,7 +3881,95 @@ fn guidance_block(surface: InitSurface) -> String {
         InitSurface::Full => FULL_GUIDANCE_BODY,
         InitSurface::Compact => COMPACT_GUIDANCE_BODY,
     };
-    format!("{SYMFORGE_GUIDANCE_START}\n{body}\n{SYMFORGE_GUIDANCE_END}")
+    let version = env!("CARGO_PKG_VERSION");
+    format!(
+        "{SYMFORGE_GUIDANCE_START}\n{SYMFORGE_GUIDANCE_VERSION}{version} -->\n{body}\n{SYMFORGE_GUIDANCE_END}"
+    )
+}
+
+pub(crate) fn refresh_session_guidance(verbose: bool) {
+    let Ok(home) = resolve_init_home_dir() else {
+        return;
+    };
+    let claude = claude_config_dir(&home).join("CLAUDE.md");
+    let codex = home.join(".codex").join("AGENTS.md");
+    let shared = std::fs::read_to_string(&claude).is_ok_and(|text| imports_agents_md(&text));
+    for (path, additional_skill_target) in [
+        (claude.as_path(), None),
+        (codex.as_path(), shared.then_some(claude.as_path())),
+    ] {
+        if let Err(error) = refresh_managed_guidance(path, additional_skill_target)
+            && verbose
+        {
+            eprintln!("[symforge-hook] managed guidance refresh failed: {error:#}");
+        }
+    }
+}
+
+fn managed_guidance_span(text: &str) -> Option<std::ops::Range<usize>> {
+    let mut markers = text
+        .split_inclusive('\n')
+        .scan(0, |offset, raw| {
+            let start = *offset;
+            *offset += raw.len();
+            Some((start, raw.trim_end_matches(['\r', '\n'])))
+        })
+        .filter(|(_, line)| matches!(*line, SYMFORGE_GUIDANCE_START | SYMFORGE_GUIDANCE_END));
+    let (start, SYMFORGE_GUIDANCE_START) = markers.next()? else {
+        return None;
+    };
+    let (end, SYMFORGE_GUIDANCE_END) = markers.next()? else {
+        return None;
+    };
+    markers
+        .next()
+        .is_none()
+        .then_some(start..end + SYMFORGE_GUIDANCE_END.len())
+}
+
+fn refresh_managed_guidance(
+    path: &std::path::Path,
+    additional_skill_target: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    let mut text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let Some(span) = managed_guidance_span(&text) else {
+        return Ok(());
+    };
+    let block = &text[span.clone()];
+    let mut lines = block.lines().skip(1).filter(|line| !line.is_empty());
+    let first = lines.next().unwrap_or_default();
+    let heading = if let Some(raw_version) = first.strip_prefix(SYMFORGE_GUIDANCE_VERSION) {
+        let Some(version) = raw_version.strip_suffix(" -->") else {
+            return Ok(());
+        };
+        if !crate::cli::version::is_newer_version(env!("CARGO_PKG_VERSION"), version) {
+            return Ok(());
+        }
+        lines.next().unwrap_or_default()
+    } else {
+        first
+    };
+    let surface = match heading {
+        "## SymForge MCP — code mode" => InitSurface::Code,
+        "## SymForge MCP — task-to-tool map" => InitSurface::Full,
+        "## SymForge MCP — compact surface" => InitSurface::Compact,
+        _ => return Ok(()),
+    };
+    install_workflow_skills(path, surface)?;
+    if let Some(additional) = additional_skill_target {
+        install_workflow_skills(additional, surface)?;
+    }
+    let mut replacement = guidance_block(surface);
+    if uses_crlf(block) {
+        replacement = replacement.replace('\n', "\r\n");
+    }
+    text.replace_range(span, &replacement);
+    crate::cli::harness_apply::atomic_write(path, text.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 /// Returns the binary path of the currently running symforge executable.
@@ -3887,7 +4082,7 @@ mod tests {
         let entry = &post[0];
         let cmd = entry["hooks"][0]["command"].as_str().unwrap();
         assert_eq!(
-            cmd, "/usr/local/bin/symforge hook",
+            cmd, "/usr/local/bin/symforge hook --background",
             "Single PostToolUse hook command must have no subcommand suffix"
         );
 
@@ -3898,6 +4093,163 @@ mod tests {
         let prompt = &result["hooks"]["UserPromptSubmit"][0];
         let prompt_cmd = prompt["hooks"][0]["command"].as_str().unwrap();
         assert_eq!(prompt_cmd, "/usr/local/bin/symforge hook prompt-submit");
+    }
+
+    #[test]
+    fn test_init_post_tool_use_hook_runs_in_background_and_context_hooks_do_not() {
+        let result = run_merge(json!({}));
+
+        let post_handler = &result["hooks"]["PostToolUse"][0]["hooks"][0];
+        assert_eq!(
+            post_handler["async"],
+            Value::Bool(true),
+            "the after-tool hook must never delay the tool call it follows: {post_handler}"
+        );
+        assert_eq!(
+            post_handler["timeout"], 10,
+            "the timeout must cover the 8 s background budget: {post_handler}"
+        );
+        for event in ["SessionStart", "UserPromptSubmit"] {
+            let handler = &result["hooks"][event][0]["hooks"][0];
+            assert!(
+                handler.get("async").is_none(),
+                "{event} context must arrive before the turn it serves: {handler}"
+            );
+        }
+    }
+
+    fn symforge_hook_entry(subcommand: &str, timeout: u64) -> Value {
+        json!({
+            "hooks": [{"type": "command", "command": format!("{FAKE_BINARY} hook{subcommand}"), "timeout": timeout}]
+        })
+    }
+
+    #[test]
+    fn test_init_installs_no_pre_tool_use_hook() {
+        let result = run_merge(json!({}));
+        assert!(
+            result["hooks"].get("PreToolUse").is_none(),
+            "init must not install a before-tool hook: {}",
+            result["hooks"]
+        );
+    }
+
+    #[test]
+    fn test_init_removes_symforge_pre_tool_use_entry_and_keeps_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.json");
+        let other = json!({
+            "matcher": "Bash",
+            "hooks": [{"type": "command", "command": "/some/other/guard", "timeout": 3}]
+        });
+        let initial = json!({"hooks": {"PreToolUse": [
+            symforge_hook_entry(" pre-tool", 10),
+            other.clone(),
+        ]}});
+        std::fs::write(
+            &settings_path,
+            serde_json::to_string_pretty(&initial).unwrap(),
+        )
+        .unwrap();
+        let binary = std::path::Path::new(FAKE_BINARY);
+
+        let first =
+            sync_hooks_into_settings_for(&settings_path, binary, InitSurface::Code).unwrap();
+        let settings: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(settings["hooks"]["PreToolUse"], json!([other]));
+        assert_eq!(first, ConfigSync::Corrected);
+        assert_eq!(
+            sync_hooks_into_settings_for(&settings_path, binary, InitSurface::Code).unwrap(),
+            ConfigSync::Unchanged
+        );
+    }
+
+    #[test]
+    fn test_init_keeps_user_hooks_that_share_an_entry_with_a_symforge_hook() {
+        let guard = json!({"type": "command", "command": "/some/other/guard", "timeout": 3});
+        let formatter = json!({"type": "command", "command": "/some/formatter", "timeout": 4});
+        let mut pre_tool = symforge_hook_entry(" pre-tool", 10);
+        pre_tool["matcher"] = json!("Read|Edit|Write|Grep");
+        pre_tool["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(guard.clone());
+        let mut post_tool = symforge_hook_entry(" --background", 10);
+        post_tool["matcher"] = json!("Read|Edit|Write|Grep");
+        post_tool["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, formatter.clone());
+
+        let result = run_merge(json!({"hooks": {
+            "PreToolUse": [pre_tool],
+            "PostToolUse": [post_tool],
+        }}));
+
+        assert_eq!(
+            result["hooks"]["PreToolUse"],
+            json!([{"matcher": "Read|Edit|Write|Grep", "hooks": [guard]}])
+        );
+        let post = result["hooks"]["PostToolUse"].as_array().unwrap();
+        assert_eq!(
+            post[0],
+            json!({"matcher": "Read|Edit|Write|Grep", "hooks": [formatter]})
+        );
+        assert_eq!(post.len(), 2, "{}", result["hooks"]);
+        assert!(is_symforge_entry(&post[1]));
+    }
+
+    #[test]
+    fn test_init_drops_pre_tool_use_key_it_leaves_empty() {
+        let result = run_merge(json!({"hooks": {"PreToolUse": [
+            symforge_hook_entry(" pre-tool --surface full", 2)
+        ]}}));
+        assert!(
+            result["hooks"].get("PreToolUse").is_none(),
+            "{}",
+            result["hooks"]
+        );
+    }
+
+    #[test]
+    fn test_init_keeps_a_raised_hook_timeout_and_lifts_a_lower_one() {
+        let raised = run_merge(json!({"hooks": {
+            "PostToolUse": [symforge_hook_entry("", 15)],
+            "SessionStart": [symforge_hook_entry(" session-start", 3)],
+            "UserPromptSubmit": [symforge_hook_entry(" prompt-submit", 30)],
+        }}));
+        assert_eq!(raised["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"], 15);
+        assert_eq!(raised["hooks"]["SessionStart"][0]["hooks"][0]["timeout"], 5);
+        assert_eq!(
+            raised["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
+            30
+        );
+
+        let lowered = run_merge(json!({"hooks": {"PostToolUse": [symforge_hook_entry("", 3)]}}));
+        assert_eq!(
+            lowered["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"],
+            10
+        );
+    }
+
+    #[test]
+    fn test_init_installs_no_shell_hook() {
+        let result = run_merge(json!({}));
+        for (event, entries) in result["hooks"].as_object().unwrap() {
+            for entry in entries.as_array().unwrap() {
+                assert!(
+                    !entry["matcher"].as_str().unwrap_or("").contains("Bash"),
+                    "{event} must not watch shell commands: {entry}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn code_guidance_steers_shell_search_of_indexed_source_to_the_index() {
+        let code = guidance_block(InitSurface::Code);
+        assert!(code.contains("git grep"), "{code}");
     }
 
     #[test]
@@ -3983,7 +4335,7 @@ mod tests {
 
         let cmd = post[0]["hooks"][0]["command"].as_str().unwrap();
         assert_eq!(
-            cmd, "/usr/local/bin/symforge hook",
+            cmd, "/usr/local/bin/symforge hook --background",
             "migrated entry must use new no-subcommand command format"
         );
 
@@ -6166,6 +6518,108 @@ url = 'http://127.0.0.1:9/mcp'
     }
 
     #[test]
+    fn ledger_mcp_2_init_guidance_explains_code_mode_result_and_edit_contract() {
+        let guidance = guidance_block(InitSurface::Code);
+        for expected in [
+            "timeout_ms",
+            "30,000",
+            "64 host calls",
+            "32,000 characters",
+            "max_per_file",
+            "completeness",
+            "Note:",
+            "positional",
+            "unknown arguments",
+            "apply=false",
+            "apply=true",
+            "if_match",
+        ] {
+            assert!(
+                guidance.contains(expected),
+                "init guidance missing {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn ledger_mcp_7_init_installs_the_served_skills_and_references() {
+        use rmcp::model::ResourceContents;
+
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let _pick = SurfacePickGuard::set(Some(InitSurface::Code));
+        run_init_with_context(
+            InitClient::Codex,
+            home.path(),
+            cwd.path(),
+            std::path::Path::new(FAKE_BINARY),
+        )
+        .unwrap();
+        let root = home.path().join(".codex").join("skills");
+        let catalog = crate::protocol::skills::embedded_catalog();
+        for (name, relative) in [
+            ("code-mode", "SKILL.md"),
+            ("code-mode", "references/patterns.md"),
+            ("safe-refactor", "SKILL.md"),
+            ("safe-refactor", "references/checklist.md"),
+            ("security-review", "SKILL.md"),
+            ("triage-debug", "SKILL.md"),
+        ] {
+            let path = root.join(name).join(relative);
+            let local_bytes = std::fs::read(path)
+                .unwrap_or_else(|error| panic!("missing {name}/{relative}: {error}"));
+            let served = catalog
+                .read_resource(&format!("skill://{name}/{relative}"))
+                .unwrap()
+                .unwrap();
+            let ResourceContents::TextResourceContents { text, .. } = &served.contents[0] else {
+                panic!("expected a Markdown resource");
+            };
+            assert_eq!(local_bytes, text.as_bytes());
+        }
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn workflow_skill_install_preserves_personal_skill_and_reference() {
+        let home = tempfile::tempdir().unwrap();
+        let guidance = home.path().join("AGENTS.md");
+        let personal_skill = home.path().join("skills/triage-debug/SKILL.md");
+        let personal_reference = home.path().join("skills/code-mode/references/patterns.md");
+        for path in [&personal_skill, &personal_reference] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "My own file\r\n").unwrap();
+        }
+        install_workflow_skills(&guidance, InitSurface::Code).unwrap();
+        for path in [&personal_skill, &personal_reference] {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "My own file\r\n");
+        }
+        assert!(home.path().join("skills/code-mode/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn managed_guidance_refresh_retries_after_a_shared_skill_write_error() {
+        let home = tempfile::tempdir().unwrap();
+        let guidance = home.path().join("AGENTS.md");
+        let claude_dir = home.path().join("claude");
+        let claude = claude_dir.join("CLAUDE.md");
+        let stale = "Instructions mention <!-- SYMFORGE START --> inline.\n\n<!-- SYMFORGE START -->\n## SymForge MCP — code mode\nlegacy workflow\n<!-- SYMFORGE END -->\n";
+        std::fs::write(&guidance, stale).unwrap();
+        std::fs::write(&claude_dir, "Cannot write skills under this file").unwrap();
+        assert!(refresh_managed_guidance(&guidance, Some(&claude)).is_err());
+        assert_eq!(std::fs::read_to_string(&guidance).unwrap(), stale);
+
+        std::fs::remove_file(&claude_dir).unwrap();
+        refresh_managed_guidance(&guidance, Some(&claude)).unwrap();
+        let text = std::fs::read_to_string(&guidance).unwrap();
+        assert!(text.starts_with("Instructions mention <!-- SYMFORGE START --> inline.\n\n"));
+        assert!(!text.contains("legacy workflow"));
+        assert!(text.contains(SYMFORGE_GUIDANCE_VERSION));
+        assert!(claude_dir.join("skills/code-mode/SKILL.md").is_file());
+        assert!(!claude.exists());
+    }
+
+    #[test]
     fn upsert_is_byte_stable_and_preserves_crlf() {
         let block = guidance_block(InitSurface::Code);
         let lf = upsert_markdown_block("# Host\n", &block);
@@ -6249,6 +6703,7 @@ url = 'http://127.0.0.1:9/mcp'
         .unwrap();
         let config = init_claude(kept.path(), None);
         assert_eq!(claude_surface_env(&config), "full");
+        assert!(!kept.path().join(".claude/skills").exists());
         let md = std::fs::read_to_string(kept.path().join(".claude").join("CLAUDE.md")).unwrap();
         assert!(
             md.contains("Direct tools:"),
@@ -6256,7 +6711,7 @@ url = 'http://127.0.0.1:9/mcp'
         );
         let settings =
             std::fs::read_to_string(kept.path().join(".claude").join("settings.json")).unwrap();
-        assert!(settings.contains("hook pre-tool --surface full"));
+        assert!(!settings.contains("hook pre-tool"), "{settings}");
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! (`required_tools`) and is advertised/served only when every required tool is
 //! callable on the active process surface (`SYMFORGE_SURFACE` + `SYMFORGE_TOOLS`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
@@ -29,24 +30,34 @@ pub const SKILL_CACHE_TTL_MS: u64 = 3_600_000;
 
 const MARKDOWN_MIME_TYPE: &str = "text/markdown";
 
-struct SkillSpec {
-    name: &'static str,
-    description: &'static str,
-    required_tools: &'static [&'static str],
-    skill_md: &'static str,
-    references: &'static [(&'static str, &'static str)],
+#[derive(Debug)]
+enum SkillTool {
+    Direct(&'static str),
+    Nested(&'static str),
 }
 
-const EMBEDDED_SPECS: &[SkillSpec] = &[
+pub(crate) struct SkillSpec {
+    pub(crate) name: &'static str,
+    description: &'static str,
+    required_tools: &'static [SkillTool],
+    workflow: &'static str,
+    pub(crate) skill_md: &'static str,
+    pub(crate) references: &'static [(&'static str, &'static str)],
+}
+
+pub(crate) const EMBEDDED_SPECS: &[SkillSpec] = &[
     SkillSpec {
-        name: "symforge-code-mode",
+        name: "code-mode",
         description: "Chain multi-step symbol discovery, caller tracing, and impact analysis in one turn with SymForge code_execute.",
-        required_tools: &["code_search", "code_execute"],
+        required_tools: &[SkillTool::Direct("code_search"), SkillTool::Direct("code_execute")],
+        workflow: "Discover signatures, then chain reads in `code_execute` and check its notices.",
         skill_md: "\
 ---
-name: symforge-code-mode
+name: code-mode
 description: Chain multi-step symbol discovery, caller tracing, and impact analysis in one turn with SymForge code_execute.
 ---
+
+<!-- SYMFORGE MANAGED SKILL -->
 
 # SymForge Code Mode Playbook
 
@@ -54,22 +65,31 @@ Use SymForge's zero-egress Python sandbox (`code_execute`) to chain multiple rea
 
 ## Workflow
 
-1. **Discover exact signatures first**: Call `code_search` (omit `query` for the full 1-line index, or pass a keyword like `\"impact\"` or `\"caller\"`) to confirm keyword-only parameter names and `TypedDict` return shapes.
+1. **Discover exact signatures first**: Call `code_search` (omit `query` for the full index, or pass a keyword like `\"impact\"` or `\"caller\"`) to confirm parameter names and `TypedDict` return shapes.
 2. **Compose multi-step reads in one `code_execute` script**:
-   - Every SymForge read function is a pre-bound global accepting **keyword arguments only** (`fn(k=v)`).
+   - Every SymForge read function is a pre-bound global. Prefer keyword arguments (`fn(k=v)`). Code mode binds positional arguments in signature order and reports ignored unknown arguments in `Note:` lines (or `_meta` notes).
    - End the script with a compact dict/list expression containing only the distilled facts you need.
 3. **Prefer structural summaries before raw source**:
    - File orientation: `file_context(path=...)`
-   - Text search grouped by symbol: `search_text(query=..., group_by=\"symbol\")`
+   - Text search with each hit's enclosing symbol: `search_text(query=...)` (rows carry `enclosing_symbol`; `group_by=\"count\"` gives per-file totals)
    - Exact symbol source: `get_symbol(path=..., name=...)`
    - Enclosing callers & callees: `symbol_context(name=..., path=...)`
    - Blast radius & uncommitted diffs: `detect_impact(...)`, `what_changed()`, `diff_symbols()`
 
 Read `references/patterns.md` for ready-to-run `code_execute` scripts.
+
+## Limits and result notices
+
+- `timeout_ms` sets the interpreter feed budget (10,000 ms by default, up to 30,000). A script can make 64 host calls. Split wider work across scripts.
+- Keep the final value below 32,000 characters. Larger responses are cut with notes. When using JSON output on local stdio, `spill_path` can point to the full result.
+- For `search_text`, use `max_per_file` to set the rows per file (default 5), and `limit` for total rows (default 50 outside count mode). Narrow the query or raise the caps when you need more rows.
+- Read the host-call completeness notices after the value or in `_meta[\"symforge/code_execute\"].notices`. They report omitted or shortened rows, files that were withheld, and other limits on search coverage. An empty result with a coverage notice is evidence only for the part of the scope searched.
 ",
         references: &[(
             "patterns.md",
             "\
+<!-- SYMFORGE MANAGED SKILL -->
+
 # Multi-Step `code_execute` Recipes
 
 ## 1. Trace Symbol Definition + Top Non-Test Callers
@@ -96,14 +116,17 @@ sym_diff = diff_symbols()
         )],
     },
     SkillSpec {
-        name: "symforge-safe-refactor",
+        name: "safe-refactor",
         description: "Execute symbol-level structural edits safely using SymForge caller discovery, symforge_edit preview/apply, and symbol-diff verification.",
-        required_tools: &["code_execute", "symforge_edit"],
+        required_tools: &[SkillTool::Direct("code_execute"), SkillTool::Direct("symforge_edit")],
+        workflow: "Trace callers, preview and apply with `symforge_edit`, then verify with `diff_symbols`.",
         skill_md: "\
 ---
-name: symforge-safe-refactor
+name: safe-refactor
 description: Execute symbol-level structural edits safely using SymForge caller discovery, symforge_edit preview/apply, and symbol-diff verification.
 ---
+
+<!-- SYMFORGE MANAGED SKILL -->
 
 # Safe Structural Refactoring with SymForge
 
@@ -113,8 +136,9 @@ Mutate symbols structurally rather than rewriting whole files so spans, AST synt
 
 1. **Map callers and blast radius in one `code_execute` turn**:
    - Inspect target definition (`get_symbol`), all callers (`symbol_context(name=..., path=...)` / `find_references(name=...)`), and file-level dependents (`find_dependents` / `detect_impact`).
-2. **Preview or apply structural edits via `symforge_edit`**:
+2. **Preview and apply structural edits via `symforge_edit`**:
    - Operations: `replace`, `insert_before`, `insert_after`, `edit_within`.
+   - Preview with `apply=false` (the default), inspect the diff, then submit `apply=true` to commit. For `replace`, pass the exact original symbol source as `if_match` to guard the write against concurrent changes. Re-read and preview again if it no longer matches.
    - `symforge_edit` validates tree-sitter syntax and byte spans automatically; when changing a function's return shape or signature, update every caller and test assertion uncovered in step 1 in the same pass.
 3. **Verify symbol-level diff**:
    - Run `diff_symbols()` inside `code_execute` to confirm no unintended public API removals occurred before running targeted tests.
@@ -124,6 +148,8 @@ Read `references/checklist.md` before cross-file signature or visibility changes
         references: &[(
             "checklist.md",
             "\
+<!-- SYMFORGE MANAGED SKILL -->
+
 # Structural Refactor Checklist
 
 - Verify `total_callers` via `symbol_context(name=..., path=..., include_tests=False)` (production callers) and `include_tests=True` (contract tests).
@@ -133,14 +159,17 @@ Read `references/checklist.md` before cross-file signature or visibility changes
         )],
     },
     SkillSpec {
-        name: "symforge-triage-debug",
+        name: "triage-debug",
         description: "Isolate regressions and runtime bugs systematically using SymForge git-aware symbol diffs, caller chains, and repository knowledge.",
-        required_tools: &["code_execute"],
+        required_tools: &[SkillTool::Direct("code_execute")],
+        workflow: "Check `what_changed`, `diff_symbols` and repository knowledge, then trace the failing call path.",
         skill_md: "\
 ---
-name: symforge-triage-debug
+name: triage-debug
 description: Isolate regressions and runtime bugs systematically using SymForge git-aware symbol diffs, caller chains, and repository knowledge.
 ---
+
+<!-- SYMFORGE MANAGED SKILL -->
 
 # Regression & Bug Triage with SymForge
 
@@ -151,10 +180,55 @@ Pinpoint root causes without reading unrelated files into context.
 1. **Check recent workspace deltas & prior rulings**:
    - Run `what_changed()`, `diff_symbols()`, and `search_knowledge(query=...)` inside `code_execute` to surface modified symbols and recorded architectural invariants.
 2. **Walk the failing call path backward**:
-   - Locate the symptom symbol (`search_symbols` or `search_text(query=..., group_by=\"symbol\")`), read its body (`get_symbol(path=..., name=...)`), and inspect callers (`symbol_context(name=..., path=...)`) to trace bad inputs to their origin.
+   - Locate the symptom symbol (`search_symbols`, or `search_text(query=...)` whose rows carry `enclosing_symbol`), read its body (`get_symbol(path=..., name=...)`), and inspect callers (`symbol_context(name=..., path=...)`) to trace bad inputs to their origin.
 3. **Fix at the shared root cause**:
    - Check all sibling callers of the faulty helper before patching so every caller benefits and no caller relying on old error text silently breaks.
 ",
+        references: &[],
+    },
+    SkillSpec {
+        name: "security-review",
+        description: "Review indexed files for hardcoded-secret findings using metadata-only results and explicit coverage checks.",
+        required_tools: &[
+            SkillTool::Direct("code_search"),
+            SkillTool::Direct("code_execute"),
+            SkillTool::Nested("secret_findings"),
+        ],
+        workflow: "List masked-secret finding metadata, check coverage, preview remediation separately, then rerun the review.",
+        skill_md: r#"---
+name: security-review
+description: Review indexed files for hardcoded-secret findings using metadata-only results and explicit coverage checks.
+---
+
+<!-- SYMFORGE MANAGED SKILL -->
+
+# Security Review with SymForge
+
+Use the read-only `secret_findings` operation to review indexed content. It returns metadata only, including repository-relative paths, line numbers, tier, rule ID, key name, shape, path class, and a finding ID when one is available. Keep reports limited to those fields and the coverage counts. Do not copy, infer, or request secret values.
+
+## Review workflow
+
+1. Discover the current `secret_findings` signature and return shape with `code_search`.
+2. Run a scoped metadata review with `code_execute`.
+
+```python
+report = secret_findings(path_prefix="src", limit=100, min_tier="likely")
+{
+    "findings": report["findings"],
+    "total": report["total"],
+    "omitted_rows": report["omitted_rows"],
+    "below_min_tier": report["below_min_tier"],
+    "unscanned_count": report["unscanned_count"],
+    "unscanned_files": report["unscanned_files"],
+    "next_step": report["next_step"],
+}
+```
+
+3. Use `path_prefix` to scope to a repository-relative file or directory. `limit` bounds listed rows (default 100, maximum 1000). Check `omitted_rows` before treating the listing as complete. `min_tier` accepts `provider`, `likely`, or `low`. Check `below_min_tier` and rerun without the filter to include lower-confidence rows.
+4. Report findings with location and rule/tier/ID metadata only. Never include secret bytes, masked-string copies, nearby source, or values reconstructed from shapes.
+5. Account for unscanned files, filtered tiers, and omitted rows in reports. `next_step` can identify snapshot-restored files that are still unverified. Report the scope actually checked, including when it has zero findings. Review unscanned files outside SymForge using an approved process, and rerun after indexing or verification changes.
+6. For separate remediation, use `secret_remediate` with a non-empty list of actionable finding IDs. Preview the change first and keep any diff out of the report. Follow the harness's write approval rules for apply. Dismissing a finding requires operator approval outside MCP. Rerun `secret_findings` after remediation to confirm the resulting metadata and coverage.
+"#,
         references: &[],
     },
 ];
@@ -162,19 +236,19 @@ Pinpoint root causes without reading unrelated files into context.
 #[derive(Debug)]
 struct CompiledSkill {
     skill: Skill,
-    required_tools: &'static [&'static str],
+    required_tools: &'static [SkillTool],
 }
 
 #[derive(Debug)]
 struct CompiledFile {
     body: &'static str,
-    required_tools: &'static [&'static str],
+    required_tools: &'static [SkillTool],
 }
 
 #[derive(Debug)]
 struct CompiledDirectory {
     items: Vec<Resource>,
-    required_tools: &'static [&'static str],
+    required_tools: &'static [SkillTool],
 }
 
 /// Immutable in-memory catalog of SymForge's embedded SEP-2640 skills.
@@ -201,10 +275,29 @@ pub fn tool_callable_on_current_surface(tool_name: &str) -> bool {
         )
 }
 
-fn tools_allowed(required_tools: &[&str]) -> bool {
-    required_tools
+fn tools_allowed(required_tools: &[SkillTool]) -> bool {
+    required_tools.iter().all(|tool| match tool {
+        SkillTool::Direct(name) => tool_callable_on_current_surface(name),
+        SkillTool::Nested(name) => surface_probe::allow_list_refusal(name, None).is_none(),
+    })
+}
+
+pub(crate) fn code_workflow_summary() -> String {
+    let mut summary = String::new();
+    for spec in EMBEDDED_SPECS
         .iter()
-        .all(|tool| tool_callable_on_current_surface(tool))
+        .filter(|spec| tools_allowed(spec.required_tools))
+    {
+        summary.push_str("# ");
+        summary.push_str(spec.name);
+        summary.push_str(": ");
+        summary.push_str(spec.workflow);
+        summary.push('\n');
+    }
+    if !summary.is_empty() {
+        summary.push('\n');
+    }
+    summary
 }
 
 /// Whether at least one embedded skill is callable on this process's active surface.
@@ -329,7 +422,9 @@ impl EmbeddedSkillCatalog {
                     .with_ttl_ms(SKILL_CACHE_TTL_MS)
                     .with_cache_scope(CacheScope::Public)
             })
-            .ok_or_else(|| McpError::invalid_params(format!("unknown skill {uri}"), None))
+            .ok_or_else(|| {
+                McpError::invalid_params("unknown skill URI; use a URI from skills/list", None)
+            })
     }
 
     /// Answer `resources/read` for any `skill://` URI, or `None` for non-skill URIs.
@@ -339,7 +434,7 @@ impl EmbeddedSkillCatalog {
         }
         Some(
             self.files
-                .get(uri)
+                .get(canonical_uri(uri).as_ref())
                 .filter(|file| tools_allowed(file.required_tools))
                 .map(|file| {
                     let contents =
@@ -348,12 +443,7 @@ impl EmbeddedSkillCatalog {
                         .with_ttl_ms(SKILL_CACHE_TTL_MS)
                         .with_cache_scope(CacheScope::Public)
                 })
-                .ok_or_else(|| {
-                    McpError::resource_not_found(
-                        format!("unknown skill resource: {uri}"),
-                        Some(serde_json::json!({ "uri": uri })),
-                    )
-                }),
+                .ok_or_else(|| McpError::invalid_params("unknown skill resource", None)),
         )
     }
 
@@ -367,7 +457,7 @@ impl EmbeddedSkillCatalog {
         }
         let uri = request.uri.as_str();
         self.directories
-            .get(uri)
+            .get(canonical_uri(uri).as_ref())
             .filter(|dir| tools_allowed(dir.required_tools))
             .map(|dir| {
                 ReadResourceDirectoryResult::with_all_items(dir.items.clone())
@@ -375,6 +465,13 @@ impl EmbeddedSkillCatalog {
                     .with_cache_scope(CacheScope::Public)
             })
             .ok_or_else(|| McpError::invalid_params(format!("not a directory: {uri}"), None))
+    }
+}
+
+fn canonical_uri(uri: &str) -> Cow<'_, str> {
+    match uri.strip_prefix("skill://symforge-") {
+        Some(path) => Cow::Owned(format!("{SKILL_URI_PREFIX}{path}")),
+        None => Cow::Borrowed(uri),
     }
 }
 
@@ -389,9 +486,171 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ledger_mcp_2_served_skills_explain_runtime_limits_and_edit_preconditions() {
+        let catalog = embedded_catalog();
+        let code = catalog
+            .skills
+            .iter()
+            .find(|entry| entry.skill.frontmatter.name.ends_with("code-mode"))
+            .unwrap();
+        let body = catalog.files[&code.skill.uri].body;
+        for expected in [
+            "timeout_ms",
+            "30,000",
+            "64 host calls",
+            "32,000 characters",
+            "max_per_file",
+            "completeness",
+            "Note:",
+            "positional",
+            "unknown arguments",
+        ] {
+            assert!(
+                body.contains(expected),
+                "code-mode skill missing {expected}"
+            );
+        }
+        let refactor = catalog
+            .skills
+            .iter()
+            .find(|entry| entry.skill.frontmatter.name.ends_with("safe-refactor"))
+            .unwrap();
+        let body = catalog.files[&refactor.skill.uri].body;
+        for expected in ["apply=false", "apply=true", "if_match"] {
+            assert!(
+                body.contains(expected),
+                "safe-refactor skill missing {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn ledger_mcp_5_skill_names_are_short_and_legacy_resources_resolve() {
+        let catalog = embedded_catalog();
+        let names: Vec<_> = catalog
+            .skills
+            .iter()
+            .map(|entry| entry.skill.frontmatter.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "code-mode",
+                "safe-refactor",
+                "security-review",
+                "triage-debug"
+            ]
+        );
+        for (name, reference) in [
+            ("code-mode", Some("patterns.md")),
+            ("safe-refactor", Some("checklist.md")),
+            ("security-review", None),
+            ("triage-debug", None),
+        ] {
+            let canonical = format!("skill://{name}");
+            let legacy = format!("skill://symforge-{name}");
+            let canonical_skill = catalog.get_skill(&format!("{canonical}/SKILL.md")).unwrap();
+            assert_eq!(canonical_skill.skill.frontmatter.name, name);
+            let legacy_error = catalog
+                .get_skill(&format!("{legacy}/SKILL.md"))
+                .unwrap_err();
+            assert_eq!(legacy_error.code.0, -32602);
+            let legacy_directory = catalog
+                .read_resource_directory(&ReadResourceDirectoryRequestParams::new(&legacy))
+                .unwrap();
+            assert!(
+                legacy_directory
+                    .resources
+                    .iter()
+                    .all(|resource| resource.uri.starts_with(&canonical))
+            );
+            let paths = std::iter::once("SKILL.md".to_owned())
+                .chain(reference.map(|file| format!("references/{file}")));
+            for path in paths {
+                let canonical_bytes = catalog
+                    .read_resource(&format!("{canonical}/{path}"))
+                    .unwrap()
+                    .unwrap();
+                let legacy_bytes = catalog
+                    .read_resource(&format!("{legacy}/{path}"))
+                    .unwrap()
+                    .unwrap();
+                let text =
+                    |read: ReadResourceResult| match read.contents.into_iter().next().unwrap() {
+                        ResourceContents::TextResourceContents { text, .. } => text,
+                        _ => panic!("expected a Markdown resource"),
+                    };
+                assert_eq!(text(legacy_bytes), text(canonical_bytes));
+            }
+        }
+    }
+
+    #[test]
+    fn ledger_mcp_6_unknown_skill_resource_returns_invalid_params() {
+        let error = embedded_catalog()
+            .read_resource("skill://code-mode/references/absent.md")
+            .expect("skill URI handled by catalog")
+            .expect_err("unknown file is rejected");
+        assert_eq!(error.code.0, -32602);
+    }
+
+    #[test]
+    fn security_review_skill_uses_metadata_only_secret_findings_and_surfaces_coverage() {
+        let catalog = embedded_catalog();
+        let uri = "skill://security-review/SKILL.md";
+        let skill = catalog.get_skill(uri).unwrap();
+        assert_eq!(skill.skill.frontmatter.name, "security-review");
+        let resource = catalog.read_resource(uri).unwrap().unwrap();
+        let ResourceContents::TextResourceContents { text, .. } = &resource.contents[0] else {
+            panic!("expected a Markdown resource");
+        };
+        for expected in [
+            "secret_findings(path_prefix=\"src\", limit=100, min_tier=\"likely\")",
+            "metadata only",
+            "omitted_rows",
+            "below_min_tier",
+            "unscanned_files",
+            "unverified",
+            "Dismissing a finding requires operator approval outside MCP",
+            "Rerun `secret_findings`",
+        ] {
+            assert!(
+                text.contains(expected),
+                "security-review skill missing {expected}"
+            );
+        }
+        assert!(code_workflow_summary().contains("# security-review:"));
+    }
+
+    #[tokio::test]
+    async fn security_review_skill_requires_nested_secret_findings_when_tools_are_restricted() {
+        let _surface = surface_probe::SurfaceEnvVarGuard::set("SYMFORGE_SURFACE", Some("code"));
+        let catalog = embedded_catalog();
+        let uri = "skill://security-review/SKILL.md";
+        for (tools, visible) in [
+            (None, true),
+            (Some("code_search,code_execute"), false),
+            (Some("code_search,code_execute,secret_findings"), true),
+        ] {
+            let allow_list = tools.map(surface_probe::ToolAllowList::parse);
+            surface_probe::with_connection_tools(allow_list, async {
+                let skills = catalog.list_skills(None).unwrap();
+                assert_eq!(skills.skills.iter().any(|skill| skill.uri == uri), visible);
+                assert_eq!(catalog.get_skill(uri).is_ok(), visible);
+                assert_eq!(catalog.read_resource(uri).unwrap().is_ok(), visible);
+                assert_eq!(
+                    code_workflow_summary().contains("# security-review:"),
+                    visible
+                );
+            })
+            .await;
+        }
+    }
+
+    #[test]
     fn embedded_skills_validate_match_manifests_and_use_exact_code_mode_signatures() {
         let catalog = embedded_catalog();
-        assert_eq!(catalog.skills.len(), 3);
+        assert_eq!(catalog.skills.len(), 4);
 
         for compiled in &catalog.skills {
             let skill = &compiled.skill;
@@ -427,7 +686,7 @@ mod tests {
         assert!(
             catalog
                 .read_resource_directory(
-                    &ReadResourceDirectoryRequestParams::new("skill://symforge-code-mode")
+                    &ReadResourceDirectoryRequestParams::new("skill://code-mode")
                         .with_cursor("stale")
                 )
                 .is_err(),
@@ -436,7 +695,7 @@ mod tests {
         assert!(
             catalog
                 .read_resource_directory(&ReadResourceDirectoryRequestParams::new(
-                    "skill://symforge-code-mode/SKILL.md"
+                    "skill://code-mode/SKILL.md"
                 ))
                 .is_err(),
             "file URI must not be served as a directory"
@@ -507,24 +766,24 @@ mod tests {
             .unwrap();
 
         let skills = rpc(&mut writer, &mut lines, 2, "skills/list", json!({})).await;
-        assert_eq!(skills["skills"].as_array().unwrap().len(), 3);
+        assert_eq!(skills["skills"].as_array().unwrap().len(), 4);
 
         let one = rpc(
             &mut writer,
             &mut lines,
             3,
             "skills/get",
-            json!({"uri": "skill://symforge-code-mode/SKILL.md"}),
+            json!({"uri": "skill://code-mode/SKILL.md"}),
         )
         .await;
-        assert_eq!(one["skill"]["frontmatter"]["name"], "symforge-code-mode");
+        assert_eq!(one["skill"]["frontmatter"]["name"], "code-mode");
 
         let dir_listing = rpc(
             &mut writer,
             &mut lines,
             4,
             "resources/directory/read",
-            json!({"uri": "skill://symforge-code-mode/references"}),
+            json!({"uri": "skill://code-mode/references"}),
         )
         .await;
         assert_eq!(dir_listing["resources"].as_array().unwrap().len(), 1);
@@ -534,7 +793,7 @@ mod tests {
             &mut lines,
             5,
             "resources/read",
-            json!({"uri": "skill://symforge-code-mode/SKILL.md"}),
+            json!({"uri": "skill://code-mode/SKILL.md"}),
         )
         .await;
         assert_eq!(content["contents"].as_array().unwrap().len(), 1);

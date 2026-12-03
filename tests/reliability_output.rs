@@ -226,10 +226,8 @@ async fn multi_word_symbol_query_returns_all_words_matches_and_says_so() {
     );
 }
 
-/// FR-029: a term found only in documentation yields a count and the call that shows it.
-/// Control: a term present in code is found.
 #[tokio::test]
-async fn text_search_with_only_documentation_matches_reports_them() {
+async fn text_search_serves_documentation_match_rows() {
     let server = fixture_server();
     let control = call(&server, "search_text", json!({ "query": "LONG_FIRST" })).await;
     assert!(
@@ -243,14 +241,9 @@ async fn text_search_with_only_documentation_matches_reports_them() {
         json!({ "query": "zebrafish_quorum" }),
     )
     .await;
-    let lower = text.to_lowercase();
     assert!(
-        lower.contains("1 match") && lower.contains("documentation"),
-        "empty result must count documentation matches (`1 match ... documentation`)\n{text}"
-    );
-    assert!(
-        text.contains("search_text(") && text.contains("docs"),
-        "empty result must give the literal call that shows them\n{text}"
+        text.contains("docs/notes.md") && text.contains("3: The zebrafish_quorum"),
+        "documentation-only search must return its actual matching row\n{text}"
     );
 }
 

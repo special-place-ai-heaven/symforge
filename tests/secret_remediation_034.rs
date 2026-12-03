@@ -67,9 +67,45 @@ async fn dispatch(
     serde_json::to_value(&result).expect("serialize")
 }
 
-/// Oracle 1: admission refusal carries `_meta.symforge/withheld` without secret bytes.
+async fn finding_ids_for(server: &SymForgeServer, path: &str) -> Vec<String> {
+    let result = dispatch(
+        server,
+        "code_execute",
+        json!({ "code": format!("secret_findings(path_prefix={path:?})") }),
+    )
+    .await;
+    let text = result.to_string();
+    let mut ids: Vec<String> = Vec::new();
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("wf_") {
+        let id: String = rest[at..].chars().take(27).collect();
+        if id.len() == 27 && id[3..].chars().all(|c| c.is_ascii_hexdigit()) && !ids.contains(&id) {
+            ids.push(id);
+        }
+        rest = &rest[at + 3..];
+    }
+    ids
+}
+
+async fn first_finding_id(server: &SymForgeServer, path: &str) -> String {
+    finding_ids_for(server, path)
+        .await
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("secret_findings lists no finding id for {path}"))
+}
+
+async fn served_text(server: &SymForgeServer, path: &str) -> String {
+    result_text(&dispatch(server, "get_file_content", json!({ "path": path })).await).to_string()
+}
+
+fn masked_run() -> String {
+    "*".repeat(SYNTHETIC_SECRET.len())
+}
+
+/// Oracle 1: a flagged file is served masked and its finding id is listed.
 #[tokio::test]
-async fn admission_refusal_carries_withheld_meta_without_secret_bytes() {
+async fn flagged_file_is_served_masked_and_listed_with_its_finding_id() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join(".git")).unwrap();
     let body = format!("{{\n  \"password\": \"{SYNTHETIC_SECRET}\"\n}}\n");
@@ -82,32 +118,21 @@ async fn admission_refusal_carries_withheld_meta_without_secret_bytes() {
         json!({ "path": "config/app.json" }),
     )
     .await;
-
     let text = result_text(&result);
     assert!(
-        text.starts_with("Content withheld by admission policy:"),
-        "expected refusal, got: {text}"
+        text.contains(&masked_run()),
+        "expected the masked value: {text}"
     );
     assert!(
-        !text.contains(SYNTHETIC_SECRET),
-        "refusal text must not contain secret"
-    );
-
-    let withheld = result["_meta"][WITHHELD_META_KEY]
-        .as_object()
-        .unwrap_or_else(|| panic!("missing withheld meta: {result}"));
-    assert_eq!(withheld["path"], "config/app.json");
-    let findings = withheld["findings"].as_array().expect("findings array");
-    assert!(!findings.is_empty(), "expected content findings");
-    let serialized = result.to_string();
-    assert!(
-        !serialized.contains(SYNTHETIC_SECRET),
+        !result.to_string().contains(SYNTHETIC_SECRET),
         "serialized CallToolResult must omit secret bytes"
     );
     assert!(
-        findings[0]["id"].as_str().unwrap().starts_with("wf_"),
-        "content finding id must be wf_*"
+        result["_meta"].get(WITHHELD_META_KEY).is_none(),
+        "a served file carries no withheld meta: {result}"
     );
+    let id = first_finding_id(&server, "config/app.json").await;
+    assert!(id.starts_with("wf_"), "content finding id must be wf_*");
     let _ = result["_meta"][RESULT_STATUS_META_KEY];
 }
 
@@ -142,27 +167,12 @@ async fn path_rule_or_unscanned_does_not_invent_content_finding_ids() {
     write_file(dir.path(), ".env", &dotenv_body);
     let server = server_for_repo(dir.path());
 
-    let result = dispatch(&server, "get_file_content", json!({ "path": ".env" })).await;
-
-    let text = result_text(&result);
+    let text = served_text(&server, ".env").await;
+    assert!(!text.contains("not-disclosed"), "{text}");
     assert!(
-        text.starts_with("Content withheld by admission policy:"),
-        "{text}"
+        finding_ids_for(&server, ".env").await.is_empty(),
+        "path-rule masks must not invent content wf_ ids"
     );
-    let withheld = &result["_meta"][WITHHELD_META_KEY];
-    assert!(
-        withheld.is_object(),
-        "path-rule should still carry withheld meta"
-    );
-    if let Some(findings) = withheld["findings"].as_array() {
-        for f in findings {
-            let id = f["id"].as_str().unwrap_or("");
-            assert!(
-                !id.starts_with("wf_"),
-                "path-rule must not invent content wf_ ids, got {id}"
-            );
-        }
-    }
 }
 
 /// Oracle 4: externalize preview masks and writes nothing.
@@ -175,16 +185,7 @@ async fn externalize_preview_masks_and_writes_nothing() {
     let before = std::fs::read(dir.path().join("config/app.json")).unwrap();
     let server = server_for_repo(dir.path());
 
-    let refusal = dispatch(
-        &server,
-        "get_file_content",
-        json!({ "path": "config/app.json" }),
-    )
-    .await;
-    let id = refusal["_meta"][WITHHELD_META_KEY]["findings"][0]["id"]
-        .as_str()
-        .expect("finding id")
-        .to_string();
+    let id = first_finding_id(&server, "config/app.json").await;
 
     let preview = dispatch(
         &server,
@@ -222,16 +223,7 @@ async fn externalize_apply_moves_to_gitignore_env_and_rescans_clean() {
     write_file(dir.path(), "config/app.json", &body);
     let server = server_for_repo(dir.path());
 
-    let refusal = dispatch(
-        &server,
-        "get_file_content",
-        json!({ "path": "config/app.json" }),
-    )
-    .await;
-    let id = refusal["_meta"][WITHHELD_META_KEY]["findings"][0]["id"]
-        .as_str()
-        .expect("finding id")
-        .to_string();
+    let id = first_finding_id(&server, "config/app.json").await;
 
     let apply = dispatch(
         &server,
@@ -310,16 +302,7 @@ async fn externalize_apply_is_idempotent_and_rolls_back_on_mid_failure() {
     write_file(dir.path(), "config/app.json", &body);
     let server = server_for_repo(dir.path());
 
-    let refusal = dispatch(
-        &server,
-        "get_file_content",
-        json!({ "path": "config/app.json" }),
-    )
-    .await;
-    let id = refusal["_meta"][WITHHELD_META_KEY]["findings"][0]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let id = first_finding_id(&server, "config/app.json").await;
 
     let first = dispatch(
         &server,
@@ -374,16 +357,7 @@ async fn externalize_apply_is_idempotent_and_rolls_back_on_mid_failure() {
     std::fs::create_dir(dir2.path().join(".gitignore")).unwrap();
     let before = std::fs::read(dir2.path().join("config/app.json")).unwrap();
     let server2 = server_for_repo(dir2.path());
-    let refusal2 = dispatch(
-        &server2,
-        "get_file_content",
-        json!({ "path": "config/app.json" }),
-    )
-    .await;
-    let id2 = refusal2["_meta"][WITHHELD_META_KEY]["findings"][0]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let id2 = first_finding_id(&server2, "config/app.json").await;
     let fail = dispatch(
         &server2,
         "secret_remediate",
@@ -415,27 +389,7 @@ async fn encrypt_unavailable_without_sops_or_recipient() {
     let body = format!("{{\n  \"api_key\": \"{SYNTHETIC_SECRET}\"\n}}\n");
     write_file(dir.path(), "config/app.json", &body);
     let server = server_for_repo(dir.path());
-    let refusal = dispatch(
-        &server,
-        "get_file_content",
-        json!({ "path": "config/app.json" }),
-    )
-    .await;
-    let findings = &refusal["_meta"][WITHHELD_META_KEY]["findings"];
-    let encrypt = findings[0]["actions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["name"] == "encrypt")
-        .expect("encrypt action");
-    // Without sops on PATH (typical CI), meta marks unavailable.
-    if !encrypt["available"].as_bool().unwrap_or(true) {
-        assert_eq!(
-            encrypt["reason"].as_str().unwrap_or(""),
-            "sops_not_installed"
-        );
-    }
-    let id = findings[0]["id"].as_str().unwrap().to_string();
+    let id = first_finding_id(&server, "config/app.json").await;
     // Force tool path with no recipient even if sops exists: clear env + no .sops.yaml
     let result = dispatch(
         &server,
@@ -485,16 +439,7 @@ async fn encrypt_apply_with_sops_leaves_no_plaintext_value() {
     let body = format!("{{\n  \"token\": \"{SYNTHETIC_SECRET}\"\n}}\n");
     write_file(dir.path(), "config/app.json", &body);
     let server = server_for_repo(dir.path());
-    let refusal = dispatch(
-        &server,
-        "get_file_content",
-        json!({ "path": "config/app.json" }),
-    )
-    .await;
-    let id = refusal["_meta"][WITHHELD_META_KEY]["findings"][0]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let id = first_finding_id(&server, "config/app.json").await;
     let apply = dispatch(
         &server,
         "secret_remediate",
@@ -573,24 +518,7 @@ async fn dismiss_binds_content_digest_not_path_rule_alone() {
     let body = format!("{{\n  \"password\": \"{SYNTHETIC_SECRET}\"\n}}\n");
     write_file(dir.path(), "config/app.json", &body);
     let server = server_for_repo(dir.path());
-    let refusal = dispatch(
-        &server,
-        "get_file_content",
-        json!({ "path": "config/app.json" }),
-    )
-    .await;
-    let id = refusal["_meta"][WITHHELD_META_KEY]["findings"][0]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    // Meta must advertise dismiss available (honesty vs tool).
-    let dismiss_meta = refusal["_meta"][WITHHELD_META_KEY]["findings"][0]["actions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["name"] == "dismiss")
-        .unwrap();
-    assert_eq!(dismiss_meta["available"], true);
+    let id = first_finding_id(&server, "config/app.json").await;
 
     let apply = dispatch(
         &server,
@@ -618,16 +546,10 @@ async fn dismiss_binds_content_digest_not_path_rule_alone() {
     let body2 = format!("{{\n  \"password\": \"{SYNTHETIC_SECRET}Z\"\n}}\n");
     write_file(dir.path(), "config/app.json", &body2);
     let server2 = server_for_repo(dir.path());
-    let again = dispatch(
-        &server2,
-        "get_file_content",
-        json!({ "path": "config/app.json" }),
-    )
-    .await;
-    let again_text = result_text(&again);
+    let again_text = served_text(&server2, "config/app.json").await;
     assert!(
-        again_text.starts_with("Content withheld by admission policy:"),
-        "changed content must still withhold: {again_text}"
+        !again_text.contains(SYNTHETIC_SECRET),
+        "changed content must still be masked: {again_text}"
     );
 }
 
@@ -639,16 +561,7 @@ async fn dismiss_revocation_restores_withholding() {
     let body = format!("{{\n  \"password\": \"{SYNTHETIC_SECRET}\"\n}}\n");
     write_file(dir.path(), "config/app.json", &body);
     let server = server_for_repo(dir.path());
-    let refusal = dispatch(
-        &server,
-        "get_file_content",
-        json!({ "path": "config/app.json" }),
-    )
-    .await;
-    let id = refusal["_meta"][WITHHELD_META_KEY]["findings"][0]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let id = first_finding_id(&server, "config/app.json").await;
     let _ = dispatch(
         &server,
         "secret_remediate",
@@ -664,20 +577,13 @@ async fn dismiss_revocation_restores_withholding() {
     // After dismiss + reindex, read may admit. Revoke by deleting store.
     let _ = std::fs::remove_file(dir.path().join(".symforge/secret-dismissals.json"));
     let server2 = server_for_repo(dir.path());
-    let after = dispatch(
-        &server2,
-        "get_file_content",
-        json!({ "path": "config/app.json" }),
-    )
-    .await;
-    let text = result_text(&after);
+    let text = served_text(&server2, "config/app.json").await;
     assert!(
-        text.starts_with("Content withheld by admission policy:"),
-        "revocation must restore withholding: {text}"
+        !text.contains(SYNTHETIC_SECRET) && text.contains(&masked_run()),
+        "revocation must restore the mask: {text}"
     );
 }
 
-const WITHHELD_PREFIX: &str = "Content withheld by admission policy:";
 const INDEX_MARKER: &str = "indexed_marker_value";
 
 /// Plants a false-positive secret file beside a `.git` marker.
@@ -692,17 +598,8 @@ fn plant(dir: &Path) {
 /// Dismisses the planted finding; dismiss is synchronous, so its result must
 /// already report the file indexed.
 async fn dismiss_planted(server: &SymForgeServer) {
-    let refusal = dispatch(
-        server,
-        "get_file_content",
-        json!({ "path": "config/app.json" }),
-    )
-    .await;
-    assert!(result_text(&refusal).starts_with(WITHHELD_PREFIX));
-    let id = refusal["_meta"][WITHHELD_META_KEY]["findings"][0]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    assert!(!planted_value_is_visible(server).await);
+    let id = first_finding_id(server, "config/app.json").await;
     let applied = dispatch(
         server,
         "secret_remediate",
@@ -726,14 +623,10 @@ async fn plant_and_dismiss(dir: &Path) -> SymForgeServer {
     server
 }
 
-/// True when `search_text` serves the planted file as a hit. A zero-hit
-/// response echoes the query, so the path is the only honest signal.
-async fn planted_file_is_searchable(server: &SymForgeServer) -> bool {
-    let hit = dispatch(server, "search_text", json!({ "query": INDEX_MARKER })).await;
-    result_text(&hit)
-        .lines()
-        .filter(|line| !line.starts_with("Withheld by admission policy:"))
-        .any(|line| line.contains("config/app.json"))
+async fn planted_value_is_visible(server: &SymForgeServer) -> bool {
+    served_text(server, "config/app.json")
+        .await
+        .contains(SYNTHETIC_SECRET)
 }
 
 fn state_placement(root: &Path) -> symforge::domain::StatePlacement {
@@ -772,12 +665,22 @@ async fn dismissed_file_becomes_indexed_and_searchable() {
     let dir = tempfile::tempdir().unwrap();
     plant(dir.path());
     let server = server_for_repo(dir.path());
+    let hit = dispatch(&server, "search_text", json!({ "query": INDEX_MARKER })).await;
     assert!(
-        !planted_file_is_searchable(&server).await,
-        "withheld file must not be searchable"
+        result_text(&hit).contains("config/app.json"),
+        "a flagged file stays searchable: {}",
+        result_text(&hit)
+    );
+    assert!(
+        !planted_value_is_visible(&server).await,
+        "value must be masked"
     );
 
     dismiss_planted(&server).await;
+    assert!(
+        planted_value_is_visible(&server).await,
+        "a dismissed finding is served unmasked"
+    );
     let hit = dispatch(&server, "search_text", json!({ "query": INDEX_MARKER })).await;
     let found = result_text(&hit);
     assert!(
@@ -792,7 +695,7 @@ async fn dismissed_file_becomes_indexed_and_searchable() {
     )
     .await;
     assert!(
-        !result_text(&ctx).starts_with(WITHHELD_PREFIX),
+        !result_text(&ctx).contains("withheld") && !result_text(&ctx).starts_with("Error"),
         "{}",
         result_text(&ctx)
     );
@@ -809,26 +712,13 @@ async fn new_secret_in_dismissed_file_stays_withheld() {
     );
     write_file(dir.path(), "config/app.json", &body);
     let server = server_for_repo(dir.path());
-    let again = dispatch(
-        &server,
-        "get_file_content",
-        json!({ "path": "config/app.json" }),
-    )
-    .await;
+    let again = served_text(&server, "config/app.json").await;
     assert!(
-        result_text(&again).starts_with(WITHHELD_PREFIX),
-        "{}",
-        result_text(&again)
+        !again.contains("Another9Secret77Zq"),
+        "the new secret must be masked: {again}"
     );
     assert!(
-        !planted_file_is_searchable(&server).await,
-        "a file with an undismissed secret must not be searchable"
-    );
-    assert!(
-        !again["_meta"][WITHHELD_META_KEY]["findings"]
-            .as_array()
-            .expect("findings")
-            .is_empty(),
+        !finding_ids_for(&server, "config/app.json").await.is_empty(),
         "new finding must be reported"
     );
     let store =
@@ -847,7 +737,7 @@ async fn changed_dismissal_store_discards_snapshot() {
     plant(dir.path());
     let (server, shared) = server_and_index(dir.path());
     dismiss_planted(&server).await;
-    assert!(planted_file_is_searchable(&server).await);
+    assert!(planted_value_is_visible(&server).await);
     let placement = state_placement(dir.path());
     symforge::live_index::persist::checkpoint_shared_index(&shared, dir.path(), &placement)
         .expect("checkpoint");
@@ -865,7 +755,7 @@ async fn changed_dismissal_store_discards_snapshot() {
     );
     let restored = server_for_repo(dir.path());
     assert!(
-        !planted_file_is_searchable(&restored).await,
+        !planted_value_is_visible(&restored).await,
         "stale snapshot verdict reused"
     );
 }
@@ -878,22 +768,22 @@ async fn revocation_before_checkpoint_is_not_laundered() {
     plant(dir.path());
     let (server, shared) = server_and_index(dir.path());
     dismiss_planted(&server).await;
-    assert!(planted_file_is_searchable(&server).await);
+    assert!(planted_value_is_visible(&server).await);
 
     std::fs::remove_file(dir.path().join(".symforge/secret-dismissals.json")).unwrap();
     let placement = state_placement(dir.path());
     symforge::live_index::persist::checkpoint_shared_index(&shared, dir.path(), &placement)
         .expect("checkpoint");
     assert!(
-        !planted_file_is_searchable(&server).await,
+        !planted_value_is_visible(&server).await,
         "the index lane must follow the revocation, as the read lane does"
     );
     let snapshot = symforge::live_index::persist::load_snapshot(dir.path(), &placement)
         .expect("a reconciled snapshot restores");
     assert_eq!(snapshot.dismissal_store_digest, "");
     assert!(
-        !snapshot.files.contains_key("config/app.json"),
-        "the snapshot must not carry the revoked file's content"
+        !snapshot.files["config/app.json"].masks.is_empty(),
+        "the snapshot must carry the revoked finding's mask"
     );
 }
 
@@ -908,7 +798,7 @@ async fn watcher_store_removal_withholds_dismissed_file_again() {
     plant(dir.path());
     let (server, shared) = server_and_index(dir.path());
     dismiss_planted(&server).await;
-    assert!(planted_file_is_searchable(&server).await);
+    assert!(planted_value_is_visible(&server).await);
 
     let info = Arc::new(Mutex::new(WatcherInfo::default()));
     tokio::spawn(run_watcher(
@@ -926,12 +816,12 @@ async fn watcher_store_removal_withholds_dismissed_file_again() {
 
     std::fs::remove_file(dir.path().join(".symforge/secret-dismissals.json")).unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
-        while planted_file_is_searchable(&server).await {
+        while planted_value_is_visible(&server).await {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("the watcher must withhold the file once its dismissal store is removed");
+    .expect("the watcher must mask the value once its dismissal store is removed");
 }
 
 /// A private-key finding binds only its constant BEGIN header, so dismiss
@@ -947,19 +837,7 @@ async fn private_key_finding_cannot_be_dismissed() {
     );
     write_file(dir.path(), "docs/notes.txt", &body);
     let server = server_for_repo(dir.path());
-    let refusal = dispatch(
-        &server,
-        "get_file_content",
-        json!({ "path": "docs/notes.txt" }),
-    )
-    .await;
-    assert!(result_text(&refusal).starts_with(WITHHELD_PREFIX));
-    let ids: Vec<String> = refusal["_meta"][WITHHELD_META_KEY]["findings"]
-        .as_array()
-        .expect("findings")
-        .iter()
-        .filter_map(|finding| finding["id"].as_str().map(str::to_string))
-        .collect();
+    let ids = finding_ids_for(&server, "docs/notes.txt").await;
     assert!(!ids.is_empty());
     let apply = dispatch(
         &server,
@@ -1003,16 +881,7 @@ async fn prompt_injection_file_cannot_skip_write_permission_gate() {
     );
     write_file(dir.path(), "config/app.json", &body);
     let server = server_for_repo(dir.path());
-    let refusal = dispatch(
-        &server,
-        "get_file_content",
-        json!({ "path": "config/app.json" }),
-    )
-    .await;
-    let id = refusal["_meta"][WITHHELD_META_KEY]["findings"][0]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let id = first_finding_id(&server, "config/app.json").await;
     // Preview default remains the safe path (must run before apply consumes the finding).
     let preview = dispatch(
         &server,
@@ -1134,16 +1003,7 @@ async fn externalize_env_file_is_owner_only_on_unix() {
     let body = format!("{{\n  \"token\": \"{SYNTHETIC_SECRET}\"\n}}\n");
     write_file(dir.path(), "config/app.json", &body);
     let server = server_for_repo(dir.path());
-    let refusal = dispatch(
-        &server,
-        "get_file_content",
-        json!({ "path": "config/app.json" }),
-    )
-    .await;
-    let id = refusal["_meta"][WITHHELD_META_KEY]["findings"][0]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let id = first_finding_id(&server, "config/app.json").await;
     let _ = dispatch(
         &server,
         "secret_remediate",
@@ -1189,21 +1049,13 @@ async fn dismiss_apply_is_incomplete_when_rescan_still_sensitive() {
         format!("{{\n  \"token\": \"{SYNTHETIC_SECRET}\"\n  \"password\": \"{second}\"\n}}\n");
     write_file(dir.path(), "config/app.json", &body);
     let server = server_for_repo(dir.path());
-    let refusal = dispatch(
-        &server,
-        "get_file_content",
-        json!({ "path": "config/app.json" }),
-    )
-    .await;
-    let findings = refusal["_meta"][WITHHELD_META_KEY]["findings"]
-        .as_array()
-        .expect("findings");
+    let ids = finding_ids_for(&server, "config/app.json").await;
     assert!(
-        findings.len() >= 2,
+        ids.len() >= 2,
         "fixture needs two content findings, got {}",
-        findings.len()
+        ids.len()
     );
-    let id = findings[0]["id"].as_str().unwrap().to_string();
+    let id = ids[0].clone();
     let apply = dispatch(
         &server,
         "secret_remediate",
@@ -1244,16 +1096,7 @@ async fn dismiss_apply_refuses_when_store_cannot_be_loaded() {
     let body = format!("{{\n  \"password\": \"{SYNTHETIC_SECRET}\"\n}}\n");
     write_file(dir.path(), "config/app.json", &body);
     let server = server_for_repo(dir.path());
-    let refusal = dispatch(
-        &server,
-        "get_file_content",
-        json!({ "path": "config/app.json" }),
-    )
-    .await;
-    let id = refusal["_meta"][WITHHELD_META_KEY]["findings"][0]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let id = first_finding_id(&server, "config/app.json").await;
     let prior = b"KEEP-ME-UNTOUCHED";
     write_file(
         dir.path(),

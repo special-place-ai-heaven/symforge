@@ -68,7 +68,7 @@ impl TrigramIndex {
         let mut contents: Vec<&[u8]> = Vec::with_capacity(files.len());
         for (path, file) in files {
             idx.get_or_alloc_id(path);
-            contents.push(file.as_ref().content.as_slice());
+            contents.push(file.as_ref().real_bytes());
             debug_assert_eq!(idx.path_to_id.len(), contents.len());
         }
         // ponytail: parallel byte scan only at 64+ files. The rebuild test
@@ -152,7 +152,7 @@ impl TrigramIndex {
             .filter_map(|id| {
                 let path = self.id_to_path.get(&id)?;
                 let file = files.get(path)?;
-                if contains_bytes_ci(&file.as_ref().content, &query_lower) {
+                if contains_bytes_ci(file.as_ref().real_bytes(), &query_lower) {
                     Some(path.clone())
                 } else {
                     None
@@ -217,7 +217,7 @@ impl TrigramIndex {
         files
             .iter()
             .filter_map(|(path, file)| {
-                if contains_bytes_ci(&file.as_ref().content, query_lower) {
+                if contains_bytes_ci(file.as_ref().real_bytes(), query_lower) {
                     Some(path.clone())
                 } else {
                     None
@@ -330,7 +330,9 @@ impl TrigramIndex {
         {
             return false;
         }
-        let needs_postings = files.values().any(|file| file.as_ref().content.len() >= 3);
+        let needs_postings = files
+            .values()
+            .any(|file| file.as_ref().real_bytes().len() >= 3);
         !needs_postings || !self.map.is_empty()
     }
 
@@ -435,6 +437,7 @@ mod tests {
                 references: vec![],
                 alias_map: std::collections::HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             },
         )
     }

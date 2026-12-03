@@ -1,0 +1,3 @@
+#[path = "../tests/fixtures/rust/service.rs"] mod service;
+# [ path = "../tests/fixtures/rust/service.rs"] mod service;
+#[cfg_attr(feature = "fixture", path = "../tests/fixtures/rust/service.rs")] mod service;

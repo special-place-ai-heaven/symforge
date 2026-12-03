@@ -24,10 +24,13 @@ pub struct FindReferencesInput {
     /// Maximum number of reference hits per file (default 10, capped at 50). Ignored when mode='implementations'.
     #[serde(default, deserialize_with = "lenient_u32")]
     pub max_per_file: Option<u32>,
+    /// Default true; false drops test-file rows.
+    #[serde(default, deserialize_with = "lenient_bool")]
+    pub include_tests: Option<bool>,
     /// When true, show compact output: file:line \[kind\] in symbol — no source text (60-75% smaller). Ignored when mode='implementations'.
     #[serde(default, deserialize_with = "lenient_bool")]
     pub compact: Option<bool>,
-    /// Mode: "references" (default — call sites, imports, type usages) or "implementations" (trait/interface implementors and implemented traits). When mode='implementations', only name, direction, and limit are used.
+    /// Mode: "references" (default: call sites, imports, type usages) or "implementations" (implementors and implemented traits; reads only name, direction, limit, include_tests).
     #[serde(default)]
     pub mode: Option<String>,
     /// Search direction for implementations mode: "trait" (find implementors), "type" (find traits a type implements), or "auto" (default: search both).

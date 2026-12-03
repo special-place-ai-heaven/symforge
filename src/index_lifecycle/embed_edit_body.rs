@@ -292,11 +292,13 @@ pub(super) fn post_edit_index(
         let Some(language) = index.get_file(path).map(|file| file.language) else {
             continue;
         };
-        let result = crate::parsing::process_file(path, bytes, language);
-        index.update_file(
-            (*path).to_owned(),
-            crate::live_index::IndexedFile::from_parse_result(result, bytes.to_vec()),
+        let file = crate::live_index::IndexedFile::from_admitted_bytes(
+            index.indexed_root.clone().as_deref(),
+            path,
+            bytes.to_vec(),
+            |bytes| crate::parsing::process_file(path, bytes, language),
         );
+        index.update_file((*path).to_owned(), file);
     }
     index
 }

@@ -365,6 +365,7 @@ mod tests {
                 references,
                 alias_map: HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             },
         )
     }
@@ -394,6 +395,7 @@ mod tests {
             coupling_store: None,
             local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
             indexed_root: None,
+            restore_unproven_paths: Vec::new(),
         };
         index.rebuild_path_indices();
         index

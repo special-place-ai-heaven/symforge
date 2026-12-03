@@ -176,6 +176,44 @@ async fn scope_language_and_limit_narrow_the_rewrite() {
 }
 
 #[tokio::test]
+async fn rewrite_glob_follows_the_search_glob_rule() {
+    let repo = fixture_repo();
+    let root = repo.path();
+    let top = "pub fn top() {\n    old_call(9);\n}\n";
+    std::fs::write(root.join("lib.rs"), top).expect("root lib.rs");
+    let server = server_for(root);
+
+    for rooted in ["/lib.rs", "\\lib.rs"] {
+        let mut request = rewrite("old_call($A)", "new_call($A)");
+        request["glob"] = json!(rooted);
+        let (text, error) = call(&server, json!({ "rewrite": request, "dry_run": true })).await;
+        assert!(!error, "{rooted}: {text}");
+        let lines = summary_lines(&text);
+        assert!(
+            lines.len() == 1 && lines[0].contains("lib.rs") && !lines[0].contains("src/"),
+            "{rooted}: {text}"
+        );
+        unchanged(root);
+        assert_eq!(read(root, "lib.rs"), top);
+    }
+
+    let mut any_depth = rewrite("old_call($A)", "new_call($A)");
+    any_depth["glob"] = json!("*.rs");
+    let (text, error) = call(&server, json!({ "rewrite": any_depth })).await;
+    assert!(!error, "{text}");
+    assert_eq!(
+        read(root, "src/lib.rs"),
+        "pub fn run() {\n    new_call(1);\n    new_call(2);\n}\n"
+    );
+    assert_eq!(
+        read(root, "lib.rs"),
+        "pub fn top() {\n    new_call(9);\n}\n"
+    );
+    assert_eq!(read(root, "web/app.ts"), FILES[1].1);
+    assert_eq!(read(root, "py/tool.py"), FILES[2].1);
+}
+
+#[tokio::test]
 async fn unrecoverable_requests_are_refused_and_write_nothing() {
     let repo = fixture_repo();
     let root = repo.path();
@@ -283,37 +321,33 @@ async fn a_file_written_outside_symforge_is_reconciled_before_the_plan() {
 }
 
 #[tokio::test]
-async fn in_scope_files_withheld_by_admission_are_named_not_silently_skipped() {
+async fn files_with_masked_values_are_rewritten_and_keep_their_real_values() {
     let repo = fixture_repo();
     let root = repo.path();
     std::fs::write(
         root.join("src/creds.rs"),
         "pub fn creds() {\n    let password = \"S3cretValue9xAb\";\n    old_call(password);\n}\n",
     )
-    .expect("withheld file");
+    .expect("file with a flagged value");
     let server = server_for(root);
 
-    let (dry, dry_error) = call(
-        &server,
-        json!({ "rewrite": rewrite("old_call($A)", "new_call($A)"), "dry_run": true }),
-    )
-    .await;
+    let request = json!({ "rewrite": rewrite("old_call($A)", "new_call($A)"), "dry_run": true });
+    let (dry, dry_error) = call(&server, request.clone()).await;
     assert!(!dry_error, "{dry}");
     assert!(
-        dry.contains(
-            "4 structural match(es) across 3 file(s); not searched: 1 in-scope file(s) withheld by admission policy"
-        ),
+        dry.contains("5 structural match(es) across 4 file(s)"),
         "{dry}"
     );
+    assert!(!dry.contains("not searched"), "{dry}");
     assert!(!dry.contains("S3cretValue9xAb"), "{dry}");
 
-    let (elsewhere, _) = call(
-        &server,
-        json!({
-            "rewrite": { "pattern": "old_call($A)", "template": "new_call($A)", "path_prefix": "web" },
-            "dry_run": true
-        }),
-    )
-    .await;
-    assert!(!elsewhere.contains("not searched"), "{elsewhere}");
+    let mut apply = request;
+    apply["dry_run"] = json!(false);
+    let (real, real_error) = call(&server, apply).await;
+    assert!(!real_error, "{real}");
+    assert!(!real.contains("S3cretValue9xAb"), "{real}");
+    assert_eq!(
+        read(root, "src/creds.rs"),
+        "pub fn creds() {\n    let password = \"S3cretValue9xAb\";\n    new_call(password);\n}\n"
+    );
 }
