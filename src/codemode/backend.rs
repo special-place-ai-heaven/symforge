@@ -1408,6 +1408,7 @@ fn execute_value_on_generation(
                         },
                         message,
                         withheld: metadata,
+                        notes: Vec::new(),
                     })?;
                     if crate::discovery::is_binary_content(&bytes)
                         || crate::knowledge::detect_lfs_pointer(&bytes).is_some()
@@ -1432,6 +1433,7 @@ fn execute_value_on_generation(
                         references: Vec::new(),
                         alias_map: Default::default(),
                         mtime_secs: 0,
+                        secrets: None,
                     };
                     Some(additional_file)
                 } else {
