@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -1179,7 +1179,7 @@ fn default_project_freshness() -> FreshnessStatus {
 // Bump when Code Mode read semantics change incompatibly, even at the same
 // package version. Never use this marker to authorize process replacement.
 const CODE_QUERY_REVISION_HEADER: &str = "x-symforge-code-query-revision";
-const CODE_QUERY_REVISION: &str = "6";
+const CODE_QUERY_REVISION: &str = "7";
 
 fn check_code_query_revision(headers: &HeaderMap) -> anyhow::Result<()> {
     let revisions = headers.get_all(CODE_QUERY_REVISION_HEADER);
@@ -3348,6 +3348,7 @@ impl DaemonSessionClient {
         Result<crate::codemode::CodeReadResult, crate::codemode::CodeBackendError>,
         Option<crate::protocol::result_status::ProjectEvidence>,
     )> {
+        let timeout = query.timeout_ms.map(Duration::from_millis);
         let request = self
             .http_client
             .post(format!(
@@ -3356,6 +3357,10 @@ impl DaemonSessionClient {
             ))
             .header(CODE_QUERY_REVISION_HEADER, CODE_QUERY_REVISION)
             .json(query);
+        let request = match timeout {
+            Some(timeout) => request.timeout(timeout),
+            None => request,
+        };
         let request = apply_daemon_auth_header(request, self.auth_token.as_deref()).header(
             crate::protocol::surface_probe::CONNECTION_SURFACE_HEADER,
             crate::protocol::surface_probe::surface_profile_label(
@@ -6688,7 +6693,7 @@ async fn code_query_handler(
 ) -> Result<axum::response::Response, (StatusCode, String)> {
     use axum::response::IntoResponse;
 
-    let _activity = authorize_daemon_request(&state, &headers).map_err(daemon_auth_error)?;
+    let activity = authorize_daemon_request(&state, &headers).map_err(daemon_auth_error)?;
     if let Err(error) = check_code_query_revision(&headers) {
         return Ok((
             StatusCode::CONFLICT,
@@ -6725,65 +6730,80 @@ async fn code_query_handler(
     let op = req.op;
     let kwargs = req.kwargs;
     let already_listed = req.already_listed;
+    let deadline = req
+        .timeout_ms
+        .map(|timeout_ms| Instant::now() + Duration::from_millis(timeout_ms.min(90_000)));
     let op_label = format!("code-query/{}", op.as_str());
-    let outcome = state
-        .governor
-        .execute_non_abortable(&op_label, async move {
-            let (res, evidence) = tokio::task::spawn_blocking(move || {
-                runtime.token_stats.record_tool_call(op.as_str());
-                let source_set = runtime.index.data_plane().published_source_set();
-                let generation = source_set.current_generation();
-                let project_name = runtime
-                    .canonical_root
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("project");
-                let evidence = crate::protocol::result_status::ProjectEvidence {
-                    project_id: runtime.project_id.clone(),
-                    project_name: project_name.to_string(),
-                    canonical_root: Some(normalized_path_string(&runtime.canonical_root)),
-                    generation: generation.publication_generation,
-                    index_state: generation.health.status_label().to_string(),
-                    trust: crate::live_index::store::TrustHeadline::of(&generation)
-                        .label()
-                        .to_string(),
-                    load_source: generation.live.load_source().label().to_string(),
-                    index_files: generation.health.file_count,
-                    index_symbols: generation.health.symbol_count,
-                    stale_because: crate::index_lifecycle::guidance::health::stale_reasons_in_words(
-                        &generation.freshness,
-                        &generation.live.manifest_entries,
+    let outcome = tokio::spawn(async move {
+        let _activity = activity;
+        state
+            .governor
+            .execute_non_abortable(&op_label, async move {
+                let (res, evidence) = tokio::task::spawn_blocking(move || {
+                    runtime.token_stats.record_tool_call(op.as_str());
+                    let source_set = runtime.index.data_plane().published_source_set();
+                    let generation = source_set.current_generation();
+                    let project_name = runtime
+                        .canonical_root
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("project");
+                    let evidence = crate::protocol::result_status::ProjectEvidence {
+                        project_id: runtime.project_id.clone(),
+                        project_name: project_name.to_string(),
+                        canonical_root: Some(normalized_path_string(&runtime.canonical_root)),
+                        generation: generation.publication_generation,
+                        index_state: generation.health.status_label().to_string(),
+                        trust: crate::live_index::store::TrustHeadline::of(&generation)
+                            .label()
+                            .to_string(),
+                        load_source: generation.live.load_source().label().to_string(),
+                        index_files: generation.health.file_count,
+                        index_symbols: generation.health.symbol_count,
+                        stale_because:
+                            crate::index_lifecycle::guidance::health::stale_reasons_in_words(
+                                &generation.freshness,
+                                &generation.live.manifest_entries,
+                            ),
+                        secrets_warning: None,
+                    };
+                    let server = &runtime.server;
+                    let res = crate::codemode::execute_op_on_generation_until(
+                        op,
+                        kwargs,
+                        &already_listed,
+                        &generation,
+                        &source_set,
+                        Some(&runtime.canonical_root),
+                        project_name,
+                        &|path| {
+                            if !op.descriptor().discovery_only {
+                                server.bump_frecency(&[PathBuf::from(path)]);
+                            }
+                        },
+                        deadline,
+                    );
+                    (res, evidence)
+                })
+                .await
+                .map_err(|join_err| anyhow::anyhow!("code-query task panicked: {join_err}"))?;
+                Ok::<
+                    (
+                        Result<crate::codemode::CodeReadResult, crate::codemode::CodeBackendError>,
+                        crate::protocol::result_status::ProjectEvidence,
                     ),
-                    secrets_warning: None,
-                };
-                let server = &runtime.server;
-                let res = crate::codemode::execute_op_on_generation(
-                    op,
-                    kwargs,
-                    &already_listed,
-                    &generation,
-                    &source_set,
-                    Some(&runtime.canonical_root),
-                    project_name,
-                    &|path| {
-                        if !op.descriptor().discovery_only {
-                            server.bump_frecency(&[PathBuf::from(path)]);
-                        }
-                    },
-                );
-                (res, evidence)
+                    anyhow::Error,
+                >((res, evidence))
             })
             .await
-            .map_err(|join_err| anyhow::anyhow!("code-query task panicked: {join_err}"))?;
-            Ok::<
-                (
-                    Result<crate::codemode::CodeReadResult, crate::codemode::CodeBackendError>,
-                    crate::protocol::result_status::ProjectEvidence,
-                ),
-                anyhow::Error,
-            >((res, evidence))
-        })
-        .await;
+    })
+    .await
+    .map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("code-query supervisor failed: {error}"),
+        )
+    })?;
 
     let (body, response_evidence) = match outcome {
         Ok(Ok((Ok(result), evidence))) => (
@@ -8604,7 +8624,7 @@ mod code_query_revision_tests {
 
     // Literal wire name to catch accidental changes on either side of the seam.
     const REVISION_HEADER: &str = "x-symforge-code-query-revision";
-    const CURRENT_WIRE_REVISION: &str = "6";
+    const CURRENT_WIRE_REVISION: &str = "7";
 
     fn peer_reply(revision: Option<&str>, body: impl Serialize) -> Response {
         let mut response = Json(body).into_response();
@@ -8634,7 +8654,7 @@ mod code_query_revision_tests {
             (Some("3"), Some("3"), Some("got 3"), 0, 0),
             (Some("4"), Some("4"), Some("got 4"), 0, 0),
             (Some("5"), Some("5"), Some("got 5"), 0, 0),
-            (Some("7"), Some("7"), Some("got 7"), 0, 0),
+            (Some("6"), Some("6"), Some("got 6"), 0, 0),
             (
                 Some(CURRENT_WIRE_REVISION),
                 None,
@@ -8757,6 +8777,7 @@ mod code_query_revision_tests {
             kwargs: Map::new(),
             project: None,
             already_listed: Default::default(),
+            timeout_ms: None,
         }
     }
 
@@ -8770,7 +8791,7 @@ mod code_query_revision_tests {
             (Some("3"), None, None),
             (Some("4"), None, None),
             (Some("5"), None, None),
-            (Some("7"), None, None),
+            (Some("6"), None, None),
             (Some(CURRENT_WIRE_REVISION), None, Some(0)),
             (
                 Some(CURRENT_WIRE_REVISION),

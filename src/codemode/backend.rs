@@ -11,6 +11,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::live_index::disambiguation::find_candidates_cascade;
 use crate::live_index::query::{SymbolSelectorMatch, resolve_symbol_selector};
@@ -81,6 +82,8 @@ pub struct DaemonCodeQueryRequest {
     pub project: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub already_listed: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 /// Observed omissions from one row-producing call, separate from its script value.
@@ -168,6 +171,16 @@ pub trait CodeReadBackend: Send + Sync {
             withheld: Vec::new(),
             notes: Vec::new(),
         })
+    }
+
+    fn execute_op_with_deadline(
+        &self,
+        op: CodeReadOp,
+        kwargs: Map<String, Value>,
+        already_listed: &BTreeSet<String>,
+        _deadline: Instant,
+    ) -> Result<CodeReadResult, CodeBackendError> {
+        self.execute_op_with_completeness(op, kwargs, already_listed)
     }
 }
 
@@ -360,6 +373,27 @@ impl CodeReadBackend for LocalCodeBackend {
             &|path| self.bump_commitment_frecency(path),
         )
     }
+
+    fn execute_op_with_deadline(
+        &self,
+        op: CodeReadOp,
+        kwargs: Map<String, Value>,
+        already_listed: &BTreeSet<String>,
+        deadline: Instant,
+    ) -> Result<CodeReadResult, CodeBackendError> {
+        let (generation, source_set) = self.snapshot_pair();
+        execute_op_on_generation_until(
+            op,
+            kwargs,
+            already_listed,
+            &generation,
+            &source_set,
+            self.repo_root.as_deref(),
+            &self.project_name,
+            &|path| self.bump_commitment_frecency(path),
+            Some(deadline),
+        )
+    }
 }
 
 /// Evaluates one `CodeReadOp` against an immutable [`PublishedGeneration`].
@@ -378,6 +412,31 @@ pub fn execute_op_on_generation(
     project_name: &str,
     on_commitment_read: &dyn Fn(&str),
 ) -> Result<CodeReadResult, CodeBackendError> {
+    execute_op_on_generation_until(
+        op,
+        kwargs,
+        already_listed,
+        generation,
+        source_set,
+        repo_root,
+        project_name,
+        on_commitment_read,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_op_on_generation_until(
+    op: CodeReadOp,
+    kwargs: Map<String, Value>,
+    already_listed: &BTreeSet<String>,
+    generation: &Arc<PublishedGeneration>,
+    source_set: &Arc<PublishedSourceSet>,
+    repo_root: Option<&Path>,
+    project_name: &str,
+    on_commitment_read: &dyn Fn(&str),
+    deadline: Option<Instant>,
+) -> Result<CodeReadResult, CodeBackendError> {
     let mut completeness = CodeReadCompleteness::default();
     let mut withheld = Vec::new();
     let mut notes = Vec::new();
@@ -393,6 +452,7 @@ pub fn execute_op_on_generation(
         &mut completeness,
         &mut withheld,
         &mut notes,
+        deadline,
     )
     .map_err(|mut error| {
         for meta in std::mem::take(&mut withheld) {
@@ -424,6 +484,7 @@ fn execute_value_on_generation(
     completeness: &mut CodeReadCompleteness,
     withheld: &mut Vec<WithheldMeta>,
     notes: &mut Vec<String>,
+    deadline: Option<Instant>,
 ) -> Result<Value, CodeBackendError> {
     // Strip optional caller `project` if present after routing.
     kwargs.remove("project");
@@ -2454,7 +2515,7 @@ fn execute_value_on_generation(
             let refuse = search_refusal_predicate(generation);
             let mut refused_git = std::collections::HashSet::new();
             let mut refused_worktree = std::collections::HashSet::new();
-            let report = crate::index_lifecycle::guidance::impact::compute_detect_impact(
+            let report = crate::index_lifecycle::guidance::impact::compute_detect_impact_until(
                 &generation.live,
                 &repo,
                 &req,
@@ -2475,8 +2536,15 @@ fn execute_value_on_generation(
                             refused_worktree.insert(path.to_owned());
                         })
                 },
+                deadline,
             )
-            .map_err(CodeBackendError::invalid_args)?;
+            .map_err(|message| {
+                if let Some(message) = message.strip_prefix("timeout: ") {
+                    CodeBackendError::refusal("timeout", message)
+                } else {
+                    CodeBackendError::invalid_args(message)
+                }
+            })?;
 
             let cap = crate::index_lifecycle::guidance::impact::DETECT_IMPACT_MAX_RETURNED;
             refused_git.extend(refused_worktree);
@@ -3827,6 +3895,7 @@ impl CodeReadBackend for DaemonCodeBackend {
             kwargs,
             project: self.project_override.clone(),
             already_listed: already_listed.clone(),
+            timeout_ms: None,
         };
         let session = self.session.clone();
         let (result, evidence) = self.handle.block_on(async move {
@@ -3834,6 +3903,44 @@ impl CodeReadBackend for DaemonCodeBackend {
                 .call_code_query_with_completeness(&req)
                 .await
                 .map_err(|e| CodeBackendError::refusal("daemon_transport", e.to_string()))
+        })?;
+        if let Some(ev) = evidence {
+            *self.last_evidence.lock() = Some(ev);
+        }
+        result
+    }
+
+    fn execute_op_with_deadline(
+        &self,
+        op: CodeReadOp,
+        kwargs: Map<String, Value>,
+        already_listed: &BTreeSet<String>,
+        deadline: Instant,
+    ) -> Result<CodeReadResult, CodeBackendError> {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        let timeout_error =
+            || CodeBackendError::refusal("timeout", "code query exceeded its wall-clock deadline");
+        if timeout.is_zero() {
+            return Err(timeout_error());
+        }
+        let req = DaemonCodeQueryRequest {
+            op,
+            kwargs,
+            project: self.project_override.clone(),
+            already_listed: already_listed.clone(),
+            timeout_ms: Some(
+                u64::try_from(timeout.as_millis().saturating_add(1)).unwrap_or(u64::MAX),
+            ),
+        };
+        let session = self.session.clone();
+        let (result, evidence) = self.handle.block_on(async move {
+            tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                session.call_code_query_with_completeness(&req),
+            )
+            .await
+            .map_err(|_| timeout_error())?
+            .map_err(|error| CodeBackendError::refusal("daemon_transport", error.to_string()))
         })?;
         if let Some(ev) = evidence {
             *self.last_evidence.lock() = Some(ev);

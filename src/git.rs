@@ -635,7 +635,7 @@ pub fn commit_distance(from: &str, to: &str, repo_root: &Path) -> Result<Option<
 /// — `git2` diffs are already tree-relative and cannot escape the repo root,
 /// but a malformed or crafted delta path must never leak outside the scope
 /// this tool operates on.
-fn is_repo_relative(path: &str) -> bool {
+pub(crate) fn is_repo_relative(path: &str) -> bool {
     // `Path::is_absolute()` requires a drive letter on Windows, so a
     // leading `/` (git's own path separator) would otherwise slip through.
     if path.starts_with('/') || path.starts_with('\\') {

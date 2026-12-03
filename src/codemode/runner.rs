@@ -244,10 +244,21 @@ impl Trail {
         outcome.missed_calls = self.missed_calls;
         outcome.failure_kinds = self.failure_kinds;
         if outcome.status == ExecuteStatus::Error {
+            let timed_out = outcome
+                .error
+                .as_ref()
+                .is_some_and(|error| error.kind == "timeout");
             if limits.lean_output {
-                outcome.lean_text = Some(stopped_lean_text(outcome, &self.kept));
+                outcome.lean_text = Some(stopped_lean_text(
+                    outcome,
+                    if timed_out { &[] } else { &self.kept },
+                ));
             }
-            if !self.kept.is_empty() {
+            if timed_out {
+                for (_, value) in self.kept {
+                    drop_json_iteratively(value);
+                }
+            } else if !self.kept.is_empty() {
                 outcome.partial = Some(Value::Object(self.kept.into_iter().collect()));
             }
         } else {
@@ -473,6 +484,7 @@ fn execute_script_inner(
         .max_feed_duration
         .saturating_mul(3)
         .max(Duration::from_secs(30));
+    let deadline = started + max_wall_duration;
 
     let resource_limits = ResourceLimits::default()
         .max_feed_duration(limits.max_feed_duration)
@@ -548,7 +560,7 @@ fn execute_script_inner(
             }
             ReplProgress::NameLookup(lookup) => {
                 suspension_steps += 1;
-                if started.elapsed() > max_wall_duration {
+                if Instant::now() >= deadline {
                     let exc = wall_timeout_exception(max_wall_duration);
                     match lookup.abort(
                         exc,
@@ -630,8 +642,7 @@ fn execute_script_inner(
             }
             ReplProgress::FunctionCall(call) => {
                 suspension_steps += 1;
-                if started.elapsed() > max_wall_duration || suspension_steps > max_suspension_steps
-                {
+                if Instant::now() >= deadline || suspension_steps > max_suspension_steps {
                     let exc = if suspension_steps > max_suspension_steps {
                         suspension_limit_exception(max_suspension_steps)
                     } else {
@@ -739,6 +750,7 @@ fn execute_script_inner(
                 let sig_hint = op.signature_one_liner();
                 let params: Vec<&'static str> =
                     op.descriptor().params.iter().map(|p| p.name).collect();
+                let mut backend_timed_out = false;
                 let ext_result = match kwargs_to_json_object(op.as_str(), &params, &call.args) {
                     Err(arg_err) => {
                         ExtFunctionResult::Error(arg_err.into_monty_exception(Some(&sig_hint)))
@@ -767,21 +779,30 @@ fn execute_script_inner(
                             .flat_map(|notice| &notice.completeness.withheld_listed)
                             .map(|entry| entry.path.clone())
                             .collect();
-                        let mut attempt = backend.execute_op_with_completeness(
+                        let mut attempt = backend.execute_op_with_deadline(
                             op,
                             kwargs.clone(),
                             &already_listed,
+                            deadline,
                         );
                         while matches!(&attempt, Err(err) if err.kind == INDEX_LOADING)
                             && !trail.ready_left.is_zero()
+                            && Instant::now() < deadline
                         {
-                            let pause = trail.ready_left.min(READY_POLL);
+                            let pause = trail
+                                .ready_left
+                                .min(READY_POLL)
+                                .min(deadline.saturating_duration_since(Instant::now()));
+                            if pause.is_zero() {
+                                break;
+                            }
                             std::thread::sleep(pause);
                             trail.ready_left -= pause;
-                            attempt = backend.execute_op_with_completeness(
+                            attempt = backend.execute_op_with_deadline(
                                 op,
                                 kwargs.clone(),
                                 &already_listed,
+                                deadline,
                             );
                         }
                         match attempt {
@@ -897,6 +918,7 @@ fn execute_script_inner(
                                 ))
                             }
                             Err(mut backend_err) => {
+                                backend_timed_out = backend_err.kind == "timeout";
                                 backend_err.withheld.retain(|meta| {
                                     !notices.iter().any(|notice| notice.withheld.contains(meta))
                                 });
@@ -926,7 +948,7 @@ fn execute_script_inner(
                     }
                 };
 
-                if started.elapsed() > max_wall_duration {
+                if backend_timed_out || Instant::now() >= deadline {
                     let exc = wall_timeout_exception(max_wall_duration);
                     progress = match call.abort(
                         exc,
@@ -967,7 +989,7 @@ fn execute_script_inner(
             }
             ReplProgress::OsCall(os_call) => {
                 suspension_steps += 1;
-                if started.elapsed() > max_wall_duration {
+                if Instant::now() >= deadline {
                     let exc = wall_timeout_exception(max_wall_duration);
                     match os_call.abort(
                         exc,
@@ -1076,6 +1098,60 @@ fn suspension_limit_exception(max_steps: usize) -> MontyException {
         ExcType::RuntimeError,
         Some(format!("sandbox suspension limit exceeded ({max_steps})")),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn outcome(kind: &str) -> ExecuteOutcome {
+        ExecuteOutcome {
+            status: ExecuteStatus::Error,
+            value: None,
+            stdout: String::new(),
+            calls: 1,
+            notices: Vec::new(),
+            duration_ms: 30_001,
+            output_bytes: 0,
+            truncated: None,
+            spill_path: None,
+            total_bytes: None,
+            error: Some(ExecuteErrorInfo {
+                kind: kind.to_owned(),
+                exception_type: "TimeoutError".to_owned(),
+                message: "total execution wall-clock limit exceeded (30000ms)".to_owned(),
+                traceback: None,
+            }),
+            notes: Vec::new(),
+            partial: None,
+            failed_calls: 0,
+            missed_calls: 0,
+            failure_kinds: Vec::new(),
+            lean_text: None,
+        }
+    }
+
+    #[test]
+    fn timeout_drops_kept_results_while_other_errors_preserve_partial_output() {
+        let payload = json!({"large": "x".repeat(20_000)});
+        let mut timeout_trail = Trail::new(Duration::ZERO);
+        timeout_trail.keep(1, CodeReadOp::DetectImpact, &payload, 32_000);
+        let mut timeout = outcome("timeout");
+        let limits = CodeModeLimits {
+            lean_output: true,
+            ..CodeModeLimits::default()
+        };
+        timeout_trail.finish(&mut timeout, &limits);
+        assert!(timeout.partial.is_none());
+        assert!(!timeout.lean_text.as_deref().unwrap().contains("large"));
+
+        let mut error_trail = Trail::new(Duration::ZERO);
+        error_trail.keep(1, CodeReadOp::DetectImpact, &payload, 32_000);
+        let mut error = outcome("python_exception");
+        error_trail.finish(&mut error, &CodeModeLimits::default());
+        assert!(error.partial.is_some());
+    }
 }
 
 fn classify_exception_kind(exc: &MontyException) -> &'static str {

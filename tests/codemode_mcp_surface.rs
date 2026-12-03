@@ -966,6 +966,7 @@ async fn daemon_proxied_code_execute_preserves_session_across_multiple_calls_and
             kwargs: serde_json::from_value(json!({"query": "triple"})).unwrap(),
             project: None,
             already_listed: BTreeSet::new(),
+            timeout_ms: None,
         })
         .await
         .expect("session must still be open on daemon");

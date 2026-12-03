@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::protocol::result_status::OutcomeClass;
 
+pub(crate) use backend::execute_op_on_generation_until;
 pub use backend::{
     CodeBackendError, CodeReadBackend, CodeReadCompleteness, CodeReadResult, DaemonCodeBackend,
     DaemonCodeQueryRequest, DaemonCodeQueryResponse, LocalCodeBackend, WithheldFileEntry,

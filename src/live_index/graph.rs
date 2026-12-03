@@ -12,6 +12,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::time::Instant;
 
 use super::store::LiveIndex;
 use crate::domain::{LanguageId, ReferenceKind, SymbolKind};
@@ -109,11 +110,20 @@ impl GraphProjection {
     /// `qualified_name` module segment; if that does not pick exactly one def,
     /// the edge is dropped rather than inventing N wrong edges.
     pub fn from_index(index: &LiveIndex) -> Self {
+        Self::from_index_with_deadline(index, None).expect("unbounded graph projection")
+    }
+
+    pub(crate) fn from_index_with_deadline(
+        index: &LiveIndex,
+        deadline: Option<Instant>,
+    ) -> Result<Self, ()> {
         // Pass 1: collect definitions by compatible language family and name.
         let mut defs_by_name: HashMap<(LanguageId, &str), Vec<SymbolId>> = HashMap::new();
         let mut node_count = 0usize;
         for (path, file) in &index.files {
+            check_deadline(deadline)?;
             for sym in &file.symbols {
+                check_deadline(deadline)?;
                 node_count += 1;
                 defs_by_name
                     .entry((graph_language_family(file.language), sym.name.as_str()))
@@ -131,14 +141,17 @@ impl GraphProjection {
         let mut edge_evidence: HashMap<(SymbolId, SymbolId), Vec<CallEdgeEvidence>> =
             HashMap::new();
         for (path, file) in &index.files {
+            check_deadline(deadline)?;
             let mut symbols_by_start: HashMap<u32, Vec<usize>> = HashMap::new();
             for (idx, sym) in file.symbols.iter().enumerate() {
+                check_deadline(deadline)?;
                 symbols_by_start
                     .entry(sym.line_range.0)
                     .or_default()
                     .push(idx);
             }
             for r in &file.references {
+                check_deadline(deadline)?;
                 if r.kind != ReferenceKind::Call {
                     continue;
                 }
@@ -181,7 +194,12 @@ impl GraphProjection {
                 // qualified match or the edge is dropped.
                 let resolved: Option<(&SymbolId, ResolutionReason)> = match callees.as_slice() {
                     [only] => Some((only, ResolutionReason::UniqueName)),
-                    many => resolve_ambiguous_callee(many, r.qualified_name.as_deref(), index),
+                    many => resolve_ambiguous_callee(
+                        many,
+                        r.qualified_name.as_deref(),
+                        index,
+                        deadline,
+                    )?,
                 };
                 let Some((callee, resolution)) = resolved else {
                     // ponytail: an ambiguous bare-name call with no resolving
@@ -217,11 +235,13 @@ impl GraphProjection {
         // Determinism: sort + dedup each adjacency list.
         let mut edge_count = 0usize;
         for callers in in_edges.values_mut() {
+            check_deadline(deadline)?;
             callers.sort();
             callers.dedup();
             edge_count += callers.len();
         }
         for evidence in edge_evidence.values_mut() {
+            check_deadline(deadline)?;
             evidence.sort_by(|a, b| {
                 a.call_site_path
                     .cmp(&b.call_site_path)
@@ -232,12 +252,12 @@ impl GraphProjection {
             evidence.dedup();
         }
 
-        Self {
+        Ok(Self {
             in_edges,
             edge_evidence,
             node_count,
             edge_count,
-        }
+        })
     }
 
     fn canonical_edge_evidence(
@@ -403,21 +423,24 @@ fn resolve_ambiguous_callee<'a>(
     candidates: &'a [SymbolId],
     qualified_name: Option<&str>,
     index: &LiveIndex,
-) -> Option<(&'a SymbolId, ResolutionReason)> {
+    deadline: Option<Instant>,
+) -> Result<Option<(&'a SymbolId, ResolutionReason)>, ()> {
     // Immediate qualifier = the segment before the last `::` (last `::`
     // separates the qualifier from the called leaf name). No `::` -> no hint.
-    let qn = qualified_name?;
-    let module_hint = qn.rsplit_once("::").map(|(head, _)| head)?;
+    let Some((module_hint, _)) = qualified_name.and_then(|name| name.rsplit_once("::")) else {
+        return Ok(None);
+    };
     // Use the innermost segment (e.g. `crate::a` -> `a`, `Target` -> `Target`).
     let hint = module_hint.rsplit("::").next().unwrap_or(module_hint);
     if hint.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     // Signal 1: module-stem match (file stem or path component == hint).
     let mut matched: Option<&SymbolId> = None;
     let mut stem_ambiguous = false;
     for cand in candidates {
+        check_deadline(deadline)?;
         let path_matches = std::path::Path::new(&cand.path)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -436,19 +459,23 @@ fn resolve_ambiguous_callee<'a>(
         }
     }
     if stem_ambiguous {
-        return None; // hint matched more than one candidate path -> ambiguous
+        return Ok(None);
     }
     if matched.is_some() {
-        return matched.map(|candidate| (candidate, ResolutionReason::QualifiedModule));
+        return Ok(matched.map(|candidate| (candidate, ResolutionReason::QualifiedModule)));
     }
 
     // Signal 2: owner-name match. For each physical def of the callee leaf name,
     // compute its enclosing-`impl` owner type and match it against the hint.
     // Keep the edge only when EXACTLY ONE physical def's owner == hint (the
     // uniqueness guard); a shared owner name (twin `impl Target`) -> drop.
-    let leaf = &candidates.first()?.name;
+    let Some(first) = candidates.first() else {
+        return Ok(None);
+    };
+    let leaf = &first.name;
     let mut owner_matched: Option<&SymbolId> = None;
     for cand in candidates {
+        check_deadline(deadline)?;
         let Some(file) = index.files.get(&cand.path) else {
             continue;
         };
@@ -457,6 +484,7 @@ fn resolve_ambiguous_callee<'a>(
         // one's owner independently (twin `impl` in the SAME file is caught).
         let mut file_owner_hits = 0usize;
         for phys in &file.symbols {
+            check_deadline(deadline)?;
             if phys.name != *leaf || phys.kind != cand.kind {
                 continue;
             }
@@ -472,11 +500,11 @@ fn resolve_ambiguous_callee<'a>(
         // >1 owner-matching def in one file, or a second file already matched
         // -> the hint can't disambiguate. Drop (soundness over recall).
         if file_owner_hits > 1 || owner_matched.is_some() {
-            return None;
+            return Ok(None);
         }
         owner_matched = Some(cand);
     }
-    owner_matched.map(|candidate| (candidate, ResolutionReason::QualifiedOwner))
+    Ok(owner_matched.map(|candidate| (candidate, ResolutionReason::QualifiedOwner)))
 }
 
 /// A `fn main` is the conventional program entry point across every language
@@ -516,6 +544,16 @@ pub(crate) fn compute_impact_with_evidence(
     changed: &[SymbolId],
     max_depth: u32,
 ) -> Vec<BlastNodeEvidence> {
+    compute_impact_with_evidence_until(graph, changed, max_depth, None)
+        .expect("unbounded impact traversal")
+}
+
+pub(crate) fn compute_impact_with_evidence_until(
+    graph: &GraphProjection,
+    changed: &[SymbolId],
+    max_depth: u32,
+    deadline: Option<Instant>,
+) -> Result<Vec<BlastNodeEvidence>, ()> {
     let mut starts = changed.to_vec();
     starts.sort();
     starts.dedup();
@@ -527,6 +565,7 @@ pub(crate) fn compute_impact_with_evidence(
     let mut best_hop: HashMap<SymbolId, u32> = HashMap::new();
 
     while let Some((node, depth)) = queue.pop_front() {
+        check_deadline(deadline)?;
         if depth >= max_depth {
             continue;
         }
@@ -534,6 +573,7 @@ pub(crate) fn compute_impact_with_evidence(
             continue;
         };
         for caller in callers {
+            check_deadline(deadline)?;
             if visited.contains(caller) {
                 continue;
             }
@@ -550,30 +590,40 @@ pub(crate) fn compute_impact_with_evidence(
         }
     }
 
-    let mut entries: Vec<BlastNodeEvidence> = best_hop
-        .into_iter()
-        .map(|(symbol, hop)| {
-            let mut steps = Vec::new();
-            let mut current = symbol.clone();
-            while let Some((next, edge)) = parent.get(&current) {
-                steps.push(edge.clone());
-                current = next.clone();
-            }
-            steps.reverse();
-            let risk = RiskTier::for_hop(hop, is_entry_point(&symbol));
-            BlastNodeEvidence {
-                node: BlastNode { symbol, hop, risk },
-                steps,
-            }
-        })
-        .collect();
+    let mut entries = Vec::with_capacity(best_hop.len());
+    for (symbol, hop) in best_hop {
+        check_deadline(deadline)?;
+        let mut steps = Vec::new();
+        let mut current = symbol.clone();
+        while let Some((next, edge)) = parent.get(&current) {
+            check_deadline(deadline)?;
+            steps.push(edge.clone());
+            current = next.clone();
+        }
+        steps.reverse();
+        let risk = RiskTier::for_hop(hop, is_entry_point(&symbol));
+        entries.push(BlastNodeEvidence {
+            node: BlastNode { symbol, hop, risk },
+            steps,
+        });
+    }
+    check_deadline(deadline)?;
     entries.sort_by(|a, b| {
         a.node
             .hop
             .cmp(&b.node.hop)
             .then_with(|| a.node.symbol.cmp(&b.node.symbol))
     });
-    entries
+    check_deadline(deadline)?;
+    Ok(entries)
+}
+
+fn check_deadline(deadline: Option<Instant>) -> Result<(), ()> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        Err(())
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -601,6 +651,30 @@ mod tests {
             name: name.to_string(),
             kind: SymbolKind::Function,
         }
+    }
+
+    #[test]
+    fn impact_graph_and_traversal_refuse_an_expired_deadline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("lib.rs"), "pub fn core() {}\n").expect("write fixture");
+        let shared = LiveIndex::load(dir.path()).expect("load index");
+        let index = shared.read();
+        let expired = Instant::now() - std::time::Duration::from_millis(1);
+        assert!(GraphProjection::from_index_with_deadline(&index, Some(expired)).is_err());
+        assert!(
+            resolve_ambiguous_callee(
+                &[sym("a.rs", "core"), sym("b.rs", "core")],
+                Some("a::core"),
+                &index,
+                Some(expired),
+            )
+            .is_err()
+        );
+        let graph = GraphProjection::from_index(&index);
+        assert!(
+            compute_impact_with_evidence_until(&graph, &[sym("lib.rs", "core")], 5, Some(expired))
+                .is_err()
+        );
     }
 
     #[test]
