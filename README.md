@@ -135,6 +135,8 @@ Details: [Tool Reference, Code Mode and CLI](https://github.com/special-place-ai
 
 For code-mode installations in Claude Code, Codex, Oh My Pi and OpenCode, init installs `code-mode`, `safe-refactor` and `triage-debug` in the harness's skills directory. These files match the skills served over MCP and work when the client cannot discover MCP skills. `code_search` introduces the workflows before listing tool signatures. Add `--code-skill` for the separate shell-only `symforge-code` skill.
 
+After upgrades, the Claude Code session-start hook refreshes the versioned SymForge blocks in the user-level `CLAUDE.md` and `AGENTS.md` and their managed workflow skill files. The next session loads the refreshed instructions.
+
 Top-level CLI subcommands: `init`, `code` (`run`, `stubs`, `idioms`), `q` (alias `query`), `serve` (Streamable HTTP `/mcp` + `/admin`, default `[IP_ADDRESS]:8787`), `daemon`, `setup`, `admin`, `hook`, `trust`, `analytics`, and `update`.
 
 Details: [Configure a client](https://github.com/special-place-ai-heaven/symforge/wiki/Install-and-Client-Setup#configure-a-client), [Workspace-local clients](https://github.com/special-place-ai-heaven/symforge/wiki/Install-and-Client-Setup#workspace-local-clients), and [Commands](https://github.com/special-place-ai-heaven/symforge/wiki/Install-and-Client-Setup#commands).

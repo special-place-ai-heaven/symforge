@@ -241,7 +241,11 @@ impl HookAdoptionSnapshot {
 pub fn run_hook(subcommand: Option<&HookSubcommand>) -> anyhow::Result<()> {
     // Always read stdin so we have context for path/query extraction.
     // For explicit subcommands the payload may be empty or absent — that's fine.
-    run_hook_with_input(parse_stdin_input(), subcommand)
+    let input = parse_stdin_input();
+    if matches!(subcommand, Some(HookSubcommand::SessionStart)) {
+        crate::cli::init::refresh_session_guidance(is_hook_verbose());
+    }
+    run_hook_with_input(input, subcommand)
 }
 
 /// `run_hook` with the stdin payload supplied by the caller instead of read
