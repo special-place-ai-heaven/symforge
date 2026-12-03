@@ -1077,8 +1077,9 @@ fn env_keys_that_only_contain_a_credential_word_rank_low() {
         "{db_password}={}\napiKey={}\n{session_secret}={}\n",
         synthetic(96, 20),
         synthetic(97, 20),
-        synthetic(98, 20)
-        db_password = ["DB_PASS", "WORD"].concat(), session_secret = ["SESSION_SE", "CRET"].concat(),
+        synthetic(98, 20),
+        db_password = ["DB_PASS", "WORD"].concat(),
+        session_secret = ["SESSION_SE", "CRET"].concat(),
     );
     assert_eq!(tier("deploy/.env", &real), ["likely", "likely", "likely"]);
 }
