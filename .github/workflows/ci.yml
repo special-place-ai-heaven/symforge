@@ -70,7 +70,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 execution/ci_plan.py
       - name: Cancel run after failure
-        if: ${{ failure() }}
+        if: ${{ failure() && !contains(github.event.pull_request.labels.*.name, 'ci-full') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -112,7 +112,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: python execution/conventional_commits.py check-range "HEAD^!"
       - name: Cancel run after failure
-        if: ${{ failure() }}
+        if: ${{ failure() && !contains(github.event.pull_request.labels.*.name, 'ci-full') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -183,7 +183,7 @@ jobs:
       - name: Verify release metadata stays aligned
         run: python execution/version_sync.py check
       - name: Cancel run after failure
-        if: ${{ failure() }}
+        if: ${{ failure() && !contains(github.event.pull_request.labels.*.name, 'ci-full') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -281,7 +281,7 @@ jobs:
             !${{ runner.temp }}/zccache/**/logs
           key: zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
       - name: Cancel run after failure
-        if: ${{ failure() }}
+        if: ${{ failure() && !contains(github.event.pull_request.labels.*.name, 'ci-full') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -413,7 +413,7 @@ jobs:
             !${{ runner.temp }}/zccache/**/logs
           key: zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
       - name: Cancel run after failure
-        if: ${{ failure() }}
+        if: ${{ failure() && !contains(github.event.pull_request.labels.*.name, 'ci-full') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -477,7 +477,7 @@ jobs:
             !${{ runner.temp }}/zccache/**/logs
           key: zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
       - name: Cancel run after failure
-        if: ${{ failure() }}
+        if: ${{ failure() && !contains(github.event.pull_request.labels.*.name, 'ci-full') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -558,7 +558,7 @@ jobs:
             !${{ runner.temp }}/zccache/**/logs
           key: zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
       - name: Cancel run after failure
-        if: ${{ failure() }}
+        if: ${{ failure() && !contains(github.event.pull_request.labels.*.name, 'ci-full') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -649,7 +649,7 @@ jobs:
             !${{ runner.temp }}/zccache/**/logs
           key: zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
       - name: Cancel run after failure
-        if: ${{ failure() }}
+        if: ${{ failure() && !contains(github.event.pull_request.labels.*.name, 'ci-full') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -726,7 +726,7 @@ jobs:
             !${{ runner.temp }}/zccache/**/logs
           key: zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
       - name: Cancel run after failure
-        if: ${{ failure() }}
+        if: ${{ failure() && !contains(github.event.pull_request.labels.*.name, 'ci-full') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -820,7 +820,7 @@ jobs:
             !${{ runner.temp }}/zccache/**/logs
           key: zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
       - name: Cancel run after failure
-        if: ${{ failure() }}
+        if: ${{ failure() && !contains(github.event.pull_request.labels.*.name, 'ci-full') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -867,7 +867,7 @@ jobs:
         # The bench's own smoke gate runs it in criterion's --test mode.
         run: cargo test --lib --bins --tests -- --test-threads=1
       - name: Cancel run after failure
-        if: ${{ failure() }}
+        if: ${{ failure() && !contains(github.event.pull_request.labels.*.name, 'ci-full') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -906,7 +906,7 @@ jobs:
       - name: Run ignored large-file indexing timing test
         run: cargo test --release --lib large_rust_file_indexing_is_linear_and_unchanged -- --ignored --test-threads=1
       - name: Cancel run after failure
-        if: ${{ failure() }}
+        if: ${{ failure() && !contains(github.event.pull_request.labels.*.name, 'ci-full') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -942,7 +942,7 @@ jobs:
       - name: Check dependency advisories
         run: cargo deny check advisories
       - name: Cancel run after failure
-        if: ${{ failure() }}
+        if: ${{ failure() && !contains(github.event.pull_request.labels.*.name, 'ci-full') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -969,7 +969,7 @@ jobs:
         working-directory: npm
         run: npm test
       - name: Cancel run after failure
-        if: ${{ failure() }}
+        if: ${{ failure() && !contains(github.event.pull_request.labels.*.name, 'ci-full') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -1080,7 +1080,7 @@ jobs:
         run: cargo nextest run --features embed,__test-internals --lib --no-tests=fail -E 'test(server_and_embed_)'
 
       - name: Cancel run after failure
-        if: ${{ failure() }}
+        if: ${{ failure() && !contains(github.event.pull_request.labels.*.name, 'ci-full') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh run cancel ${{ github.run_id }} --repo ${{ github.repository }}
@@ -1123,7 +1123,7 @@ jobs:
             exit 1
           fi
       - name: Cancel run after failure
-        if: ${{ failure() }}
+        if: ${{ failure() && !contains(github.event.pull_request.labels.*.name, 'ci-full') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
