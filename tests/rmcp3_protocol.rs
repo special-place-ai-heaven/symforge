@@ -1098,17 +1098,15 @@ async fn result_type_present_for_modern_stripped_for_legacy() {
 }
 
 // ---------------------------------------------------------------------------
-// SEP-2640 Skills over MCP & SEP-2663 Negotiated Tasks
+// SEP-2640 Skills over MCP
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn sep2640_skills_and_sep2663_negotiated_index_folder_tasks_over_http() {
+async fn sep2640_skills_over_http() {
     let _lock = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
     let _surface = stel_surface_env::set_symforge_surface("full");
     let server = start_server(test_runtime()).await;
     let mut client = McpHttpClient::new(server.mcp_url());
-
-    // 1. server/discover advertises both io.modelcontextprotocol/skills and tasks.
     let discover = client
         .call(
             "server/discover",
@@ -1121,12 +1119,6 @@ async fn sep2640_skills_and_sep2663_negotiated_index_folder_tasks_over_http() {
         true,
         "discover must advertise SEP-2640 skills with directoryRead: {discover}"
     );
-    assert!(
-        discover["capabilities"]["extensions"]["io.modelcontextprotocol/tasks"].is_object(),
-        "discover must advertise SEP-2663 tasks: {discover}"
-    );
-
-    // 2. skills/list, skills/get, resources/directory/read, and skill:// resources/read.
     let skills = client
         .call(
             "skills/list",
@@ -1174,7 +1166,26 @@ async fn sep2640_skills_and_sep2663_negotiated_index_folder_tasks_over_http() {
             .is_some_and(|t| t.contains("# SymForge Code Mode Playbook"))
     );
 
-    // 3. Without tasks capability, index_folder stays synchronous (resultType: "complete").
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn ledger_mcp_3_index_folder_stays_synchronous_when_client_offers_tasks() {
+    let _lock = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let server = start_server(test_runtime()).await;
+    let mut client = McpHttpClient::new(server.mcp_url());
+    let discover = client
+        .call(
+            "server/discover",
+            json!({"_meta": modern_meta()}),
+            &modern_headers("server/discover"),
+        )
+        .await;
+    assert!(
+        discover["capabilities"]["extensions"]["io.modelcontextprotocol/tasks"].is_null(),
+        "full surface must not advertise tasks: {discover}"
+    );
     let tmp_ws = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         tmp_ws.path().join("lib.rs"),
@@ -1197,9 +1208,6 @@ async fn sep2640_skills_and_sep2663_negotiated_index_folder_tasks_over_http() {
         .await;
     assert_eq!(sync_index["resultType"], "complete", "{sync_index}");
 
-    // 4. With tasks capability, fast tools (`status`) still return synchronously,
-    //    whereas `index_folder` returns CreateTaskResult (`resultType: "task"`)
-    //    and resolves via `tasks/get`.
     let tasks_meta = json!({
         "io.modelcontextprotocol/protocolVersion": MODERN_VERSION,
         "io.modelcontextprotocol/clientCapabilities": {
@@ -1238,57 +1246,33 @@ async fn sep2640_skills_and_sep2663_negotiated_index_folder_tasks_over_http() {
             &index_headers,
         )
         .await;
-    assert_eq!(created["resultType"], "task", "{created}");
-    let task_id = created["taskId"]
-        .as_str()
-        .expect("CreateTaskResult must carry taskId")
-        .to_string();
-
-    let mut final_task = Value::Null;
-    let mut get_task_headers = modern_headers("tasks/get");
-    get_task_headers.push(("Mcp-Name", task_id.as_str()));
-    for _ in 0..50 {
-        let polled = client
-            .call(
-                "tasks/get",
-                json!({
-                    "_meta": tasks_meta.clone(),
-                    "taskId": task_id,
-                }),
-                &get_task_headers,
-            )
-            .await;
-        if polled["status"] == "completed" {
-            final_task = polled;
-            break;
-        }
-        assert_ne!(polled["status"], "failed", "task failed: {polled}");
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    assert_eq!(final_task["status"], "completed", "{final_task}");
+    assert_eq!(created["resultType"], "complete", "{created}");
     assert!(
-        final_task["result"]["content"][0]["text"]
+        created["content"][0]["text"]
             .as_str()
-            .is_some_and(|t| t.contains("Indexed ")),
-        "completed task must embed index_folder CallToolResult: {final_task}"
+            .is_some_and(|text| text.contains("Indexed ")),
+        "result must report completed indexing: {created}"
     );
-    assert_eq!(
-        evidence_of(&final_task["result"])["index_state"],
-        "Ready",
-        "completed task result must retain bound project_evidence: {final_task}"
-    );
-    assert_eq!(evidence_of(&final_task["result"])["index_files"], 1);
+    assert_eq!(evidence_of(&created)["index_state"], "Ready");
+    assert_eq!(evidence_of(&created)["index_files"], 1);
 
+    let mut task_headers = modern_headers("tasks/get");
+    task_headers.push(("Mcp-Name", "unknown-task"));
+    let (_, reply) = client
+        .call_raw(
+            "tasks/get",
+            json!({"_meta": tasks_meta, "taskId": "unknown-task"}),
+            &task_headers,
+        )
+        .await;
+    assert_eq!(reply["error"]["code"], -32601, "{reply}");
     server.shutdown().await;
 }
 
 #[tokio::test]
-async fn sep2640_and_sep2663_capability_and_surface_honesty_across_profiles() {
+async fn skills_and_retired_tasks_capabilities_across_profiles() {
     let _lock = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
 
-    // Default `code` surface: Skills over MCP IS advertised (all 3 Code Mode
-    // skills callable), whereas Tasks is NOT advertised because `index_folder`
-    // is gated off on `code` surface.
     {
         let _surface = stel_surface_env::set_symforge_surface("code");
         let server = start_server(test_runtime()).await;
@@ -1306,7 +1290,7 @@ async fn sep2640_and_sep2663_capability_and_surface_honesty_across_profiles() {
         );
         assert!(
             discover["capabilities"]["extensions"]["io.modelcontextprotocol/tasks"].is_null(),
-            "code surface must not advertise tasks when index_folder is gated: {discover}"
+            "code surface must not advertise tasks: {discover}"
         );
 
         // Unknown pagination cursor on skills/list must fail with -32602.
@@ -1321,7 +1305,6 @@ async fn sep2640_and_sep2663_capability_and_surface_honesty_across_profiles() {
         server.shutdown().await;
     }
 
-    // `compact` surface: neither Code Mode skills nor `index_folder` tasks are callable.
     {
         let _surface = stel_surface_env::set_symforge_surface("compact");
         let server = start_server(test_runtime()).await;

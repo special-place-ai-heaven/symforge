@@ -416,36 +416,6 @@ impl ServerHandler for DeferredStdioServer {
         self.shell.read_resource_directory(request, context).await
     }
 
-    async fn get_task(
-        &self,
-        request: rmcp::model::GetTaskParams,
-        context: RequestContext<RoleServer>,
-    ) -> Result<rmcp::model::GetTaskResult, ErrorData> {
-        self.ready_server().await?.get_task(request, context).await
-    }
-
-    async fn update_task(
-        &self,
-        request: rmcp::model::UpdateTaskParams,
-        context: RequestContext<RoleServer>,
-    ) -> Result<(), ErrorData> {
-        self.ready_server()
-            .await?
-            .update_task(request, context)
-            .await
-    }
-
-    async fn cancel_task(
-        &self,
-        request: rmcp::model::CancelTaskParams,
-        context: RequestContext<RoleServer>,
-    ) -> Result<(), ErrorData> {
-        self.ready_server()
-            .await?
-            .cancel_task(request, context)
-            .await
-    }
-
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
@@ -1330,7 +1300,7 @@ mod tests {
 
     /// No revision is offered a capability this server cannot honour: no
     /// logging, no resource subscriptions, no list-changed notifications, and
-    /// only the exact SEP-2640 skills + SEP-2663 tasks extensions on `full`.
+    /// only the SEP-2640 skills extension on `full`.
     #[tokio::test]
     async fn every_revision_is_offered_exactly_tools_prompts_and_resources() {
         use crate::protocol::surface_probe::SurfaceEnvVarGuard;
@@ -1359,14 +1329,7 @@ mod tests {
                 .map(String::as_str)
                 .collect();
             ext_keys.sort_unstable();
-            assert_eq!(
-                ext_keys,
-                [
-                    "io.modelcontextprotocol/skills",
-                    "io.modelcontextprotocol/tasks"
-                ],
-                "{revision}"
-            );
+            assert_eq!(ext_keys, ["io.modelcontextprotocol/skills"], "{revision}");
             for (area, flag) in [
                 ("tools", "listChanged"),
                 ("prompts", "listChanged"),
