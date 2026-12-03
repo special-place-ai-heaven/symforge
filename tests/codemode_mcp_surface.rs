@@ -947,6 +947,127 @@ async fn failed_nested_index_folder_keeps_the_current_project_readable() {
 }
 
 #[tokio::test]
+async fn nested_checkpoint_failure_is_outer_error_and_success_is_verified() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _tools =
+        stel_surface_env::EnvVarGuard::set("SYMFORGE_TOOLS", "code_execute,checkpoint_now");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let (dir, server) = build_server_fixture();
+    let state_dir = dir.path().join(".symforge");
+    if state_dir.is_dir() {
+        std::fs::remove_dir_all(&state_dir).expect("remove temp state directory");
+    } else if state_dir.exists() {
+        std::fs::remove_file(&state_dir).expect("remove temp state path");
+    }
+    std::fs::write(&state_dir, b"blocks state directory").expect("block state directory");
+
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let server_task = tokio::spawn(async move {
+        let service = rmcp::serve_server(server, server_io).await.unwrap();
+        service.waiting().await.unwrap();
+    });
+    let code = "checkpoint = checkpoint_now(verify_after_write=True)\n{\"checkpoint\": checkpoint}";
+    let (reader, mut writer) = tokio::io::split(client_io);
+    let mut lines = BufReader::new(reader).lines();
+    for request in [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "nested-checkpoint-test", "version": "0.1.0"},
+        }}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "code_execute", "arguments": {"code": code},
+        }}),
+    ] {
+        writer
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        if request["id"].as_u64() == Some(2) {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let failure: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(failure["id"], 2);
+            assert_eq!(failure["result"]["isError"], true);
+            assert_eq!(
+                failure["result"]["_meta"]["symforge/result_status"]["outcome_class"],
+                "internal_failure"
+            );
+            let failure_body: Value = serde_json::from_str(
+                failure["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default(),
+            )
+            .unwrap();
+            let failure_message = failure_body["value"]["checkpoint"]["message"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(failure_message.contains("creating project state directory"));
+            assert!(!failure_message.contains("Checkpoint complete"));
+        } else if request["id"].as_u64() == Some(1) {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let response: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(response["id"], 1);
+        }
+    }
+
+    std::fs::remove_file(&state_dir).expect("remove blocking state file");
+    std::fs::create_dir(&state_dir).expect("create state directory");
+    writer
+        .write_all(
+            format!(
+                "{}\n",
+                json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                    "name": "code_execute", "arguments": {"code": code},
+                }})
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let success: Value = serde_json::from_str(&line).unwrap();
+    writer.shutdown().await.unwrap();
+    drop(writer);
+    drop(lines);
+    server_task.await.unwrap();
+
+    assert_eq!(success["id"], 3);
+    assert_eq!(success["result"]["isError"], false);
+    assert_eq!(
+        success["result"]["_meta"]["symforge/result_status"]["outcome_class"],
+        "found"
+    );
+    let success_body: Value = serde_json::from_str(
+        success["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default(),
+    )
+    .unwrap();
+    assert!(
+        success_body["value"]["checkpoint"]
+            .as_str()
+            .is_some_and(|value| value.starts_with("Checkpoint complete"))
+    );
+    let snapshot = state_dir.join("index.bin");
+    assert!(snapshot.is_file());
+    assert!(LiveIndex::load(dir.path()).is_ok());
+}
+
+#[tokio::test]
 async fn code_search_and_code_execute_and_symforge_edit_and_status_chain_e2e() {
     let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
     let (_dir, server) = build_server_fixture();

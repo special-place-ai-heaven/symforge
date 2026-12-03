@@ -3244,10 +3244,9 @@ impl DaemonSessionClient {
         } else {
             None
         };
-        // Every runnable facade step has a typed read outcome contract. Keep
-        // the proxy membership tied to the planner's generated tool registry.
-        let typed_outcome_tool =
-            crate::stel::planner::FacadeStepTool::from_name(tool_name).is_some();
+        let typed_outcome_tool = crate::stel::planner::FacadeStepTool::from_name(tool_name)
+            .is_some()
+            || tool_name == "checkpoint_now";
         let missing_read_outcome = || {
             typed_outcome_tool.then_some(crate::protocol::result_status::ReadOutcome::Unavailable {
                 retryable: false,

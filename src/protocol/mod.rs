@@ -3987,9 +3987,19 @@ mod tests {
                 );
             }
 
+            let (checkpoint_body, checkpoint_outcome) = result_status::with_read_outcome_scope(
+                server.proxy_tool_call("checkpoint_now", &serde_json::json!({})),
+            )
+            .await;
+            assert_eq!(checkpoint_body.as_deref(), Some(body));
+            assert_eq!(
+                checkpoint_outcome.map(result_status::ReadOutcome::class),
+                Some(result_status::OutcomeClass::InternalFailure)
+            );
+
             assert_eq!(
                 calls.load(Ordering::Relaxed),
-                3 + crate::stel::planner::FacadeStepTool::ALL.len(),
+                4 + crate::stel::planner::FacadeStepTool::ALL.len(),
             );
             let _ = shutdown.send(());
             server_task.await.expect("fake daemon tool server task");

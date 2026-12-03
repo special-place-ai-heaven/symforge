@@ -5437,7 +5437,10 @@ impl SymForgeServer {
         }
         let repo_root = match self.capture_repo_root() {
             Some(root) => root,
-            None => return "Checkpoint failed: no repository root configured.".to_string(),
+            None => {
+                record_read_outcome(ReadOutcome::Unavailable { retryable: false });
+                return "Checkpoint failed: no repository root configured.".to_string();
+            }
         };
         let state_placement = match self.capture_state_placement() {
             Some(placement) => placement,
@@ -5445,6 +5448,7 @@ impl SymForgeServer {
                 *self.persistence_health.write() = crate::domain::CapabilityStatus::Unavailable {
                     reason: crate::domain::CapabilityUnavailableReason::PersistentStateUnavailable,
                 };
+                record_read_outcome(ReadOutcome::Found);
                 return "Checkpoint unavailable: persistence_unavailable; applied=false; no resolved project state placement."
                     .to_string();
             }
@@ -5510,6 +5514,7 @@ impl SymForgeServer {
         .await
         {
             Ok(Ok((report, artifact_report))) => {
+                record_read_outcome(ReadOutcome::Found);
                 *self.persistence_health.write() = crate::domain::CapabilityStatus::Available;
                 let mut message = format!(
                     "Checkpoint complete: wrote {} bytes for {} file(s) to {}",
@@ -5538,12 +5543,14 @@ impl SymForgeServer {
                 message
             }
             Ok(Err(error)) => {
+                record_read_outcome(ReadOutcome::Unavailable { retryable: false });
                 *self.persistence_health.write() = crate::domain::CapabilityStatus::Unavailable {
                     reason: crate::domain::CapabilityUnavailableReason::PersistentStateUnavailable,
                 };
                 format!("Checkpoint failed: {error}")
             }
             Err(join_error) => {
+                record_read_outcome(ReadOutcome::Unavailable { retryable: false });
                 *self.persistence_health.write() = crate::domain::CapabilityStatus::Unavailable {
                     reason: crate::domain::CapabilityUnavailableReason::PersistentStateUnavailable,
                 };
