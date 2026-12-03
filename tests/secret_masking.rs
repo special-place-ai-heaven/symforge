@@ -87,7 +87,7 @@ fn assert_no_window(output: &str, value: &str) {
         let window = std::str::from_utf8(window).unwrap();
         assert!(
             !output.contains(window),
-            "output holds a 4-byte window of a secret value: {window:?}"
+            "output holds a 4-byte window of a generated secret value"
         );
     }
 }
@@ -939,8 +939,8 @@ fn pem(seed: u64) -> (String, String) {
 fn listing_fixture() -> (TempDir, Vec<String>) {
     let root = TempDir::new().unwrap();
     let token = provider_token(60);
-    let (config_pem, config_body) = pem(61);
-    let (fixture_pem, fixture_body) = pem(62);
+    let (config_pem, config_body) = pem(72);
+    let (fixture_pem, fixture_body) = pem(74);
     let env_value = synthetic(63, 26);
     let dismissed_value = synthetic(64, 28);
     let sk = ["secret", "_key"].concat();
@@ -1075,6 +1075,16 @@ async fn secret_findings_lists_sorted_by_tier_without_values() {
 #[tokio::test]
 async fn headline_appears_only_for_provider_or_likely() {
     let (root, values) = listing_fixture();
+    assert!(
+        values.iter().all(|value| {
+            !value.as_bytes().windows(4).any(|window| {
+                window
+                    .iter()
+                    .all(|&byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            })
+        }),
+        "generated secret values must not overlap lowercase hexadecimal health metadata"
+    );
     let server = server_for(root.path());
     let text = server
         .dispatch_tool_for_tests("health_compact", json!({}))
