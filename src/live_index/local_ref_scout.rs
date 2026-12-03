@@ -514,7 +514,7 @@ fn mask_repeated_values(root: Option<&Path>, files: &mut HashMap<String, Arc<Ind
         return;
     };
     for (path, file) in files.iter_mut() {
-        if !known.is_match(file.real_bytes()) {
+        if !known.is_match(path, file.real_bytes()) {
             continue;
         }
         let masks = crate::knowledge::masking::compute_masks_known(

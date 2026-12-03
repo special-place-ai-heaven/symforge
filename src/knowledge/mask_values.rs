@@ -41,13 +41,164 @@ impl KnownValues {
         })
     }
 
-    pub(crate) fn is_match(&self, bytes: &[u8]) -> bool {
-        self.raw.matcher.is_match(bytes)
+    pub(crate) fn is_match(&self, path: &str, bytes: &[u8]) -> bool {
+        if self.raw.matcher.is_match(bytes)
             || self
                 .decoded
                 .as_ref()
                 .is_some_and(|group| group.matcher.is_match(bytes))
+        {
+            return true;
+        }
+        if !may_contain_escaped_json(path, bytes) {
+            return false;
+        }
+        for_each_escaped_json_string(bytes, |_, _, decoded| {
+            self.raw.matcher.is_match(decoded.as_bytes())
+                || self
+                    .decoded
+                    .as_ref()
+                    .is_some_and(|group| group.matcher.is_match(decoded.as_bytes()))
+        })
     }
+}
+
+fn is_json_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["json", "jsonc", "json5", "jsonl", "ndjson"]
+                .iter()
+                .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+        })
+}
+
+pub(crate) fn may_contain_escaped_json(path: &str, bytes: &[u8]) -> bool {
+    is_json_path(path) && bytes.contains(&b'\\')
+}
+
+fn for_each_escaped_json_string(
+    bytes: &[u8],
+    mut visit: impl FnMut(Range<usize>, &[u8], &str) -> bool,
+) -> bool {
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        if bytes[cursor..].starts_with(b"//") {
+            cursor += 2;
+            while cursor < bytes.len() && !matches!(bytes[cursor], b'\r' | b'\n') {
+                cursor += 1;
+            }
+            continue;
+        }
+        if bytes[cursor..].starts_with(b"/*") {
+            cursor += 2;
+            while cursor + 1 < bytes.len() && !bytes[cursor..].starts_with(b"*/") {
+                cursor += 1;
+            }
+            cursor = (cursor + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[cursor] != b'"' {
+            cursor += 1;
+            continue;
+        }
+        let start = cursor;
+        let mut index = start + 1;
+        let mut escaped = false;
+        let mut close = None;
+        let mut line_end = None;
+        while let Some(&byte) = bytes.get(index) {
+            if matches!(byte, b'\r' | b'\n') {
+                line_end = Some(index + 1);
+                break;
+            }
+            if byte == b'"' && !escaped {
+                close = Some(index);
+                break;
+            }
+            escaped = byte == b'\\' && !escaped;
+            index += 1;
+        }
+        let Some(end) = close else {
+            let Some(line_end) = line_end else {
+                break;
+            };
+            cursor =
+                if bytes.get(line_end) == Some(&b'\n') && bytes.get(line_end - 1) == Some(&b'\r') {
+                    line_end + 1
+                } else {
+                    line_end
+                };
+            continue;
+        };
+        let quoted = &bytes[start..=end];
+        if quoted[1..quoted.len() - 1].contains(&b'\\')
+            && let Ok(decoded) = serde_json::from_slice::<String>(quoted)
+            && visit(start..end + 1, quoted, &decoded)
+        {
+            return true;
+        }
+        cursor = end + 1;
+    }
+    false
+}
+
+struct JsonEscape {
+    decoded: Range<usize>,
+    encoded: Range<usize>,
+    extra_after: usize,
+}
+
+fn json_escape_map(raw: &[u8], decoded: &str) -> Option<Vec<JsonEscape>> {
+    let mut raw_at = 1;
+    let mut extra = 0;
+    let mut escapes = Vec::new();
+    for (decoded_start, character) in decoded.char_indices() {
+        let decoded_end = decoded_start + character.len_utf8();
+        if raw.get(raw_at) == Some(&b'\\') {
+            let encoded_width = if raw.get(raw_at + 1) == Some(&b'u') {
+                6 * character.len_utf16()
+            } else {
+                2
+            };
+            let encoded = raw_at..raw_at + encoded_width;
+            extra += encoded_width - character.len_utf8();
+            escapes.push(JsonEscape {
+                decoded: decoded_start..decoded_end,
+                encoded,
+                extra_after: extra,
+            });
+            raw_at += encoded_width;
+        } else {
+            raw_at += character.len_utf8();
+        }
+    }
+    (raw_at == raw.len().checked_sub(1)?).then_some(escapes)
+}
+
+fn json_encoded_offset(escapes: &[JsonEscape], decoded_offset: usize) -> Option<usize> {
+    let index = escapes.partition_point(|escape| escape.decoded.end < decoded_offset);
+    if let Some(escape) = escapes.get(index) {
+        if decoded_offset == escape.decoded.start {
+            return Some(escape.encoded.start);
+        }
+        if decoded_offset == escape.decoded.end {
+            return Some(escape.encoded.end);
+        }
+        if escape.decoded.start < decoded_offset && decoded_offset < escape.decoded.end {
+            return None;
+        }
+    }
+    let extra = index
+        .checked_sub(1)
+        .and_then(|previous| escapes.get(previous))
+        .map_or(0, |escape| escape.extra_after);
+    Some(1 + decoded_offset + extra)
+}
+
+fn json_encoded_range(escapes: &[JsonEscape], range: Range<usize>) -> Option<Range<usize>> {
+    Some(json_encoded_offset(escapes, range.start)?..json_encoded_offset(escapes, range.end)?)
 }
 
 fn shareable(bytes: &[u8], mask: &MaskSpan) -> Option<(Range<usize>, bool)> {
@@ -85,11 +236,7 @@ fn decoded_json_value(path: &str, bytes: &[u8], mask: &MaskSpan) -> Option<Strin
     if !encoded.contains(&b'\\') {
         return None;
     }
-    let extension = Path::new(path).extension()?.to_str()?;
-    if !["json", "jsonc", "json5", "jsonl", "ndjson"]
-        .iter()
-        .any(|json| extension.eq_ignore_ascii_case(json))
-    {
+    if !is_json_path(path) {
         return None;
     }
 
@@ -176,23 +323,49 @@ fn occurrences(
     records: &[DismissalRecord],
     out: &mut Vec<MaskSpan>,
 ) {
-    let mut accepted = BTreeMap::<usize, (usize, u32, usize)>::new();
-    for found in group.matcher.find_overlapping_iter(bytes) {
+    occurrences_mapped(
+        relative_path,
+        (bytes, bytes),
+        (masks, &[]),
+        group,
+        records,
+        out,
+        Some,
+    );
+}
+
+fn occurrences_mapped(
+    relative_path: &str,
+    (source_bytes, match_bytes): (&[u8], &[u8]),
+    masks: (&[MaskSpan], &[MaskSpan]),
+    group: &KnownMatcher,
+    records: &[DismissalRecord],
+    out: &mut Vec<MaskSpan>,
+    mut map_range: impl FnMut(Range<usize>) -> Option<Range<usize>>,
+) {
+    let mut accepted = BTreeMap::<usize, (usize, u32, usize, Range<usize>)>::new();
+    for found in group.matcher.find_overlapping_iter(match_bytes) {
         let (start, end) = (found.start(), found.end());
+        let matched_range = start..end;
+        let known = &group.values[found.pattern().as_usize()];
+        if known.whole_word && inside_word(match_bytes, &matched_range) {
+            continue;
+        }
+        let Some(source_range) = map_range(matched_range) else {
+            continue;
+        };
         if masks
+            .0
             .iter()
+            .chain(masks.1.iter())
             .chain(out.iter())
-            .any(|mask| mask.start <= start && end <= mask.end)
+            .any(|mask| mask.start <= source_range.start && source_range.end <= mask.end)
         {
             continue;
         }
-        let known = &group.values[found.pattern().as_usize()];
-        if known.whole_word && inside_word(bytes, &(start..end)) {
-            continue;
-        }
-        let line = line_of(bytes, start);
+        let line = line_of(source_bytes, source_range.start);
         let dismissed = secret_dismissals::rule_is_dismissable(&known.rule_id)
-            && secret_dismissals::line_bytes_at(bytes, line).is_some_and(|text| {
+            && secret_dismissals::line_bytes_at(source_bytes, line).is_some_and(|text| {
                 secret_dismissals::is_dismissed(
                     records,
                     relative_path,
@@ -205,16 +378,16 @@ fn occurrences(
         }
         if accepted
             .get(&start)
-            .is_none_or(|(accepted_end, _, _)| end > *accepted_end)
+            .is_none_or(|(accepted_end, _, _, _)| end > *accepted_end)
         {
-            accepted.insert(start, (end, line, found.pattern().as_usize()));
+            accepted.insert(start, (end, line, found.pattern().as_usize(), source_range));
         }
     }
-    for (start, (end, line, pattern_id)) in accepted {
+    for (_, (_, line, pattern_id, source_range)) in accepted {
         let known = &group.values[pattern_id];
         out.push(MaskSpan {
-            start,
-            end,
+            start: source_range.start,
+            end: source_range.end,
             rule_id: known.rule_id.clone(),
             line,
             key_name: known.key_name.clone(),
@@ -245,13 +418,51 @@ pub(crate) fn shared_value_masks(
     }
     let own = KnownValues::build(own_patterns);
     let sets = [own.as_ref(), known];
-    let raw = sets.into_iter().flatten().map(|group| &group.raw);
+    let raw = sets.iter().copied().flatten().map(|group| &group.raw);
     let decoded = sets
-        .into_iter()
+        .iter()
+        .copied()
         .flatten()
         .filter_map(|group| group.decoded.as_ref());
-    for group in raw.chain(decoded) {
+    let matchers: Vec<&KnownMatcher> = raw.chain(decoded).collect();
+    for group in &matchers {
         occurrences(relative_path, bytes, masks, group, records, &mut out);
+    }
+    if !matchers.is_empty() && may_contain_escaped_json(relative_path, bytes) {
+        let mut decoded_out = Vec::new();
+        for_each_escaped_json_string(bytes, |literal, quoted, decoded| {
+            let decoded_bytes = decoded.as_bytes();
+            if !matchers
+                .iter()
+                .any(|group| group.matcher.is_match(decoded_bytes))
+            {
+                return false;
+            }
+            let Some(escapes) = json_escape_map(quoted, decoded) else {
+                return false;
+            };
+            let mut literal_out = Vec::new();
+            for group in &matchers {
+                if group.matcher.is_match(decoded_bytes) {
+                    occurrences_mapped(
+                        relative_path,
+                        (bytes, decoded_bytes),
+                        (masks, &out),
+                        group,
+                        records,
+                        &mut literal_out,
+                        |range| {
+                            json_encoded_range(&escapes, range).map(|mapped| {
+                                (literal.start + mapped.start)..(literal.start + mapped.end)
+                            })
+                        },
+                    );
+                }
+            }
+            decoded_out.extend(literal_out);
+            false
+        });
+        out.extend(decoded_out);
     }
     out
 }
@@ -555,5 +766,30 @@ mod tests {
         assert_eq!(result.len(), 2, "distinct-start spans should remain");
         assert_eq!(result[0].start..result[0].end, 0..11);
         assert_eq!(result[1].start..result[1].end, 7..17);
+    }
+
+    #[test]
+    fn escaped_json_strings_after_block_comments_keep_their_source_span() {
+        let known = KnownValues::build([
+            vec![KnownValue {
+                value: b"copper/pipe".to_vec().into_boxed_slice(),
+                rule_id: "secret.context-assignment".to_owned(),
+                key_name: None,
+                shape: "synthetic value".to_owned(),
+                whole_word: false,
+            }],
+            Vec::new(),
+        ])
+        .unwrap();
+        let text = br#"{"note": /* "ignored" */ "copy":"copper\u002fpipe"}"#;
+        let target = br"copper\u002fpipe";
+        let start = text
+            .windows(target.len())
+            .position(|window| window == target)
+            .unwrap();
+        assert!(known.is_match("target.jsonc", text));
+        let masks = shared_value_masks("target.jsonc", text, &[], Some(&known), &[]);
+        assert_eq!(masks.len(), 1);
+        assert_eq!(masks[0].start..masks[0].end, start..start + target.len());
     }
 }

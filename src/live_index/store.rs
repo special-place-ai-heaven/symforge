@@ -8234,10 +8234,25 @@ impl LiveIndex {
                     .map(|(path, file)| (path.as_str(), file.real_bytes(), file.masks())),
             ),
         };
-        let candidates: std::collections::BTreeSet<String> = fresh
+        if fresh.is_empty() {
+            return;
+        }
+        let known_values = crate::knowledge::mask_values::known_values(&root);
+        let mut candidates: std::collections::BTreeSet<String> = fresh
             .iter()
             .flat_map(|value| self.trigram_index.search(value, &self.files))
             .collect();
+        candidates.extend(
+            self.files
+                .iter()
+                .filter(|(path, file)| {
+                    crate::knowledge::mask_values::may_contain_escaped_json(path, file.real_bytes())
+                        && known_values
+                            .as_ref()
+                            .is_some_and(|known| known.is_match(path, file.real_bytes()))
+                })
+                .map(|(path, _)| path.clone()),
+        );
         for path in candidates {
             let Some(file) = self.files.get(&path) else {
                 continue;
@@ -13250,6 +13265,89 @@ mod tests {
             assert!(line.line.starts_with("ALIAS_MARKER "));
             assert!(!line.line.contains(&value));
             assert!(!line.line.contains(encoded_body));
+        }
+    }
+
+    #[test]
+    fn alternate_json_escapes_share_masks_on_cold_load() {
+        let tmp = TempDir::new().unwrap();
+        let value = format!("{}/{}", shared_value("a"), shared_value("b"));
+        let origin = value.replace('/', r"\/");
+        let alias = value.replace('/', r"\u002F");
+        let key = ["API", "_KEY"].concat();
+        write_file(
+            tmp.path(),
+            "config/source.json",
+            &format!("{{\"{key}\":\"{origin}\"}}\n"),
+        );
+        let copy = format!("{{\"display\":\"{alias}\"}}\n");
+        write_file(tmp.path(), "config/copy.json", &copy);
+
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let live = shared.read();
+        let source = live.get_file("config/source.json").unwrap();
+        assert!(
+            source
+                .masks()
+                .iter()
+                .any(|mask| mask.key_name.as_deref() == Some(&key))
+        );
+        let target = live.get_file("config/copy.json").unwrap();
+        assert_eq!(target.content.len(), copy.len());
+        assert!(holds_value(target.real_bytes(), &alias));
+        assert!(
+            !holds_value(&target.content, &alias),
+            "alternate JSON spelling was served"
+        );
+        let start = copy.find(&alias).unwrap();
+        assert_eq!(
+            target.masks()[0].start..target.masks()[0].end,
+            start..start + alias.len()
+        );
+    }
+
+    #[test]
+    fn alternate_json_escapes_share_masks_after_index_updates() {
+        let tmp = TempDir::new().unwrap();
+        let value = format!("{}/{}", shared_value("c"), shared_value("d"));
+        let alias = value.replace('/', r"\u002f");
+        let copy = format!("{{\"display\":\"{alias}\"}}\n");
+        write_file(tmp.path(), "config/before.json", &copy);
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        assert!(holds_value(
+            &shared
+                .read()
+                .get_file("config/before.json")
+                .unwrap()
+                .content,
+            &alias
+        ));
+
+        let update = |path: &str, content: &str| {
+            write_file(tmp.path(), path, content);
+            let file = IndexedFile::from_admitted_bytes(
+                Some(tmp.path()),
+                path,
+                content.as_bytes().to_vec(),
+                |bytes| crate::parsing::process_file(path, bytes, LanguageId::Json),
+            );
+            shared.update_file(path.to_owned(), file);
+        };
+        let key = ["API", "_KEY"].concat();
+        update(
+            "config/source.json",
+            &format!("{{\"{key}\":\"{value}\"}}\n"),
+        );
+        update("config/after.json", &copy);
+
+        let live = shared.read();
+        for path in ["config/before.json", "config/after.json"] {
+            let target = live.get_file(path).unwrap();
+            assert!(holds_value(target.real_bytes(), &alias));
+            assert!(
+                !holds_value(&target.content, &alias),
+                "{path} served an alternate JSON spelling"
+            );
         }
     }
 
