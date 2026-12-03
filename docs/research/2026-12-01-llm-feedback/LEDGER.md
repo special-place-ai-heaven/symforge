@@ -67,6 +67,7 @@ Release status as of 2026-12-03.
 | HK-12 | Every answer on a fresh 5-file repo starts with an index-may-be-stale banner although nothing was unreadable | In release PR #985 | fix/llm-feedback-hooks | `a894cbb0`, `3d49b77a`. Directory events no longer create unreadable-file entries, and the hook names observed staleness reasons. |
 | HK-13 | Impact callers list an import line as a call | In release PR #985 | fix/llm-feedback-hooks | `a2627472`, `2e86e304`. Changed-symbol callers exclude imports. Removed-symbol imports are labeled and appear after call sites. |
 | HK-14 | On a cold start the session-start hook runs before the server is ready, so the first session gets no repo map | In release PR #985 | fix/llm-feedback-hooks | `7e74f1d7`, `06cb240a`. Session start waits briefly for a starting server and records `waited_ms`. |
+| HK-15 | The impact worker await can exceed `budget_ms` when the blocking pool is full | Open | Next release | Apply the request deadline to publication and test a queued worker. |
 
 ## Secrets (SC)
 
@@ -81,6 +82,8 @@ Release status as of 2026-12-03.
 | SC-7 | Team export and anything committable carry only masked content | In release PR #985 | release/llm-feedback | `2e7a75b4`, `4c839c3b`, `17b0a813`. Team artifacts carry masked content and its digest, and the export test covers withheld-file receipts. |
 | SC-8 | Parity with ripgrep: same secret locations, faster | In release PR #985 | feat/search-batch | `fac7b576`. `secret_detector_locations_match_ripgrep_on_synthetic_fixtures` covers detector location parity. Listing parity and speed still need measurement. |
 | SC-9 | Security-review MCP skill built on the secret listing | In release PR #985 | release/llm-feedback | `203c9e96`, `b055a379`. The skill uses metadata-only findings and requires access to the nested findings operation. |
+| SC-10 | JSON5 single-quoted strings skip masking of escape-equivalent values | Open | Next release | Decode single-quoted strings with source byte spans and cover cold and incremental indexing. |
+| SC-11 | Masking scales quadratically on large arrays repeating one escaped known value | Open | Next release | Build line offsets once and cache dismissal digests per line. |
 
 ## Friction audit: places SymForge blocks a model (FR)
 
@@ -112,6 +115,8 @@ Release status as of 2026-12-03.
 | FR-24 | Every completeness notice lists withheld file paths, about 2 KB per notice | In release PR #985 | release/llm-feedback | `fa876d82`. Completeness reports the exact observed count and shares ten path examples across the script. |
 | FR-25 | Files indexed as metadata only (Cargo.lock) answer search_text with a silent empty even when the caller names the file; rg finds the line | In release PR #985 | feat/search-batch | `5874877f`, `98561334`. `search_text_reads_only_an_explicit_admitted_lockfile` covers exact paths, caps and read limits. The masking regression covers searchable admitted files. |
 | FR-26 | When code rows exist, matching doc and test files are only mentioned in a note, not served; rg returns them all | In release PR #985 | feat/search-batch | `541d3b6e`, `af7ca6d0`. `text_search_includes_documentation_and_tests_with_ripgrep_parity` checks mixed results, documentation-only results and explicit test exclusion. CI fixtures follow the same defaults. |
+| FR-27 | `edit_plan` reports `Found` for a missing target | Open | Next release | Carry the typed `NotFound` status through daemon and Code Mode responses. |
+| FR-28 | Structural rewrite glob compatibility lacks a behavior test | Open | Next release | Test that a preview with a backslash glob includes files under the requested directory and excludes files outside it. |
 
 ## Index engine (IX)
 
@@ -134,6 +139,8 @@ Release status as of 2026-12-03.
 | IX-15 | Engine spike: every candidate on one benchmark, judged by code and measurement only | Next release | — | Fixed-snapshot control, heed/LMDB, SQLite WAL, redb 5.x, fjall, Turso, own segments; text search: own trigram planner, xgrep-search, reflex-search, csearch-rs. Profile open_read_only and one publication first |
 | IX-16 | Every capability reachable from code mode, then retire the separate 40-tool listing | In release PR #985 | release/llm-feedback | `f9bf3b87`, `3f59734c`. Fifteen Code Mode functions cover the 13 capability groups. Default and Full advertise four tools. Full keeps legacy direct dispatch for clients that already know the names. |
 | IX-17 | No baseline for tokens per task | Next release | — | Owner approved 2026-12-01: pilot first (12 sessions, at most 36 USD), then the full run. Free scripted run on every pull request and paid three-arm run at each phase end. The runner needs subscription-token support before the pilot. |
+| IX-18 | Checkpoint verification can accept a fallback team artifact after a reset | Open | Next release | This race predates PR #985. Verify the written path and digest under the snapshot lock and test a post-write reset. |
+| IX-19 | An empty `.symforge/.gitignore` makes checkpointing fail instead of using private storage | Open | Next release | Resolve a private state placement and use it for checkpoint, restore, and verification. |
 
 ## MCP surface (MCP)
 
@@ -147,6 +154,9 @@ Release status as of 2026-12-03.
 | MCP-4 | No in-call confirmation for large edits or huge index roots | In release PR #985 | release/llm-feedback | `999c3ac8`, `22581a81`. Large edits and index requests can ask for confirmation, including destructive edits whose previous scope cannot be measured. |
 | MCP-5 | Skill names repeat the server name (symforge:symforge-code-mode) | In release PR #985 | release/llm-feedback | `5c75bbf3`, `b5892c26`. The listing uses short skill names and retains legacy URI aliases. |
 | MCP-6 | Unknown skill file returns -32002 to older clients instead of -32602 | In release PR #985 | release/llm-feedback | `b41a57a8`. An unknown skill file returns invalid params on every supported protocol revision. |
+| MCP-9 | A checkpoint in bound `MemoryOnly` placement reports `internal_failure` instead of `applied=false` with a reason | Open | Next release | Cover bound and absent placements in direct MCP and Code Mode. |
+| MCP-10 | Guidance examples name calls the Code Mode surface cannot run | Open | Next release | Render examples for the active surface and execute a recommended follow-up in a test. |
+| MCP-11 | A same-root `index_folder` refresh still trips the routing fence | Open | Next release | Compare project IDs after successful opens and cover both refresh and root-switch behavior. |
 
 ## Operations (OPS)
 
