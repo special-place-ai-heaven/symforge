@@ -1157,7 +1157,7 @@ mod tests {
     }
 
     #[test]
-    fn in_scope_catalog_sensitive_files_count_as_policy_withheld() {
+    fn secret_by_name_files_are_not_counted_as_withheld() {
         let (_dir, generation) = load(&[
             ("docs/ok.md", "# Ok\ncheckpoint evidence is safe.\n"),
             (".env", "SECRET_KEY=checkpoint-evidence-must-not-leak\n"),
@@ -1167,14 +1167,8 @@ mod tests {
             result.hits.iter().any(|hit| hit.path == "docs/ok.md"),
             "admitted knowledge must still hit"
         );
-        assert!(
-            result.withheld_count > 0,
-            "in-scope policy-withheld catalog files must be counted"
-        );
-        assert_eq!(
-            result.withheld_reasons,
-            vec![KnowledgeWithheldReason::PolicyWithheld]
-        );
+        assert_eq!(result.withheld_count, 0);
+        assert!(!format!("{result:?}").contains("must-not-leak"));
     }
 
     #[test]

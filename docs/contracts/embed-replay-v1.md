@@ -62,7 +62,10 @@ and caps the response at 64 KiB. `from_embedder_digest` records an embedder-
 supplied length and lowercase SHA-256 without reading response bytes: the
 embedder owns the response secret scan, and there is no store-side response
 size cap on that path. SymForge still secret-scans and size-caps the post-image
-and evidence payloads. A completed mutation is safe to answer as replayed only
+and evidence payloads. `from_response_and_masked_post_image` takes the file's
+root and project-relative path and refuses only a post-image in which the
+masker, with that path's rules and the project's dismissals, would still hide a
+value. A completed mutation is safe to answer as replayed only
 after the host rereads the target and calls `matches_post_image` with the
 current bytes. A mismatch is a refusal requiring investigation, never an
 automatic retry. This database is an execution guard, not a response cache.

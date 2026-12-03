@@ -1807,7 +1807,7 @@ mod tests {
             "a stopped watcher does not wait"
         );
     }
-    use crate::domain::{MetadataOnlyReason, ScoutDecision};
+    use crate::domain::ScoutDecision;
     use std::time::Duration;
     use tempfile::TempDir;
 
@@ -2640,9 +2640,9 @@ mod tests {
     }
 
     #[test]
-    fn watcher_content_policy_withholds_sensitive_bytes_before_publication() {
+    fn watcher_publishes_sensitive_bytes_masked() {
         let tmp = TempDir::new().unwrap();
-        let relative_path = ".env.example";
+        let relative_path = "deploy/runtime.cfg";
         let seed = format!("{}=placeholder\n", ["to", "ken"].concat());
         let absolute_path = create_test_source(tmp.path(), relative_path, seed.as_bytes());
         let shared = crate::live_index::LiveIndex::load(tmp.path()).unwrap();
@@ -2654,43 +2654,26 @@ mod tests {
         let payload = format!("{}={}\n", ["to", "ken"].concat(), runtime_canary());
         std::fs::write(&absolute_path, payload.as_bytes()).unwrap();
         let expected_gen = shared.current_project_generation();
-        assert_eq!(
-            maybe_reindex(
-                relative_path,
-                &absolute_path,
-                &shared,
-                LanguageId::Env,
-                expected_gen,
-            ),
-            ReindexResult::Skipped
+        maybe_reindex(
+            relative_path,
+            &absolute_path,
+            &shared,
+            LanguageId::Env,
+            expected_gen,
         );
 
         let index = shared.read();
-        assert!(
-            index.get_file(relative_path).is_none(),
-            "detector-positive bytes must not remain resident"
-        );
+        let file = index
+            .get_file(relative_path)
+            .expect("detector-positive bytes are published masked");
+        assert_eq!(file.real_bytes(), payload.as_bytes());
+        assert!(!file.masks().is_empty());
         assert!(index.files.values().all(|file| {
             !file
                 .content
                 .windows(runtime_canary().len())
                 .any(|window| window == runtime_canary().as_bytes())
         }));
-        let disposition = index
-            .manifest_entries
-            .iter()
-            .find(|entry| entry.path.normalized_utf8.as_deref() == Some(relative_path))
-            .map(|entry| &entry.disposition)
-            .expect("catalog entry must remain visible");
-        assert!(matches!(
-            disposition,
-            FileDisposition::MetadataOnly {
-                reason: MetadataOnlyReason::SensitiveContent {
-                    rule_ids,
-                    finding_count
-                }
-            } if !rule_ids.is_empty() && *finding_count > 0
-        ));
     }
 
     #[test]

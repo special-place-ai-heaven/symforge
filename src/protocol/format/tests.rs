@@ -65,6 +65,7 @@ fn make_file(path: &str, content: &[u8], symbols: Vec<SymbolRecord>) -> (String,
             references: vec![],
             alias_map: std::collections::HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         },
     )
 }
@@ -732,6 +733,7 @@ fn make_knowledge_file(path: &str, content: &[u8]) -> (String, IndexedFile) {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         },
     )
 }
@@ -3382,6 +3384,7 @@ fn make_file_with_refs(
             references,
             alias_map: std::collections::HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         },
     )
 }
@@ -4848,6 +4851,7 @@ fn make_file_with_lang(
             references: vec![],
             alias_map: std::collections::HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         },
     )
 }

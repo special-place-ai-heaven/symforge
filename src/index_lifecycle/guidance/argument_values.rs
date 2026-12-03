@@ -278,7 +278,7 @@ static CODE_MODE_VALUES: &[ValueRow] = &[
     row("search_text", "limit", Range(1, Some(1000))).only_if("group_by", "count"),
     row("search_text", "context", Capped(0, 20)).unless("group_by", "count"),
     row("find_references", "context", Capped(0, 20)).unless("mode", "implementations"),
-    row("withheld_files", "limit", Capped(1, 200)),
+    row("secret_findings", "limit", Capped(1, 1000)),
     row("search_files", "limit", Capped(1, 100)),
     row(
         "detect_impact",

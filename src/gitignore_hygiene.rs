@@ -48,6 +48,86 @@ impl GitignoreHygieneReport {
     }
 }
 
+pub fn state_dir_ignore_gap(project_root: &Path) -> Option<String> {
+    let state_dir = project_root.join(".symforge");
+    if !state_dir.is_dir() {
+        return None;
+    }
+    let unverifiable = || {
+        Some(
+            "state_dir_gitignore: unverifiable (git could not say whether .symforge is ignored)"
+                .to_string(),
+        )
+    };
+    let repository = match git2::Repository::discover(project_root) {
+        Ok(repository) => repository,
+        Err(error) if error.code() == git2::ErrorCode::NotFound => return None,
+        Err(_) => return unverifiable(),
+    };
+    let workdir = repository.workdir()?;
+    let (Ok(workdir), Ok(state_dir)) = (
+        dunce::canonicalize(workdir),
+        dunce::canonicalize(&state_dir),
+    ) else {
+        return unverifiable();
+    };
+    let Ok(relative) = state_dir.strip_prefix(&workdir) else {
+        return unverifiable();
+    };
+    let relative = relative.to_string_lossy().replace('\\', "/");
+    let Ok(git_index) = repository.index() else {
+        return unverifiable();
+    };
+    let committed: Vec<String> = ["index.bin", "tee/", "quarantine/"]
+        .into_iter()
+        .map(|name| format!("{relative}/{name}"))
+        .filter(|path| {
+            git_index.iter().any(|entry| {
+                entry.path == path.as_bytes()
+                    || (path.ends_with('/') && entry.path.starts_with(path.as_bytes()))
+            })
+        })
+        .collect();
+    if !committed.is_empty() {
+        return Some(
+            committed
+                .iter()
+                .map(|path| {
+                    format!(
+                        "state_dir_gitignore: {path} is tracked by git and holds real file \
+                         bytes; run git rm --cached -r {path}"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    let mut tracked = Vec::new();
+    for (name, probe) in [
+        ("index.bin", "index.bin"),
+        ("tee/", "tee/copy"),
+        ("quarantine/", "quarantine/index-snapshots/copy"),
+    ] {
+        match repository.status_should_ignore(Path::new(&format!("{relative}/{probe}"))) {
+            Ok(true) => {}
+            Ok(false) => tracked.push(name),
+            Err(_) => return unverifiable(),
+        }
+    }
+    (!tracked.is_empty()).then(|| {
+        format!(
+            "state_dir_gitignore: git does not ignore {}, which hold real file bytes; add {} \
+             to .symforge/.gitignore",
+            tracked
+                .iter()
+                .map(|name| format!(".symforge/{name}"))
+                .collect::<Vec<_>>()
+                .join(" and "),
+            tracked.join(" and ")
+        )
+    })
+}
+
 pub fn find_repository_root(start: &Path) -> Option<PathBuf> {
     start
         .ancestors()

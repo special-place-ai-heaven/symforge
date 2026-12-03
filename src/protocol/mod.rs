@@ -1987,6 +1987,10 @@ impl SymForgeServer {
             "health" => call!(health, tools::HealthInput),
             "health_compact" => self.health_compact().await,
             "conventions" => self.conventions().await,
+            "secret_findings" => call!(
+                secret_findings,
+                crate::codemode::backend::SecretFindingsInput
+            ),
             other => format!("dispatch_tool_for_tests: unknown tool '{other}'"),
         }
     }
@@ -2004,8 +2008,12 @@ impl SymForgeServer {
     ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
         // Feature 034: mirror production call_tool withheld scope so unit
         // harnesses observe `symforge/withheld` meta on admission refusals.
-        withheld::with_withheld_scope(self.dispatch_tool_result_for_tests_inner(tool_name, params))
-            .await
+        let mut result = withheld::with_withheld_scope(
+            self.dispatch_tool_result_for_tests_inner(tool_name, params),
+        )
+        .await?;
+        mask_strict_secret_text(&mut result);
+        Ok(result)
     }
 
     async fn dispatch_tool_result_for_tests_inner(
@@ -2070,6 +2078,10 @@ impl SymForgeServer {
                 call_statused!(symforge_edit_facade_tool, crate::stel::StelEditRequest)
             }
             "status" => call_statused!(status_stel_tool, crate::stel::StelStatusRequest),
+            "secret_findings" => call_statused!(
+                secret_findings_tool,
+                crate::codemode::backend::SecretFindingsInput
+            ),
             "secret_remediate" => {
                 call_statused!(
                     secret_remediate_tool,
@@ -2394,6 +2406,7 @@ impl ServerHandler for SymForgeServer {
             Some(projects) => projects.route_tool_call(self, request, context).await?,
             None => self.dispatch_gated_tool_call(request, context).await?,
         };
+        mask_strict_secret_values(&mut response);
         attach_structured_output(tool.as_ref(), version.as_ref(), &mut response);
         Ok(response)
     }
@@ -2492,6 +2505,22 @@ impl ServerHandler for SymForgeServer {
     async fn on_initialized(&self, context: rmcp::service::NotificationContext<RoleServer>) {
         tracing::info!("client initialized");
         self.bind_workspace_from_client_roots(&context.peer).await;
+    }
+}
+
+fn mask_strict_secret_values(response: &mut rmcp::model::CallToolResponse) {
+    if let rmcp::model::CallToolResponse::Complete(result) = response {
+        mask_strict_secret_text(result);
+    }
+}
+
+fn mask_strict_secret_text(result: &mut rmcp::model::CallToolResult) {
+    for block in &mut result.content {
+        if let rmcp::model::ContentBlock::Text(text) = block
+            && let Some(masked) = crate::knowledge::masking::mask_strict(&text.text)
+        {
+            text.text = masked;
+        }
     }
 }
 
@@ -2994,6 +3023,7 @@ mod tests {
             index_files: 11,
             index_symbols: 13,
             stale_because: None,
+            secrets_warning: None,
         };
         let mut headers = HeaderMap::new();
         if state.malformed_evidence_for_tool.as_deref() == Some(tool_name.as_str()) {
@@ -3644,6 +3674,7 @@ mod tests {
             index_files: 11,
             index_symbols: 13,
             stale_because: None,
+            secrets_warning: None,
         };
         let (base_url, server_task) =
             spawn_truncated_project_evidence_server(target_evidence).await;
@@ -3664,6 +3695,7 @@ mod tests {
             index_files: 5,
             index_symbols: 8,
             stale_because: None,
+            secrets_warning: None,
         };
 
         crate::protocol::result_status::with_project_evidence_scope(Some(home_evidence), async {
@@ -3717,6 +3749,7 @@ mod tests {
             index_files: 5,
             index_symbols: 8,
             stale_because: None,
+            secrets_warning: None,
         };
 
         crate::protocol::result_status::with_project_evidence_scope(Some(home_evidence), async {
@@ -3853,6 +3886,7 @@ mod tests {
             index_files: 5,
             index_symbols: 8,
             stale_because: None,
+            secrets_warning: None,
         };
         let cases = [
             serde_json::json!({
@@ -4192,6 +4226,7 @@ mod tests {
             index_files: 1,
             index_symbols: 1,
             stale_because: None,
+            secrets_warning: None,
         };
         let observed = || {
             repeat::ServeObservation::observed_for_test(repeat::ObservedServe::for_test(
@@ -4606,6 +4641,7 @@ mod tests {
             index_files: 5,
             index_symbols: 8,
             stale_because: None,
+            secrets_warning: None,
         };
         let request = crate::stel::StelRequest {
             query: "who references cfg_if".to_string(),
@@ -4896,6 +4932,7 @@ mod tests {
             index_files: 5,
             index_symbols: 8,
             stale_because: None,
+            secrets_warning: None,
         };
         let request = crate::stel::StelRequest {
             query: "who references cfg_if".to_string(),

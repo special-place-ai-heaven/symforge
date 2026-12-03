@@ -3,8 +3,8 @@ use super::reference_contract::FindReferencesInput;
 use crate::domain::{ReferenceKind, ReferenceRecord};
 use crate::live_index::qualified_usages::QualifiedUsage;
 use crate::live_index::{
-    FindDependentsView, FindReferencesView, ImplementationsView, LiveIndex,
-    ReferenceContextLineView, ReferenceFileView, ReferenceHitView,
+    DependentFileView, DependentLineView, FindDependentsView, FindReferencesView,
+    ImplementationsView, LiveIndex, ReferenceContextLineView, ReferenceFileView, ReferenceHitView,
 };
 use std::collections::HashSet;
 
@@ -49,6 +49,55 @@ pub fn find_references_result(index: &LiveIndex, name: &str, kind_filter: Option
     find_references_result_view(&view, name, &limits)
 }
 
+type EmittedHits<'a> = (&'a ReferenceFileView, Vec<&'a ReferenceHitView>, usize);
+
+fn emitted_hits<'a>(view: &'a FindReferencesView, limits: &OutputLimits) -> Vec<EmittedHits<'a>> {
+    let mut total_emitted = 0usize;
+    let mut shown = Vec::new();
+    for file in view.files.iter().take(limits.max_files) {
+        if total_emitted >= limits.total_hits {
+            break;
+        }
+        let budget = limits.max_per_file.min(limits.total_hits - total_emitted);
+        let hits: Vec<_> = file.hits.iter().take(budget).collect();
+        total_emitted += hits.len();
+        let truncated = file.hits.len() - hits.len();
+        shown.push((file, hits, truncated));
+    }
+    shown
+}
+
+pub fn find_references_shown_lines<'a>(
+    view: &'a FindReferencesView,
+    limits: &OutputLimits,
+) -> Vec<(&'a str, Vec<u32>)> {
+    let text_lines = |start: u32, text: &str| {
+        start..start.saturating_add(u32::try_from(text.lines().count()).unwrap_or(u32::MAX))
+    };
+    let mut shown: Vec<(&str, Vec<u32>)> = view
+        .target_candidates
+        .iter()
+        .filter_map(|candidate| {
+            let header = candidate.header.as_deref()?;
+            let start = candidate.line_range.0.saturating_add(1);
+            Some((candidate.path.as_str(), text_lines(start, header).collect()))
+        })
+        .collect();
+    for (file, hits, _) in emitted_hits(view, limits) {
+        let lines = file
+            .caller_declarations
+            .iter()
+            .flat_map(|declaration| text_lines(declaration.line_number, &declaration.text))
+            .chain(
+                hits.iter()
+                    .flat_map(|hit| hit.context_lines.iter().map(|line| line.line_number)),
+            )
+            .collect();
+        shown.push((file.file_path.as_str(), lines));
+    }
+    shown
+}
+
 pub fn find_references_result_view(
     view: &FindReferencesView,
     name: &str,
@@ -90,20 +139,10 @@ pub fn find_references_result_view(
         );
     }
 
-    let mut total_emitted = 0usize;
-    for file in view.files.iter().take(limits.max_files) {
-        if total_emitted >= limits.total_hits {
-            break;
-        }
+    for (file, hits, truncated_hits) in emitted_hits(view, limits) {
         lines.push(file.file_path.clone());
         append_caller_declarations(&mut lines, file, true);
-        let mut hit_count = 0usize;
-        let mut truncated_hits = 0usize;
-        for hit in &file.hits {
-            if hit_count >= limits.max_per_file || total_emitted >= limits.total_hits {
-                truncated_hits += 1;
-                continue;
-            }
+        for hit in hits {
             for line in &hit.context_lines {
                 if line.is_reference_line {
                     if let Some(annotation) = &line.enclosing_annotation {
@@ -118,8 +157,6 @@ pub fn find_references_result_view(
                     lines.push(format!("  {}: {}", line.line_number, line.text));
                 }
             }
-            hit_count += 1;
-            total_emitted += 1;
         }
         if truncated_hits > 0 {
             lines.push(format!("  ... and {truncated_hits} more references"));
@@ -282,28 +319,16 @@ pub fn find_references_compact_view(
         ));
     }
 
-    let mut total_emitted = 0usize;
-    for file in view.files.iter().take(limits.max_files) {
-        if total_emitted >= limits.total_hits {
-            break;
-        }
+    for (file, hits, truncated_hits) in emitted_hits(view, limits) {
         lines.push(file.file_path.clone());
         append_caller_declarations(&mut lines, file, false);
-        let mut hit_count = 0usize;
-        let mut truncated_hits = 0usize;
-        for hit in &file.hits {
-            if hit_count >= limits.max_per_file || total_emitted >= limits.total_hits {
-                truncated_hits += 1;
-                continue;
-            }
+        for hit in hits {
             for line in &hit.context_lines {
                 if line.is_reference_line {
                     let annotation = line.enclosing_annotation.as_deref().unwrap_or("");
                     lines.push(format!("  :{} {}", line.line_number, annotation));
                 }
             }
-            hit_count += 1;
-            total_emitted += 1;
         }
         if truncated_hits > 0 {
             lines.push(format!("  ... and {truncated_hits} more"));
@@ -372,6 +397,31 @@ pub fn find_dependents_result(index: &LiveIndex, path: &str) -> String {
     find_dependents_result_view(&view, path, &OutputLimits::default())
 }
 
+fn shown_dependents<'a>(
+    view: &'a FindDependentsView,
+    limits: &OutputLimits,
+) -> impl Iterator<Item = (&'a DependentFileView, &'a [DependentLineView])> {
+    let max_per_file = limits.max_per_file;
+    view.files
+        .iter()
+        .take(limits.max_files)
+        .map(move |file| (file, &file.lines[..file.lines.len().min(max_per_file)]))
+}
+
+pub fn find_dependents_shown_lines<'a>(
+    view: &'a FindDependentsView,
+    limits: &OutputLimits,
+) -> Vec<(&'a str, Vec<u32>)> {
+    shown_dependents(view, limits)
+        .map(|(file, lines)| {
+            (
+                file.file_path.as_str(),
+                lines.iter().map(|line| line.line_number).collect(),
+            )
+        })
+        .collect()
+}
+
 pub fn find_dependents_result_view(
     view: &FindDependentsView,
     path: &str,
@@ -392,11 +442,11 @@ pub fn find_dependents_result_view(
     ];
     lines.push(String::new()); // blank line
 
-    for file in view.files.iter().take(limits.max_files) {
+    for (file, shown) in shown_dependents(view, limits) {
         lines.push(file.file_path.clone());
         let total_refs = file.lines.len();
-        let shown_refs = total_refs.min(limits.max_per_file);
-        for line in file.lines.iter().take(limits.max_per_file) {
+        let shown_refs = shown.len();
+        for line in shown {
             lines.push(format!(
                 "  {}: {}   [{}]",
                 line.line_number, line.line_content, line.kind

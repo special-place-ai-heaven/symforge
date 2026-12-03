@@ -35,17 +35,51 @@ pub fn file_content_from_indexed_file_with_context(
     file: &IndexedFile,
     context: search::ContentContext,
 ) -> String {
-    if let Some(around_symbol) = context.around_symbol.as_deref() {
-        return render_numbered_around_symbol_excerpt(
+    let plain_range = context.around_symbol.is_none()
+        && context.around_line.is_none()
+        && context.around_match.is_none()
+        && context.chunk_index.is_none();
+    let lines =
+        (plain_range && (context.start_line.is_some() || context.end_line.is_some())).then(|| {
+            (
+                context.start_line.unwrap_or(1),
+                context.end_line.unwrap_or(u32::MAX),
+            )
+        });
+    let rendered = if let Some(around_symbol) = context.around_symbol.as_deref() {
+        render_numbered_around_symbol_excerpt(
             file,
             around_symbol,
             context.symbol_line,
             context.context_lines.unwrap_or(0),
             context.max_lines,
-        );
-    }
+        )
+    } else {
+        render_file_content_bytes(&file.relative_path, &file.content, context)
+    };
+    with_masked_values_header(file, lines, rendered)
+}
 
-    render_file_content_bytes(&file.relative_path, &file.content, context)
+fn with_masked_values_header(
+    file: &IndexedFile,
+    lines: Option<(u32, u32)>,
+    rendered: String,
+) -> String {
+    if file.masks().is_empty()
+        || super::outcome::classify_get_file_content_output(&rendered)
+            != super::outcome::OutcomeClass::Found
+    {
+        return rendered;
+    }
+    crate::knowledge::masking::with_masked_values_header(
+        crate::knowledge::masking::masked_values_header(
+            &file.relative_path,
+            &file.content,
+            file.masks(),
+            lines,
+        ),
+        rendered,
+    )
 }
 
 /// Compatibility renderer for `FileContentView`.
@@ -617,11 +651,14 @@ pub fn cap_file_content_output_for(
         return output;
     }
     // A leading `── mode: … ──` line is not file content: it is kept and not counted.
-    let annotation_len = if output.starts_with("── mode:") {
-        output.find('\n').map_or(0, |end| end + 1)
-    } else {
-        0
-    };
+    let mut annotation_len = 0;
+    for prefix in ["── mode:", "── masked secret values"] {
+        if output[annotation_len..].starts_with(prefix) {
+            annotation_len = output[annotation_len..]
+                .find('\n')
+                .map_or(output.len(), |end| annotation_len + end + 1);
+        }
+    }
     let (annotation, body) = output.split_at(annotation_len);
     let total = body.lines().count() as u32;
     let original_bytes = output.len();

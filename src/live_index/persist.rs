@@ -54,7 +54,8 @@ use crate::domain::ParseDiagnostic;
 // Format 12 requires a fresh parse: serialized JSX/callable xrefs and JS/TS
 // symbol item ranges changed even though the postcard field layout did not.
 // Format 13 reparses collection callback references absent from format 12.
-const CURRENT_VERSION: u32 = 13;
+// Format 14 stores each file's real bytes beside the secret masks served for it.
+const CURRENT_VERSION: u32 = 14;
 
 /// The on-disk snapshot format version this engine writes and restores
 /// (embed `engine_info` reporting; a mismatched snapshot fails soft to a
@@ -320,6 +321,7 @@ pub struct IndexedFileSnapshot {
     /// Seconds since UNIX epoch of the file's last modification time at index time.
     /// Used by `stat_check_files_from_view` for mtime comparison.
     pub mtime_secs: u64,
+    pub masks: Vec<crate::knowledge::masking::MaskSpan>,
 }
 
 // ── Result type for stat checking ─────────────────────────────────────────────
@@ -361,6 +363,24 @@ impl SnapshotResetReport {
 }
 
 // ── Public API ─────────────────────────────────────────────────────────────────
+
+fn masked_artifact_input(mut input: SnapshotBuildInput) -> SnapshotBuildInput {
+    let mut masked_any = false;
+    for file in input.files.values_mut() {
+        if file.secrets.is_some() {
+            let mut masked = file.as_ref().clone();
+            masked.secrets = None;
+            masked.content_hash = crate::hash::digest_hex(&masked.content);
+            *file = Arc::new(masked);
+            masked_any = true;
+        }
+    }
+    if masked_any {
+        input.trigrams =
+            super::trigram::TrigramIndex::build_from_files(&input.files).to_persisted();
+    }
+    input
+}
 
 fn capture_snapshot_build_input(index: &LiveIndex) -> SnapshotBuildInput {
     SnapshotBuildInput {
@@ -1109,11 +1129,19 @@ fn build_compressed_snapshot(
 ) -> anyhow::Result<(IndexSnapshot, Vec<u8>, Vec<u8>)> {
     let canonical_root = dunce::canonicalize(project_root)?;
     let project_id = crate::discovery::project_id_for_canonical_root(&canonical_root);
-    let snapshot = build_snapshot(
-        capture_snapshot_build_input(index),
-        project_root,
-        project_id,
-    )?;
+    let input = capture_snapshot_build_input(index);
+    let masked: Vec<String> = input
+        .files
+        .iter()
+        .filter(|(_, file)| file.secrets.is_some())
+        .map(|(path, _)| path.clone())
+        .collect();
+    let mut snapshot = build_snapshot(masked_artifact_input(input), project_root, project_id)?;
+    for path in &masked {
+        if let Some(file) = snapshot.files.get_mut(path) {
+            file.mtime_secs = 0;
+        }
+    }
     let raw = encode_snapshot(&snapshot)?;
     let compressed = zstd::encode_all(raw.as_slice(), ARTIFACT_BEST_ZSTD_LEVEL)?;
     Ok((snapshot, raw, compressed))
@@ -1838,6 +1866,7 @@ fn write_snapshot(
     let dir = final_path
         .parent()
         .expect("snapshot path must have a parent directory");
+    crate::paths::ensure_state_dir_gitignore(dir)?;
 
     // Durable write: named tmp, fsync, rename (Unix parent-dir fsync).
     let tmp_path = next_snapshot_temp_path(dir);
@@ -2943,11 +2972,22 @@ fn hydrate_snapshot_with_proof(
     // construction, so the next decision targets a measurement.
     let phase = Instant::now();
     for (path, snap_file) in snapshot_files {
+        let (content, secrets) = if snap_file.masks.is_empty() {
+            (snap_file.content, None)
+        } else {
+            (
+                crate::knowledge::masking::apply_masks(&snap_file.content, &snap_file.masks),
+                Some(Box::new(crate::live_index::store::FileSecrets {
+                    unmasked: snap_file.content.into_boxed_slice(),
+                    masks: snap_file.masks.into_boxed_slice(),
+                })),
+            )
+        };
         let indexed_file = IndexedFile {
             relative_path: snap_file.relative_path,
             language: snap_file.language,
             classification: snap_file.classification,
-            content: snap_file.content,
+            content,
             symbols: snap_file.symbols,
             parse_status: snap_file.parse_status,
             parse_diagnostic: snap_file.parse_diagnostic,
@@ -2956,6 +2996,7 @@ fn hydrate_snapshot_with_proof(
             references: snap_file.references,
             alias_map: snap_file.alias_map,
             mtime_secs: snap_file.mtime_secs,
+            secrets,
         };
         files.insert(path, Arc::new(indexed_file));
     }
@@ -3403,13 +3444,7 @@ fn discover_files_from_source_anchor_within(
 #[cfg(any(feature = "server", feature = "embed"))]
 fn read_dismissals_from_source_anchor(
     authority: &crate::index_lifecycle::activation::ProjectSourceAuthority,
-) -> Result<
-    (
-        crate::knowledge::secret_dismissals::HeldDismissals,
-        Vec<crate::knowledge::secret_dismissals::DismissalRecord>,
-    ),
-    String,
-> {
+) -> Result<crate::knowledge::secret_dismissals::HeldDismissals, String> {
     use crate::knowledge::secret_dismissals as dismissals;
     let bytes = authority
         .with_source_anchor_read(|lease| {
@@ -3421,7 +3456,7 @@ fn read_dismissals_from_source_anchor(
         })
         .map_err(|_| "the admitted dismissal store could not be read".to_string())?;
     let Some(bytes) = bytes else {
-        return Ok((dismissals::HeldDismissals::default(), Vec::new()));
+        return Ok(dismissals::HeldDismissals::default());
     };
     let records = dismissals::parse_dismissals_bytes(&bytes)
         .map_err(|_| "the admitted dismissal store could not be parsed".to_string())?;
@@ -3432,7 +3467,7 @@ fn read_dismissals_from_source_anchor(
             .map(|record| record.path.replace('\\', "/"))
             .collect(),
     };
-    Ok((held, records))
+    Ok(held)
 }
 
 #[cfg(any(feature = "server", feature = "embed"))]
@@ -3441,7 +3476,6 @@ pub(crate) fn prepare_snapshot_verify_from_source_anchor(
     root: &Path,
     authority: &crate::index_lifecycle::activation::ProjectSourceAuthority,
     base: Option<&std::sync::Arc<crate::live_index::store::IndexedFile>>,
-    records: &[crate::knowledge::secret_dismissals::DismissalRecord],
 ) -> Option<crate::live_index::store::SnapshotVerifiedFile> {
     use crate::domain::ScoutDecision;
     let path = Path::new(relative);
@@ -3490,16 +3524,8 @@ pub(crate) fn prepare_snapshot_verify_from_source_anchor(
         scouted,
         bytes,
         base,
-        |targets, bytes| {
-            crate::knowledge::classify_stable_content_with(
-                relative,
-                targets,
-                bytes,
-                |path, bytes| {
-                    crate::knowledge::secret_dismissals::scan_with_records(path, bytes, records)
-                },
-            )
-        },
+        Some(root),
+        |targets, bytes| crate::knowledge::classify_stable_content(relative, targets, bytes),
     )
 }
 
@@ -3822,7 +3848,7 @@ fn build_snapshot(
                 relative_path: file.relative_path.clone(),
                 language: file.language,
                 classification: file.classification,
-                content: file.content.clone(),
+                content: file.real_bytes().to_vec(),
                 symbols: file.symbols.clone(),
                 parse_status: file.parse_status.clone(),
                 parse_diagnostic: file.parse_diagnostic.clone(),
@@ -3831,6 +3857,7 @@ fn build_snapshot(
                 references: file.references.clone(),
                 alias_map: file.alias_map.clone(),
                 mtime_secs,
+                masks: file.masks().to_vec(),
             },
         );
     }
@@ -4348,15 +4375,10 @@ fn reverify_through_canonical_seam(
             }
             continue;
         }
-        let (_, records) = read_dismissals_from_source_anchor(authority)?;
+        read_dismissals_from_source_anchor(authority)?;
         let base = index.read().files.get(rel_path).cloned();
-        let prepared = prepare_snapshot_verify_from_source_anchor(
-            rel_path,
-            root,
-            authority,
-            base.as_ref(),
-            &records,
-        );
+        let prepared =
+            prepare_snapshot_verify_from_source_anchor(rel_path, root, authority, base.as_ref());
         let (removals, files) = if let Some(prepared) = prepared {
             (Vec::new(), vec![prepared])
         } else {
@@ -4655,7 +4677,7 @@ fn run_background_verify<F, C>(
     // the single publication below carries verdicts taken under THIS store.
     // With no recorded state, every restored path is re-read.
     #[cfg(any(feature = "server", feature = "embed"))]
-    let (dismissals_now, dismissal_records) = match read_dismissals_from_source_anchor(authority) {
+    let dismissals_now = match read_dismissals_from_source_anchor(authority) {
         Ok(observed) => observed,
         Err(reason) => {
             let unverified: Vec<String> = base.files.keys().cloned().collect();
@@ -4831,7 +4853,6 @@ fn run_background_verify<F, C>(
                     root,
                     authority,
                     base_rows.get(path),
-                    &dismissal_records,
                 );
                 if let Some(verified) = verified {
                     prepared_bytes = prepared_bytes.saturating_add(verified.resident_bytes());
@@ -5345,6 +5366,7 @@ mod tests {
             references: vec![make_reference("other_func")],
             alias_map,
             mtime_secs: 0,
+            secrets: None,
         }
     }
 
@@ -7437,14 +7459,9 @@ mod tests {
         assert_eq!(rules.is_ignored("sibling.rs"), Ok(false));
         assert!(Arc::ptr_eq(&root_rules, &rules.directories[Path::new("")]));
         let base = restored.read().files["saved.rs"].clone();
-        let prepared = prepare_snapshot_verify_from_source_anchor(
-            "saved.rs",
-            root,
-            &authority,
-            Some(&base),
-            &[],
-        )
-        .unwrap();
+        let prepared =
+            prepare_snapshot_verify_from_source_anchor("saved.rs", root, &authority, Some(&base))
+                .unwrap();
         std::fs::write(root.join(".gitignore"), "saved.rs\n").unwrap();
         assert_eq!(rules.is_ignored("saved.rs"), Ok(false));
         let generation = restored.current_project_generation();
@@ -9461,6 +9478,7 @@ mod tests {
                 references: vec![],
                 alias_map: HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             }),
         );
 
@@ -9481,6 +9499,7 @@ mod tests {
                 references: vec![],
                 alias_map: HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             }),
         );
 
@@ -9501,6 +9520,7 @@ mod tests {
                 references: vec![],
                 alias_map: HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             }),
         );
 
@@ -9565,7 +9585,7 @@ mod tests {
     #[test]
     fn test_persist_format_version_is_pinned() {
         assert_eq!(
-            CURRENT_VERSION, 13,
+            CURRENT_VERSION, 14,
             "persist format version changed — a format bump breaks every existing \
              user's .symforge/index.bin and requires orchestrator approval"
         );
@@ -9654,6 +9674,7 @@ mod tests {
             references: vec![rust_xref],
             alias_map,
             mtime_secs: 0,
+            secrets: None,
         };
         let python_file = IndexedFile {
             relative_path: "src/bar.py".to_string(),
@@ -9670,6 +9691,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let ts_file = IndexedFile {
             relative_path: "src/baz.ts".to_string(),
@@ -9684,6 +9706,7 @@ mod tests {
             references: vec![],
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
 
         let mut file_map: HashMap<String, Arc<IndexedFile>> = HashMap::new();
@@ -10188,33 +10211,191 @@ mod tests {
     }
 
     #[test]
-    fn runtime_canary_is_absent_from_serialized_snapshot() {
+    fn team_artifact_holds_no_value_and_local_snapshot_restores_masks() {
         let tmp = TempDir::new().unwrap();
         let canary = ["runtime", "-", "canary", "-", "snapshot"].concat();
         let payload = format!("{}={}\n", ["to", "ken"].concat(), canary);
         std::fs::write(tmp.path().join("notes.txt"), payload.as_bytes()).unwrap();
+        let holds = |bytes: &[u8]| {
+            bytes
+                .windows(canary.len())
+                .any(|window| window == canary.as_bytes())
+        };
 
         let shared = LiveIndex::load(tmp.path()).unwrap();
         {
             let index = shared.read();
-            assert!(index.get_file("notes.txt").is_none());
+            assert!(!index.get_file("notes.txt").unwrap().masks().is_empty());
             serialize_index(&index, tmp.path()).unwrap();
+            let artifact =
+                decompress_artifact_bytes(&compress_snapshot(&index, tmp.path()).unwrap()).unwrap();
+            assert!(
+                !holds(&artifact),
+                "the team artifact must carry masked bytes only"
+            );
+            assert_eq!(
+                decode_snapshot(&artifact).unwrap().files["notes.txt"]
+                    .content
+                    .len(),
+                payload.len()
+            );
         }
 
-        let bytes = std::fs::read(tmp.path().join(".symforge").join("index.bin")).unwrap();
-        assert!(
-            !bytes
-                .windows(canary.len())
-                .any(|window| window == canary.as_bytes())
+        let snapshot = load_snapshot(tmp.path()).expect("local snapshot must remain loadable");
+        assert!(!snapshot.files["notes.txt"].masks.is_empty());
+        let restored = snapshot_to_live_index(snapshot, tmp.path());
+        let file = restored.files.get("notes.txt").unwrap();
+        assert!(!holds(&file.content));
+        assert_eq!(file.real_bytes(), payload.as_bytes());
+    }
+
+    fn masked_note_fixture(root: &Path, seed: &str) -> (String, String) {
+        let value = ["Qz7Xk", "R2vTm", "9WbN4", seed, "pLs8H", "dJ3cY"].concat();
+        let payload = format!("{} = \"{}\"\nplain = 1\n", ["API", "_KEY"].concat(), value);
+        std::fs::write(root.join("app.py"), payload.as_bytes()).unwrap();
+        (value, payload)
+    }
+
+    #[test]
+    fn team_artifact_holds_no_value_in_content_symbols_or_trigrams() {
+        let tmp = TempDir::new().unwrap();
+        let (value, payload) = masked_note_fixture(tmp.path(), "trig");
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        let index = shared.read();
+        assert!(!index.get_file("app.py").unwrap().masks().is_empty());
+        let raw =
+            decompress_artifact_bytes(&compress_snapshot(&index, tmp.path()).unwrap()).unwrap();
+        for window in value.as_bytes().windows(4) {
+            assert!(
+                !raw.windows(4).any(|candidate| candidate == window),
+                "the team artifact holds a 4-byte window of the value"
+            );
+        }
+        let snapshot = decode_snapshot(&raw).unwrap();
+        let file = &snapshot.files["app.py"];
+        assert_eq!(file.content.len(), payload.len());
+        assert!(file.masks.is_empty());
+        let keys: std::collections::HashSet<u32> = snapshot
+            .trigrams
+            .postings
+            .iter()
+            .map(|(key, _)| *key)
+            .collect();
+        for gram in value.to_ascii_lowercase().as_bytes().windows(3) {
+            let key = u32::from(gram[0]) | (u32::from(gram[1]) << 8) | (u32::from(gram[2]) << 16);
+            assert!(
+                !keys.contains(&key),
+                "the team artifact trigram set holds a trigram of the value"
+            );
+        }
+    }
+
+    #[test]
+    fn artifact_restored_masked_file_is_reread_before_any_edit() {
+        let tmp = TempDir::new().unwrap();
+        let (value, payload) = masked_note_fixture(tmp.path(), "seed");
+        for i in 0..30 {
+            std::fs::write(
+                tmp.path().join(format!("a{i:02}.py")),
+                format!("def a{i}():\n    return {i}\n"),
+            )
+            .unwrap();
+        }
+        {
+            let fresh = LiveIndex::load(tmp.path()).unwrap();
+            export_artifact_legacy(&fresh.read(), tmp.path()).unwrap();
+        }
+        let _ = std::fs::remove_file(tmp.path().join(".symforge").join("index.bin"));
+        let snapshot = load_snapshot(tmp.path()).expect("import team artifact");
+        let mtimes: HashMap<String, u64> = snapshot
+            .files
+            .iter()
+            .map(|(path, file)| (path.clone(), file.mtime_secs))
+            .collect();
+        let shared = crate::live_index::SharedIndexHandle::shared(snapshot_to_live_index(
+            snapshot,
+            tmp.path(),
+        ));
+        block_on_background_verify_for_test(shared.clone(), tmp.path(), mtimes);
+        let served = {
+            let index = shared.read();
+            let file = index
+                .get_file("app.py")
+                .expect("the masked file is served after verify");
+            assert!(
+                file.real_bytes() == payload.as_bytes(),
+                "a file restored masked from the team artifact must be re-read from disk"
+            );
+            assert!(!file.masks().is_empty());
+            assert!(
+                !value
+                    .as_bytes()
+                    .windows(4)
+                    .any(|w| file.content.windows(4).any(|c| c == w))
+            );
+            file.content.clone()
+        };
+        let mut edited = served;
+        edited.extend_from_slice(b"plain = 2\n");
+        crate::edit_safety::atomic_write::atomic_write_file(
+            tmp.path(),
+            None,
+            &tmp.path().join("app.py"),
+            &edited,
+        )
+        .expect("an edit on the served image keeps the masked run");
+        let disk = std::fs::read(tmp.path().join("app.py")).unwrap();
+        assert!(disk.starts_with(payload.as_bytes()));
+        assert!(!disk.contains(&b'*'));
+    }
+
+    #[test]
+    fn local_snapshot_keeps_real_content_and_masks_and_is_git_ignored() {
+        let tmp = TempDir::new().unwrap();
+        init_repo_with_root_commit(tmp.path());
+        let (_value, payload) = masked_note_fixture(tmp.path(), "local");
+        {
+            let shared = LiveIndex::load(tmp.path()).unwrap();
+            serialize_index(&shared.read(), tmp.path()).unwrap();
+        }
+        let snapshot = load_snapshot(tmp.path()).expect("local snapshot");
+        let file = &snapshot.files["app.py"];
+        assert_eq!(file.content, payload.as_bytes());
+        assert!(!file.masks.is_empty());
+        let repository = git2::Repository::open(tmp.path()).unwrap();
+        let ignored = |relative: &str| {
+            repository
+                .status_should_ignore(Path::new(relative))
+                .unwrap()
+        };
+        assert!(ignored(".symforge/index.bin"));
+        assert!(ignored(".symforge/index.bin.tmp"));
+        assert!(ignored(".symforge/quarantine/index-snapshots/old.bin"));
+        assert!(!ignored(".symforge/.gitignore"));
+        assert!(!ignored(".symforge/index.bin.zst"));
+        assert!(!ignored(".symforge/artifact.json"));
+        assert!(!ignored(".symforge/secret-dismissals.json"));
+    }
+
+    #[test]
+    fn local_snapshot_keeps_an_existing_state_dir_gitignore() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join(".symforge");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".gitignore"), b"own rules\n").unwrap();
+        masked_note_fixture(tmp.path(), "keep");
+        let shared = LiveIndex::load(tmp.path()).unwrap();
+        serialize_index(&shared.read(), tmp.path()).unwrap();
+        assert_eq!(
+            std::fs::read(dir.join(".gitignore")).unwrap(),
+            b"own rules\n"
         );
-        let snapshot = load_snapshot(tmp.path()).expect("safe snapshot must remain loadable");
-        assert!(!snapshot.files.contains_key("notes.txt"));
-        assert!(snapshot.manifest.entries.iter().any(|entry| matches!(
-            entry.disposition,
-            FileDisposition::MetadataOnly {
-                reason: MetadataOnlyReason::SensitiveContent { .. }
-            }
-        )));
+    }
+
+    #[test]
+    fn snapshot_format_moved_for_masks_and_secret_policy_stays_13() {
+        assert_eq!(CURRENT_VERSION, 14);
+        assert_eq!(crate::knowledge::SECRET_POLICY_VERSION, 13);
     }
 
     #[test]
@@ -10692,6 +10873,7 @@ mod tests {
                 references: vec![],
                 alias_map: HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             }),
         );
         let trigram_index = crate::live_index::trigram::TrigramIndex::build_from_files(&file_map);
@@ -10762,6 +10944,7 @@ mod tests {
                 references: vec![],
                 alias_map: HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             }),
         );
         let trigram_index = crate::live_index::trigram::TrigramIndex::build_from_files(&file_map);
@@ -11026,6 +11209,7 @@ mod tests {
                 references: vec![],
                 alias_map: HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             }),
         );
         let trigram_index = crate::live_index::trigram::TrigramIndex::build_from_files(&file_map);
@@ -11091,6 +11275,7 @@ mod tests {
                 references: vec![],
                 alias_map: HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             }),
         );
         let trigram_index = crate::live_index::trigram::TrigramIndex::build_from_files(&file_map);

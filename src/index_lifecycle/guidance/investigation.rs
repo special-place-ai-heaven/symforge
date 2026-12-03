@@ -365,6 +365,7 @@ mod tests {
                 references,
                 alias_map: HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             },
         )
     }

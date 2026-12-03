@@ -306,7 +306,7 @@ fn impact_skipped_text(
     // "Use get_file_content" must never point at a read the gate will refuse.
     let raw_read_advice = if let Some(refusal) = &withheld {
         refusal.as_str()
-    } else if super::read_gate::disk_read_would_refuse(&published.live, path, view.size) {
+    } else if super::read_gate::disk_read_would_refuse(view.size) {
         "Its contents are withheld by the admission policy — get_file_content will refuse \
          this file."
     } else {

@@ -218,11 +218,7 @@ pub(crate) use crate::index_lifecycle::guidance::read_gate::disk_read_would_refu
 /// callers render the refusal. The `_without_lines` twins the sweeps use never
 /// re-read, since the sweeps drop it.
 pub(crate) fn refuse_by_policy(live: &LiveIndex, relative_path: &str) -> Option<String> {
-    crate::index_lifecycle::guidance::read_gate::refuse_by_policy_with(
-        live,
-        relative_path,
-        &mut crate::protocol::withheld::record_pending_withheld,
-    )
+    crate::index_lifecycle::guidance::read_gate::refuse_by_policy_with(live, relative_path)
 }
 
 pub(crate) fn refuse_by_policy_naming_lines(

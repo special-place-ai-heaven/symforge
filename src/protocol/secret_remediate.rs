@@ -36,7 +36,7 @@ pub(crate) const SECRET_DISMISS_APPROVAL_ENV: &str = "SYMFORGE_SECRET_DISMISS_AP
 pub struct SecretRemediateInput {
     /// One path, list of paths, or the string `"repo"`.
     pub scope: Value,
-    /// Required non-empty finding ids from `_meta["symforge/withheld"]`.
+    /// Required non-empty finding ids: the `id` of rows listed by secret_findings.
     pub finding_ids: Vec<String>,
     /// `externalize` | `encrypt` | `dismiss`
     pub action: String,

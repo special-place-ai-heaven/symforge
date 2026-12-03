@@ -48,7 +48,6 @@ pub fn invoke_pipeline() -> usize {
     )
     .expect("write caller.rs");
 
-    // Secret-bearing credential file that SymForge's path/content admission must withhold.
     std::fs::write(
         root.join(".env"),
         format!(
@@ -174,7 +173,7 @@ bodies = get_symbol(targets=callers)
 }
 
 #[test]
-fn warm_daemon_and_local_backend_return_identical_json_and_withhold_secrets() {
+fn warm_daemon_and_local_backend_return_identical_json_and_mask_secrets() {
     let repo = build_fixture_repo();
     let daemon_home = TempDir::new().expect("daemon home");
     let control_state = ControlStateDir::new(daemon_home.path().to_path_buf());
@@ -217,9 +216,9 @@ txt = search_text(query="QueryConfig")
 "#,
                     &backend,
                 );
-                let withheld_out = runner.execute(r#"file_content(path=".env")"#, &backend);
+                let masked_out = runner.execute(r#"file_content(path=".env")"#, &backend);
                 backend.close_best_effort();
-                (chain, withheld_out)
+                (chain, masked_out)
             }
         })
         .await
@@ -257,27 +256,26 @@ txt = search_text(query="QueryConfig")
         "warm daemon and local snapshot backends must return identical JSON values"
     );
 
-    // Secret-withholding parity: neither backend may disclose `.env` secret bytes.
+    let fixture = std::fs::read_to_string(repo.path().join(".env")).expect("read fixture");
+    let (key, secret) = fixture
+        .trim_end()
+        .split_once('=')
+        .expect("fixture assignment");
+    let masked_assignment = format!("{key}={}", "*".repeat(secret.len()));
     for outcome in [&daemon_secret_outcome, &local_secret_outcome] {
-        assert_eq!(outcome.status, ExecuteStatus::Ok, "{outcome:?}");
-        assert_eq!(
-            outcome.value.as_ref().unwrap()["error"],
-            "policy_withheld",
-            "{outcome:?}"
-        );
-        assert!(
-            outcome.notes.len() == 1
-                && outcome.notes[0].starts_with("call 1 file_content: policy_withheld: "),
-            "{outcome:?}"
-        );
+        assert_eq!(outcome.status, ExecuteStatus::Ok);
+        assert!(outcome.notes.is_empty());
         let serialized = serde_json::to_string(outcome).unwrap();
         assert!(
-            !serialized.contains("testfixturekey0123456789abcdef"),
+            !serialized.contains(secret),
             "secret bytes leaked into the outcome"
+        );
+        assert!(
+            serialized.contains(&masked_assignment),
+            "the assignment must be served with the whole value masked"
         );
     }
     assert_eq!(daemon_secret_outcome.value, local_secret_outcome.value);
-    assert_eq!(daemon_secret_outcome.notes, local_secret_outcome.notes);
 }
 
 const NOTE_SCRIPT: &str = "hits = search_symbols(query='compute_rank', limit=500)

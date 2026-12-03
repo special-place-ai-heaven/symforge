@@ -8,10 +8,6 @@ use tempfile::TempDir;
 
 fn fixture() -> TempDir {
     let repo = tempfile::tempdir().unwrap();
-    // Header only: deliberately no key or other credential bytes.
-    let envelope = format!("-----BEGIN {} KEY-----\n", "PRIVATE");
-    let rust_marker = format!("// {envelope}");
-    let python_marker = format!("# {envelope}");
     let files = [
         ("src/target.rs", "pub fn witness_target() {}\n"),
         (
@@ -22,16 +18,25 @@ fn fixture() -> TempDir {
             "src/b.rs",
             "use crate::target;\npub fn witness_b() {\n    target::witness_target(); // witness_marker b1\n}\n",
         ),
-        ("src/withheld_fixture.rs", rust_marker.as_str()),
-        ("other/withheld_outside.rs", rust_marker.as_str()),
-        ("src/withheld_language.py", python_marker.as_str()),
-        ("src/vendor/withheld_vendor.rs", rust_marker.as_str()),
-        ("src/tests/withheld_test.rs", rust_marker.as_str()),
     ];
     for (path, source) in files {
         let path = repo.path().join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, source).unwrap();
+    }
+    for path in [
+        "src/withheld_fixture.rs",
+        "other/withheld_outside.rs",
+        "src/withheld_language.py",
+        "src/vendor/withheld_vendor.rs",
+        "src/tests/withheld_test.rs",
+    ] {
+        let path = repo.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::File::create(path)
+            .unwrap()
+            .set_len(4 * 1024 * 1024 + 1)
+            .unwrap();
     }
     repo
 }
@@ -75,10 +80,7 @@ fn notice(call: usize, op: &str, omitted_rows: usize, withheld: &[&str]) -> Valu
     if !withheld.is_empty() {
         notice["withheld_listed"] = withheld
             .iter()
-            .map(|path| {
-                json!({"path": path, "reason": "sensitive_content",
-                       "rule_ids": ["secret.private-key-envelope"]})
-            })
+            .map(|path| json!({"path": path, "reason": "oversized", "rule_ids": []}))
             .collect();
     }
     notice

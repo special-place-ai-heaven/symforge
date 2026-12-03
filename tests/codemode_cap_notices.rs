@@ -211,7 +211,7 @@ walk = symbol_context(path="src/lib.rs", name="walk")
 }
 
 #[test]
-fn detect_impact_reports_capped_lists_refused_reads_and_clamped_depth() {
+fn detect_impact_reports_caps_and_keeps_secret_bearing_files() {
     let repo = committed(&[("src/lib.rs", "// base\n".to_owned())]);
     fs::write(
         repo.path().join("src/lib.rs"),
@@ -219,8 +219,11 @@ fn detect_impact_reports_capped_lists_refused_reads_and_clamped_depth() {
     )
     .unwrap();
     fs::write(
-        repo.path().join("src/refused.rs"),
-        format!("// -----BEGIN {} KEY-----\n", "PRIVATE"),
+        repo.path().join("src/masked.rs"),
+        format!(
+            "// -----BEGIN {kind} KEY-----\n// synthetic-canary-data\n// -----END {kind} KEY-----\n",
+            kind = "PRIVATE"
+        ),
     )
     .unwrap();
     let output = run(
@@ -228,15 +231,16 @@ fn detect_impact_reports_capped_lists_refused_reads_and_clamped_depth() {
         r#"
 capped = detect_impact()
 deep = detect_impact(depth=9)
-[len(capped["changed_symbols"]), len(deep["changed_symbols"])]
+[len(capped["changed_symbols"]), len(deep["changed_symbols"]),
+ "src/masked.rs" in capped["changed_files"], "src/masked.rs" in deep["changed_files"]]
 "#,
     );
-    assert_eq!(output["value"], json!([200, 200]), "{output}");
+    assert_eq!(output["value"], json!([200, 200, true, true]), "{output}");
     let notices = output["notices"].as_array().unwrap();
     assert_eq!(notices.len(), 2, "{output}");
     for notice in notices {
         assert_eq!(notice["omitted_rows"], 1, "{output}");
-        assert_eq!(notice["withheld_files"], 1, "{output}");
+        assert_eq!(notice["withheld_files"], 0, "{output}");
         assert!(notice.get("omitted_rows_inexact").is_none(), "{output}");
     }
     assert_eq!(
@@ -387,12 +391,14 @@ fn search_text_count_cap_is_noted() {
 }
 
 #[test]
-fn withheld_files_limit_cap_is_noted() {
-    let output = run(&cap_repo(), r#"withheld_files(limit=500)["total"]"#);
+fn secret_findings_limit_cap_is_noted() {
+    let output = run(&cap_repo(), r#"secret_findings(limit=5000)["total"]"#);
     assert_eq!(output["value"], 0, "{output}");
     assert_eq!(
         notes_of(&output),
-        vec![r#"call 1 withheld_files: "limit" = 500 is above its maximum of 200; 200 was used."#],
+        vec![
+            r#"call 1 secret_findings: "limit" = 5000 is above its maximum of 1000; 1000 was used."#
+        ],
         "{output}"
     );
 }

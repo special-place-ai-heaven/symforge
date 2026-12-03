@@ -1116,6 +1116,14 @@ impl EmbeddedSourceHandle {
                 return Err(EditError::Edit(error));
             }
         };
+        if let Err(message) =
+            crate::edit_safety::batch_commit::refuse_unrestorable_masked_runs(&staged)
+        {
+            let _ = replay.release_not_started(&lease);
+            return Err(EditError::Edit(EditErrorKind::MaskedValueRefused {
+                message,
+            }));
+        }
         if authority.cancel.load(Ordering::Acquire) {
             let _ = replay.release_not_started(&lease);
             return Err(EditError::Edit(EditErrorKind::Cancelled));
@@ -1303,6 +1311,14 @@ impl BatchIo for RoutedBatchIo {
 
     fn write(&mut self, image: &StagedImage, bytes: &[u8]) -> Result<Self::Report, String> {
         self.io(image)?.write(image, bytes)
+    }
+
+    fn read_real(&mut self, image: &StagedImage) -> Result<Vec<u8>, String> {
+        self.io(image)?.read_real(image)
+    }
+
+    fn write_real(&mut self, image: &StagedImage, bytes: &[u8]) -> Result<(), String> {
+        self.io(image)?.write_real(image, bytes)
     }
 }
 
@@ -1507,6 +1523,14 @@ impl EmbeddedSourceHandle {
                 .map(|action| action.guard().path.clone())
                 .unwrap_or_default(),
         };
+        if let Err(message) =
+            crate::edit_safety::batch_commit::refuse_unrestorable_masked_runs(&staged)
+        {
+            let _ = replay.release_not_started(&lease);
+            return Err(EditError::Edit(EditErrorKind::MaskedValueRefused {
+                message,
+            }));
+        }
         if authority.cancel.load(Ordering::Acquire) {
             let _ = replay.release_not_started(&lease);
             return Err(EditError::Edit(EditErrorKind::Cancelled));

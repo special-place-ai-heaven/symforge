@@ -136,11 +136,10 @@ async fn code_execute_lean_text_explains_withheld_files_when_it_reports_them() {
         "pub fn add_pair(a: i32, b: i32) -> i32 { a + b }\n",
     )
     .expect("write math");
-    std::fs::write(
-        root.join("src/held.rs"),
-        format!("// -----BEGIN {} KEY-----\n", "PRIVATE"),
-    )
-    .expect("write held");
+    std::fs::File::create(root.join("src/held.rs"))
+        .expect("create held")
+        .set_len(4 * 1024 * 1024 + 1)
+        .expect("size held past the indexing limit");
     let canonical = root.canonicalize().expect("canon");
     let server = SymForgeServer::new(
         LiveIndex::load(&canonical).expect("load index"),
@@ -156,9 +155,10 @@ async fn code_execute_lean_text_explains_withheld_files_when_it_reports_them() {
     let notices: Value = serde_json::from_str(notices).expect("notices json");
     assert_eq!(notices["notices"][0]["withheld_files"], 1, "{text}");
     assert!(
-        notices["withheld_files_meaning"].as_str().is_some_and(
-            |m| m.contains("not searched") && m.contains("not a count of files with more hits")
-        ),
+        notices["withheld_files_meaning"]
+            .as_str()
+            .is_some_and(|m| m.contains("had no searchable text")
+                && m.contains("may or may not contain matches")),
         "{text}"
     );
 }
@@ -166,7 +166,6 @@ async fn code_execute_lean_text_explains_withheld_files_when_it_reports_them() {
 fn withheld_listing_server() -> (TempDir, SymForgeServer) {
     let dir = TempDir::new().expect("tempdir");
     let root = dir.path();
-    let key_marker = format!("// -----BEGIN {} KEY-----\n", "PRIVATE");
     std::fs::create_dir_all(root.join("src")).expect("mkdir src");
     std::fs::create_dir_all(root.join("lib")).expect("mkdir lib");
     std::fs::write(
@@ -174,10 +173,13 @@ fn withheld_listing_server() -> (TempDir, SymForgeServer) {
         "pub fn add_pair(a: i32, b: i32) -> i32 { a + b }\npub fn twice(a: i32) -> i32 { add_pair(a, a) }\n",
     )
     .expect("write math");
-    std::fs::write(root.join("lib/held.rs"), &key_marker).expect("write lib held");
-    for i in 0..11 {
-        std::fs::write(root.join(format!("src/held_{i:02}.rs")), &key_marker)
-            .expect("write src held");
+    let paths = std::iter::once("lib/held.rs".to_owned())
+        .chain((0..11).map(|i| format!("src/held_{i:02}.rs")));
+    for path in paths {
+        std::fs::File::create(root.join(path))
+            .expect("create held")
+            .set_len(4 * 1024 * 1024 + 1)
+            .expect("size held past the indexing limit");
     }
     let canonical = root.canonicalize().expect("canon");
     let server = SymForgeServer::new(
@@ -226,8 +228,8 @@ async fn code_execute_notices_list_in_scope_withheld_files_and_mirror_them_in_me
         search["withheld_listed"],
         json!([{
             "path": "lib/held.rs",
-            "reason": "sensitive_content",
-            "rule_ids": ["secret.private-key-envelope"],
+            "reason": "oversized",
+            "rule_ids": [],
         }]),
         "{tail}"
     );
@@ -249,15 +251,7 @@ async fn code_execute_notices_list_in_scope_withheld_files_and_mirror_them_in_me
     let meaning = tail["withheld_files_meaning"]
         .as_str()
         .unwrap_or_else(|| panic!("meaning present: {tail}"));
-    for phrase in [
-        "withheld_listed",
-        "find_references",
-        "every withheld file in a language that could hold the reference",
-        "file_context or file_content",
-        "rule and line",
-        "listed once per execution",
-        "an oversized file is held from search only",
-    ] {
+    for phrase in ["had no searchable text", "may or may not contain matches"] {
         assert!(
             meaning.contains(phrase),
             "meaning lacks {phrase:?}: {meaning}"
@@ -272,11 +266,7 @@ async fn code_execute_notices_list_in_scope_withheld_files_and_mirror_them_in_me
         let _surface = stel_surface_env::set_symforge_surface("full");
         withheld_listing_tail(&server).await
     };
-    let meaning = tail["withheld_files_meaning"].as_str().unwrap_or_default();
-    assert!(
-        meaning.contains("secret_remediate"),
-        "the full surface names the remediation tool: {meaning}"
-    );
+    assert_eq!(tail["withheld_files_meaning"], meaning);
 
     let (tail, _) = {
         let _surface = stel_surface_env::set_symforge_surface("full");
@@ -286,11 +276,7 @@ async fn code_execute_notices_list_in_scope_withheld_files_and_mirror_them_in_me
         )
         .await
     };
-    let meaning = tail["withheld_files_meaning"].as_str().unwrap_or_default();
-    assert!(
-        !meaning.is_empty() && !meaning.contains("secret_remediate"),
-        "a code-surface connection served by a full-env process cannot call secret_remediate: {meaning}"
-    );
+    assert_eq!(tail["withheld_files_meaning"], meaning);
 }
 
 fn expected_second_listing() -> Vec<String> {
@@ -704,7 +690,7 @@ async fn code_surface_advertises_four_tools_under_4800_bytes_and_gates_legacy_to
         .collect();
     assert!(!full_names.contains("code_search"));
     assert!(!full_names.contains("code_execute"));
-    assert_eq!(full_names.len(), 40);
+    assert_eq!(full_names.len(), 41);
 }
 
 #[tokio::test]

@@ -701,6 +701,9 @@ pub enum EditErrorKind {
     ProjectWideMutationRefused {
         message: String,
     },
+    MaskedValueRefused {
+        message: String,
+    },
 }
 
 #[derive(Debug)]

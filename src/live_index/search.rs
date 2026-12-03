@@ -410,13 +410,10 @@ pub(crate) fn withheld_entry(
         _ if live.unverified_since_restore(path).is_some() => {
             (WithheldReason::UnverifiedSinceRestore, Vec::new())
         }
-        _ => match crate::knowledge::sensitive_path_rule(path) {
-            Some(rule_id) => (WithheldReason::SensitivePath, vec![rule_id.to_string()]),
-            None if crate::discovery::path_is_hard_scope_excluded(Path::new(path)) => {
-                (WithheldReason::ScopeExcluded, Vec::new())
-            }
-            None => (WithheldReason::Unclassified, Vec::new()),
-        },
+        _ if crate::discovery::path_is_hard_scope_excluded(Path::new(path)) => {
+            (WithheldReason::ScopeExcluded, Vec::new())
+        }
+        _ => (WithheldReason::Unclassified, Vec::new()),
     };
     WithheldFileEntry {
         path: path.to_string(),
@@ -427,15 +424,11 @@ pub(crate) fn withheld_entry(
 
 pub(crate) fn path_refused_without_catalog(live: &LiveIndex, path: &str) -> bool {
     live.unverified_since_restore(path).is_some()
-        || crate::knowledge::sensitive_path_rule(path).is_some()
         || crate::discovery::path_is_hard_scope_excluded(Path::new(path))
 }
 
-// Bulk equivalent of the read gate's path, manifest and restore checks.
-// Index the sensitive dispositions once: the single-file lookup scans the manifest.
 pub(crate) fn build_code_mode_withheld(live: &LiveIndex) -> CodeModeWithheld {
-    let sensitive = live.capture_sensitive_admission_paths();
-    let rule = |path: &str| sensitive.contains(path) || path_refused_without_catalog(live, path);
+    let rule = |path: &str| path_refused_without_catalog(live, path);
     let refused_entries =
         crate::live_index::store::ordered_parallel_map(&live.manifest_entries, |entry| {
             entry
@@ -1726,7 +1719,7 @@ where
         let Some(file) = index.get_file(&path) else {
             continue;
         };
-        let content_str = String::from_utf8_lossy(&file.content);
+        let content_str = String::from_utf8_lossy(file.real_bytes());
 
         for line in content_str.lines() {
             let line = line.trim_end_matches('\r');
@@ -1974,7 +1967,7 @@ fn search_structural_impl(
             let key = (lang, LanguageId::is_tsx_path(path));
             let compiled_pattern = compiled_patterns.get(&key)?.as_ref().ok()?;
             crate::parsing::ast_grep::structural_search_bounded(
-                std::str::from_utf8(&file.content).ok()?,
+                std::str::from_utf8(file.real_bytes()).ok()?,
                 compiled_pattern,
                 file_deadline,
                 STRUCTURAL_SEARCH_MAX_FILE_MATCHES,
@@ -2033,7 +2026,7 @@ fn search_structural_impl(
                 }
                 matches.push(TextLineMatch {
                     line_number: line_idx + 1,
-                    line: structural_display_line(sm),
+                    line: masked_structural_line(file, sm),
                     enclosing_symbol: file
                         .symbols
                         .iter()
@@ -2091,6 +2084,40 @@ fn search_structural_impl(
 }
 
 /// First line of the matched text plus a summary of its captures.
+fn masked_display_line(
+    file: &crate::live_index::IndexedFile,
+    line_idx: usize,
+    line: &str,
+    shown: &str,
+) -> String {
+    if line == shown {
+        return truncate_display_line(shown);
+    }
+    let line_number = u32::try_from(line_idx + 1).unwrap_or(u32::MAX);
+    match crate::knowledge::masking::line_span_note(&file.content, file.masks(), line_number) {
+        Some(note) => format!("{}  {note}", truncate_display_line(shown)),
+        None => truncate_display_line(shown),
+    }
+}
+
+fn masked_structural_line(
+    file: &crate::live_index::IndexedFile,
+    sm: &crate::parsing::ast_grep::StructuralMatch,
+) -> String {
+    if file.masks().is_empty() {
+        return structural_display_line(sm);
+    }
+    let masked = file
+        .content
+        .get(sm.start_byte..sm.end_byte)
+        .map(String::from_utf8_lossy)
+        .unwrap_or_default();
+    if masked == sm.text {
+        return structural_display_line(sm);
+    }
+    masked.lines().next().unwrap_or_default().to_string()
+}
+
 fn structural_display_line(sm: &crate::parsing::ast_grep::StructuralMatch) -> String {
     let first_line = sm.text.lines().next().unwrap_or(&sm.text);
     if sm.captures.is_empty() {
@@ -2322,6 +2349,7 @@ where
     let scans = crate::live_index::store::ordered_parallel_map(&candidate_paths, |path| {
         let file = index.get_file(path)?;
         let content_str = String::from_utf8_lossy(&file.content);
+        let real_str = String::from_utf8_lossy(file.real_bytes());
 
         // Pre-compute Rust test module line ranges for noise filtering.
         let test_ranges: Vec<(u32, u32)> =
@@ -2334,11 +2362,12 @@ where
         let mut visible_count = 0usize;
         let mut suppressed = 0usize;
         let mut matches: Vec<TextLineMatch> = Vec::new();
-        for (line_idx, line) in content_str.lines().enumerate() {
+        for (line_idx, (line, shown)) in real_str.lines().zip(content_str.lines()).enumerate() {
             let line = line.trim_end_matches('\r');
             if !is_match(line) {
                 continue;
             }
+            let shown = shown.trim_end_matches('\r');
             // Skip matches inside Rust #[cfg(test)] modules.
             if !test_ranges.is_empty() {
                 let line_num = line_idx as u32;
@@ -2354,7 +2383,7 @@ where
             if matches.len() < options.max_per_file {
                 matches.push(TextLineMatch {
                     line_number: line_idx + 1,
-                    line: truncate_display_line(line),
+                    line: masked_display_line(file, line_idx, line, shown),
                     enclosing_symbol: file
                         .symbols
                         .iter()
@@ -2722,6 +2751,7 @@ mod tests {
                 references: Vec::new(),
                 alias_map: HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             },
         )
     }
@@ -4481,6 +4511,7 @@ mod tests {
             references: Vec::new(),
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let index = make_index(vec![("Cargo.toml".to_string(), file)]);
 
@@ -4533,6 +4564,7 @@ mod tests {
             references: Vec::new(),
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         // TOML file — sorts before src/a.rs, so without syntax-wins logic
         // its "not supported" error would populate first_*_error first.
@@ -4550,6 +4582,7 @@ mod tests {
             references: Vec::new(),
             alias_map: HashMap::new(),
             mtime_secs: 0,
+            secrets: None,
         };
         let index = make_index(vec![
             ("Cargo.toml".to_string(), toml_file),

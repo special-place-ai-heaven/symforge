@@ -804,7 +804,7 @@ mod tests {
         let conflict = "SYMFORGE_SURFACE=compact is ignored because SYMFORGE_TOOLS is set";
         for spec in [every.clone(), format!("{every},{unknown}")] {
             let list = ToolAllowList::parse(&spec);
-            assert_eq!(list.allowed.len(), 40);
+            assert_eq!(list.allowed.len(), 41);
             for conflict in [None, Some(conflict)] {
                 let text = allow_list_instructions(&list, conflict);
                 assert!(
@@ -812,7 +812,7 @@ mod tests {
                     "{} B: {text}",
                     text.len()
                 );
-                assert!(text.contains("40 of 40") || text.contains("symforge_retrieve"));
+                assert!(text.contains("41 of 41") || text.contains("symforge_retrieve"));
             }
         }
         // A short list is named in full.
@@ -852,7 +852,7 @@ mod tests {
         let tools = list_tools_for_profile(SurfaceProfile::Full);
         assert_eq!(
             tools.len(),
-            40,
+            41,
             "full surface count changed; update the public inventory with any intentional change"
         );
         assert!(
@@ -866,11 +866,12 @@ mod tests {
     /// (UTF-8 bytes of the serialized `{"tools": [...]}` payload).
     #[test]
     fn full_surface_tools_list_under_byte_budget() {
-        // Measured 69,631 B before list-time slimming, 63,106 B after (40 tools).
+        // Measured 69,631 B before list-time slimming, 63,106 B after (40 tools),
+        // 64,037 B once the read-only secret_findings listing joined (41 tools).
         // The 30,000 B target is met by the opt-in core profile; this budget
         // guards the full profile against regrowth. Lower it, never raise it
         // without a reviewed reason.
-        const FULL_SURFACE_BUDGET_BYTES: usize = 63_500;
+        const FULL_SURFACE_BUDGET_BYTES: usize = 64_100;
         let (count, bytes) = list_tools_schema_bytes(SurfaceProfile::Full);
         eprintln!("full surface tools/list: {count} tools, {bytes} B");
         assert!(

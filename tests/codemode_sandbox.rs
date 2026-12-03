@@ -2282,6 +2282,62 @@ fn blank_required_name_is_a_value_not_an_abort() {
     );
 }
 
+#[test]
+fn secret_in_reference_query_is_a_value_and_one_safe_note() {
+    let (_dir, backend) = friction_backend();
+    let canary = "synthetic-canary-data";
+    let query = format!(
+        "-----BEGIN {kind} KEY-----\n{canary}\n-----END {kind} KEY-----",
+        kind = "PRIVATE"
+    );
+    let script = format!(
+        "[find_references(path=\"src/lib.rs\", name={}), 42]",
+        json!(query)
+    );
+    let out = CodeModeRunner::default().execute(&script, &backend);
+    assert_eq!(out.status, ExecuteStatus::Ok);
+    assert_eq!(out.failed_calls, 1);
+    assert_eq!(
+        out.notes,
+        vec![
+            "call 1 find_references: policy_withheld: sensitive query rejected by repository safety policy"
+        ]
+    );
+    assert!(!serde_json::to_string(&out).unwrap().contains(canary));
+    assert_eq!(out.value, Some(json!([[], 42])));
+}
+
+#[test]
+fn search_text_matches_secret_values_and_keeps_regex_failure_safe() {
+    let canary = "synthetic-canary-data";
+    let query = format!(
+        "-----BEGIN {kind} KEY----- {canary} -----END {kind} KEY-----",
+        kind = "PRIVATE"
+    );
+    let source = format!("# {query}\ndef callback():\n    return 42\n");
+    let (_dir, backend) = repo_backend(&[("src/key.py", &source)]);
+    let script = format!(
+        "[search_text(query={}), search_text(query={}, regex=True), 42]",
+        json!(query),
+        json!(format!("{query}["))
+    );
+    let out = CodeModeRunner::default().execute(&script, &backend);
+    assert_eq!(out.status, ExecuteStatus::Ok);
+    assert_eq!(out.failed_calls, 1);
+    assert!(!serde_json::to_string(&out).unwrap().contains(canary));
+    assert_eq!(
+        out.notes,
+        [
+            "call 2 search_text: invalid_args: Search pattern is invalid; its secret values were omitted."
+        ]
+    );
+    let value = out.value.expect("search results");
+    assert_eq!(value[0][0]["path"], "src/key.py");
+    assert!(value[0][0]["preview"].as_str().unwrap().contains('*'));
+    assert_eq!(value[1], json!([]));
+    assert_eq!(value[2], 42);
+}
+
 fn repo_backend(
     files: &[(&str, &str)],
 ) -> (tempfile::TempDir, symforge::codemode::LocalCodeBackend) {
@@ -2535,28 +2591,33 @@ fn symbol_context_in_several_files_also_counts_the_chosen_file() {
 }
 
 #[test]
-fn get_symbol_serves_readable_definitions_and_never_the_withheld_file() {
-    let canary = "synthetic-canary-".repeat(5);
-    let refused = format!("password = \"{canary}\"\n\ndef callback():\n    return 42\n");
+fn get_symbol_ranks_definitions_and_masks_secret_values() {
+    let canary = format!("{}{:08X}!", "synthetic-canary-".repeat(4), 10_374_321);
+    let secret_bearing = format!("def callback():\n    password = \"{canary}\"\n    return 42\n");
     let (_dir, backend) = repo_backend(&[
-        ("a.py", refused.as_str()),
+        ("a.py", secret_bearing.as_str()),
         ("p/b.py", "def callback():\n    return 1\n"),
         ("p/c.py", "def callback():\n    return 1\n"),
         ("p/d.py", "def callback():\n    return 1\n"),
         ("p/e.py", "def callback():\n    return 1\n"),
         ("p/f.py", "def callback():\n    return 1\n"),
     ]);
-    let (value, _notes) = served(&backend, r#"get_symbol(name="callback")"#);
+    let out = CodeModeRunner::default().execute(r#"get_symbol(name="callback")"#, &backend);
+    assert_eq!(out.status, ExecuteStatus::Ok);
+    assert_eq!(out.failed_calls, 0);
+    let value = out.value.expect("value");
+    assert!(
+        !value.to_string().contains(&canary),
+        "get_symbol exposed a synthetic secret"
+    );
     let paths: Vec<String> = row_places(&value)
         .into_iter()
         .map(|(path, _)| path)
         .collect();
-    assert_eq!(
-        paths,
-        vec!["p/b.py", "p/c.py", "p/d.py", "p/e.py", "p/f.py"],
-        "{value}"
-    );
-    assert!(!value.to_string().contains(&canary), "{value}");
+    assert_eq!(paths, vec!["a.py", "p/b.py", "p/c.py", "p/d.py", "p/e.py"]);
+    let source = value[0]["source"].as_str().expect("highest-ranked source");
+    assert!(source.contains(&format!("password = \"{}\"", "*".repeat(canary.len()))));
+    assert!(source.contains("return 42"));
 }
 
 #[test]
@@ -2632,10 +2693,9 @@ fn a_literal_search_whose_only_match_is_in_a_test_file_serves_it_with_a_note() {
 
 #[test]
 fn a_text_file_fallback_still_counts_the_withheld_code_files() {
-    let canary = "synthetic-canary-".repeat(5);
-    let refused = format!("password = \"{canary}\"\nhygiene = 1\n");
+    let oversized = " ".repeat(4 * 1024 * 1024 + 1);
     let (_dir, backend) = repo_backend(&[
-        ("a.py", refused.as_str()),
+        ("a.py", oversized.as_str()),
         ("src/lib.rs", "pub fn sample() {}\n"),
         ("CLAUDE.md", "# Rules\n\n## Documentation hygiene\n"),
     ]);
@@ -2651,15 +2711,17 @@ fn a_text_file_fallback_still_counts_the_withheld_code_files() {
         notices[0]["withheld_listed"][0]["path"], "a.py",
         "{notices}"
     );
-    assert!(!notices.to_string().contains(&canary), "{notices}");
+    assert_eq!(
+        notices[0]["withheld_listed"][0]["reason"], "oversized",
+        "{notices}"
+    );
 }
 
 #[test]
 fn a_widened_text_file_fallback_still_counts_the_withheld_code_files() {
-    let canary = "synthetic-canary-".repeat(5);
-    let refused = format!("password = \"{canary}\"\nforbidden_path_marker = 1\n");
+    let oversized = " ".repeat(4 * 1024 * 1024 + 1);
     let (_dir, backend) = repo_backend(&[
-        ("a.py", refused.as_str()),
+        ("a.py", oversized.as_str()),
         ("src/lib.rs", "pub fn sample() {}\n"),
         (
             "tests/fixtures/t/path_absent.rs.in",
@@ -2682,7 +2744,10 @@ fn a_widened_text_file_fallback_still_counts_the_withheld_code_files() {
         notices[0]["withheld_listed"][0]["path"], "a.py",
         "{notices}"
     );
-    assert!(!notices.to_string().contains(&canary), "{notices}");
+    assert_eq!(
+        notices[0]["withheld_listed"][0]["reason"], "oversized",
+        "{notices}"
+    );
 }
 
 #[test]
@@ -2798,26 +2863,32 @@ fn the_text_files_note_skips_rows_already_served_and_selections_already_made() {
 
 #[test]
 fn identical_notices_of_repeated_calls_fold_into_one_with_a_count() {
-    let canary = "synthetic-canary-".repeat(5);
-    let refused = format!("password = \"{canary}\"\ntarget = 1\n");
+    let canary = format!("{}{:08X}!", "synthetic-canary-".repeat(4), 10_374_321);
+    let secret_bearing = format!("password = \"{canary}\"\ntarget = 1\n");
     let (_dir, backend) = repo_backend(&[
-        ("a.py", refused.as_str()),
+        ("a.py", secret_bearing.as_str()),
         ("p/b.py", "def target():\n    return 1\n"),
     ]);
     let out = CodeModeRunner::default().execute(
-        r#"[len(search_text(query="target")) for _ in range(5)]"#,
+        r#"
+capped = [len(search_text(query="target", limit=1)) for _ in range(5)]
+paths = sorted([row["path"] for row in search_text(query="target")])
+[capped, paths]
+"#,
         &backend,
     );
-    assert_eq!(out.status, ExecuteStatus::Ok, "{out:?}");
-    let notices = serde_json::to_value(&out.notices).unwrap();
-    assert_eq!(out.notices.len(), 1, "{notices}");
-    assert_eq!(notices[0]["call"], 1, "{notices}");
-    assert_eq!(notices[0]["more_calls"], 4, "{notices}");
+    assert_eq!(out.status, ExecuteStatus::Ok);
     assert_eq!(
-        notices[0]["withheld_listed"][0]["path"], "a.py",
-        "{notices}"
+        out.value,
+        Some(json!([[1, 1, 1, 1, 1], ["a.py", "p/b.py"]]))
     );
-    assert!(!notices.to_string().contains(&canary), "{notices}");
+    let notices = serde_json::to_value(&out.notices).unwrap();
+    assert_eq!(out.notices.len(), 1);
+    assert_eq!(notices[0]["call"], 1);
+    assert_eq!(notices[0]["more_calls"], 4);
+    assert_eq!(notices[0]["omitted_rows"], 1);
+    assert_eq!(notices[0]["omitted_rows_each"], true);
+    assert_eq!(notices[0]["withheld_files"], 0);
 }
 
 #[test]

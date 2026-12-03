@@ -366,6 +366,11 @@ pub(crate) static TOOL_CONTRACTS: &[ToolContract] = &[
         r#"{"path":"src/short.rs","symbol":"SHORT_A","op":"replace","body":"pub const SHORT_A: u32 = 1;"}"#,
     ),
     row(
+        "secret_findings",
+        "hardcoded secret values by path and line, never the value",
+        r#"{"min_tier":"likely"}"#,
+    ),
+    row(
         "secret_remediate",
         "remediation preview or result, never secret bytes",
         r#"{"scope":"repo","finding_ids":["{finding_id}"],"action":"externalize"}"#,
@@ -490,6 +495,7 @@ probe_table! {
     ("symforge_retrieve", SymforgeRetrieveInput),
     ("status", StelStatusRequest),
     ("symforge_edit", StelEditRequest),
+    ("secret_findings", crate::codemode::backend::SecretFindingsInput),
     ("secret_remediate", SecretRemediateInput),
     ("code_search", CodeSearchInput),
     ("code_execute", CodeExecuteInput),

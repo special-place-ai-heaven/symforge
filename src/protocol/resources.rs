@@ -659,6 +659,7 @@ mod tests {
                 references: vec![],
                 alias_map: HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             };
             files.insert(path.to_string(), std::sync::Arc::new(file));
         }

@@ -681,6 +681,7 @@ mod tests {
             index_files: 3,
             index_symbols: 4,
             stale_because: None,
+            secrets_warning: None,
         }
     }
 

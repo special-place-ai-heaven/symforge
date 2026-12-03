@@ -1856,6 +1856,7 @@ pub(crate) const SYMFORGE_TOOL_NAMES: &[&str] = &[
     "mcp__symforge__symforge",
     "mcp__symforge__symforge_edit",
     "mcp__symforge__secret_remediate",
+    "mcp__symforge__secret_findings",
     "mcp__symforge__code_search",
     "mcp__symforge__code_execute",
 ];
@@ -1893,6 +1894,7 @@ const CLAUDE_ALWAYS_ALLOW: &[&str] = &[
     "batch_rename",
     "batch_insert",
     "secret_remediate",
+    "secret_findings",
     "ask",
     "conventions",
     "edit_plan",

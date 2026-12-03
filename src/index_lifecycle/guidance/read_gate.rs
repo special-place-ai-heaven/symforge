@@ -1,7 +1,7 @@
 //! Transport-independent admission policy over exact byte buffers.
 use super::read_admission_format as format;
 use super::withheld::WithheldMeta;
-use crate::domain::{FileDisposition, IndexTargets, LanguageId, MetadataOnlyReason};
+use crate::domain::{FileDisposition, MetadataOnlyReason};
 use crate::live_index::LiveIndex;
 use std::path::Path;
 
@@ -24,9 +24,6 @@ pub(crate) fn normalize_requested_path(raw: &str) -> String {
 
 pub(crate) fn unverified_notice(live: &LiveIndex, requested: &str) -> Option<String> {
     let path = normalize_requested_path(requested);
-    if crate::knowledge::sensitive_path_rule(&path).is_some() {
-        return None;
-    }
     live.unverified_since_restore(&path)
         .map(|reason| format::unverified_since_restore(&path, reason))
 }
@@ -41,174 +38,34 @@ pub(crate) fn unverified_notice(live: &LiveIndex, requested: &str) -> Option<Str
 /// gate is certain to refuse. Conservative by construction: it cannot see
 /// content that changed after publication, so a `false` here is advice, not
 /// authorization — the gate itself still decides on the exact bytes.
-pub(crate) fn disk_read_would_refuse(
-    live: &LiveIndex,
-    relative_path: &str,
-    size: Option<u64>,
-) -> bool {
-    if crate::knowledge::sensitive_path_rule(relative_path).is_some() {
-        return true;
-    }
-    if let Some(FileDisposition::MetadataOnly {
-        reason:
-            MetadataOnlyReason::SensitivePath { .. } | MetadataOnlyReason::SensitiveContent { .. },
-    }) = live.capture_file_disposition(relative_path)
-    {
-        return true;
-    }
+pub(crate) fn disk_read_would_refuse(size: Option<u64>) -> bool {
     size.is_some_and(|size| crate::knowledge::exceeds_scan_limit(size as usize))
 }
 
-pub(crate) fn refuse_by_policy_with(
-    live: &LiveIndex,
-    relative_path: &str,
-    record: &mut dyn FnMut(WithheldMeta),
-) -> Option<String> {
-    // Current path rule — no read needed.
-    if let Some(rule_id) = crate::knowledge::sensitive_path_rule(relative_path) {
-        record(WithheldMeta::path_rule_only(relative_path, rule_id));
-        return Some(format::content_withheld_by_path_rule(
-            relative_path,
-            rule_id,
-        ));
-    }
-
-    // Recorded disposition on the publication that produced the miss — no read
-    // needed. A missing entry is not authorization: it means the manifest has
-    // nothing to say, and the current-bytes classification still applies.
-    if let Some(FileDisposition::MetadataOnly { reason }) =
-        live.capture_file_disposition(relative_path)
-    {
-        match reason {
-            // A recorded content demotion carrying the reserved indeterminate id
-            // is a detector FAILURE, not a match: reindexing cannot change it.
-            MetadataOnlyReason::SensitiveContent { rule_ids, .. }
-                if rule_ids
-                    .iter()
-                    .any(|id| id == crate::knowledge::INDETERMINATE_RULE_ID) =>
-            {
-                record(WithheldMeta::unscanned(relative_path));
-                return Some(format::content_withheld_unscanned(relative_path));
-            }
-            MetadataOnlyReason::SensitivePath { rule_id } => {
-                record(WithheldMeta::path_rule_only(relative_path, rule_id));
-                return Some(format::content_withheld_by_path_rule(
-                    relative_path,
-                    rule_id,
-                ));
-            }
-            MetadataOnlyReason::SensitiveContent {
-                rule_ids,
-                finding_count,
-            } => {
-                return Some(format::content_withheld_by_admission(
-                    relative_path,
-                    rule_ids,
-                    *finding_count,
-                    &[],
-                ));
-            }
-            _ => {}
-        }
-    }
-    // Last, so a sensitive path keeps its policy refusal: a restored row the
-    // snapshot verify could not reconcile. Its index row is withheld, and
-    // disk bytes are not a substitute the verify vouched for.
+pub(crate) fn refuse_by_policy_with(live: &LiveIndex, relative_path: &str) -> Option<String> {
     unverified_notice(live, relative_path)
 }
 
 pub(crate) fn classify_admitted_bytes_with(
-    live: &LiveIndex,
     relative_path: &str,
     bytes: &[u8],
     record: &mut dyn FnMut(WithheldMeta),
 ) -> Option<String> {
-    // Fail closed on bytes the detector cannot have inspected, and do it HERE so
-    // the refusal MESSAGE can be honest. `classify_stable_content` demotes both
-    // populations correctly on its own — it collapses the scan-budget refusal
-    // into `SensitiveContent`, and since Ruling 4 it encoding-validates the whole
-    // buffer on every path — but neither cause is legible in that verdict, so its
-    // refusal would name a detector match that never happened. Placed before
-    // `classify_stable_content` so a binary buffer is not pointlessly scanned;
-    // `detect_lfs_pointer` requires valid UTF-8 under 1 KiB, so no pointer is
-    // swallowed here.
     if crate::knowledge::exceeds_scan_limit(bytes.len())
         || crate::knowledge::decode_searchable_text(bytes).is_err()
     {
         record(WithheldMeta::unscanned(relative_path));
         return Some(format::content_withheld_unscanned(relative_path));
     }
-    let language = Path::new(relative_path)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .and_then(LanguageId::from_extension);
-    let targets = IndexTargets::for_path(relative_path, language.as_ref());
-    // Only the two security variants deny. Every other `MetadataOnlyReason`
-    // (binary, encoding, LFS, path collision, oversized, …) keeps today's
-    // behavior — this gate takes no position on them. The resource-limit and
-    // encoding cases are already decided above, so the remaining `Indeterminate`
-    // failures here are the global ones (policy compilation, internal), which
-    // `classify_stable_content` maps to `SensitiveContent` carrying the reserved
-    // indeterminate id — a detector failure, so the honest message, not the one
-    // naming a match.
-    // The scan's finding lines are kept beside the verdict for the refusal
-    // text; they are never part of the recorded disposition.
-    let mut finding_lines = Vec::new();
-    let mut finding_descriptors: Vec<crate::knowledge::SecretFindingDescriptor> = Vec::new();
-    if let crate::knowledge::StableContentAdmission::MetadataOnly(
-        MetadataOnlyReason::SensitiveContent {
-            rule_ids,
-            finding_count,
-        },
-    ) = crate::knowledge::classify_stable_content_with(
-        relative_path,
-        targets,
-        bytes,
-        |path, bytes| {
-            let scan = match live.indexed_root.as_deref() {
-                Some(root) => {
-                    crate::knowledge::secret_dismissals::scan_with_dismissals(root, path, bytes)
-                }
-                None => crate::knowledge::scan_secret_bytes(path, bytes),
-            };
-            if let crate::knowledge::SecretScan::Sensitive {
-                line_ranges,
-                findings,
-                ..
-            } = &scan
-            {
-                finding_lines.clone_from(line_ranges);
-                finding_descriptors.clone_from(findings);
-            }
-            scan
-        },
-    ) {
-        return Some(
-            if rule_ids
-                .iter()
-                .any(|id| id == crate::knowledge::INDETERMINATE_RULE_ID)
-            {
-                record(WithheldMeta::unscanned(relative_path));
-                format::content_withheld_unscanned(relative_path)
-            } else {
-                if !finding_descriptors.is_empty() {
-                    record(WithheldMeta::from_content_findings(
-                        relative_path,
-                        &finding_descriptors,
-                    ));
-                }
-                format::content_withheld_by_admission(
-                    relative_path,
-                    &rule_ids,
-                    finding_count,
-                    &finding_lines,
-                )
-            },
-        );
-    }
-
-    // Permit. These are the only bytes any gated lane may render or parse.
     None
+}
+
+pub(crate) fn mask_admitted_bytes(
+    live: &LiveIndex,
+    relative_path: &str,
+    bytes: Vec<u8>,
+) -> Vec<u8> {
+    crate::knowledge::masking::mask_text(live.indexed_root.as_deref(), relative_path, bytes)
 }
 
 pub(crate) fn recorded_refusal_naming_lines_via(
@@ -267,7 +124,7 @@ pub(crate) fn refuse_by_policy_naming_lines_via(
     record: &mut dyn FnMut(WithheldMeta),
     read_bytes: &mut dyn FnMut() -> Option<Vec<u8>>,
 ) -> Option<String> {
-    let refusal = refuse_by_policy_with(live, relative_path, record)?;
+    let refusal = refuse_by_policy_with(live, relative_path)?;
     Some(
         recorded_refusal_naming_lines_via(live, relative_path, record, read_bytes)
             .unwrap_or(refusal),
@@ -289,11 +146,6 @@ thread_local! {
     static EVIDENCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
-pub(crate) fn reset_evidence_reads_for_tests() {
-    EVIDENCE_READS.with(|reads| reads.set(0));
-}
-
 #[cfg(all(test, feature = "embed"))]
 static AMBIENT_EVIDENCE_PATHS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -310,11 +162,6 @@ pub(crate) fn ambient_evidence_paths_for_tests() -> Vec<String> {
         .lock()
         .map(|paths| paths.clone())
         .unwrap_or_default()
-}
-
-#[cfg(test)]
-pub(crate) fn evidence_reads_for_tests() -> usize {
-    EVIDENCE_READS.with(std::cell::Cell::get)
 }
 
 fn disk_evidence_bytes(live: &LiveIndex, relative_path: &str) -> Option<Vec<u8>> {
@@ -390,10 +237,6 @@ pub(crate) fn resolve_repo_path(
             "path '{relative_path}' is an alias spelling on Windows (a ':' stream \
              suffix or a trailing dot or space); use the file's own name"
         ),
-        // The refusal the on-disk name gets from the read gate.
-        PathRefusal::CredentialAlias(rule_id) => {
-            format::content_withheld_by_path_rule(relative_path, rule_id)
-        }
         PathRefusal::SpellingDiffers(None) => PATH_SPELLING_DIFFERS.to_string(),
         PathRefusal::SpellingDiffers(Some(canonical)) => {
             format!("{PATH_SPELLING_DIFFERS}; retry with `{canonical}`")
@@ -410,14 +253,6 @@ pub(crate) fn refuse_disk_spelling(root: &Path, relative_path: &str) -> Result<(
     resolve_repo_path(root, relative_path)?;
     if let Some(refusal) = hard_scope_refusal(relative_path) {
         return Err(refusal);
-    }
-    if let Some(rule_id) =
-        crate::knowledge::sensitive_path_rule_at(relative_path, &root.join(relative_path))
-    {
-        return Err(format::content_withheld_by_path_rule(
-            relative_path,
-            rule_id,
-        ));
     }
     Ok(())
 }
@@ -536,7 +371,7 @@ pub(crate) fn disk_read_with(
     name_lines: &mut dyn FnMut() -> Option<String>,
     record: &mut dyn FnMut(WithheldMeta),
 ) -> Result<Vec<u8>, String> {
-    if let Some(refusal) = refuse_by_policy_with(live, relative_path, record) {
+    if let Some(refusal) = refuse_by_policy_with(live, relative_path) {
         return Err(name_lines().unwrap_or(refusal));
     }
     // Required even when the manifest is clean or says Indexed: a clean
@@ -546,10 +381,10 @@ pub(crate) fn disk_read_with(
         Ok(bytes) => bytes,
         Err(e) => return Err(format!("{relative_path} [error: could not read file: {e}]")),
     };
-    if let Some(refusal) = classify_admitted_bytes_with(live, relative_path, &bytes, record) {
+    if let Some(refusal) = classify_admitted_bytes_with(relative_path, &bytes, record) {
         return Err(refusal);
     }
-    Ok(bytes)
+    Ok(mask_admitted_bytes(live, relative_path, bytes))
 }
 
 /// Working-tree text for `relative_path`. `read` is the caller's admitted disk
@@ -592,13 +427,13 @@ pub(crate) fn admit_bytes_with(
     bytes: Vec<u8>,
     record: &mut dyn FnMut(WithheldMeta),
 ) -> Result<Vec<u8>, String> {
-    if let Some(refusal) = refuse_by_policy_with(live, relative_path, record) {
+    if let Some(refusal) = refuse_by_policy_with(live, relative_path) {
         return Err(refusal);
     }
-    if let Some(refusal) = classify_admitted_bytes_with(live, relative_path, &bytes, record) {
+    if let Some(refusal) = classify_admitted_bytes_with(relative_path, &bytes, record) {
         return Err(refusal);
     }
-    Ok(bytes)
+    Ok(mask_admitted_bytes(live, relative_path, bytes))
 }
 
 /// Text for `relative_path` as of `git_ref`, admitted by [`admit_bytes_with`].
@@ -616,7 +451,7 @@ pub(crate) fn admit_git_text_with(
 ) -> Result<Option<String>, String> {
     // Policy first: a path-ruled file is refused without touching the object
     // store at all.
-    if let Some(refusal) = refuse_by_policy_with(live, relative_path, record) {
+    if let Some(refusal) = refuse_by_policy_with(live, relative_path) {
         return Err(refusal);
     }
     let Some(text) = repo.file_at_ref(git_ref, relative_path)? else {

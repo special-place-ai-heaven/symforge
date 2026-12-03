@@ -899,6 +899,11 @@ impl EmbeddedSourceHandle {
                     )
                     .map_err(|_| EditError::Edit(EditErrorKind::ReplayUnavailable))?
                     .ok_or(EditError::Edit(EditErrorKind::ReplayUnavailable))?;
+                let current = crate::knowledge::masking::mask_text(
+                    Some(snapshot.root.as_path()),
+                    &guard.path,
+                    current,
+                );
                 if !record.matches_post_image(&current) {
                     return Err(EditError::Edit(EditErrorKind::ReplayConflict));
                 }
@@ -937,6 +942,17 @@ impl EmbeddedSourceHandle {
                 return Err(EditError::Edit(EditErrorKind::FileNotAdmitted));
             }
         };
+        if let Err(error) = crate::edit_safety::atomic_write::restore_masked_runs(
+            &snapshot.root,
+            &path,
+            Some(Path::new(&guard.path)),
+            &prepared.new_content,
+        ) {
+            let _ = replay.release_not_started(&lease);
+            return Err(EditError::Edit(EditErrorKind::MaskedValueRefused {
+                message: error.to_string(),
+            }));
+        }
         if replay.mark_started(&lease).is_err() {
             let _ = replay.release_not_started(&lease);
             return Err(EditError::Edit(EditErrorKind::ReplayUnavailable));
@@ -950,6 +966,7 @@ impl EmbeddedSourceHandle {
             &snapshot.root,
             Some(&project_state),
             &path,
+            Some(Path::new(&guard.path)),
             original,
             &prepared.new_content,
             Some(&guard.content_hash),
@@ -957,10 +974,12 @@ impl EmbeddedSourceHandle {
         );
         match write {
             Ok(GuardedWriteOutcome::Rejected) => {
-                let rejected = match ReplayOutcome::from_response_and_post_image(
+                let rejected = match ReplayOutcome::from_response_and_masked_post_image(
                     OutcomeKind::Rejected,
                     b"write_conflict",
                     original,
+                    &snapshot.root,
+                    &guard.path,
                 ) {
                     Ok(outcome) => outcome,
                     Err(_) => {
@@ -981,10 +1000,17 @@ impl EmbeddedSourceHandle {
                     return Err(EditError::Edit(EditErrorKind::WriteUncertain));
                 }
                 let refresh = refresh.expect("checked successful refresh request");
-                let outcome = match ReplayOutcome::from_response_and_post_image(
+                let masked = crate::knowledge::masking::mask_text(
+                    Some(snapshot.root.as_path()),
+                    &guard.path,
+                    prepared.new_content.clone(),
+                );
+                let outcome = match ReplayOutcome::from_response_and_masked_post_image(
                     OutcomeKind::Applied,
                     b"applied",
-                    &prepared.new_content,
+                    &masked,
+                    &snapshot.root,
+                    &guard.path,
                 ) {
                     Ok(outcome) => outcome,
                     Err(_) => {
@@ -1000,7 +1026,7 @@ impl EmbeddedSourceHandle {
                 let body = describe(&snapshot, &prepared, report.tee_snapshot);
                 Ok(StructuralApplied {
                     path: guard.path.clone(),
-                    post_image_hash: digest_hex(&prepared.new_content),
+                    post_image_hash: digest_hex(&masked),
                     replayed: false,
                     refresh_ticket_identity: Some(refresh.ticket_identity().to_owned()),
                     body,

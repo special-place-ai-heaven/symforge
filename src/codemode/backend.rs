@@ -602,9 +602,11 @@ fn execute_value_on_generation(
                         }
                         let mut locations = definitions;
                         locations.dedup();
-                        readable_first(locations, SHOWN_DEFINITIONS, |path| {
-                            direct_read_refusal(&generation.live, path).is_some()
-                        })
+                        readable_first(
+                            locations,
+                            SHOWN_DEFINITIONS,
+                            search_refusal_predicate(generation),
+                        )
                         .into_iter()
                         .map(|(path, line)| crate::protocol::tools::SymbolTarget {
                             path,
@@ -637,8 +639,9 @@ fn execute_value_on_generation(
                               name: &str,
                               kind: &str,
                               symbol_line: Option<u32>,
-                              content: &[u8],
+                              file: &crate::live_index::IndexedFile,
                               (start, end): (usize, usize)| {
+                let content = file.content.as_slice();
                 let start = start.min(content.len());
                 let end = end.clamp(start, content.len());
                 let mut source = String::from_utf8_lossy(&content[start..end]).into_owned();
@@ -669,6 +672,17 @@ fn execute_value_on_generation(
                 }
                 if truncated {
                     row["truncated"] = json!(true);
+                }
+                if let Some(note) = crate::knowledge::masking::masked_values_header(
+                    path,
+                    content,
+                    file.masks(),
+                    Some((
+                        u32::try_from(start_line).unwrap_or(u32::MAX),
+                        u32::try_from(end_line).unwrap_or(u32::MAX),
+                    )),
+                ) {
+                    row["masked_secrets"] = json!(note);
                 }
                 on_commitment_read(path);
                 row
@@ -738,7 +752,7 @@ fn execute_value_on_generation(
                                 &sym.name,
                                 &sym.kind.to_string(),
                                 Some(sym.line_range.0 + 1),
-                                &file.content,
+                                file,
                                 span,
                             ));
                         }
@@ -788,7 +802,7 @@ fn execute_value_on_generation(
                                     &sym.name,
                                     &sym.kind.to_string(),
                                     Some(sym.line_range.0 + 1),
-                                    &file.content,
+                                    file,
                                     span,
                                 ));
                             }
@@ -810,7 +824,7 @@ fn execute_value_on_generation(
                         "",
                         "slice",
                         None,
-                        &file.content,
+                        file,
                         (sb as usize, end),
                     ));
                 } else {
@@ -1030,13 +1044,19 @@ fn execute_value_on_generation(
                             "enclosing_line": enc_line,
                             "caller_kind": enc_kind,
                         });
+                        let mut window = (ref_line.line_number, ref_line.line_number);
                         if context > 0 {
                             row["context"] = Value::String(numbered_window(
                                 hit.context_lines
                                     .iter()
                                     .map(|l| (l.line_number as usize, l.text.as_str())),
                             ));
+                            for line in &hit.context_lines {
+                                window.0 = window.0.min(line.line_number);
+                                window.1 = window.1.max(line.line_number);
+                            }
                         }
+                        attach_masked_note(&mut row, live, &file.file_path, window);
                         out.push(row);
                     }
                 }
@@ -1084,12 +1104,7 @@ fn execute_value_on_generation(
                         .live
                         .get_file(&file.file_path)
                         .is_some_and(|dep_file| {
-                            check_bytes_admission(
-                                &generation.live,
-                                &file.file_path,
-                                &dep_file.content,
-                            )
-                            .is_some()
+                            check_bytes_admission(&file.file_path, &dep_file.content).is_some()
                         })
                 {
                     withheld.insert(file.file_path);
@@ -1103,13 +1118,20 @@ fn execute_value_on_generation(
                 };
                 completeness.omitted_rows += lines.len() - keep;
                 for line in lines.into_iter().take(keep) {
-                    out.push(json!({
+                    let mut row = json!({
                         "path": file.file_path,
                         "line": line.line_number,
                         "kind": line.kind,
                         "name": line.name,
                         "text": line.line_content,
-                    }));
+                    });
+                    attach_masked_note(
+                        &mut row,
+                        live,
+                        &file.file_path,
+                        (line.line_number, line.line_number),
+                    );
+                    out.push(row);
                 }
             }
             note_withheld(
@@ -1246,7 +1268,8 @@ fn execute_value_on_generation(
             let options = crate::protocol::read_tools::file_content_options_from_input(&input)
                 .map_err(CodeBackendError::invalid_args)?;
 
-            let bytes: Vec<u8> = if let Some(file) = generation.live.get_file(&input.path) {
+            let indexed = generation.live.get_file(&input.path);
+            let bytes: Vec<u8> = if let Some(file) = indexed {
                 file.content.clone()
             } else if let Some(root) = repo_root {
                 if crate::index_lifecycle::guidance::read_gate::resolve_repo_path(root, &input.path)
@@ -1285,12 +1308,23 @@ fn execute_value_on_generation(
             let approx_tokens =
                 crate::stel::handler::estimate_tokens_from_bytes(rendered.len() as u64);
             on_commitment_read(&input.path);
-            Ok(json!({
+            let mut out = json!({
                 "path": input.path,
                 "content_hash": content_hash,
                 "content": rendered,
                 "approximate_tokens": approx_tokens,
-            }))
+            });
+            if let Some(note) = indexed.and_then(|file| {
+                crate::knowledge::masking::masked_values_header(
+                    &file.relative_path,
+                    &file.content,
+                    file.masks(),
+                    None,
+                )
+            }) {
+                out["masked_secrets"] = json!(note);
+            }
+            Ok(out)
         }
 
         CodeReadOp::SearchText => {
@@ -1312,14 +1346,6 @@ fn execute_value_on_generation(
                         }
                     },
                 );
-            }
-            if let Some(q) = input.query.as_deref()
-                && crate::knowledge::guard_query(q).is_err()
-            {
-                return Err(CodeBackendError::refusal(
-                    "policy_withheld",
-                    "sensitive query rejected by repository safety policy",
-                ));
             }
             let row_limit = input.limit;
             let per_file = input.max_per_file.unwrap_or(5) as usize;
@@ -1424,6 +1450,25 @@ fn execute_value_on_generation(
                 crate::live_index::search::TextSearchError::EmptyQueryOrTerms => {
                     needs_argument(op, "query")
                 }
+                crate::live_index::search::TextSearchError::InvalidRegex {
+                    ref pattern, ..
+                }
+                | crate::live_index::search::TextSearchError::InvalidStructuralPattern {
+                    ref pattern,
+                    ..
+                } if crate::knowledge::guard_query(pattern).is_err() => {
+                    CodeBackendError::invalid_args(
+                        "Search pattern is invalid; its secret values were omitted.",
+                    )
+                }
+                crate::live_index::search::TextSearchError::UnsupportedStructuralLanguage {
+                    ref pattern,
+                    ..
+                } if crate::knowledge::guard_query(pattern).is_err() => {
+                    CodeBackendError::invalid_args(
+                        "No indexed file has a grammar for this structural search.",
+                    )
+                }
                 other => CodeBackendError::invalid_args(
                     crate::index_lifecycle::guidance::search_render::text_search_error_text(&other),
                 ),
@@ -1490,6 +1535,14 @@ fn execute_value_on_generation(
                         "preview": m.line,
                         "enclosing_symbol": m.enclosing_symbol.map(|s| s.name),
                     });
+                    let line = u32::try_from(m.line_number).unwrap_or(u32::MAX);
+                    let reach = input.context.unwrap_or(0);
+                    attach_masked_note(
+                        &mut row,
+                        &generation.live,
+                        &file.path,
+                        (line.saturating_sub(reach), line.saturating_add(reach)),
+                    );
                     if let Some(n) = input.context.filter(|n| *n > 0) {
                         row["context"] = Value::String(numbered_window(
                             file.rendered_lines
@@ -1606,6 +1659,11 @@ fn execute_value_on_generation(
                 _ => Vec::new(),
             };
             Ok(with_withheld_reasons(generation, Value::Array(out)))
+        }
+
+        CodeReadOp::SecretFindings => {
+            let input: SecretFindingsInput = decode_op_args(op, kwargs, notes)?;
+            secret_findings_value(&generation.live, repo_root, &input, completeness)
         }
 
         CodeReadOp::RepoMap => {
@@ -1907,12 +1965,8 @@ fn execute_value_on_generation(
                                     return false;
                                 }
                                 if let Some(dep_file) = generation.live.get_file(&d.file_path)
-                                    && check_bytes_admission(
-                                        &generation.live,
-                                        &d.file_path,
-                                        &dep_file.content,
-                                    )
-                                    .is_some()
+                                    && check_bytes_admission(&d.file_path, &dep_file.content)
+                                        .is_some()
                                 {
                                     return false;
                                 }
@@ -2472,70 +2526,7 @@ fn execute_value_on_generation(
                 "withheld_count": withheld_count,
             }))
         }
-
-        CodeReadOp::WithheldFiles => {
-            let input: WithheldFilesInput = decode_op_args(op, kwargs, notes)?;
-            let scope = crate::index_lifecycle::guidance::filters::normalize_path_prefix(
-                input.path_prefix.as_deref(),
-            );
-            let entries = withheld_catalog_entries(generation, |path| scope.matches(path));
-            let cap = input.limit.unwrap_or(50).clamp(1, 200) as usize;
-            completeness.omitted_rows = entries.len().saturating_sub(cap);
-            let files: Vec<Value> = entries
-                .iter()
-                .take(cap)
-                .map(|entry| withheld_file_row(&generation.live, entry))
-                .collect();
-            Ok(json!({"total": entries.len(), "files": files}))
-        }
     }
-}
-
-#[derive(Deserialize)]
-struct WithheldFilesInput {
-    #[serde(default)]
-    path_prefix: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "crate::index_lifecycle::guidance::serde_input::lenient_u32"
-    )]
-    limit: Option<u32>,
-}
-
-fn withheld_file_row(live: &LiveIndex, entry: &WithheldFileEntry) -> Value {
-    let findings = finding_rows(
-        direct_read_refusal(live, &entry.path)
-            .map(|refusal| refusal.withheld)
-            .unwrap_or_default()
-            .into_iter()
-            .flat_map(|meta| meta.findings),
-    );
-    json!({
-        "path": entry.path,
-        "reason": entry.reason,
-        "rule_ids": entry.rule_ids,
-        "findings": findings,
-        "policy_version": crate::knowledge::SECRET_POLICY_VERSION,
-    })
-}
-
-fn finding_rows(
-    findings: impl IntoIterator<Item = crate::index_lifecycle::guidance::withheld::WithheldFinding>,
-) -> Vec<Value> {
-    findings
-        .into_iter()
-        .filter(|finding| finding.line_start > 0)
-        .map(|finding| (finding.line_start, finding.line_end, finding.rule_id))
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .map(|(line_start, line_end, rule_id)| {
-            json!({
-                "rule_id": rule_id,
-                "line_start": line_start,
-                "line_end": line_end,
-            })
-        })
-        .collect()
 }
 
 fn withheld_catalog_entries(
@@ -2572,6 +2563,172 @@ fn with_withheld_reasons(generation: &PublishedGeneration, mut rows: Value) -> V
         }
     }
     rows
+}
+
+const SECRET_FINDINGS_DEFAULT_LIMIT: u32 = 100;
+const SECRET_FINDINGS_MAX_LIMIT: u32 = 1000;
+const SECRET_FINDINGS_UNNAMED: &str = "(unnamed)";
+const SECRET_FINDINGS_NEXT_STEP: &str = "Move each value out of the code into an environment variable or a secret store and read it from there; secret_remediate with a row's id previews that change for you (action \"externalize\"). A value checked and found harmless can be dismissed by the operator.";
+const SECRET_BY_NAME_NEXT_STEP: &str = "Rows in files secret by name (.env files, key and credential files, infrastructure state) need no move: the file itself is where such values live. Make sure git ignores the file; if git already tracks it, take it out of git with git rm --cached <path> and keep the file local.";
+const SECRET_FINDINGS_NONE: &str = "No masked secret values in the indexed files in scope.";
+
+struct SecretFindingsCounts<'a> {
+    listed: usize,
+    by_name: usize,
+    below: usize,
+    unscanned: usize,
+    scope_files: usize,
+    unverified: usize,
+    prefix: Option<&'a str>,
+}
+
+fn secret_findings_next_step(counts: &SecretFindingsCounts<'_>) -> String {
+    let mut step = if counts.listed > 0 {
+        let mut parts = Vec::new();
+        if counts.listed > counts.by_name {
+            parts.push(SECRET_FINDINGS_NEXT_STEP);
+        }
+        if counts.by_name > 0 {
+            parts.push(SECRET_BY_NAME_NEXT_STEP);
+        }
+        parts.join(" ")
+    } else if let Some(prefix) = counts.prefix.filter(|_| counts.scope_files == 0) {
+        format!(
+            "No indexed file is under {prefix}, so nothing was checked. Give path_prefix as a \
+             file or folder relative to the repository root, such as src or src/config.py."
+        )
+    } else if counts.below > 0 {
+        format!(
+            "{} less likely masked value(s) in scope were left out by min_tier; call \
+             secret_findings() without min_tier to list them.",
+            counts.below
+        )
+    } else if counts.unscanned > 0 {
+        format!(
+            "No masked secret values in the scanned files in scope, but the secret detector could \
+             not scan {} file(s) listed in unscanned_files: their whole content is shown \
+             as '*' and no value in them was checked. Check those files by hand outside SymForge.",
+            counts.unscanned
+        )
+    } else {
+        SECRET_FINDINGS_NONE.to_string()
+    };
+    if counts.unverified > 0 {
+        step.push_str(&format!(
+            " {} file(s) in scope restored from the index snapshot are not verified since the \
+             snapshot restore and were left out; they are listed again once a re-read verifies \
+             them.",
+            counts.unverified
+        ));
+    }
+    step
+}
+
+#[derive(Debug, Default, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct SecretFindingsInput {
+    /// Relative file or folder.
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    /// Max rows (default 100, max 1000).
+    #[schemars(with = "Option<u32>")]
+    #[serde(
+        default,
+        deserialize_with = "crate::index_lifecycle::guidance::serde_input::lenient_u32"
+    )]
+    pub limit: Option<u32>,
+    /// provider, likely or low (default).
+    #[serde(default)]
+    pub min_tier: Option<String>,
+}
+
+pub fn secret_findings_report(
+    live: &crate::live_index::LiveIndex,
+    repo_root: Option<&Path>,
+    input: &SecretFindingsInput,
+) -> Result<Value, String> {
+    use crate::knowledge::masking::{MaskTier, classify_finding_path, mask_tier};
+    let floor = match input.min_tier.as_deref() {
+        None => MaskTier::Low,
+        Some(label) => MaskTier::from_label(label).ok_or_else(|| {
+            format!(
+                "secret_findings: min_tier must be one of {}",
+                MaskTier::ALL.map(MaskTier::label).join(", ")
+            )
+        })?,
+    };
+    let prefix = input.path_prefix.as_deref();
+    let (scope_files, unverified) = live.secret_scope(prefix);
+    let found = live.secret_findings(prefix);
+    let unscanned: std::collections::BTreeSet<&str> = found
+        .iter()
+        .filter(|(_, mask)| mask.rule_id == crate::knowledge::INDETERMINATE_RULE_ID)
+        .map(|(path, _)| *path)
+        .collect();
+    let (rows, below): (Vec<_>, Vec<_>) = found
+        .into_iter()
+        .filter(|(path, _)| !unscanned.contains(path))
+        .map(|(path, mask)| (path, mask, mask_tier(path, mask)))
+        .partition(|(_, _, tier)| *tier <= floor);
+    let limit = input
+        .limit
+        .unwrap_or(SECRET_FINDINGS_DEFAULT_LIMIT)
+        .clamp(1, SECRET_FINDINGS_MAX_LIMIT) as usize;
+    let files = rows
+        .iter()
+        .map(|(path, _, _)| *path)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let findings: Vec<Value> = rows
+        .iter()
+        .take(limit)
+        .map(|(path, mask, tier)| {
+            json!({
+                "path": path,
+                "line": mask.line,
+                "tier": tier.label(),
+                "path_class": classify_finding_path(path).label(),
+                "id": mask.finding_id,
+                "rule_id": mask.rule_id,
+                "key": mask.key_name.as_deref().unwrap_or(SECRET_FINDINGS_UNNAMED),
+                "shape": mask.shape,
+            })
+        })
+        .collect();
+    let dismissed = repo_root.and_then(crate::knowledge::secret_dismissals::dismissal_count);
+    Ok(json!({
+        "total": rows.len(),
+        "files": files,
+        "findings": findings,
+        "omitted_rows": rows.len().saturating_sub(limit),
+        "below_min_tier": below.len(),
+        "unscanned_count": unscanned.len(),
+        "unscanned_files": unscanned.iter().take(limit).collect::<Vec<_>>(),
+        "dismissed": dismissed,
+        "next_step": secret_findings_next_step(&SecretFindingsCounts {
+            listed: rows.len(),
+            by_name: rows
+                .iter()
+                .filter(|(path, _, _)| crate::knowledge::sensitive_path_rule(path).is_some())
+                .count(),
+            below: below.len(),
+            unscanned: unscanned.len(),
+            scope_files,
+            unverified,
+            prefix: prefix.map(str::trim).filter(|prefix| !prefix.is_empty()),
+        }),
+    }))
+}
+
+fn secret_findings_value(
+    live: &crate::live_index::LiveIndex,
+    repo_root: Option<&Path>,
+    input: &SecretFindingsInput,
+    completeness: &mut CodeReadCompleteness,
+) -> Result<Value, CodeBackendError> {
+    let report =
+        secret_findings_report(live, repo_root, input).map_err(CodeBackendError::invalid_args)?;
+    completeness.omitted_rows = report["omitted_rows"].as_u64().unwrap_or(0) as usize;
+    Ok(report)
 }
 
 fn protocol_tool_name(op: CodeReadOp) -> &'static str {
@@ -2689,6 +2846,19 @@ fn take_hit_context(kwargs: &mut Map<String, Value>) -> Result<usize, CodeBacken
         )
         .map(|n| n.unwrap_or(0) as usize)
         .map_err(|e| CodeBackendError::invalid_args(e.to_string()))
+}
+
+fn attach_masked_note(row: &mut Value, live: &LiveIndex, path: &str, lines: (u32, u32)) {
+    if let Some(note) = live.get_file(path).and_then(|file| {
+        crate::knowledge::masking::masked_values_header(
+            path,
+            &file.content,
+            file.masks(),
+            Some(lines),
+        )
+    }) {
+        row["masked_secrets"] = json!(note);
+    }
 }
 
 fn numbered_window<'a>(lines: impl Iterator<Item = (usize, &'a str)>) -> String {
@@ -3203,8 +3373,7 @@ fn check_secret_or_scope_refusal(live: &LiveIndex, norm_path: &str) -> Option<St
     {
         return Some(scope_err);
     }
-    let mut noop = |_meta| {};
-    crate::index_lifecycle::guidance::read_gate::refuse_by_policy_with(live, norm_path, &mut noop)
+    crate::index_lifecycle::guidance::read_gate::refuse_by_policy_with(live, norm_path)
 }
 
 const SHOWN_DEFINITIONS: usize = 5;
@@ -3433,7 +3602,7 @@ fn direct_read_refusal(live: &LiveIndex, path: &str) -> Option<CodeBackendError>
     let refusal =
         read_gate::refuse_by_policy_naming_lines_with(live, path, &mut record).or_else(|| {
             let file = live.get_file(path)?;
-            read_gate::classify_admitted_bytes_with(live, path, &file.content, &mut record)
+            read_gate::classify_admitted_bytes_with(path, &file.content, &mut record)
         });
     refusal.map(|message| CodeBackendError {
         kind: "policy_withheld".to_string(),
@@ -3443,10 +3612,10 @@ fn direct_read_refusal(live: &LiveIndex, path: &str) -> Option<CodeBackendError>
     })
 }
 
-fn check_bytes_admission(live: &LiveIndex, norm_path: &str, bytes: &[u8]) -> Option<String> {
+fn check_bytes_admission(norm_path: &str, bytes: &[u8]) -> Option<String> {
     let mut noop = |_meta| {};
     crate::index_lifecycle::guidance::read_gate::classify_admitted_bytes_with(
-        live, norm_path, bytes, &mut noop,
+        norm_path, bytes, &mut noop,
     )
 }
 
@@ -3576,34 +3745,18 @@ impl CodeReadBackend for DaemonCodeBackend {
 #[cfg(test)]
 mod refusal_predicate_tests {
     use super::*;
-    use crate::domain::{FileDisposition, MetadataOnlyReason};
+    use crate::domain::FileDisposition;
     use crate::live_index::store::{SnapshotVerifyReport, SnapshotVerifyState};
 
     #[test]
-    fn direct_refusals_do_not_invent_content_findings_for_path_rules_or_unscanned_files() {
+    fn direct_reads_answer_secret_by_name_files_and_refuse_only_internals() {
         let repo = tempfile::tempdir().unwrap();
         std::fs::write(repo.path().join(".env"), "NAME=placeholder\n").unwrap();
         std::fs::write(repo.path().join("plain.rs"), "fn plain() {}\n").unwrap();
         let shared = LiveIndex::load(repo.path()).unwrap();
-        let mut live = shared.write();
-        for entry in &mut live.manifest_entries {
-            if entry.path.normalized_utf8.as_deref() == Some("plain.rs") {
-                entry.disposition = FileDisposition::MetadataOnly {
-                    reason: MetadataOnlyReason::SensitiveContent {
-                        rule_ids: vec![crate::knowledge::INDETERMINATE_RULE_ID.to_string()],
-                        finding_count: 0,
-                    },
-                };
-            }
-        }
-        let path = direct_read_refusal(&live, ".env").unwrap();
-        let finding = &path.withheld[0].findings[0];
-        assert!(finding.id.starts_with("path_rule:"));
-        assert_eq!((finding.line_start, finding.line_end), (0, 0));
-        assert!(finding.actions.iter().all(|action| !action.available));
-        let unscanned = direct_read_refusal(&live, "plain.rs").unwrap();
-        assert_eq!(unscanned.withheld.len(), 1);
-        assert!(unscanned.withheld[0].findings.is_empty());
+        let live = shared.read();
+        assert!(direct_read_refusal(&live, ".env").is_none());
+        assert!(direct_read_refusal(&live, "plain.rs").is_none());
         assert!(
             direct_read_refusal(&live, ".git/config")
                 .unwrap()
@@ -3770,7 +3923,6 @@ mod refusal_predicate_tests {
         let files = [
             ("src/lib.rs", "pub fn ok() {}\n"),
             ("src/held.rs", "pub fn held() {}\n"),
-            ("src/indeterminate.rs", "pub fn unsure() {}\n"),
             ("src/key.rs", key_marker.as_str()),
             (".env", "NAME=placeholder\n"),
             ("config/id_rsa", "placeholder\n"),
@@ -3790,16 +3942,6 @@ mod refusal_predicate_tests {
                     "it could not be read".to_string(),
                 )])),
         );
-        for entry in live.manifest_entries.iter_mut() {
-            if entry.path.normalized_utf8.as_deref() == Some("src/indeterminate.rs") {
-                entry.disposition = FileDisposition::MetadataOnly {
-                    reason: MetadataOnlyReason::SensitiveContent {
-                        rule_ids: vec![crate::knowledge::INDETERMINATE_RULE_ID.to_string()],
-                        finding_count: 0,
-                    },
-                };
-            }
-        }
         drop(live);
         shared
     }
@@ -3837,21 +3979,16 @@ mod refusal_predicate_tests {
                 "bulk predicate and read gate disagree on {probe}"
             );
         }
-        for refused in [
-            "src/held.rs",
-            "src/indeterminate.rs",
-            "src/key.rs",
-            ".env",
-            "config/id_rsa",
-            ".git/config",
-        ] {
+        for refused in ["src/held.rs", ".git/config"] {
             assert!(refuse(refused), "{refused} must be refused");
         }
-        assert!(!refuse("src/lib.rs"));
+        for answered in ["src/lib.rs", "src/key.rs", ".env", "config/id_rsa"] {
+            assert!(!refuse(answered), "{answered} must be answered masked");
+        }
     }
 
     #[test]
-    fn search_notices_name_each_withheld_file_with_its_reason_and_rules() {
+    fn search_notices_name_unavailable_files_and_leave_masked_files_out() {
         let repo = tempfile::tempdir().unwrap();
         let shared = every_refusal_reason_index(repo.path());
         {
@@ -3872,7 +4009,7 @@ mod refusal_predicate_tests {
         let generation = shared.published_generation();
         let source_set = shared.published_source_set();
         let mut kwargs = Map::new();
-        kwargs.insert("query".to_string(), json!("placeholder"));
+        kwargs.insert("query".to_string(), json!("NAME="));
         let result = execute_op_on_generation(
             CodeReadOp::SearchText,
             kwargs,
@@ -3888,27 +4025,20 @@ mod refusal_predicate_tests {
         assert_eq!(
             completeness["withheld_listed"],
             json!([
-                {
-                    "path": ".env",
-                    "reason": "sensitive_path",
-                    "rule_ids": ["path.environment-credentials"],
-                },
                 {"path": "src/held.rs", "reason": "unverified_since_restore", "rule_ids": []},
                 {"path": "src/huge.rs", "reason": "oversized", "rule_ids": []},
-                {
-                    "path": "src/indeterminate.rs",
-                    "reason": "content_not_inspected",
-                    "rule_ids": [crate::knowledge::INDETERMINATE_RULE_ID],
-                },
-                {
-                    "path": "src/key.rs",
-                    "reason": "sensitive_content",
-                    "rule_ids": ["secret.private-key-envelope"],
-                },
             ]),
             "{completeness}"
         );
-        assert_eq!(completeness["withheld_files"], 5, "{completeness}");
+        assert_eq!(completeness["withheld_files"], 2, "{completeness}");
+        assert!(
+            result
+                .value
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["path"] == ".env")
+        );
     }
 
     fn run_named_op(
@@ -3932,107 +4062,6 @@ mod refusal_predicate_tests {
             &|_| {},
         )
         .unwrap()
-    }
-
-    fn listed_paths(value: &Value) -> Vec<&str> {
-        value["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|file| file["path"].as_str().unwrap())
-            .collect()
-    }
-
-    #[test]
-    fn withheld_files_lists_each_withheld_file_with_reason_rules_and_finding_lines() {
-        let repo = tempfile::tempdir().unwrap();
-        let shared = every_refusal_reason_index(repo.path());
-        let result = run_named_op(&shared, "withheld_files", json!({}));
-        let rendered = result.value.to_string();
-        assert!(
-            !rendered.contains("BEGIN") && !rendered.contains("placeholder"),
-            "{rendered}"
-        );
-        assert_eq!(
-            listed_paths(&result.value),
-            [
-                ".env",
-                "config/id_rsa",
-                "src/held.rs",
-                "src/indeterminate.rs",
-                "src/key.rs"
-            ],
-            "{rendered}"
-        );
-        assert_eq!(result.value["total"], 5, "{rendered}");
-        assert_eq!(
-            result.value["files"][0],
-            json!({
-                "path": ".env",
-                "reason": "sensitive_path",
-                "rule_ids": ["path.environment-credentials"],
-                "findings": [],
-                "policy_version": crate::knowledge::SECRET_POLICY_VERSION,
-            }),
-            "{rendered}"
-        );
-        assert_eq!(
-            result.value["files"][4],
-            json!({
-                "path": "src/key.rs",
-                "reason": "sensitive_content",
-                "rule_ids": ["secret.private-key-envelope"],
-                "findings": [{
-                    "rule_id": "secret.private-key-envelope",
-                    "line_start": 1,
-                    "line_end": 1,
-                }],
-                "policy_version": crate::knowledge::SECRET_POLICY_VERSION,
-            }),
-            "{rendered}"
-        );
-        assert!(result.completeness.is_empty(), "{:?}", result.completeness);
-        assert!(result.withheld.is_empty(), "{:?}", result.withheld);
-    }
-
-    #[test]
-    fn withheld_files_honours_path_prefix_and_cap_with_an_honest_total() {
-        let repo = tempfile::tempdir().unwrap();
-        let shared = every_refusal_reason_index(repo.path());
-        let scoped = run_named_op(&shared, "withheld_files", json!({"path_prefix": "src"}));
-        assert_eq!(scoped.value["total"], 3, "{}", scoped.value);
-        assert_eq!(
-            listed_paths(&scoped.value),
-            ["src/held.rs", "src/indeterminate.rs", "src/key.rs"]
-        );
-        let capped = run_named_op(
-            &shared,
-            "withheld_files",
-            json!({"path_prefix": "src/", "limit": 1}),
-        );
-        assert_eq!(
-            capped.value,
-            json!({
-                "total": 3,
-                "files": [{
-                    "path": "src/held.rs",
-                    "reason": "unverified_since_restore",
-                    "rule_ids": [],
-                    "findings": [],
-                    "policy_version": crate::knowledge::SECRET_POLICY_VERSION,
-                }],
-            })
-        );
-        assert_eq!(capped.completeness.omitted_rows, 2);
-        let partial_segment = run_named_op(&shared, "withheld_files", json!({"path_prefix": "sr"}));
-        assert_eq!(partial_segment.value, json!({"total": 0, "files": []}));
-        for spelling in ["./src", "src\\", "/src/", " src "] {
-            let spelled = run_named_op(&shared, "withheld_files", json!({"path_prefix": spelling}));
-            assert_eq!(
-                spelled.value, scoped.value,
-                "path_prefix {spelling:?} must scope like search_text"
-            );
-        }
     }
 
     #[test]
@@ -4080,35 +4109,7 @@ mod refusal_predicate_tests {
     }
 
     #[test]
-    fn finding_rows_merge_a_repeated_rule_and_line_pair_split_by_another_finding() {
-        let finding = |rule_id: &str, line: u32| {
-            crate::index_lifecycle::guidance::withheld::WithheldFinding {
-                id: format!("{rule_id}-{line}"),
-                rule_id: rule_id.to_owned(),
-                line_start: line,
-                line_end: line,
-                shape: "shape".to_owned(),
-                confidence: "high".to_owned(),
-                actions: Vec::new(),
-            }
-        };
-        let rows = finding_rows([
-            finding("rule.b", 4),
-            finding("rule.a", 2),
-            finding("rule.b", 4),
-            finding("rule.c", 0),
-        ]);
-        assert_eq!(
-            rows,
-            vec![
-                json!({"rule_id": "rule.a", "line_start": 2, "line_end": 2}),
-                json!({"rule_id": "rule.b", "line_start": 4, "line_end": 4}),
-            ]
-        );
-    }
-
-    #[test]
-    fn search_files_rows_carry_the_withheld_reason_of_a_withheld_file() {
+    fn search_files_marks_unavailable_content_and_keeps_secret_paths_searchable() {
         let repo = tempfile::tempdir().unwrap();
         let shared = every_refusal_reason_index(repo.path());
         let rows = run_named_op(
@@ -4123,21 +4124,8 @@ mod refusal_predicate_tests {
             .iter()
             .map(|row| (row["path"].as_str().unwrap(), row))
             .collect();
-        assert_eq!(
-            by_path["src/key.rs"]["tier"], "metadata_only",
-            "{}",
-            rows.value
-        );
-        assert_eq!(
-            by_path["src/key.rs"]["withheld_reason"], "sensitive_content",
-            "{}",
-            rows.value
-        );
-        assert_eq!(
-            by_path["src/indeterminate.rs"]["withheld_reason"], "content_not_inspected",
-            "{}",
-            rows.value
-        );
+        assert_ne!(by_path["src/key.rs"]["tier"], "metadata_only");
+        assert!(by_path["src/key.rs"].get("withheld_reason").is_none());
         assert_eq!(
             by_path["src/held.rs"]["withheld_reason"], "unverified_since_restore",
             "{}",
@@ -4157,9 +4145,8 @@ mod refusal_predicate_tests {
             resolved.value,
             json!([{
                 "path": "src/key.rs",
-                "tier": "metadata_only",
+                "tier": "strong_path",
                 "coupling_score": null,
-                "withheld_reason": "sensitive_content",
             }])
         );
     }
@@ -4227,29 +4214,6 @@ mod refusal_predicate_tests {
         assert!(!Arc::ptr_eq(&first, &second));
         assert!(search_refusal_predicate(&second)("src/later.rs"));
         assert!(!search_refusal_predicate(&first)("src/later.rs"));
-        {
-            let mut live = shared.write();
-            for entry in live.manifest_entries.iter_mut() {
-                if entry.path.normalized_utf8.as_deref() == Some("src/lib.rs") {
-                    entry.disposition = FileDisposition::MetadataOnly {
-                        reason: MetadataOnlyReason::SensitiveContent {
-                            rule_ids: vec!["fixture.rule".to_string()],
-                            finding_count: 1,
-                        },
-                    };
-                }
-            }
-        }
-        let third = shared.published_generation();
-        assert!(search_refusal_predicate(&third)("src/lib.rs"));
-        assert!(!search_refusal_predicate(&second)("src/lib.rs"));
-        assert!(code_mode_withheld(&third).manifest.iter().any(|&i| {
-            third.live.manifest_entries[i]
-                .path
-                .normalized_utf8
-                .as_deref()
-                == Some("src/lib.rs")
-        }));
     }
 
     #[test]
@@ -4515,6 +4479,161 @@ mod refusal_predicate_tests {
             );
             assert_eq!(result.completeness.omitted_rows, 0, "{args}");
         }
+    }
+}
+
+#[cfg(test)]
+mod secret_findings_report_tests {
+    use super::*;
+    use crate::knowledge::masking::MaskSpan;
+    use crate::live_index::store::FileSecrets;
+
+    fn mask(rule_id: &str, end: usize) -> MaskSpan {
+        MaskSpan {
+            start: 0,
+            end,
+            rule_id: rule_id.to_string(),
+            line: 1,
+            key_name: Some("api_key".to_string()),
+            shape: "8 chars".to_string(),
+            finding_id: None,
+            plain_setting: false,
+        }
+    }
+
+    fn index_with(files: &[(&str, &str)]) -> crate::live_index::SharedIndex {
+        let repo = tempfile::tempdir().unwrap();
+        for (path, _) in files {
+            let path = repo.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "value = 1\n").unwrap();
+        }
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        {
+            let mut live = shared.write();
+            for (path, rule_id) in files {
+                let mut file = (**live.files.get(*path).unwrap()).clone();
+                file.secrets = Some(Box::new(FileSecrets {
+                    unmasked: file.content.clone().into_boxed_slice(),
+                    masks: vec![mask(rule_id, file.content.len())].into_boxed_slice(),
+                }));
+                live.files.insert(path.to_string(), Arc::new(file));
+            }
+        }
+        shared
+    }
+
+    fn report(shared: &crate::live_index::SharedIndex, min_tier: Option<&str>) -> Value {
+        let input = SecretFindingsInput {
+            min_tier: min_tier.map(str::to_string),
+            ..SecretFindingsInput::default()
+        };
+        secret_findings_report(&shared.read(), None, &input).unwrap()
+    }
+
+    #[test]
+    fn a_filtered_listing_never_reports_the_scope_clean() {
+        let shared = index_with(&[("src/app.py", "secret.context-assignment")]);
+        let filtered = report(&shared, Some("provider"));
+        assert_eq!(filtered["total"], 0, "{filtered}");
+        assert_eq!(filtered["below_min_tier"], 1, "{filtered}");
+        let next = filtered["next_step"].as_str().unwrap();
+        assert_ne!(next, SECRET_FINDINGS_NONE, "{filtered}");
+        assert!(next.contains("min_tier"), "{filtered}");
+        assert!(next.contains("secret_findings()"), "{filtered}");
+    }
+
+    #[test]
+    fn files_the_detector_could_not_scan_are_not_counted_as_secrets() {
+        let shared = index_with(&[
+            ("src/app.py", "secret.context-assignment"),
+            ("src/unsure.py", crate::knowledge::INDETERMINATE_RULE_ID),
+        ]);
+        let all = report(&shared, None);
+        assert_eq!(all["total"], 1, "{all}");
+        assert_eq!(all["findings"][0]["path"], "src/app.py", "{all}");
+        assert_eq!(all["unscanned_count"], 1, "{all}");
+        assert_eq!(all["unscanned_files"], json!(["src/unsure.py"]), "{all}");
+
+        let only = index_with(&[("src/unsure.py", crate::knowledge::INDETERMINATE_RULE_ID)]);
+        let only = report(&only, None);
+        assert_eq!(only["total"], 0, "{only}");
+        let next = only["next_step"].as_str().unwrap();
+        assert_ne!(next, SECRET_FINDINGS_NONE, "{only}");
+        assert!(next.contains("could not scan"), "{only}");
+    }
+
+    fn report_in(shared: &crate::live_index::SharedIndex, prefix: &str) -> Value {
+        let input = SecretFindingsInput {
+            path_prefix: Some(prefix.to_string()),
+            ..SecretFindingsInput::default()
+        };
+        secret_findings_report(&shared.read(), None, &input).unwrap()
+    }
+
+    #[test]
+    fn a_prefix_is_read_like_a_requested_path_and_one_matching_nothing_says_so() {
+        let shared = index_with(&[("src/config/app.py", "secret.context-assignment")]);
+        for prefix in ["src\\config", "./src", "src/config/", " src "] {
+            let scoped = report_in(&shared, prefix);
+            assert_eq!(scoped["total"], 1, "{prefix}: {scoped}");
+        }
+        let typo = report_in(&shared, "scr");
+        assert_eq!(typo["total"], 0, "{typo}");
+        let next = typo["next_step"].as_str().unwrap();
+        assert_ne!(next, SECRET_FINDINGS_NONE, "{typo}");
+        assert!(next.starts_with("No indexed file is under scr"), "{typo}");
+    }
+
+    #[test]
+    fn files_secret_by_name_are_told_to_stay_out_of_git_not_to_move_their_values() {
+        let shared = index_with(&[
+            (".env", "path.environment-credentials"),
+            ("src/app.py", "secret.context-assignment"),
+        ]);
+        let both = report(&shared, None);
+        let next = both["next_step"].as_str().unwrap();
+        assert!(next.contains("secret_remediate"), "{both}");
+        assert!(next.contains("git rm --cached"), "{both}");
+
+        let env = report_in(&shared, ".env");
+        assert_eq!(env["total"], 1, "{env}");
+        let next = env["next_step"].as_str().unwrap();
+        assert!(!next.contains("secret_remediate"), "{env}");
+        assert!(next.contains("git rm --cached"), "{env}");
+    }
+
+    #[test]
+    fn restored_files_the_verify_withheld_stay_out_of_the_listing_and_the_headline() {
+        use crate::live_index::store::{SnapshotVerifyReport, SnapshotVerifyState};
+        let shared = index_with(&[
+            ("src/held.py", "secret.context-assignment"),
+            ("src/app.py", "secret.context-assignment"),
+        ]);
+        shared.write().snapshot_verify_state = SnapshotVerifyState::Completed(
+            SnapshotVerifyReport::from_mismatched_paths(vec!["src/held.py".to_string()])
+                .with_unverified(std::collections::BTreeMap::from([(
+                    "src/held.py".to_string(),
+                    "it could not be read".to_string(),
+                )])),
+        );
+        let all = report(&shared, None);
+        assert_eq!(all["total"], 1, "{all}");
+        assert_eq!(all["findings"][0]["path"], "src/app.py", "{all}");
+        let headline = shared
+            .read()
+            .secrets_headline()
+            .expect("src/app.py is listed");
+        assert!(!headline.contains("src/held.py"), "{headline}");
+
+        let held = report_in(&shared, "src/held.py");
+        assert_eq!(held["total"], 0, "{held}");
+        let next = held["next_step"].as_str().unwrap();
+        assert_ne!(next, SECRET_FINDINGS_NONE, "{held}");
+        assert!(
+            next.contains("not verified since the snapshot restore"),
+            "{held}"
+        );
     }
 }
 

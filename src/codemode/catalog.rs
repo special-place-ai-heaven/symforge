@@ -24,7 +24,7 @@ pub enum CodeReadOp {
     DiffSymbols,
     DetectImpact,
     SearchKnowledge,
-    WithheldFiles,
+    SecretFindings,
 }
 
 /// Metadata for one keyword parameter on a sandbox function.
@@ -69,7 +69,7 @@ impl CodeReadOp {
             Self::DiffSymbols => "diff_symbols",
             Self::DetectImpact => "detect_impact",
             Self::SearchKnowledge => "search_knowledge",
-            Self::WithheldFiles => "withheld_files",
+            Self::SecretFindings => "secret_findings",
         }
     }
 
@@ -91,7 +91,7 @@ impl CodeReadOp {
             "diff_symbols" => Some(Self::DiffSymbols),
             "detect_impact" => Some(Self::DetectImpact),
             "search_knowledge" => Some(Self::SearchKnowledge),
-            "withheld_files" => Some(Self::WithheldFiles),
+            "secret_findings" => Some(Self::SecretFindings),
             _ => None,
         }
     }
@@ -238,7 +238,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
             },
         ],
         return_type: "list[SymbolBody]",
-        typed_dicts: "class SymbolBody(TypedDict):\n    path: str\n    name: str\n    kind: str\n    symbol_line: NotRequired[int]  # 1-based selector for a resolved named symbol; absent for slices and refusals.\n    start_line: int  # First line of returned source, including attached docs; not the symbol_line selector.\n    end_line: int  # Last line returned (inclusive).\n    source: str | None\n    truncated: NotRequired[bool]\n    refusal: str | None\n    withheld_reason: str | None",
+        typed_dicts: "class SymbolBody(TypedDict):\n    path: str\n    name: str\n    kind: str\n    symbol_line: NotRequired[int]  # 1-based selector for a resolved named symbol; absent for slices and refusals.\n    start_line: int  # First line of returned source, including attached docs; not the symbol_line selector.\n    end_line: int  # Last line returned (inclusive).\n    source: str | None\n    truncated: NotRequired[bool]\n    masked_secrets: NotRequired[str]  # present when the returned lines hold secret values shown as '*'\n    refusal: str | None\n    withheld_reason: str | None",
         keywords: &[
             "symbol",
             "body",
@@ -328,7 +328,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
             },
         ],
         return_type: "list[RefHit]",
-        typed_dicts: "class RefHit(TypedDict):\n    path: str\n    line: int\n    text: str\n    enclosing_symbol: str | None\n    enclosing_line: int | None\n    caller_kind: str | None\n    context: NotRequired[str]",
+        typed_dicts: "class RefHit(TypedDict):\n    path: str\n    line: int\n    text: str\n    enclosing_symbol: str | None\n    enclosing_line: int | None\n    caller_kind: str | None\n    context: NotRequired[str]\n    masked_secrets: NotRequired[str]  # present when the shown lines hold secret values shown as '*'",
         keywords: &[
             "references",
             "callers",
@@ -376,7 +376,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
             },
         ],
         return_type: "list[DependentHit]",
-        typed_dicts: "class DependentHit(TypedDict):\n    path: str\n    line: int\n    kind: str\n    name: str\n    text: str",
+        typed_dicts: "class DependentHit(TypedDict):\n    path: str\n    line: int\n    kind: str\n    name: str\n    text: str\n    masked_secrets: NotRequired[str]  # present when the shown lines hold secret values shown as '*'",
         keywords: &[
             "dependents",
             "imports",
@@ -435,7 +435,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
     CodeOpDescriptor {
         op: CodeReadOp::FileContent,
         name: "file_content",
-        summary: "Read exact UTF-8 source lines or slices from a file (secret-gated).",
+        summary: "Read UTF-8 source lines or slices from a file with detected secret values masked.",
         discovery_only: false,
         params: &[
             ParamSpec {
@@ -482,7 +482,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
             },
         ],
         return_type: "FileContentOut",
-        typed_dicts: "class FileContentOut(TypedDict):\n    path: str\n    content_hash: str\n    content: str\n    approximate_tokens: int",
+        typed_dicts: "class FileContentOut(TypedDict):\n    path: str\n    content_hash: str\n    content: str\n    approximate_tokens: int\n    masked_secrets: NotRequired[str]  # present when the file holds secret values shown as '*': path, line, key and shape of each",
         keywords: &["read", "file", "content", "lines", "raw", "bytes", "source"],
     },
     CodeOpDescriptor {
@@ -584,7 +584,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
             },
         ],
         return_type: "list[TextHit] | list[TextSymbolGroup] | list[TextCountHit]",
-        typed_dicts: "class TextHit(TypedDict):\n    path: str\n    line: int\n    preview: str\n    enclosing_symbol: str | None\n    context: NotRequired[str]\n\nclass TextSymbolGroup(TypedDict):\n    path: str\n    enclosing_symbol: str | None  # None groups the file's hits outside any symbol.\n    kind: str | None\n    line_start: int | None\n    line_end: int | None\n    lines: list[int]  # Matching line numbers.\n    hits: int\n\nclass TextCountHit(TypedDict):\n    path: str\n    count: int",
+        typed_dicts: "class TextHit(TypedDict):\n    path: str\n    line: int\n    preview: str\n    enclosing_symbol: str | None\n    context: NotRequired[str]\n    masked_secrets: NotRequired[str]\n\nclass TextSymbolGroup(TypedDict):\n    path: str\n    enclosing_symbol: str | None  # None groups the file's hits outside any symbol.\n    kind: str | None\n    line_start: int | None\n    line_end: int | None\n    lines: list[int]  # Matching line numbers.\n    hits: int\n\nclass TextCountHit(TypedDict):\n    path: str\n    count: int",
         keywords: &[
             "grep", "text", "search", "regex", "pattern", "ast", "literal", "code",
         ],
@@ -625,7 +625,7 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
             },
         ],
         return_type: "list[FileHit]",
-        typed_dicts: "class FileHit(TypedDict):\n    path: str\n    tier: str\n    coupling_score: float | None\n    withheld_reason: NotRequired[str]  # Present when the file's content is withheld; same values as withheld_files reason. A metadata_only row without it was not parsed for another reason, for example lockfile or binary.",
+        typed_dicts: "class FileHit(TypedDict):\n    path: str\n    tier: str\n    coupling_score: float | None\n    withheld_reason: NotRequired[str]  # Present when the file's content is withheld; same values as withheld_listed entries in completeness notices. A metadata_only row without it was not parsed for another reason, for example lockfile or binary.",
         keywords: &["files", "path", "filename", "glob", "locate", "find"],
     },
     CodeOpDescriptor {
@@ -944,9 +944,9 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
         ],
     },
     CodeOpDescriptor {
-        op: CodeReadOp::WithheldFiles,
-        name: "withheld_files",
-        summary: "List files whose content is withheld from search and reads, with reason, rule ids and finding lines, never content.",
+        op: CodeReadOp::SecretFindings,
+        name: "secret_findings",
+        summary: "List hardcoded secret values found in indexed files, most likely real first: path, line, tier, rule, key name and shape, never the value. Every other answer shows these values as '*' of the same length.",
         discovery_only: true,
         params: &[
             ParamSpec {
@@ -954,27 +954,34 @@ pub const CODE_READ_OPS: &[CodeOpDescriptor] = &[
                 py_type: "str | None",
                 required: false,
                 default_repr: "None",
-                doc: "Restrict to a directory/file prefix (whole path segments).",
+                doc: "Restrict to a directory or file (whole path segments).",
             },
             ParamSpec {
                 name: "limit",
                 py_type: "int | None",
                 required: false,
                 default_repr: "None",
-                doc: "Max files listed, default 50, clamped to 1..200; total still counts every withheld file in scope.",
+                doc: "Max rows, default 100, clamped to 1..1000; total still counts every finding in scope.",
+            },
+            ParamSpec {
+                name: "min_tier",
+                py_type: "str | None",
+                required: false,
+                default_repr: "None",
+                doc: "Keep rows at least this likely to be real: provider, likely, or low (default, every row).",
             },
         ],
-        return_type: "WithheldFilesOut",
-        typed_dicts: "class FindingLines(TypedDict):\n    rule_id: str\n    line_start: int\n    line_end: int\n\nclass WithheldFile(TypedDict):\n    path: str\n    reason: str  # sensitive_path, sensitive_content, content_not_inspected, oversized, unverified_since_restore, scope_excluded or unclassified.\n    rule_ids: list[str]\n    findings: list[FindingLines]  # Rescanned now, as a direct read reports them; empty when the reason has no line evidence or the file could not be re-read.\n    policy_version: int\n\nclass WithheldFilesOut(TypedDict):\n    total: int  # Every withheld file under path_prefix, including those past limit.\n    files: list[WithheldFile]  # Sorted by path.",
+        return_type: "SecretFindingsOut",
+        typed_dicts: "class SecretFinding(TypedDict):\n    path: str\n    line: int\n    tier: str  # provider | likely | low\n    id: str | None  # secret_remediate finding_ids; None for files secret by name and for a value found later in the expression the detector matched\n    rule_id: str\n    key: str  # the key name, or '(unnamed)' when nothing name-shaped precedes the value\n    shape: str\n    path_class: str  # source | config | test | fixture | example | docs | i18n\n\nclass SecretFindingsOut(TypedDict):\n    total: int\n    files: int\n    findings: list[SecretFinding]\n    omitted_rows: int\n    below_min_tier: int  # findings in scope left out by min_tier\n    unscanned_count: int  # files the secret detector could not scan; shown whole as '*', not counted in total\n    unscanned_files: list[str]  # up to limit of them\n    dismissed: int | None  # dismissal records in .symforge/secret-dismissals.json for the whole repo; None when it could not be read\n    next_step: str",
         keywords: &[
-            "withheld",
             "secret",
-            "sensitive",
-            "policy",
-            "refused",
-            "hidden",
-            "excluded",
-            "invisible",
+            "secrets",
+            "credential",
+            "password",
+            "token",
+            "key",
+            "masked",
+            "security",
         ],
     },
 ];
@@ -1123,10 +1130,10 @@ pub fn render_idioms() -> String {
 - **Inspect return fields**: `symforge code stubs <topic>` (e.g. `symforge code stubs references`).\n\
 - **Known source locations**: Return targeted `file_content` windows. Use `symbol_context(bundle=True, ...)` when you also need caller, callee, or type evidence.\n\
 - **Text search**: rows are list[TextHit] by default; `group_by=\"symbol\"` returns list[TextSymbolGroup] (one entry per enclosing symbol with its matching lines), `group_by=\"usage\"` drops import and comment lines, and `group_by=\"count\"` returns exact per-file totals when locations are unnecessary.\n\
-- **Partial answers**: search_text, search_symbols, find_references, find_dependents, search_files, get_symbol (token cuts), symbol_context (caps, test rows hidden by include_tests=False, bundle dependencies), file_context (consumers, imports), inspect_match (siblings), repo_map (full max_files), detect_impact (list caps, refused reads), withheld_files (limit) and symbol diffs (same-name symbols) report omissions as host-call completeness notices, even when the script returns a scalar or empty list. A max_tokens cut in file_content or file_context is marked only in the text, and so is the compact repo_map: its budget cut is stated in the text, and its key types list is a top 15 marked with \"...\". Some other cuts carry no notice, so a missing notice is not proof that nothing was left out: the hidden tests module header in a file_context outline, symbol_context implementation suggestions, and directories folded by the depth limit of the repo_map tree view. Omitted rows are known matches. `withheld_files` counts files in the call's search scope that were not searched because they are withheld (policy or size); it repeats across calls with the same scope (folded as `more_calls` into an earlier notice of the same function called with the same arguments apart from query, terms, name, path or line, if only `omitted_rows` or `truncated_rows` differ; they then hold the sums, or each call's counts when `omitted_rows_each` is true) and is not a count of files with more hits, since those files may or may not contain matches. For find_references, find_dependents, symbol_context and file_context consumers it counts every withheld file in a language that could hold the reference, because withheld content is never read. `withheld_listed` names up to 10 of those files by path, each with `reason` and `rule_ids`, that no earlier notice in this execution has named, so each file is listed once per execution; `withheld_files` still counts all of them. `withheld_files(path_prefix=...)` lists every withheld file under a prefix with the same reasons plus finding lines, its `total` counting past `limit`; search never returns hit lines inside a withheld file, and a direct read (file_context or file_content) of one withheld for a policy reason reports each finding's rule and line, never its bytes. An `oversized` file is held from search only: file_content reads it unless it is too large to scan for secrets. In code_execute lean text the script value ends before the blank line that opens its `Note:` lines or `Host-call completeness:`; the same notices array is also in `_meta[\"symforge/code_execute\"].notices`.\n\
+- **Partial answers**: search_text, search_symbols, find_references, find_dependents, search_files, get_symbol (token cuts), symbol_context (caps, test rows hidden by include_tests=False, bundle dependencies), file_context (consumers, imports), inspect_match (siblings), repo_map (full max_files), detect_impact (list caps and refused reads), secret_findings (limit) and symbol diffs (same-name symbols) report omissions as host-call completeness notices, even when the script returns a scalar or empty list. A max_tokens cut in file_content or file_context is marked only in the text, and so is the compact repo_map: its budget cut is stated in the text, and its key types list is a top 15 marked with \"...\". Some other cuts carry no notice, so a missing notice is not proof that nothing was left out: the hidden tests module header in a file_context outline, symbol_context implementation suggestions, and directories folded by the depth limit of the repo_map tree view. Omitted rows are known matches. `withheld_files` counts files in the call's search scope that were not searched because the index holds no text for them (too large, not text, or not re-read since a restore; secret values never cause this); it repeats across calls with the same scope and is not a count of files with more hits, since those files may or may not contain matches. Similar calls can fold into an earlier notice with more_calls; omitted_rows and truncated_rows hold the totals unless omitted_rows_each is true. withheld_listed names up to 10 affected paths and their reasons, with each path listed once per execution. In code_execute lean text the script value ends before the blank line that opens its `Note:` lines or `Host-call completeness:`; the same notices array is also in `_meta[\"symforge/code_execute\"].notices`.\n\
 - **Failed calls are values**: a failing call does not raise. List functions return [] and the others return {{\"error\": kind, \"message\": text}}. Each failure is reported once per execution as a `Note:` line after the value (also `_meta[\"symforge/code_execute\"].notes`, or top-level `notes` in JSON). Only a lost daemon connection, a Python error or a sandbox limit stops the script; the stop text then shows the results of the calls that completed.\n\
 - **Edits**: Mutations NEVER run inside Code Mode; perform edits explicitly after narrowing.\n\
-- **Direct read refusals**: `notices[].withheld` carries sanitized finding IDs, rules, line ranges, shapes, and available actions for scoped `secret_remediate` previews, even when the script discards the result. Identical metadata is reported once per execution. `symforge q` errors carry it in `error.withheld`. Source bytes remain withheld.\n\
+- **Hardcoded secrets**: every answer shows a secret value as '*' of the same length, so lines and offsets stay true; `secret_findings()` lists each one (path, line, key, shape, tier, and the `id` a `secret_remediate` preview takes), most likely real first, never the value. `withheld_files` and `withheld_listed` describe files without searchable content. `notices[].withheld` carries direct-read refusal details when available.\n\
 \n\
 ## Sandbox rules & resource caps\n\
 1. **Keywords**: `fn(key=value)`; positional ones bind in order with a note, too many raise `TypeError`.\n\

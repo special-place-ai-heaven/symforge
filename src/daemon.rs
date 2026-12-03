@@ -1176,7 +1176,7 @@ fn default_project_freshness() -> FreshnessStatus {
 // Bump when Code Mode read semantics change incompatibly, even at the same
 // package version. Never use this marker to authorize process replacement.
 const CODE_QUERY_REVISION_HEADER: &str = "x-symforge-code-query-revision";
-const CODE_QUERY_REVISION: &str = "7";
+const CODE_QUERY_REVISION: &str = "6";
 
 fn check_code_query_revision(headers: &HeaderMap) -> anyhow::Result<()> {
     let revisions = headers.get_all(CODE_QUERY_REVISION_HEADER);
@@ -6051,6 +6051,7 @@ pub(crate) fn private_project_routed_tool(tool_name: &str) -> bool {
             | "status"
             | "context_inventory"
             | "symforge_retrieve"
+            | "secret_findings"
     )
 }
 
@@ -6129,6 +6130,7 @@ fn project_evidence_for_publication(
             &generation.freshness,
             &generation.live.manifest_entries,
         ),
+        secrets_warning: None,
     }
 }
 
@@ -6745,6 +6747,7 @@ async fn code_query_handler(
                         &generation.freshness,
                         &generation.live.manifest_entries,
                     ),
+                    secrets_warning: None,
                 };
                 let server = &runtime.server;
                 let res = crate::codemode::execute_op_on_generation(
@@ -8190,6 +8193,11 @@ async fn execute_tool_call_decoded(
         }
         "inspect_match" => Ok(server
             .inspect_match(Parameters(decode_params::<InspectMatchInput>(params)?))
+            .await),
+        "secret_findings" => Ok(server
+            .secret_findings(Parameters(decode_params::<
+                crate::codemode::backend::SecretFindingsInput,
+            >(params)?))
             .await),
         "search_files" => Ok(server
             .search_files(Parameters(decode_params::<SearchFilesInput>(params)?))
@@ -19710,6 +19718,7 @@ mod tests {
                 references: vec![],
                 alias_map: std::collections::HashMap::new(),
                 mtime_secs: 0,
+                secrets: None,
             },
         );
         assert_eq!(

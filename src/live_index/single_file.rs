@@ -410,6 +410,7 @@ pub(crate) fn prepare_snapshot_verify_admission(
             scouted,
             bytes,
             base,
+            project_root_from_paths(abs_path, relative_path).as_deref(),
             |targets, bytes| classify_for_project(abs_path, relative_path, targets, bytes),
         )
     };
@@ -447,6 +448,7 @@ pub(crate) fn prepare_snapshot_verify_from_observation(
     scouted: crate::domain::ScoutedEntry,
     bytes: Option<Vec<u8>>,
     base: Option<&Arc<IndexedFile>>,
+    root: Option<&Path>,
     classify: impl FnOnce(
         crate::domain::IndexTargets,
         &[u8],
@@ -489,13 +491,15 @@ pub(crate) fn prepare_snapshot_verify_from_observation(
         }
         _ => {
             let language = scouted.language.unwrap_or(LanguageId::Text);
-            let result = parsing::process_file_with_classification(
-                relative_path,
-                &bytes,
-                language,
-                FileClassification::for_indexed_path(relative_path, targets),
-            );
-            IndexedFile::from_parse_result(result, bytes).with_mtime(mtime_secs)
+            IndexedFile::from_admitted_bytes(root, relative_path, bytes, |bytes| {
+                parsing::process_file_with_classification(
+                    relative_path,
+                    bytes,
+                    language,
+                    FileClassification::for_indexed_path(relative_path, targets),
+                )
+            })
+            .with_mtime(mtime_secs)
         }
     };
     Some(SnapshotVerifiedFile {
@@ -817,6 +821,11 @@ where
 
         // Compute the hash and compare without holding the publication writer lock.
         let new_hash = hash::digest_hex(&bytes);
+        let new_masks = crate::knowledge::masking::compute_masks(
+            project_root_from_paths(abs_path, relative_path).as_deref(),
+            relative_path,
+            &bytes,
+        );
         {
             // The resident row, not the query-gated `get_file`: a restored row
             // hidden while its snapshot is verified still proves these bytes
@@ -824,6 +833,7 @@ where
             let index = shared.read();
             if let Some(existing) = index.files.get(relative_path)
                 && existing.content_hash == new_hash
+                && existing.masks() == new_masks.as_slice()
             {
                 drop(index);
                 if let Some(published) = shared.publish_hash_skip_at_generation(
@@ -853,13 +863,20 @@ where
         }
 
         // Parse outside the lock (Tier-1 only).
-        let result = parsing::process_file_with_classification(
+        let indexed = IndexedFile::from_admitted_bytes(
+            project_root_from_paths(abs_path, relative_path).as_deref(),
             relative_path,
-            &bytes,
-            language,
-            FileClassification::for_indexed_path(relative_path, targets),
-        );
-        let indexed = IndexedFile::from_parse_result(result, bytes).with_mtime(mtime_secs);
+            bytes,
+            |bytes| {
+                parsing::process_file_with_classification(
+                    relative_path,
+                    bytes,
+                    language,
+                    FileClassification::for_indexed_path(relative_path, targets),
+                )
+            },
+        )
+        .with_mtime(mtime_secs);
 
         // Commit every observable lane under one source-base fence and one
         // publication boundary. If another update won while this build was
@@ -1553,7 +1570,7 @@ mod tests {
     }
 
     #[test]
-    fn javascript_module_aliases_keep_credential_admission_on_cold_load_and_update() {
+    fn javascript_module_aliases_mask_credentials_on_cold_load_and_update() {
         for extension in ["cjs", "mjs"] {
             let dir = tempfile::TempDir::new().unwrap();
             let safe = format!("safe.{extension}");
@@ -1563,25 +1580,19 @@ mod tests {
             std::fs::write(dir.path().join(&safe), "function safe_function() {}\n").unwrap();
             std::fs::write(dir.path().join(&guarded), &sensitive).unwrap();
             let shared = LiveIndex::load(dir.path()).unwrap();
-            {
+            let masked = |path: &str| {
                 let index = shared.read();
-                assert!(
-                    index.get_file(&guarded).is_none(),
-                    "cold admission must withhold credentials"
-                );
-                assert_eq!(
-                    index.get_file(&safe).unwrap().language,
-                    LanguageId::JavaScript
-                );
-            }
+                let file = index.get_file(path).expect("credential files are indexed");
+                assert_eq!(file.language, LanguageId::JavaScript);
+                assert!(file.symbols.iter().any(|symbol| symbol.name == "withheld"));
+                !String::from_utf8_lossy(&file.content).contains(&canary)
+            };
+            assert!(masked(&guarded), "cold admission must mask credentials");
             std::fs::write(dir.path().join(&safe), &sensitive).unwrap();
-            assert!(matches!(
-                update_file_from_disk(&shared, dir.path(), &safe),
-                ReindexResult::Skipped
-            ));
+            update_file_from_disk(&shared, dir.path(), &safe);
             assert!(
-                shared.read().get_file(&safe).is_none(),
-                "changed-file admission must evict credentials"
+                masked(&safe),
+                "changed-file admission must mask credentials"
             );
         }
     }

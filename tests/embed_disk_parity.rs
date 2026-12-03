@@ -137,7 +137,7 @@ fn syntax_fixture() -> tempfile::TempDir {
 }
 
 #[test]
-fn syntax_reparses_unindexed_disk_bytes_and_refuses_with_mcp_metadata() {
+fn syntax_reparses_unindexed_disk_bytes_and_masks_secret_values() {
     let root = syntax_fixture();
     let runtime = ProcessIndexRuntime::acquire().unwrap();
     let handle = open(&runtime, root.path());
@@ -165,29 +165,18 @@ fn syntax_reparses_unindexed_disk_bytes_and_refuses_with_mcp_metadata() {
     assert_eq!(unindexed.rendered, UNINDEXED_SYNTAX_GOLDEN);
     assert!(!unindexed.valid);
 
-    let refused = handle
-        .query(
-            &QueryRequest::Syntax {
-                path: "config/app.json".into(),
-            },
-            QueryLimits::default(),
-        )
-        .unwrap_err();
-    assert_eq!(refused.kind(), QueryRefusalKind::AdmissionUnavailable);
-    let withheld = refused.withheld().expect("withheld findings");
-    assert_eq!(withheld.path, "config/app.json");
-    let lines: Vec<(u32, u32, &str)> = withheld
-        .findings
-        .iter()
-        .map(|finding| {
-            (
-                finding.line_start,
-                finding.line_end,
-                finding.rule_id.as_str(),
-            )
-        })
-        .collect();
-    assert_eq!(lines, vec![(2, 2, "secret.context-assignment")]);
+    let QueryOutput::Syntax(masked) = query_current(
+        &handle,
+        &QueryRequest::Syntax {
+            path: "config/app.json".into(),
+        },
+    ) else {
+        panic!("syntax");
+    };
+    assert!(
+        !format!("{masked:?}").contains("S3cretValue9xAb"),
+        "{masked:?}"
+    );
     handle.close().unwrap();
 }
 
@@ -252,17 +241,12 @@ fn syntax_disk_lane_answers_while_loading_without_a_publication() {
     assert_eq!(observed.syntax.rendered, INDEXED_SYNTAX_GOLDEN);
     assert!(!observed.syntax.valid);
 
-    let refused = handle
+    let masked = handle
         .validate_syntax_from_disk("config/app.json", QueryLimits::default())
-        .unwrap_err();
-    assert_eq!(refused.kind(), QueryRefusalKind::AdmissionUnavailable);
-    let withheld = refused.withheld().expect("withheld findings");
-    assert_eq!(withheld.path, "config/app.json");
+        .unwrap();
     assert!(
-        withheld
-            .findings
-            .iter()
-            .any(|finding| finding.rule_id == "secret.context-assignment")
+        !format!("{masked:?}").contains("S3cretValue9xAb"),
+        "{masked:?}"
     );
 
     let missing = handle
