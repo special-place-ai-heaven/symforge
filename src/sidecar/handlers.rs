@@ -876,13 +876,68 @@ async fn impact_hook_text(
     let observer = shared.clone();
     let observed_root = root.clone();
     let observed_path = path.clone();
-    let disk = std::sync::Arc::new(
-        tokio::task::spawn_blocking(move || {
-            file_impact::observe_disk(&observer, &observed_root, &observed_path)
-        })
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-    );
+    let mut observation = tokio::task::spawn_blocking(move || {
+        file_impact::observe_disk(&observer, &observed_root, &observed_path)
+    });
+    let disk = match tokio::time::timeout_at(deadline, &mut observation).await {
+        Ok(Ok(disk)) => std::sync::Arc::new(disk),
+        Ok(Err(_)) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Err(_) => {
+            let continuation_state = state.clone();
+            let continuation_root = root.clone();
+            let continuation_path = path.clone();
+            let continuation_session = scope.hook_session.clone();
+            tokio::spawn(async move {
+                let Ok(observation) = observation.await else {
+                    return;
+                };
+                let shared = continuation_state.index.data_plane().clone();
+                if shared.current_project_generation() != generation {
+                    return;
+                }
+                let should_admit = match observation {
+                    file_impact::DiskObservation::Content { hash, byte_len } => {
+                        if let Some(hook_session) = continuation_session.as_deref() {
+                            continuation_state.impact_follow_ups.record(
+                                hook_session,
+                                &continuation_root,
+                                &continuation_path,
+                                &hash,
+                                byte_len,
+                                new_file,
+                            );
+                        }
+                        true
+                    }
+                    file_impact::DiskObservation::Unread { .. } => {
+                        let published = shared.published_generation();
+                        published.project_generation == generation
+                            && published.live.get_file(&continuation_path).is_some()
+                    }
+                    file_impact::DiskObservation::Missing
+                    | file_impact::DiskObservation::Unreadable => false,
+                };
+                if !should_admit {
+                    return;
+                }
+                if shared.current_project_generation() != generation {
+                    return;
+                }
+                let admit_path = continuation_path;
+                let admit_abs = continuation_root.join(&admit_path);
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::watcher::admit_and_index_single_path_with_receipt(
+                        &admit_path,
+                        &admit_abs,
+                        &shared,
+                        generation,
+                    )
+                })
+                .await;
+            });
+            return Err(StatusCode::ACCEPTED);
+        }
+    };
     let mut admission_started = false;
     loop {
         let worker = state.clone();
@@ -3412,6 +3467,76 @@ mod tests {
             answer.expect("a refused path must not wait for the impact lock"),
             Err(StatusCode::BAD_REQUEST)
         );
+    }
+
+    #[test]
+    fn release_review_medium_hook_impact_deadline_includes_disk_observation() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join("src")).unwrap();
+        std::fs::write(project.path().join("src/db.rs"), "pub fn connect() {}\n").unwrap();
+        let state = loaded_state(project.path());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel();
+            let occupant = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                blocked.recv().unwrap();
+            });
+            ready.await.unwrap();
+            let params = ImpactParams {
+                budget_ms: Some(20),
+                ..hook_impact_params("src/db.rs")
+            };
+            let answer = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                impact_handler(State(state), Query(params)),
+            )
+            .await;
+            release.send(()).unwrap();
+            occupant.await.unwrap();
+
+            assert_eq!(
+                answer.expect("disk observation must honor the request deadline"),
+                Err(StatusCode::ACCEPTED)
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_review_medium_disk_observation_refuses_fifo() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join("src")).unwrap();
+        std::fs::write(project.path().join("src/lib.rs"), "pub fn target() {}\n").unwrap();
+        let state = loaded_state(project.path());
+        let root = project.path().to_path_buf();
+        assert!(
+            crate::process_util::hidden_command("mkfifo")
+                .arg(root.join("src/late.rs"))
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let shared = state.index.data_plane().clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let observation = file_impact::observe_disk(&shared, &root, "src/late.rs");
+            let _ = send.send(observation);
+        });
+        let observation = receive
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("a FIFO must not block disk observation");
+        worker.join().unwrap();
+        assert!(matches!(
+            observation,
+            file_impact::DiskObservation::Unreadable
+        ));
     }
 
     #[tokio::test]

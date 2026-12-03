@@ -389,7 +389,16 @@ pub(crate) fn observe_disk(shared: &SharedIndex, root: &Path, path: &str) -> Dis
     {
         return DiskObservation::Unread { byte_len };
     }
-    match std::fs::read(&abs_path) {
+    let read_limit = crate::domain::index::HARD_SKIP_BYTES.saturating_add(1);
+    match crate::index_lifecycle::guidance::read_gate::read_regular_file_limited(
+        &abs_path,
+        Some(read_limit),
+    ) {
+        Ok(bytes) if bytes.len() as u64 > crate::domain::index::HARD_SKIP_BYTES => {
+            DiskObservation::Unread {
+                byte_len: bytes.len() as u64,
+            }
+        }
         Ok(bytes) => DiskObservation::Content {
             hash: crate::hash::digest_hex(&bytes),
             byte_len: bytes.len() as u64,
