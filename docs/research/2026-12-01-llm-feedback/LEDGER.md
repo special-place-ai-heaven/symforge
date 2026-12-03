@@ -107,7 +107,7 @@ This ledger tracks every finding from the 2026-12-01 review of SymForge, from re
 | IX-9 | Code-mode processes should read one shared index with no daemon on the read path | Open | — | Question put to the engine survey |
 | IX-10 | Tokens per task are not measured for changes | Open | — | Use research/token-benchmark before and after |
 | IX-11 | Without a daemon, every symforge code run takes 7 to 13 s and about 450 MB before its first query, because each process rebuilds or decodes the whole index | Open | — | Target under 100 ms cold open; profile the phases of open_read_only first |
-| IX-12 | Regex search_text never uses the trigram index and scans every file | Open | — | Plan regex through trigram lookups; byte-identical results, p50 under 50 ms |
+| IX-12 | Regex search_text never uses the trigram index and scans every file | In flight | feat/search-batch | `regex_trigram_candidates_preserve_results_and_narrow_scans` compares indexed and full-scan results. Measure the p50 target under 50 ms separately. |
 | IX-13 | The base-plus-overlay view in src/live_index/view.rs is carried but found redundant by its own decision record | Open | — | Remove or repurpose as the per-process dirty-file patch |
 | IX-14 | A map fix measured at 36 s to 69 ms sits on local branches and is not on main | Open | — | Check whether newer work superseded it; land or drop with evidence |
 | IX-15 | Engine spike: every candidate on one benchmark, judged by code and measurement only | Open | — | Fixed-snapshot control, heed/LMDB, SQLite WAL, redb 5.x, fjall, Turso, own segments; text search: own trigram planner, xgrep-search, reflex-search, csearch-rs. Profile open_read_only and one publication first |
