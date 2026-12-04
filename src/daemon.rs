@@ -9393,9 +9393,15 @@ mod tests {
                 .state
                 .session_runtime(&opened.session_id)
                 .expect("session runtime");
+            let published = runtime.index.shared().published_generation();
+            let indexed_root = published
+                .live
+                .indexed_root
+                .as_deref()
+                .expect("indexed root");
             runtime.impact_follow_ups.record(
                 "controlled-follow-up",
-                &runtime.canonical_root,
+                indexed_root,
                 follow_up_path,
                 &crate::hash::digest_hex(contents.as_bytes()),
                 contents.len() as u64,
@@ -9405,7 +9411,7 @@ mod tests {
             let (release_tx, release_rx) = mpsc::channel::<()>();
             releases.push(release_tx);
             crate::sidecar::handlers::set_test_impact_follow_up_render_gate(
-                &runtime.canonical_root,
+                indexed_root,
                 Box::new(move || {
                     started_tx.send(()).expect("signal render start");
                     let _ = release_rx.recv();

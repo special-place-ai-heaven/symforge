@@ -6580,7 +6580,7 @@ mod tests {
         std::fs::File::create(local.join(".gitignore")).unwrap();
         let binding = artifact_binding(root, SourceAccessMode::NormalProject);
         let private = storage.path().join("project");
-        let original = project_local_placement(root);
+        let original = project_local_placement(&binding.canonical_root);
         let index = LiveIndex::load_for_state_placement(root, &original).unwrap();
         super::checkpoint_shared_index(&index, root, &original).unwrap();
         let placement = crate::discovery::resolve_state_placement_with(
