@@ -944,8 +944,11 @@ async fn impact_hook_text(
         let worker_root = root.clone();
         let worker_path = path.clone();
         let worker_disk = std::sync::Arc::clone(&disk);
-        let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let answer = tokio::task::spawn_blocking(move || {
+        let (worker_started, wait_for_worker) = tokio::sync::oneshot::channel();
+        let render = tokio::task::spawn_blocking(move || {
+            if worker_started.send(()).is_err() {
+                return Ok(file_impact::PublishedImpact::NotYet);
+            }
             let shared = worker.index.data_plane().clone();
             let mut cache = SidecarImpactCache {
                 state: &worker,
@@ -958,14 +961,21 @@ async fn impact_hook_text(
                 new_file,
                 generation,
                 &worker_disk,
-                wait,
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
                 &mut cache,
                 &mut hook_impact_refusal,
             )
-        })
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map_err(impact_status)?;
+        });
+        let answer = match tokio::time::timeout_at(deadline, wait_for_worker).await {
+            Ok(_) => render
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .map_err(impact_status)?,
+            Err(_) => {
+                render.abort();
+                file_impact::PublishedImpact::NotYet
+            }
+        };
         if let file_impact::PublishedImpact::Ready(render)
         | file_impact::PublishedImpact::NoBaseline(render) = answer
         {
@@ -3504,6 +3514,67 @@ mod tests {
                 answer.expect("disk observation must honor the request deadline"),
                 Err(StatusCode::ACCEPTED)
             );
+        });
+    }
+
+    #[test]
+    fn hook_impact_deadline_includes_waiting_for_render_worker() {
+        use std::{future::poll_fn, pin::pin, task::Poll};
+
+        let project = tempfile::tempdir().unwrap();
+        let symbol = format!("probe_{}", std::process::id());
+        let file = format!("{symbol}.rs");
+        std::fs::write(
+            project.path().join(&file),
+            format!("pub fn {symbol}() {{}}\n"),
+        )
+        .unwrap();
+        let state = loaded_state(project.path());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let occupy = || {
+                let (started, ready) = tokio::sync::oneshot::channel();
+                let (release, blocked) = std::sync::mpsc::channel::<()>();
+                let task = tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    let _ = blocked.recv();
+                });
+                (ready, release, task)
+            };
+            let (first_ready, first_release, first) = occupy();
+            first_ready.await.unwrap();
+            let budget = std::time::Duration::from_millis(20);
+            let params = ImpactParams {
+                budget_ms: Some(20),
+                ..hook_impact_params(&file)
+            };
+            let mut request = pin!(impact_handler(State(state), Query(params)));
+            assert!(
+                poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+
+            let (second_ready, second_release, second) = occupy();
+            first_release.send(()).unwrap();
+            second_ready.await.unwrap();
+            assert!(
+                poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+
+            tokio::time::advance(budget * 2).await;
+            let answer = poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await;
+            second_release.send(()).unwrap();
+            first.await.unwrap();
+            second.await.unwrap();
+            assert_eq!(answer, Poll::Ready(Err(StatusCode::ACCEPTED)));
         });
     }
 

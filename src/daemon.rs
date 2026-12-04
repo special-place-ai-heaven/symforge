@@ -6955,18 +6955,14 @@ async fn sidecar_impact_handler(
     let sidecar = sidecar_state_for_runtime(&runtime);
     state
         .hook_impact_governor
-        .execute("sidecar/impact", async move {
-            let handle = tokio::runtime::Handle::current();
-            tokio::task::spawn_blocking(move || {
-                handle.block_on(crate::sidecar::handlers::hook_impact_handler(
-                    State(sidecar),
-                    Query(params),
-                    Query(scope),
-                ))
-            })
-            .await
-            .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR))
-        })
+        .execute(
+            "sidecar/impact",
+            crate::sidecar::handlers::hook_impact_handler(
+                State(sidecar),
+                Query(params),
+                Query(scope),
+            ),
+        )
         .await
         .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
 }
@@ -16313,6 +16309,71 @@ mod tests {
             LEGACY_DAEMON_PORT_FILE,
         ))
         .await;
+    }
+
+    #[test]
+    fn daemon_hook_impact_deadline_includes_waiting_for_blocking_pool() {
+        use std::{future::poll_fn, pin::pin, task::Poll};
+
+        let project = project_dir("impact");
+        let symbol = format!("probe_{}", std::process::id());
+        let path = format!("src/{symbol}.rs");
+        std::fs::write(
+            project.path().join(&path),
+            format!("pub fn {symbol}() {{}}\n"),
+        )
+        .unwrap();
+        let home = TempDir::new().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let state = Arc::new(test_daemon_state(home.path()));
+            let opened = state
+                .open_project_session(OpenProjectRequest {
+                    project_root: project.path().to_string_lossy().into_owned(),
+                    client_name: "fixture".to_owned(),
+                    pid: None,
+                })
+                .unwrap();
+            let headers = bearer_headers(&state.auth_token);
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = blocked.recv();
+            });
+            ready.await.unwrap();
+
+            let mut request = pin!(sidecar_impact_handler(
+                State(state),
+                headers,
+                AxumPath(opened.session_id),
+                axum::http::Uri::default(),
+                Query(crate::sidecar::handlers::ImpactParams {
+                    path,
+                    new_file: None,
+                    budget_ms: Some(20),
+                }),
+            ));
+            assert!(
+                poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+            tokio::time::advance(Duration::from_millis(40)).await;
+            let answer = poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await;
+            tokio::time::resume();
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            if answer.is_pending() {
+                let _ = request.await;
+            }
+            assert_eq!(answer, Poll::Ready(Err(StatusCode::ACCEPTED)));
+        });
     }
 
     /// caller-root guard parity (worktree-routing incident): daemon-proxied

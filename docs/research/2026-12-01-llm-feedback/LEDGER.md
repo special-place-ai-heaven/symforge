@@ -69,7 +69,7 @@ Release status as of 2026-12-04.
 | HK-12 | Every answer on a fresh 5-file repo starts with an index-may-be-stale banner although nothing was unreadable | Released in 13.0.0 | fix/llm-feedback-hooks | `a894cbb0`, `3d49b77a`. Directory events no longer create unreadable-file entries, and the hook names observed staleness reasons. |
 | HK-13 | Impact callers list an import line as a call | Released in 13.0.0 | fix/llm-feedback-hooks | `a2627472`, `2e86e304`. Changed-symbol callers exclude imports. Removed-symbol imports are labeled and appear after call sites. |
 | HK-14 | On a cold start the session-start hook runs before the server is ready, so the first session gets no repo map | Released in 13.0.0 | fix/llm-feedback-hooks | `7e74f1d7`, `06cb240a`. Session start waits briefly for a starting server and records `waited_ms`. |
-| HK-15 | The impact worker await can exceed `budget_ms` when the blocking pool is full | Open | Next release | Apply the request deadline to publication and test a queued worker. |
+| HK-15 | The impact worker await can exceed `budget_ms` when the blocking pool is full | Fixed, 13.0.1 | Next release | Apply the request deadline to publication and test a queued worker. |
 
 ## Secrets (SC)
 
