@@ -186,6 +186,39 @@ impl AnswerCheck {
         self.unconfirmed.is_empty() && self.uncompared == 0 && self.not_run.is_none()
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn receipt_freshness(
+        &self,
+        claim: Claim,
+        pinned_rows_confirmed: bool,
+    ) -> crate::protocol::result_status::AnswerFreshness {
+        use crate::protocol::result_status::{AnswerFreshness, AnswerFreshnessState};
+        let (state, scope, reason) = match claim {
+            Claim::Whole => (
+                AnswerFreshnessState::SnapshotOnly,
+                "query_scope",
+                Some(if self.observations_lost {
+                    "working_tree_observations_lost"
+                } else {
+                    "working_tree_scope_unchecked"
+                }),
+            ),
+            Claim::Rows if pinned_rows_confirmed && self.compared > 0 && self.all_confirmed() => {
+                (AnswerFreshnessState::Current, "result_rows", None)
+            }
+            Claim::Rows => (
+                AnswerFreshnessState::Unconfirmed,
+                "result_rows",
+                Some("result_bytes_unconfirmed"),
+            ),
+        };
+        AnswerFreshness {
+            state,
+            scope: scope.to_owned(),
+            reason: reason.map(str::to_owned),
+        }
+    }
+
     /// The caveat lines of contracts/tool-outcome.md (Freshness), one per
     /// affected file; on an empty or complete claim, also the FR-017 line
     /// when observations were lost. Empty when nothing applies.

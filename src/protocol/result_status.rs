@@ -11,6 +11,7 @@ pub(crate) use crate::index_lifecycle::guidance::outcome::read_outcome_cases;
 
 /// `_meta` key carrying the selected-project trust evidence (Task 7).
 pub const PROJECT_EVIDENCE_META_KEY: &str = "symforge/project_evidence";
+pub const PROJECT_EVIDENCE_SET_META_KEY: &str = "symforge/project_evidence_set";
 
 /// `_meta` key carrying the Feature 032 repeat-call notice
 /// (`specs/032-repeat-call-breaker/contracts/repeat-notice.md`). Single-writer:
@@ -81,6 +82,34 @@ pub struct ProjectEvidence {
     pub stale_because: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness: Option<AnswerFreshness>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerFreshnessState {
+    Current,
+    Unconfirmed,
+    SnapshotOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerFreshness {
+    pub state: AnswerFreshnessState,
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl AnswerFreshness {
+    pub(crate) fn snapshot_only() -> Self {
+        Self {
+            state: AnswerFreshnessState::SnapshotOnly,
+            scope: "publication".to_owned(),
+            reason: Some("working_tree_unchecked".to_owned()),
+        }
+    }
 }
 
 /// Match a daemon receipt to a project selector without turning an ID/name
@@ -108,6 +137,12 @@ pub fn project_evidence_matches_selector(
     }
 }
 
+#[derive(Default)]
+struct ResponseEvidence {
+    project: Option<ProjectEvidence>,
+    projects: Vec<ProjectEvidence>,
+}
+
 tokio::task_local! {
     /// Selected-project evidence for the tool call currently being rendered.
     /// Scoped once per `tools/call` dispatch by [`with_project_evidence_scope`],
@@ -116,7 +151,7 @@ tokio::task_local! {
     /// the project that actually served — which may be an explicitly routed
     /// sibling, not the local home). Same bound-to-the-future pattern as the
     /// D23 connection-surface task-local.
-    static PROJECT_EVIDENCE: std::cell::RefCell<Option<ProjectEvidence>>;
+    static PROJECT_EVIDENCE: std::cell::RefCell<ResponseEvidence>;
 }
 
 /// Run one `tools/call` dispatch with the evidence slot bound.
@@ -125,14 +160,40 @@ where
     F: Future<Output = T>,
 {
     PROJECT_EVIDENCE
-        .scope(std::cell::RefCell::new(seed), future)
+        .scope(
+            std::cell::RefCell::new(ResponseEvidence {
+                project: seed,
+                projects: Vec::new(),
+            }),
+            future,
+        )
         .await
 }
 
 /// Overwrite the in-scope evidence with the daemon's receipt for this call.
 /// No-op outside a dispatch scope (direct unit-test calls, hook paths).
 pub fn record_project_evidence(evidence: ProjectEvidence) {
-    let _ = PROJECT_EVIDENCE.try_with(|cell| *cell.borrow_mut() = Some(evidence));
+    let _ = PROJECT_EVIDENCE.try_with(|cell| {
+        *cell.borrow_mut() = ResponseEvidence {
+            project: Some(evidence),
+            projects: Vec::new(),
+        };
+    });
+}
+
+pub(crate) fn record_project_evidence_set(projects: Vec<ProjectEvidence>) {
+    let _ = PROJECT_EVIDENCE.try_with(|cell| {
+        *cell.borrow_mut() = ResponseEvidence {
+            project: None,
+            projects,
+        };
+    });
+}
+
+pub(crate) fn current_project_evidence_set() -> Vec<ProjectEvidence> {
+    PROJECT_EVIDENCE
+        .try_with(|cell| cell.borrow().projects.clone())
+        .unwrap_or_default()
 }
 
 /// Put the secrets headline a `status` or `health` render led with on the
@@ -140,7 +201,7 @@ pub fn record_project_evidence(evidence: ProjectEvidence) {
 /// No-op outside a dispatch scope or when no evidence is in scope.
 pub fn record_secrets_warning(publication_generation: u64, warning: Option<String>) {
     let _ = PROJECT_EVIDENCE.try_with(|cell| {
-        if let Some(evidence) = cell.borrow_mut().as_mut()
+        if let Some(evidence) = cell.borrow_mut().project.as_mut()
             && evidence.generation == publication_generation
         {
             evidence.secrets_warning = warning;
@@ -154,14 +215,14 @@ pub fn record_secrets_warning(publication_generation: u64, warning: Option<Strin
 /// malformed, or failed daemon receipt cannot fall back to the adapter's home
 /// evidence and mislabel the response.
 pub fn clear_project_evidence() {
-    let _ = PROJECT_EVIDENCE.try_with(|cell| *cell.borrow_mut() = None);
+    let _ = PROJECT_EVIDENCE.try_with(|cell| *cell.borrow_mut() = ResponseEvidence::default());
 }
 
 /// Evidence for the response currently being built, if a dispatch scope is
 /// active and populated.
 pub fn current_project_evidence() -> Option<ProjectEvidence> {
     PROJECT_EVIDENCE
-        .try_with(|cell| cell.borrow().clone())
+        .try_with(|cell| cell.borrow().project.clone())
         .ok()
         .flatten()
 }
@@ -268,6 +329,7 @@ pub fn record_read_outcome(outcome: ReadOutcome) {
 /// distinct from the full `project_id: "unbound"` evidence emitted when the
 /// local adapter is observed but has no repository root.
 pub fn attach_project_evidence_meta(meta: &mut Option<MetaObject>) {
+    attach_project_evidence_set_meta(meta, &current_project_evidence_set());
     let meta = meta.get_or_insert_with(|| MetaObject(JsonObject::new()));
     if meta.0.contains_key(PROJECT_EVIDENCE_META_KEY) {
         return;
@@ -283,6 +345,19 @@ pub fn attach_project_evidence_meta(meta: &mut Option<MetaObject>) {
         }),
     };
     meta.0.insert(PROJECT_EVIDENCE_META_KEY.to_string(), value);
+}
+
+pub(crate) fn attach_project_evidence_set_meta(
+    meta: &mut Option<MetaObject>,
+    evidence: &[ProjectEvidence],
+) {
+    if !evidence.is_empty()
+        && let Ok(value) = serde_json::to_value(evidence)
+    {
+        meta.get_or_insert_with(|| MetaObject(JsonObject::new()))
+            .0
+            .insert(PROJECT_EVIDENCE_SET_META_KEY.to_owned(), value);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -371,6 +446,7 @@ mod tests {
             index_symbols: 1,
             stale_because: None,
             secrets_warning: Some("original warning".to_string()),
+            freshness: None,
         };
         with_project_evidence_scope(Some(evidence.clone()), async move {
             record_secrets_warning(2, Some("other warning".to_string()));
@@ -403,6 +479,7 @@ mod tests {
             index_symbols: 1,
             stale_because: None,
             secrets_warning: None,
+            freshness: None,
         };
 
         assert!(project_evidence_matches_selector(&evidence, Some("repo")));

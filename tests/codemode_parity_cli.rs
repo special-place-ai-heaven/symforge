@@ -19,7 +19,11 @@ fn symforge_bin() -> &'static str {
 
 fn build_fixture_repo() -> TempDir {
     let dir = TempDir::new().expect("fixture tempdir");
-    let root = dir.path();
+    write_fixture_repo(dir.path());
+    dir
+}
+
+fn write_fixture_repo(root: &Path) {
     std::fs::create_dir_all(root.join("src")).expect("mkdir src");
     std::fs::create_dir_all(root.join("docs")).expect("mkdir docs");
 
@@ -64,8 +68,6 @@ pub fn invoke_pipeline() -> usize {
         "# Engine Architecture\n\n`compute_rank` caps raw scores using `QueryConfig`.\n",
     )
     .expect("write docs/architecture.md");
-
-    dir
 }
 
 #[test]
@@ -232,11 +234,64 @@ fn ephemeral_code_cli_leaves_project_state_and_spill_directory_untouched() {
     assert_eq!(std::fs::read(snapshot).unwrap(), [12]);
     assert_eq!(std::fs::read_dir(state_dir).unwrap().count(), 1);
     assert_eq!(std::fs::read_dir(spill_dir.path()).unwrap().count(), 0);
+
+    let sibling = TempDir::new().unwrap();
+    assert!(
+        hidden_command("git")
+            .args(["init", "--quiet"])
+            .current_dir(sibling.path())
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let shared_name = sibling.path().join("src/engine.rs");
+    std::fs::create_dir(sibling.path().join("src")).unwrap();
+    std::fs::write(&shared_name, "pub fn sibling_ephemeral_route() {}\n").unwrap();
+    let absolute = serde_json::to_string(&shared_name).unwrap();
+    let source = format!(
+        "b = file_content(path={absolute})\na = file_content(path=\"src/engine.rs\")\n[b[\"content\"], a[\"content\"]]"
+    );
+    let output = hidden_command(symforge_bin())
+        .args(["code", "run", "-c", &source, "--ephemeral", "--root"])
+        .arg(repo.path())
+        .env("SYMFORGE_HOME", isolated_home.path())
+        .output()
+        .unwrap();
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{response}");
+    for (i, (root, marker)) in [
+        (sibling.path(), "sibling_ephemeral_route"),
+        (repo.path(), "compute_rank"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(response["value"][i].as_str().unwrap().contains(marker));
+        let project = &response["receipts"][i]["project"];
+        assert_eq!(
+            Path::new(project["canonical_root"].as_str().unwrap())
+                .canonicalize()
+                .unwrap(),
+            root.canonicalize().unwrap()
+        );
+        assert!(project["generation"].is_u64());
+    }
+    assert!(!sibling.path().join(".symforge").exists());
+    assert!(!isolated_home.path().join("daemon").exists());
+    assert_eq!(
+        std::fs::read(repo.path().join(".symforge/index.bin")).unwrap(),
+        [12]
+    );
 }
 
 #[test]
 fn warm_daemon_and_local_backend_return_identical_json_and_mask_secrets() {
-    let repo = build_fixture_repo();
+    let repo = tempfile::Builder::new()
+        .prefix("symforge-é-")
+        .tempdir()
+        .unwrap();
+    write_fixture_repo(repo.path());
     let daemon_home = TempDir::new().expect("daemon home");
     let control_state = ControlStateDir::new(daemon_home.path().to_path_buf());
 
@@ -246,7 +301,7 @@ fn warm_daemon_and_local_backend_return_identical_json_and_mask_secrets() {
         .build()
         .expect("tokio rt");
 
-    let (daemon_outcome, daemon_secret_outcome) = rt.block_on(async {
+    let (daemon_outcome, daemon_secret_outcome, daemon_hit, daemon_miss) = rt.block_on(async {
         let loopback = std::net::Ipv4Addr::LOCALHOST.to_string();
         let daemon = spawn_daemon_at(&loopback, &control_state)
             .await
@@ -286,8 +341,15 @@ txt = search_text(query="QueryConfig")
         .await
         .expect("join blocking");
 
+        let query = |path| {
+            let home = daemon_home.path();
+            let root = repo.path();
+            tokio::task::block_in_place(|| code_query_cli_receipt(home, root, false, path))
+        };
+        let hit = query("src/engine.rs");
+        let miss = query("src/batch1_missing.rs");
         let _ = daemon.shutdown_tx.send(());
-        out
+        (out.0, out.1, hit, miss)
     });
 
     let local_backend = LocalCodeBackend::open_read_only(repo.path()).expect("open local");
@@ -338,6 +400,50 @@ txt = search_text(query="QueryConfig")
         );
     }
     assert_eq!(daemon_secret_outcome.value, local_secret_outcome.value);
+
+    let local_home = TempDir::new().expect("local CLI state directory");
+    let local_hit = code_query_cli_receipt(local_home.path(), repo.path(), true, "src/engine.rs");
+    let local_miss = code_query_cli_receipt(
+        local_home.path(),
+        repo.path(),
+        true,
+        "src/batch1_missing.rs",
+    );
+    let root = repo.path().canonicalize().unwrap();
+    for (hit, miss) in [(&daemon_hit, &daemon_miss), (&local_hit, &local_miss)] {
+        assert_eq!(hit["status"], "ok");
+        assert_eq!(miss["status"], "error");
+        let mut generation = None;
+        for outcome in [hit, miss] {
+            let source = &outcome["receipt"]["project"];
+            let root_text = source["canonical_root"]
+                .as_str()
+                .expect("canonical receipt root");
+            assert!(root_text.contains('é'), "{root_text}");
+            assert_eq!(Path::new(root_text).canonicalize().unwrap(), root);
+            let observed = source["generation"].as_u64().unwrap();
+            assert!(observed > 0);
+            assert_eq!(*generation.get_or_insert(observed), observed);
+        }
+    }
+    assert_eq!(daemon_hit["value"], local_hit["value"]);
+    assert_eq!(daemon_miss["error"]["kind"], local_miss["error"]["kind"]);
+}
+
+fn code_query_cli_receipt(state: &Path, root: &Path, local: bool, path: &str) -> Value {
+    let mut query = hidden_command(symforge_bin());
+    query.env("SYMFORGE_HOME", state).current_dir(root);
+    if local {
+        query.env("SYMFORGE_NO_DAEMON", "1");
+    } else {
+        query.env_remove("SYMFORGE_NO_DAEMON");
+    }
+    let output = query
+        .args(["q", "file_content", "-a", &format!("path={path}")])
+        .output()
+        .expect("run CLI query");
+    assert_eq!(output.status.success(), path == "src/engine.rs");
+    serde_json::from_slice(&output.stdout).expect("CLI JSON")
 }
 
 const NOTE_SCRIPT: &str = "hits = search_symbols(query='compute_rank', limit=500)

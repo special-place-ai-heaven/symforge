@@ -8,7 +8,8 @@
 //!    authenticated local SymForge daemon without spawning a background daemon.
 //! 3. Closures / mock backends for isolated sandbox containment tests.
 
-use std::collections::{BTreeSet, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -24,7 +25,57 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::catalog::CodeReadOp;
+use crate::index_lifecycle::activation::{ProjectSourceAuthority, project_source_authority};
+use crate::index_lifecycle::guidance::freshen::{Claim, observed_publication};
 use crate::index_lifecycle::guidance::withheld::WithheldMeta;
+use crate::protocol::result_status::{AnswerFreshness, AnswerFreshnessState, ProjectEvidence};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnavailableReceiptReason {
+    NoSourceEvidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum SourceReceipt {
+    Project { project: Box<ProjectEvidence> },
+    Unavailable { reason: UnavailableReceiptReason },
+}
+
+impl Default for SourceReceipt {
+    fn default() -> Self {
+        Self::Unavailable {
+            reason: UnavailableReceiptReason::NoSourceEvidence,
+        }
+    }
+}
+
+impl SourceReceipt {
+    fn for_publication(
+        repo_root: Option<&Path>,
+        project_name: &str,
+        generation: &PublishedGeneration,
+    ) -> Self {
+        let Some(root) = repo_root else {
+            return Self::default();
+        };
+        Self::Project {
+            project: Box::new(crate::daemon::snapshot_project_evidence(
+                root,
+                project_name,
+                generation,
+            )),
+        }
+    }
+
+    pub(crate) fn project(&self) -> Option<&ProjectEvidence> {
+        match self {
+            Self::Project { project } => Some(project),
+            Self::Unavailable { .. } => None,
+        }
+    }
+}
 
 /// Error returned by a [`CodeReadBackend`] when a query is refused or invalid.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +86,8 @@ pub struct CodeBackendError {
     pub withheld: Vec<WithheldMeta>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<SourceReceipt>,
 }
 
 impl CodeBackendError {
@@ -49,6 +102,7 @@ impl CodeBackendError {
             },
             withheld: Vec::new(),
             notes: Vec::new(),
+            receipt: None,
         }
     }
 
@@ -59,6 +113,7 @@ impl CodeBackendError {
             message: message.into(),
             withheld: Vec::new(),
             notes: Vec::new(),
+            receipt: None,
         }
     }
 }
@@ -80,10 +135,21 @@ pub struct DaemonCodeQueryRequest {
     pub kwargs: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_project: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub already_listed: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+}
+
+impl DaemonCodeQueryRequest {
+    pub(crate) fn project_selector(&self) -> Option<&str> {
+        self.project
+            .as_deref()
+            .or_else(|| self.kwargs.get("project").and_then(Value::as_str))
+            .filter(|value| !value.trim().is_empty())
+    }
 }
 
 /// Observed omissions from one row-producing call, separate from its script value.
@@ -131,6 +197,7 @@ pub struct CodeReadResult {
     pub completeness: CodeReadCompleteness,
     pub withheld: Vec<WithheldMeta>,
     pub notes: Vec<String>,
+    pub receipt: SourceReceipt,
 }
 
 /// Wire reply returned by `POST /v1/sessions/{session_id}/code-query`.
@@ -145,10 +212,29 @@ pub enum DaemonCodeQueryResponse {
         withheld: Vec<WithheldMeta>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         notes: Vec<String>,
+        receipt: SourceReceipt,
     },
     Error {
         error: CodeBackendError,
     },
+}
+
+impl From<Result<CodeReadResult, CodeBackendError>> for DaemonCodeQueryResponse {
+    fn from(result: Result<CodeReadResult, CodeBackendError>) -> Self {
+        match result {
+            Ok(result) => Self::Ok {
+                value: result.value,
+                completeness: result.completeness,
+                withheld: result.withheld,
+                notes: result.notes,
+                receipt: result.receipt,
+            },
+            Err(mut error) => {
+                error.receipt.get_or_insert_with(SourceReceipt::default);
+                Self::Error { error }
+            }
+        }
+    }
 }
 
 /// Transport-neutral read-only query backend for `CodeModeRunner` and `symforge q`.
@@ -170,6 +256,7 @@ pub trait CodeReadBackend: Send + Sync {
             completeness: CodeReadCompleteness::default(),
             withheld: Vec::new(),
             notes: Vec::new(),
+            receipt: SourceReceipt::default(),
         })
     }
 
@@ -203,10 +290,13 @@ where
 pub struct LocalCodeBackend {
     index: SharedIndex,
     repo_root: Option<PathBuf>,
+    source_authority: Option<Arc<ProjectSourceAuthority>>,
     project_name: String,
     project_state_dir: Option<crate::domain::ProjectStateDir>,
     project_binding: Option<Arc<Mutex<LocalCodeBinding>>>,
     pinned_snapshot: Mutex<Option<(Arc<PublishedGeneration>, Arc<PublishedSourceSet>)>>,
+    read_admission: Option<bool>,
+    read_backends: Mutex<HashMap<PathBuf, Arc<LocalCodeBackend>>>,
 }
 
 pub(crate) struct LocalCodeBinding {
@@ -224,17 +314,53 @@ impl LocalCodeBackend {
     ) -> Self {
         Self {
             index,
+            source_authority: repo_root.as_deref().map(project_source_authority),
             repo_root,
             project_name: project_name.into(),
             project_state_dir,
             project_binding: None,
             pinned_snapshot: Mutex::new(None),
+            read_admission: None,
+            read_backends: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(crate) fn with_source_authority(
+        mut self,
+        authority: Option<Arc<ProjectSourceAuthority>>,
+    ) -> Self {
+        self.source_authority = authority;
+        self
     }
 
     pub(crate) fn for_project_binding(mut self, binding: Arc<Mutex<LocalCodeBinding>>) -> Self {
         self.project_binding = Some(binding);
         self
+    }
+
+    pub(crate) fn with_read_admission(mut self, ephemeral: bool) -> Self {
+        self.read_admission = Some(ephemeral);
+        self
+    }
+
+    fn matches_project(&self, selector: &str) -> bool {
+        let Some(root) = self.repo_root.as_deref() else {
+            return false;
+        };
+        if selector.starts_with("project-v1-") {
+            crate::daemon::project_key(root) == selector
+        } else {
+            selector == self.project_name
+        }
+    }
+
+    pub(crate) fn for_explicit_project(mut self, selector: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.matches_project(selector),
+            "The project selector does not match the local checkout"
+        );
+        self.read_admission = None;
+        Ok(self)
     }
 
     fn snapshot_pair(
@@ -357,7 +483,168 @@ impl LocalCodeBackend {
             Some(binding.canonical_root),
             project_name,
             project_state_dir,
-        ))
+        )
+        .with_source_authority(Some(source_authority))
+        .with_read_admission(ephemeral))
+    }
+
+    fn route_local_paths(
+        &self,
+        op: CodeReadOp,
+        args: &mut Map<String, Value>,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Arc<Self>>, CodeBackendError> {
+        use super::read_routes::{
+            admit_relative_read, classify_read_path, discover_read_checkout, relative_to_checkout,
+            visit_read_paths,
+        };
+
+        let selector = args
+            .get("project")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned);
+        if selector
+            .as_deref()
+            .is_some_and(|value| !self.matches_project(value))
+        {
+            return Err(CodeBackendError::refusal(
+                "project_routing",
+                "The project selector does not match the local checkout",
+            ));
+        }
+        let admission = self.read_admission.filter(|_| selector.is_none());
+        let home = self.repo_root.as_deref();
+        let mut selected: Option<Arc<Self>> = None;
+        let mut home_used = false;
+        let conflict = || {
+            CodeBackendError::refusal(
+                "project_routing",
+                "All paths in one read must resolve to one repository",
+            )
+        };
+        visit_read_paths(op, args, |raw| {
+            if raw.is_empty() {
+                return Ok(());
+            }
+            let path = Path::new(raw);
+            if !classify_read_path(path)? {
+                home_used = true;
+                if selected.is_some() {
+                    return Err(conflict());
+                }
+                return Ok(());
+            }
+            if let Some((root, relative)) = home
+                .and_then(|root| relative_to_checkout(path, root).map(|relative| (root, relative)))
+            {
+                let authority = self.source_authority.as_deref().ok_or_else(|| {
+                    CodeBackendError::refusal(
+                        "project_routing",
+                        "The local repository root is unverified",
+                    )
+                })?;
+                match admit_relative_read(root, authority, &relative) {
+                    Ok(path) => {
+                        if selected.is_some() {
+                            return Err(conflict());
+                        }
+                        home_used = true;
+                        *raw = path;
+                        return Ok(());
+                    }
+                    Err(error) if admission.is_some() && error.kind == "nested_checkout" => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let ephemeral = admission.ok_or_else(|| {
+                CodeBackendError::refusal(
+                    "project_routing",
+                    "The absolute path is outside the selected repository",
+                )
+            })?;
+            if home_used {
+                return Err(conflict());
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(CodeBackendError::refusal(
+                    "timeout",
+                    "The local read deadline expired",
+                ));
+            }
+            let binding = discover_read_checkout(path)?;
+            let root = binding.canonical_root;
+            if selected
+                .as_ref()
+                .is_some_and(|backend| backend.repo_root.as_deref() != Some(&root))
+            {
+                return Err(conflict());
+            }
+            let relative = relative_to_checkout(path, &root).ok_or_else(|| {
+                CodeBackendError::refusal(
+                    "invalid_path",
+                    "The path does not match the admitted checkout",
+                )
+            })?;
+            let mut backends = self.read_backends.lock();
+            let backend = if let Some(backend) = backends.get(&root) {
+                let authority = backend.source_authority.as_deref().expect("admitted root");
+                *raw = admit_relative_read(&root, authority, &relative)?;
+                Arc::clone(backend)
+            } else {
+                let authority = project_source_authority(&root);
+                *raw = admit_relative_read(&root, &authority, &relative)?;
+                let backend = Self::open(&root, ephemeral).map_err(|_| {
+                    CodeBackendError::refusal(
+                        "project_routing",
+                        "The checkout could not be opened for reading",
+                    )
+                })?;
+                authority.verify_physical_root_anchor().map_err(|_| {
+                    CodeBackendError::refusal(
+                        "invalid_path",
+                        "The checkout root changed during read admission",
+                    )
+                })?;
+                let backend = Arc::new(backend.with_source_authority(Some(authority)));
+                backends.insert(root, Arc::clone(&backend));
+                backend
+            };
+            selected = Some(backend);
+            Ok(())
+        })?;
+        Ok(selected)
+    }
+
+    fn execute_local_read(
+        &self,
+        op: CodeReadOp,
+        mut kwargs: Map<String, Value>,
+        already_listed: &BTreeSet<String>,
+        deadline: Option<Instant>,
+    ) -> Result<CodeReadResult, CodeBackendError> {
+        let routed = self.route_local_paths(op, &mut kwargs, deadline)?;
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(CodeBackendError::refusal(
+                "timeout",
+                "The local read deadline expired",
+            ));
+        }
+        let backend = routed.as_deref().unwrap_or(self);
+        let (generation, source_set) = backend.snapshot_pair()?;
+        execute_op_on_generation_until(
+            op,
+            kwargs,
+            already_listed,
+            &generation,
+            &source_set,
+            backend.repo_root.as_deref(),
+            &backend.project_name,
+            &|path| backend.bump_commitment_frecency(path),
+            deadline,
+            backend.source_authority.as_deref(),
+            Some(&backend.index),
+        )
     }
 
     fn bump_commitment_frecency(&self, path: &str) {
@@ -388,17 +675,7 @@ impl CodeReadBackend for LocalCodeBackend {
         kwargs: Map<String, Value>,
         already_listed: &BTreeSet<String>,
     ) -> Result<CodeReadResult, CodeBackendError> {
-        let (generation, source_set) = self.snapshot_pair()?;
-        execute_op_on_generation(
-            op,
-            kwargs,
-            already_listed,
-            &generation,
-            &source_set,
-            self.repo_root.as_deref(),
-            &self.project_name,
-            &|path| self.bump_commitment_frecency(path),
-        )
+        self.execute_local_read(op, kwargs, already_listed, None)
     }
 
     fn execute_op_with_deadline(
@@ -408,22 +685,12 @@ impl CodeReadBackend for LocalCodeBackend {
         already_listed: &BTreeSet<String>,
         deadline: Instant,
     ) -> Result<CodeReadResult, CodeBackendError> {
-        let (generation, source_set) = self.snapshot_pair()?;
-        execute_op_on_generation_until(
-            op,
-            kwargs,
-            already_listed,
-            &generation,
-            &source_set,
-            self.repo_root.as_deref(),
-            &self.project_name,
-            &|path| self.bump_commitment_frecency(path),
-            Some(deadline),
-        )
+        self.execute_local_read(op, kwargs, already_listed, Some(deadline))
     }
 
     fn invalidate_cached_generation(&self) {
         self.pinned_snapshot.lock().take();
+        self.read_backends.lock().clear();
     }
 }
 
@@ -453,6 +720,8 @@ pub fn execute_op_on_generation(
         project_name,
         on_commitment_read,
         None,
+        None,
+        None,
     )
 }
 
@@ -467,39 +736,250 @@ pub(crate) fn execute_op_on_generation_until(
     project_name: &str,
     on_commitment_read: &dyn Fn(&str),
     deadline: Option<Instant>,
+    authority: Option<&ProjectSourceAuthority>,
+    index: Option<&SharedIndex>,
 ) -> Result<CodeReadResult, CodeBackendError> {
     let mut completeness = CodeReadCompleteness::default();
     let mut withheld = Vec::new();
     let mut notes = Vec::new();
+    let mut receipt = SourceReceipt::for_publication(repo_root, project_name, generation);
+    let scope = receipt.project().map(|project| project.project_id.as_str());
+    let already_listed = already_listed
+        .iter()
+        .filter_map(|path| match path.split_once('\0') {
+            Some((project_id, path)) => (Some(project_id) == scope).then_some(path.to_owned()),
+            None => Some(path.to_owned()),
+        })
+        .collect();
+    let exact = is_exact_read(op);
+    let paths = RefCell::new(BTreeSet::new());
+    let disk_read = Cell::new(false);
+    let max_tokens = kwargs.get("max_tokens").and_then(Value::as_u64);
+    let historical = matches!(
+        op,
+        CodeReadOp::WhatChanged | CodeReadOp::DiffSymbols | CodeReadOp::DetectImpact
+    ) || (op == CodeReadOp::SearchKnowledge
+        && kwargs
+            .get("source_scope")
+            .and_then(Value::as_str)
+            .is_some_and(|scope| scope != "current"));
     let value = execute_value_on_generation(
         op,
         kwargs,
-        already_listed,
+        &already_listed,
         generation,
         source_set,
         repo_root,
         project_name,
-        on_commitment_read,
+        &|path| {
+            if exact {
+                paths.borrow_mut().insert(path.to_owned());
+            }
+            on_commitment_read(path);
+        },
         &mut completeness,
         &mut withheld,
         &mut notes,
         deadline,
-    )
-    .map_err(|mut error| {
-        for meta in std::mem::take(&mut withheld) {
-            if !error.withheld.contains(&meta) {
-                error.withheld.push(meta);
+        authority,
+        &disk_read,
+    );
+    let mut value = match value {
+        Ok(value) => value,
+        Err(mut error) => {
+            for meta in std::mem::take(&mut withheld) {
+                if !error.withheld.contains(&meta) {
+                    error.withheld.push(meta);
+                }
+            }
+            error.notes = std::mem::take(&mut notes);
+            error.receipt = Some(receipt);
+            return Err(error);
+        }
+    };
+    let paths = paths.into_inner();
+    if let SourceReceipt::Project { project } = &mut receipt
+        && !paths.is_empty()
+    {
+        let scope = if disk_read.get() {
+            "disk_file"
+        } else {
+            "target_files"
+        };
+        let current = disk_read.get()
+            || confirm_pinned_paths(
+                generation,
+                authority,
+                paths.iter().map(String::as_str),
+                deadline,
+            );
+        project.freshness = Some(AnswerFreshness {
+            state: if current {
+                AnswerFreshnessState::Current
+            } else {
+                AnswerFreshnessState::Unconfirmed
+            },
+            scope: scope.to_owned(),
+            reason: (!current).then(|| "target_bytes_unconfirmed".to_owned()),
+        });
+        if !current {
+            let caveat =
+                "Target file freshness could not be confirmed against the pinned publication.";
+            let field = match op {
+                CodeReadOp::FileContent => Some("content"),
+                CodeReadOp::FileContext => Some("rendered"),
+                _ => None,
+            };
+            if let Some(text) = field.and_then(|field| value.get_mut(field))
+                && let Value::String(body) = text
+            {
+                *body = crate::index_lifecycle::guidance::freshen::close_targeted_read(
+                    std::mem::take(body),
+                    &[caveat.to_owned()],
+                    max_tokens,
+                );
+            } else {
+                notes.push(caveat.to_owned());
             }
         }
-        error.notes = std::mem::take(&mut notes);
-        error
-    })?;
+    } else if let SourceReceipt::Project { project } = &mut receipt
+        && is_search_read(op)
+    {
+        let rows = value.as_array().map(Vec::as_slice).unwrap_or_default();
+        let claim = Claim::whole_if(rows.is_empty() || completeness.is_empty());
+        project.freshness = Some(match claim {
+            Claim::Whole => AnswerFreshness {
+                state: AnswerFreshnessState::SnapshotOnly,
+                scope: "query_scope".to_owned(),
+                reason: Some(
+                    if index.is_some_and(|shared| observed_publication(shared).is_none()) {
+                        "working_tree_observations_lost"
+                    } else {
+                        "working_tree_scope_unchecked"
+                    }
+                    .to_owned(),
+                ),
+            },
+            Claim::Rows => {
+                let paths: Option<BTreeSet<&str>> =
+                    rows.iter().map(|row| row.get("path")?.as_str()).collect();
+                let confirmed = paths.is_some_and(|paths| {
+                    confirm_pinned_paths(generation, authority, paths, deadline)
+                });
+                AnswerFreshness {
+                    state: if confirmed {
+                        AnswerFreshnessState::Current
+                    } else {
+                        AnswerFreshnessState::Unconfirmed
+                    },
+                    scope: "result_rows".to_owned(),
+                    reason: (!confirmed).then(|| "result_bytes_unconfirmed".to_owned()),
+                }
+            }
+        });
+    } else if let SourceReceipt::Project { project } = &mut receipt
+        && historical
+        && let Some(freshness) = project.freshness.as_mut()
+    {
+        freshness.scope = "selected_sources".to_owned();
+        freshness.reason = Some("historical_or_mixed_sources".to_owned());
+    }
     Ok(CodeReadResult {
         value,
         completeness,
         withheld,
         notes,
+        receipt,
     })
+}
+
+pub(crate) fn is_search_read(op: CodeReadOp) -> bool {
+    matches!(
+        op,
+        CodeReadOp::SearchText
+            | CodeReadOp::SearchSymbols
+            | CodeReadOp::SearchFiles
+            | CodeReadOp::FindReferences
+            | CodeReadOp::FindDependents
+    )
+}
+
+pub(crate) fn is_exact_read(op: CodeReadOp) -> bool {
+    matches!(
+        op,
+        CodeReadOp::FileContent
+            | CodeReadOp::GetSymbol
+            | CodeReadOp::FileContext
+            | CodeReadOp::SymbolContext
+            | CodeReadOp::InspectMatch
+    )
+}
+
+pub(crate) fn confirm_pinned_paths<'a>(
+    generation: &PublishedGeneration,
+    authority: Option<&ProjectSourceAuthority>,
+    paths: impl IntoIterator<Item = &'a str>,
+    deadline: Option<Instant>,
+) -> bool {
+    use crate::index_lifecycle::guidance::freshen::ANSWER_CHECK_FILE_BOUND;
+    let Some(authority) = authority else {
+        return false;
+    };
+    let mut total_bytes_left = crate::domain::index::HARD_SKIP_BYTES as usize;
+    let mut compared = 0;
+    for path in paths {
+        let Some(file) = generation.live.get_file(path) else {
+            return false;
+        };
+        let len = file.content.len();
+        if compared == ANSWER_CHECK_FILE_BOUND || len > total_bytes_left {
+            return false;
+        }
+        if !observe_exact_bytes(authority, path, len, deadline).is_ok_and(|bytes| {
+            bytes.is_some_and(|bytes| crate::hash::digest_hex(&bytes) == file.content_hash)
+        }) {
+            return false;
+        }
+        total_bytes_left -= len;
+        compared += 1;
+    }
+    compared > 0 && authority.verify_physical_root_anchor().is_ok()
+}
+
+fn observe_exact_bytes(
+    authority: &ProjectSourceAuthority,
+    path: &str,
+    byte_limit: usize,
+    deadline: Option<Instant>,
+) -> Result<Option<Vec<u8>>, CodeBackendError> {
+    let timeout = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
+    let timeout_error = || CodeBackendError::refusal("timeout", "Exact file observation timed out");
+    if timeout() {
+        return Err(timeout_error());
+    }
+    let byte_limit = byte_limit.min(crate::domain::index::HARD_SKIP_BYTES as usize);
+    let observation = authority
+        .with_source_anchor_read(|lease| {
+            crate::index_lifecycle::physical_root::observe_stable_regular_beneath(
+                lease,
+                Path::new(path),
+                byte_limit,
+            )
+        })
+        .and_then(|observation| {
+            authority.verify_physical_root_anchor()?;
+            Ok(observation)
+        })
+        .map_err(|_| {
+            CodeBackendError::refusal(
+                "source_unconfirmed",
+                "Could not safely observe the file beneath the admitted repository root",
+            )
+        })?;
+    if timeout() {
+        return Err(timeout_error());
+    }
+    Ok(observation.and_then(|file| file.bytes))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -516,6 +996,8 @@ fn execute_value_on_generation(
     withheld: &mut Vec<WithheldMeta>,
     notes: &mut Vec<String>,
     deadline: Option<Instant>,
+    authority: Option<&ProjectSourceAuthority>,
+    disk_read: &Cell<bool>,
 ) -> Result<Value, CodeBackendError> {
     // Strip optional caller `project` if present after routing.
     kwargs.remove("project");
@@ -1440,11 +1922,24 @@ fn execute_value_on_generation(
                 {
                     return Err(file_not_found(generation, &input.path));
                 }
-                let mut metadata = Vec::new();
-                crate::protocol::read_gate::observe_disk_beneath_recording(
-                    generation.live.as_ref(),
-                    root,
+                let authority = authority.ok_or_else(|| {
+                    CodeBackendError::refusal(
+                        "source_unconfirmed",
+                        "Repository root is unconfirmed",
+                    )
+                })?;
+                let bytes = observe_exact_bytes(
+                    authority,
                     &input.path,
+                    crate::domain::index::HARD_SKIP_BYTES as usize,
+                    deadline,
+                )?
+                .ok_or_else(|| file_not_found(generation, &input.path))?;
+                let mut metadata = Vec::new();
+                let admitted = crate::index_lifecycle::guidance::read_gate::admit_bytes_with(
+                    generation.live.as_ref(),
+                    &input.path,
+                    bytes,
                     &mut |meta| metadata.push(meta),
                 )
                 .map_err(|message| CodeBackendError {
@@ -1452,7 +1947,10 @@ fn execute_value_on_generation(
                     message,
                     withheld: metadata,
                     notes: Vec::new(),
-                })?
+                    receipt: None,
+                })?;
+                disk_read.set(true);
+                admitted
             } else {
                 return Err(file_not_found(generation, &input.path));
             };
@@ -1562,6 +2060,7 @@ fn execute_value_on_generation(
                         message,
                         withheld: metadata,
                         notes: Vec::new(),
+                        receipt: None,
                     })?;
                     if crate::discovery::is_binary_content(&admitted.real_bytes)
                         || crate::knowledge::detect_lfs_pointer(&admitted.real_bytes).is_some()
@@ -3912,6 +4411,7 @@ fn direct_read_refusal(live: &LiveIndex, path: &str) -> Option<CodeBackendError>
         message,
         withheld,
         notes: Vec::new(),
+        receipt: None,
     })
 }
 
@@ -3928,9 +4428,9 @@ pub struct DaemonCodeBackend {
     handle: tokio::runtime::Handle,
     session: crate::daemon::DaemonSessionClient,
     project_override: Option<String>,
+    default_project: Option<String>,
     owns_session: bool,
     closed: Mutex<bool>,
-    last_evidence: Mutex<Option<crate::protocol::result_status::ProjectEvidence>>,
 }
 
 impl DaemonCodeBackend {
@@ -3957,9 +4457,9 @@ impl DaemonCodeBackend {
             handle,
             session,
             project_override,
+            default_project: None,
             owns_session: false,
             closed: Mutex::new(false),
-            last_evidence: Mutex::new(None),
         }
     }
 
@@ -3975,15 +4475,15 @@ impl DaemonCodeBackend {
             handle,
             session,
             project_override,
+            default_project: None,
             owns_session: true,
             closed: Mutex::new(false),
-            last_evidence: Mutex::new(None),
         }
     }
 
-    /// Returns the most recent `ProjectEvidence` receipt observed from `/code-query`.
-    pub fn take_last_evidence(&self) -> Option<crate::protocol::result_status::ProjectEvidence> {
-        self.last_evidence.lock().take()
+    pub(crate) fn with_default_project(mut self, project: Option<String>) -> Self {
+        self.default_project = project;
+        self
     }
 
     pub fn close_best_effort(&self) {
@@ -4029,20 +4529,17 @@ impl CodeReadBackend for DaemonCodeBackend {
             op,
             kwargs,
             project: self.project_override.clone(),
+            default_project: self.default_project.clone(),
             already_listed: already_listed.clone(),
             timeout_ms: None,
         };
         let session = self.session.clone();
-        let (result, evidence) = self.handle.block_on(async move {
+        self.handle.block_on(async move {
             session
                 .call_code_query_with_completeness(&req)
                 .await
                 .map_err(|e| CodeBackendError::refusal("daemon_transport", e.to_string()))
-        })?;
-        if let Some(ev) = evidence {
-            *self.last_evidence.lock() = Some(ev);
-        }
-        result
+        })?
     }
 
     fn execute_op_with_deadline(
@@ -4062,13 +4559,14 @@ impl CodeReadBackend for DaemonCodeBackend {
             op,
             kwargs,
             project: self.project_override.clone(),
+            default_project: self.default_project.clone(),
             already_listed: already_listed.clone(),
             timeout_ms: Some(
                 u64::try_from(timeout.as_millis().saturating_add(1)).unwrap_or(u64::MAX),
             ),
         };
         let session = self.session.clone();
-        let (result, evidence) = self.handle.block_on(async move {
+        self.handle.block_on(async move {
             tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
                 session.call_code_query_with_completeness(&req),
@@ -4076,11 +4574,7 @@ impl CodeReadBackend for DaemonCodeBackend {
             .await
             .map_err(|_| timeout_error())?
             .map_err(|error| CodeBackendError::refusal("daemon_transport", error.to_string()))
-        })?;
-        if let Some(ev) = evidence {
-            *self.last_evidence.lock() = Some(ev);
-        }
-        result
+        })?
     }
 }
 
@@ -4110,7 +4604,21 @@ mod refusal_predicate_tests {
     #[test]
     fn snapshot_pair_pins_a_generation_only_once_it_is_ready() {
         let repo = tempfile::tempdir().unwrap();
-        std::fs::write(repo.path().join("lib.rs"), "fn ready() {}\n").unwrap();
+        let path = repo.path().join("lib.rs");
+        let original = b"fn ready() {}\n";
+        let changed = b"fn moved() {}\n";
+        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::write(&path, original).unwrap();
+        let restore_stamp = || {
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+        };
+        restore_stamp();
+        assert_eq!(original.len(), changed.len());
         let shared = LiveIndex::load(repo.path()).unwrap();
         let settled = std::mem::replace(
             &mut shared.write().snapshot_verify_state,
@@ -4135,6 +4643,85 @@ mod refusal_predicate_tests {
             .as_ref()
             .map(|pair| Arc::clone(&pair.0));
         assert!(pinned.is_some_and(|pinned| Arc::ptr_eq(&pinned, &ready)));
+
+        use crate::protocol::result_status::AnswerFreshnessState;
+
+        let read = || {
+            let args = json!({"path": "lib.rs"}).as_object().unwrap().clone();
+            let result = backend
+                .execute_op_with_completeness(CodeReadOp::FileContent, args, &BTreeSet::new())
+                .unwrap();
+            assert!(
+                result.value["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fn ready() {}")
+            );
+            let source = result.receipt.project().expect("pinned project receipt");
+            assert_eq!(source.generation, ready.publication_generation);
+            source.freshness.as_ref().expect("answer freshness").state
+        };
+        assert_eq!(read(), AnswerFreshnessState::Current);
+
+        std::fs::write(&path, changed).unwrap();
+        restore_stamp();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), stamp);
+        assert_eq!(read(), AnswerFreshnessState::Unconfirmed);
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read(), AnswerFreshnessState::Unconfirmed);
+
+        std::fs::write(&path, original).unwrap();
+        restore_stamp();
+        std::fs::rename(&path, repo.path().join("renamed.rs")).unwrap();
+        assert_eq!(read(), AnswerFreshnessState::Unconfirmed);
+
+        std::fs::write(&path, original).unwrap();
+        restore_stamp();
+        let mut replacement = tempfile::NamedTempFile::new_in(repo.path()).unwrap();
+        std::io::Write::write_all(&mut replacement, changed).unwrap();
+        replacement.as_file().set_modified(stamp).unwrap();
+        replacement.persist(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), stamp);
+        assert_eq!(read(), AnswerFreshnessState::Unconfirmed);
+
+        shared.reload(repo.path()).unwrap();
+        assert!(
+            shared.published_generation().publication_generation > ready.publication_generation
+        );
+        assert_eq!(read(), AnswerFreshnessState::Unconfirmed);
+    }
+
+    #[test]
+    fn exact_disk_fallback_receipt_does_not_expose_a_masked_value() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join("src")).unwrap();
+        std::fs::write(repo.path().join("src/lib.rs"), "fn ready() {}\n").unwrap();
+        let backend = LocalCodeBackend::open_read_only(repo.path()).unwrap();
+        let (pinned, _) = backend.snapshot_pair().unwrap();
+        let synthetic = ["sk", "proj", &"0123456789".repeat(5)].join("-");
+        let key = ["OPENAI_API", "_KEY"].concat();
+        std::fs::write(repo.path().join("src/.env"), format!("{key}={synthetic}\n")).unwrap();
+        assert!(pinned.live.get_file("src/.env").is_none());
+
+        let result = backend
+            .execute_op_with_completeness(
+                CodeReadOp::FileContent,
+                json!({"path": "src/.env"}).as_object().unwrap().clone(),
+                &BTreeSet::new(),
+            )
+            .unwrap();
+        let rendered = result.value["content"].as_str().unwrap();
+        assert!(!rendered.contains(&synthetic));
+        assert!(rendered.contains(&"*".repeat(synthetic.len())));
+        assert!(
+            !serde_json::to_string(&result.receipt)
+                .unwrap()
+                .contains(&synthetic)
+        );
+        let project = result.receipt.project().expect("disk read root receipt");
+        assert_eq!(project.generation, pinned.publication_generation);
+        assert_eq!(project.freshness.as_ref().unwrap().scope, "disk_file");
     }
 
     #[test]

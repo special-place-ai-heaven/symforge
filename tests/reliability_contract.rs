@@ -194,7 +194,11 @@ fn stabilize(client: &mut StdioClient) {
             let b = evidence(&client.call("status", json!({}))).clone();
             let x = client.call("search_symbols", json!({ "query": "short_a" }));
             let y = client.call("search_symbols", json!({ "query": "leaf" }));
-            if a == b && is_bound(&a) && evidence(&x) == evidence(&y) && evidence(&x) == &a {
+            let mut query_publication = evidence(&x).clone();
+            if let Some(fields) = query_publication.as_object_mut() {
+                fields.remove("freshness");
+            }
+            if a == b && is_bound(&a) && evidence(&x) == evidence(&y) && query_publication == a {
                 return;
             }
         }

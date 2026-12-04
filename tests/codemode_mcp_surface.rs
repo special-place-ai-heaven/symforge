@@ -193,29 +193,43 @@ async fn code_execute_text(server: &SymForgeServer, code: &str) -> String {
     first_text_block(&res).to_owned()
 }
 
+fn lean_value_before_receipts(text: &str) -> &str {
+    text.split_once("\n\nSource receipts")
+        .expect("source receipt section after the lean value")
+        .0
+}
+
 #[tokio::test]
 async fn code_execute_renders_search_references_and_symbol_reads_as_lean_text() {
     let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
     let (_dir, server) = build_server_fixture();
 
     assert_eq!(
-        code_execute_text(&server, r#"search_symbols(query="add_pair")"#).await,
+        lean_value_before_receipts(
+            &code_execute_text(&server, r#"search_symbols(query="add_pair")"#).await
+        ),
         "end_line\tkind\tname\tstart_line\ttier\n@ src/math.rs\n3\tfn\tadd_pair\t1\texact"
     );
     assert_eq!(
-        code_execute_text(&server, r#"find_references(name="add_pair")"#).await,
+        lean_value_before_receipts(
+            &code_execute_text(&server, r#"find_references(name="add_pair")"#).await
+        ),
         "caller_kind\tenclosing_line\tenclosing_symbol\tline\ttext\n@ src/math.rs\nfn\t5\tsum_triple\t6\t    add_pair(add_pair(x, y), z)\nfn\t5\tsum_triple\t6\t    add_pair(add_pair(x, y), z)"
     );
     assert_eq!(
-        code_execute_text(
-            &server,
-            r#"get_symbol(path="src/math.rs", name="add_pair")"#
-        )
-        .await,
+        lean_value_before_receipts(
+            &code_execute_text(
+                &server,
+                r#"get_symbol(path="src/math.rs", name="add_pair")"#
+            )
+            .await
+        ),
         "@ end_line=3\tkind=fn\tname=add_pair\tpath=src/math.rs\tstart_line=1\tsymbol_line=1\nsource:\npub fn add_pair(a: i32, b: i32) -> i32 {\n    a + b\n}"
     );
     assert_eq!(
-        code_execute_text(&server, r#"find_references(name="add_pair", context=1)"#).await,
+        lean_value_before_receipts(
+            &code_execute_text(&server, r#"find_references(name="add_pair", context=1)"#).await
+        ),
         "@ caller_kind=fn\tenclosing_line=5\tenclosing_symbol=sum_triple\tline=6\tpath=src/math.rs\ttext=    add_pair(add_pair(x, y), z)\ncontext:\n5: pub fn sum_triple(x: i32, y: i32, z: i32) -> i32 {\n6:     add_pair(add_pair(x, y), z)\n7: }\n@ caller_kind=fn\tenclosing_line=5\tenclosing_symbol=sum_triple\tline=6\tpath=src/math.rs\ttext=    add_pair(add_pair(x, y), z)\ncontext:\n5: pub fn sum_triple(x: i32, y: i32, z: i32) -> i32 {\n6:     add_pair(add_pair(x, y), z)\n7: }"
     );
     assert_eq!(
@@ -230,7 +244,10 @@ fn assert_bare_count_keeps_notice(text: &str) {
     let (value, notices) = text
         .split_once("\n\nHost-call completeness: ")
         .unwrap_or_else(|| panic!("missing completeness suffix: {text}"));
-    assert_eq!(value, "1");
+    assert_eq!(
+        value.split_once("\n\n").map_or(value, |(value, _)| value),
+        "1"
+    );
     let notices: Value = serde_json::from_str(notices).expect("notices json");
     assert_eq!(notices["notices"][0]["op"], "find_references");
     assert_eq!(notices["notices"][0]["omitted_rows"], 1);
@@ -597,6 +614,7 @@ fn code_runner_caps_examples_from_backends_with_per_call_budgets() {
                 value: self.execute_op(op, kwargs)?,
                 withheld: Vec::new(),
                 notes: Vec::new(),
+                receipt: Default::default(),
             })
         }
     }
@@ -645,9 +663,14 @@ async fn daemon_proxied_code_execute_keeps_completeness_notices_for_a_bare_count
     .expect("connect daemon session")
     .expect("daemon session available");
     let server = SymForgeServer::new_daemon_proxy(session.clone());
+    let code = r#"
+a = find_references(name="add_pair", max_per_file=1)
+missing = file_content(path="src/batch1_missing.rs")
+len(a)
+"#;
     let res = symforge::protocol::result_status::with_project_evidence_scope(
         None,
-        server.dispatch_tool_result_for_tests("code_execute", json!({"code": BARE_COUNT_SCRIPT})),
+        server.dispatch_tool_result_for_tests("code_execute", json!({"code": code})),
     )
     .await
     .expect("code_execute over daemon");
@@ -656,6 +679,35 @@ async fn daemon_proxied_code_execute_keeps_completeness_notices_for_a_bare_count
     let _ = daemon.shutdown_tx.send(());
     assert_ne!(res.is_error, Some(true), "{text}");
     assert_bare_count_keeps_notice(&text);
+    let meta = code_execute_meta(&res);
+    let receipts = meta["receipts"]
+        .as_array()
+        .expect("ordinal source receipts");
+    assert_eq!(receipts.len(), 2);
+    let root = dir.path().canonicalize().unwrap();
+    let mut generation = None;
+    for (i, op) in ["find_references", "file_content"].into_iter().enumerate() {
+        let entry = &receipts[i];
+        assert_eq!(entry["call"], i + 1);
+        assert_eq!(entry["op"], op);
+        let source = &entry["project"];
+        assert_eq!(
+            std::path::Path::new(source["canonical_root"].as_str().unwrap())
+                .canonicalize()
+                .unwrap(),
+            root,
+        );
+        let observed = source["generation"].as_u64().unwrap();
+        assert!(observed > 0);
+        assert_eq!(*generation.get_or_insert(observed), observed);
+        assert!(
+            text.lines().any(|line| {
+                line.contains(&format!("Receipt #{}", i + 1))
+                    && line.contains(&format!("generation={observed}"))
+            }),
+            "{text}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -838,6 +890,9 @@ Host-call completeness: ",
         )
         .expect("notes after the value");
     assert_eq!(value, r#"["add_pair"]"#);
+    let note_block = note_block
+        .split_once("\n\nSource receipts")
+        .map_or(note_block, |(notes, _)| notes);
     let lines: Vec<&str> = note_block.lines().collect();
     assert_eq!(
         lines,
@@ -1218,7 +1273,7 @@ async fn additive_index_folder_keeps_daemon_code_execute_bound_to_home_project()
     let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
     let _tools = stel_surface_env::EnvVarGuard::set(
         "SYMFORGE_TOOLS",
-        "code_execute,index_folder,search_symbols",
+        "code_execute,index_folder,search_symbols,get_file_content",
     );
     let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
 
@@ -1236,6 +1291,12 @@ async fn additive_index_folder_keeps_daemon_code_execute_bound_to_home_project()
         "pub fn second_only_symbol() -> bool { true }\n",
     )
     .expect("write second source");
+    for (root, text) in [
+        (home.path(), "home_path_receipt"),
+        (second.path(), "second_path_receipt"),
+    ] {
+        std::fs::write(root.join("src/lib.rs"), format!("pub fn {text}() {{}}\n")).unwrap();
+    }
 
     let daemon_home = TempDir::new().expect("daemon home");
     let control_state = ControlStateDir::new(daemon_home.path().to_path_buf());
@@ -1270,6 +1331,10 @@ async fn additive_index_folder_keeps_daemon_code_execute_bound_to_home_project()
          string_matches = search_symbols(query=\"home_only_symbol\", kind=\"fn\")\n\
          {{\"opened_bool\": opened_bool, \"native_matches\": native_matches, \"opened_string\": opened_string, \"string_matches\": string_matches}}"
     );
+    let absolute_second = serde_json::to_string(&second.path().join("src/lib.rs")).unwrap();
+    let path_code = format!(
+        "second = file_content(path={absolute_second})\nhome = file_content(path=\"src/lib.rs\")\n[second[\"content\"], home[\"content\"]]"
+    );
     let requests = [
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-11-25", "capabilities": {},
@@ -1282,9 +1347,17 @@ async fn additive_index_folder_keeps_daemon_code_execute_bound_to_home_project()
         json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
             "name": "code_execute", "arguments": {"code": after_code},
         }}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+            "name": "code_execute", "arguments": {"code": path_code},
+        }}),
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+            "name": "code_execute", "arguments": {"code": "file_content(path=\"src/lib.rs\")[\"content\"]"},
+        }}),
     ];
     let mut before = Value::Null;
     let mut after = Value::Null;
+    let mut routed = Value::Null;
+    let mut follow_up = Value::Null;
     for request in requests {
         writer
             .write_all(format!("{request}\n").as_bytes())
@@ -1301,6 +1374,8 @@ async fn additive_index_folder_keeps_daemon_code_execute_bound_to_home_project()
             match id {
                 2 => before = response,
                 3 => after = response,
+                4 => routed = response,
+                5 => follow_up = response,
                 _ => {}
             }
         }
@@ -1362,6 +1437,84 @@ async fn additive_index_folder_keeps_daemon_code_execute_bound_to_home_project()
         .expect("post-index project evidence")
         .to_owned();
     assert_eq!(after_project, before_project);
+    let decode = |response: &Value| {
+        serde_json::from_str::<Value>(response["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap()
+    };
+    let routed = decode(&routed);
+    assert_eq!(routed["status"], "ok", "{routed}");
+    for (index, (root, marker)) in [
+        (second.path(), "second_path_receipt"),
+        (home.path(), "home_path_receipt"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(routed["value"][index].as_str().unwrap().contains(marker));
+        let project = &routed["receipts"][index]["project"];
+        assert_eq!(
+            std::path::Path::new(project["canonical_root"].as_str().unwrap())
+                .canonicalize()
+                .unwrap(),
+            root.canonicalize().unwrap()
+        );
+        assert!(project["generation"].as_u64().unwrap() > 0);
+    }
+    let follow_up = decode(&follow_up);
+    assert!(
+        follow_up["value"]
+            .as_str()
+            .unwrap()
+            .contains("home_path_receipt")
+    );
+    assert_eq!(
+        follow_up["receipts"][0]["project"]["project_id"],
+        before_project
+    );
+}
+
+#[tokio::test]
+async fn daemonless_stdio_reads_absolute_git_checkout_then_its_relative_home() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("code");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let (a, server) = build_server_fixture();
+    let b = TempDir::new().unwrap();
+    assert!(
+        symforge::process_util::hidden_command("git")
+            .args(["init", "--quiet"])
+            .current_dir(b.path())
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let target = b.path().join("src/math.rs");
+    std::fs::create_dir(b.path().join("src")).unwrap();
+    std::fs::write(&target, "pub fn sibling_stdio_route() {}\n").unwrap();
+    let path = serde_json::to_string(&target).unwrap();
+    let code = format!(
+        "b = file_content(path={path})\na = file_content(path=\"src/math.rs\")\n[b[\"content\"], a[\"content\"]]"
+    );
+    let mut client = McpTestClient::connect(server.with_stdio_transport_lane()).await;
+    let result = client.call("code_execute", json!({"code":code})).await;
+    client.close().await;
+    let outcome: Value =
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(outcome["status"], "ok", "{outcome}");
+    for (index, (root, marker)) in [(b.path(), "sibling_stdio_route"), (a.path(), "add_pair")]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(outcome["value"][index].as_str().unwrap().contains(marker));
+        let project = &outcome["receipts"][index]["project"];
+        assert_eq!(
+            Path::new(project["canonical_root"].as_str().unwrap())
+                .canonicalize()
+                .unwrap(),
+            root.canonicalize().unwrap()
+        );
+    }
 }
 
 #[tokio::test]
@@ -1617,7 +1770,7 @@ bodies = get_symbol(targets=caller_targets)
         .expect("code_execute");
     assert_ne!(exec_res.is_error, Some(true));
     assert_eq!(
-        first_text_block(&exec_res),
+        lean_value_before_receipts(first_text_block(&exec_res)),
         "call_sites: 2\ncaller: sum_triple\ndef_line: 1"
     );
     assert_eq!(code_execute_meta(&exec_res)["calls"], 3);
@@ -1743,7 +1896,7 @@ async fn daemon_proxied_code_execute_preserves_session_across_multiple_calls_and
             first_text_block(&res)
         );
         assert_eq!(
-            first_text_block(&res),
+            lean_value_before_receipts(first_text_block(&res)),
             format!("name: add_pair\nround: {round}"),
             "daemon-proxied code_execute renders the same lean text as the local path"
         );
@@ -1788,6 +1941,7 @@ async fn daemon_proxied_code_execute_preserves_session_across_multiple_calls_and
             op: symforge::codemode::CodeReadOp::SearchSymbols,
             kwargs: serde_json::from_value(json!({"query": "triple"})).unwrap(),
             project: None,
+            default_project: None,
             already_listed: BTreeSet::new(),
             timeout_ms: None,
         })

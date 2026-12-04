@@ -661,6 +661,7 @@ impl symforge::codemode::CodeReadBackend for CappedBackend {
             value: mock_backend(op, kwargs)?,
             withheld: Vec::new(),
             notes: Vec::new(),
+            receipt: Default::default(),
             completeness: symforge::codemode::CodeReadCompleteness {
                 omitted_rows: 7,
                 ..Default::default()

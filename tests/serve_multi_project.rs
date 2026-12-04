@@ -163,6 +163,29 @@ async fn two_clients_route_by_project_at_the_same_time() {
     )
     .await;
     assert!(!cross.contains("beta.rs"), "a must not see b: {cross}");
+    let absolute_beta = repos._b.path().join("beta.rs");
+    let response = rpc(
+        &url,
+        "tools/call",
+        serde_json::json!({"name":"get_file_content",
+            "arguments":{"project":"a", "path":absolute_beta}}),
+    )
+    .await;
+    let result = &response["result"];
+    assert_eq!(result["isError"], true, "{response}");
+    assert!(
+        !result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("beta_only_fn")
+    );
+    assert!(
+        result["_meta"]["symforge/project_evidence"]["canonical_root"]
+            .as_str()
+            .is_none_or(
+                |root| Path::new(root).canonicalize().ok() != repos._b.path().canonicalize().ok()
+            )
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -442,6 +465,51 @@ async fn projects_fan_out_answers_from_every_listed_repository() {
         serde_json::json!("found"),
         "{response}"
     );
+    let generation_for = |project| async move {
+        let response = rpc(
+            url,
+            "tools/call",
+            serde_json::json!({"name":"get_repo_map", "arguments":{"project":project}}),
+        )
+        .await;
+        response["result"]["_meta"]["symforge/project_evidence"]["generation"]
+            .as_u64()
+            .expect("captured single-project generation")
+    };
+    let before = [generation_for("a").await, generation_for("b").await];
+    let response = rpc(
+        url,
+        "tools/call",
+        serde_json::json!({"name": "search_symbols",
+            "arguments": {"query": "alpha_only_fn", "projects": ["a", "b"]}}),
+    )
+    .await;
+    let result = &response["result"];
+    let rendered = result["content"][0]["text"].as_str().unwrap();
+    assert!(rendered.contains("alpha_only_fn") && !rendered.contains("beta_only_fn"));
+    let receipts = result["_meta"]["symforge/project_evidence_set"]
+        .as_array()
+        .expect("one captured receipt per selected project, including B with no matches");
+    assert_eq!(receipts.len(), 2);
+    let after = [generation_for("a").await, generation_for("b").await];
+    for (index, (project, root)) in [("a", repos._a.path()), ("b", repos._b.path())]
+        .into_iter()
+        .enumerate()
+    {
+        let receipt = receipts
+            .iter()
+            .find(|r| r["project_name"] == project)
+            .unwrap();
+        let actual = Path::new(receipt["canonical_root"].as_str().unwrap());
+        assert_eq!(actual.canonicalize().unwrap(), root.canonicalize().unwrap());
+        let generation = receipt["generation"].as_u64().unwrap();
+        assert!(
+            (before[index]..=after[index]).contains(&generation),
+            "{receipt}"
+        );
+        assert_eq!(receipt["index_files"], 1);
+        assert_eq!(receipt["freshness"]["state"], "snapshot_only");
+    }
     let (bad_argument, is_error) = call(
         url,
         "search_symbols",

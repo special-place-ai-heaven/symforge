@@ -56,6 +56,52 @@ pub(crate) struct ImpactToolOutput {
     pub(crate) published: std::sync::Arc<crate::live_index::PublishedGeneration>,
 }
 
+#[derive(Default)]
+enum HookReadCapture {
+    #[default]
+    Unseen,
+    One(std::sync::Arc<crate::live_index::PublishedGeneration>),
+    Mixed,
+}
+
+tokio::task_local! {
+    static HOOK_READ_CAPTURE: std::cell::RefCell<HookReadCapture>;
+}
+
+pub(crate) async fn with_hook_read_capture<T>(
+    work: impl std::future::Future<Output = T>,
+) -> (
+    T,
+    Option<std::sync::Arc<crate::live_index::PublishedGeneration>>,
+) {
+    HOOK_READ_CAPTURE
+        .scope(std::cell::RefCell::new(HookReadCapture::Unseen), async {
+            let result = work.await;
+            let captured =
+                HOOK_READ_CAPTURE.with(|cell| match std::mem::take(&mut *cell.borrow_mut()) {
+                    HookReadCapture::One(published) => Some(published),
+                    HookReadCapture::Unseen | HookReadCapture::Mixed => None,
+                });
+            (result, captured)
+        })
+        .await
+}
+
+fn record_hook_read_capture(published: &std::sync::Arc<crate::live_index::PublishedGeneration>) {
+    let _ = HOOK_READ_CAPTURE.try_with(|cell| {
+        let mut captured = cell.borrow_mut();
+        match &*captured {
+            HookReadCapture::Unseen => {
+                *captured = HookReadCapture::One(std::sync::Arc::clone(published))
+            }
+            HookReadCapture::One(previous) if !std::sync::Arc::ptr_eq(previous, published) => {
+                *captured = HookReadCapture::Mixed;
+            }
+            _ => {}
+        }
+    });
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct SymbolContextParams {
     pub name: String,
@@ -658,6 +704,7 @@ fn outline_hook_text(
         fence.project_generation,
     )?;
     let published = capture_queryable_sidecar_generation(state, fence)?;
+    record_hook_read_capture(&published);
     let file_bytes = published
         .live
         .as_ref()
@@ -688,6 +735,7 @@ fn outline_text(
         fence.project_generation,
     )?;
     let published = capture_queryable_sidecar_generation(state, fence)?;
+    record_hook_read_capture(&published);
     // The hook path keeps test modules expanded (its own 200-token budget).
     outline_text_for_generation(state, &published, params, options, source_authority, true)
 }
@@ -1392,6 +1440,7 @@ fn symbol_context_text(
         ContextSourceAuthority::CurrentIndex
     };
     let published = capture_queryable_sidecar_generation(state, fence)?;
+    record_hook_read_capture(&published);
     symbol_context_text_for_generation(state, &published, params, options, source_authority)
 }
 
@@ -1471,6 +1520,7 @@ pub async fn workflow_repo_start_handler(
 /// cross-workspace leak that motivated Unit 1.
 fn repo_map_text(state: &SidecarState, fence: &SidecarQueryFence) -> Result<String, StatusCode> {
     let generation = capture_queryable_sidecar_generation(state, fence)?;
+    record_hook_read_capture(&generation);
     repo_map_text_for_generation(&generation)
 }
 
@@ -1544,6 +1594,7 @@ async fn prompt_context_text(
         return Ok(String::new());
     }
     let hint_generation = capture_queryable_sidecar_generation(state, fence)?;
+    record_hook_read_capture(&hint_generation);
 
     if let Some(symbol_hint) = find_prompt_qualified_symbol_hint(&hint_generation, prompt)? {
         let line_hint = find_prompt_line_hint(prompt, Some(&symbol_hint.file_hint));
@@ -1593,6 +1644,7 @@ async fn prompt_context_text(
                 fence.project_generation,
             )?;
             let published = capture_queryable_sidecar_generation(state, fence)?;
+            record_hook_read_capture(&published);
             let symbol_is_in_file = published
                 .live
                 .as_ref()

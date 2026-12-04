@@ -400,6 +400,7 @@ pub struct DaemonState {
     /// fail-closed — there is no "no token ⇒ allow" path. Making this a `String`
     /// (not `Option`) encodes the fail-closed invariant in the type system.
     auth_token: String,
+    loopback_read_admission_enabled: bool,
     /// Process-global coordination namespace used by daemon discovery and
     /// cross-project idempotency. None preserves the explicit fail-closed
     /// behavior when no durable control state is available.
@@ -499,24 +500,11 @@ struct SessionRecord {
     /// does — reconnect verifies home identity against it, and health renders
     /// home and active distinctly.
     home_project_id: String,
-    /// Per-session copy-on-write working set (Feature 012). Seeded on open with a
-    /// SINGLE entry — the active project + its interned shared base + an EMPTY
-    /// overlay — and grown by additive opens. The CROSS-PROJECT read route reads
-    /// it (Phase 3) and LAZILY REFRESHES each targeted entry's base when the
-    /// project's published index has advanced (B2/D12,
-    /// `refresh_working_set_bases`); the single-active path never touches it. NO
-    /// code path writes into its overlay (the no-overlay-writes invariant that
-    /// keeps Principle I airtight). `Arc<RwLock>` is mandatory: `SessionRecord` is
-    /// cloned on every `session_runtime` call and `WorkingSet: Clone` deep-clones
-    /// overlays, so the `Arc` keeps the clone O(1) and the overlay state singular.
-    /// Cache census (C4c): entries hold interned bases pinned per
-    /// publication; every cross-project read lazily re-fences its targeted
-    /// entry against the CURRENT published index (B2/D12) before serving,
-    /// and no path writes into the overlay.
     working_set: Arc<RwLock<WorkingSet>>,
     /// Session-private protocol state, partitioned by project while shared index
     /// and project metrics remain owned by the project instance.
     servers: HashMap<String, SymForgeServer>,
+    read_path_servers: HashMap<String, SymForgeServer>,
     client_name: String,
     pid: Option<u32>,
     opened_at: SystemTime,
@@ -534,6 +522,7 @@ impl Clone for SessionRecord {
             // Share the SAME working-set lock across clones (O(1), singular state).
             working_set: Arc::clone(&self.working_set),
             servers: self.servers.clone(),
+            read_path_servers: self.read_path_servers.clone(),
             client_name: self.client_name.clone(),
             pid: self.pid,
             opened_at: self.opened_at,
@@ -1179,7 +1168,7 @@ fn default_project_freshness() -> FreshnessStatus {
 // Bump when Code Mode read semantics change incompatibly, even at the same
 // package version. Never use this marker to authorize process replacement.
 const CODE_QUERY_REVISION_HEADER: &str = "x-symforge-code-query-revision";
-const CODE_QUERY_REVISION: &str = "6";
+const CODE_QUERY_REVISION: &str = "8";
 
 fn check_code_query_revision(headers: &HeaderMap) -> anyhow::Result<()> {
     let revisions = headers.get_all(CODE_QUERY_REVISION_HEADER);
@@ -1255,9 +1244,7 @@ struct SessionRuntime {
     /// (B2/D12, `DaemonState::refresh_working_set_bases`, called from
     /// `call_tool_handler` before the read). The single active-project path NEVER
     /// reads or refreshes this (it dispatches to `server` as before), so
-    /// single-project behavior is byte-identical and frecency-neutral. No overlay
-    /// is written. The active project's id for the targeting contract is
-    /// `project_id` above (the default target when neither param is supplied).
+    /// single-project behavior is byte-identical and frecency-neutral.
     /// Cache census (C4c): same adjudication as `SessionRecord::working_set`
     /// — this is the same `Arc`, re-fenced per read via B2/D12.
     working_set: Arc<RwLock<WorkingSet>>,
@@ -1323,6 +1310,7 @@ impl DaemonState {
             identity: current_daemon_identity(),
             started_at_unix_secs: now_epoch_millis() / 1000,
             auth_token,
+            loopback_read_admission_enabled: false,
             control_state_dir,
             governor: crate::sidecar::governor::RequestGovernor::new(),
             hook_impact_governor: crate::sidecar::governor::RequestGovernor::new(),
@@ -1426,8 +1414,7 @@ impl DaemonState {
     ///
     /// SC-002 preserved: `intern_base_refresh` REPLACES the map value for the key
     /// (one Arc per `BaseKey`). FRECENCY-NEUTRAL: no edit-commit hook fires on this
-    /// read path. `working_set.add` re-attaches a fresh empty overlay fenced to the
-    /// new base, so no `StaleOverlay` skip (US1 overlays are empty).
+    /// read path.
     fn refresh_working_set_bases(&self, working_set: &Arc<RwLock<WorkingSet>>, targets: &Targets) {
         // (1) Snapshot the targeted entries' (project_id, base-index Arc) under the
         // session's own working_set read lock, then DROP it before any daemon lock.
@@ -1490,20 +1477,13 @@ impl DaemonState {
             .map(|(project_id, candidate)| (project_id, self.intern_base_refresh(candidate)))
             .collect();
 
-        // (4) Swap each refreshed base into the working set under its own write
-        // lock — NO daemon-map lock held here. `add` replaces the entry with a
-        // fresh empty overlay re-fenced to the new base (no StaleOverlay skip).
         let mut ws = working_set.write();
         for (project_id, base) in fresh {
-            // ponytail: ws.add attaches a fresh EMPTY overlay — correct because
-            // overlays are always empty (the session-private overlay writer track
-            // was retired 2026-06-29; see docs/superpowers/specs/
-            // 2026-06-29-overlay-track-retirement-design.md). If a real overlay
-            // writer is ever reintroduced, this must rebase the uncommitted deltas
-            // instead, or it silently drops them on every freshness refresh.
-            ws.add(project_id, base);
+            if let Some(entry) = ws.get_mut(&project_id) {
+                entry.base = base;
+            }
         }
-        drop(ws); // release working_set before sweeping the bases table
+        drop(ws);
 
         // (5) GC orphaned bases. A genuine commit-advance changes BaseKey.commit,
         // so step (3)/(4) interned the snapshot under a NEW key and replaced the
@@ -1697,6 +1677,7 @@ impl DaemonState {
             home_project_id: project_id.to_string(),
             working_set: Arc::new(RwLock::new(working_set)),
             servers: HashMap::from([(project_id.to_string(), server)]),
+            read_path_servers: HashMap::new(),
             client_name: request.client_name.clone(),
             pid: request.pid,
             opened_at: now,
@@ -2310,7 +2291,7 @@ impl DaemonState {
     ///    a snapshot failure does NOT roll back the in-memory open, it degrades
     ///    the checkpoint receipt and leaves any prior valid snapshot in place;
     /// 4. attach the project to the session working set with a freshly interned
-    ///    base (fresh EMPTY overlay — the no-overlay-writes invariant holds).
+    ///    base.
     ///
     /// LOCK ORDER (`bases -> projects -> sessions`) is preserved: the reload and
     /// checkpoint run with no registry lock held; the attach helper interns the
@@ -2398,8 +2379,7 @@ impl DaemonState {
     /// Feature 012 (Phase 2): add an already-loaded project to a session's working
     /// set as an additional, non-active project. Returns `false` if the session or
     /// the project is unknown. The base is interned FIRST (no session lock held)
-    /// to preserve the `bases -> projects -> sessions` order; a fresh EMPTY overlay
-    /// is attached (no overlay write). Idempotent: re-adding refreshes the entry.
+    /// to preserve the `bases -> projects -> sessions` order.
     ///
     /// Two lifecycle hardenings (recovered findings #14/#16):
     /// - a session-local server whose `SharedIndex` no longer matches the slot's
@@ -2435,6 +2415,7 @@ impl DaemonState {
                 if replace_server {
                     session.servers.insert(project_id.to_string(), server);
                 }
+                session.read_path_servers.remove(project_id);
                 session
                     .working_set
                     .write()
@@ -2468,7 +2449,7 @@ impl DaemonState {
     /// its working set. Returns `false` if the session is unknown or `project_id`
     /// is not an open working-set entry (cannot activate a project that is not
     /// open). Only flips `active_project_id`; the working set is untouched (the
-    /// target entry already exists). No overlay is written.
+    /// target entry already exists).
     ///
     /// Production caller: `index_folder_for_session` activates on the default
     /// (non-`add`) spelling, after the open has attached the project.
@@ -2618,18 +2599,27 @@ impl DaemonState {
             }
         };
 
-        let slot = self
-            .projects
-            .read()
-            .get(&target_id)
-            .cloned()
-            .ok_or_else(|| format!("project '{target_id}' is not loaded in the daemon"))?;
         let server = session.servers.get(&target_id).cloned().ok_or_else(|| {
             format!(
                 "project '{target_id}' has no session server; reopen it with \
                  index_folder(path=...)"
             )
         })?;
+        self.runtime_from_session(&session, &target_id, server)
+    }
+
+    fn runtime_from_session(
+        &self,
+        session: &SessionRecord,
+        target_id: &str,
+        server: SymForgeServer,
+    ) -> Result<SessionRuntime, String> {
+        let slot = self
+            .projects
+            .read()
+            .get(target_id)
+            .cloned()
+            .ok_or_else(|| format!("project '{target_id}' is not loaded in the daemon"))?;
         let project_meta = slot.metadata.read();
         // C4c typed acquisition: dispatch requires the project's admission
         // slot to still be the live occupancy of its key. A project the
@@ -2649,7 +2639,7 @@ impl DaemonState {
             .collect();
         Ok(SessionRuntime {
             canonical_root: project_meta.canonical_root.clone(),
-            project_id: target_id.clone(),
+            project_id: target_id.to_owned(),
             session_id: session.session_id.clone(),
             index: project_meta.index.clone(),
             token_stats: Arc::clone(&project_meta.token_stats),
@@ -2659,6 +2649,233 @@ impl DaemonState {
             project_indexes,
             impact_follow_ups: Arc::clone(&session.impact_follow_ups),
         })
+    }
+
+    fn runtime_for_read_paths(
+        &self,
+        session_id: &str,
+        op: crate::codemode::CodeReadOp,
+        args: &mut serde_json::Map<String, serde_json::Value>,
+        explicit_project: Option<&str>,
+        default_project: Option<&str>,
+    ) -> Result<SessionRuntime, crate::codemode::CodeBackendError> {
+        use crate::codemode::CodeBackendError;
+        use crate::codemode::read_routes::{
+            admit_relative_read, classify_read_path, discover_read_checkout, relative_to_checkout,
+            visit_read_paths,
+        };
+        let default = self
+            .runtime_for_target(session_id, explicit_project.or(default_project))
+            .map_err(|message| {
+                let kind = if message.starts_with("unknown session") {
+                    "unknown_session"
+                } else {
+                    "project_routing"
+                };
+                CodeBackendError::refusal(kind, message)
+            })?;
+        let mut selected: Option<SessionRuntime> = None;
+        let mut relative_path_present = false;
+        let allow_admission = self.loopback_read_admission_enabled && explicit_project.is_none();
+        let conflicting_paths = || {
+            CodeBackendError::refusal(
+                "project_routing",
+                "The selector and all read paths must resolve to one repository",
+            )
+        };
+        visit_read_paths(op, args, |raw| {
+            if raw.is_empty() {
+                return Ok(());
+            }
+            let path = Path::new(raw);
+            if !classify_read_path(path)? {
+                relative_path_present = true;
+                if selected
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.project_id != default.project_id)
+                {
+                    return Err(conflicting_paths());
+                }
+                return Ok(());
+            }
+            let authorized = default
+                .working_set
+                .read()
+                .iter()
+                .filter_map(|entry| {
+                    let root = &entry.base.key.canonical_root;
+                    let relative = relative_to_checkout(path, root)?;
+                    Some((
+                        root.components().count(),
+                        entry.project_id.clone(),
+                        relative,
+                    ))
+                })
+                .max_by_key(|(depth, _, _)| *depth);
+            let check_target = |target_id: &str| {
+                if ((explicit_project.is_some() || relative_path_present)
+                    && target_id != default.project_id)
+                    || selected
+                        .as_ref()
+                        .is_some_and(|runtime| runtime.project_id != target_id)
+                {
+                    return Err(conflicting_paths());
+                }
+                Ok(())
+            };
+            if let Some((_, target_id, relative)) = authorized {
+                check_target(&target_id)?;
+                let runtime = self
+                    .runtime_for_target(session_id, Some(&target_id))
+                    .map_err(|message| CodeBackendError::refusal("project_routing", message))?;
+                let authority = runtime
+                    .index
+                    .with_admitted_replay_source(|_, _, authority| Arc::clone(authority))
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| {
+                        CodeBackendError::refusal(
+                            "project_routing",
+                            "The repository root is unverified",
+                        )
+                    })?;
+                match admit_relative_read(&runtime.canonical_root, &authority, &relative) {
+                    Ok(relative) => {
+                        selected = Some(runtime);
+                        *raw = relative;
+                        return Ok(());
+                    }
+                    Err(error) if allow_admission && error.kind == "nested_checkout" => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if !allow_admission {
+                return Err(CodeBackendError::refusal(
+                    "project_routing",
+                    "The absolute path is outside the repositories opened by this session",
+                ));
+            }
+            let binding = discover_read_checkout(path)?;
+            check_target(&binding.root_id.0)?;
+            let (runtime, relative) = self.admit_path_read(session_id, path, &binding)?;
+            selected = Some(runtime);
+            *raw = relative;
+            Ok(())
+        })?;
+        Ok(selected.unwrap_or(default))
+    }
+
+    fn admit_path_read(
+        &self,
+        session_id: &str,
+        requested_path: &Path,
+        binding: &RootBinding,
+    ) -> Result<(SessionRuntime, String), crate::codemode::CodeBackendError> {
+        use crate::codemode::{CodeBackendError, read_routes};
+        let root = &binding.canonical_root;
+        let relative =
+            read_routes::relative_to_checkout(requested_path, root).ok_or_else(|| {
+                CodeBackendError::refusal(
+                    "invalid_path",
+                    "The path does not match the admitted checkout",
+                )
+            })?;
+        let authority = crate::index_lifecycle::activation::project_source_authority(root);
+        let relative = read_routes::admit_relative_read(root, &authority, &relative)?;
+        let project_id = &binding.root_id.0;
+        let slot = self
+            .ensure_project_slot_for_binding(session_id, binding)
+            .map_err(|_| {
+                CodeBackendError::refusal(
+                    "project_routing",
+                    "The checkout could not be loaded for reading",
+                )
+            })?;
+        let index = slot.metadata.read().index.clone();
+        let root_matches = index
+            .with_admitted_replay_source(|_, _, admitted| {
+                admitted.physical_root_stable_key() == authority.physical_root_stable_key()
+            })
+            .ok()
+            .flatten()
+            == Some(true)
+            && authority.verify_physical_root_anchor().is_ok();
+        if !root_matches {
+            let projects = self.projects.write();
+            let attached = self.sessions.read().get(session_id).is_some_and(|session| {
+                session.servers.contains_key(project_id)
+                    || session.read_path_servers.contains_key(project_id)
+            });
+            if !attached && let Some(slot) = projects.get(project_id) {
+                let mut project = slot.metadata.write();
+                if project.session_ids.remove(session_id) && project.session_ids.is_empty() {
+                    project.idle_since = Some(Instant::now());
+                }
+            }
+            return Err(CodeBackendError::refusal(
+                "invalid_path",
+                "The checkout root changed during read admission",
+            ));
+        }
+        let session = self.attach_path_read_server(session_id, project_id, &slot)?;
+        slot.activate();
+        let server = session
+            .servers
+            .get(project_id)
+            .or_else(|| session.read_path_servers.get(project_id))
+            .cloned()
+            .expect("attached read server");
+        let runtime = self
+            .runtime_from_session(&session, project_id, server)
+            .map_err(|message| CodeBackendError::refusal("project_routing", message))?;
+        Ok((runtime, relative))
+    }
+
+    fn attach_path_read_server(
+        &self,
+        session_id: &str,
+        project_id: &str,
+        slot: &Arc<ProjectSlot>,
+    ) -> Result<SessionRecord, crate::codemode::CodeBackendError> {
+        use crate::codemode::CodeBackendError;
+        let server = slot.server_for_session();
+        let projects = self.projects.read();
+        if !projects
+            .get(project_id)
+            .is_some_and(|current| Arc::ptr_eq(current, slot))
+        {
+            return Err(CodeBackendError::refusal(
+                "project_routing",
+                "The checkout was unloaded",
+            ));
+        }
+        slot.metadata
+            .write()
+            .session_ids
+            .insert(session_id.to_owned());
+        drop(projects);
+        let mut sessions = self.sessions.write();
+        let Some(session) = sessions.get_mut(session_id) else {
+            drop(sessions);
+            self.detach_project_membership(session_id, project_id);
+            return Err(CodeBackendError::refusal(
+                "unknown_session",
+                "The session closed during read admission",
+            ));
+        };
+        if !session.servers.contains_key(project_id)
+            && session
+                .read_path_servers
+                .get(project_id)
+                .is_none_or(|existing| {
+                    !Arc::ptr_eq(existing.index.data_plane(), server.index.data_plane())
+                })
+        {
+            session
+                .read_path_servers
+                .insert(project_id.to_owned(), server);
+        }
+        Ok(session.clone())
     }
 
     fn render_session_project_inventory(&self, session_id: &str) -> Option<String> {
@@ -3192,6 +3409,7 @@ impl DaemonSessionClient {
         tool_name: &str,
         params: serde_json::Value,
     ) -> anyhow::Result<String> {
+        let accepts_evidence_set = params.get("projects").is_some_and(|value| !value.is_null());
         let request = self
             .http_client
             .post(format!(
@@ -3199,6 +3417,11 @@ impl DaemonSessionClient {
                 self.base_url, self.session_id, tool_name
             ))
             .json(&params);
+        let request = if accepts_evidence_set {
+            request.header(reqwest::header::ACCEPT, DAEMON_TOOL_EVIDENCE_TYPE)
+        } else {
+            request
+        };
         let surface = if matches!(tool_name, "edit_plan" | "investigation_suggest")
             && crate::protocol::code_mode_tools::nested_dispatch_active()
         {
@@ -3278,15 +3501,31 @@ impl DaemonSessionClient {
             }
         };
 
-        let body = response
-            .text()
-            .await
-            .with_context(|| format!("reading daemon tool response for '{tool_name}'"))?;
+        let has_evidence_set = accepts_evidence_set
+            && response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .is_some_and(|value| value == DAEMON_TOOL_EVIDENCE_TYPE);
+        let (body, projects) = if has_evidence_set {
+            let reply: DaemonToolEvidenceResponse = response
+                .json()
+                .await
+                .with_context(|| format!("decoding daemon tool receipt for '{tool_name}'"))?;
+            (reply.text, reply.projects)
+        } else {
+            let text = response
+                .text()
+                .await
+                .with_context(|| format!("reading daemon tool response for '{tool_name}'"))?;
+            (text, Vec::new())
+        };
         // A receipt and its semantic body are one observation. Publish the
         // receipt only after the body has been read successfully; otherwise a
         // truncated/failed response could leak target evidence into a local
         // fallback or a later retry in the same dispatch scope.
-        if let Some(evidence) = project_evidence {
+        if has_evidence_set {
+            crate::protocol::result_status::record_project_evidence_set(projects);
+        } else if let Some(evidence) = project_evidence {
             crate::protocol::result_status::record_project_evidence(evidence);
         }
         if let Some(outcome) = read_outcome {
@@ -3334,17 +3573,22 @@ impl DaemonSessionClient {
         Result<serde_json::Value, crate::codemode::CodeBackendError>,
         Option<crate::protocol::result_status::ProjectEvidence>,
     )> {
-        let (result, evidence) = self.call_code_query_with_completeness(query).await?;
+        let result = self.call_code_query_with_completeness(query).await?;
+        let source = match &result {
+            Ok(result) => Some(&result.receipt),
+            Err(error) => error.receipt.as_ref(),
+        };
+        let evidence = source
+            .and_then(crate::codemode::SourceReceipt::project)
+            .cloned();
         Ok((result.map(|result| result.value), evidence))
     }
 
     pub(crate) async fn call_code_query_with_completeness(
         &self,
         query: &crate::codemode::DaemonCodeQueryRequest,
-    ) -> anyhow::Result<(
-        Result<crate::codemode::CodeReadResult, crate::codemode::CodeBackendError>,
-        Option<crate::protocol::result_status::ProjectEvidence>,
-    )> {
+    ) -> anyhow::Result<Result<crate::codemode::CodeReadResult, crate::codemode::CodeBackendError>>
+    {
         let timeout = query.timeout_ms.map(Duration::from_millis);
         let request = self
             .http_client
@@ -3371,17 +3615,6 @@ impl DaemonSessionClient {
         let response = response
             .error_for_status()
             .context("daemon code-query status")?;
-        let project_evidence = if let Some(header) = response
-            .headers()
-            .get(crate::protocol::result_status::PROJECT_EVIDENCE_HEADER)
-            && let Ok(evidence) = serde_json::from_slice::<
-                crate::protocol::result_status::ProjectEvidence,
-            >(header.as_bytes())
-        {
-            Some(evidence)
-        } else {
-            None
-        };
         let reply = response
             .json::<crate::codemode::DaemonCodeQueryResponse>()
             .await
@@ -3392,15 +3625,32 @@ impl DaemonSessionClient {
                 completeness,
                 withheld,
                 notes,
+                receipt,
             } => Ok(crate::codemode::CodeReadResult {
                 value,
                 completeness,
                 withheld,
                 notes,
+                receipt,
             }),
             crate::codemode::DaemonCodeQueryResponse::Error { error } => Err(error),
         };
-        Ok((result, project_evidence))
+        let source = match &result {
+            Ok(result) => Some(&result.receipt),
+            Err(error) => error.receipt.as_ref(),
+        };
+        if let Some(evidence) = source.and_then(crate::codemode::SourceReceipt::project)
+            && !crate::codemode::read_routes::read_receipt_matches(
+                query.op,
+                &query.kwargs,
+                evidence,
+                query.project_selector(),
+                query.default_project.as_deref(),
+            )
+        {
+            anyhow::bail!("daemon code-query receipt identifies a different project");
+        }
+        Ok(result)
     }
 }
 
@@ -4896,21 +5146,26 @@ impl ProjectSlot {
     }
 
     fn base(&self) -> Arc<IndexBase> {
-        let (canonical_root, index) = {
+        let (canonical_root, generation) = {
             let project = self.metadata.read();
             (
                 project.canonical_root.clone(),
-                Arc::clone(&project.index.data_plane().read()),
+                project.index.data_plane().published_generation(),
             )
         };
         let commit = match crate::git::head_sha(&canonical_root) {
             Ok(sha) => CommitId::Sha(sha),
             Err(_) => CommitId::Dirtyless,
         };
-        Arc::new(IndexBase::new(
+        let name = canonical_root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("project")
+            .to_owned();
+        Arc::new(IndexBase::from_publication(
             BaseKey::new(canonical_root, commit),
-            index,
-            1,
+            &name,
+            &generation,
         ))
     }
 
@@ -5753,7 +6008,8 @@ pub async fn spawn_daemon_at(
     cleanup_daemon_runtime_files_at(control_state_dir);
 
     let listener = TcpListener::bind(daemon_socket_bind_address(&resolved_host)).await?;
-    let port = listener.local_addr()?.port();
+    let listen_address = listener.local_addr()?;
+    let port = listen_address.port();
 
     // Establish the fail-closed auth token and persist it BEFORE the port file.
     // Clients discover the daemon via the port file and then read the token file;
@@ -5768,10 +6024,9 @@ pub async fn spawn_daemon_at(
     // (see `unrecorded_daemon_pid`).
     DAEMON_BOUND.store(true, std::sync::atomic::Ordering::Release);
 
-    let state = Arc::new(DaemonState::with_token_at(
-        auth_token,
-        control_state_dir.clone(),
-    ));
+    let mut state = DaemonState::with_token_at(auth_token, control_state_dir.clone());
+    state.loopback_read_admission_enabled = listen_address.ip().is_loopback();
+    let state = Arc::new(state);
     let app = build_router(Arc::clone(&state));
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -6115,7 +6370,7 @@ fn project_routing_response(
     response
 }
 
-fn project_evidence_for_publication(
+pub(crate) fn project_evidence_for_publication(
     project_id: &str,
     project_name: &str,
     canonical_root: &Path,
@@ -6140,6 +6395,37 @@ fn project_evidence_for_publication(
             &generation.live.manifest_entries,
         ),
         secrets_warning: None,
+        freshness: None,
+    }
+}
+
+pub(crate) fn snapshot_project_evidence(
+    root: &Path,
+    project_name: &str,
+    generation: &live_index::PublishedGeneration,
+) -> ProjectEvidence {
+    let mut evidence =
+        project_evidence_for_publication(&project_key(root), project_name, root, generation);
+    evidence.freshness = Some(crate::protocol::result_status::AnswerFreshness::snapshot_only());
+    evidence
+}
+
+pub(crate) fn cross_project_evidence(
+    targets: &Targets,
+    working_set: &WorkingSet,
+) -> Vec<ProjectEvidence> {
+    working_set
+        .iter()
+        .filter(|entry| targets_selects(targets, &entry.project_id))
+        .filter_map(|entry| entry.base.evidence.clone())
+        .collect()
+}
+
+fn record_cross_project_evidence(mut evidence: Vec<ProjectEvidence>, is_set: bool) {
+    if !is_set && evidence.len() == 1 {
+        crate::protocol::result_status::record_project_evidence(evidence.remove(0));
+    } else {
+        crate::protocol::result_status::record_project_evidence_set(evidence);
     }
 }
 
@@ -6157,6 +6443,14 @@ fn attach_daemon_project_evidence(
     }
 }
 
+const DAEMON_TOOL_EVIDENCE_TYPE: &str = "application/vnd.symforge.tool-evidence+json";
+
+#[derive(Serialize, Deserialize)]
+struct DaemonToolEvidenceResponse {
+    text: String,
+    projects: Vec<ProjectEvidence>,
+}
+
 async fn call_tool_handler(
     State(state): State<SharedDaemonState>,
     headers: HeaderMap,
@@ -6165,6 +6459,9 @@ async fn call_tool_handler(
 ) -> Result<axum::response::Response, (StatusCode, String)> {
     use axum::response::IntoResponse;
     let _activity = authorize_daemon_request(&state, &headers).map_err(daemon_auth_error)?;
+    let accepts_evidence_set = headers
+        .get(axum::http::header::ACCEPT)
+        .is_some_and(|value| value == DAEMON_TOOL_EVIDENCE_TYPE);
     let private_project_route_pin = match take_private_project_route_pin(&tool_name, &mut params) {
         Ok(pin) => pin,
         Err(message) => {
@@ -6421,7 +6718,7 @@ async fn call_tool_handler(
     // ACTIVE project. The three cross-project
     // discovery verbs (search_symbols/search_text/find_references) keep their
     // own `project`/`projects` handling inside `execute_tool_call`.
-    let runtime = if let Some(project) = private_project_route_pin.as_deref() {
+    let mut runtime = if let Some(project) = private_project_route_pin.as_deref() {
         match state.runtime_for_target(&session_id, Some(project)) {
             Ok(runtime) => runtime,
             Err(message) if message.starts_with("unknown session") => {
@@ -6508,6 +6805,61 @@ async fn call_tool_handler(
     // the resolved runtime before dispatch. Returned out-of-band as a response
     // header so the human-readable body stays byte-identical; the adapter
     // parses it into the typed receipt and attaches it to `_meta`.
+    if let Some(op) = crate::codemode::read_routes::compatibility_read_op(&tool_name)
+        && let Some(args) = params.as_object_mut()
+    {
+        let absolute = match crate::codemode::read_routes::has_absolute_read_path(op, args) {
+            Ok(absolute) => absolute,
+            Err(error) => {
+                return Ok(project_routing_response(
+                    &tool_name,
+                    format!("Error: {}: {}", error.kind, error.message).into_response(),
+                ));
+            }
+        };
+        if absolute {
+            if has_explicit_project_set {
+                return Ok(project_routing_response(
+                    &tool_name,
+                    "Error: project_routing: use one repository for an absolute path read"
+                        .into_response(),
+                ));
+            }
+            let explicit = raw_project.clone().or(private_project_route_pin.clone());
+            let routing = Arc::clone(&state);
+            let routing_session = session_id.clone();
+            let mut input = std::mem::take(args);
+            let (selected, input) = state
+                .governor
+                .execute_non_abortable("named-read-route", async move {
+                    tokio::task::spawn_blocking(move || {
+                        let selected = routing.runtime_for_read_paths(
+                            &routing_session,
+                            op,
+                            &mut input,
+                            explicit.as_deref(),
+                            None,
+                        );
+                        (selected, input)
+                    })
+                    .await
+                })
+                .await
+                .map_err(|error| (StatusCode::GATEWAY_TIMEOUT, error.to_string()))?
+                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+            runtime = match selected {
+                Ok(selected) => selected,
+                Err(error) => {
+                    return Ok(project_routing_response(
+                        &tool_name,
+                        format!("Error: {}: {}", error.kind, error.message).into_response(),
+                    ));
+                }
+            };
+            *args = input;
+        }
+    }
+
     let initial_call_evidence = if has_explicit_project_set {
         // A set-valued result has no honest single ProjectEvidence identity.
         // The adapter clears its HOME seed before proxying and will disclose
@@ -6588,7 +6940,9 @@ async fn call_tool_handler(
                             )
                             .await;
                         let evidence = crate::protocol::result_status::current_project_evidence();
-                        (result, (evidence, outcome))
+                        let projects =
+                            crate::protocol::result_status::current_project_evidence_set();
+                        (result, (evidence, projects, outcome))
                     },
                 ))
             })
@@ -6597,13 +6951,13 @@ async fn call_tool_handler(
                 Ok(result) => result,
                 Err(join_err) => (
                     Err(anyhow::anyhow!("tool task panicked: {join_err}")),
-                    (None, None),
+                    (None, Vec::new(), None),
                 ),
             }
         })
         .await
     {
-        Ok((Ok(mut result), (mut response_evidence, read_outcome))) => {
+        Ok((Ok(mut result), (mut response_evidence, projects, read_outcome))) => {
             // Task 7: `health`/`health_compact` gain the session's open-project
             // inventory once MORE than one project is open. Single-project
             // sessions stay byte-identical.
@@ -6649,7 +7003,20 @@ async fn call_tool_handler(
                     result.push_str(&memory);
                 }
             }
-            let mut response = result.into_response();
+            let mut response = if accepts_evidence_set && has_explicit_project_set {
+                let mut response = Json(DaemonToolEvidenceResponse {
+                    text: result,
+                    projects,
+                })
+                .into_response();
+                response.headers_mut().insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static(DAEMON_TOOL_EVIDENCE_TYPE),
+                );
+                response
+            } else {
+                result.into_response()
+            };
             if has_explicit_project_set {
                 response_evidence = None;
             }
@@ -6688,6 +7055,7 @@ async fn code_query_handler(
     AxumPath(session_id): AxumPath<String>,
     Json(req): Json<crate::codemode::DaemonCodeQueryRequest>,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
+    use crate::codemode::{CodeBackendError, DaemonCodeQueryResponse};
     use axum::response::IntoResponse;
 
     let activity = authorize_daemon_request(&state, &headers).map_err(daemon_auth_error)?;
@@ -6700,32 +7068,10 @@ async fn code_query_handler(
             .into_response());
     }
     let _connection_surface = connection_surface_from_headers(&headers);
-    let selector = req
-        .project
-        .as_deref()
-        .or_else(|| {
-            req.kwargs
-                .get("project")
-                .and_then(serde_json::Value::as_str)
-        })
-        .filter(|s| !s.trim().is_empty());
-    let runtime = match state.runtime_for_target(&session_id, selector) {
-        Ok(rt) => rt,
-        Err(msg) if msg.starts_with("unknown session") => {
-            return Err((StatusCode::NOT_FOUND, msg));
-        }
-        Err(msg) => {
-            return Ok((
-                code_query_revision_headers(),
-                Json(crate::codemode::DaemonCodeQueryResponse::Error {
-                    error: crate::codemode::CodeBackendError::refusal("project_routing", msg),
-                }),
-            )
-                .into_response());
-        }
-    };
+    let selector = req.project_selector().map(str::to_owned);
+    let default_project = req.default_project;
     let op = req.op;
-    let kwargs = req.kwargs;
+    let mut kwargs = req.kwargs;
     let already_listed = req.already_listed;
     let deadline = req
         .timeout_ms
@@ -6733,10 +7079,18 @@ async fn code_query_handler(
     let op_label = format!("code-query/{}", op.as_str());
     let outcome = tokio::spawn(async move {
         let _activity = activity;
+        let routing_state = Arc::clone(&state);
         state
             .governor
             .execute_non_abortable(&op_label, async move {
-                let (res, evidence) = tokio::task::spawn_blocking(move || {
+                tokio::task::spawn_blocking(move || {
+                    let runtime = routing_state.runtime_for_read_paths(
+                        &session_id,
+                        op,
+                        &mut kwargs,
+                        selector.as_deref(),
+                        default_project.as_deref(),
+                    )?;
                     runtime.token_stats.record_tool_call(op.as_str());
                     let source_set = runtime.index.data_plane().published_source_set();
                     let generation = source_set.current_generation();
@@ -6745,27 +7099,18 @@ async fn code_query_handler(
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("project");
-                    let evidence = crate::protocol::result_status::ProjectEvidence {
-                        project_id: runtime.project_id.clone(),
-                        project_name: project_name.to_string(),
-                        canonical_root: Some(normalized_path_string(&runtime.canonical_root)),
-                        generation: generation.publication_generation,
-                        index_state: generation.health.status_label().to_string(),
-                        trust: crate::live_index::store::TrustHeadline::of(&generation)
-                            .label()
-                            .to_string(),
-                        load_source: generation.live.load_source().label().to_string(),
-                        index_files: generation.health.file_count,
-                        index_symbols: generation.health.symbol_count,
-                        stale_because:
-                            crate::index_lifecycle::guidance::health::stale_reasons_in_words(
-                                &generation.freshness,
-                                &generation.live.manifest_entries,
-                            ),
-                        secrets_warning: None,
-                    };
                     let server = &runtime.server;
-                    let res = crate::codemode::execute_op_on_generation_until(
+                    let authority = (crate::codemode::is_exact_read(op)
+                        || crate::codemode::is_search_read(op))
+                    .then(|| {
+                        runtime
+                            .index
+                            .with_admitted_replay_source(|_, _, authority| Arc::clone(authority))
+                            .ok()
+                            .flatten()
+                    })
+                    .flatten();
+                    crate::codemode::execute_op_on_generation_until(
                         op,
                         kwargs,
                         &already_listed,
@@ -6779,18 +7124,12 @@ async fn code_query_handler(
                             }
                         },
                         deadline,
-                    );
-                    (res, evidence)
+                        authority.as_deref(),
+                        Some(runtime.index.data_plane()),
+                    )
                 })
                 .await
-                .map_err(|join_err| anyhow::anyhow!("code-query task panicked: {join_err}"))?;
-                Ok::<
-                    (
-                        Result<crate::codemode::CodeReadResult, crate::codemode::CodeBackendError>,
-                        crate::protocol::result_status::ProjectEvidence,
-                    ),
-                    anyhow::Error,
-                >((res, evidence))
+                .map_err(|join_err| anyhow::anyhow!("code-query task panicked: {join_err}"))
             })
             .await
     })
@@ -6802,51 +7141,28 @@ async fn code_query_handler(
         )
     })?;
 
-    let (body, response_evidence) = match outcome {
-        Ok(Ok((Ok(result), evidence))) => (
-            crate::codemode::DaemonCodeQueryResponse::Ok {
-                value: result.value,
-                completeness: result.completeness,
-                withheld: result.withheld,
-                notes: result.notes,
-            },
-            Some(evidence),
-        ),
-        Ok(Ok((Err(error), evidence))) => (
-            crate::codemode::DaemonCodeQueryResponse::Error { error },
-            Some(evidence),
-        ),
-        Ok(Err(join_err)) => (
-            crate::codemode::DaemonCodeQueryResponse::Error {
-                error: crate::codemode::CodeBackendError::refusal(
-                    "internal_error",
-                    join_err.to_string(),
-                ),
-            },
-            None,
-        ),
-        Err(gov_err) => (
-            crate::codemode::DaemonCodeQueryResponse::Error {
-                error: crate::codemode::CodeBackendError::refusal(
-                    "governor_error",
-                    gov_err.to_string(),
-                ),
-            },
-            None,
-        ),
+    let result = match outcome {
+        Ok(Ok(result)) => result,
+        Ok(Err(join_err)) => Err(CodeBackendError::refusal(
+            "internal_error",
+            join_err.to_string(),
+        )),
+        Err(gov_err) => Err(CodeBackendError::refusal(
+            "governor_error",
+            gov_err.to_string(),
+        )),
     };
-
-    let mut response = (code_query_revision_headers(), Json(body)).into_response();
-    if let Some(evidence) = response_evidence
-        && let Ok(json_str) = serde_json::to_string(&evidence)
-        && let Ok(header_val) = axum::http::HeaderValue::try_from(json_str)
-    {
-        response.headers_mut().insert(
-            crate::protocol::result_status::PROJECT_EVIDENCE_HEADER,
-            header_val,
-        );
-    }
-    Ok(response)
+    let status = if matches!(&result, Err(error) if error.kind == "unknown_session") {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        code_query_revision_headers(),
+        Json(DaemonCodeQueryResponse::from(result)),
+    )
+        .into_response())
 }
 
 /// Dogfood #6 parity for daemon-proxied sidecar routes: the local sidecar
@@ -6875,6 +7191,93 @@ fn guard_session_caller_root(
         return Err(StatusCode::CONFLICT);
     }
     Ok(())
+}
+
+fn runtime_for_sidecar_read(
+    state: &DaemonState,
+    session_id: &str,
+    query: Option<&str>,
+) -> Result<SessionRuntime, StatusCode> {
+    use crate::codemode::read_routes::{classify_read_path, relative_to_checkout};
+    let Some(caller_root) = crate::sidecar::handlers::query_param(query, "caller_root") else {
+        return state
+            .session_runtime(session_id)
+            .ok_or(StatusCode::NOT_FOUND);
+    };
+    let requested = Path::new(&caller_root);
+    if !classify_read_path(requested).is_ok_and(|absolute| absolute) {
+        return Err(StatusCode::CONFLICT);
+    }
+    let session = state
+        .sessions
+        .read()
+        .get(session_id)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let (project_id, server) = session
+        .servers
+        .iter()
+        .chain(session.read_path_servers.iter())
+        .find(|(_, server)| {
+            server.capture_repo_root().is_some_and(|root| {
+                relative_to_checkout(requested, &root)
+                    .is_some_and(|relative| relative.as_os_str().is_empty())
+            })
+        })
+        .ok_or(StatusCode::CONFLICT)?;
+    let runtime = state
+        .runtime_from_session(&session, project_id, server.clone())
+        .map_err(|_| StatusCode::CONFLICT)?;
+    guard_session_caller_root(&runtime, query)?;
+    let authority = runtime
+        .index
+        .with_admitted_replay_source(|_, _, authority| Arc::clone(authority))
+        .ok()
+        .flatten();
+    if !authority.is_some_and(|authority| authority.verify_physical_root_anchor().is_ok()) {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(runtime)
+}
+
+async fn execute_sidecar_read<F, Read>(
+    state: &DaemonState,
+    runtime: SessionRuntime,
+    label: &str,
+    render: F,
+) -> Result<axum::response::Response, StatusCode>
+where
+    F: FnOnce(SidecarState) -> Read + Send + 'static,
+    Read: std::future::Future<Output = Result<String, StatusCode>> + Send + 'static,
+{
+    use axum::response::IntoResponse;
+    let sidecar = sidecar_state_for_runtime(&runtime);
+    let (text, published) = state
+        .governor
+        .execute(label, async move {
+            let handle = tokio::runtime::Handle::current();
+            tokio::task::spawn_blocking(move || {
+                handle.block_on(crate::sidecar::handlers::with_hook_read_capture(render(
+                    sidecar,
+                )))
+            })
+            .await
+        })
+        .await
+        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut response = text?.into_response();
+    if let Some(published) = published
+        && let Some(root) = published.live.indexed_root.as_deref()
+    {
+        let name = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("project");
+        let evidence = snapshot_project_evidence(root, name, &published);
+        attach_daemon_project_evidence(&mut response, Some(&evidence));
+    }
+    Ok(response)
 }
 
 async fn sidecar_health_handler(
@@ -6907,32 +7310,16 @@ async fn sidecar_outline_handler(
     AxumPath(session_id): AxumPath<String>,
     uri: axum::http::Uri,
     Query(params): Query<crate::sidecar::handlers::OutlineParams>,
-) -> Result<String, StatusCode> {
+) -> Result<axum::response::Response, StatusCode> {
     let _activity = authorize_daemon_request(&state, &headers)?;
-    let runtime = state
-        .session_runtime(&session_id)
-        .ok_or(StatusCode::NOT_FOUND)?;
-    guard_session_caller_root(&runtime, uri.query())?;
+    let runtime = runtime_for_sidecar_read(&state, &session_id, uri.query())?;
     let scope = crate::sidecar::handlers::HookScope {
         hook_session: crate::sidecar::handlers::query_param(uri.query(), "hook_session"),
     };
-    let sidecar = sidecar_state_for_runtime(&runtime);
-    state
-        .governor
-        .execute("sidecar/outline", async move {
-            let handle = tokio::runtime::Handle::current();
-            tokio::task::spawn_blocking(move || {
-                handle.block_on(crate::sidecar::handlers::hook_outline_handler(
-                    State(sidecar),
-                    Query(params),
-                    Query(scope),
-                ))
-            })
-            .await
-            .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR))
-        })
-        .await
-        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+    execute_sidecar_read(&state, runtime, "sidecar/outline", move |sidecar| {
+        crate::sidecar::handlers::hook_outline_handler(State(sidecar), Query(params), Query(scope))
+    })
+    .await
 }
 
 async fn sidecar_impact_handler(
@@ -6971,32 +7358,20 @@ async fn sidecar_symbol_context_handler(
     AxumPath(session_id): AxumPath<String>,
     uri: axum::http::Uri,
     Query(params): Query<crate::sidecar::handlers::SymbolContextParams>,
-) -> Result<String, StatusCode> {
+) -> Result<axum::response::Response, StatusCode> {
     let _activity = authorize_daemon_request(&state, &headers)?;
-    let runtime = state
-        .session_runtime(&session_id)
-        .ok_or(StatusCode::NOT_FOUND)?;
-    guard_session_caller_root(&runtime, uri.query())?;
+    let runtime = runtime_for_sidecar_read(&state, &session_id, uri.query())?;
     let scope = crate::sidecar::handlers::HookScope {
         hook_session: crate::sidecar::handlers::query_param(uri.query(), "hook_session"),
     };
-    let sidecar = sidecar_state_for_runtime(&runtime);
-    state
-        .governor
-        .execute("sidecar/symbol-context", async move {
-            let handle = tokio::runtime::Handle::current();
-            tokio::task::spawn_blocking(move || {
-                handle.block_on(crate::sidecar::handlers::hook_symbol_context_handler(
-                    State(sidecar),
-                    Query(params),
-                    Query(scope),
-                ))
-            })
-            .await
-            .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR))
-        })
-        .await
-        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+    execute_sidecar_read(&state, runtime, "sidecar/symbol-context", move |sidecar| {
+        crate::sidecar::handlers::hook_symbol_context_handler(
+            State(sidecar),
+            Query(params),
+            Query(scope),
+        )
+    })
+    .await
 }
 
 async fn sidecar_repo_map_handler(
@@ -7004,25 +7379,13 @@ async fn sidecar_repo_map_handler(
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
     uri: axum::http::Uri,
-) -> Result<String, StatusCode> {
+) -> Result<axum::response::Response, StatusCode> {
     let _activity = authorize_daemon_request(&state, &headers)?;
-    let runtime = state
-        .session_runtime(&session_id)
-        .ok_or(StatusCode::NOT_FOUND)?;
-    guard_session_caller_root(&runtime, uri.query())?;
-    let sidecar = sidecar_state_for_runtime(&runtime);
-    state
-        .governor
-        .execute("sidecar/repo-map", async move {
-            let handle = tokio::runtime::Handle::current();
-            tokio::task::spawn_blocking(move || {
-                handle.block_on(crate::sidecar::handlers::repo_map_handler(State(sidecar)))
-            })
-            .await
-            .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR))
-        })
-        .await
-        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+    let runtime = runtime_for_sidecar_read(&state, &session_id, uri.query())?;
+    execute_sidecar_read(&state, runtime, "sidecar/repo-map", |sidecar| {
+        crate::sidecar::handlers::repo_map_handler(State(sidecar))
+    })
+    .await
 }
 
 async fn sidecar_prompt_context_handler(
@@ -7031,32 +7394,20 @@ async fn sidecar_prompt_context_handler(
     AxumPath(session_id): AxumPath<String>,
     uri: axum::http::Uri,
     Query(params): Query<crate::sidecar::handlers::PromptContextParams>,
-) -> Result<String, StatusCode> {
+) -> Result<axum::response::Response, StatusCode> {
     let _activity = authorize_daemon_request(&state, &headers)?;
-    let runtime = state
-        .session_runtime(&session_id)
-        .ok_or(StatusCode::NOT_FOUND)?;
-    guard_session_caller_root(&runtime, uri.query())?;
+    let runtime = runtime_for_sidecar_read(&state, &session_id, uri.query())?;
     let scope = crate::sidecar::handlers::HookScope {
         hook_session: crate::sidecar::handlers::query_param(uri.query(), "hook_session"),
     };
-    let sidecar = sidecar_state_for_runtime(&runtime);
-    state
-        .governor
-        .execute("sidecar/prompt-context", async move {
-            let handle = tokio::runtime::Handle::current();
-            tokio::task::spawn_blocking(move || {
-                handle.block_on(crate::sidecar::handlers::hook_prompt_context_handler(
-                    State(sidecar),
-                    Query(params),
-                    Query(scope),
-                ))
-            })
-            .await
-            .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR))
-        })
-        .await
-        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+    execute_sidecar_read(&state, runtime, "sidecar/prompt-context", move |sidecar| {
+        crate::sidecar::handlers::hook_prompt_context_handler(
+            State(sidecar),
+            Query(params),
+            Query(scope),
+        )
+    })
+    .await
 }
 
 async fn sidecar_stats_handler(
@@ -7490,9 +7841,6 @@ fn reject_unsupported_cross_project_scoping(
 /// single project is targeted). This is reached ONLY when `targets` is not the
 /// single active project; the active-project path never enters here.
 ///
-/// Read-only by construction: it calls the overlay-aware `WorkingSet` search
-/// methods, which never mutate an overlay (the no-overlay-writes invariant).
-///
 /// SCOPING (B1): the cross-project path builds the SAME `SymbolSearchOptions`/
 /// `TextSearchOptions` the single-project path builds (via
 /// `search_symbols_options_from_input` / `search_text_options_from_input`) and
@@ -7654,6 +8002,7 @@ fn execute_cross_project_knowledge(
     >,
     ccr_server: &SymForgeServer,
 ) -> anyhow::Result<String> {
+    let is_set = !matches!(targets, Targets::One(_));
     let mut selected_ids: Vec<String> = match targets {
         Targets::One(id) => vec![id],
         Targets::Subset(ids) => ids,
@@ -7704,6 +8053,7 @@ fn execute_cross_project_knowledge(
         })
         .collect();
 
+    record_knowledge_source_evidence(&captured, is_set, input.source_scope);
     let multi = captured.len() > 1;
     let mut sections = Vec::with_capacity(captured.len());
     for (project_id, source_set) in captured {
@@ -7730,6 +8080,7 @@ fn execute_cross_project_review(
     >,
     ccr_server: &SymForgeServer,
 ) -> anyhow::Result<String> {
+    let is_set = !matches!(targets, Targets::One(_));
     let mut selected_ids: Vec<String> = match targets {
         Targets::One(id) => vec![id],
         Targets::Subset(ids) => ids,
@@ -7779,6 +8130,7 @@ fn execute_cross_project_review(
         })
         .collect();
 
+    record_knowledge_source_evidence(&captured, is_set, input.source_scope);
     let mut plans = Vec::with_capacity(captured.len());
     for (project_id, source_set) in captured {
         let output = crate::protocol::knowledge_review::review_scoped(&source_set, &input)
@@ -7824,6 +8176,34 @@ fn execute_cross_project_review(
     let body = format!("top_result_hash={top_result_hash}\n{sections}");
     let budget_body = format!("top_result_hash={top_result_hash}\n{budget_sections}");
     Ok(ccr_server.apply_ccr_budget_with_summary("review_knowledge", body, budget_body, max_tokens))
+}
+
+fn record_knowledge_source_evidence(
+    captured: &[(String, Arc<live_index::store::PublishedSourceSet>)],
+    is_set: bool,
+    scope: Option<crate::knowledge::review_contract::KnowledgeSourceScope>,
+) {
+    use crate::knowledge::review_contract::KnowledgeSourceScope;
+    let evidence = captured
+        .iter()
+        .filter_map(|(_, sources)| {
+            let generation = sources.current_generation();
+            let root = generation.live.indexed_root.as_deref()?;
+            let name = root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("project");
+            let mut evidence = snapshot_project_evidence(root, name, &generation);
+            if scope.is_some_and(|scope| scope != KnowledgeSourceScope::Current)
+                && let Some(freshness) = evidence.freshness.as_mut()
+            {
+                freshness.scope = "selected_sources".to_owned();
+                freshness.reason = Some("historical_or_mixed_sources".to_owned());
+            }
+            Some(evidence)
+        })
+        .collect();
+    record_cross_project_evidence(evidence, is_set);
 }
 
 /// Format cross-project file hits, grouped by project (`── project: <id> ──`
@@ -8162,8 +8542,14 @@ async fn execute_tool_call_decoded(
                 );
             }
             let working_set = runtime.working_set.read();
-            return execute_cross_project_read(tool_name, params, targets, &working_set)
-                .map(|(text, _found)| text);
+            let evidence = cross_project_evidence(&targets, &working_set);
+            let is_set = !matches!(targets, Targets::One(_));
+            return execute_cross_project_read(tool_name, params, targets, &working_set).map(
+                |(text, _found)| {
+                    record_cross_project_evidence(evidence, is_set);
+                    text
+                },
+            );
         }
         // else: single active project -> fall through to the unchanged path. The
         // worker is intentionally local-only and refuses any `project`/`projects`
@@ -8617,7 +9003,7 @@ mod code_query_revision_tests {
 
     // Literal wire name to catch accidental changes on either side of the seam.
     const REVISION_HEADER: &str = "x-symforge-code-query-revision";
-    const CURRENT_WIRE_REVISION: &str = "6";
+    const CURRENT_WIRE_REVISION: &str = "8";
 
     fn peer_reply(revision: Option<&str>, body: impl Serialize) -> Response {
         let mut response = Json(body).into_response();
@@ -8647,8 +9033,8 @@ mod code_query_revision_tests {
             (Some("3"), Some("3"), Some("got 3"), 0, 0),
             (Some("4"), Some("4"), Some("got 4"), 0, 0),
             (Some("5"), Some("5"), Some("got 5"), 0, 0),
+            (Some("6"), Some("6"), Some("got 6"), 0, 0),
             (Some("7"), Some("7"), Some("got 7"), 0, 0),
-            (Some("8"), Some("8"), Some("got 8"), 0, 0),
             (
                 Some(CURRENT_WIRE_REVISION),
                 None,
@@ -8770,6 +9156,7 @@ mod code_query_revision_tests {
             op: CodeReadOp::SearchText,
             kwargs: Map::new(),
             project: None,
+            default_project: None,
             already_listed: Default::default(),
             timeout_ms: None,
         }
@@ -8785,8 +9172,8 @@ mod code_query_revision_tests {
             (Some("3"), None, None),
             (Some("4"), None, None),
             (Some("5"), None, None),
+            (Some("6"), None, None),
             (Some("7"), None, None),
-            (Some("8"), None, None),
             (Some(CURRENT_WIRE_REVISION), None, Some(0)),
             (
                 Some(CURRENT_WIRE_REVISION),
@@ -8803,7 +9190,10 @@ mod code_query_revision_tests {
                     let completeness = completeness.clone();
                     async move {
                         assert_eq!(headers.get(REVISION_HEADER).unwrap(), CURRENT_WIRE_REVISION);
-                        let mut body = json!({"status": "ok", "value": [{"line": 5}]});
+                        let mut body = json!({
+                            "status": "ok", "value": [{"line": 5}],
+                            "receipt": crate::codemode::SourceReceipt::default(),
+                        });
                         if let Some(completeness) = completeness {
                             body["completeness"] = completeness;
                         }
@@ -8822,8 +9212,7 @@ mod code_query_revision_tests {
             );
             let outcome = session.call_code_query_with_completeness(&query()).await;
             if let Some(omitted_rows) = expected {
-                let (outcome, _) = outcome.unwrap();
-                let result = outcome.unwrap();
+                let result = outcome.unwrap().unwrap();
                 assert_eq!(result.value, json!([{"line": 5}]));
                 let expected = if omitted_rows == 0 {
                     CodeReadCompleteness::default()
@@ -8878,8 +9267,8 @@ mod code_query_revision_tests {
             Some("3"),
             Some("4"),
             Some("5"),
+            Some("6"),
             Some("7"),
-            Some("8"),
             Some("99"),
             Some(CURRENT_WIRE_REVISION),
         ] {
@@ -8895,7 +9284,10 @@ mod code_query_revision_tests {
             let response = request.send().await.unwrap();
             if revision == Some(CURRENT_WIRE_REVISION) {
                 assert_eq!(response.status(), StatusCode::NOT_FOUND);
-                assert!(response.text().await.unwrap().contains("unknown session"));
+                let envelope: serde_json::Value = response.json().await.unwrap();
+                assert_eq!(envelope["status"], "error");
+                assert_eq!(envelope["error"]["receipt"]["source"], "unavailable");
+                assert!(envelope["error"]["receipt"].get("project").is_none());
             } else {
                 assert_eq!(response.status(), StatusCode::CONFLICT);
                 assert_eq!(
@@ -10962,6 +11354,8 @@ mod tests {
             output.contains("added to working set"),
             "additive open should report working-set addition: {output}"
         );
+        let project_b_id =
+            project_key(&canonical_project_root(project_b.path()).expect("canonical b"));
 
         let sessions = state.sessions.read();
         let session = sessions.get(&opened.session_id).expect("session");
@@ -10969,15 +11363,8 @@ mod tests {
         assert_eq!(session.active_project_id, active_a, "A still active");
         let ws = session.working_set.read();
         assert_eq!(ws.len(), 2, "working set has A and B after additive open");
-        // Both overlays remain EMPTY (no-overlay-writes invariant).
-        for entry in ws.iter() {
-            assert_eq!(
-                entry.overlay.delta_count(),
-                0,
-                "no overlay write on additive open (project {})",
-                entry.project_id
-            );
-        }
+        assert!(ws.get(&active_a).is_some());
+        assert!(ws.get(&project_b_id).is_some());
     }
 
     /// Task 4 resolver: omission -> home; explicit id -> target; unique display
@@ -11089,6 +11476,278 @@ mod tests {
         assert!(!selected.2);
     }
 
+    #[test]
+    fn test_read_paths_choose_deepest_open_root_and_linked_worktree() {
+        use crate::codemode::CodeReadOp;
+        let fixture = TempDir::new().unwrap();
+        let home = fixture.path().join("repo");
+        let nested = home.join("nested");
+        let linked = fixture.path().join("repo-linked");
+        std::fs::create_dir_all(&nested).unwrap();
+        let git = |root: &Path, args: &[&str]| {
+            let output = crate::process_util::hidden_command("git")
+                .current_dir(root)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgSign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git fixture: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&home, &["init", "--quiet"]);
+        std::fs::write(home.join("lib.rs"), "pub fn home_route() {}\n").unwrap();
+        git(&home, &["add", "--", "lib.rs"]);
+        git(&home, &["commit", "--quiet", "-m", "fixture"]);
+        git(
+            &home,
+            &["worktree", "add", "--detach", linked.to_str().unwrap()],
+        );
+        git(&nested, &["init", "--quiet"]);
+        std::fs::write(nested.join("lib.rs"), "pub fn nested_route() {}\n").unwrap();
+        std::fs::write(linked.join("lib.rs"), "pub fn dirty_linked_route() {}\n").unwrap();
+
+        let state = DaemonState::new();
+        let session = state
+            .open_project_session(OpenProjectRequest {
+                project_root: home.display().to_string(),
+                client_name: "path-fixture".to_owned(),
+                pid: None,
+            })
+            .unwrap();
+        let read = |path: &Path| {
+            let mut args = serde_json::json!({"path": path})
+                .as_object()
+                .unwrap()
+                .clone();
+            let runtime = state.runtime_for_read_paths(
+                &session.session_id,
+                CodeReadOp::FileContent,
+                &mut args,
+                None,
+                Some(&session.project_id),
+            )?;
+            Ok::<_, crate::codemode::CodeBackendError>((runtime, args))
+        };
+        assert!(read(&nested.join("lib.rs")).is_err());
+        for root in [&nested, &linked] {
+            state
+                .index_folder_for_session(
+                    &session.session_id,
+                    IndexFolderInput {
+                        path: root.display().to_string(),
+                        idempotency_key: None,
+                        add: Some(true),
+                        allow_protected_root: None,
+                    },
+                )
+                .unwrap();
+        }
+        for (root, marker) in [(&nested, "nested_route"), (&linked, "dirty_linked_route")] {
+            let (runtime, args) = read(&root.join("lib.rs")).unwrap();
+            assert_eq!(runtime.canonical_root, root.canonicalize().unwrap());
+            assert_eq!(args["path"], "lib.rs");
+            let generation = runtime.index.data_plane().published_generation();
+            let file = generation.live.get_file("lib.rs").unwrap();
+            assert!(std::str::from_utf8(&file.content).unwrap().contains(marker));
+        }
+        assert!(read(&fixture.path().join("repo-linked-other/lib.rs")).is_err());
+        assert_eq!(
+            read(Path::new("lib.rs")).unwrap().0.project_id,
+            session.project_id
+        );
+    }
+
+    #[tokio::test]
+    async fn test_code_query_admits_an_unopened_normal_checkout_for_reads_only() {
+        use crate::codemode::{CodeReadOp, DaemonCodeQueryRequest, DaemonCodeQueryResponse};
+        let _env = env_lock().await;
+        let home = TempDir::new().unwrap();
+        let a = project_dir("symforge-path-read-home");
+        let b = project_dir("symforge-path-read-git");
+        let output = crate::process_util::hidden_command("git")
+            .args(["init", "--quiet"])
+            .current_dir(b.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        std::fs::write(
+            a.path().join("src/lib.rs"),
+            "pub fn path_read_home_marker() {}\n",
+        )
+        .unwrap();
+        let source = b.path().join("src/lib.rs");
+        std::fs::write(&source, "pub fn path_read_sibling_marker() {}\n").unwrap();
+        let handle = spawn_test_daemon("127.0.0.1", home.path()).await.unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", handle.port);
+        let client = authed_client(&handle);
+        let a_open = handle
+            .state
+            .open_project_session(OpenProjectRequest {
+                project_root: a.path().display().to_string(),
+                client_name: "path-read-fixture".to_owned(),
+                pid: None,
+            })
+            .unwrap();
+        let b_id = project_key(&b.path().canonicalize().unwrap());
+        assert!(!handle.state.projects.read().contains_key(&b_id));
+        let query = |path: &Path| DaemonCodeQueryRequest {
+            op: CodeReadOp::FileContent,
+            kwargs: serde_json::json!({"path": path})
+                .as_object()
+                .unwrap()
+                .clone(),
+            project: None,
+            default_project: None,
+            already_listed: Default::default(),
+            timeout_ms: Some(20_000),
+        };
+        let request = |query: DaemonCodeQueryRequest| {
+            let client = client.clone();
+            let url = format!("{endpoint}/v1/sessions/{}/code-query", a_open.session_id);
+            async move {
+                client
+                    .post(url)
+                    .header(CODE_QUERY_REVISION_HEADER, CODE_QUERY_REVISION)
+                    .json(&query)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json::<DaemonCodeQueryResponse>()
+                    .await
+                    .unwrap()
+            }
+        };
+        let (first, second) = tokio::join!(request(query(&source)), request(query(&source)));
+        let mut generation = None;
+        for result in [first, second] {
+            let DaemonCodeQueryResponse::Ok { value, receipt, .. } = result else {
+                panic!("read-only admission refused: {result:?}");
+            };
+            assert!(
+                value["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("path_read_sibling_marker")
+            );
+            let evidence = receipt.project().unwrap();
+            assert_eq!(evidence.project_id, b_id);
+            assert_eq!(evidence.index_files, 1);
+            assert_eq!(
+                evidence.freshness.as_ref().unwrap().state,
+                crate::protocol::result_status::AnswerFreshnessState::Current
+            );
+            assert_eq!(
+                *generation.get_or_insert(evidence.generation),
+                evidence.generation
+            );
+        }
+        let again = request(query(Path::new("src/lib.rs"))).await;
+        let DaemonCodeQueryResponse::Ok { value, receipt, .. } = again else {
+            panic!("relative read failed: {again:?}");
+        };
+        assert!(
+            value["content"]
+                .as_str()
+                .unwrap()
+                .contains("path_read_home_marker")
+        );
+        assert_eq!(receipt.project().unwrap().project_id, a_open.project_id);
+        assert!(
+            handle
+                .state
+                .runtime_for_target(&a_open.session_id, Some(&b_id))
+                .is_err()
+        );
+        assert!(!handle.state.set_active_project(&a_open.session_id, &b_id));
+        let body = client
+            .post(format!(
+                "{endpoint}/v1/sessions/{}/tools/search_symbols",
+                a_open.session_id
+            ))
+            .json(&serde_json::json!({"query":"path_read_sibling_marker", "projects":["*"]}))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!body.contains("src/lib.rs"), "{body}");
+        let mut explicit = query(&source);
+        explicit.project = Some(b_id.clone());
+        assert!(matches!(
+            request(explicit).await,
+            DaemonCodeQueryResponse::Error { .. }
+        ));
+        let impact = client
+            .get(format!(
+                "{endpoint}/v1/sessions/{}/sidecar/impact",
+                a_open.session_id
+            ))
+            .query(&[("caller_root", b.path()), ("path", Path::new("src/lib.rs"))])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(impact.status(), StatusCode::CONFLICT);
+        handle.state.close_session(&a_open.session_id);
+        let slot = handle.state.projects.read().get(&b_id).cloned().unwrap();
+        assert!(slot.metadata.read().session_ids.is_empty());
+        let _ = handle.shutdown_tx.send(());
+    }
+
+    #[test]
+    fn test_path_read_admission_drops_membership_when_session_closes_during_load() {
+        let state = Arc::new(DaemonState::new());
+        let home = project_dir("symforge-path-close-home");
+        let other = project_dir("symforge-path-close-other");
+        let opened = state
+            .open_project_session(OpenProjectRequest {
+                project_root: home.path().display().to_string(),
+                client_name: "path-close-test".to_owned(),
+                pid: None,
+            })
+            .unwrap();
+        let root = other.path().canonicalize().unwrap();
+        let id = project_key(&root);
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(0);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
+        let worker_state = Arc::clone(&state);
+        let session_id = opened.session_id.clone();
+        let project_id = id.clone();
+        let worker = std::thread::spawn(move || {
+            let slot = worker_state
+                .ensure_project_slot_for_session_with(&session_id, &project_id, || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    ProjectInstance::load_for_session_open(&root)
+                })
+                .unwrap();
+            worker_state
+                .attach_path_read_server(&session_id, &project_id, &slot)
+                .err()
+                .unwrap()
+                .kind
+        });
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(state.close_session(&opened.session_id).is_some());
+        release_tx.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), "unknown_session");
+        let slot = state.projects.read().get(&id).cloned().unwrap();
+        assert!(slot.metadata.read().session_ids.is_empty());
+        assert!(slot.metadata.read().idle_since.is_some());
+    }
+
     // ── Locked contract — default open ACTIVATES the target, keeps the working set ───
     #[test]
     fn test_default_index_folder_open_activates_and_keeps_working_set() {
@@ -11146,13 +11805,8 @@ mod tests {
             .get(&project_b_id)
             .expect("working set gains newly opened project B");
         assert_eq!(
-            entry.overlay.delta_count(),
-            0,
-            "opened-project overlay must be empty"
-        );
-        assert!(
-            entry.overlay.is_valid_against(&entry.base),
-            "re-seeded overlay fenced to its base"
+            entry.base.key.canonical_root,
+            canonical_project_root(project_b.path()).expect("canonical b")
         );
     }
 
@@ -11451,7 +12105,8 @@ mod tests {
             EnvVarGuard::set_str(crate::protocol::tools::PROTECTED_ROOT_OVERRIDE_ENV, "1");
         let home_a = project_dir("symforge-protected-session-a");
         let home_b = project_dir("symforge-protected-session-b");
-        let state = DaemonState::new();
+        let mut state = DaemonState::new();
+        state.loopback_read_admission_enabled = true;
         let session_a = state
             .open_project_session(OpenProjectRequest {
                 project_root: home_a.path().display().to_string(),
@@ -11470,6 +12125,15 @@ mod tests {
         let fixture = TempDir::new().expect("protected-root fixture parent");
         let protected = fixture.path().join("System32");
         std::fs::create_dir(&protected).expect("create modeled protected root");
+        assert!(
+            crate::process_util::hidden_command("git")
+                .args(["init", "--quiet"])
+                .current_dir(&protected)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
         std::fs::write(
             protected.join("lib.rs"),
             "pub fn protected_session_symbol() {}\n",
@@ -11533,6 +12197,21 @@ mod tests {
                 .runtime_for_target(&session_b.session_id, Some(&protected_name))
                 .is_err(),
             "a protected project alias must not address another session's membership"
+        );
+        let mut absolute = serde_json::json!({"path":protected.join("lib.rs")})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(
+            state
+                .runtime_for_read_paths(
+                    &session_b.session_id,
+                    crate::codemode::CodeReadOp::FileContent,
+                    &mut absolute,
+                    None,
+                    None,
+                )
+                .is_err()
         );
 
         let refused_b = {
@@ -13287,6 +13966,7 @@ mod tests {
                 home_project_id: "missing-project".to_string(),
                 working_set: Arc::new(RwLock::new(WorkingSet::new())),
                 servers: HashMap::new(),
+                read_path_servers: HashMap::new(),
                 client_name: "codex".to_string(),
                 pid: Some(777),
                 opened_at: SystemTime::now(),
@@ -14389,6 +15069,42 @@ mod tests {
             cross.contains(&format!("project: {project_b_id}")),
             "B must be attributed by project id: {cross}"
         );
+        let receipt_reply: DaemonToolEvidenceResponse = http
+            .post(format!(
+                "{base_url}/v1/sessions/{}/tools/search_symbols",
+                opened.session_id
+            ))
+            .header(reqwest::header::ACCEPT, DAEMON_TOOL_EVIDENCE_TYPE)
+            .json(&serde_json::json!({"query":"xproj_marker_alpha", "projects":["*"]}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(receipt_reply.text.contains("xproj_marker_alpha"));
+        assert!(!receipt_reply.text.contains("xproj_marker_beta"));
+        assert_eq!(receipt_reply.projects.len(), 2);
+        for id in [&project_a_id, &project_b_id] {
+            let evidence = receipt_reply
+                .projects
+                .iter()
+                .find(|row| &row.project_id == id)
+                .unwrap();
+            assert!(
+                crate::protocol::result_status::project_evidence_matches_selector(
+                    evidence,
+                    Some(id)
+                )
+            );
+            assert!(evidence.generation > 0);
+            assert_eq!(
+                evidence.freshness.as_ref().unwrap().state,
+                crate::protocol::result_status::AnswerFreshnessState::SnapshotOnly
+            );
+        }
 
         // (4) No-params query -> ONLY the active project A (no-regression default).
         let active_only = http
@@ -15003,6 +15719,15 @@ mod tests {
         .expect("write source a");
         std::fs::write(&b_source, "pub fn xproj_marker_beta() -> u32 { 2 }\n")
             .expect("write source b");
+        let b_duplicate_path = "src/a_ix13.rs";
+        let b_duplicate = project_b.path().join(b_duplicate_path);
+        let duplicate_source = "pub fn ix13_shared_extra() {}\n\
+                                pub fn ix13_shared() {}\n\
+                                fn call_one() { ix13_shared(); let _ = \"ix13_text_one\"; }\n\
+                                fn call_two() { ix13_shared(); let _ = \"ix13_text_two\"; }\n";
+        std::fs::write(project_a.path().join("src/z_ix13.rs"), duplicate_source)
+            .expect("write duplicate fixture in A");
+        std::fs::write(&b_duplicate, duplicate_source).expect("write duplicate fixture in B");
 
         let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
             .await
@@ -15059,6 +15784,78 @@ mod tests {
         .expect("index B request")
         .error_for_status()
         .expect("index B status");
+
+        let duplicate_queries = [
+            (
+                "search_symbols",
+                serde_json::json!({ "query": "ix13_shared", "projects": ["*"] }),
+                "matches",
+                "  2: fn ix13_shared  (src/z_ix13.rs)\n  1: fn ix13_shared_extra  (src/z_ix13.rs)\n",
+                "  2: fn ix13_shared  (src/a_ix13.rs)\n  1: fn ix13_shared_extra  (src/a_ix13.rs)\n",
+            ),
+            (
+                "search_text",
+                serde_json::json!({ "query": "ix13_text", "projects": ["*"] }),
+                "text matches",
+                "src/z_ix13.rs\n  3: fn call_one() { ix13_shared(); let _ = \"ix13_text_one\"; }\n  \
+                 4: fn call_two() { ix13_shared(); let _ = \"ix13_text_two\"; }\n",
+                "src/a_ix13.rs\n  3: fn call_one() { ix13_shared(); let _ = \"ix13_text_one\"; }\n  \
+                 4: fn call_two() { ix13_shared(); let _ = \"ix13_text_two\"; }\n",
+            ),
+            (
+                "find_references",
+                serde_json::json!({ "name": "ix13_shared", "kind": "call", "projects": ["*"] }),
+                "references",
+                "  src/z_ix13.rs:3 [Call] ix13_shared\n  src/z_ix13.rs:4 [Call] ix13_shared\n",
+                "  src/a_ix13.rs:3 [Call] ix13_shared\n  src/a_ix13.rs:4 [Call] ix13_shared\n",
+            ),
+        ];
+        let b_index = {
+            let projects = handle.state.projects.read();
+            let slot = projects.get(&project_b_id).expect("project B loaded");
+            slot.metadata.read().index.shared()
+        };
+        for b_present in [true, false] {
+            if !b_present {
+                let mut publications = b_index.subscribe_publications();
+                let generation_before = b_index.published_generation().publication_generation;
+                std::fs::remove_file(&b_duplicate).expect("delete duplicate fixture in B");
+                tokio::time::timeout(
+                    Duration::from_secs(15),
+                    publications.wait_for(|_| {
+                        let published = b_index.published_generation();
+                        published.publication_generation > generation_before
+                            && published.live.get_file(b_duplicate_path).is_none()
+                    }),
+                )
+                .await
+                .expect("watcher did not publish B's deletion within 15 seconds")
+                .expect("B's publication channel closed");
+            }
+
+            for (tool, params, label, a_rows, b_rows) in &duplicate_queries {
+                let body = http
+                    .post(format!("{base_url}/v1/sessions/{session_id}/tools/{tool}"))
+                    .json(params)
+                    .send()
+                    .await
+                    .expect("cross-project request")
+                    .error_for_status()
+                    .expect("cross-project status")
+                    .text()
+                    .await
+                    .expect("cross-project body");
+                let count = if b_present { 4 } else { 2 };
+                let mut expected = format!(
+                    "{count} {label} across projects\n\n── project: {} ──\n{a_rows}",
+                    opened.project_id
+                );
+                if b_present {
+                    expected.push_str(&format!("\n── project: {project_b_id} ──\n{b_rows}"));
+                }
+                assert_eq!(body, expected, "{tool}, B fixture present: {b_present}");
+            }
+        }
 
         // Baseline cross-read: B's ORIGINAL symbol present, the new one absent.
         let baseline = http
@@ -16529,10 +17326,6 @@ mod tests {
         });
     }
 
-    /// caller-root guard parity (worktree-routing incident): daemon-proxied
-    /// sidecar routes must enforce the SAME caller_root check the local
-    /// sidecar router installs. A session whose ACTIVE project moved must 409
-    /// a caller rooted at the old project instead of serving the wrong one.
     #[tokio::test]
     async fn test_daemon_sidecar_enforces_caller_root_guard() {
         let _env_lock = env_lock().await;
@@ -16540,10 +17333,14 @@ mod tests {
         let _env_guard = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
         let project_a = project_dir("symforge-guard-home-a");
         let project_b = project_dir("symforge-guard-open-b");
-        std::fs::write(project_a.path().join("src").join("a.rs"), "fn a() {}\n")
-            .expect("write source a");
-        std::fs::write(project_b.path().join("src").join("b.rs"), "fn b() {}\n")
-            .expect("write source b");
+        std::fs::create_dir(project_a.path().join("src/home_probe")).unwrap();
+        std::fs::create_dir(project_b.path().join("src/sibling_probe")).unwrap();
+        std::fs::write(project_a.path().join("src/home_probe/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(
+            project_b.path().join("src/sibling_probe/b.rs"),
+            "fn b() {}\n",
+        )
+        .unwrap();
 
         let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
             .await
@@ -16567,8 +17364,7 @@ mod tests {
             .await
             .expect("open body");
 
-        // Default-open B: the session's ACTIVE project moves to B (locked
-        // contract). A caller rooted at A must now be refused, not served B.
+        let unopened = project_dir("symforge-guard-unopened");
         client
             .post(format!(
                 "{base_url}/v1/sessions/{}/tools/index_folder",
@@ -16577,7 +17373,7 @@ mod tests {
             .json(&IndexFolderInput {
                 path: project_b.path().display().to_string(),
                 idempotency_key: None,
-                add: None,
+                add: Some(true),
                 allow_protected_root: None,
             })
             .send()
@@ -16594,17 +17390,18 @@ mod tests {
         };
 
         let mismatched = client
-            .get(url(&format!("?caller_root={}", project_a.path().display())))
+            .get(url(""))
+            .query(&[("caller_root", unopened.path())])
             .send()
             .await
             .expect("mismatched request");
         assert_eq!(
             mismatched.status(),
             StatusCode::CONFLICT,
-            "caller_root=A must 409 once B is active"
+            "an unopened caller root must be refused"
         );
 
-        // B was made ACTIVE moments ago. `require_queryable_sidecar_index`
+        // B was opened moments ago. `require_queryable_sidecar_index`
         // answers 503 until B's publication catches up with its project
         // generation, and on a loaded runner the assertion below can land
         // inside that window -- which is what reddened Release 32660381244 and
@@ -16656,7 +17453,8 @@ mod tests {
         let readiness_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let matched = loop {
             let response = client
-                .get(url(&format!("?caller_root={}", project_b.path().display())))
+                .get(url(""))
+                .query(&[("caller_root", project_b.path())])
                 .send()
                 .await
                 .expect("matched request");
@@ -16674,21 +17472,58 @@ mod tests {
         // Release 32660381244 undiagnosable. Reading the body consumes the
         // response, which is safe: nothing uses `matched` after this.
         let matched_status = matched.status();
+        let matched_receipt = matched.headers().get(PROJECT_EVIDENCE_HEADER).cloned();
         let matched_body = matched
             .text()
             .await
             .unwrap_or_else(|error| format!("<body unreadable: {error}>"));
         assert!(
             matched_status.is_success(),
-            "caller_root=B (the active project) must be served, got {matched_status}: \
+            "caller_root=B must be served from the open checkout, got {matched_status}: \
              {matched_body}"
+        );
+        let source: ProjectEvidence =
+            serde_json::from_slice(matched_receipt.unwrap().as_bytes()).unwrap();
+        assert_eq!(source.project_id, project_b_id);
+        assert!(
+            matched_body.contains("src/sibling_probe") && !matched_body.contains("src/home_probe"),
+            "{matched_body}"
         );
 
         let unpinned = client.get(url("")).send().await.expect("unpinned request");
         assert!(
             unpinned.status().is_success(),
-            "a request without caller_root stays unguarded"
+            "a request without caller_root stays on A"
         );
+        let home_source: ProjectEvidence = serde_json::from_slice(
+            unpinned
+                .headers()
+                .get(PROJECT_EVIDENCE_HEADER)
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(home_source.project_id, opened.project_id);
+        let home_text = unpinned.text().await.unwrap();
+        assert!(
+            home_text.contains("src/home_probe") && !home_text.contains("src/sibling_probe"),
+            "{home_text}"
+        );
+        let no_auth = reqwest::Client::new().get(url("")).send().await.unwrap();
+        assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
+        let impact = client
+            .get(format!(
+                "{base_url}/v1/sessions/{}/sidecar/impact",
+                opened.session_id
+            ))
+            .query(&[
+                ("caller_root", project_b.path()),
+                ("path", Path::new("src/sibling_probe/b.rs")),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(impact.status(), StatusCode::CONFLICT);
 
         let _ = handle.shutdown_tx.send(());
         wait_for_path_absent(&test_daemon_path(

@@ -88,7 +88,7 @@ impl GitRepo {
     /// The repository whose work tree IS `root`. Discovery that lands on an
     /// enclosing repository would report paths relative to a different root,
     /// so it is treated as "no repository".
-    #[cfg(any(feature = "embed", test))]
+    #[cfg(any(feature = "server", feature = "embed", test))]
     pub(crate) fn open_worktree_root(root: &Path) -> Option<Self> {
         let repo = Self::open(root).ok()?;
         let workdir = std::fs::canonicalize(repo.workdir()?).ok()?;

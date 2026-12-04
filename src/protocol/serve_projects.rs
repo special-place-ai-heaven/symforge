@@ -222,13 +222,15 @@ impl ServeProjects {
         let mut working_set = WorkingSet::new();
         for repo in &self.repos {
             let root = repo.server.capture_repo_root().unwrap_or_default();
-            let base = IndexBase::new(
+            let generation = repo.server.index.data_plane().published_generation();
+            let base = IndexBase::from_publication(
                 BaseKey::new(root, CommitId::Dirtyless),
-                repo.server.index.data_plane().read(),
-                1,
+                &repo.alias,
+                &generation,
             );
             working_set.add(repo.alias.clone(), Arc::new(base));
         }
+        let evidence = crate::daemon::cross_project_evidence(&targets, &working_set);
         let tool = tool.to_string();
         let params = Value::Object(arguments.unwrap_or_default());
         let outcome = tokio::task::spawn_blocking(move || {
@@ -237,8 +239,6 @@ impl ServeProjects {
         .await;
         match outcome {
             Ok(Ok((text, found))) => {
-                // No project evidence: the answer spans repositories and names each
-                // in its `── project: <alias> ──` header instead.
                 let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
                 let class = if found {
                     OutcomeClass::Found
@@ -246,6 +246,7 @@ impl ServeProjects {
                     OutcomeClass::EmptyResult
                 };
                 attach_status(&mut result, class);
+                super::result_status::attach_project_evidence_set_meta(&mut result.meta, &evidence);
                 tool_contract::append_selection_note(&mut result, &selected_modes);
                 tool_contract::append_value_notes(&mut result, &value_notes);
                 CallToolResponse::Complete(result)

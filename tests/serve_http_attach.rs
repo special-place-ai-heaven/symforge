@@ -256,6 +256,40 @@ health_report = health()
         "{outcome}"
     );
     assert_eq!(outcome["calls"], 2, "{outcome}");
+    let foreign = tempfile::tempdir().unwrap();
+    let path = foreign.path().join("outside.rs");
+    std::fs::write(&path, "fn outside_http_scope() {}\n").unwrap();
+    let absolute = serde_json::to_string(&path).unwrap();
+    let response = mcp_call(
+        &server.mcp_url(),
+        jsonrpc(
+            3,
+            "tools/call",
+            serde_json::json!({
+                "name": "code_execute",
+                "arguments": {"code": format!("file_content(path={absolute})")}
+            }),
+        ),
+    )
+    .await;
+    let denied: serde_json::Value =
+        serde_json::from_str(&result_text(&response["result"])).unwrap();
+    assert_eq!(response["result"]["isError"], true, "{denied}");
+    assert!(!denied.to_string().contains("outside_http_scope"));
+    assert!(
+        denied["receipts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|row| {
+                row["project"]["canonical_root"]
+                    .as_str()
+                    .is_none_or(|root| {
+                        std::path::Path::new(root).canonicalize().ok()
+                            != foreign.path().canonicalize().ok()
+                    })
+            })
+    );
     server.shutdown().await;
 }
 

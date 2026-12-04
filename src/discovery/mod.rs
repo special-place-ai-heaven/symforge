@@ -3030,7 +3030,7 @@ fn workspace_root_env_resolution() -> WorkspaceRootEnvResolution {
 }
 
 #[cfg(windows)]
-fn is_device_or_special_namespace(path: &Path) -> bool {
+pub(crate) fn is_device_or_special_namespace(path: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
 
     let mut native: Vec<u16> = path.as_os_str().encode_wide().collect();
@@ -3052,7 +3052,7 @@ fn is_device_or_special_namespace(path: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn is_device_or_special_namespace(path: &Path) -> bool {
+pub(crate) fn is_device_or_special_namespace(path: &Path) -> bool {
     let mut components = path.components();
     if !matches!(components.next(), Some(std::path::Component::RootDir)) {
         return false;
@@ -3065,7 +3065,7 @@ fn is_device_or_special_namespace(path: &Path) -> bool {
 }
 
 #[cfg(not(any(windows, unix)))]
-fn is_device_or_special_namespace(_path: &Path) -> bool {
+pub(crate) fn is_device_or_special_namespace(_path: &Path) -> bool {
     false
 }
 

@@ -76,6 +76,15 @@ impl CodeModeRunner {
     }
 }
 
+fn read_receipt_project(receipts: &[super::CodeReadReceipt], call: usize) -> Option<&str> {
+    receipts
+        .iter()
+        .find(|receipt| receipt.call == call)?
+        .receipt
+        .project()
+        .map(|project| project.project_id.as_str())
+}
+
 /// Executes one Python snippet inside a fresh, zero-egress `MontyRepl`.
 pub fn execute_script(request: &ExecuteRequest, backend: &dyn CodeReadBackend) -> ExecuteOutcome {
     execute_script_with_tools(request, backend, &UnavailableCodeToolBackend)
@@ -152,6 +161,7 @@ struct CallNote {
 
 struct Trail {
     notes: Vec<CallNote>,
+    receipts: Vec<super::CodeReadReceipt>,
     loose: Vec<String>,
     kept: Vec<(String, Value)>,
     kept_bytes: usize,
@@ -168,6 +178,7 @@ impl Trail {
     fn new(ready_wait: Duration) -> Self {
         Self {
             notes: Vec::new(),
+            receipts: Vec::new(),
             loose: Vec::new(),
             kept: Vec::new(),
             kept_bytes: 0,
@@ -311,6 +322,7 @@ impl Trail {
         }
         lines.extend(execution);
         outcome.notes = lines.into_iter().map(cap_note).collect();
+        outcome.receipts = self.receipts;
         outcome.calls += self.outside_calls;
         outcome.failed_calls = self.failed_calls;
         outcome.missed_calls = self.missed_calls;
@@ -1021,8 +1033,19 @@ fn execute_script_inner(
                         }
                         let already_listed: std::collections::BTreeSet<String> = notices
                             .iter()
-                            .flat_map(|notice| &notice.completeness.withheld_listed)
-                            .map(|entry| entry.path.clone())
+                            .flat_map(|notice| {
+                                let scope = read_receipt_project(&trail.receipts, notice.call);
+                                notice
+                                    .completeness
+                                    .withheld_listed
+                                    .iter()
+                                    .map(move |entry| {
+                                        scope.map_or_else(
+                                            || entry.path.clone(),
+                                            |id| format!("{id}\0{}", entry.path),
+                                        )
+                                    })
+                            })
                             .collect();
                         let mut attempt = if let Some(message) =
                             crate::protocol::surface_probe::allow_list_refusal(
@@ -1063,16 +1086,33 @@ fn execute_script_inner(
                                 deadline,
                             );
                         }
+                        trail.receipts.push(super::CodeReadReceipt {
+                            call: call_no,
+                            op,
+                            receipt: match &mut attempt {
+                                Ok(result) => std::mem::take(&mut result.receipt),
+                                Err(error) => error.receipt.take().unwrap_or_default(),
+                            },
+                        });
+                        let scope = read_receipt_project(&trail.receipts, call_no);
+                        let same_scope = |notice: &super::CodeReadNotice| {
+                            read_receipt_project(&trail.receipts, notice.call) == scope
+                        };
                         match attempt {
                             Ok(mut result) => {
                                 let missed = missed_kind(op, &result);
                                 result.withheld.retain(|meta| {
-                                    !notices.iter().any(|notice| notice.withheld.contains(meta))
+                                    !notices.iter().any(|notice| {
+                                        same_scope(notice) && notice.withheld.contains(meta)
+                                    })
                                 });
-                                result
-                                    .completeness
-                                    .withheld_listed
-                                    .retain(|entry| !already_listed.contains(&entry.path));
+                                result.completeness.withheld_listed.retain(|entry| {
+                                    let key = scope.map_or_else(
+                                        || entry.path.clone(),
+                                        |id| format!("{id}\0{}", entry.path),
+                                    );
+                                    !already_listed.contains(&key)
+                                });
                                 result.completeness.withheld_listed.truncate(
                                     crate::live_index::search::WITHHELD_PATHS_LISTED
                                         .saturating_sub(already_listed.len()),
@@ -1099,7 +1139,8 @@ fn execute_script_inner(
                                             result.completeness.omitted_rows == 0
                                                 && notice.completeness == result.completeness
                                         };
-                                        notice.op == op
+                                        same_scope(notice)
+                                            && notice.op == op
                                             && result.withheld.is_empty()
                                             && notice.withheld.is_empty()
                                             && same
@@ -1184,7 +1225,9 @@ fn execute_script_inner(
                             Err(mut backend_err) => {
                                 backend_timed_out = backend_err.kind == "timeout";
                                 backend_err.withheld.retain(|meta| {
-                                    !notices.iter().any(|notice| notice.withheld.contains(meta))
+                                    !notices.iter().any(|notice| {
+                                        same_scope(notice) && notice.withheld.contains(meta)
+                                    })
                                 });
                                 if !backend_err.withheld.is_empty() {
                                     notices.push(super::CodeReadNotice {
@@ -1376,6 +1419,7 @@ mod tests {
             stdout: String::new(),
             calls: 1,
             notices: Vec::new(),
+            receipts: Vec::new(),
             duration_ms: 30_001,
             output_bytes: 0,
             truncated: None,
@@ -1588,6 +1632,7 @@ fn finalize_error_with_stdout(
         calls,
         duration_ms,
         notices: Vec::new(),
+        receipts: Vec::new(),
         output_bytes: stdout_buf.len(),
         truncated: stdout_truncated.then_some(true),
         total_bytes,
@@ -1631,6 +1676,7 @@ fn finalize_ok_outcome(
             calls,
             duration_ms,
             notices: Vec::new(),
+            receipts: Vec::new(),
             output_bytes: total_bytes,
             truncated: None,
             spill_path: None,
@@ -1712,6 +1758,7 @@ fn finalize_ok_outcome(
         calls,
         duration_ms,
         notices: Vec::new(),
+        receipts: Vec::new(),
         output_bytes: total_bytes,
         truncated: Some(true),
         spill_path,
