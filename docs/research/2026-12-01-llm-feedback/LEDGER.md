@@ -86,7 +86,7 @@ Release status as of 2026-12-04.
 | SC-9 | Security-review MCP skill built on the secret listing | Released in 13.0.0 | release/llm-feedback | `203c9e96`, `b055a379`. The skill uses metadata-only findings and requires access to the nested findings operation. |
 | SC-10 | JSON5 single-quoted strings skip masking of escape-equivalent values | Open | Next release | Decode single-quoted strings with source byte spans and cover cold and incremental indexing. |
 | SC-11 | Masking scales quadratically on large arrays repeating one escaped known value | Open | Next release | Build line offsets once and cache dismissal digests per line. |
-| SC-12 | Git errors can carry config text into startup tracing and both health views | Open | Next release | Final review of #985. Emit fixed refusal codes and safe destination labels. |
+| SC-12 | Git errors can carry config text into startup tracing and both health views | Fixed, 13.0.1 | Next release | Final review of #985. Emit fixed refusal codes and safe destination labels. |
 
 ## Friction audit: places SymForge blocks a model (FR)
 

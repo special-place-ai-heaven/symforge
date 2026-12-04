@@ -52,8 +52,13 @@ impl GitignoreHygieneReport {
 pub enum GitVisibilityRefusal {
     #[error("refusing to persist raw file bytes at Git-stageable path {path}")]
     Stageable { path: PathBuf },
-    #[error("refusing to persist raw file bytes at {path}: Git visibility unavailable: {reason}")]
-    Unavailable { path: PathBuf, reason: String },
+    #[error(
+        "refusing to persist raw file bytes: Git visibility unavailable: {reason} destination={destination}"
+    )]
+    Unavailable {
+        reason: &'static str,
+        destination: &'static str,
+    },
 }
 
 pub(crate) struct RawWriteGitVisibility {
@@ -64,17 +69,17 @@ pub(crate) struct RawWriteGitVisibility {
 impl RawWriteGitVisibility {
     pub(crate) fn discover(directory: &Path) -> Result<Option<Self>, GitVisibilityRefusal> {
         let canonical_directory =
-            dunce::canonicalize(directory).map_err(|error| GitVisibilityRefusal::Unavailable {
-                path: directory.to_path_buf(),
-                reason: error.to_string(),
+            dunce::canonicalize(directory).map_err(|_| GitVisibilityRefusal::Unavailable {
+                reason: "destination_directory_unavailable",
+                destination: "directory",
             })?;
         let repository = match git2::Repository::discover(&canonical_directory) {
             Ok(repository) => repository,
             Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(None),
-            Err(error) => {
+            Err(_) => {
                 return Err(GitVisibilityRefusal::Unavailable {
-                    path: directory.to_path_buf(),
-                    reason: error.to_string(),
+                    reason: "repository_discovery_failed",
+                    destination: "directory",
                 });
             }
         };
@@ -82,9 +87,9 @@ impl RawWriteGitVisibility {
             return Ok(None);
         };
         let workdir =
-            dunce::canonicalize(workdir).map_err(|error| GitVisibilityRefusal::Unavailable {
-                path: directory.to_path_buf(),
-                reason: error.to_string(),
+            dunce::canonicalize(workdir).map_err(|_| GitVisibilityRefusal::Unavailable {
+                reason: "repository_worktree_unavailable",
+                destination: "directory",
             })?;
         Ok(Some(Self {
             repository,
@@ -93,44 +98,40 @@ impl RawWriteGitVisibility {
     }
 
     pub(crate) fn refuse_if_stageable(&self, path: &Path) -> Result<(), GitVisibilityRefusal> {
-        let parent = path
-            .parent()
-            .ok_or_else(|| GitVisibilityRefusal::Unavailable {
-                path: path.to_path_buf(),
-                reason: "path has no parent directory".to_string(),
-            })?;
-        let file_name = path
-            .file_name()
-            .ok_or_else(|| GitVisibilityRefusal::Unavailable {
-                path: path.to_path_buf(),
-                reason: "path has no file name".to_string(),
-            })?;
+        let parent = path.parent().ok_or(GitVisibilityRefusal::Unavailable {
+            reason: "destination_parent_missing",
+            destination: "file",
+        })?;
+        let file_name = path.file_name().ok_or(GitVisibilityRefusal::Unavailable {
+            reason: "destination_name_missing",
+            destination: "file",
+        })?;
         let canonical_path = dunce::canonicalize(parent)
-            .map_err(|error| GitVisibilityRefusal::Unavailable {
-                path: path.to_path_buf(),
-                reason: error.to_string(),
+            .map_err(|_| GitVisibilityRefusal::Unavailable {
+                reason: "destination_parent_unavailable",
+                destination: "file",
             })?
             .join(file_name);
-        let relative_path = canonical_path
-            .strip_prefix(&self.workdir)
-            .map_err(|error| GitVisibilityRefusal::Unavailable {
-                path: path.to_path_buf(),
-                reason: error.to_string(),
-            })?;
+        let relative_path = canonical_path.strip_prefix(&self.workdir).map_err(|_| {
+            GitVisibilityRefusal::Unavailable {
+                reason: "destination_outside_worktree",
+                destination: "file",
+            }
+        })?;
         #[cfg(test)]
         track_test_write_destination(&self.repository, &canonical_path, relative_path);
-        let mut index =
-            self.repository
-                .index()
-                .map_err(|error| GitVisibilityRefusal::Unavailable {
-                    path: path.to_path_buf(),
-                    reason: error.to_string(),
-                })?;
+        let mut index = self
+            .repository
+            .index()
+            .map_err(|_| GitVisibilityRefusal::Unavailable {
+                reason: "index_open_failed",
+                destination: "file",
+            })?;
         index
             .read(true)
-            .map_err(|error| GitVisibilityRefusal::Unavailable {
-                path: path.to_path_buf(),
-                reason: error.to_string(),
+            .map_err(|_| GitVisibilityRefusal::Unavailable {
+                reason: "index_read_failed",
+                destination: "file",
             })?;
         if (0..=3).any(|stage| index.get_path(relative_path, stage).is_some()) {
             return Err(GitVisibilityRefusal::Stageable {
@@ -142,21 +143,19 @@ impl RawWriteGitVisibility {
             Ok(false) => Err(GitVisibilityRefusal::Stageable {
                 path: path.to_path_buf(),
             }),
-            Err(error) => Err(GitVisibilityRefusal::Unavailable {
-                path: path.to_path_buf(),
-                reason: error.to_string(),
+            Err(_) => Err(GitVisibilityRefusal::Unavailable {
+                reason: "ignore_check_failed",
+                destination: "file",
             }),
         }
     }
 }
 
 pub(crate) fn refuse_git_visible_raw_write(path: &Path) -> Result<(), GitVisibilityRefusal> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| GitVisibilityRefusal::Unavailable {
-            path: path.to_path_buf(),
-            reason: "path has no parent directory".to_string(),
-        })?;
+    let parent = path.parent().ok_or(GitVisibilityRefusal::Unavailable {
+        reason: "destination_parent_missing",
+        destination: "file",
+    })?;
     if let Some(visibility) = RawWriteGitVisibility::discover(parent)? {
         visibility.refuse_if_stageable(path)?;
     }

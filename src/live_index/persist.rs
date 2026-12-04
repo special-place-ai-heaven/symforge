@@ -5994,6 +5994,70 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn persist_startup_git_error_uses_safe_quarantine_diagnostics() {
+        use crate::protocol::SymForgeServer;
+        use crate::protocol::tools::HealthInput;
+        use rmcp::handler::server::wrapper::Parameters;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repo = git2::Repository::init(root).unwrap();
+        let marker = format!("q{}", std::process::id());
+        let mut config = std::fs::read_to_string(repo.path().join("config")).unwrap();
+        config.push_str(&format!("\n[fixture]\nvalue = \\{marker}\n"));
+        std::fs::write(repo.path().join("config"), config).unwrap();
+        let git_error = git2::Repository::discover(root).err().unwrap();
+        assert!(
+            git_error.message().contains(&marker),
+            "fixture must reach the Git diagnostic"
+        );
+
+        let placement = project_local_placement(root);
+        let state = placement.directory().unwrap().as_path();
+        std::fs::create_dir_all(state).unwrap();
+        std::fs::write(state.join(INDEX_FILENAME), [CURRENT_VERSION as u8 - 1]).unwrap();
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.reopen().unwrap())
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(super::load_snapshot(root, &placement).is_none());
+        });
+        let startup = std::fs::read_to_string(log.path()).unwrap();
+        assert!(startup.contains("prior-format snapshot quarantine failed"));
+
+        let server = SymForgeServer::new_with_state_placement(
+            LiveIndex::empty(),
+            "fixture".to_string(),
+            Arc::new(parking_lot::Mutex::new(
+                crate::watcher::WatcherInfo::default(),
+            )),
+            Some(root.to_path_buf()),
+            Some(placement),
+            None,
+        );
+        let health = server.health(Parameters(HealthInput::default())).await;
+        let compact = server.health_compact().await;
+        assert!(health.contains("snapshot_quarantine_refused"));
+        assert!(compact.contains("snapshot_quarantine_refused"));
+        assert_eq!(
+            [
+                startup.contains(&marker),
+                health.contains(&marker),
+                compact.contains(&marker),
+            ],
+            [false; 3]
+        );
+        for report in [&startup, &health, &compact] {
+            assert!(report.contains("repository_discovery_failed"));
+            assert!(report.contains("destination=directory"));
+        }
+    }
+
     #[test]
     fn checkpoint_git_stageability_refuses_visible_missing_snapshot() {
         let dir = tempfile::TempDir::new().expect("fixture root");
