@@ -145,18 +145,10 @@ pub(crate) fn discover_read_checkout(
 }
 
 pub(crate) fn relative_to_checkout(path: &Path, root: &Path) -> Option<PathBuf> {
-    let mut components = dunce::simplified(path).components();
-    for root_component in dunce::simplified(root).components() {
-        let candidate = components.next()?;
-        if candidate != root_component
-            && !(cfg!(windows)
-                && crate::paths::fold_case(&candidate.as_os_str().to_string_lossy())
-                    == crate::paths::fold_case(&root_component.as_os_str().to_string_lossy()))
-        {
-            return None;
-        }
-    }
-    Some(components.as_path().to_path_buf())
+    dunce::simplified(path)
+        .strip_prefix(dunce::simplified(root))
+        .ok()
+        .map(Path::to_path_buf)
 }
 
 pub(crate) fn has_absolute_read_path(

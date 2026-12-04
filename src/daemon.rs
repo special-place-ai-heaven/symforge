@@ -7193,6 +7193,93 @@ fn guard_session_caller_root(
     Ok(())
 }
 
+fn runtime_for_sidecar_read(
+    state: &DaemonState,
+    session_id: &str,
+    query: Option<&str>,
+) -> Result<SessionRuntime, StatusCode> {
+    use crate::codemode::read_routes::{classify_read_path, relative_to_checkout};
+    let Some(caller_root) = crate::sidecar::handlers::query_param(query, "caller_root") else {
+        return state
+            .session_runtime(session_id)
+            .ok_or(StatusCode::NOT_FOUND);
+    };
+    let requested = Path::new(&caller_root);
+    if !classify_read_path(requested).is_ok_and(|absolute| absolute) {
+        return Err(StatusCode::CONFLICT);
+    }
+    let session = state
+        .sessions
+        .read()
+        .get(session_id)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let (project_id, server) = session
+        .servers
+        .iter()
+        .chain(session.read_path_servers.iter())
+        .find(|(_, server)| {
+            server.capture_repo_root().is_some_and(|root| {
+                relative_to_checkout(requested, &root)
+                    .is_some_and(|relative| relative.as_os_str().is_empty())
+            })
+        })
+        .ok_or(StatusCode::CONFLICT)?;
+    let runtime = state
+        .runtime_from_session(&session, project_id, server.clone())
+        .map_err(|_| StatusCode::CONFLICT)?;
+    guard_session_caller_root(&runtime, query)?;
+    let authority = runtime
+        .index
+        .with_admitted_replay_source(|_, _, authority| Arc::clone(authority))
+        .ok()
+        .flatten();
+    if !authority.is_some_and(|authority| authority.verify_physical_root_anchor().is_ok()) {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(runtime)
+}
+
+async fn execute_sidecar_read<F, Read>(
+    state: &DaemonState,
+    runtime: SessionRuntime,
+    label: &str,
+    render: F,
+) -> Result<axum::response::Response, StatusCode>
+where
+    F: FnOnce(SidecarState) -> Read + Send + 'static,
+    Read: std::future::Future<Output = Result<String, StatusCode>> + Send + 'static,
+{
+    use axum::response::IntoResponse;
+    let sidecar = sidecar_state_for_runtime(&runtime);
+    let (text, published) = state
+        .governor
+        .execute(label, async move {
+            let handle = tokio::runtime::Handle::current();
+            tokio::task::spawn_blocking(move || {
+                handle.block_on(crate::sidecar::handlers::with_hook_read_capture(render(
+                    sidecar,
+                )))
+            })
+            .await
+        })
+        .await
+        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut response = text?.into_response();
+    if let Some(published) = published
+        && let Some(root) = published.live.indexed_root.as_deref()
+    {
+        let name = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("project");
+        let evidence = snapshot_project_evidence(root, name, &published);
+        attach_daemon_project_evidence(&mut response, Some(&evidence));
+    }
+    Ok(response)
+}
+
 async fn sidecar_health_handler(
     State(state): State<SharedDaemonState>,
     headers: HeaderMap,
@@ -7223,32 +7310,16 @@ async fn sidecar_outline_handler(
     AxumPath(session_id): AxumPath<String>,
     uri: axum::http::Uri,
     Query(params): Query<crate::sidecar::handlers::OutlineParams>,
-) -> Result<String, StatusCode> {
+) -> Result<axum::response::Response, StatusCode> {
     let _activity = authorize_daemon_request(&state, &headers)?;
-    let runtime = state
-        .session_runtime(&session_id)
-        .ok_or(StatusCode::NOT_FOUND)?;
-    guard_session_caller_root(&runtime, uri.query())?;
+    let runtime = runtime_for_sidecar_read(&state, &session_id, uri.query())?;
     let scope = crate::sidecar::handlers::HookScope {
         hook_session: crate::sidecar::handlers::query_param(uri.query(), "hook_session"),
     };
-    let sidecar = sidecar_state_for_runtime(&runtime);
-    state
-        .governor
-        .execute("sidecar/outline", async move {
-            let handle = tokio::runtime::Handle::current();
-            tokio::task::spawn_blocking(move || {
-                handle.block_on(crate::sidecar::handlers::hook_outline_handler(
-                    State(sidecar),
-                    Query(params),
-                    Query(scope),
-                ))
-            })
-            .await
-            .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR))
-        })
-        .await
-        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+    execute_sidecar_read(&state, runtime, "sidecar/outline", move |sidecar| {
+        crate::sidecar::handlers::hook_outline_handler(State(sidecar), Query(params), Query(scope))
+    })
+    .await
 }
 
 async fn sidecar_impact_handler(
@@ -7287,32 +7358,20 @@ async fn sidecar_symbol_context_handler(
     AxumPath(session_id): AxumPath<String>,
     uri: axum::http::Uri,
     Query(params): Query<crate::sidecar::handlers::SymbolContextParams>,
-) -> Result<String, StatusCode> {
+) -> Result<axum::response::Response, StatusCode> {
     let _activity = authorize_daemon_request(&state, &headers)?;
-    let runtime = state
-        .session_runtime(&session_id)
-        .ok_or(StatusCode::NOT_FOUND)?;
-    guard_session_caller_root(&runtime, uri.query())?;
+    let runtime = runtime_for_sidecar_read(&state, &session_id, uri.query())?;
     let scope = crate::sidecar::handlers::HookScope {
         hook_session: crate::sidecar::handlers::query_param(uri.query(), "hook_session"),
     };
-    let sidecar = sidecar_state_for_runtime(&runtime);
-    state
-        .governor
-        .execute("sidecar/symbol-context", async move {
-            let handle = tokio::runtime::Handle::current();
-            tokio::task::spawn_blocking(move || {
-                handle.block_on(crate::sidecar::handlers::hook_symbol_context_handler(
-                    State(sidecar),
-                    Query(params),
-                    Query(scope),
-                ))
-            })
-            .await
-            .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR))
-        })
-        .await
-        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+    execute_sidecar_read(&state, runtime, "sidecar/symbol-context", move |sidecar| {
+        crate::sidecar::handlers::hook_symbol_context_handler(
+            State(sidecar),
+            Query(params),
+            Query(scope),
+        )
+    })
+    .await
 }
 
 async fn sidecar_repo_map_handler(
@@ -7320,25 +7379,13 @@ async fn sidecar_repo_map_handler(
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
     uri: axum::http::Uri,
-) -> Result<String, StatusCode> {
+) -> Result<axum::response::Response, StatusCode> {
     let _activity = authorize_daemon_request(&state, &headers)?;
-    let runtime = state
-        .session_runtime(&session_id)
-        .ok_or(StatusCode::NOT_FOUND)?;
-    guard_session_caller_root(&runtime, uri.query())?;
-    let sidecar = sidecar_state_for_runtime(&runtime);
-    state
-        .governor
-        .execute("sidecar/repo-map", async move {
-            let handle = tokio::runtime::Handle::current();
-            tokio::task::spawn_blocking(move || {
-                handle.block_on(crate::sidecar::handlers::repo_map_handler(State(sidecar)))
-            })
-            .await
-            .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR))
-        })
-        .await
-        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+    let runtime = runtime_for_sidecar_read(&state, &session_id, uri.query())?;
+    execute_sidecar_read(&state, runtime, "sidecar/repo-map", |sidecar| {
+        crate::sidecar::handlers::repo_map_handler(State(sidecar))
+    })
+    .await
 }
 
 async fn sidecar_prompt_context_handler(
@@ -7347,32 +7394,20 @@ async fn sidecar_prompt_context_handler(
     AxumPath(session_id): AxumPath<String>,
     uri: axum::http::Uri,
     Query(params): Query<crate::sidecar::handlers::PromptContextParams>,
-) -> Result<String, StatusCode> {
+) -> Result<axum::response::Response, StatusCode> {
     let _activity = authorize_daemon_request(&state, &headers)?;
-    let runtime = state
-        .session_runtime(&session_id)
-        .ok_or(StatusCode::NOT_FOUND)?;
-    guard_session_caller_root(&runtime, uri.query())?;
+    let runtime = runtime_for_sidecar_read(&state, &session_id, uri.query())?;
     let scope = crate::sidecar::handlers::HookScope {
         hook_session: crate::sidecar::handlers::query_param(uri.query(), "hook_session"),
     };
-    let sidecar = sidecar_state_for_runtime(&runtime);
-    state
-        .governor
-        .execute("sidecar/prompt-context", async move {
-            let handle = tokio::runtime::Handle::current();
-            tokio::task::spawn_blocking(move || {
-                handle.block_on(crate::sidecar::handlers::hook_prompt_context_handler(
-                    State(sidecar),
-                    Query(params),
-                    Query(scope),
-                ))
-            })
-            .await
-            .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR))
-        })
-        .await
-        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+    execute_sidecar_read(&state, runtime, "sidecar/prompt-context", move |sidecar| {
+        crate::sidecar::handlers::hook_prompt_context_handler(
+            State(sidecar),
+            Query(params),
+            Query(scope),
+        )
+    })
+    .await
 }
 
 async fn sidecar_stats_handler(
@@ -11655,6 +11690,16 @@ mod tests {
             request(explicit).await,
             DaemonCodeQueryResponse::Error { .. }
         ));
+        let impact = client
+            .get(format!(
+                "{endpoint}/v1/sessions/{}/sidecar/impact",
+                a_open.session_id
+            ))
+            .query(&[("caller_root", b.path()), ("path", Path::new("src/lib.rs"))])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(impact.status(), StatusCode::CONFLICT);
         handle.state.close_session(&a_open.session_id);
         let slot = handle.state.projects.read().get(&b_id).cloned().unwrap();
         assert!(slot.metadata.read().session_ids.is_empty());
@@ -17281,10 +17326,6 @@ mod tests {
         });
     }
 
-    /// caller-root guard parity (worktree-routing incident): daemon-proxied
-    /// sidecar routes must enforce the SAME caller_root check the local
-    /// sidecar router installs. A session whose ACTIVE project moved must 409
-    /// a caller rooted at the old project instead of serving the wrong one.
     #[tokio::test]
     async fn test_daemon_sidecar_enforces_caller_root_guard() {
         let _env_lock = env_lock().await;
@@ -17292,10 +17333,14 @@ mod tests {
         let _env_guard = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
         let project_a = project_dir("symforge-guard-home-a");
         let project_b = project_dir("symforge-guard-open-b");
-        std::fs::write(project_a.path().join("src").join("a.rs"), "fn a() {}\n")
-            .expect("write source a");
-        std::fs::write(project_b.path().join("src").join("b.rs"), "fn b() {}\n")
-            .expect("write source b");
+        std::fs::create_dir(project_a.path().join("src/home_probe")).unwrap();
+        std::fs::create_dir(project_b.path().join("src/sibling_probe")).unwrap();
+        std::fs::write(project_a.path().join("src/home_probe/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(
+            project_b.path().join("src/sibling_probe/b.rs"),
+            "fn b() {}\n",
+        )
+        .unwrap();
 
         let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
             .await
@@ -17319,8 +17364,7 @@ mod tests {
             .await
             .expect("open body");
 
-        // Default-open B: the session's ACTIVE project moves to B (locked
-        // contract). A caller rooted at A must now be refused, not served B.
+        let unopened = project_dir("symforge-guard-unopened");
         client
             .post(format!(
                 "{base_url}/v1/sessions/{}/tools/index_folder",
@@ -17329,7 +17373,7 @@ mod tests {
             .json(&IndexFolderInput {
                 path: project_b.path().display().to_string(),
                 idempotency_key: None,
-                add: None,
+                add: Some(true),
                 allow_protected_root: None,
             })
             .send()
@@ -17346,17 +17390,18 @@ mod tests {
         };
 
         let mismatched = client
-            .get(url(&format!("?caller_root={}", project_a.path().display())))
+            .get(url(""))
+            .query(&[("caller_root", unopened.path())])
             .send()
             .await
             .expect("mismatched request");
         assert_eq!(
             mismatched.status(),
             StatusCode::CONFLICT,
-            "caller_root=A must 409 once B is active"
+            "an unopened caller root must be refused"
         );
 
-        // B was made ACTIVE moments ago. `require_queryable_sidecar_index`
+        // B was opened moments ago. `require_queryable_sidecar_index`
         // answers 503 until B's publication catches up with its project
         // generation, and on a loaded runner the assertion below can land
         // inside that window -- which is what reddened Release 32660381244 and
@@ -17408,7 +17453,8 @@ mod tests {
         let readiness_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let matched = loop {
             let response = client
-                .get(url(&format!("?caller_root={}", project_b.path().display())))
+                .get(url(""))
+                .query(&[("caller_root", project_b.path())])
                 .send()
                 .await
                 .expect("matched request");
@@ -17426,21 +17472,58 @@ mod tests {
         // Release 32660381244 undiagnosable. Reading the body consumes the
         // response, which is safe: nothing uses `matched` after this.
         let matched_status = matched.status();
+        let matched_receipt = matched.headers().get(PROJECT_EVIDENCE_HEADER).cloned();
         let matched_body = matched
             .text()
             .await
             .unwrap_or_else(|error| format!("<body unreadable: {error}>"));
         assert!(
             matched_status.is_success(),
-            "caller_root=B (the active project) must be served, got {matched_status}: \
+            "caller_root=B must be served from the open checkout, got {matched_status}: \
              {matched_body}"
+        );
+        let source: ProjectEvidence =
+            serde_json::from_slice(matched_receipt.unwrap().as_bytes()).unwrap();
+        assert_eq!(source.project_id, project_b_id);
+        assert!(
+            matched_body.contains("src/sibling_probe") && !matched_body.contains("src/home_probe"),
+            "{matched_body}"
         );
 
         let unpinned = client.get(url("")).send().await.expect("unpinned request");
         assert!(
             unpinned.status().is_success(),
-            "a request without caller_root stays unguarded"
+            "a request without caller_root stays on A"
         );
+        let home_source: ProjectEvidence = serde_json::from_slice(
+            unpinned
+                .headers()
+                .get(PROJECT_EVIDENCE_HEADER)
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(home_source.project_id, opened.project_id);
+        let home_text = unpinned.text().await.unwrap();
+        assert!(
+            home_text.contains("src/home_probe") && !home_text.contains("src/sibling_probe"),
+            "{home_text}"
+        );
+        let no_auth = reqwest::Client::new().get(url("")).send().await.unwrap();
+        assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
+        let impact = client
+            .get(format!(
+                "{base_url}/v1/sessions/{}/sidecar/impact",
+                opened.session_id
+            ))
+            .query(&[
+                ("caller_root", project_b.path()),
+                ("path", Path::new("src/sibling_probe/b.rs")),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(impact.status(), StatusCode::CONFLICT);
 
         let _ = handle.shutdown_tx.send(());
         wait_for_path_absent(&test_daemon_path(
