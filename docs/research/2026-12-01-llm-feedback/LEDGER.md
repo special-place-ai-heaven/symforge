@@ -119,7 +119,7 @@ Release status as of 2026-12-04.
 | FR-25 | Files indexed as metadata only (Cargo.lock) answer search_text with a silent empty even when the caller names the file; rg finds the line | Released in 13.0.0 | feat/search-batch | `5874877f`, `98561334`. `search_text_reads_only_an_explicit_admitted_lockfile` covers exact paths, caps and read limits. The masking regression covers searchable admitted files. |
 | FR-26 | When code rows exist, matching doc and test files are only mentioned in a note, not served; rg returns them all | Released in 13.0.0 | feat/search-batch | `541d3b6e`, `af7ca6d0`. `text_search_includes_documentation_and_tests_with_ripgrep_parity` checks mixed results, documentation-only results and explicit test exclusion. CI fixtures follow the same defaults. |
 | FR-27 | `edit_plan` reports `Found` for a missing target | Fixed, 13.0.1 | Next release | Carry the typed `NotFound` status through daemon and Code Mode responses. |
-| FR-28 | Structural rewrite glob compatibility lacks a behavior test | Open | Next release | Test that a preview with a backslash glob includes files under the requested directory and excludes files outside it. |
+| FR-28 | Structural rewrite glob compatibility lacks a behavior test | Refuted | Next release | A baseline structural rewrite preview with a backslash glob included `src/picked/nested/yes.rs` and excluded `src/else/no.rs`. The unrestricted control included both, and neither file was written. |
 
 ## Index engine (IX)
 
