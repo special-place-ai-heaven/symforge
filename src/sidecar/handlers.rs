@@ -740,19 +740,119 @@ pub async fn hook_impact_handler(
     Query(params): Query<ImpactParams>,
     Query(scope): Query<HookScope>,
 ) -> Result<String, StatusCode> {
+    hook_impact_handler_inner(state, params, scope, false).await
+}
+
+pub(crate) async fn daemon_hook_impact_handler(
+    State(state): State<SidecarState>,
+    Query(params): Query<ImpactParams>,
+    Query(scope): Query<HookScope>,
+) -> Result<String, StatusCode> {
+    hook_impact_handler_inner(state, params, scope, true).await
+}
+
+async fn hook_impact_handler_inner(
+    state: SidecarState,
+    params: ImpactParams,
+    scope: HookScope,
+    blocking_follow_ups: bool,
+) -> Result<String, StatusCode> {
     let fence = require_queryable_sidecar_index(&state)?;
     let published = capture_queryable_sidecar_generation(&state, &fence)?;
-    let result = impact_hook_text(&state, &params, &fence, &scope).await;
+    let deadline = tokio::time::Instant::now()
+        + params
+            .budget_ms
+            .map_or(HOOK_IMPACT_DEFAULT_BUDGET, std::time::Duration::from_millis)
+            .min(HOOK_IMPACT_MAX_BUDGET);
+    let result = impact_hook_text(&state, &params, &fence, &scope, deadline).await;
     let result =
         finish_impact_response_at_fence(&state, &fence, with_withheld_note(&state, result));
-    with_staleness_marker(
-        &published,
-        with_impact_follow_ups(&state, &fence, &scope, result),
-    )
+    let result = if blocking_follow_ups {
+        let result =
+            with_impact_follow_ups_off_thread(&state, &fence, scope, result, deadline).await;
+        finish_impact_response_at_fence(&state, &fence, result)
+    } else {
+        with_impact_follow_ups(&state, &fence, &scope, result)
+    };
+    with_staleness_marker(&published, result)
+}
+
+#[cfg(test)]
+type TestImpactFollowUpGate = (std::path::PathBuf, Box<dyn FnOnce() + Send>);
+
+#[cfg(test)]
+static TEST_IMPACT_FOLLOW_UP_RENDER_GATES: std::sync::Mutex<Vec<TestImpactFollowUpGate>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn set_test_impact_follow_up_render_gate(
+    root: &std::path::Path,
+    gate: Box<dyn FnOnce() + Send>,
+) {
+    TEST_IMPACT_FOLLOW_UP_RENDER_GATES
+        .lock()
+        .unwrap()
+        .push((root.to_path_buf(), gate));
+}
+
+#[cfg(test)]
+fn run_test_impact_follow_up_render_gate(root: &std::path::Path) {
+    let gate = {
+        let mut pending = TEST_IMPACT_FOLLOW_UP_RENDER_GATES.lock().unwrap();
+        pending
+            .iter()
+            .position(|(path, _)| path == root)
+            .map(|index| pending.swap_remove(index).1)
+    };
+    if let Some(gate) = gate {
+        gate();
+    }
 }
 
 const HOOK_IMPACT_DEFAULT_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
 const HOOK_IMPACT_MAX_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn with_impact_follow_ups_off_thread(
+    state: &SidecarState,
+    fence: &SidecarQueryFence,
+    scope: HookScope,
+    result: Result<String, StatusCode>,
+    deadline: tokio::time::Instant,
+) -> Result<String, StatusCode> {
+    let text = result?;
+    if scope.hook_session.is_none() || deadline <= tokio::time::Instant::now() {
+        return Ok(text);
+    }
+    let state = state.clone();
+    let fence = fence.clone();
+    let (ready, wait_for_ready) = tokio::sync::oneshot::channel();
+    let (send_text, wait_for_text) = tokio::sync::oneshot::channel::<String>();
+    let worker = tokio::task::spawn_blocking(move || {
+        ready
+            .send(())
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let text = wait_for_text
+            .blocking_recv()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if deadline <= tokio::time::Instant::now() {
+            return Ok(text);
+        }
+        with_impact_follow_ups(&state, &fence, &scope, Ok(text))
+    });
+    if !matches!(
+        tokio::time::timeout_at(deadline, wait_for_ready).await,
+        Ok(Ok(()))
+    ) {
+        worker.abort();
+        return Ok(text);
+    }
+    if let Err(text) = send_text.send(text) {
+        return Ok(text);
+    }
+    worker
+        .await
+        .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR))
+}
 
 fn with_impact_follow_ups(
     state: &SidecarState,
@@ -785,6 +885,8 @@ fn delivered_impact_follow_ups(
     if claimed.entries.is_empty() {
         return Vec::new();
     }
+    #[cfg(test)]
+    run_test_impact_follow_up_render_gate(&fence.indexed_root);
     let shared = state.index.data_plane().clone();
     let mut notes = Vec::new();
     for entry in claimed.entries.iter().cloned() {
@@ -861,16 +963,12 @@ async fn impact_hook_text(
     params: &ImpactParams,
     fence: &SidecarQueryFence,
     scope: &HookScope,
+    deadline: tokio::time::Instant,
 ) -> Result<String, StatusCode> {
     let root = fence.indexed_root.clone();
     let path = impact_request_path(&root, &params.path)?;
     let new_file = params.new_file.unwrap_or(false);
     let generation = fence.project_generation;
-    let budget = params
-        .budget_ms
-        .map_or(HOOK_IMPACT_DEFAULT_BUDGET, std::time::Duration::from_millis)
-        .min(HOOK_IMPACT_MAX_BUDGET);
-    let deadline = tokio::time::Instant::now() + budget;
     let shared = state.index.data_plane().clone();
     let mut publications = shared.subscribe_publications();
     let observer = shared.clone();

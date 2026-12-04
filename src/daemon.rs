@@ -6955,7 +6955,7 @@ async fn sidecar_impact_handler(
         .hook_impact_governor
         .execute(
             "sidecar/impact",
-            crate::sidecar::handlers::hook_impact_handler(
+            crate::sidecar::handlers::daemon_hook_impact_handler(
                 State(sidecar),
                 Query(params),
                 Query(scope),
@@ -9331,6 +9331,155 @@ mod tests {
 
     fn test_daemon_state(home: &Path) -> DaemonState {
         DaemonState::with_token_at(establish_daemon_auth_token(), test_control_state(home))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_health_completes_during_impact_follow_up_render() {
+        use std::{
+            io::{Read, Write},
+            net::{SocketAddr, TcpStream},
+            sync::mpsc,
+        };
+
+        let _env_lock = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let _env_guard = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+        let project = project_dir("symforge-daemon-impact-render");
+        let path = "src/request.rs";
+        let follow_up_path = "src/probe.rs";
+        let contents = "pub fn probe() {}\n";
+        std::fs::write(project.path().join(path), contents).expect("write probe");
+        std::fs::write(project.path().join(follow_up_path), contents).expect("write follow-up");
+        let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let client = authed_client(&handle);
+        let base_url = format!("http://127.0.0.1:{}", handle.port);
+        let mut sessions = Vec::new();
+        for _ in 0..2 {
+            let opened = client
+                .post(format!("{base_url}/v1/sessions/open"))
+                .json(&OpenProjectRequest {
+                    project_root: project.path().display().to_string(),
+                    client_name: "fixture".to_owned(),
+                    pid: None,
+                })
+                .send()
+                .await
+                .expect("open session")
+                .error_for_status()
+                .expect("open status")
+                .json::<OpenProjectResponse>()
+                .await
+                .expect("open response");
+            sessions.push(opened);
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !handle
+                .state
+                .project_health(&sessions[0].project_id)
+                .is_some_and(|health| health.index_state == "Ready")
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("index ready");
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let mut releases = Vec::new();
+        for opened in &sessions {
+            let runtime = handle
+                .state
+                .session_runtime(&opened.session_id)
+                .expect("session runtime");
+            runtime.impact_follow_ups.record(
+                "controlled-follow-up",
+                &runtime.canonical_root,
+                follow_up_path,
+                &crate::hash::digest_hex(contents.as_bytes()),
+                contents.len() as u64,
+                true,
+            );
+            let started_tx = started_tx.clone();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            releases.push(release_tx);
+            crate::sidecar::handlers::set_test_impact_follow_up_render_gate(
+                &runtime.canonical_root,
+                Box::new(move || {
+                    started_tx.send(()).expect("signal render start");
+                    let _ = release_rx.recv();
+                }),
+            );
+        }
+        let (health_tx, health_rx) = tokio::sync::oneshot::channel();
+        let port = handle.port;
+        let health_checker = std::thread::spawn(move || {
+            let started = (0..releases.len())
+                .all(|_| started_rx.recv_timeout(Duration::from_secs(3)).is_ok());
+            let completed = started
+                && TcpStream::connect_timeout(
+                    &SocketAddr::from(([127, 0, 0, 1], port)),
+                    Duration::from_secs(1),
+                )
+                .and_then(|mut stream| {
+                    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+                    stream.write_all(
+                        b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    )?;
+                    let mut response = String::new();
+                    stream.read_to_string(&mut response)?;
+                    Ok(response.starts_with("HTTP/1.1 200"))
+                })
+                .unwrap_or(false);
+            drop(releases);
+            health_tx
+                .send((started, completed))
+                .expect("report health check");
+        });
+        let mut impacts = Vec::new();
+        for opened in sessions {
+            let client = client.clone();
+            let url = format!(
+                "{base_url}/v1/sessions/{}/sidecar/impact",
+                opened.session_id
+            );
+            impacts.push(tokio::spawn(async move {
+                client
+                    .get(url)
+                    .query(&[
+                        ("path", path),
+                        ("new_file", "true"),
+                        ("hook_session", "controlled-follow-up"),
+                        ("budget_ms", "8000"),
+                    ])
+                    .send()
+                    .await
+                    .expect("impact request")
+            }));
+        }
+        let (started, completed) = health_rx.await.expect("health check result");
+        health_checker.join().expect("health checker");
+        assert!(started, "both controlled follow-up renders must start");
+        assert!(
+            completed,
+            "GET /health must finish during follow-up rendering"
+        );
+        for impact in impacts {
+            let body = impact
+                .await
+                .expect("impact task")
+                .error_for_status()
+                .expect("impact status")
+                .text()
+                .await
+                .expect("impact body");
+            assert!(
+                body.contains("Impact of your edit to src/probe.rs:"),
+                "{body}"
+            );
+        }
+        let _ = handle.shutdown_tx.send(());
     }
 
     async fn env_lock() -> MutexGuard<'static, ()> {
