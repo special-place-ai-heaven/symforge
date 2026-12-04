@@ -747,9 +747,17 @@ impl SymForgeServer {
                 .with_admitted_replay_source(|_, _, authority| Arc::clone(authority))
                 .ok()
                 .flatten();
-            let backend = LocalCodeBackend::new(shared, repo_root, self.project_name.clone(), None)
-                .with_source_authority(authority)
-                .for_project_binding(Arc::clone(&project_binding));
+            let mut backend =
+                LocalCodeBackend::new(shared, repo_root, self.project_name.clone(), None)
+                    .with_source_authority(authority)
+                    .for_project_binding(Arc::clone(&project_binding));
+            if !fixed_project
+                && selector.is_none()
+                && self.daemon_client.is_none()
+                && matches!(self.transport_lane, super::repeat::TransportLane::Stdio)
+            {
+                backend = backend.with_read_admission(false);
+            }
             (backend, project_binding, fixed_project_key)
         };
         let operator_tools = current_operator_tools();

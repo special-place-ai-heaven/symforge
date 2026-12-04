@@ -9,7 +9,7 @@
 //! 3. Closures / mock backends for isolated sandbox containment tests.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -295,6 +295,8 @@ pub struct LocalCodeBackend {
     project_state_dir: Option<crate::domain::ProjectStateDir>,
     project_binding: Option<Arc<Mutex<LocalCodeBinding>>>,
     pinned_snapshot: Mutex<Option<(Arc<PublishedGeneration>, Arc<PublishedSourceSet>)>>,
+    read_admission: Option<bool>,
+    read_backends: Mutex<HashMap<PathBuf, Arc<LocalCodeBackend>>>,
 }
 
 pub(crate) struct LocalCodeBinding {
@@ -318,6 +320,8 @@ impl LocalCodeBackend {
             project_state_dir,
             project_binding: None,
             pinned_snapshot: Mutex::new(None),
+            read_admission: None,
+            read_backends: Mutex::new(HashMap::new()),
         }
     }
 
@@ -332,6 +336,31 @@ impl LocalCodeBackend {
     pub(crate) fn for_project_binding(mut self, binding: Arc<Mutex<LocalCodeBinding>>) -> Self {
         self.project_binding = Some(binding);
         self
+    }
+
+    pub(crate) fn with_read_admission(mut self, ephemeral: bool) -> Self {
+        self.read_admission = Some(ephemeral);
+        self
+    }
+
+    fn matches_project(&self, selector: &str) -> bool {
+        let Some(root) = self.repo_root.as_deref() else {
+            return false;
+        };
+        if selector.starts_with("project-v1-") {
+            crate::daemon::project_key(root) == selector
+        } else {
+            selector == self.project_name
+        }
+    }
+
+    pub(crate) fn for_explicit_project(mut self, selector: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.matches_project(selector),
+            "The project selector does not match the local checkout"
+        );
+        self.read_admission = None;
+        Ok(self)
     }
 
     fn snapshot_pair(
@@ -455,7 +484,167 @@ impl LocalCodeBackend {
             project_name,
             project_state_dir,
         )
-        .with_source_authority(Some(source_authority)))
+        .with_source_authority(Some(source_authority))
+        .with_read_admission(ephemeral))
+    }
+
+    fn route_local_paths(
+        &self,
+        op: CodeReadOp,
+        args: &mut Map<String, Value>,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Arc<Self>>, CodeBackendError> {
+        use super::read_routes::{
+            admit_relative_read, classify_read_path, discover_read_checkout, relative_to_checkout,
+            visit_read_paths,
+        };
+
+        let selector = args
+            .get("project")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned);
+        if selector
+            .as_deref()
+            .is_some_and(|value| !self.matches_project(value))
+        {
+            return Err(CodeBackendError::refusal(
+                "project_routing",
+                "The project selector does not match the local checkout",
+            ));
+        }
+        let admission = self.read_admission.filter(|_| selector.is_none());
+        let home = self.repo_root.as_deref();
+        let mut selected: Option<Arc<Self>> = None;
+        let mut home_used = false;
+        let conflict = || {
+            CodeBackendError::refusal(
+                "project_routing",
+                "All paths in one read must resolve to one repository",
+            )
+        };
+        visit_read_paths(op, args, |raw| {
+            if raw.is_empty() {
+                return Ok(());
+            }
+            let path = Path::new(raw);
+            if !classify_read_path(path)? {
+                home_used = true;
+                if selected.is_some() {
+                    return Err(conflict());
+                }
+                return Ok(());
+            }
+            if let Some((root, relative)) = home
+                .and_then(|root| relative_to_checkout(path, root).map(|relative| (root, relative)))
+            {
+                let authority = self.source_authority.as_deref().ok_or_else(|| {
+                    CodeBackendError::refusal(
+                        "project_routing",
+                        "The local repository root is unverified",
+                    )
+                })?;
+                match admit_relative_read(root, authority, &relative) {
+                    Ok(path) => {
+                        if selected.is_some() {
+                            return Err(conflict());
+                        }
+                        home_used = true;
+                        *raw = path;
+                        return Ok(());
+                    }
+                    Err(error) if admission.is_some() && error.kind == "nested_checkout" => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let ephemeral = admission.ok_or_else(|| {
+                CodeBackendError::refusal(
+                    "project_routing",
+                    "The absolute path is outside the selected repository",
+                )
+            })?;
+            if home_used {
+                return Err(conflict());
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(CodeBackendError::refusal(
+                    "timeout",
+                    "The local read deadline expired",
+                ));
+            }
+            let binding = discover_read_checkout(path)?;
+            let root = binding.canonical_root;
+            if selected
+                .as_ref()
+                .is_some_and(|backend| backend.repo_root.as_deref() != Some(&root))
+            {
+                return Err(conflict());
+            }
+            let relative = relative_to_checkout(path, &root).ok_or_else(|| {
+                CodeBackendError::refusal(
+                    "invalid_path",
+                    "The path does not match the admitted checkout",
+                )
+            })?;
+            let mut backends = self.read_backends.lock();
+            let backend = if let Some(backend) = backends.get(&root) {
+                let authority = backend.source_authority.as_deref().expect("admitted root");
+                *raw = admit_relative_read(&root, authority, &relative)?;
+                Arc::clone(backend)
+            } else {
+                let authority = project_source_authority(&root);
+                *raw = admit_relative_read(&root, &authority, &relative)?;
+                let backend = Self::open(&root, ephemeral).map_err(|_| {
+                    CodeBackendError::refusal(
+                        "project_routing",
+                        "The checkout could not be opened for reading",
+                    )
+                })?;
+                authority.verify_physical_root_anchor().map_err(|_| {
+                    CodeBackendError::refusal(
+                        "invalid_path",
+                        "The checkout root changed during read admission",
+                    )
+                })?;
+                let backend = Arc::new(backend.with_source_authority(Some(authority)));
+                backends.insert(root, Arc::clone(&backend));
+                backend
+            };
+            selected = Some(backend);
+            Ok(())
+        })?;
+        Ok(selected)
+    }
+
+    fn execute_local_read(
+        &self,
+        op: CodeReadOp,
+        mut kwargs: Map<String, Value>,
+        already_listed: &BTreeSet<String>,
+        deadline: Option<Instant>,
+    ) -> Result<CodeReadResult, CodeBackendError> {
+        let routed = self.route_local_paths(op, &mut kwargs, deadline)?;
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(CodeBackendError::refusal(
+                "timeout",
+                "The local read deadline expired",
+            ));
+        }
+        let backend = routed.as_deref().unwrap_or(self);
+        let (generation, source_set) = backend.snapshot_pair()?;
+        execute_op_on_generation_until(
+            op,
+            kwargs,
+            already_listed,
+            &generation,
+            &source_set,
+            backend.repo_root.as_deref(),
+            &backend.project_name,
+            &|path| backend.bump_commitment_frecency(path),
+            deadline,
+            backend.source_authority.as_deref(),
+            Some(&backend.index),
+        )
     }
 
     fn bump_commitment_frecency(&self, path: &str) {
@@ -486,20 +675,7 @@ impl CodeReadBackend for LocalCodeBackend {
         kwargs: Map<String, Value>,
         already_listed: &BTreeSet<String>,
     ) -> Result<CodeReadResult, CodeBackendError> {
-        let (generation, source_set) = self.snapshot_pair()?;
-        execute_op_on_generation_until(
-            op,
-            kwargs,
-            already_listed,
-            &generation,
-            &source_set,
-            self.repo_root.as_deref(),
-            &self.project_name,
-            &|path| self.bump_commitment_frecency(path),
-            None,
-            self.source_authority.as_deref(),
-            Some(&self.index),
-        )
+        self.execute_local_read(op, kwargs, already_listed, None)
     }
 
     fn execute_op_with_deadline(
@@ -509,24 +685,12 @@ impl CodeReadBackend for LocalCodeBackend {
         already_listed: &BTreeSet<String>,
         deadline: Instant,
     ) -> Result<CodeReadResult, CodeBackendError> {
-        let (generation, source_set) = self.snapshot_pair()?;
-        execute_op_on_generation_until(
-            op,
-            kwargs,
-            already_listed,
-            &generation,
-            &source_set,
-            self.repo_root.as_deref(),
-            &self.project_name,
-            &|path| self.bump_commitment_frecency(path),
-            Some(deadline),
-            self.source_authority.as_deref(),
-            Some(&self.index),
-        )
+        self.execute_local_read(op, kwargs, already_listed, Some(deadline))
     }
 
     fn invalidate_cached_generation(&self) {
         self.pinned_snapshot.lock().take();
+        self.read_backends.lock().clear();
     }
 }
 

@@ -221,16 +221,16 @@ fn run_with_resolved_backend<T>(
                 return Ok(out);
             }
             Ok(None) => {}
-            Err(error) if project.is_some() => {
-                return Err(error.context("cannot resolve --project without a compatible daemon"));
-            }
             // These commands return before tracing is set up. Keep JSON/script
             // output on stdout and explain the local fallback on stderr.
             Err(error) => eprintln!("symforge: daemon attach failed; using local mode: {error:#}"),
         }
     }
 
-    let local = LocalCodeBackend::open(root, ephemeral)?;
+    let mut local = LocalCodeBackend::open(root, ephemeral)?;
+    if let Some(selector) = project.as_deref() {
+        local = local.for_explicit_project(selector)?;
+    }
     Ok(work(&local, "local"))
 }
 

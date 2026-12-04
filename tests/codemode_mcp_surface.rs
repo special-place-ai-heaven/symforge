@@ -1474,6 +1474,50 @@ async fn additive_index_folder_keeps_daemon_code_execute_bound_to_home_project()
 }
 
 #[tokio::test]
+async fn daemonless_stdio_reads_absolute_git_checkout_then_its_relative_home() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("code");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let (a, server) = build_server_fixture();
+    let b = TempDir::new().unwrap();
+    assert!(
+        symforge::process_util::hidden_command("git")
+            .args(["init", "--quiet"])
+            .current_dir(b.path())
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let target = b.path().join("src/math.rs");
+    std::fs::create_dir(b.path().join("src")).unwrap();
+    std::fs::write(&target, "pub fn sibling_stdio_route() {}\n").unwrap();
+    let path = serde_json::to_string(&target).unwrap();
+    let code = format!(
+        "b = file_content(path={path})\na = file_content(path=\"src/math.rs\")\n[b[\"content\"], a[\"content\"]]"
+    );
+    let mut client = McpTestClient::connect(server.with_stdio_transport_lane()).await;
+    let result = client.call("code_execute", json!({"code":code})).await;
+    client.close().await;
+    let outcome: Value =
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(outcome["status"], "ok", "{outcome}");
+    for (index, (root, marker)) in [(b.path(), "sibling_stdio_route"), (a.path(), "add_pair")]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(outcome["value"][index].as_str().unwrap().contains(marker));
+        let project = &outcome["receipts"][index]["project"];
+        assert_eq!(
+            Path::new(project["canonical_root"].as_str().unwrap())
+                .canonicalize()
+                .unwrap(),
+            root.canonicalize().unwrap()
+        );
+    }
+}
+
+#[tokio::test]
 async fn memory_only_checkpoint_is_a_normal_result_in_direct_and_code_mode() {
     use symforge::domain::StatePlacement;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

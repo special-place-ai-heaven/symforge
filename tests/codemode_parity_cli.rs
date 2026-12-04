@@ -234,6 +234,55 @@ fn ephemeral_code_cli_leaves_project_state_and_spill_directory_untouched() {
     assert_eq!(std::fs::read(snapshot).unwrap(), [12]);
     assert_eq!(std::fs::read_dir(state_dir).unwrap().count(), 1);
     assert_eq!(std::fs::read_dir(spill_dir.path()).unwrap().count(), 0);
+
+    let sibling = TempDir::new().unwrap();
+    assert!(
+        hidden_command("git")
+            .args(["init", "--quiet"])
+            .current_dir(sibling.path())
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let shared_name = sibling.path().join("src/engine.rs");
+    std::fs::create_dir(sibling.path().join("src")).unwrap();
+    std::fs::write(&shared_name, "pub fn sibling_ephemeral_route() {}\n").unwrap();
+    let absolute = serde_json::to_string(&shared_name).unwrap();
+    let source = format!(
+        "b = file_content(path={absolute})\na = file_content(path=\"src/engine.rs\")\n[b[\"content\"], a[\"content\"]]"
+    );
+    let output = hidden_command(symforge_bin())
+        .args(["code", "run", "-c", &source, "--ephemeral", "--root"])
+        .arg(repo.path())
+        .env("SYMFORGE_HOME", isolated_home.path())
+        .output()
+        .unwrap();
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{response}");
+    for (i, (root, marker)) in [
+        (sibling.path(), "sibling_ephemeral_route"),
+        (repo.path(), "compute_rank"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(response["value"][i].as_str().unwrap().contains(marker));
+        let project = &response["receipts"][i]["project"];
+        assert_eq!(
+            Path::new(project["canonical_root"].as_str().unwrap())
+                .canonicalize()
+                .unwrap(),
+            root.canonicalize().unwrap()
+        );
+        assert!(project["generation"].is_u64());
+    }
+    assert!(!sibling.path().join(".symforge").exists());
+    assert!(!isolated_home.path().join("daemon").exists());
+    assert_eq!(
+        std::fs::read(repo.path().join(".symforge/index.bin")).unwrap(),
+        [12]
+    );
 }
 
 #[test]
