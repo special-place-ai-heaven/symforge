@@ -53,7 +53,7 @@ impl KnownValues {
         if !may_contain_escaped_json(path, bytes) {
             return false;
         }
-        for_each_escaped_json_string(bytes, |_, _, decoded| {
+        for_each_escaped_json_string(path, bytes, |_, _, decoded, _| {
             self.raw.matcher.is_match(decoded.as_bytes())
                 || self
                     .decoded
@@ -78,15 +78,28 @@ pub(crate) fn may_contain_escaped_json(path: &str, bytes: &[u8]) -> bool {
     is_json_path(path) && bytes.contains(&b'\\')
 }
 
+fn is_json5_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("json5"))
+}
+
 fn for_each_escaped_json_string(
+    path: &str,
     bytes: &[u8],
-    mut visit: impl FnMut(Range<usize>, &[u8], &str) -> bool,
+    mut visit: impl FnMut(Range<usize>, &[u8], &str, Option<&[JsonEscape]>) -> bool,
 ) -> bool {
+    let json5 = is_json5_path(path);
     let mut cursor = 0;
     while cursor < bytes.len() {
         if bytes[cursor..].starts_with(b"//") {
             cursor += 2;
-            while cursor < bytes.len() && !matches!(bytes[cursor], b'\r' | b'\n') {
+            while cursor < bytes.len() {
+                let newline = matches!(bytes[cursor], b'\r' | b'\n');
+                let separator = json5 && matches!(&bytes[cursor..], [0xe2, 0x80, 0xa8 | 0xa9, ..]);
+                if newline || separator {
+                    break;
+                }
                 cursor += 1;
             }
             continue;
@@ -99,7 +112,8 @@ fn for_each_escaped_json_string(
             cursor = (cursor + 2).min(bytes.len());
             continue;
         }
-        if bytes[cursor] != b'"' {
+        let quote = bytes[cursor];
+        if quote != b'"' && !(json5 && quote == b'\'') {
             cursor += 1;
             continue;
         }
@@ -110,10 +124,15 @@ fn for_each_escaped_json_string(
         let mut line_end = None;
         while let Some(&byte) = bytes.get(index) {
             if matches!(byte, b'\r' | b'\n') {
-                line_end = Some(index + 1);
-                break;
+                if !json5 || !escaped {
+                    line_end = Some(index + 1);
+                    break;
+                }
+                if byte == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
+                    index += 1;
+                }
             }
-            if byte == b'"' && !escaped {
+            if byte == quote && !escaped {
                 close = Some(index);
                 break;
             }
@@ -133,11 +152,19 @@ fn for_each_escaped_json_string(
             continue;
         };
         let quoted = &bytes[start..=end];
-        if quoted[1..quoted.len() - 1].contains(&b'\\')
-            && let Ok(decoded) = serde_json::from_slice::<String>(quoted)
-            && visit(start..end + 1, quoted, &decoded)
-        {
-            return true;
+        let body = &quoted[1..quoted.len() - 1];
+        if body.contains(&b'\\') {
+            let matched = if json5 {
+                decode_json5_body(body).is_some_and(|(decoded, escapes)| {
+                    visit(start..end + 1, quoted, &decoded, Some(&escapes))
+                })
+            } else {
+                serde_json::from_slice::<String>(quoted)
+                    .is_ok_and(|decoded| visit(start..end + 1, quoted, &decoded, None))
+            };
+            if matched {
+                return true;
+            }
         }
         cursor = end + 1;
     }
@@ -148,6 +175,92 @@ struct JsonEscape {
     decoded: Range<usize>,
     encoded: Range<usize>,
     extra_after: usize,
+}
+
+fn decode_json5_body(body: &[u8]) -> Option<(String, Vec<JsonEscape>)> {
+    let mut remaining = std::str::from_utf8(body).ok()?;
+    let mut decoded = String::with_capacity(body.len());
+    let mut escapes = Vec::new();
+    while let Some((before, after)) = remaining.split_once('\\') {
+        decoded.push_str(before);
+        let decoded_start = decoded.len();
+        let encoded_start = body.len() - after.len();
+        let (value, width) = decode_json5_escape(after)?;
+        if let Some(value) = value {
+            decoded.push(value);
+        }
+        let encoded_end = encoded_start + 1 + width;
+        escapes.push(JsonEscape {
+            decoded: decoded_start..decoded.len(),
+            encoded: encoded_start..encoded_end,
+            extra_after: encoded_end - 1 - decoded.len(),
+        });
+        remaining = after.get(width..)?;
+    }
+    decoded.push_str(remaining);
+    Some((decoded, escapes))
+}
+
+fn decode_json5_escape(text: &str) -> Option<(Option<char>, usize)> {
+    let marker = text.chars().next()?;
+    let width = marker.len_utf8();
+    let rest = &text[width..];
+    let value = match marker {
+        '\r' | '\n' | '\u{2028}' | '\u{2029}' => {
+            return Some((None, json5_continuation_width(text)?));
+        }
+        'b' => '\x08',
+        'f' => '\x0c',
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'v' => '\x0b',
+        '0' if !rest.as_bytes().first().is_some_and(u8::is_ascii_digit) => '\0',
+        '0'..='9' => return None,
+        'x' => return Some((char::from_u32(u32::from(hex_digits(rest, 2)?)), 3)),
+        'u' => {
+            let first = hex_digits(rest, 4)?;
+            if (0xd800..=0xdbff).contains(&first) {
+                let mut tail = &rest[4..];
+                while let Some(continuation) = tail.strip_prefix('\\')
+                    && let Some(width) = json5_continuation_width(continuation)
+                {
+                    tail = &continuation[width..];
+                }
+                if let Some(low) = tail.strip_prefix("\\u")
+                    && let Some(second) = hex_digits(low, 4)
+                    && (0xdc00..=0xdfff).contains(&second)
+                {
+                    let value = char::decode_utf16([first, second]).next()?.ok()?;
+                    return Some((Some(value), text.len() - tail.len() + 6));
+                }
+            }
+            return Some((
+                Some(char::from_u32(u32::from(first)).unwrap_or(char::REPLACEMENT_CHARACTER)),
+                5,
+            ));
+        }
+        value => value,
+    };
+    Some((Some(value), width))
+}
+
+fn json5_continuation_width(text: &str) -> Option<usize> {
+    let marker = text.chars().next()?;
+    match marker {
+        '\r' => Some(1 + usize::from(text.starts_with("\r\n"))),
+        '\n' | '\u{2028}' | '\u{2029}' => Some(marker.len_utf8()),
+        _ => None,
+    }
+}
+
+fn hex_digits(text: &str, width: usize) -> Option<u16> {
+    let digits = text.get(..width)?;
+    if digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        u16::from_str_radix(digits, 16).ok()
+    } else {
+        None
+    }
 }
 
 fn json_escape_map(raw: &[u8], decoded: &str) -> Option<Vec<JsonEscape>> {
@@ -177,8 +290,14 @@ fn json_escape_map(raw: &[u8], decoded: &str) -> Option<Vec<JsonEscape>> {
     (raw_at == raw.len().checked_sub(1)?).then_some(escapes)
 }
 
-fn json_encoded_offset(escapes: &[JsonEscape], decoded_offset: usize) -> Option<usize> {
-    let index = escapes.partition_point(|escape| escape.decoded.end < decoded_offset);
+fn json_encoded_offset(
+    escapes: &[JsonEscape],
+    decoded_offset: usize,
+    is_start: bool,
+) -> Option<usize> {
+    let index = escapes.partition_point(|escape| {
+        escape.decoded.end < decoded_offset || (is_start && escape.decoded.end == decoded_offset)
+    });
     if let Some(escape) = escapes.get(index) {
         if decoded_offset == escape.decoded.start {
             return Some(escape.encoded.start);
@@ -198,7 +317,10 @@ fn json_encoded_offset(escapes: &[JsonEscape], decoded_offset: usize) -> Option<
 }
 
 fn json_encoded_range(escapes: &[JsonEscape], range: Range<usize>) -> Option<Range<usize>> {
-    Some(json_encoded_offset(escapes, range.start)?..json_encoded_offset(escapes, range.end)?)
+    Some(
+        json_encoded_offset(escapes, range.start, true)?
+            ..json_encoded_offset(escapes, range.end, false)?,
+    )
 }
 
 fn shareable(bytes: &[u8], mask: &MaskSpan) -> Option<(Range<usize>, bool)> {
@@ -238,6 +360,14 @@ fn decoded_json_value(path: &str, bytes: &[u8], mask: &MaskSpan) -> Option<Strin
     }
     if !is_json_path(path) {
         return None;
+    }
+
+    if is_json5_path(path) {
+        let body = match encoded {
+            [quote @ (b'\'' | b'"'), body @ .., close] if quote == close => body,
+            _ => encoded,
+        };
+        return decode_json5_body(body).map(|(decoded, _)| decoded);
     }
 
     if let Ok(decoded) = serde_json::from_slice::<String>(encoded) {
@@ -430,7 +560,7 @@ pub(crate) fn shared_value_masks(
     }
     if !matchers.is_empty() && may_contain_escaped_json(relative_path, bytes) {
         let mut decoded_out = Vec::new();
-        for_each_escaped_json_string(bytes, |literal, quoted, decoded| {
+        for_each_escaped_json_string(relative_path, bytes, |literal, quoted, decoded, mapped| {
             let decoded_bytes = decoded.as_bytes();
             if !matchers
                 .iter()
@@ -438,8 +568,15 @@ pub(crate) fn shared_value_masks(
             {
                 return false;
             }
-            let Some(escapes) = json_escape_map(quoted, decoded) else {
-                return false;
+            let strict_escapes;
+            let escapes = if let Some(mapped) = mapped {
+                mapped
+            } else {
+                let Some(escapes) = json_escape_map(quoted, decoded) else {
+                    return false;
+                };
+                strict_escapes = escapes;
+                &strict_escapes
             };
             let mut literal_out = Vec::new();
             for group in &matchers {
@@ -452,7 +589,7 @@ pub(crate) fn shared_value_masks(
                         records,
                         &mut literal_out,
                         |range| {
-                            json_encoded_range(&escapes, range).map(|mapped| {
+                            json_encoded_range(escapes, range).map(|mapped| {
                                 (literal.start + mapped.start)..(literal.start + mapped.end)
                             })
                         },
@@ -766,6 +903,45 @@ mod tests {
         assert_eq!(result.len(), 2, "distinct-start spans should remain");
         assert_eq!(result[0].start..result[0].end, 0..11);
         assert_eq!(result[1].start..result[1].end, 7..17);
+    }
+
+    #[test]
+    fn escaped_json5_repeats_keep_exact_source_bytes() {
+        let label = format!("sample_{:x}", std::process::id());
+        let encoded = format!("{label}\\'\\x2f\\\r\n\\u0061\\uD83D\\\r\n\\\u{2028}\\uDE00");
+        let value = format!("{label}'/a\u{1f600}");
+        let origin = format!("'{encoded}'");
+        let origin_mask = [synthetic_assignment(origin.len())];
+        let known = collect_known_values(
+            None,
+            [("origin.json5", origin.as_bytes(), origin_mask.as_slice())],
+        )
+        .unwrap();
+        let known_raw = KnownValues::build([
+            vec![KnownValue {
+                value: value.as_bytes().into(),
+                rule_id: "secret.context-assignment".to_owned(),
+                key_name: None,
+                shape: "synthetic value".to_owned(),
+                whole_word: false,
+            }],
+            Vec::new(),
+        ])
+        .unwrap();
+
+        assert!(known.is_match("target.txt", value.as_bytes()));
+        for separator in ['\u{2028}', '\u{2029}'] {
+            let document =
+                format!("{{\r\n // fixture{separator} note: 'before:{encoded}:after',\r\n}}");
+            let start = document.find(&encoded).unwrap();
+            let bytes = document.as_bytes();
+            let masks = shared_value_masks("target.json5", bytes, &[], Some(&known_raw), &[]);
+            assert!(known_raw.is_match("target.json5", bytes));
+            assert!(!known_raw.is_match("target.jsonc", bytes));
+            assert_eq!(masks.len(), 1);
+            assert_eq!(masks[0].start..masks[0].end, start..start + encoded.len());
+            assert_eq!(masks[0].line, 2);
+        }
     }
 
     #[test]
