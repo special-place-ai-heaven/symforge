@@ -150,6 +150,10 @@ Release status as of 2026-12-04.
 | IX-19 | An empty `.symforge/.gitignore` makes checkpointing fail instead of using private storage | Fixed, 13.0.1 | Next release | Resolve a private state placement and use it for checkpoint, restore, and verification. |
 | IX-20 | Standalone stdio can report healthy persistence after a periodic checkpoint is refused | Fixed, 13.0.1 | Next release | Final review of #985. Record the periodic refusal in shared persistence health. |
 | IX-21 | Checkpoint visibility checks reload the Git index about six times per checkpoint | Fixed, 13.0.1 | Next release | Final review of #985. Share the Git index within each admission phase and retain the final check before rename. |
+| IX-22 | Periodic checkpoint capture can delay a standalone `code_execute` call while dismissals are reconciled under the activation lock | Open | Next release | Review of 13.0.1 at head. Reconcile dismissals after the lock is released, or bound the work done under it. Medium. |
+| IX-23 | A busy activation lock skips the whole periodic checkpoint interval, so steady nested tool traffic can starve periodic snapshots | Open | Next release | Review of 13.0.1 at head. Retry within the interval instead of skipping it. Medium. |
+| IX-24 | An older periodic checkpoint result can overwrite the health a newer manual checkpoint recorded on the same binding | Open | Next release | Review of 13.0.1 at head. Order health updates by checkpoint start, not by finish. Medium. |
+| IX-25 | Checkpoint verification can leave a snapshot it already rejected at the active path until a later restore quarantines it | Open | Next release | Review of 13.0.1 at head. Quarantine the rejected snapshot at verification time. Low. |
 
 ## MCP surface (MCP)
 
@@ -167,6 +171,7 @@ Release status as of 2026-12-04.
 | MCP-10 | Guidance examples name calls the Code Mode surface cannot run | Fixed, 13.0.1 | Next release | Render examples for the active surface and execute a recommended follow-up in a test. |
 | MCP-11 | A same-root `index_folder` refresh still trips the routing fence | Fixed, 13.0.1 | Next release | Compare project IDs after successful opens and cover both refresh and root-switch behavior. |
 | MCP-12 | The `analyze_file_impact` example from `edit_plan` is refused by the default Code Mode policy | Open | — | Offer a read-only follow-up and verify it under the default policy. |
+| MCP-13 | `what_changed` reports `total_paths: 1` with an empty `paths` list when the only change is an untracked document, and says nothing about why the path is omitted | Open | Next release | Dogfood of 13.0.0 on this repository. The count and the list must agree, or the result must name what it left out. |
 
 ## Operations (OPS)
 
