@@ -430,9 +430,56 @@ impl KnownMatcher {
     }
 }
 
-fn line_of(bytes: &[u8], at: usize) -> u32 {
-    let breaks = bytes[..at].iter().filter(|byte| **byte == b'\n').count();
-    u32::try_from(breaks).unwrap_or(u32::MAX).saturating_add(1)
+#[cfg(test)]
+thread_local! {
+    static LINE_LOOKUP_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+fn add_line_lookup_work(bytes: usize, hashes: usize) {
+    LINE_LOOKUP_WORK.with(|work| {
+        let (old_bytes, old_hashes) = work.get();
+        work.set((old_bytes + bytes, old_hashes + hashes));
+    });
+}
+
+struct SharedValueLines<'a> {
+    bytes: &'a [u8],
+    newline_offsets: Option<Vec<usize>>,
+    digests: HashMap<usize, String>,
+}
+
+impl SharedValueLines<'_> {
+    fn locate(&mut self, offset: usize, needs_digest: bool) -> (u32, Option<&str>) {
+        let bytes = self.bytes;
+        let ends = self.newline_offsets.get_or_insert_with(|| {
+            #[cfg(test)]
+            add_line_lookup_work(bytes.len(), 0);
+            bytes
+                .iter()
+                .enumerate()
+                .filter_map(|(offset, byte)| (*byte == b'\n').then_some(offset))
+                .collect()
+        });
+        let index = ends.partition_point(|end| *end < offset);
+        let line = u32::try_from(index).unwrap_or(u32::MAX).saturating_add(1);
+        let digest = if needs_digest {
+            let digest = self.digests.entry(index).or_insert_with(|| {
+                #[cfg(test)]
+                add_line_lookup_work(0, 1);
+                let start = index
+                    .checked_sub(1)
+                    .map_or(0, |previous| ends[previous] + 1);
+                let end = ends.get(index).copied().unwrap_or(bytes.len());
+                let line = &bytes[start..end];
+                secret_dismissals::line_content_digest(line.strip_suffix(b"\r").unwrap_or(line))
+            });
+            Some(digest.as_str())
+        } else {
+            None
+        };
+        (line, digest)
+    }
 }
 
 fn inside_word(bytes: &[u8], range: &Range<usize>) -> bool {
@@ -445,28 +492,9 @@ fn inside_word(bytes: &[u8], range: &Range<usize>) -> bool {
         || bytes.get(range.end).is_some_and(word)
 }
 
-fn occurrences(
-    relative_path: &str,
-    bytes: &[u8],
-    masks: &[MaskSpan],
-    group: &KnownMatcher,
-    records: &[DismissalRecord],
-    out: &mut Vec<MaskSpan>,
-) {
-    occurrences_mapped(
-        relative_path,
-        (bytes, bytes),
-        (masks, &[]),
-        group,
-        records,
-        out,
-        Some,
-    );
-}
-
 fn occurrences_mapped(
     relative_path: &str,
-    (source_bytes, match_bytes): (&[u8], &[u8]),
+    (lines, match_bytes): (&mut SharedValueLines<'_>, &[u8]),
     masks: (&[MaskSpan], &[MaskSpan]),
     group: &KnownMatcher,
     records: &[DismissalRecord],
@@ -493,17 +521,13 @@ fn occurrences_mapped(
         {
             continue;
         }
-        let line = line_of(source_bytes, source_range.start);
-        let dismissed = secret_dismissals::rule_is_dismissable(&known.rule_id)
-            && secret_dismissals::line_bytes_at(source_bytes, line).is_some_and(|text| {
-                secret_dismissals::is_dismissed(
-                    records,
-                    relative_path,
-                    &known.rule_id,
-                    &secret_dismissals::line_content_digest(text),
-                )
-            });
-        if dismissed {
+        let (line, digest) = lines.locate(
+            source_range.start,
+            !records.is_empty() && secret_dismissals::rule_is_dismissable(&known.rule_id),
+        );
+        if digest.is_some_and(|digest| {
+            secret_dismissals::is_dismissed(records, relative_path, &known.rule_id, digest)
+        }) {
             continue;
         }
         if accepted
@@ -555,8 +579,21 @@ pub(crate) fn shared_value_masks(
         .flatten()
         .filter_map(|group| group.decoded.as_ref());
     let matchers: Vec<&KnownMatcher> = raw.chain(decoded).collect();
+    let mut lines = SharedValueLines {
+        bytes,
+        newline_offsets: None,
+        digests: HashMap::new(),
+    };
     for group in &matchers {
-        occurrences(relative_path, bytes, masks, group, records, &mut out);
+        occurrences_mapped(
+            relative_path,
+            (&mut lines, bytes),
+            (masks, &[]),
+            group,
+            records,
+            &mut out,
+            Some,
+        );
     }
     if !matchers.is_empty() && may_contain_escaped_json(relative_path, bytes) {
         let mut decoded_out = Vec::new();
@@ -583,7 +620,7 @@ pub(crate) fn shared_value_masks(
                 if group.matcher.is_match(decoded_bytes) {
                     occurrences_mapped(
                         relative_path,
-                        (bytes, decoded_bytes),
+                        (&mut lines, decoded_bytes),
                         (masks, &out),
                         group,
                         records,
@@ -942,6 +979,51 @@ mod tests {
             assert_eq!(masks[0].start..masks[0].end, start..start + encoded.len());
             assert_eq!(masks[0].line, 2);
         }
+    }
+
+    #[test]
+    fn shared_value_array_masks_use_one_line_scan_and_hash_once_per_line() {
+        let value = format!("sample_{:x}", std::process::id());
+        let rule_id = "secret.context-assignment";
+        let known = KnownValues::build([
+            vec![KnownValue {
+                value: value.as_bytes().into(),
+                rule_id: rule_id.to_owned(),
+                key_name: None,
+                shape: "synthetic value".to_owned(),
+                whole_word: false,
+            }],
+            Vec::new(),
+        ])
+        .unwrap();
+        let row = format!("  [{value:?}, {value:?}],\r\n");
+        let dismissed_row = format!(" {row}");
+        let rows = 512;
+        let input = format!("[\r\n{}{dismissed_row}]\r\n", row.repeat(rows));
+        let path = "target.json";
+        let records = [DismissalRecord {
+            path: path.to_owned(),
+            line_digest: secret_dismissals::line_content_digest(
+                dismissed_row.trim_end_matches(['\r', '\n']).as_bytes(),
+            ),
+            rule_id: rule_id.to_owned(),
+            created_at: None,
+            note: None,
+        }];
+
+        LINE_LOOKUP_WORK.with(|work| work.set((0, 0)));
+        assert!(shared_value_masks(path, b"[]", &[], Some(&known), &records).is_empty());
+        assert_eq!(LINE_LOOKUP_WORK.with(std::cell::Cell::get), (0, 0));
+        let masks = shared_value_masks(path, input.as_bytes(), &[], Some(&known), &records);
+        assert_eq!(masks.len(), 2 * rows);
+        let (pairs, _) = masks.as_chunks::<2>();
+        for (index, pair) in pairs.iter().enumerate() {
+            let line = u32::try_from(index + 2).unwrap();
+            assert_eq!([pair[0].line, pair[1].line], [line, line]);
+        }
+        let (bytes, hashes) = LINE_LOOKUP_WORK.with(std::cell::Cell::get);
+        assert!(bytes <= input.len(), "line lookup scanned {bytes} bytes");
+        assert!(hashes <= rows + 1, "computed {hashes} line digests");
     }
 
     #[test]
