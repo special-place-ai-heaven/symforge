@@ -442,6 +442,30 @@ async fn projects_fan_out_answers_from_every_listed_repository() {
         serde_json::json!("found"),
         "{response}"
     );
+    let response = rpc(
+        url,
+        "tools/call",
+        serde_json::json!({"name": "search_symbols",
+            "arguments": {"query": "alpha_only_fn", "projects": ["a", "b"]}}),
+    )
+    .await;
+    let result = &response["result"];
+    let rendered = result["content"][0]["text"].as_str().unwrap();
+    assert!(rendered.contains("alpha_only_fn") && !rendered.contains("beta_only_fn"));
+    let receipts = result["_meta"]["symforge/project_evidence_set"]
+        .as_array()
+        .expect("one captured receipt per selected project, including B with no matches");
+    assert_eq!(receipts.len(), 2);
+    for (project, root) in [("a", repos._a.path()), ("b", repos._b.path())] {
+        let receipt = receipts
+            .iter()
+            .find(|r| r["project_name"] == project)
+            .unwrap();
+        let actual = Path::new(receipt["canonical_root"].as_str().unwrap());
+        assert_eq!(actual.canonicalize().unwrap(), root.canonicalize().unwrap());
+        assert!(receipt["generation"].as_u64().unwrap() > 0);
+        assert_eq!(receipt["freshness"]["state"], "snapshot_only");
+    }
     let (bad_argument, is_error) = call(
         url,
         "search_symbols",

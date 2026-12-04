@@ -840,6 +840,8 @@ fn answer_checked_query<R, T>(
         _ => Err(NOT_RUN_NO_ROOT),
     };
     // Review H3: stats, hashes and retry sleeps leave the async worker.
+    let claim = std::cell::Cell::new(Claim::Whole);
+    let cited = std::cell::RefCell::new(Vec::new());
     let ((generation, _), answer, check) = off_async_worker(|| {
         crate::index_lifecycle::guidance::freshen::answer_checked(
             disk,
@@ -848,10 +850,26 @@ fn answer_checked_query<R, T>(
                 let result = query(&generation);
                 (generation, result)
             },
-            |(generation, result), check| render(generation, result, check),
+            |(generation, result), check| {
+                let rendered = render(generation, result, check);
+                claim.set(rendered.claim);
+                if !check.is_provisional() && rendered.claim == Claim::Rows {
+                    cited.borrow_mut().clone_from(&rendered.cited);
+                }
+                rendered
+            },
             || {},
         )
     });
+    if let Some(mut evidence) = server.local_project_evidence_for_generation(&generation) {
+        let claim = claim.get();
+        let confirmed = claim == Claim::Rows
+            && check.all_confirmed()
+            && server
+                .confirm_response_paths(&generation, cited.into_inner().iter().map(String::as_str));
+        evidence.freshness = Some(check.receipt_freshness(claim, confirmed));
+        super::result_status::record_project_evidence(evidence);
+    }
     (generation, answer, check)
 }
 
@@ -2133,7 +2151,9 @@ impl SymForgeServer {
             // from the same immutable bundle that renders the batch below —
             // the seeded pre-dispatch receipt must never accompany a body
             // from a later publication.
-            let generation = self.capture_local_response_generation();
+            let generation = self.capture_exact_response_generation(
+                targets.iter().map(|target| target.path.as_str()),
+            );
             if let Some(message) = loading_guard_message_from_published(&generation.health) {
                 record_read_outcome(unavailable_outcome(&generation.health));
                 return message;
@@ -2308,7 +2328,7 @@ impl SymForgeServer {
         // captured generation rather than a second live-index read. T038
         // round-1 (D16): the capture also records the evidence receipt from
         // this same bundle.
-        let generation = self.capture_local_response_generation();
+        let generation = self.capture_exact_response_generation([params.0.path.as_str()]);
         if let Some(message) = loading_guard_message_from_published(&generation.health) {
             record_read_outcome(unavailable_outcome(&generation.health));
             return message;
@@ -2772,7 +2792,7 @@ impl SymForgeServer {
                 return refusal.message(&params.0.path);
             }
         }
-        let published = self.capture_local_response_generation();
+        let published = self.capture_exact_response_generation([params.0.path.as_str()]);
         *served = Some(Arc::clone(&published.live));
         if let Some(message) = loading_guard_message_from_published(&published.health) {
             record_read_outcome(unavailable_outcome(&published.health));
@@ -4427,10 +4447,11 @@ impl SymForgeServer {
                 Err(refusal) => return refusal.message(&params.0.path),
             };
         let view = {
-            let guard = self.index.data_plane().read();
+            let generation = self.capture_exact_response_generation([params.0.path.as_str()]);
+            let guard = &generation.live;
             loading_guard!(guard);
             if let Some(notice) =
-                crate::protocol::read_gate::unverified_notice(&guard, &params.0.path)
+                crate::protocol::read_gate::unverified_notice(guard, &params.0.path)
             {
                 return notice;
             }
@@ -5582,16 +5603,15 @@ impl SymForgeServer {
         &self,
         generation: &crate::live_index::PublishedGeneration,
     ) -> Option<crate::protocol::result_status::ProjectEvidence> {
-        let root = self.capture_repo_root();
+        let root = generation.live.indexed_root.as_deref();
         let published = Arc::clone(&generation.health);
         let load_source = generation.live.load_source().label().to_string();
         Some(crate::protocol::result_status::ProjectEvidence {
             project_id: root
-                .as_deref()
                 .map(crate::daemon::project_key)
                 .unwrap_or_else(|| "unbound".to_string()),
             project_name: self.project_name.clone(),
-            canonical_root: root.as_deref().and_then(|root| {
+            canonical_root: root.and_then(|root| {
                 let exact = dunce::simplified(root).to_str()?;
                 Some(crate::daemon::normalized_path_text(exact, cfg!(windows)))
             }),
@@ -5626,6 +5646,56 @@ impl SymForgeServer {
             super::result_status::clear_project_evidence();
         }
         generation
+    }
+
+    fn capture_exact_response_generation<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> Arc<crate::live_index::PublishedGeneration> {
+        use super::result_status::{AnswerFreshness, AnswerFreshnessState};
+        let generation = self.index.data_plane().published_generation();
+        if let Some(mut evidence) = self.local_project_evidence_for_generation(&generation) {
+            let current = self.confirm_response_paths(&generation, paths);
+            evidence.freshness = Some(AnswerFreshness {
+                state: if current {
+                    AnswerFreshnessState::Current
+                } else {
+                    AnswerFreshnessState::Unconfirmed
+                },
+                scope: "target_files".to_owned(),
+                reason: (!current).then(|| "target_bytes_unconfirmed".to_owned()),
+            });
+            super::result_status::record_project_evidence(evidence);
+        }
+        generation
+    }
+
+    fn confirm_response_paths<'a>(
+        &self,
+        generation: &crate::live_index::PublishedGeneration,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        let paths: std::collections::BTreeSet<_> = paths.into_iter().collect();
+        if paths.is_empty() {
+            return false;
+        }
+        let authority = self
+            .index
+            .with_admitted_replay_source(|root, _, authority| {
+                (generation.live.indexed_root.as_deref() == Some(root))
+                    .then(|| Arc::clone(authority))
+            })
+            .ok()
+            .flatten()
+            .flatten();
+        off_async_worker(|| {
+            crate::codemode::confirm_pinned_paths(
+                generation,
+                authority.as_deref(),
+                paths,
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
+            )
+        })
     }
 
     /// True when an explicit `project`/`projects` selector RESOLVES TO THE BOUND
@@ -6944,7 +7014,7 @@ impl SymForgeServer {
         // repeat-read cache. The same request against a later watcher publication
         // must be a cache miss, and the bytes below must come from this exact
         // captured generation rather than a second live-index read.
-        let generation = self.capture_local_response_generation();
+        let generation = self.capture_exact_response_generation([input.path.as_str()]);
         if let Some(message) = loading_guard_message_from_published(&generation.health) {
             record_read_outcome(unavailable_outcome(&generation.health));
             return message;

@@ -22,7 +22,9 @@ pub use backend::{
     DaemonCodeQueryRequest, DaemonCodeQueryResponse, LocalCodeBackend, SourceReceipt,
     WithheldFileEntry, WithheldReason, execute_op_on_generation,
 };
-pub(crate) use backend::{execute_op_on_generation_until, is_exact_read};
+pub(crate) use backend::{
+    confirm_pinned_paths, execute_op_on_generation_until, is_exact_read, is_search_read,
+};
 pub use catalog::{
     CODE_READ_OPS, CODE_TOOL_OPS, CodeReadOp, CodeToolOp, render_idioms, render_stubs,
     render_stubs_filtered, render_tool_stubs,

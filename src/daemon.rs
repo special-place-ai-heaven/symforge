@@ -3167,6 +3167,7 @@ impl DaemonSessionClient {
         tool_name: &str,
         params: serde_json::Value,
     ) -> anyhow::Result<String> {
+        let accepts_evidence_set = params.get("projects").is_some_and(|value| !value.is_null());
         let request = self
             .http_client
             .post(format!(
@@ -3174,6 +3175,11 @@ impl DaemonSessionClient {
                 self.base_url, self.session_id, tool_name
             ))
             .json(&params);
+        let request = if accepts_evidence_set {
+            request.header(reqwest::header::ACCEPT, DAEMON_TOOL_EVIDENCE_TYPE)
+        } else {
+            request
+        };
         let surface = if matches!(tool_name, "edit_plan" | "investigation_suggest")
             && crate::protocol::code_mode_tools::nested_dispatch_active()
         {
@@ -3253,15 +3259,31 @@ impl DaemonSessionClient {
             }
         };
 
-        let body = response
-            .text()
-            .await
-            .with_context(|| format!("reading daemon tool response for '{tool_name}'"))?;
+        let has_evidence_set = accepts_evidence_set
+            && response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .is_some_and(|value| value == DAEMON_TOOL_EVIDENCE_TYPE);
+        let (body, projects) = if has_evidence_set {
+            let reply: DaemonToolEvidenceResponse = response
+                .json()
+                .await
+                .with_context(|| format!("decoding daemon tool receipt for '{tool_name}'"))?;
+            (reply.text, reply.projects)
+        } else {
+            let text = response
+                .text()
+                .await
+                .with_context(|| format!("reading daemon tool response for '{tool_name}'"))?;
+            (text, Vec::new())
+        };
         // A receipt and its semantic body are one observation. Publish the
         // receipt only after the body has been read successfully; otherwise a
         // truncated/failed response could leak target evidence into a local
         // fallback or a later retry in the same dispatch scope.
-        if let Some(evidence) = project_evidence {
+        if has_evidence_set {
+            crate::protocol::result_status::record_project_evidence_set(projects);
+        } else if let Some(evidence) = project_evidence {
             crate::protocol::result_status::record_project_evidence(evidence);
         }
         if let Some(outcome) = read_outcome {
@@ -4879,21 +4901,26 @@ impl ProjectSlot {
     }
 
     fn base(&self) -> Arc<IndexBase> {
-        let (canonical_root, index) = {
+        let (canonical_root, generation) = {
             let project = self.metadata.read();
             (
                 project.canonical_root.clone(),
-                Arc::clone(&project.index.data_plane().read()),
+                project.index.data_plane().published_generation(),
             )
         };
         let commit = match crate::git::head_sha(&canonical_root) {
             Ok(sha) => CommitId::Sha(sha),
             Err(_) => CommitId::Dirtyless,
         };
-        Arc::new(IndexBase::new(
+        let name = canonical_root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("project")
+            .to_owned();
+        Arc::new(IndexBase::from_publication(
             BaseKey::new(canonical_root, commit),
-            index,
-            1,
+            &name,
+            &generation,
         ))
     }
 
@@ -6127,6 +6154,36 @@ pub(crate) fn project_evidence_for_publication(
     }
 }
 
+pub(crate) fn snapshot_project_evidence(
+    root: &Path,
+    project_name: &str,
+    generation: &live_index::PublishedGeneration,
+) -> ProjectEvidence {
+    let mut evidence =
+        project_evidence_for_publication(&project_key(root), project_name, root, generation);
+    evidence.freshness = Some(crate::protocol::result_status::AnswerFreshness::snapshot_only());
+    evidence
+}
+
+pub(crate) fn cross_project_evidence(
+    targets: &Targets,
+    working_set: &WorkingSet,
+) -> Vec<ProjectEvidence> {
+    working_set
+        .iter()
+        .filter(|entry| targets_selects(targets, &entry.project_id))
+        .filter_map(|entry| entry.base.evidence.clone())
+        .collect()
+}
+
+fn record_cross_project_evidence(mut evidence: Vec<ProjectEvidence>, is_set: bool) {
+    if !is_set && evidence.len() == 1 {
+        crate::protocol::result_status::record_project_evidence(evidence.remove(0));
+    } else {
+        crate::protocol::result_status::record_project_evidence_set(evidence);
+    }
+}
+
 fn attach_daemon_project_evidence(
     response: &mut axum::response::Response,
     evidence: Option<&ProjectEvidence>,
@@ -6141,6 +6198,14 @@ fn attach_daemon_project_evidence(
     }
 }
 
+const DAEMON_TOOL_EVIDENCE_TYPE: &str = "application/vnd.symforge.tool-evidence+json";
+
+#[derive(Serialize, Deserialize)]
+struct DaemonToolEvidenceResponse {
+    text: String,
+    projects: Vec<ProjectEvidence>,
+}
+
 async fn call_tool_handler(
     State(state): State<SharedDaemonState>,
     headers: HeaderMap,
@@ -6149,6 +6214,9 @@ async fn call_tool_handler(
 ) -> Result<axum::response::Response, (StatusCode, String)> {
     use axum::response::IntoResponse;
     let _activity = authorize_daemon_request(&state, &headers).map_err(daemon_auth_error)?;
+    let accepts_evidence_set = headers
+        .get(axum::http::header::ACCEPT)
+        .is_some_and(|value| value == DAEMON_TOOL_EVIDENCE_TYPE);
     let private_project_route_pin = match take_private_project_route_pin(&tool_name, &mut params) {
         Ok(pin) => pin,
         Err(message) => {
@@ -6572,7 +6640,9 @@ async fn call_tool_handler(
                             )
                             .await;
                         let evidence = crate::protocol::result_status::current_project_evidence();
-                        (result, (evidence, outcome))
+                        let projects =
+                            crate::protocol::result_status::current_project_evidence_set();
+                        (result, (evidence, projects, outcome))
                     },
                 ))
             })
@@ -6581,13 +6651,13 @@ async fn call_tool_handler(
                 Ok(result) => result,
                 Err(join_err) => (
                     Err(anyhow::anyhow!("tool task panicked: {join_err}")),
-                    (None, None),
+                    (None, Vec::new(), None),
                 ),
             }
         })
         .await
     {
-        Ok((Ok(mut result), (mut response_evidence, read_outcome))) => {
+        Ok((Ok(mut result), (mut response_evidence, projects, read_outcome))) => {
             // Task 7: `health`/`health_compact` gain the session's open-project
             // inventory once MORE than one project is open. Single-project
             // sessions stay byte-identical.
@@ -6633,7 +6703,20 @@ async fn call_tool_handler(
                     result.push_str(&memory);
                 }
             }
-            let mut response = result.into_response();
+            let mut response = if accepts_evidence_set && has_explicit_project_set {
+                let mut response = Json(DaemonToolEvidenceResponse {
+                    text: result,
+                    projects,
+                })
+                .into_response();
+                response.headers_mut().insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static(DAEMON_TOOL_EVIDENCE_TYPE),
+                );
+                response
+            } else {
+                result.into_response()
+            };
             if has_explicit_project_set {
                 response_evidence = None;
             }
@@ -6720,17 +6803,16 @@ async fn code_query_handler(
                         .and_then(|n| n.to_str())
                         .unwrap_or("project");
                     let server = &runtime.server;
-                    let authority = crate::codemode::is_exact_read(op)
-                        .then(|| {
-                            runtime
-                                .index
-                                .with_admitted_replay_source(|_, _, authority| {
-                                    Arc::clone(authority)
-                                })
-                                .ok()
-                                .flatten()
-                        })
-                        .flatten();
+                    let authority = (crate::codemode::is_exact_read(op)
+                        || crate::codemode::is_search_read(op))
+                    .then(|| {
+                        runtime
+                            .index
+                            .with_admitted_replay_source(|_, _, authority| Arc::clone(authority))
+                            .ok()
+                            .flatten()
+                    })
+                    .flatten();
                     crate::codemode::execute_op_on_generation_until(
                         op,
                         kwargs,
@@ -6746,6 +6828,7 @@ async fn code_query_handler(
                         },
                         deadline,
                         authority.as_deref(),
+                        Some(runtime.index.data_plane()),
                     )
                 })
                 .await
@@ -7581,6 +7664,7 @@ fn execute_cross_project_knowledge(
     >,
     ccr_server: &SymForgeServer,
 ) -> anyhow::Result<String> {
+    let is_set = !matches!(targets, Targets::One(_));
     let mut selected_ids: Vec<String> = match targets {
         Targets::One(id) => vec![id],
         Targets::Subset(ids) => ids,
@@ -7631,6 +7715,7 @@ fn execute_cross_project_knowledge(
         })
         .collect();
 
+    record_knowledge_source_evidence(&captured, is_set, input.source_scope);
     let multi = captured.len() > 1;
     let mut sections = Vec::with_capacity(captured.len());
     for (project_id, source_set) in captured {
@@ -7657,6 +7742,7 @@ fn execute_cross_project_review(
     >,
     ccr_server: &SymForgeServer,
 ) -> anyhow::Result<String> {
+    let is_set = !matches!(targets, Targets::One(_));
     let mut selected_ids: Vec<String> = match targets {
         Targets::One(id) => vec![id],
         Targets::Subset(ids) => ids,
@@ -7706,6 +7792,7 @@ fn execute_cross_project_review(
         })
         .collect();
 
+    record_knowledge_source_evidence(&captured, is_set, input.source_scope);
     let mut plans = Vec::with_capacity(captured.len());
     for (project_id, source_set) in captured {
         let output = crate::protocol::knowledge_review::review_scoped(&source_set, &input)
@@ -7751,6 +7838,34 @@ fn execute_cross_project_review(
     let body = format!("top_result_hash={top_result_hash}\n{sections}");
     let budget_body = format!("top_result_hash={top_result_hash}\n{budget_sections}");
     Ok(ccr_server.apply_ccr_budget_with_summary("review_knowledge", body, budget_body, max_tokens))
+}
+
+fn record_knowledge_source_evidence(
+    captured: &[(String, Arc<live_index::store::PublishedSourceSet>)],
+    is_set: bool,
+    scope: Option<crate::knowledge::review_contract::KnowledgeSourceScope>,
+) {
+    use crate::knowledge::review_contract::KnowledgeSourceScope;
+    let evidence = captured
+        .iter()
+        .filter_map(|(_, sources)| {
+            let generation = sources.current_generation();
+            let root = generation.live.indexed_root.as_deref()?;
+            let name = root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("project");
+            let mut evidence = snapshot_project_evidence(root, name, &generation);
+            if scope.is_some_and(|scope| scope != KnowledgeSourceScope::Current)
+                && let Some(freshness) = evidence.freshness.as_mut()
+            {
+                freshness.scope = "selected_sources".to_owned();
+                freshness.reason = Some("historical_or_mixed_sources".to_owned());
+            }
+            Some(evidence)
+        })
+        .collect();
+    record_cross_project_evidence(evidence, is_set);
 }
 
 /// Format cross-project file hits, grouped by project (`── project: <id> ──`
@@ -8089,8 +8204,14 @@ async fn execute_tool_call_decoded(
                 );
             }
             let working_set = runtime.working_set.read();
-            return execute_cross_project_read(tool_name, params, targets, &working_set)
-                .map(|(text, _found)| text);
+            let evidence = cross_project_evidence(&targets, &working_set);
+            let is_set = !matches!(targets, Targets::One(_));
+            return execute_cross_project_read(tool_name, params, targets, &working_set).map(
+                |(text, _found)| {
+                    record_cross_project_evidence(evidence, is_set);
+                    text
+                },
+            );
         }
         // else: single active project -> fall through to the unchanged path. The
         // worker is intentionally local-only and refuses any `project`/`projects`
@@ -14311,6 +14432,42 @@ mod tests {
             cross.contains(&format!("project: {project_b_id}")),
             "B must be attributed by project id: {cross}"
         );
+        let receipt_reply: DaemonToolEvidenceResponse = http
+            .post(format!(
+                "{base_url}/v1/sessions/{}/tools/search_symbols",
+                opened.session_id
+            ))
+            .header(reqwest::header::ACCEPT, DAEMON_TOOL_EVIDENCE_TYPE)
+            .json(&serde_json::json!({"query":"xproj_marker_alpha", "projects":["*"]}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(receipt_reply.text.contains("xproj_marker_alpha"));
+        assert!(!receipt_reply.text.contains("xproj_marker_beta"));
+        assert_eq!(receipt_reply.projects.len(), 2);
+        for id in [&project_a_id, &project_b_id] {
+            let evidence = receipt_reply
+                .projects
+                .iter()
+                .find(|row| &row.project_id == id)
+                .unwrap();
+            assert!(
+                crate::protocol::result_status::project_evidence_matches_selector(
+                    evidence,
+                    Some(id)
+                )
+            );
+            assert!(evidence.generation > 0);
+            assert_eq!(
+                evidence.freshness.as_ref().unwrap().state,
+                crate::protocol::result_status::AnswerFreshnessState::SnapshotOnly
+            );
+        }
 
         // (4) No-params query -> ONLY the active project A (no-regression default).
         let active_only = http

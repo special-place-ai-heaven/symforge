@@ -73,6 +73,8 @@ pub struct IndexBase {
     /// The existing immutable snapshot, shared by `Arc` across consumers.
     pub index: Arc<LiveIndex>,
     pub base_generation: u64,
+    #[cfg(feature = "server")]
+    pub(crate) evidence: Option<crate::protocol::result_status::ProjectEvidence>,
 }
 
 impl IndexBase {
@@ -82,6 +84,24 @@ impl IndexBase {
             key,
             index,
             base_generation,
+            #[cfg(feature = "server")]
+            evidence: None,
+        }
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn from_publication(
+        key: BaseKey,
+        project_name: &str,
+        generation: &super::PublishedGeneration,
+    ) -> Self {
+        let evidence =
+            crate::daemon::snapshot_project_evidence(&key.canonical_root, project_name, generation);
+        Self {
+            key,
+            index: Arc::clone(&generation.live),
+            base_generation: 1,
+            evidence: Some(evidence),
         }
     }
 }

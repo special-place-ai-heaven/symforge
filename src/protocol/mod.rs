@@ -1075,15 +1075,45 @@ impl SymForgeServer {
         params: &serde_json::Value,
         expected_project_id: Option<&str>,
     ) {
-        // Any present set-valued selector is outside the single-project receipt
-        // schema, including empty/malformed sets that a downstream decoder will
-        // reject. Likewise, a present non-string scalar must not be treated as
-        // omission and inherit the daemon ACTIVE project's receipt.
-        if params
+        if let Some(raw) = params
             .get("projects")
-            .is_some_and(|projects| !projects.is_null())
+            .filter(|projects| !projects.is_null())
         {
-            result_status::clear_project_evidence();
+            let evidence = result_status::current_project_evidence_set();
+            let selectors = raw.as_array().and_then(|values| {
+                values
+                    .iter()
+                    .map(serde_json::Value::as_str)
+                    .collect::<Option<Vec<_>>>()
+            });
+            let mut ids = std::collections::BTreeSet::new();
+            let valid = params.get("project").is_none_or(serde_json::Value::is_null)
+                && !evidence.is_empty()
+                && evidence.iter().all(|project| {
+                    ids.insert(project.project_id.as_str())
+                        && result_status::project_evidence_matches_selector(project, None)
+                })
+                && selectors.is_some_and(|selectors| {
+                    selectors == ["*"]
+                        || (selectors.iter().all(|selector| {
+                            evidence.iter().any(|project| {
+                                result_status::project_evidence_matches_selector(
+                                    project,
+                                    Some(selector),
+                                )
+                            })
+                        }) && evidence.iter().all(|project| {
+                            selectors.iter().any(|selector| {
+                                result_status::project_evidence_matches_selector(
+                                    project,
+                                    Some(selector),
+                                )
+                            })
+                        }))
+                });
+            if !valid {
+                result_status::clear_project_evidence();
+            }
             return;
         }
         let selector = match params.get("project") {

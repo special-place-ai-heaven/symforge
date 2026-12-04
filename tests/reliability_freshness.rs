@@ -23,6 +23,73 @@ const LOST_OBSERVATIONS: &str =
 /// affected file.
 const BLANKET_CAVEATS: [&str; 2] = ["UNVERIFIED against disk", "index may be stale"];
 
+#[test]
+fn code_read_receipts_never_claim_current_for_stale_hits_or_misses() {
+    use symforge::codemode::{CodeReadBackend, CodeReadOp, LocalCodeBackend, SourceReceipt};
+    use symforge::protocol::result_status::AnswerFreshnessState;
+
+    let dir = fixture_copy();
+    let source = b"fn receipt_marker() {}\nfn receipt_marker_second() {}\n";
+    let replacement = b"fn updated_marker() {}\nfn updated_marker_second() {}\n";
+    assert_eq!(source.len(), replacement.len());
+    for path in ["removed.rs", "renamed.rs", "replaced.rs"] {
+        std::fs::write(dir.path().join("src").join(path), source).unwrap();
+    }
+    let shared = LiveIndex::load(dir.path()).unwrap();
+    let backend = LocalCodeBackend::new(
+        shared.clone(),
+        Some(dir.path().to_path_buf()),
+        "receipt_fixture",
+        None,
+    );
+    let query = |args: serde_json::Value| {
+        let result = backend
+            .execute_op_with_completeness(
+                CodeReadOp::SearchText,
+                args.as_object().unwrap().clone(),
+                &Default::default(),
+            )
+            .unwrap();
+        let SourceReceipt::Project { project } = result.receipt else {
+            panic!("expected project receipt");
+        };
+        (result.value, project.generation, project.freshness.unwrap())
+    };
+    let row_query =
+        |path: &str| json!({"query":"receipt_marker", "glob":format!("src/{path}"), "limit":1});
+    let (control, publication, freshness) = query(row_query("replaced.rs"));
+    assert_eq!(control.as_array().unwrap().len(), 1);
+    assert_eq!(freshness.state, AnswerFreshnessState::Current);
+    assert_eq!(freshness.scope, "result_rows");
+
+    let src = dir.path().join("src");
+    std::fs::remove_file(src.join("removed.rs")).unwrap();
+    std::fs::rename(src.join("renamed.rs"), src.join("moved.rs")).unwrap();
+    let stamp = std::fs::metadata(src.join("replaced.rs"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let mut tmp = tempfile::NamedTempFile::new_in(&src).unwrap();
+    std::io::Write::write_all(&mut tmp, replacement).unwrap();
+    tmp.as_file().set_modified(stamp).unwrap();
+    tmp.persist(src.join("replaced.rs")).unwrap();
+    std::fs::write(src.join("new.rs"), "fn newly_visible_marker() {}\n").unwrap();
+    shared.latch_observer_gap_for_tests();
+
+    for path in ["removed.rs", "renamed.rs", "replaced.rs"] {
+        let (stale, generation, freshness) = query(row_query(path));
+        assert_eq!(stale.as_array().unwrap().len(), 1);
+        assert_eq!(generation, publication);
+        assert_eq!(freshness.state, AnswerFreshnessState::Unconfirmed);
+        assert_eq!(freshness.scope, "result_rows");
+    }
+    let (miss, generation, freshness) = query(json!({"query":"newly_visible_marker"}));
+    assert!(miss.as_array().unwrap().is_empty());
+    assert_eq!(generation, publication);
+    assert_eq!(freshness.state, AnswerFreshnessState::SnapshotOnly);
+    assert_eq!(freshness.scope, "query_scope");
+}
+
 /// Holds `path` (a file or a directory) so that reading it fails until the
 /// guard is dropped: an exclusive share mode on Windows, mode 000 elsewhere.
 struct ReadBlock {

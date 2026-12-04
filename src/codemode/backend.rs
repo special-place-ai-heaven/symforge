@@ -26,6 +26,7 @@ use serde_json::{Map, Value, json};
 
 use super::catalog::CodeReadOp;
 use crate::index_lifecycle::activation::{ProjectSourceAuthority, project_source_authority};
+use crate::index_lifecycle::guidance::freshen::{Claim, observed_publication};
 use crate::index_lifecycle::guidance::withheld::WithheldMeta;
 use crate::protocol::result_status::{AnswerFreshness, AnswerFreshnessState, ProjectEvidence};
 
@@ -59,15 +60,12 @@ impl SourceReceipt {
         let Some(root) = repo_root else {
             return Self::default();
         };
-        let mut project = crate::daemon::project_evidence_for_publication(
-            &crate::daemon::project_key(root),
-            project_name,
-            root,
-            generation,
-        );
-        project.freshness = Some(AnswerFreshness::snapshot_only());
         Self::Project {
-            project: Box::new(project),
+            project: Box::new(crate::daemon::snapshot_project_evidence(
+                root,
+                project_name,
+                generation,
+            )),
         }
     }
 
@@ -498,6 +496,7 @@ impl CodeReadBackend for LocalCodeBackend {
             &|path| self.bump_commitment_frecency(path),
             None,
             self.source_authority.as_deref(),
+            Some(&self.index),
         )
     }
 
@@ -520,6 +519,7 @@ impl CodeReadBackend for LocalCodeBackend {
             &|path| self.bump_commitment_frecency(path),
             Some(deadline),
             self.source_authority.as_deref(),
+            Some(&self.index),
         )
     }
 
@@ -555,6 +555,7 @@ pub fn execute_op_on_generation(
         on_commitment_read,
         None,
         None,
+        None,
     )
 }
 
@@ -570,6 +571,7 @@ pub(crate) fn execute_op_on_generation_until(
     on_commitment_read: &dyn Fn(&str),
     deadline: Option<Instant>,
     authority: Option<&ProjectSourceAuthority>,
+    index: Option<&SharedIndex>,
 ) -> Result<CodeReadResult, CodeBackendError> {
     let mut completeness = CodeReadCompleteness::default();
     let mut withheld = Vec::new();
@@ -578,6 +580,14 @@ pub(crate) fn execute_op_on_generation_until(
     let paths = RefCell::new(BTreeSet::new());
     let disk_read = Cell::new(false);
     let max_tokens = kwargs.get("max_tokens").and_then(Value::as_u64);
+    let historical = matches!(
+        op,
+        CodeReadOp::WhatChanged | CodeReadOp::DiffSymbols | CodeReadOp::DetectImpact
+    ) || (op == CodeReadOp::SearchKnowledge
+        && kwargs
+            .get("source_scope")
+            .and_then(Value::as_str)
+            .is_some_and(|scope| scope != "current"));
     let value = execute_value_on_generation(
         op,
         kwargs,
@@ -623,18 +633,12 @@ pub(crate) fn execute_op_on_generation_until(
             "target_files"
         };
         let current = disk_read.get()
-            || authority.is_some_and(|authority| {
-                paths.iter().all(|path| {
-                    generation.live.get_file(path).is_some_and(|file| {
-                        observe_exact_bytes(authority, path, file.content.len(), deadline)
-                            .is_ok_and(|bytes| {
-                                bytes.is_some_and(|bytes| {
-                                    crate::hash::digest_hex(&bytes) == file.content_hash
-                                })
-                            })
-                    })
-                }) && authority.verify_physical_root_anchor().is_ok()
-            });
+            || confirm_pinned_paths(
+                generation,
+                authority,
+                paths.iter().map(String::as_str),
+                deadline,
+            );
         project.freshness = Some(AnswerFreshness {
             state: if current {
                 AnswerFreshnessState::Current
@@ -664,6 +668,47 @@ pub(crate) fn execute_op_on_generation_until(
                 notes.push(caveat.to_owned());
             }
         }
+    } else if let SourceReceipt::Project { project } = &mut receipt
+        && is_search_read(op)
+    {
+        let rows = value.as_array().map(Vec::as_slice).unwrap_or_default();
+        let claim = Claim::whole_if(rows.is_empty() || completeness.is_empty());
+        project.freshness = Some(match claim {
+            Claim::Whole => AnswerFreshness {
+                state: AnswerFreshnessState::SnapshotOnly,
+                scope: "query_scope".to_owned(),
+                reason: Some(
+                    if index.is_some_and(|shared| observed_publication(shared).is_none()) {
+                        "working_tree_observations_lost"
+                    } else {
+                        "working_tree_scope_unchecked"
+                    }
+                    .to_owned(),
+                ),
+            },
+            Claim::Rows => {
+                let paths: Option<BTreeSet<&str>> =
+                    rows.iter().map(|row| row.get("path")?.as_str()).collect();
+                let confirmed = paths.is_some_and(|paths| {
+                    confirm_pinned_paths(generation, authority, paths, deadline)
+                });
+                AnswerFreshness {
+                    state: if confirmed {
+                        AnswerFreshnessState::Current
+                    } else {
+                        AnswerFreshnessState::Unconfirmed
+                    },
+                    scope: "result_rows".to_owned(),
+                    reason: (!confirmed).then(|| "result_bytes_unconfirmed".to_owned()),
+                }
+            }
+        });
+    } else if let SourceReceipt::Project { project } = &mut receipt
+        && historical
+        && let Some(freshness) = project.freshness.as_mut()
+    {
+        freshness.scope = "selected_sources".to_owned();
+        freshness.reason = Some("historical_or_mixed_sources".to_owned());
     }
     Ok(CodeReadResult {
         value,
@@ -672,6 +717,17 @@ pub(crate) fn execute_op_on_generation_until(
         notes,
         receipt,
     })
+}
+
+pub(crate) fn is_search_read(op: CodeReadOp) -> bool {
+    matches!(
+        op,
+        CodeReadOp::SearchText
+            | CodeReadOp::SearchSymbols
+            | CodeReadOp::SearchFiles
+            | CodeReadOp::FindReferences
+            | CodeReadOp::FindDependents
+    )
 }
 
 pub(crate) fn is_exact_read(op: CodeReadOp) -> bool {
@@ -683,6 +739,37 @@ pub(crate) fn is_exact_read(op: CodeReadOp) -> bool {
             | CodeReadOp::SymbolContext
             | CodeReadOp::InspectMatch
     )
+}
+
+pub(crate) fn confirm_pinned_paths<'a>(
+    generation: &PublishedGeneration,
+    authority: Option<&ProjectSourceAuthority>,
+    paths: impl IntoIterator<Item = &'a str>,
+    deadline: Option<Instant>,
+) -> bool {
+    use crate::index_lifecycle::guidance::freshen::ANSWER_CHECK_FILE_BOUND;
+    let Some(authority) = authority else {
+        return false;
+    };
+    let mut total_bytes_left = crate::domain::index::HARD_SKIP_BYTES as usize;
+    let mut compared = 0;
+    for path in paths {
+        let Some(file) = generation.live.get_file(path) else {
+            return false;
+        };
+        let len = file.content.len();
+        if compared == ANSWER_CHECK_FILE_BOUND || len > total_bytes_left {
+            return false;
+        }
+        if !observe_exact_bytes(authority, path, len, deadline).is_ok_and(|bytes| {
+            bytes.is_some_and(|bytes| crate::hash::digest_hex(&bytes) == file.content_hash)
+        }) {
+            return false;
+        }
+        total_bytes_left -= len;
+        compared += 1;
+    }
+    compared > 0 && authority.verify_physical_root_anchor().is_ok()
 }
 
 fn observe_exact_bytes(
