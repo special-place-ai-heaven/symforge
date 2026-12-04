@@ -44,7 +44,7 @@ fn current_operator_tools() -> Option<std::collections::BTreeSet<String>> {
         .map(|list| list.allowed.into_iter().map(str::to_owned).collect())
 }
 
-pub(super) fn nested_dispatch_active() -> bool {
+pub(crate) fn nested_dispatch_active() -> bool {
     NESTED_CODE_TOOL_DISPATCH
         .try_with(|active| *active)
         .unwrap_or(false)

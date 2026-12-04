@@ -36,13 +36,14 @@ pub fn plan_edit(
     temporal: &crate::live_index::git_temporal::GitTemporalIndex,
     target: &str,
 ) -> String {
-    render_edit_plan(index, temporal, target).0
+    render_edit_plan(index, temporal, target, false).0
 }
 
 pub(crate) fn render_edit_plan(
     index: &LiveIndex,
     temporal: &crate::live_index::git_temporal::GitTemporalIndex,
     target: &str,
+    code_mode: bool,
 ) -> (String, OutcomeClass) {
     let target = target.trim();
     let qualified_target = split_path_qualified_target(target);
@@ -183,10 +184,12 @@ pub(crate) fn render_edit_plan(
         ));
 
         if ref_count > 10 {
-            lines.push(
-                "⚠ HIGH IMPACT: >10 callers. Use batch_rename(dry_run=true) to preview."
-                    .to_string(),
-            );
+            lines.push(if code_mode {
+                "⚠ HIGH IMPACT: >10 callers. Preview the rename with batch_rename and dry_run=True."
+                    .to_string()
+            } else {
+                "⚠ HIGH IMPACT: >10 callers. Use batch_rename(dry_run=true) to preview.".to_string()
+            });
         }
 
         // Terse co-change line for the primary target file. Reuses
@@ -205,6 +208,18 @@ pub(crate) fn render_edit_plan(
         lines.push("\nSuggested tool sequence:".to_string());
         if symbol_hits.len() == 1 {
             let (path, name, _, _) = &symbol_hits[0];
+            if code_mode {
+                let path = serde_json::json!(path);
+                let name = serde_json::json!(name);
+                lines.push(format!(
+                    "  1. symbol_context(name={name}, path={path}, bundle=True) — understand full context"
+                ));
+                lines.push("  2. Use batch_edit with dry_run=True to preview a small change, replacement or deletion. Use batch_rename with dry_run=True to preview a rename.".to_string());
+                lines.push(format!(
+                    "  3. analyze_file_impact(path={path}) — verify changes"
+                ));
+                return (lines.join("\n"), OutcomeClass::Found);
+            }
             lines.push(format!("  1. get_symbol_context(name=\"{name}\", path=\"{path}\", bundle=true) — understand full context"));
             lines.push("  2. Choose edit approach:".to_string());
             lines.push(format!("     - Small change: edit_within_symbol(path=\"{path}\", name=\"{name}\", old_text=..., new_text=...)"));
@@ -216,6 +231,15 @@ pub(crate) fn render_edit_plan(
             lines.push(format!(
                 "  3. analyze_file_impact(path=\"{path}\") — verify changes"
             ));
+        } else if code_mode {
+            lines.push(
+                "  1. Choose the file and one-based symbol_line from the matches above."
+                    .to_string(),
+            );
+            lines.push("  2. Use symbol_context with name, path, symbol_line and bundle=True on the chosen symbol.".to_string());
+            lines.push(
+                "  3. Use batch_edit with dry_run=True for multi-symbol changes.".to_string(),
+            );
         } else {
             lines.push("  1. Use symbol_line to disambiguate the target".to_string());
             lines.push("  2. get_symbol_context(bundle=true) on the chosen symbol".to_string());
@@ -237,6 +261,18 @@ pub(crate) fn render_edit_plan(
             ));
         }
         lines.push("\nSuggested approach:".to_string());
+        if code_mode {
+            let path = serde_json::json!(path);
+            lines.push(format!(
+                "  1. file_context(path={path}, sections=[\"outline\"]) — understand structure"
+            ));
+            lines.push(format!(
+                "  2. get_symbol(path={path}, name=\"<target>\") — read specific symbols"
+            ));
+            lines.push("  3. Use batch_edit with dry_run=True to preview changes.".to_string());
+            lines.push(format!("  4. analyze_file_impact(path={path}) — verify"));
+            return (lines.join("\n"), OutcomeClass::Found);
+        }
         lines.push(format!(
             "  1. get_file_context(path=\"{path}\", sections=[\"outline\"]) — understand structure"
         ));

@@ -160,7 +160,7 @@ Release status as of 2026-12-04.
 | MCP-5 | Skill names repeat the server name (symforge:symforge-code-mode) | Released in 13.0.0 | release/llm-feedback | `5c75bbf3`, `b5892c26`. The listing uses short skill names and retains legacy URI aliases. |
 | MCP-6 | Unknown skill file returns -32002 to older clients instead of -32602 | Released in 13.0.0 | release/llm-feedback | `b41a57a8`. An unknown skill file returns invalid params on every supported protocol revision. |
 | MCP-9 | A checkpoint in bound `MemoryOnly` placement reports `internal_failure` instead of `applied=false` with a reason | Fixed, 13.0.1 | Next release | Cover bound and absent placements in direct MCP and Code Mode. |
-| MCP-10 | Guidance examples name calls the Code Mode surface cannot run | Open | Next release | Render examples for the active surface and execute a recommended follow-up in a test. |
+| MCP-10 | Guidance examples name calls the Code Mode surface cannot run | Fixed, 13.0.1 | Next release | Render examples for the active surface and execute a recommended follow-up in a test. |
 | MCP-11 | A same-root `index_folder` refresh still trips the routing fence | Open | Next release | Compare project IDs after successful opens and cover both refresh and root-switch behavior. |
 
 ## Operations (OPS)

@@ -3199,18 +3199,16 @@ impl DaemonSessionClient {
                 self.base_url, self.session_id, tool_name
             ))
             .json(&params);
-        // D23: stamp the surface actually served on THIS adapter's connection so
-        // the daemon renders empty-index recovery hints for the AGENT's surface,
-        // not the daemon process's own env. This runs in the adapter process, so
-        // `surface_profile_from_env` here IS the connection surface. Set
-        // unconditionally at the proxy boundary — a stdio client cannot inject
-        // this header onto the adapter→daemon hop, so the adapter value is
-        // authoritative (D22 overwrite discipline; out-of-band header variant).
+        let surface = if matches!(tool_name, "edit_plan" | "investigation_suggest")
+            && crate::protocol::code_mode_tools::nested_dispatch_active()
+        {
+            crate::protocol::surface_probe::SurfaceProfile::Code
+        } else {
+            crate::protocol::surface_probe::surface_profile_from_env()
+        };
         let request = apply_daemon_auth_header(request, self.auth_token.as_deref()).header(
             crate::protocol::surface_probe::CONNECTION_SURFACE_HEADER,
-            crate::protocol::surface_probe::surface_profile_label(
-                crate::protocol::surface_probe::surface_profile_from_env(),
-            ),
+            crate::protocol::surface_probe::surface_profile_label(surface),
         );
         // #874: this adapter's tool allow-list, so a tool that dispatches to
         // other handlers daemon-side (`ask`) honors it. Only same-version

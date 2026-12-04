@@ -8165,10 +8165,14 @@ impl SymForgeServer {
         let guard = Arc::clone(&generation.live);
         loading_guard!(guard);
         let temporal = Arc::clone(&generation.code_signals.temporal);
+        let code_mode = super::code_mode_tools::nested_dispatch_active()
+            || super::surface_probe::connection_surface()
+                == Some(super::surface_probe::SurfaceProfile::Code);
         let (output, outcome) = crate::index_lifecycle::guidance::edit_plan::render_edit_plan(
             &guard,
             &temporal,
             &params.0.target,
+            code_mode,
         );
         record_read_outcome(ReadOutcome::from_class(outcome));
         self.session_context.record_summary_output(
@@ -8203,10 +8207,14 @@ impl SymForgeServer {
         }
         let guard = self.index.data_plane().read();
         loading_guard!(guard);
-        let output = crate::protocol::investigation::suggest_next_steps(
+        let code_mode = super::code_mode_tools::nested_dispatch_active()
+            || super::surface_probe::connection_surface()
+                == Some(super::surface_probe::SurfaceProfile::Code);
+        let output = crate::index_lifecycle::guidance::investigation::render_next_steps(
             &guard,
             &self.session_context,
             params.0.focus.as_deref(),
+            code_mode,
         );
         self.session_context.record_summary_output(
             "investigation_suggest",

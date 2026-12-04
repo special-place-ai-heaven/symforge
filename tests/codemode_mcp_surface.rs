@@ -1010,6 +1010,61 @@ async fn missing_edit_plan_carries_not_found_through_daemon_and_code_mode() {
 }
 
 #[tokio::test]
+async fn code_mode_runs_calls_suggested_by_edit_plan_and_investigation() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let (project, _) = build_server_fixture();
+    let daemon_home = TempDir::new().unwrap();
+    let control = ControlStateDir::new(daemon_home.path().to_path_buf());
+    let loopback = std::net::Ipv4Addr::LOCALHOST.to_string();
+    let daemon = spawn_daemon_at(&loopback, &control).await.unwrap();
+    let session = connect_existing_session_at(
+        project.path(),
+        "fixture",
+        Some(std::process::id()),
+        &control,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut mcp = McpTestClient::connect(SymForgeServer::new_daemon_proxy(session.clone())).await;
+
+    let target = ["add", "pair"].join("_");
+    let listed = mcp.call("search_symbols", json!({"query": target})).await;
+    assert_eq!(listed["isError"], false);
+    let legacy = mcp.call("edit_plan", json!({"target": target})).await;
+    let legacy_text = legacy["content"][0]["text"].as_str().unwrap();
+    assert!(legacy_text.contains("get_symbol_context("));
+
+    let execute_plan = format!(
+        "edit_plan(target={})",
+        serde_json::to_string(&target).unwrap()
+    );
+    let mut followed = Vec::new();
+    for guidance in [execute_plan.as_str(), "investigation_suggest()"] {
+        let guidance = mcp.call("code_execute", json!({"code": guidance})).await;
+        let outcome: Value =
+            serde_json::from_str(guidance["content"][0]["text"].as_str().unwrap()).unwrap();
+        let text = outcome["value"].as_str().unwrap();
+        let Some(call) = text.lines().find(|line| line.contains("symbol_context(")) else {
+            panic!("guidance must suggest loading the symbol context");
+        };
+        let call = call.trim().trim_start_matches("1. ");
+        let call = call.split_once(" — ").map_or(call, |(call, _)| call);
+        let response = mcp.call("code_execute", json!({"code": call})).await;
+        let outcome: Value =
+            serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
+        followed.push(outcome["value"]["name"] == target && call.starts_with("symbol_context("));
+    }
+
+    mcp.close().await;
+    let _ = session.close().await;
+    let _ = daemon.shutdown_tx.send(());
+    assert_eq!(followed, [true; 2]);
+}
+
+#[tokio::test]
 async fn failed_nested_index_folder_keeps_the_current_project_readable() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
