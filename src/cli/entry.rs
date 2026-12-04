@@ -153,23 +153,40 @@ fn startup_plan(
 // snapshots the published index and mutates no repository-source bytes, so it
 // holds no source-observation or publication authority.
 fn spawn_periodic_checkpoint(
-    index: live_index::SharedIndex,
-    root: std::path::PathBuf,
-    state_placement: crate::domain::StatePlacement,
+    server: protocol::SymForgeServer,
     interval: std::time::Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        use crate::domain::{CapabilityStatus, CapabilityUnavailableReason};
+
+        let index = server.index.shared();
         loop {
             tokio::time::sleep(interval).await;
+            let activation = Arc::clone(&server.code_mode_activation_lane)
+                .lock_owned()
+                .await;
+            let (Some(checkpoint_root), Some(checkpoint_placement)) =
+                (server.capture_repo_root(), server.capture_state_placement())
+            else {
+                continue;
+            };
             let checkpoint_index = Arc::clone(&index);
-            let checkpoint_root = root.clone();
-            let checkpoint_placement = state_placement.clone();
+            let persistence_health = Arc::clone(&server.persistence_health);
             match tokio::task::spawn_blocking(move || {
-                persist::checkpoint_shared_index(
+                let _activation = activation;
+                let result = persist::checkpoint_shared_index(
                     &checkpoint_index,
                     &checkpoint_root,
                     &checkpoint_placement,
-                )
+                );
+                *persistence_health.write() = if result.is_ok() {
+                    CapabilityStatus::Available
+                } else {
+                    CapabilityStatus::Unavailable {
+                        reason: CapabilityUnavailableReason::PersistentStateUnavailable,
+                    }
+                };
+                result
             })
             .await
             {
@@ -759,25 +776,6 @@ async fn run_local_mcp_server_async(
         );
     }
 
-    let periodic_checkpoint = watcher_root
-        .as_ref()
-        .zip(state_placement.as_ref())
-        .and_then(|(root, placement)| {
-            persist::checkpoint_interval_from_env().map(|interval| {
-                tracing::info!(
-                    interval_secs = interval.as_secs(),
-                    env = persist::CHECKPOINT_INTERVAL_ENV,
-                    "periodic checkpointing enabled"
-                );
-                spawn_periodic_checkpoint(
-                    Arc::clone(&index),
-                    root.clone(),
-                    placement.clone(),
-                    interval,
-                )
-            })
-        });
-
     // Spawn HTTP sidecar after watcher, before MCP serve.
     // The sidecar shares the same Arc<LiveIndex> so mutations are immediately visible.
     let bind_host =
@@ -808,6 +806,18 @@ async fn run_local_mcp_server_async(
         state_placement.clone(),
         token_stats,
     );
+    let periodic_checkpoint = if watcher_root.is_some() {
+        persist::checkpoint_interval_from_env().map(|interval| {
+            tracing::info!(
+                interval_secs = interval.as_secs(),
+                env = persist::CHECKPOINT_INTERVAL_ENV,
+                "periodic checkpointing enabled"
+            );
+            spawn_periodic_checkpoint(server.clone(), interval)
+        })
+    } else {
+        None
+    };
 
     // Feature 013 US1 (T020): attach the durable STEL economics ledger on the
     // LOCAL stdio path so predicted-vs-actual events accumulate ACROSS restarts
@@ -992,6 +1002,57 @@ mod tests {
         assert_eq!(
             checkpoint_interval_from_value(Some("999999")),
             Some(Duration::from_secs(3600))
+        );
+    }
+
+    #[tokio::test]
+    async fn periodic_checkpoint_refusal_updates_standalone_persistence_health() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let source = format!("pub fn probe_{}() {{}}\n", std::process::id());
+        std::fs::write(root.join("lib.rs"), source).unwrap();
+        let placement = super::persist::project_local_state_placement(&root).unwrap();
+        let index =
+            crate::live_index::LiveIndex::load_for_state_placement(&root, &placement).unwrap();
+        let state = placement.directory().unwrap().as_path().to_path_buf();
+        std::fs::create_dir_all(state.join("index.bin")).unwrap();
+        assert!(!state.join(".gitignore").exists());
+        let server = crate::protocol::SymForgeServer::new_with_state_placement(
+            index,
+            "fixture".to_string(),
+            super::Arc::new(super::Mutex::new(crate::watcher::WatcherInfo::default())),
+            Some(root),
+            Some(placement),
+            None,
+        );
+        assert!(
+            server
+                .health_compact()
+                .await
+                .contains("persistence=healthy")
+        );
+        let task = super::spawn_periodic_checkpoint(server.clone(), Duration::from_millis(20));
+        let observed = tokio::time::timeout(Duration::from_secs(2), async {
+            while *server.persistence_health.read() == crate::domain::CapabilityStatus::Available {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        task.abort();
+        let _ = task.await;
+        assert!(
+            state.join(".gitignore").is_file(),
+            "the timer must attempt a checkpoint"
+        );
+        assert!(
+            observed.is_ok(),
+            "the refusal must update persistence health"
+        );
+        assert!(
+            server
+                .health_compact()
+                .await
+                .contains("persistence=disabled(persistent_state_unavailable)")
         );
     }
 

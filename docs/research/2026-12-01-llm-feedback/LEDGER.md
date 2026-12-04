@@ -144,7 +144,7 @@ Release status as of 2026-12-04.
 | IX-17 | No baseline for tokens per task | Next release | — | Owner approved 2026-12-01: pilot first (12 sessions, at most 36 USD), then the full run. Free scripted run on every pull request and paid three-arm run at each phase end. The runner needs subscription-token support before the pilot. |
 | IX-18 | Checkpoint verification can accept a fallback team artifact after a reset | Open | Next release | This race predates PR #985. Verify the written path and digest under the snapshot lock and test a post-write reset. |
 | IX-19 | An empty `.symforge/.gitignore` makes checkpointing fail instead of using private storage | Open | Next release | Resolve a private state placement and use it for checkpoint, restore, and verification. |
-| IX-20 | Standalone stdio can report healthy persistence after a periodic checkpoint is refused | Open | Next release | Final review of #985. Record the periodic refusal in shared persistence health. |
+| IX-20 | Standalone stdio can report healthy persistence after a periodic checkpoint is refused | Fixed, 13.0.1 | Next release | Final review of #985. Record the periodic refusal in shared persistence health. |
 | IX-21 | Checkpoint visibility checks reload the Git index about six times per checkpoint | Open | Next release | Final review of #985. Share the Git index within each admission phase and retain the final check before rename. |
 
 ## MCP surface (MCP)
