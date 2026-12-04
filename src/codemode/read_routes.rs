@@ -71,6 +71,18 @@ pub(crate) fn classify_read_path(path: &Path) -> Result<bool, CodeBackendError> 
     Ok(absolute)
 }
 
+fn read_ancestors_are_link_free(path: &Path) -> bool {
+    let ancestors: Vec<_> = path.ancestors().collect();
+    for ancestor in ancestors.into_iter().rev() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(metadata) if !crate::paths::metadata_is_symlink_or_reparse(&metadata) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            _ => return false,
+        }
+    }
+    true
+}
+
 pub(crate) fn discover_read_checkout(
     path: &Path,
 ) -> Result<crate::domain::RootBinding, CodeBackendError> {
@@ -90,28 +102,10 @@ pub(crate) fn discover_read_checkout(
     }
 
     let path = dunce::simplified(path);
-    let mut ancestors: Vec<_> = path.ancestors().collect();
-    ancestors.reverse();
-    for ancestor in &ancestors {
-        match std::fs::symlink_metadata(ancestor) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() {
-                    return Err(refused());
-                }
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-                    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                        return Err(refused());
-                    }
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Err(_) => return Err(refused()),
-        }
+    if !read_ancestors_are_link_free(path) {
+        return Err(refused());
     }
-    for ancestor in ancestors.into_iter().rev() {
+    for ancestor in path.ancestors() {
         let marker = match std::fs::symlink_metadata(ancestor.join(".git")) {
             Ok(marker) => marker,
             Err(error)
@@ -145,10 +139,23 @@ pub(crate) fn discover_read_checkout(
 }
 
 pub(crate) fn relative_to_checkout(path: &Path, root: &Path) -> Option<PathBuf> {
-    dunce::simplified(path)
-        .strip_prefix(dunce::simplified(root))
-        .ok()
-        .map(Path::to_path_buf)
+    let path = dunce::simplified(path);
+    let root = dunce::simplified(root);
+    if let Ok(relative) = path.strip_prefix(root) {
+        return Some(relative.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        let depth = path
+            .components()
+            .count()
+            .checked_sub(root.components().count())?;
+        let ancestor = path.ancestors().nth(depth)?;
+        if read_ancestors_are_link_free(ancestor) && dunce::canonicalize(ancestor).ok()? == root {
+            return path.strip_prefix(ancestor).ok().map(Path::to_path_buf);
+        }
+    }
+    None
 }
 
 pub(crate) fn has_absolute_read_path(
@@ -269,4 +276,60 @@ pub(crate) fn route_bound_read_paths(
         }
         Ok(())
     })
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_checkout_root_alias_preserves_the_unresolved_suffix() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("IndexRoot");
+        std::fs::create_dir(&root).unwrap();
+        let alias = parent.path().join("indexroot");
+        if !alias.is_dir() {
+            return;
+        }
+        let canonical = dunce::canonicalize(root).unwrap();
+        assert_eq!(
+            relative_to_checkout(&alias, &canonical),
+            Some(PathBuf::new())
+        );
+        let suffix = Path::new("src/missing.rs");
+        assert_eq!(
+            relative_to_checkout(&alias.join(suffix), &canonical),
+            Some(suffix.to_path_buf())
+        );
+        let other = parent.path().join("OtherRoot");
+        std::fs::create_dir(&other).unwrap();
+        assert_eq!(
+            relative_to_checkout(&alias.join(suffix), &dunce::canonicalize(other).unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn windows_checkout_root_alias_refuses_a_junction_to_the_selected_checkout() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("checkout");
+        std::fs::create_dir(&root).unwrap();
+        let link = parent.path().join("junction");
+        assert!(
+            crate::process_util::hidden_command("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&root)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let canonical = dunce::canonicalize(root).unwrap();
+        assert_eq!(dunce::canonicalize(&link).unwrap(), canonical);
+        assert_eq!(
+            relative_to_checkout(&link.join("src/missing.rs"), &canonical),
+            None
+        );
+    }
 }

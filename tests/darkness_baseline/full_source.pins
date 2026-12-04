@@ -56,7 +56,7 @@ afd6b2491b83645a0efbf5b6df1ce5898b9ec6450cc2bd17aaed56bc251660db  cli/update.rs
 
 a5a37e1d119adccb98ade6a788ea0adb0447c519e4658238956e9d0c956ded17  codemode/mod.rs
 
-d11f883517b8c2d280f02d1dfcae5dafd4dcbae17a2be19c3aae68eed58900d0  codemode/read_routes.rs
+be915d96717b43ec17124cd81be714fd3ddd955ff96ea4be271e0af6cd45321b  codemode/read_routes.rs
 
 52bd9fc1df1cc7cf3247a63dfd72fecc642db71fd0a24163c88aa59cfb4a9a1a  codemode/runner.rs
 
