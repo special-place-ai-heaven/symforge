@@ -3052,6 +3052,104 @@ mod tests {
         release_first: Arc<tokio::sync::Notify>,
     }
 
+    #[tokio::test]
+    async fn code_mode_fences_local_fallback_reads_after_a_daemon_open() {
+        use serde_json::json;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let symbol = format!("probe_{}", std::process::id());
+        std::fs::write(root.join("lib.rs"), format!("pub fn {symbol}() {{}}\n")).unwrap();
+        let local = crate::live_index::LiveIndex::load(&root).unwrap();
+        let (base_url, stop, calls, daemon) =
+            spawn_fake_tool_server("Indexed 1 files, 1 symbols.").await;
+        let control = tempfile::tempdir().unwrap();
+        let client = crate::daemon::DaemonSessionClient::new_for_test_at(
+            base_url,
+            crate::daemon::project_key(&root),
+            "fixture".to_owned(),
+            "fixture".to_owned(),
+            crate::domain::ControlStateDir::new(control.path().to_path_buf()),
+        );
+        let mut server = SymForgeServer::new(
+            local,
+            "fixture".to_owned(),
+            Arc::new(Mutex::new(WatcherInfo::default())),
+            Some(root.clone()),
+            None,
+        );
+        server.daemon_client = Some(Arc::new(tokio::sync::RwLock::new(client)));
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (reader, mut writer) = tokio::io::split(client_io);
+        let mut lines = BufReader::new(reader).lines();
+        let initialize = async {
+            let request = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "fixture", "version": "0.1.0"}
+                }
+            });
+            writer
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            let _ = lines.next_line().await.unwrap().unwrap();
+            writer
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+                .await
+                .unwrap();
+        };
+        let (service, ()) = tokio::join!(rmcp::serve_server(server, server_io), initialize);
+        let service = service.unwrap();
+        let context = rmcp::service::RequestContext::new(
+            rmcp::model::RequestId::Number(2),
+            service.peer().clone(),
+        );
+        let query = serde_json::to_string(&symbol).unwrap();
+        let folder = serde_json::to_string(&root).unwrap();
+        let code = format!(
+            "before = len(search_symbols(query={query}))\n\
+             opened = index_folder(path={folder})\n\
+             after = len(search_symbols(query={query}))\n\
+             {{\"before\": before, \"after\": after, \"opened\": opened.startswith(\"Indexed \")}}"
+        );
+        let result = surface_probe::with_connection_tools(
+            Some(surface_probe::ToolAllowList::parse(
+                "code_execute,index_folder,search_symbols",
+            )),
+            code_mode_tools::with_request_context(
+                context,
+                service.service().code_execute_tool(Parameters(
+                    code_mode_tools::CodeExecuteInput {
+                        code,
+                        project: None,
+                        timeout_ms: None,
+                    },
+                )),
+            ),
+        )
+        .await
+        .unwrap();
+        writer.shutdown().await.unwrap();
+        service.waiting().await.unwrap();
+        let _ = stop.send(());
+        daemon.await.unwrap();
+
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(result.is_error, Some(false));
+        let meta = result.meta.unwrap().0;
+        let code_meta = &meta[code_mode_tools::CODE_EXECUTE_META_KEY];
+        assert_eq!(code_meta["calls"], 3);
+        assert!(
+            code_meta["notes"]
+                .to_string()
+                .contains("fresh_run_required")
+        );
+    }
+
     async fn blocking_index_folder_handler(
         State(state): State<BlockingIndexFolderState>,
         Json(args): Json<serde_json::Value>,

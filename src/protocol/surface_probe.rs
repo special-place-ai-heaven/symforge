@@ -246,9 +246,11 @@ tokio::task_local! {
 /// the adapter's surface, not the daemon process's env (a compact adapter proxied
 /// through a full-env daemon must not be told to call the gated `index_folder`).
 pub fn connection_surface_or_env() -> SurfaceProfile {
-    CONNECTION_SURFACE
-        .try_with(|profile| *profile)
-        .unwrap_or_else(|_| surface_profile_from_env())
+    connection_surface().unwrap_or_else(surface_profile_from_env)
+}
+
+pub(crate) fn connection_surface() -> Option<SurfaceProfile> {
+    CONNECTION_SURFACE.try_with(|profile| *profile).ok()
 }
 
 /// Run `future` with the connection surface bound for a daemon-side proxied tool

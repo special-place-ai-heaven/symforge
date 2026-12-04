@@ -13,6 +13,15 @@ pub fn suggest_next_steps(
     session: &SessionContext,
     focus: Option<&str>,
 ) -> String {
+    render_next_steps(index, session, focus, false)
+}
+
+pub(crate) fn render_next_steps(
+    index: &LiveIndex,
+    session: &SessionContext,
+    focus: Option<&str>,
+    code_mode: bool,
+) -> String {
     let snap = session.snapshot();
     let mut lines = vec!["── Investigation Suggestions ──".to_string()];
     let fetched_symbols: Vec<_> = snap
@@ -31,7 +40,14 @@ pub fn suggest_next_steps(
 
     if !has_any_data {
         lines.push("No symbols or files fetched yet. Start with:".to_string());
-        lines.push("  - get_repo_map(detail=\"compact\") for project overview".to_string());
+        let repo_map = if code_mode {
+            "repo_map"
+        } else {
+            "get_repo_map"
+        };
+        lines.push(format!(
+            "  - {repo_map}(detail=\"compact\") for project overview"
+        ));
         lines.push("  - explore(query=\"<topic>\") for concept discovery".to_string());
         lines.push("  - search_symbols(query=\"<name>\") to find specific symbols".to_string());
         return lines.join("\n");
@@ -130,9 +146,7 @@ pub fn suggest_next_steps(
         lines.push(String::new());
         lines.push("To investigate, call:".to_string());
         if let Some((path, name, _)) = suggested_symbols.first() {
-            lines.push(format!(
-                "  get_symbol_context(name=\"{name}\", path=\"{path}\", verbosity=\"compact\")"
-            ));
+            lines.push(context_call(name, path, code_mode));
         }
     } else if !snap.listed_symbols.is_empty() {
         // Symbols appeared in search results but bodies weren't loaded yet.
@@ -151,25 +165,36 @@ pub fn suggest_next_steps(
         lines.push(String::new());
         lines.push("To load a symbol's full context, call:".to_string());
         if let Some((path, name, _)) = snap.listed_symbols.first() {
-            if path.is_empty() {
-                lines.push(format!(
-                    "  get_symbol_context(name=\"{name}\", verbosity=\"compact\")"
-                ));
-            } else {
-                lines.push(format!(
-                    "  get_symbol_context(name=\"{name}\", path=\"{path}\", verbosity=\"compact\")"
-                ));
-            }
+            lines.push(context_call(name, path, code_mode));
         }
     } else {
         lines.push(String::new());
         lines.push("No obvious gaps in loaded context. You may want to:".to_string());
         lines.push("  - search_text(query=\"TODO\") for outstanding work".to_string());
-        lines.push("  - what_changed(uncommitted=true) for recent modifications".to_string());
+        let enabled = if code_mode { "True" } else { "true" };
+        lines.push(format!(
+            "  - what_changed(uncommitted={enabled}) for recent modifications"
+        ));
         lines.push("  - find_dependents on a key file to check impact radius".to_string());
     }
 
     lines.join("\n")
+}
+
+fn context_call(name: &str, path: &str, code_mode: bool) -> String {
+    if code_mode {
+        let name = serde_json::json!(name);
+        if path.is_empty() {
+            format!("  symbol_context(name={name})")
+        } else {
+            let path = serde_json::json!(path);
+            format!("  symbol_context(name={name}, path={path})")
+        }
+    } else if path.is_empty() {
+        format!("  get_symbol_context(name=\"{name}\", verbosity=\"compact\")")
+    } else {
+        format!("  get_symbol_context(name=\"{name}\", path=\"{path}\", verbosity=\"compact\")")
+    }
 }
 
 fn project_defined_symbols(index: &LiveIndex) -> BTreeMap<String, Vec<String>> {

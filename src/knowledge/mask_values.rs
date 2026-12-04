@@ -53,7 +53,7 @@ impl KnownValues {
         if !may_contain_escaped_json(path, bytes) {
             return false;
         }
-        for_each_escaped_json_string(bytes, |_, _, decoded| {
+        for_each_escaped_json_string(path, bytes, |_, _, decoded, _| {
             self.raw.matcher.is_match(decoded.as_bytes())
                 || self
                     .decoded
@@ -78,15 +78,28 @@ pub(crate) fn may_contain_escaped_json(path: &str, bytes: &[u8]) -> bool {
     is_json_path(path) && bytes.contains(&b'\\')
 }
 
+fn is_json5_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("json5"))
+}
+
 fn for_each_escaped_json_string(
+    path: &str,
     bytes: &[u8],
-    mut visit: impl FnMut(Range<usize>, &[u8], &str) -> bool,
+    mut visit: impl FnMut(Range<usize>, &[u8], &str, Option<&[JsonEscape]>) -> bool,
 ) -> bool {
+    let json5 = is_json5_path(path);
     let mut cursor = 0;
     while cursor < bytes.len() {
         if bytes[cursor..].starts_with(b"//") {
             cursor += 2;
-            while cursor < bytes.len() && !matches!(bytes[cursor], b'\r' | b'\n') {
+            while cursor < bytes.len() {
+                let newline = matches!(bytes[cursor], b'\r' | b'\n');
+                let separator = json5 && matches!(&bytes[cursor..], [0xe2, 0x80, 0xa8 | 0xa9, ..]);
+                if newline || separator {
+                    break;
+                }
                 cursor += 1;
             }
             continue;
@@ -99,7 +112,8 @@ fn for_each_escaped_json_string(
             cursor = (cursor + 2).min(bytes.len());
             continue;
         }
-        if bytes[cursor] != b'"' {
+        let quote = bytes[cursor];
+        if quote != b'"' && !(json5 && quote == b'\'') {
             cursor += 1;
             continue;
         }
@@ -110,10 +124,15 @@ fn for_each_escaped_json_string(
         let mut line_end = None;
         while let Some(&byte) = bytes.get(index) {
             if matches!(byte, b'\r' | b'\n') {
-                line_end = Some(index + 1);
-                break;
+                if !json5 || !escaped {
+                    line_end = Some(index + 1);
+                    break;
+                }
+                if byte == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
+                    index += 1;
+                }
             }
-            if byte == b'"' && !escaped {
+            if byte == quote && !escaped {
                 close = Some(index);
                 break;
             }
@@ -133,11 +152,19 @@ fn for_each_escaped_json_string(
             continue;
         };
         let quoted = &bytes[start..=end];
-        if quoted[1..quoted.len() - 1].contains(&b'\\')
-            && let Ok(decoded) = serde_json::from_slice::<String>(quoted)
-            && visit(start..end + 1, quoted, &decoded)
-        {
-            return true;
+        let body = &quoted[1..quoted.len() - 1];
+        if body.contains(&b'\\') {
+            let matched = if json5 {
+                decode_json5_body(body).is_some_and(|(decoded, escapes)| {
+                    visit(start..end + 1, quoted, &decoded, Some(&escapes))
+                })
+            } else {
+                serde_json::from_slice::<String>(quoted)
+                    .is_ok_and(|decoded| visit(start..end + 1, quoted, &decoded, None))
+            };
+            if matched {
+                return true;
+            }
         }
         cursor = end + 1;
     }
@@ -148,6 +175,92 @@ struct JsonEscape {
     decoded: Range<usize>,
     encoded: Range<usize>,
     extra_after: usize,
+}
+
+fn decode_json5_body(body: &[u8]) -> Option<(String, Vec<JsonEscape>)> {
+    let mut remaining = std::str::from_utf8(body).ok()?;
+    let mut decoded = String::with_capacity(body.len());
+    let mut escapes = Vec::new();
+    while let Some((before, after)) = remaining.split_once('\\') {
+        decoded.push_str(before);
+        let decoded_start = decoded.len();
+        let encoded_start = body.len() - after.len();
+        let (value, width) = decode_json5_escape(after)?;
+        if let Some(value) = value {
+            decoded.push(value);
+        }
+        let encoded_end = encoded_start + 1 + width;
+        escapes.push(JsonEscape {
+            decoded: decoded_start..decoded.len(),
+            encoded: encoded_start..encoded_end,
+            extra_after: encoded_end - 1 - decoded.len(),
+        });
+        remaining = after.get(width..)?;
+    }
+    decoded.push_str(remaining);
+    Some((decoded, escapes))
+}
+
+fn decode_json5_escape(text: &str) -> Option<(Option<char>, usize)> {
+    let marker = text.chars().next()?;
+    let width = marker.len_utf8();
+    let rest = &text[width..];
+    let value = match marker {
+        '\r' | '\n' | '\u{2028}' | '\u{2029}' => {
+            return Some((None, json5_continuation_width(text)?));
+        }
+        'b' => '\x08',
+        'f' => '\x0c',
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'v' => '\x0b',
+        '0' if !rest.as_bytes().first().is_some_and(u8::is_ascii_digit) => '\0',
+        '0'..='9' => return None,
+        'x' => return Some((char::from_u32(u32::from(hex_digits(rest, 2)?)), 3)),
+        'u' => {
+            let first = hex_digits(rest, 4)?;
+            if (0xd800..=0xdbff).contains(&first) {
+                let mut tail = &rest[4..];
+                while let Some(continuation) = tail.strip_prefix('\\')
+                    && let Some(width) = json5_continuation_width(continuation)
+                {
+                    tail = &continuation[width..];
+                }
+                if let Some(low) = tail.strip_prefix("\\u")
+                    && let Some(second) = hex_digits(low, 4)
+                    && (0xdc00..=0xdfff).contains(&second)
+                {
+                    let value = char::decode_utf16([first, second]).next()?.ok()?;
+                    return Some((Some(value), text.len() - tail.len() + 6));
+                }
+            }
+            return Some((
+                Some(char::from_u32(u32::from(first)).unwrap_or(char::REPLACEMENT_CHARACTER)),
+                5,
+            ));
+        }
+        value => value,
+    };
+    Some((Some(value), width))
+}
+
+fn json5_continuation_width(text: &str) -> Option<usize> {
+    let marker = text.chars().next()?;
+    match marker {
+        '\r' => Some(1 + usize::from(text.starts_with("\r\n"))),
+        '\n' | '\u{2028}' | '\u{2029}' => Some(marker.len_utf8()),
+        _ => None,
+    }
+}
+
+fn hex_digits(text: &str, width: usize) -> Option<u16> {
+    let digits = text.get(..width)?;
+    if digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        u16::from_str_radix(digits, 16).ok()
+    } else {
+        None
+    }
 }
 
 fn json_escape_map(raw: &[u8], decoded: &str) -> Option<Vec<JsonEscape>> {
@@ -177,8 +290,14 @@ fn json_escape_map(raw: &[u8], decoded: &str) -> Option<Vec<JsonEscape>> {
     (raw_at == raw.len().checked_sub(1)?).then_some(escapes)
 }
 
-fn json_encoded_offset(escapes: &[JsonEscape], decoded_offset: usize) -> Option<usize> {
-    let index = escapes.partition_point(|escape| escape.decoded.end < decoded_offset);
+fn json_encoded_offset(
+    escapes: &[JsonEscape],
+    decoded_offset: usize,
+    is_start: bool,
+) -> Option<usize> {
+    let index = escapes.partition_point(|escape| {
+        escape.decoded.end < decoded_offset || (is_start && escape.decoded.end == decoded_offset)
+    });
     if let Some(escape) = escapes.get(index) {
         if decoded_offset == escape.decoded.start {
             return Some(escape.encoded.start);
@@ -198,7 +317,10 @@ fn json_encoded_offset(escapes: &[JsonEscape], decoded_offset: usize) -> Option<
 }
 
 fn json_encoded_range(escapes: &[JsonEscape], range: Range<usize>) -> Option<Range<usize>> {
-    Some(json_encoded_offset(escapes, range.start)?..json_encoded_offset(escapes, range.end)?)
+    Some(
+        json_encoded_offset(escapes, range.start, true)?
+            ..json_encoded_offset(escapes, range.end, false)?,
+    )
 }
 
 fn shareable(bytes: &[u8], mask: &MaskSpan) -> Option<(Range<usize>, bool)> {
@@ -238,6 +360,14 @@ fn decoded_json_value(path: &str, bytes: &[u8], mask: &MaskSpan) -> Option<Strin
     }
     if !is_json_path(path) {
         return None;
+    }
+
+    if is_json5_path(path) {
+        let body = match encoded {
+            [quote @ (b'\'' | b'"'), body @ .., close] if quote == close => body,
+            _ => encoded,
+        };
+        return decode_json5_body(body).map(|(decoded, _)| decoded);
     }
 
     if let Ok(decoded) = serde_json::from_slice::<String>(encoded) {
@@ -300,9 +430,56 @@ impl KnownMatcher {
     }
 }
 
-fn line_of(bytes: &[u8], at: usize) -> u32 {
-    let breaks = bytes[..at].iter().filter(|byte| **byte == b'\n').count();
-    u32::try_from(breaks).unwrap_or(u32::MAX).saturating_add(1)
+#[cfg(test)]
+thread_local! {
+    static LINE_LOOKUP_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+fn add_line_lookup_work(bytes: usize, hashes: usize) {
+    LINE_LOOKUP_WORK.with(|work| {
+        let (old_bytes, old_hashes) = work.get();
+        work.set((old_bytes + bytes, old_hashes + hashes));
+    });
+}
+
+struct SharedValueLines<'a> {
+    bytes: &'a [u8],
+    newline_offsets: Option<Vec<usize>>,
+    digests: HashMap<usize, String>,
+}
+
+impl SharedValueLines<'_> {
+    fn locate(&mut self, offset: usize, needs_digest: bool) -> (u32, Option<&str>) {
+        let bytes = self.bytes;
+        let ends = self.newline_offsets.get_or_insert_with(|| {
+            #[cfg(test)]
+            add_line_lookup_work(bytes.len(), 0);
+            bytes
+                .iter()
+                .enumerate()
+                .filter_map(|(offset, byte)| (*byte == b'\n').then_some(offset))
+                .collect()
+        });
+        let index = ends.partition_point(|end| *end < offset);
+        let line = u32::try_from(index).unwrap_or(u32::MAX).saturating_add(1);
+        let digest = if needs_digest {
+            let digest = self.digests.entry(index).or_insert_with(|| {
+                #[cfg(test)]
+                add_line_lookup_work(0, 1);
+                let start = index
+                    .checked_sub(1)
+                    .map_or(0, |previous| ends[previous] + 1);
+                let end = ends.get(index).copied().unwrap_or(bytes.len());
+                let line = &bytes[start..end];
+                secret_dismissals::line_content_digest(line.strip_suffix(b"\r").unwrap_or(line))
+            });
+            Some(digest.as_str())
+        } else {
+            None
+        };
+        (line, digest)
+    }
 }
 
 fn inside_word(bytes: &[u8], range: &Range<usize>) -> bool {
@@ -315,28 +492,9 @@ fn inside_word(bytes: &[u8], range: &Range<usize>) -> bool {
         || bytes.get(range.end).is_some_and(word)
 }
 
-fn occurrences(
-    relative_path: &str,
-    bytes: &[u8],
-    masks: &[MaskSpan],
-    group: &KnownMatcher,
-    records: &[DismissalRecord],
-    out: &mut Vec<MaskSpan>,
-) {
-    occurrences_mapped(
-        relative_path,
-        (bytes, bytes),
-        (masks, &[]),
-        group,
-        records,
-        out,
-        Some,
-    );
-}
-
 fn occurrences_mapped(
     relative_path: &str,
-    (source_bytes, match_bytes): (&[u8], &[u8]),
+    (lines, match_bytes): (&mut SharedValueLines<'_>, &[u8]),
     masks: (&[MaskSpan], &[MaskSpan]),
     group: &KnownMatcher,
     records: &[DismissalRecord],
@@ -363,17 +521,13 @@ fn occurrences_mapped(
         {
             continue;
         }
-        let line = line_of(source_bytes, source_range.start);
-        let dismissed = secret_dismissals::rule_is_dismissable(&known.rule_id)
-            && secret_dismissals::line_bytes_at(source_bytes, line).is_some_and(|text| {
-                secret_dismissals::is_dismissed(
-                    records,
-                    relative_path,
-                    &known.rule_id,
-                    &secret_dismissals::line_content_digest(text),
-                )
-            });
-        if dismissed {
+        let (line, digest) = lines.locate(
+            source_range.start,
+            !records.is_empty() && secret_dismissals::rule_is_dismissable(&known.rule_id),
+        );
+        if digest.is_some_and(|digest| {
+            secret_dismissals::is_dismissed(records, relative_path, &known.rule_id, digest)
+        }) {
             continue;
         }
         if accepted
@@ -425,12 +579,25 @@ pub(crate) fn shared_value_masks(
         .flatten()
         .filter_map(|group| group.decoded.as_ref());
     let matchers: Vec<&KnownMatcher> = raw.chain(decoded).collect();
+    let mut lines = SharedValueLines {
+        bytes,
+        newline_offsets: None,
+        digests: HashMap::new(),
+    };
     for group in &matchers {
-        occurrences(relative_path, bytes, masks, group, records, &mut out);
+        occurrences_mapped(
+            relative_path,
+            (&mut lines, bytes),
+            (masks, &[]),
+            group,
+            records,
+            &mut out,
+            Some,
+        );
     }
     if !matchers.is_empty() && may_contain_escaped_json(relative_path, bytes) {
         let mut decoded_out = Vec::new();
-        for_each_escaped_json_string(bytes, |literal, quoted, decoded| {
+        for_each_escaped_json_string(relative_path, bytes, |literal, quoted, decoded, mapped| {
             let decoded_bytes = decoded.as_bytes();
             if !matchers
                 .iter()
@@ -438,21 +605,28 @@ pub(crate) fn shared_value_masks(
             {
                 return false;
             }
-            let Some(escapes) = json_escape_map(quoted, decoded) else {
-                return false;
+            let strict_escapes;
+            let escapes = if let Some(mapped) = mapped {
+                mapped
+            } else {
+                let Some(escapes) = json_escape_map(quoted, decoded) else {
+                    return false;
+                };
+                strict_escapes = escapes;
+                &strict_escapes
             };
             let mut literal_out = Vec::new();
             for group in &matchers {
                 if group.matcher.is_match(decoded_bytes) {
                     occurrences_mapped(
                         relative_path,
-                        (bytes, decoded_bytes),
+                        (&mut lines, decoded_bytes),
                         (masks, &out),
                         group,
                         records,
                         &mut literal_out,
                         |range| {
-                            json_encoded_range(&escapes, range).map(|mapped| {
+                            json_encoded_range(escapes, range).map(|mapped| {
                                 (literal.start + mapped.start)..(literal.start + mapped.end)
                             })
                         },
@@ -766,6 +940,90 @@ mod tests {
         assert_eq!(result.len(), 2, "distinct-start spans should remain");
         assert_eq!(result[0].start..result[0].end, 0..11);
         assert_eq!(result[1].start..result[1].end, 7..17);
+    }
+
+    #[test]
+    fn escaped_json5_repeats_keep_exact_source_bytes() {
+        let label = format!("sample_{:x}", std::process::id());
+        let encoded = format!("{label}\\'\\x2f\\\r\n\\u0061\\uD83D\\\r\n\\\u{2028}\\uDE00");
+        let value = format!("{label}'/a\u{1f600}");
+        let origin = format!("'{encoded}'");
+        let origin_mask = [synthetic_assignment(origin.len())];
+        let known = collect_known_values(
+            None,
+            [("origin.json5", origin.as_bytes(), origin_mask.as_slice())],
+        )
+        .unwrap();
+        let known_raw = KnownValues::build([
+            vec![KnownValue {
+                value: value.as_bytes().into(),
+                rule_id: "secret.context-assignment".to_owned(),
+                key_name: None,
+                shape: "synthetic value".to_owned(),
+                whole_word: false,
+            }],
+            Vec::new(),
+        ])
+        .unwrap();
+
+        assert!(known.is_match("target.txt", value.as_bytes()));
+        for separator in ['\u{2028}', '\u{2029}'] {
+            let document =
+                format!("{{\r\n // fixture{separator} note: 'before:{encoded}:after',\r\n}}");
+            let start = document.find(&encoded).unwrap();
+            let bytes = document.as_bytes();
+            let masks = shared_value_masks("target.json5", bytes, &[], Some(&known_raw), &[]);
+            assert!(known_raw.is_match("target.json5", bytes));
+            assert!(!known_raw.is_match("target.jsonc", bytes));
+            assert_eq!(masks.len(), 1);
+            assert_eq!(masks[0].start..masks[0].end, start..start + encoded.len());
+            assert_eq!(masks[0].line, 2);
+        }
+    }
+
+    #[test]
+    fn shared_value_array_masks_use_one_line_scan_and_hash_once_per_line() {
+        let value = format!("sample_{:x}", std::process::id());
+        let rule_id = "secret.context-assignment";
+        let known = KnownValues::build([
+            vec![KnownValue {
+                value: value.as_bytes().into(),
+                rule_id: rule_id.to_owned(),
+                key_name: None,
+                shape: "synthetic value".to_owned(),
+                whole_word: false,
+            }],
+            Vec::new(),
+        ])
+        .unwrap();
+        let row = format!("  [{value:?}, {value:?}],\r\n");
+        let dismissed_row = format!(" {row}");
+        let rows = 512;
+        let input = format!("[\r\n{}{dismissed_row}]\r\n", row.repeat(rows));
+        let path = "target.json";
+        let records = [DismissalRecord {
+            path: path.to_owned(),
+            line_digest: secret_dismissals::line_content_digest(
+                dismissed_row.trim_end_matches(['\r', '\n']).as_bytes(),
+            ),
+            rule_id: rule_id.to_owned(),
+            created_at: None,
+            note: None,
+        }];
+
+        LINE_LOOKUP_WORK.with(|work| work.set((0, 0)));
+        assert!(shared_value_masks(path, b"[]", &[], Some(&known), &records).is_empty());
+        assert_eq!(LINE_LOOKUP_WORK.with(std::cell::Cell::get), (0, 0));
+        let masks = shared_value_masks(path, input.as_bytes(), &[], Some(&known), &records);
+        assert_eq!(masks.len(), 2 * rows);
+        let (pairs, _) = masks.as_chunks::<2>();
+        for (index, pair) in pairs.iter().enumerate() {
+            let line = u32::try_from(index + 2).unwrap();
+            assert_eq!([pair[0].line, pair[1].line], [line, line]);
+        }
+        let (bytes, hashes) = LINE_LOOKUP_WORK.with(std::cell::Cell::get);
+        assert!(bytes <= input.len(), "line lookup scanned {bytes} bytes");
+        assert!(hashes <= rows + 1, "computed {hashes} line digests");
     }
 
     #[test]

@@ -401,7 +401,9 @@ pub(crate) fn resolve_index_folder_binding(
 /// Input for `checkpoint_now`.
 #[derive(Default, Deserialize, Serialize, JsonSchema)]
 pub struct CheckpointNowInput {
-    /// When true, deserialize the snapshot after writing and fail the command if it cannot be read back.
+    #[schemars(
+        description = "When true, verify the exact bytes written at the snapshot path and apply the same compatibility checks used by snapshot restore."
+    )]
     #[serde(default, deserialize_with = "lenient_bool")]
     pub verify_after_write: Option<bool>,
     /// When true, additionally export the Best-tier team artifact
@@ -5450,16 +5452,16 @@ impl SymForgeServer {
                 return "Checkpoint failed: no repository root configured.".to_string();
             }
         };
-        let state_placement = match self.capture_state_placement() {
-            Some(placement) => placement,
-            None => {
-                *self.persistence_health.write() = crate::domain::CapabilityStatus::Unavailable {
-                    reason: crate::domain::CapabilityUnavailableReason::PersistentStateUnavailable,
-                };
-                record_read_outcome(ReadOutcome::Found);
-                return "Checkpoint unavailable: persistence_unavailable; applied=false; no resolved project state placement."
-                    .to_string();
-            }
+        let Some(state_placement) = self
+            .capture_state_placement()
+            .filter(|placement| placement.directory().is_some())
+        else {
+            *self.persistence_health.write() = crate::domain::CapabilityStatus::Unavailable {
+                reason: crate::domain::CapabilityUnavailableReason::PersistentStateUnavailable,
+            };
+            record_read_outcome(ReadOutcome::Found);
+            return "Checkpoint unavailable: persistence_unavailable; applied=false; no durable project state placement."
+                .to_string();
         };
         let index = self.index.shared();
         let checkpoint_root = repo_root.clone();
@@ -5489,20 +5491,16 @@ impl SymForgeServer {
                 }
             };
         match tokio::task::spawn_blocking(move || {
-            let report = crate::live_index::persist::checkpoint_shared_index(
-                &index,
-                &checkpoint_root,
-                &checkpoint_state_placement,
-            )?;
-            if verify_after_write
-                && crate::live_index::persist::load_snapshot(
+            let (report, verified_identity) =
+                crate::live_index::persist::checkpoint_shared_index_with_verification(
+                    &index,
                     &checkpoint_root,
                     &checkpoint_state_placement,
-                )
-                .is_none()
-            {
+                    verify_after_write,
+                )?;
+            if verify_after_write && verified_identity.is_none() {
                 anyhow::bail!(
-                    "checkpoint verification failed: snapshot did not deserialize after write"
+                    "checkpoint verification failed: exact written bytes failed path or restore-compatibility checks"
                 );
             }
             let artifact_report = if export_artifact {
@@ -8169,7 +8167,16 @@ impl SymForgeServer {
         let guard = Arc::clone(&generation.live);
         loading_guard!(guard);
         let temporal = Arc::clone(&generation.code_signals.temporal);
-        let output = crate::protocol::edit_plan::plan_edit(&guard, &temporal, &params.0.target);
+        let code_mode = super::code_mode_tools::nested_dispatch_active()
+            || super::surface_probe::connection_surface()
+                == Some(super::surface_probe::SurfaceProfile::Code);
+        let (output, outcome) = crate::index_lifecycle::guidance::edit_plan::render_edit_plan(
+            &guard,
+            &temporal,
+            &params.0.target,
+            code_mode,
+        );
+        record_read_outcome(ReadOutcome::from_class(outcome));
         self.session_context.record_summary_output(
             "edit_plan",
             u32::try_from(crate::stel::handler::estimate_tokens_from_bytes(
@@ -8202,10 +8209,14 @@ impl SymForgeServer {
         }
         let guard = self.index.data_plane().read();
         loading_guard!(guard);
-        let output = crate::protocol::investigation::suggest_next_steps(
+        let code_mode = super::code_mode_tools::nested_dispatch_active()
+            || super::surface_probe::connection_surface()
+                == Some(super::surface_probe::SurfaceProfile::Code);
+        let output = crate::index_lifecycle::guidance::investigation::render_next_steps(
             &guard,
             &self.session_context,
             params.0.focus.as_deref(),
+            code_mode,
         );
         self.session_context.record_summary_output(
             "investigation_suggest",

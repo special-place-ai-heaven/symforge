@@ -205,8 +205,13 @@ pub struct LocalCodeBackend {
     repo_root: Option<PathBuf>,
     project_name: String,
     project_state_dir: Option<crate::domain::ProjectStateDir>,
-    expected_project_generation: Option<u64>,
+    project_binding: Option<Arc<Mutex<LocalCodeBinding>>>,
     pinned_snapshot: Mutex<Option<(Arc<PublishedGeneration>, Arc<PublishedSourceSet>)>>,
+}
+
+pub(crate) struct LocalCodeBinding {
+    pub generation: u64,
+    pub state_dir: Option<crate::domain::ProjectStateDir>,
 }
 
 impl LocalCodeBackend {
@@ -222,13 +227,13 @@ impl LocalCodeBackend {
             repo_root,
             project_name: project_name.into(),
             project_state_dir,
-            expected_project_generation: None,
+            project_binding: None,
             pinned_snapshot: Mutex::new(None),
         }
     }
 
-    pub(crate) fn for_project_generation(mut self, generation: u64) -> Self {
-        self.expected_project_generation = Some(generation);
+    pub(crate) fn for_project_binding(mut self, binding: Arc<Mutex<LocalCodeBinding>>) -> Self {
+        self.project_binding = Some(binding);
         self
     }
 
@@ -242,8 +247,9 @@ impl LocalCodeBackend {
         let source_set = self.index.published_source_set();
         let generation = source_set.current_generation();
         if self
-            .expected_project_generation
-            .is_some_and(|expected| expected != generation.project_generation)
+            .project_binding
+            .as_ref()
+            .is_some_and(|binding| binding.lock().generation != generation.project_generation)
         {
             return Err(CodeBackendError::refusal(
                 "project_routing",
@@ -356,11 +362,12 @@ impl LocalCodeBackend {
 
     fn bump_commitment_frecency(&self, path: &str) {
         if let Some(root) = &self.repo_root {
-            crate::live_index::frecency::bump(
-                root,
-                self.project_state_dir.as_ref(),
-                &[PathBuf::from(path)],
-            );
+            let scoped_state_dir = self
+                .project_binding
+                .as_ref()
+                .map(|binding| binding.lock().state_dir.clone());
+            let state_dir = scoped_state_dir.as_ref().unwrap_or(&self.project_state_dir);
+            crate::live_index::frecency::bump(root, state_dir.as_ref(), &[PathBuf::from(path)]);
         }
     }
 }
@@ -4144,7 +4151,10 @@ mod refusal_predicate_tests {
             "repo",
             None,
         )
-        .for_project_generation(initial_generation);
+        .for_project_binding(Arc::new(Mutex::new(LocalCodeBinding {
+            generation: initial_generation,
+            state_dir: None,
+        })));
         let (pinned, _) = backend.snapshot_pair().unwrap();
         shared.reload(other.path()).unwrap();
         assert!(Arc::ptr_eq(&backend.snapshot_pair().unwrap().0, &pinned));

@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use std::time::Instant;
 
+use parking_lot::Mutex;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{tool, tool_router};
@@ -14,6 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::SymForgeServer;
 use super::result_status::{OutcomeClass, ResultStatus};
+use crate::codemode::backend::LocalCodeBinding;
 use crate::codemode::runner::{CodeToolBackend, CodeToolResult, execute_script_with_tools};
 use crate::codemode::{
     CodeBackendError, CodeModeLimits, CodeToolOp, DaemonCodeBackend, ExecuteRequest, ExecuteStatus,
@@ -44,7 +46,7 @@ fn current_operator_tools() -> Option<std::collections::BTreeSet<String>> {
         .map(|list| list.allowed.into_iter().map(str::to_owned).collect())
 }
 
-pub(super) fn nested_dispatch_active() -> bool {
+pub(crate) fn nested_dispatch_active() -> bool {
     NESTED_CODE_TOOL_DISPATCH
         .try_with(|active| *active)
         .unwrap_or(false)
@@ -62,7 +64,7 @@ struct NestedCodeToolCall {
     pinned_project_id: Option<String>,
     explicit_project: bool,
     deadline: Instant,
-    local_project_generation: Option<u64>,
+    local_project_binding: Option<Arc<Mutex<LocalCodeBinding>>>,
     response: oneshot::Sender<Result<CodeToolResult, CodeBackendError>>,
 }
 
@@ -73,7 +75,7 @@ struct McpCodeToolBackend {
     pinned_project_id: Option<String>,
     allow_index_folder: bool,
     fixed_project: bool,
-    local_project_generation: Option<u64>,
+    local_project_binding: Option<Arc<Mutex<LocalCodeBinding>>>,
     operator_tools: Option<std::collections::BTreeSet<String>>,
 }
 
@@ -82,7 +84,7 @@ fn code_tool_bridge(
     pinned_project_id: Option<String>,
     allow_index_folder: bool,
     fixed_project: bool,
-    local_project_generation: Option<u64>,
+    local_project_binding: Option<Arc<Mutex<LocalCodeBinding>>>,
     operator_tools: Option<std::collections::BTreeSet<String>>,
 ) -> (
     McpCodeToolBackend,
@@ -99,7 +101,7 @@ fn code_tool_bridge(
             pinned_project_id,
             allow_index_folder,
             fixed_project,
-            local_project_generation,
+            local_project_binding,
             operator_tools,
         },
         receiver,
@@ -114,11 +116,6 @@ async fn drive_nested_tool_calls(
 ) {
     while let Some(call) = receiver.recv().await {
         let op = call.op;
-        let additive_index_open = op == CodeToolOp::IndexFolder
-            && serde_json::from_value::<super::tools::IndexFolderInput>(Value::Object(
-                call.kwargs.clone(),
-            ))
-            .is_ok_and(|input| input.add == Some(true));
         let needs_daemon_scope_guard = (op == CodeToolOp::IndexFolder
             || !op.descriptor().params.contains(&"project"))
             && server.daemon_client.is_some();
@@ -146,7 +143,10 @@ async fn drive_nested_tool_calls(
         };
         let local_scope_changed = server.daemon_client.is_none()
             && (local_scope_guard.is_none()
-                || call.local_project_generation
+                || call
+                    .local_project_binding
+                    .as_ref()
+                    .map(|binding| binding.lock().generation)
                     != Some(server.index.data_plane().current_project_generation()));
         let scope_changed = if !call.explicit_project
             && let (Some(expected), Some(daemon)) = (
@@ -159,15 +159,6 @@ async fn drive_nested_tool_calls(
         };
         let _scope_guard = scope_guard;
         let _local_scope_guard = local_scope_guard;
-        let daemon_active_project_before = if additive_index_open && !daemon_scope_guard_missing {
-            if let Some(daemon) = &server.daemon_client {
-                Some(daemon.read().await.active_project_id())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
         let secret_wrong_scope = if op == CodeToolOp::SecretRemediate {
             if let Some(daemon) = server.daemon_client.as_ref() {
                 let client = daemon.read().await;
@@ -201,6 +192,21 @@ async fn drive_nested_tool_calls(
                 "secret_remediate is local-only and is refused unless code_execute is pinned to adapter HOME",
             ))
         } else {
+            let active_project = async || {
+                if let Some(daemon) = &server.daemon_client {
+                    Some(daemon.read().await.active_project_id())
+                } else {
+                    server
+                        .capture_repo_root()
+                        .as_deref()
+                        .map(crate::daemon::project_key)
+                }
+            };
+            let project_before = if op.rebinds_project() {
+                active_project().await
+            } else {
+                None
+            };
             let request =
                 rmcp::model::CallToolRequestParams::new(op.as_str()).with_arguments(call.kwargs);
             let dispatched = NESTED_CODE_TOOL_DISPATCH
@@ -217,14 +223,9 @@ async fn drive_nested_tool_calls(
                         "nested MCP tool dispatch failed; sensitive transport details were withheld",
                     )
                 });
-            let rebinds_project = if let (Some(before), Some(daemon)) = (
-                daemon_active_project_before.as_deref(),
-                server.daemon_client.as_ref(),
-            ) {
-                daemon.read().await.active_project_id() != before
-            } else {
-                op.rebinds_project()
-            };
+            let rebinds_project = op.rebinds_project()
+                && (project_before != active_project().await
+                    || (call.local_project_binding.is_some() && server.daemon_client.is_some()));
             dispatched.and_then(|mut response| {
                     super::mask_strict_secret_values(&mut response);
                     match response {
@@ -235,14 +236,27 @@ async fn drive_nested_tool_calls(
                                 .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
                                 .collect::<Vec<_>>()
                                 .join("\n");
-                            if result.is_error == Some(true)
+                            if op == CodeToolOp::EditPlan
+                                && super::result_status::observed_outcome_class(result.meta.as_ref())
+                                    == Some(OutcomeClass::NotFound)
+                            {
+                                Err(CodeBackendError::refusal("not_found", text))
+                            } else if result.is_error == Some(true)
                                 || (op == CodeToolOp::IndexFolder && !text.starts_with("Indexed "))
                             {
                                 Err(CodeBackendError::refusal("tool_error", text))
                             } else {
+                                if op.rebinds_project() && !rebinds_project
+                                    && let Some(binding) = &call.local_project_binding
+                                {
+                                    *binding.lock() = LocalCodeBinding {
+                                        generation: server.index.data_plane().current_project_generation(),
+                                        state_dir: server.capture_project_state_dir(),
+                                    };
+                                }
                                 Ok(CodeToolResult {
                                     value: Value::String(text),
-                                    invalidate_generation: op.invalidates_generation(),
+                                    invalidate_generation: op.invalidates_generation() || op.rebinds_project(),
                                     rebinds_project,
                                 })
                             }
@@ -380,7 +394,7 @@ impl CodeToolBackend for McpCodeToolBackend {
                 pinned_project_id: self.pinned_project_id.clone(),
                 explicit_project: self.project.is_some(),
                 deadline,
-                local_project_generation: self.local_project_generation,
+                local_project_binding: self.local_project_binding.clone(),
                 response,
             })
             .map_err(|_| {
@@ -730,7 +744,7 @@ impl SymForgeServer {
             .as_ref()
             .and_then(|context| context.extensions.get::<RequestToolCapabilities>().copied());
         let fixed_project = capabilities.is_some_and(|value| value.fixed_project);
-        let (backend, project_generation, fixed_project_key) = {
+        let (backend, project_binding, fixed_project_key) = {
             let _guard = self.code_mode_activation_lane.lock().await;
             if let Some(refusal) = self.foreign_project_refusal(selector.as_deref()) {
                 return Ok(
@@ -738,21 +752,19 @@ impl SymForgeServer {
                 );
             }
             let shared = self.index.shared();
-            let project_generation = shared.current_project_generation();
+            let project_binding = Arc::new(Mutex::new(LocalCodeBinding {
+                generation: shared.current_project_generation(),
+                state_dir: self.capture_project_state_dir(),
+            }));
             let repo_root = self.capture_repo_root();
             let fixed_project_key = if fixed_project {
                 repo_root.as_deref().map(crate::daemon::project_key)
             } else {
                 None
             };
-            let backend = LocalCodeBackend::new(
-                shared,
-                repo_root,
-                self.project_name.clone(),
-                self.capture_project_state_dir(),
-            )
-            .for_project_generation(project_generation);
-            (backend, project_generation, fixed_project_key)
+            let backend = LocalCodeBackend::new(shared, repo_root, self.project_name.clone(), None)
+                .for_project_binding(Arc::clone(&project_binding));
+            (backend, project_binding, fixed_project_key)
         };
         let operator_tools = current_operator_tools();
         let pinned_project_id = if fixed_project {
@@ -767,7 +779,7 @@ impl SymForgeServer {
                 .map(|value| value.allow_index_folder)
                 .unwrap_or(true),
             capabilities.is_some_and(|value| value.fixed_project),
-            Some(project_generation),
+            Some(project_binding),
             operator_tools,
         );
 

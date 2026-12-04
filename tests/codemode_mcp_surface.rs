@@ -25,6 +25,84 @@ use symforge::stel::{CODE_SURFACE_TOOL_COUNT, CODE_TOOL_NAMES, code_surface_list
 use symforge::watcher::WatcherInfo;
 
 use tempfile::TempDir;
+use tokio::io::{
+    AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
+};
+
+struct McpTestClient {
+    lines: Lines<BufReader<ReadHalf<DuplexStream>>>,
+    writer: WriteHalf<DuplexStream>,
+    server: tokio::task::JoinHandle<()>,
+    next_id: u64,
+}
+
+impl McpTestClient {
+    async fn connect(server: SymForgeServer) -> Self {
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let server = tokio::spawn(async move {
+            let service = rmcp::serve_server(server, server_io).await.unwrap();
+            service.waiting().await.unwrap();
+        });
+        let (reader, writer) = tokio::io::split(client_io);
+        let mut client = Self {
+            lines: BufReader::new(reader).lines(),
+            writer,
+            server,
+            next_id: 1,
+        };
+        assert!(
+            client
+                .request(
+                    "initialize",
+                    json!({
+                        "protocolVersion": "2025-11-25", "capabilities": {},
+                        "clientInfo": {"name": "fixture", "version": "0.1.0"},
+                    })
+                )
+                .await
+                .is_object()
+        );
+        client
+            .write(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .await;
+        client
+    }
+
+    async fn write(&mut self, request: Value) {
+        self.writer
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await;
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), self.lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], id);
+        assert!(response["error"].is_null(), "MCP request {method} failed");
+        response["result"].clone()
+    }
+
+    async fn call(&mut self, name: &str, arguments: Value) -> Value {
+        self.request("tools/call", json!({"name": name, "arguments": arguments}))
+            .await
+    }
+
+    async fn close(mut self) {
+        self.writer.shutdown().await.unwrap();
+        drop(self.writer);
+        drop(self.lines);
+        self.server.await.unwrap();
+    }
+}
 
 fn build_server_fixture() -> (TempDir, SymForgeServer) {
     let dir = TempDir::new().expect("tempdir");
@@ -881,6 +959,193 @@ async fn code_surface_refusal_names_the_matching_code_function() {
 }
 
 #[tokio::test]
+async fn missing_edit_plan_carries_not_found_through_daemon_and_code_mode() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let (project, _) = build_server_fixture();
+    let daemon_home = TempDir::new().unwrap();
+    let control = ControlStateDir::new(daemon_home.path().to_path_buf());
+    let loopback = std::net::Ipv4Addr::LOCALHOST.to_string();
+    let daemon = spawn_daemon_at(&loopback, &control).await.unwrap();
+    let session = connect_existing_session_at(
+        project.path(),
+        "fixture",
+        Some(std::process::id()),
+        &control,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let server = SymForgeServer::new_daemon_proxy(session.clone());
+    let mut mcp = McpTestClient::connect(server).await;
+
+    let target = format!("absent_{}", std::process::id());
+    let direct = mcp.call("edit_plan", json!({"target": target})).await;
+    let script = format!(
+        "edit_plan(target={})",
+        serde_json::to_string(&target).unwrap()
+    );
+    let code = mcp.call("code_execute", json!({"code": script})).await;
+
+    mcp.close().await;
+    let _ = session.close().await;
+    let _ = daemon.shutdown_tx.send(());
+
+    assert!(
+        direct["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not found")
+    );
+    let meta = |result: &Value| result["_meta"]["symforge/result_status"]["outcome_class"].clone();
+    assert_eq!(
+        [meta(&direct), meta(&code)],
+        [json!("not_found"), json!("not_found")]
+    );
+    assert_eq!(code["isError"], false);
+    let outcome: Value =
+        serde_json::from_str(code["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(outcome["value"]["error"], "not_found");
+}
+
+#[tokio::test]
+async fn code_mode_runs_calls_suggested_by_edit_plan_and_investigation() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let (project, _) = build_server_fixture();
+    let daemon_home = TempDir::new().unwrap();
+    let control = ControlStateDir::new(daemon_home.path().to_path_buf());
+    let loopback = std::net::Ipv4Addr::LOCALHOST.to_string();
+    let daemon = spawn_daemon_at(&loopback, &control).await.unwrap();
+    let session = connect_existing_session_at(
+        project.path(),
+        "fixture",
+        Some(std::process::id()),
+        &control,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut mcp = McpTestClient::connect(SymForgeServer::new_daemon_proxy(session.clone())).await;
+
+    let target = ["add", "pair"].join("_");
+    let listed = mcp.call("search_symbols", json!({"query": target})).await;
+    assert_eq!(listed["isError"], false);
+    let legacy = mcp.call("edit_plan", json!({"target": target})).await;
+    let legacy_text = legacy["content"][0]["text"].as_str().unwrap();
+    assert!(legacy_text.contains("get_symbol_context("));
+
+    let execute_plan = format!(
+        "edit_plan(target={})",
+        serde_json::to_string(&target).unwrap()
+    );
+    let mut followed = Vec::new();
+    for guidance in [execute_plan.as_str(), "investigation_suggest()"] {
+        let guidance = mcp.call("code_execute", json!({"code": guidance})).await;
+        let outcome: Value =
+            serde_json::from_str(guidance["content"][0]["text"].as_str().unwrap()).unwrap();
+        let text = outcome["value"].as_str().unwrap();
+        let Some(call) = text.lines().find(|line| line.contains("symbol_context(")) else {
+            panic!("guidance must suggest loading the symbol context");
+        };
+        let call = call.trim().trim_start_matches("1. ");
+        let call = call.split_once(" — ").map_or(call, |(call, _)| call);
+        let response = mcp.call("code_execute", json!({"code": call})).await;
+        let outcome: Value =
+            serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
+        followed.push(outcome["value"]["name"] == target && call.starts_with("symbol_context("));
+    }
+
+    mcp.close().await;
+    let _ = session.close().await;
+    let _ = daemon.shutdown_tx.send(());
+    assert_eq!(followed, [true; 2]);
+}
+
+#[tokio::test]
+async fn nested_index_folder_keeps_same_project_reads_and_fences_root_changes() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("code");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let _tools = stel_surface_env::EnvVarGuard::set(
+        "SYMFORGE_TOOLS",
+        "code_execute,index_folder,search_symbols",
+    );
+    let (project, local) = build_server_fixture();
+    let target = format!("probe_{}", std::process::id());
+    std::fs::write(
+        project.path().join("src/added.rs"),
+        format!("pub fn {target}() {{}}\n"),
+    )
+    .unwrap();
+    let (other, _) = build_server_fixture();
+    let daemon_home = TempDir::new().unwrap();
+    let control = ControlStateDir::new(daemon_home.path().to_path_buf());
+    let loopback = std::net::Ipv4Addr::LOCALHOST.to_string();
+    let daemon = spawn_daemon_at(&loopback, &control).await.unwrap();
+    let session = connect_existing_session_at(
+        project.path(),
+        "fixture",
+        Some(std::process::id()),
+        &control,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let proxied = SymForgeServer::new_daemon_proxy(session.clone());
+
+    let query = serde_json::to_string(&target).unwrap();
+    let script = |root: &Path| {
+        let path = serde_json::to_string(root).unwrap();
+        format!(
+            "before = search_symbols(query={query})\n\
+                 opened = index_folder(path={path})\n\
+                 after = search_symbols(query={query})\n\
+                 {{\"opened\": opened, \"before\": len(before), \"after\": len(after)}}"
+        )
+    };
+    let mut same_project = Vec::new();
+    let mut changed_project = Vec::new();
+    for server in [local, proxied] {
+        let mut mcp = McpTestClient::connect(server).await;
+        let response = mcp
+            .call("code_execute", json!({"code": script(project.path())}))
+            .await;
+        let answer: Value =
+            serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(
+            answer["value"]["opened"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("Indexed "))
+        );
+        same_project.push((
+            answer["value"]["before"].clone(),
+            answer["value"]["after"].clone(),
+        ));
+
+        let response = mcp
+            .call("code_execute", json!({"code": script(other.path())}))
+            .await;
+        let answer: Value =
+            serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(
+            answer["value"]["opened"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("Indexed "))
+        );
+        changed_project.push(answer["notes"].to_string().contains("fresh_run_required"));
+        mcp.close().await;
+    }
+    let _ = session.close().await;
+    let _ = daemon.shutdown_tx.send(());
+
+    assert_eq!(same_project, [(json!(0), json!(1)), (json!(1), json!(1))]);
+    assert_eq!(changed_project, [true; 2]);
+}
+
+#[tokio::test]
 async fn failed_nested_index_folder_keeps_the_current_project_readable() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -1097,6 +1362,96 @@ async fn additive_index_folder_keeps_daemon_code_execute_bound_to_home_project()
         .expect("post-index project evidence")
         .to_owned();
     assert_eq!(after_project, before_project);
+}
+
+#[tokio::test]
+async fn memory_only_checkpoint_is_a_normal_result_in_direct_and_code_mode() {
+    use symforge::domain::StatePlacement;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools =
+        stel_surface_env::EnvVarGuard::set("SYMFORGE_TOOLS", "code_execute,checkpoint_now");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let source = format!("pub fn probe_{}() {{}}\n", std::process::id());
+    std::fs::write(root.join("lib.rs"), source).unwrap();
+    let placement = StatePlacement::MemoryOnly {
+        failures: Vec::new(),
+    };
+    let index = LiveIndex::load_for_state_placement(root, &placement).unwrap();
+    let server = SymForgeServer::new_with_state_placement(
+        index,
+        "fixture".to_string(),
+        Arc::new(Mutex::new(WatcherInfo::default())),
+        Some(root.to_path_buf()),
+        Some(placement),
+        None,
+    );
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let server_task = tokio::spawn(async move {
+        let service = rmcp::serve_server(server, server_io).await.unwrap();
+        service.waiting().await.unwrap();
+    });
+    let (reader, mut writer) = tokio::io::split(client_io);
+    let mut lines = BufReader::new(reader).lines();
+    let mut accepted = [false; 2];
+    for request in [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "checkpoint-test", "version": "0.1.0"},
+        }}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "checkpoint_now", "arguments": {},
+        }}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+            "name": "code_execute", "arguments": {"code": "checkpoint = checkpoint_now()\n{\"checkpoint\": checkpoint}"},
+        }}),
+    ] {
+        writer
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let Some(id) = request["id"].as_u64() else {
+            continue;
+        };
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["id"], id);
+        if id == 1 {
+            continue;
+        }
+        let result = &response["result"];
+        let content = result["content"][0]["text"].as_str().unwrap();
+        let message = if id == 3 {
+            let body: Value = serde_json::from_str(content).unwrap();
+            let checkpoint = &body["value"]["checkpoint"];
+            checkpoint
+                .as_str()
+                .or_else(|| checkpoint["message"].as_str())
+                .unwrap_or_default()
+                .to_owned()
+        } else {
+            content.to_owned()
+        };
+        accepted[(id - 2) as usize] = result["isError"] != true
+            && result["_meta"]["symforge/result_status"]["outcome_class"] == "found"
+            && message.contains("applied=false")
+            && message.contains("persistence_unavailable");
+    }
+    writer.shutdown().await.unwrap();
+    drop(writer);
+    drop(lines);
+    server_task.await.unwrap();
+    assert_eq!(accepted, [true; 2]);
+    assert!(!root.join(".symforge/index.bin").exists());
 }
 
 #[tokio::test]
