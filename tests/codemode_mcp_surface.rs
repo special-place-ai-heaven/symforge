@@ -1065,6 +1065,87 @@ async fn code_mode_runs_calls_suggested_by_edit_plan_and_investigation() {
 }
 
 #[tokio::test]
+async fn nested_index_folder_keeps_same_project_reads_and_fences_root_changes() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("code");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let _tools = stel_surface_env::EnvVarGuard::set(
+        "SYMFORGE_TOOLS",
+        "code_execute,index_folder,search_symbols",
+    );
+    let (project, local) = build_server_fixture();
+    let target = format!("probe_{}", std::process::id());
+    std::fs::write(
+        project.path().join("src/added.rs"),
+        format!("pub fn {target}() {{}}\n"),
+    )
+    .unwrap();
+    let (other, _) = build_server_fixture();
+    let daemon_home = TempDir::new().unwrap();
+    let control = ControlStateDir::new(daemon_home.path().to_path_buf());
+    let loopback = std::net::Ipv4Addr::LOCALHOST.to_string();
+    let daemon = spawn_daemon_at(&loopback, &control).await.unwrap();
+    let session = connect_existing_session_at(
+        project.path(),
+        "fixture",
+        Some(std::process::id()),
+        &control,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let proxied = SymForgeServer::new_daemon_proxy(session.clone());
+
+    let query = serde_json::to_string(&target).unwrap();
+    let script = |root: &Path| {
+        let path = serde_json::to_string(root).unwrap();
+        format!(
+            "before = search_symbols(query={query})\n\
+                 opened = index_folder(path={path})\n\
+                 after = search_symbols(query={query})\n\
+                 {{\"opened\": opened, \"before\": len(before), \"after\": len(after)}}"
+        )
+    };
+    let mut same_project = Vec::new();
+    let mut changed_project = Vec::new();
+    for server in [local, proxied] {
+        let mut mcp = McpTestClient::connect(server).await;
+        let response = mcp
+            .call("code_execute", json!({"code": script(project.path())}))
+            .await;
+        let answer: Value =
+            serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(
+            answer["value"]["opened"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("Indexed "))
+        );
+        same_project.push((
+            answer["value"]["before"].clone(),
+            answer["value"]["after"].clone(),
+        ));
+
+        let response = mcp
+            .call("code_execute", json!({"code": script(other.path())}))
+            .await;
+        let answer: Value =
+            serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(
+            answer["value"]["opened"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("Indexed "))
+        );
+        changed_project.push(answer["notes"].to_string().contains("fresh_run_required"));
+        mcp.close().await;
+    }
+    let _ = session.close().await;
+    let _ = daemon.shutdown_tx.send(());
+
+    assert_eq!(same_project, [(json!(0), json!(1)), (json!(1), json!(1))]);
+    assert_eq!(changed_project, [true; 2]);
+}
+
+#[tokio::test]
 async fn failed_nested_index_folder_keeps_the_current_project_readable() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
