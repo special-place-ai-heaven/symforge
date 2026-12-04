@@ -3246,7 +3246,7 @@ impl DaemonSessionClient {
         };
         let typed_outcome_tool = crate::stel::planner::FacadeStepTool::from_name(tool_name)
             .is_some()
-            || tool_name == "checkpoint_now";
+            || matches!(tool_name, "checkpoint_now" | "edit_plan");
         let missing_read_outcome = || {
             typed_outcome_tool.then_some(crate::protocol::result_status::ReadOutcome::Unavailable {
                 retryable: false,

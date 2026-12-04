@@ -235,7 +235,12 @@ async fn drive_nested_tool_calls(
                                 .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
                                 .collect::<Vec<_>>()
                                 .join("\n");
-                            if result.is_error == Some(true)
+                            if op == CodeToolOp::EditPlan
+                                && super::result_status::observed_outcome_class(result.meta.as_ref())
+                                    == Some(OutcomeClass::NotFound)
+                            {
+                                Err(CodeBackendError::refusal("not_found", text))
+                            } else if result.is_error == Some(true)
                                 || (op == CodeToolOp::IndexFolder && !text.starts_with("Indexed "))
                             {
                                 Err(CodeBackendError::refusal("tool_error", text))

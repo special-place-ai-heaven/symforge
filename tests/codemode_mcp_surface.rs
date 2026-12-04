@@ -25,6 +25,84 @@ use symforge::stel::{CODE_SURFACE_TOOL_COUNT, CODE_TOOL_NAMES, code_surface_list
 use symforge::watcher::WatcherInfo;
 
 use tempfile::TempDir;
+use tokio::io::{
+    AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
+};
+
+struct McpTestClient {
+    lines: Lines<BufReader<ReadHalf<DuplexStream>>>,
+    writer: WriteHalf<DuplexStream>,
+    server: tokio::task::JoinHandle<()>,
+    next_id: u64,
+}
+
+impl McpTestClient {
+    async fn connect(server: SymForgeServer) -> Self {
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let server = tokio::spawn(async move {
+            let service = rmcp::serve_server(server, server_io).await.unwrap();
+            service.waiting().await.unwrap();
+        });
+        let (reader, writer) = tokio::io::split(client_io);
+        let mut client = Self {
+            lines: BufReader::new(reader).lines(),
+            writer,
+            server,
+            next_id: 1,
+        };
+        assert!(
+            client
+                .request(
+                    "initialize",
+                    json!({
+                        "protocolVersion": "2025-11-25", "capabilities": {},
+                        "clientInfo": {"name": "fixture", "version": "0.1.0"},
+                    })
+                )
+                .await
+                .is_object()
+        );
+        client
+            .write(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .await;
+        client
+    }
+
+    async fn write(&mut self, request: Value) {
+        self.writer
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await;
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), self.lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], id);
+        assert!(response["error"].is_null(), "MCP request {method} failed");
+        response["result"].clone()
+    }
+
+    async fn call(&mut self, name: &str, arguments: Value) -> Value {
+        self.request("tools/call", json!({"name": name, "arguments": arguments}))
+            .await
+    }
+
+    async fn close(mut self) {
+        self.writer.shutdown().await.unwrap();
+        drop(self.writer);
+        drop(self.lines);
+        self.server.await.unwrap();
+    }
+}
 
 fn build_server_fixture() -> (TempDir, SymForgeServer) {
     let dir = TempDir::new().expect("tempdir");
@@ -878,6 +956,57 @@ async fn code_surface_refusal_names_the_matching_code_function() {
         health.contains("health with code_search") && health.contains("code_execute"),
         "{health}"
     );
+}
+
+#[tokio::test]
+async fn missing_edit_plan_carries_not_found_through_daemon_and_code_mode() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let (project, _) = build_server_fixture();
+    let daemon_home = TempDir::new().unwrap();
+    let control = ControlStateDir::new(daemon_home.path().to_path_buf());
+    let loopback = std::net::Ipv4Addr::LOCALHOST.to_string();
+    let daemon = spawn_daemon_at(&loopback, &control).await.unwrap();
+    let session = connect_existing_session_at(
+        project.path(),
+        "fixture",
+        Some(std::process::id()),
+        &control,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let server = SymForgeServer::new_daemon_proxy(session.clone());
+    let mut mcp = McpTestClient::connect(server).await;
+
+    let target = format!("absent_{}", std::process::id());
+    let direct = mcp.call("edit_plan", json!({"target": target})).await;
+    let script = format!(
+        "edit_plan(target={})",
+        serde_json::to_string(&target).unwrap()
+    );
+    let code = mcp.call("code_execute", json!({"code": script})).await;
+
+    mcp.close().await;
+    let _ = session.close().await;
+    let _ = daemon.shutdown_tx.send(());
+
+    assert!(
+        direct["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not found")
+    );
+    let meta = |result: &Value| result["_meta"]["symforge/result_status"]["outcome_class"].clone();
+    assert_eq!(
+        [meta(&direct), meta(&code)],
+        [json!("not_found"), json!("not_found")]
+    );
+    assert_eq!(code["isError"], false);
+    let outcome: Value =
+        serde_json::from_str(code["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(outcome["value"]["error"], "not_found");
 }
 
 #[tokio::test]

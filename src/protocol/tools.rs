@@ -8165,7 +8165,12 @@ impl SymForgeServer {
         let guard = Arc::clone(&generation.live);
         loading_guard!(guard);
         let temporal = Arc::clone(&generation.code_signals.temporal);
-        let output = crate::protocol::edit_plan::plan_edit(&guard, &temporal, &params.0.target);
+        let (output, outcome) = crate::index_lifecycle::guidance::edit_plan::render_edit_plan(
+            &guard,
+            &temporal,
+            &params.0.target,
+        );
+        record_read_outcome(ReadOutcome::from_class(outcome));
         self.session_context.record_summary_output(
             "edit_plan",
             u32::try_from(crate::stel::handler::estimate_tokens_from_bytes(

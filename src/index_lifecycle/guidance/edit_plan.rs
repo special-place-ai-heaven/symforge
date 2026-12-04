@@ -2,6 +2,7 @@
 //! sequence of SymForge edit tools to accomplish a change. Shared by the MCP
 //! `edit_plan` handler and the embedded `QueryRequest::EditPlan`.
 
+use super::outcome::OutcomeClass;
 use crate::domain::{SymbolKind, SymbolRecord};
 use crate::live_index::query::{
     SymbolSelectorMatch, resolve_symbol_selector, symbol_belongs_to_type,
@@ -35,6 +36,14 @@ pub fn plan_edit(
     temporal: &crate::live_index::git_temporal::GitTemporalIndex,
     target: &str,
 ) -> String {
+    render_edit_plan(index, temporal, target).0
+}
+
+pub(crate) fn render_edit_plan(
+    index: &LiveIndex,
+    temporal: &crate::live_index::git_temporal::GitTemporalIndex,
+    target: &str,
+) -> (String, OutcomeClass) {
     let target = target.trim();
     let qualified_target = split_path_qualified_target(target);
 
@@ -146,7 +155,7 @@ pub fn plan_edit(
     if symbol_hits.is_empty() && file_hit.is_none() {
         lines.push(format!("Target '{}' not found.", target));
         lines.push("Try: search_symbols(query=\"...\") to find the correct name.".to_string());
-        return lines.join("\n");
+        return (lines.join("\n"), OutcomeClass::NotFound);
     }
 
     if !symbol_hits.is_empty() {
@@ -240,7 +249,7 @@ pub fn plan_edit(
         ));
     }
 
-    lines.join("\n")
+    (lines.join("\n"), OutcomeClass::Found)
 }
 
 /// `target` names `path`: the whole path, or its trailing segments at a separator, so
