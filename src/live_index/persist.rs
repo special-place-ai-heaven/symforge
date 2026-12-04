@@ -6570,7 +6570,8 @@ mod tests {
 
         let project = TempDir::new().unwrap();
         let storage = TempDir::new().unwrap();
-        let root = project.path();
+        let binding = artifact_binding(project.path(), SourceAccessMode::NormalProject);
+        let root = binding.canonical_root.as_path();
         let repository = git2::Repository::init(root).unwrap();
         set_empty_global_excludes(&repository, root);
         std::fs::write(root.join(".gitignore"), "/.symforge/\n").unwrap();
@@ -6578,9 +6579,8 @@ mod tests {
         let local = root.join(".symforge");
         std::fs::create_dir(&local).unwrap();
         std::fs::File::create(local.join(".gitignore")).unwrap();
-        let binding = artifact_binding(root, SourceAccessMode::NormalProject);
         let private = storage.path().join("project");
-        let original = project_local_placement(&binding.canonical_root);
+        let original = project_local_placement(root);
         let index = LiveIndex::load_for_state_placement(root, &original).unwrap();
         super::checkpoint_shared_index(&index, root, &original).unwrap();
         let placement = crate::discovery::resolve_state_placement_with(
