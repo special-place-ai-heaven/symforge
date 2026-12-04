@@ -6720,6 +6720,17 @@ async fn code_query_handler(
                         .and_then(|n| n.to_str())
                         .unwrap_or("project");
                     let server = &runtime.server;
+                    let authority = crate::codemode::is_exact_read(op)
+                        .then(|| {
+                            runtime
+                                .index
+                                .with_admitted_replay_source(|_, _, authority| {
+                                    Arc::clone(authority)
+                                })
+                                .ok()
+                                .flatten()
+                        })
+                        .flatten();
                     crate::codemode::execute_op_on_generation_until(
                         op,
                         kwargs,
@@ -6734,6 +6745,7 @@ async fn code_query_handler(
                             }
                         },
                         deadline,
+                        authority.as_deref(),
                     )
                 })
                 .await

@@ -8,6 +8,7 @@
 //!    authenticated local SymForge daemon without spawning a background daemon.
 //! 3. Closures / mock backends for isolated sandbox containment tests.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,8 +25,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::catalog::CodeReadOp;
+use crate::index_lifecycle::activation::{ProjectSourceAuthority, project_source_authority};
 use crate::index_lifecycle::guidance::withheld::WithheldMeta;
-use crate::protocol::result_status::{AnswerFreshness, ProjectEvidence};
+use crate::protocol::result_status::{AnswerFreshness, AnswerFreshnessState, ProjectEvidence};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -288,6 +290,7 @@ where
 pub struct LocalCodeBackend {
     index: SharedIndex,
     repo_root: Option<PathBuf>,
+    source_authority: Option<Arc<ProjectSourceAuthority>>,
     project_name: String,
     project_state_dir: Option<crate::domain::ProjectStateDir>,
     project_binding: Option<Arc<Mutex<LocalCodeBinding>>>,
@@ -309,12 +312,21 @@ impl LocalCodeBackend {
     ) -> Self {
         Self {
             index,
+            source_authority: repo_root.as_deref().map(project_source_authority),
             repo_root,
             project_name: project_name.into(),
             project_state_dir,
             project_binding: None,
             pinned_snapshot: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn with_source_authority(
+        mut self,
+        authority: Option<Arc<ProjectSourceAuthority>>,
+    ) -> Self {
+        self.source_authority = authority;
+        self
     }
 
     pub(crate) fn for_project_binding(mut self, binding: Arc<Mutex<LocalCodeBinding>>) -> Self {
@@ -442,7 +454,8 @@ impl LocalCodeBackend {
             Some(binding.canonical_root),
             project_name,
             project_state_dir,
-        ))
+        )
+        .with_source_authority(Some(source_authority)))
     }
 
     fn bump_commitment_frecency(&self, path: &str) {
@@ -474,7 +487,7 @@ impl CodeReadBackend for LocalCodeBackend {
         already_listed: &BTreeSet<String>,
     ) -> Result<CodeReadResult, CodeBackendError> {
         let (generation, source_set) = self.snapshot_pair()?;
-        execute_op_on_generation(
+        execute_op_on_generation_until(
             op,
             kwargs,
             already_listed,
@@ -483,6 +496,8 @@ impl CodeReadBackend for LocalCodeBackend {
             self.repo_root.as_deref(),
             &self.project_name,
             &|path| self.bump_commitment_frecency(path),
+            None,
+            self.source_authority.as_deref(),
         )
     }
 
@@ -504,6 +519,7 @@ impl CodeReadBackend for LocalCodeBackend {
             &self.project_name,
             &|path| self.bump_commitment_frecency(path),
             Some(deadline),
+            self.source_authority.as_deref(),
         )
     }
 
@@ -538,6 +554,7 @@ pub fn execute_op_on_generation(
         project_name,
         on_commitment_read,
         None,
+        None,
     )
 }
 
@@ -552,10 +569,15 @@ pub(crate) fn execute_op_on_generation_until(
     project_name: &str,
     on_commitment_read: &dyn Fn(&str),
     deadline: Option<Instant>,
+    authority: Option<&ProjectSourceAuthority>,
 ) -> Result<CodeReadResult, CodeBackendError> {
     let mut completeness = CodeReadCompleteness::default();
     let mut withheld = Vec::new();
     let mut notes = Vec::new();
+    let exact = is_exact_read(op);
+    let paths = RefCell::new(BTreeSet::new());
+    let disk_read = Cell::new(false);
+    let max_tokens = kwargs.get("max_tokens").and_then(Value::as_u64);
     let value = execute_value_on_generation(
         op,
         kwargs,
@@ -564,14 +586,21 @@ pub(crate) fn execute_op_on_generation_until(
         source_set,
         repo_root,
         project_name,
-        on_commitment_read,
+        &|path| {
+            if exact {
+                paths.borrow_mut().insert(path.to_owned());
+            }
+            on_commitment_read(path);
+        },
         &mut completeness,
         &mut withheld,
         &mut notes,
         deadline,
+        authority,
+        &disk_read,
     );
-    let receipt = SourceReceipt::for_publication(repo_root, project_name, generation);
-    let value = match value {
+    let mut receipt = SourceReceipt::for_publication(repo_root, project_name, generation);
+    let mut value = match value {
         Ok(value) => value,
         Err(mut error) => {
             for meta in std::mem::take(&mut withheld) {
@@ -584,6 +613,58 @@ pub(crate) fn execute_op_on_generation_until(
             return Err(error);
         }
     };
+    let paths = paths.into_inner();
+    if let SourceReceipt::Project { project } = &mut receipt
+        && !paths.is_empty()
+    {
+        let scope = if disk_read.get() {
+            "disk_file"
+        } else {
+            "target_files"
+        };
+        let current = disk_read.get()
+            || authority.is_some_and(|authority| {
+                paths.iter().all(|path| {
+                    generation.live.get_file(path).is_some_and(|file| {
+                        observe_exact_bytes(authority, path, file.content.len(), deadline)
+                            .is_ok_and(|bytes| {
+                                bytes.is_some_and(|bytes| {
+                                    crate::hash::digest_hex(&bytes) == file.content_hash
+                                })
+                            })
+                    })
+                }) && authority.verify_physical_root_anchor().is_ok()
+            });
+        project.freshness = Some(AnswerFreshness {
+            state: if current {
+                AnswerFreshnessState::Current
+            } else {
+                AnswerFreshnessState::Unconfirmed
+            },
+            scope: scope.to_owned(),
+            reason: (!current).then(|| "target_bytes_unconfirmed".to_owned()),
+        });
+        if !current {
+            let caveat =
+                "Target file freshness could not be confirmed against the pinned publication.";
+            let field = match op {
+                CodeReadOp::FileContent => Some("content"),
+                CodeReadOp::FileContext => Some("rendered"),
+                _ => None,
+            };
+            if let Some(text) = field.and_then(|field| value.get_mut(field))
+                && let Value::String(body) = text
+            {
+                *body = crate::index_lifecycle::guidance::freshen::close_targeted_read(
+                    std::mem::take(body),
+                    &[caveat.to_owned()],
+                    max_tokens,
+                );
+            } else {
+                notes.push(caveat.to_owned());
+            }
+        }
+    }
     Ok(CodeReadResult {
         value,
         completeness,
@@ -591,6 +672,53 @@ pub(crate) fn execute_op_on_generation_until(
         notes,
         receipt,
     })
+}
+
+pub(crate) fn is_exact_read(op: CodeReadOp) -> bool {
+    matches!(
+        op,
+        CodeReadOp::FileContent
+            | CodeReadOp::GetSymbol
+            | CodeReadOp::FileContext
+            | CodeReadOp::SymbolContext
+            | CodeReadOp::InspectMatch
+    )
+}
+
+fn observe_exact_bytes(
+    authority: &ProjectSourceAuthority,
+    path: &str,
+    byte_limit: usize,
+    deadline: Option<Instant>,
+) -> Result<Option<Vec<u8>>, CodeBackendError> {
+    let timeout = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
+    let timeout_error = || CodeBackendError::refusal("timeout", "Exact file observation timed out");
+    if timeout() {
+        return Err(timeout_error());
+    }
+    let byte_limit = byte_limit.min(crate::domain::index::HARD_SKIP_BYTES as usize);
+    let observation = authority
+        .with_source_anchor_read(|lease| {
+            crate::index_lifecycle::physical_root::observe_stable_regular_beneath(
+                lease,
+                Path::new(path),
+                byte_limit,
+            )
+        })
+        .and_then(|observation| {
+            authority.verify_physical_root_anchor()?;
+            Ok(observation)
+        })
+        .map_err(|_| {
+            CodeBackendError::refusal(
+                "source_unconfirmed",
+                "Could not safely observe the file beneath the admitted repository root",
+            )
+        })?;
+    if timeout() {
+        return Err(timeout_error());
+    }
+    Ok(observation.and_then(|file| file.bytes))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -607,6 +735,8 @@ fn execute_value_on_generation(
     withheld: &mut Vec<WithheldMeta>,
     notes: &mut Vec<String>,
     deadline: Option<Instant>,
+    authority: Option<&ProjectSourceAuthority>,
+    disk_read: &Cell<bool>,
 ) -> Result<Value, CodeBackendError> {
     // Strip optional caller `project` if present after routing.
     kwargs.remove("project");
@@ -1531,11 +1661,24 @@ fn execute_value_on_generation(
                 {
                     return Err(file_not_found(generation, &input.path));
                 }
-                let mut metadata = Vec::new();
-                crate::protocol::read_gate::observe_disk_beneath_recording(
-                    generation.live.as_ref(),
-                    root,
+                let authority = authority.ok_or_else(|| {
+                    CodeBackendError::refusal(
+                        "source_unconfirmed",
+                        "Repository root is unconfirmed",
+                    )
+                })?;
+                let bytes = observe_exact_bytes(
+                    authority,
                     &input.path,
+                    crate::domain::index::HARD_SKIP_BYTES as usize,
+                    deadline,
+                )?
+                .ok_or_else(|| file_not_found(generation, &input.path))?;
+                let mut metadata = Vec::new();
+                let admitted = crate::index_lifecycle::guidance::read_gate::admit_bytes_with(
+                    generation.live.as_ref(),
+                    &input.path,
+                    bytes,
                     &mut |meta| metadata.push(meta),
                 )
                 .map_err(|message| CodeBackendError {
@@ -1544,7 +1687,9 @@ fn execute_value_on_generation(
                     withheld: metadata,
                     notes: Vec::new(),
                     receipt: None,
-                })?
+                })?;
+                disk_read.set(true);
+                admitted
             } else {
                 return Err(file_not_found(generation, &input.path));
             };
@@ -4188,7 +4333,21 @@ mod refusal_predicate_tests {
     #[test]
     fn snapshot_pair_pins_a_generation_only_once_it_is_ready() {
         let repo = tempfile::tempdir().unwrap();
-        std::fs::write(repo.path().join("lib.rs"), "fn ready() {}\n").unwrap();
+        let path = repo.path().join("lib.rs");
+        let original = b"fn ready() {}\n";
+        let changed = b"fn moved() {}\n";
+        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::write(&path, original).unwrap();
+        let restore_stamp = || {
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+        };
+        restore_stamp();
+        assert_eq!(original.len(), changed.len());
         let shared = LiveIndex::load(repo.path()).unwrap();
         let settled = std::mem::replace(
             &mut shared.write().snapshot_verify_state,
@@ -4213,6 +4372,85 @@ mod refusal_predicate_tests {
             .as_ref()
             .map(|pair| Arc::clone(&pair.0));
         assert!(pinned.is_some_and(|pinned| Arc::ptr_eq(&pinned, &ready)));
+
+        use crate::protocol::result_status::AnswerFreshnessState;
+
+        let read = || {
+            let args = json!({"path": "lib.rs"}).as_object().unwrap().clone();
+            let result = backend
+                .execute_op_with_completeness(CodeReadOp::FileContent, args, &BTreeSet::new())
+                .unwrap();
+            assert!(
+                result.value["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fn ready() {}")
+            );
+            let source = result.receipt.project().expect("pinned project receipt");
+            assert_eq!(source.generation, ready.publication_generation);
+            source.freshness.as_ref().expect("answer freshness").state
+        };
+        assert_eq!(read(), AnswerFreshnessState::Current);
+
+        std::fs::write(&path, changed).unwrap();
+        restore_stamp();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), stamp);
+        assert_eq!(read(), AnswerFreshnessState::Unconfirmed);
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read(), AnswerFreshnessState::Unconfirmed);
+
+        std::fs::write(&path, original).unwrap();
+        restore_stamp();
+        std::fs::rename(&path, repo.path().join("renamed.rs")).unwrap();
+        assert_eq!(read(), AnswerFreshnessState::Unconfirmed);
+
+        std::fs::write(&path, original).unwrap();
+        restore_stamp();
+        let mut replacement = tempfile::NamedTempFile::new_in(repo.path()).unwrap();
+        std::io::Write::write_all(&mut replacement, changed).unwrap();
+        replacement.as_file().set_modified(stamp).unwrap();
+        replacement.persist(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), stamp);
+        assert_eq!(read(), AnswerFreshnessState::Unconfirmed);
+
+        shared.reload(repo.path()).unwrap();
+        assert!(
+            shared.published_generation().publication_generation > ready.publication_generation
+        );
+        assert_eq!(read(), AnswerFreshnessState::Unconfirmed);
+    }
+
+    #[test]
+    fn exact_disk_fallback_receipt_does_not_expose_a_masked_value() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join("src")).unwrap();
+        std::fs::write(repo.path().join("src/lib.rs"), "fn ready() {}\n").unwrap();
+        let backend = LocalCodeBackend::open_read_only(repo.path()).unwrap();
+        let (pinned, _) = backend.snapshot_pair().unwrap();
+        let synthetic = ["sk", "proj", &"0123456789".repeat(5)].join("-");
+        let key = ["OPENAI_API", "_KEY"].concat();
+        std::fs::write(repo.path().join("src/.env"), format!("{key}={synthetic}\n")).unwrap();
+        assert!(pinned.live.get_file("src/.env").is_none());
+
+        let result = backend
+            .execute_op_with_completeness(
+                CodeReadOp::FileContent,
+                json!({"path": "src/.env"}).as_object().unwrap().clone(),
+                &BTreeSet::new(),
+            )
+            .unwrap();
+        let rendered = result.value["content"].as_str().unwrap();
+        assert!(!rendered.contains(&synthetic));
+        assert!(rendered.contains(&"*".repeat(synthetic.len())));
+        assert!(
+            !serde_json::to_string(&result.receipt)
+                .unwrap()
+                .contains(&synthetic)
+        );
+        let project = result.receipt.project().expect("disk read root receipt");
+        assert_eq!(project.generation, pinned.publication_generation);
+        assert_eq!(project.freshness.as_ref().unwrap().scope, "disk_file");
     }
 
     #[test]

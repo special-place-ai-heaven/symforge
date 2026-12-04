@@ -736,7 +736,13 @@ impl SymForgeServer {
             } else {
                 None
             };
+            let authority = self
+                .index
+                .with_admitted_replay_source(|_, _, authority| Arc::clone(authority))
+                .ok()
+                .flatten();
             let backend = LocalCodeBackend::new(shared, repo_root, self.project_name.clone(), None)
+                .with_source_authority(authority)
                 .for_project_binding(Arc::clone(&project_binding));
             (backend, project_binding, fixed_project_key)
         };
@@ -785,7 +791,7 @@ fn render_execute_call_result(
 
     clear_project_evidence();
     if let Some(evidence) = outcome.common_project_evidence() {
-        record_project_evidence(evidence.clone());
+        record_project_evidence(evidence);
     }
     let class = outcome.outcome_class();
     let text = if let Some(mut text) = outcome.lean_text.take() {

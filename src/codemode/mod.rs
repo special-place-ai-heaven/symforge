@@ -17,12 +17,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::protocol::result_status::OutcomeClass;
 
-pub(crate) use backend::execute_op_on_generation_until;
 pub use backend::{
     CodeBackendError, CodeReadBackend, CodeReadCompleteness, CodeReadResult, DaemonCodeBackend,
     DaemonCodeQueryRequest, DaemonCodeQueryResponse, LocalCodeBackend, SourceReceipt,
     WithheldFileEntry, WithheldReason, execute_op_on_generation,
 };
+pub(crate) use backend::{execute_op_on_generation_until, is_exact_read};
 pub use catalog::{
     CODE_READ_OPS, CODE_TOOL_OPS, CodeReadOp, CodeToolOp, render_idioms, render_stubs,
     render_stubs_filtered, render_tool_stubs,
@@ -216,20 +216,26 @@ pub struct ExecuteOutcome {
 impl ExecuteOutcome {
     pub(crate) fn common_project_evidence(
         &self,
-    ) -> Option<&crate::protocol::result_status::ProjectEvidence> {
+    ) -> Option<crate::protocol::result_status::ProjectEvidence> {
         let mut sources = self.receipts.iter().filter_map(|row| row.receipt.project());
         let first = sources.next()?;
         let root = first.canonical_root.as_deref()?;
         if !crate::protocol::result_status::project_evidence_matches_selector(first, None) {
             return None;
         }
-        sources
-            .all(|source| {
-                source.canonical_root.as_deref() == Some(root)
-                    && source.generation == first.generation
-                    && source.project_id == first.project_id
-            })
-            .then_some(first)
+        let mut common = first.clone();
+        for source in sources {
+            if source.canonical_root.as_deref() != Some(root)
+                || source.generation != first.generation
+                || source.project_id != first.project_id
+            {
+                return None;
+            }
+            if source.freshness != first.freshness {
+                common.freshness = None;
+            }
+        }
+        Some(common)
     }
 
     #[must_use]

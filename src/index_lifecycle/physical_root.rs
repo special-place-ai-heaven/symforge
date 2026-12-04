@@ -700,13 +700,7 @@ pub(crate) fn open_regular_beneath(
             message: "not a regular file".to_string(),
         });
     }
-    let mut options = cap_std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use cap_std::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    }
+    let options = open_nofollow_options(false);
     let file = match dir.open_with(target.relative(), &options) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -724,6 +718,82 @@ pub(crate) fn open_regular_beneath(
         });
     }
     Ok(Some((file, target.path())))
+}
+
+#[cfg(any(feature = "server", feature = "embed"))]
+fn open_nofollow_options(directory: bool) -> cap_std::fs::OpenOptions {
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        let directory = if directory { libc::O_DIRECTORY } else { 0 };
+        options.custom_flags(directory | libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let directory = if directory {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            0
+        };
+        options.custom_flags(directory | FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options
+}
+
+#[cfg(any(feature = "server", feature = "embed"))]
+fn open_stable_regular_beneath(
+    lease: &PhysicalRootLease,
+    relative: &Path,
+) -> Result<Option<(cap_std::fs::File, PathBuf)>, RootRefusal> {
+    let target = lease.resolve_beneath(relative)?;
+    let path = target.path();
+    let root = lease.capability()?;
+    let open = || -> std::io::Result<_> {
+        let mut dir = root.try_clone()?;
+        for component in target.relative().parent().into_iter().flat_map(Path::iter) {
+            let handle = dir
+                .open_with(component, &open_nofollow_options(true))?
+                .into_std();
+            let metadata = handle.metadata()?;
+            if !metadata.is_dir() || opened_reparse_point(&metadata) {
+                return Err(std::io::Error::other("not an ordinary directory"));
+            }
+            dir = Dir::from_std_file(handle);
+        }
+        let handle = dir
+            .open_with(target.leaf(), &open_nofollow_options(false))?
+            .into_std();
+        let metadata = handle.metadata()?;
+        if !metadata.is_file() || opened_reparse_point(&metadata) {
+            return Err(std::io::Error::other("not a regular file"));
+        }
+        Ok(cap_std::fs::File::from_std(handle))
+    };
+    match open() {
+        Ok(file) => Ok(Some((file, path))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(RootRefusal::Unreadable {
+            path,
+            message: error.to_string(),
+        }),
+    }
+}
+
+#[cfg(all(windows, any(feature = "server", feature = "embed")))]
+fn opened_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(all(not(windows), any(feature = "server", feature = "embed")))]
+fn opened_reparse_point(_metadata: &std::fs::Metadata) -> bool {
+    false
 }
 
 /// Nofollow metadata for a final entry, including a directory or special file.
@@ -881,9 +951,33 @@ pub(crate) fn observe_regular_beneath(
     relative: &Path,
     read_limit: Option<usize>,
 ) -> Result<Option<AnchoredRegularObservation>, RootRefusal> {
+    observe_regular_beneath_inner(lease, relative, read_limit, false)
+}
+
+#[cfg(feature = "server")]
+pub(crate) fn observe_stable_regular_beneath(
+    lease: &PhysicalRootLease,
+    relative: &Path,
+    read_limit: usize,
+) -> Result<Option<AnchoredRegularObservation>, RootRefusal> {
+    observe_regular_beneath_inner(lease, relative, Some(read_limit), true)
+}
+
+#[cfg(any(feature = "server", feature = "embed"))]
+fn observe_regular_beneath_inner(
+    lease: &PhysicalRootLease,
+    relative: &Path,
+    read_limit: Option<usize>,
+    require_bound_leaf: bool,
+) -> Result<Option<AnchoredRegularObservation>, RootRefusal> {
     use std::io::Read;
 
-    let Some((file, path)) = open_regular_beneath(lease, relative)? else {
+    let open = if require_bound_leaf {
+        open_stable_regular_beneath
+    } else {
+        open_regular_beneath
+    };
+    let Some((file, path)) = open(lease, relative)? else {
         return Ok(None);
     };
     let mut file = file.into_std();
@@ -935,6 +1029,27 @@ pub(crate) fn observe_regular_beneath(
             path,
             message: "regular file changed during observation".to_owned(),
         });
+    }
+    if require_bound_leaf {
+        let Some((current, _)) = open(lease, relative)? else {
+            return Ok(None);
+        };
+        let current = current.into_std();
+        let matches = (|| {
+            let metadata = current.metadata()?;
+            Ok::<_, std::io::Error>(
+                metadata.len() == before.len()
+                    && metadata.modified()? == modified
+                    && same_file::Handle::from_file(current)?
+                        == same_file::Handle::from_file(file)?,
+            )
+        })();
+        if !matches.is_ok_and(|matches| matches) {
+            return Err(RootRefusal::Unreadable {
+                path,
+                message: "regular file changed during observation".to_owned(),
+            });
+        }
     }
     Ok(Some(AnchoredRegularObservation {
         metadata: before.clone(),
