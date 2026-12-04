@@ -51,6 +51,7 @@ pub(crate) fn visit_read_paths(
 pub(crate) fn classify_read_path(path: &Path) -> Result<bool, CodeBackendError> {
     let absolute = path.is_absolute();
     if crate::paths::is_network_path(path)
+        || crate::discovery::is_device_or_special_namespace(path)
         || path.components().any(|component| match component {
             Component::ParentDir => true,
             Component::RootDir => !absolute,
@@ -68,6 +69,79 @@ pub(crate) fn classify_read_path(path: &Path) -> Result<bool, CodeBackendError> 
         ));
     }
     Ok(absolute)
+}
+
+pub(crate) fn discover_read_checkout(
+    path: &Path,
+) -> Result<crate::domain::RootBinding, CodeBackendError> {
+    use crate::domain::{RootCandidateSource, RootRequestMode, RootResolution, SourceAccessMode};
+
+    let refused = || {
+        CodeBackendError::refusal(
+            "project_routing",
+            "The absolute path does not name a local, ordinary Git checkout",
+        )
+    };
+    if !classify_read_path(path)?
+        || crate::paths::is_credential_directory_path(path)
+        || crate::discovery::path_is_hard_scope_excluded(path)
+    {
+        return Err(refused());
+    }
+
+    let path = dunce::simplified(path);
+    let mut ancestors: Vec<_> = path.ancestors().collect();
+    ancestors.reverse();
+    for ancestor in &ancestors {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(refused());
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                        return Err(refused());
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => return Err(refused()),
+        }
+    }
+    for ancestor in ancestors.into_iter().rev() {
+        let marker = match std::fs::symlink_metadata(ancestor.join(".git")) {
+            Ok(marker) => marker,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return Err(refused()),
+        };
+        if marker.file_type().is_symlink() || !(marker.is_file() || marker.is_dir()) {
+            return Err(refused());
+        }
+        let RootResolution::Bound(binding) = crate::discovery::resolve_root_candidate(
+            ancestor,
+            RootCandidateSource::GitAncestor,
+            RootRequestMode::Automatic,
+        ) else {
+            return Err(refused());
+        };
+        if binding.access_mode != SourceAccessMode::NormalProject
+            || crate::git::GitRepo::open_worktree_root(&binding.canonical_root).is_none()
+        {
+            return Err(refused());
+        }
+        return Ok(binding);
+    }
+    Err(refused())
 }
 
 pub(crate) fn relative_to_checkout(path: &Path, root: &Path) -> Option<PathBuf> {
@@ -146,20 +220,26 @@ pub(crate) fn admit_relative_read(
     let path = crate::index_lifecycle::guidance::read_gate::normalize_requested_path(
         &relative.to_string_lossy(),
     );
-    authority
+    let nested = authority
         .with_source_anchor_read(|lease| {
             if !path.is_empty() {
                 physical_root::entry_metadata_beneath(lease, relative)?;
-                physical_root::refuse_nested_repository(lease, relative)?;
+                return physical_root::has_nested_repository(lease, relative);
             }
-            Ok(())
+            Ok(false)
         })
         .map_err(|_| {
             CodeBackendError::refusal(
                 "invalid_path",
-                "The path crosses a link, nested checkout, or replaced repository root",
+                "The path crosses a link or replaced repository root",
             )
         })?;
+    if nested {
+        return Err(CodeBackendError::refusal(
+            "nested_checkout",
+            "The path belongs to a nested checkout",
+        ));
+    }
     if !path.is_empty() {
         read_gate::resolve_repo_path(root, &path)
             .map_err(|message| CodeBackendError::refusal("invalid_path", message))?;

@@ -845,22 +845,17 @@ pub(crate) fn entry_metadata_beneath(
 }
 
 #[cfg(feature = "server")]
-pub(crate) fn refuse_nested_repository(
+pub(crate) fn has_nested_repository(
     lease: &PhysicalRootLease,
     relative: &Path,
-) -> Result<(), RootRefusal> {
+) -> Result<bool, RootRefusal> {
     let directory = lease.capability()?;
     for ancestor in relative
         .ancestors()
         .take_while(|path| !path.as_os_str().is_empty())
     {
         match directory.symlink_metadata(ancestor.join(".git")) {
-            Ok(_) => {
-                return Err(RootRefusal::Unreadable {
-                    path: ancestor.to_path_buf(),
-                    message: "path belongs to a nested checkout".to_owned(),
-                });
-            }
+            Ok(_) => return Ok(true),
             Err(error)
                 if matches!(
                     error.kind(),
@@ -874,7 +869,7 @@ pub(crate) fn refuse_nested_repository(
             }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Confirm each component uses the exact name returned by the admitted

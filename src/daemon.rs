@@ -400,6 +400,7 @@ pub struct DaemonState {
     /// fail-closed — there is no "no token ⇒ allow" path. Making this a `String`
     /// (not `Option`) encodes the fail-closed invariant in the type system.
     auth_token: String,
+    loopback_read_admission_enabled: bool,
     /// Process-global coordination namespace used by daemon discovery and
     /// cross-project idempotency. None preserves the explicit fail-closed
     /// behavior when no durable control state is available.
@@ -503,6 +504,7 @@ struct SessionRecord {
     /// Session-private protocol state, partitioned by project while shared index
     /// and project metrics remain owned by the project instance.
     servers: HashMap<String, SymForgeServer>,
+    read_path_servers: HashMap<String, SymForgeServer>,
     client_name: String,
     pid: Option<u32>,
     opened_at: SystemTime,
@@ -520,6 +522,7 @@ impl Clone for SessionRecord {
             // Share the SAME working-set lock across clones (O(1), singular state).
             working_set: Arc::clone(&self.working_set),
             servers: self.servers.clone(),
+            read_path_servers: self.read_path_servers.clone(),
             client_name: self.client_name.clone(),
             pid: self.pid,
             opened_at: self.opened_at,
@@ -1307,6 +1310,7 @@ impl DaemonState {
             identity: current_daemon_identity(),
             started_at_unix_secs: now_epoch_millis() / 1000,
             auth_token,
+            loopback_read_admission_enabled: false,
             control_state_dir,
             governor: crate::sidecar::governor::RequestGovernor::new(),
             hook_impact_governor: crate::sidecar::governor::RequestGovernor::new(),
@@ -1673,6 +1677,7 @@ impl DaemonState {
             home_project_id: project_id.to_string(),
             working_set: Arc::new(RwLock::new(working_set)),
             servers: HashMap::from([(project_id.to_string(), server)]),
+            read_path_servers: HashMap::new(),
             client_name: request.client_name.clone(),
             pid: request.pid,
             opened_at: now,
@@ -2410,6 +2415,7 @@ impl DaemonState {
                 if replace_server {
                     session.servers.insert(project_id.to_string(), server);
                 }
+                session.read_path_servers.remove(project_id);
                 session
                     .working_set
                     .write()
@@ -2593,18 +2599,27 @@ impl DaemonState {
             }
         };
 
-        let slot = self
-            .projects
-            .read()
-            .get(&target_id)
-            .cloned()
-            .ok_or_else(|| format!("project '{target_id}' is not loaded in the daemon"))?;
         let server = session.servers.get(&target_id).cloned().ok_or_else(|| {
             format!(
                 "project '{target_id}' has no session server; reopen it with \
                  index_folder(path=...)"
             )
         })?;
+        self.runtime_from_session(&session, &target_id, server)
+    }
+
+    fn runtime_from_session(
+        &self,
+        session: &SessionRecord,
+        target_id: &str,
+        server: SymForgeServer,
+    ) -> Result<SessionRuntime, String> {
+        let slot = self
+            .projects
+            .read()
+            .get(target_id)
+            .cloned()
+            .ok_or_else(|| format!("project '{target_id}' is not loaded in the daemon"))?;
         let project_meta = slot.metadata.read();
         // C4c typed acquisition: dispatch requires the project's admission
         // slot to still be the live occupancy of its key. A project the
@@ -2624,7 +2639,7 @@ impl DaemonState {
             .collect();
         Ok(SessionRuntime {
             canonical_root: project_meta.canonical_root.clone(),
-            project_id: target_id.clone(),
+            project_id: target_id.to_owned(),
             session_id: session.session_id.clone(),
             index: project_meta.index.clone(),
             token_stats: Arc::clone(&project_meta.token_stats),
@@ -2646,7 +2661,8 @@ impl DaemonState {
     ) -> Result<SessionRuntime, crate::codemode::CodeBackendError> {
         use crate::codemode::CodeBackendError;
         use crate::codemode::read_routes::{
-            admit_relative_read, classify_read_path, relative_to_checkout, visit_read_paths,
+            admit_relative_read, classify_read_path, discover_read_checkout, relative_to_checkout,
+            visit_read_paths,
         };
         let default = self
             .runtime_for_target(session_id, explicit_project.or(default_project))
@@ -2660,6 +2676,7 @@ impl DaemonState {
             })?;
         let mut selected: Option<SessionRuntime> = None;
         let mut relative_path_present = false;
+        let allow_admission = self.loopback_read_admission_enabled && explicit_project.is_none();
         let conflicting_paths = || {
             CodeBackendError::refusal(
                 "project_routing",
@@ -2681,7 +2698,7 @@ impl DaemonState {
                 }
                 return Ok(());
             }
-            let target = default
+            let authorized = default
                 .working_set
                 .read()
                 .iter()
@@ -2694,44 +2711,171 @@ impl DaemonState {
                         relative,
                     ))
                 })
-                .max_by_key(|(depth, _, _)| *depth)
-                .ok_or_else(|| {
-                    CodeBackendError::refusal(
-                        "project_routing",
-                        "The absolute path is outside the repositories opened by this session",
-                    )
-                })?;
-            let (_, target_id, relative) = target;
-            if (explicit_project.is_some() || relative_path_present)
-                && target_id != default.project_id
-                || selected
-                    .as_ref()
-                    .is_some_and(|runtime| runtime.project_id != target_id)
-            {
-                return Err(conflicting_paths());
+                .max_by_key(|(depth, _, _)| *depth);
+            let check_target = |target_id: &str| {
+                if ((explicit_project.is_some() || relative_path_present)
+                    && target_id != default.project_id)
+                    || selected
+                        .as_ref()
+                        .is_some_and(|runtime| runtime.project_id != target_id)
+                {
+                    return Err(conflicting_paths());
+                }
+                Ok(())
+            };
+            if let Some((_, target_id, relative)) = authorized {
+                check_target(&target_id)?;
+                let runtime = self
+                    .runtime_for_target(session_id, Some(&target_id))
+                    .map_err(|message| CodeBackendError::refusal("project_routing", message))?;
+                let authority = runtime
+                    .index
+                    .with_admitted_replay_source(|_, _, authority| Arc::clone(authority))
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| {
+                        CodeBackendError::refusal(
+                            "project_routing",
+                            "The repository root is unverified",
+                        )
+                    })?;
+                match admit_relative_read(&runtime.canonical_root, &authority, &relative) {
+                    Ok(relative) => {
+                        selected = Some(runtime);
+                        *raw = relative;
+                        return Ok(());
+                    }
+                    Err(error) if allow_admission && error.kind == "nested_checkout" => {}
+                    Err(error) => return Err(error),
+                }
             }
-            if selected.is_none() {
-                selected = Some(
-                    self.runtime_for_target(session_id, Some(&target_id))
-                        .map_err(|message| CodeBackendError::refusal("project_routing", message))?,
-                );
+            if !allow_admission {
+                return Err(CodeBackendError::refusal(
+                    "project_routing",
+                    "The absolute path is outside the repositories opened by this session",
+                ));
             }
-            let runtime = selected.as_ref().expect("selected read runtime");
-            let authority = runtime
-                .index
-                .with_admitted_replay_source(|_, _, authority| Arc::clone(authority))
-                .ok()
-                .flatten()
-                .ok_or_else(|| {
-                    CodeBackendError::refusal(
-                        "project_routing",
-                        "The repository root is unverified",
-                    )
-                })?;
-            *raw = admit_relative_read(&runtime.canonical_root, &authority, &relative)?;
+            let binding = discover_read_checkout(path)?;
+            check_target(&binding.root_id.0)?;
+            let (runtime, relative) = self.admit_path_read(session_id, path, &binding)?;
+            selected = Some(runtime);
+            *raw = relative;
             Ok(())
         })?;
         Ok(selected.unwrap_or(default))
+    }
+
+    fn admit_path_read(
+        &self,
+        session_id: &str,
+        requested_path: &Path,
+        binding: &RootBinding,
+    ) -> Result<(SessionRuntime, String), crate::codemode::CodeBackendError> {
+        use crate::codemode::{CodeBackendError, read_routes};
+        let root = &binding.canonical_root;
+        let relative =
+            read_routes::relative_to_checkout(requested_path, root).ok_or_else(|| {
+                CodeBackendError::refusal(
+                    "invalid_path",
+                    "The path does not match the admitted checkout",
+                )
+            })?;
+        let authority = crate::index_lifecycle::activation::project_source_authority(root);
+        let relative = read_routes::admit_relative_read(root, &authority, &relative)?;
+        let project_id = &binding.root_id.0;
+        let slot = self
+            .ensure_project_slot_for_binding(session_id, binding)
+            .map_err(|_| {
+                CodeBackendError::refusal(
+                    "project_routing",
+                    "The checkout could not be loaded for reading",
+                )
+            })?;
+        let index = slot.metadata.read().index.clone();
+        let root_matches = index
+            .with_admitted_replay_source(|_, _, admitted| {
+                admitted.physical_root_stable_key() == authority.physical_root_stable_key()
+            })
+            .ok()
+            .flatten()
+            == Some(true)
+            && authority.verify_physical_root_anchor().is_ok();
+        if !root_matches {
+            let projects = self.projects.write();
+            let attached = self.sessions.read().get(session_id).is_some_and(|session| {
+                session.servers.contains_key(project_id)
+                    || session.read_path_servers.contains_key(project_id)
+            });
+            if !attached && let Some(slot) = projects.get(project_id) {
+                let mut project = slot.metadata.write();
+                if project.session_ids.remove(session_id) && project.session_ids.is_empty() {
+                    project.idle_since = Some(Instant::now());
+                }
+            }
+            return Err(CodeBackendError::refusal(
+                "invalid_path",
+                "The checkout root changed during read admission",
+            ));
+        }
+        let session = self.attach_path_read_server(session_id, project_id, &slot)?;
+        slot.activate();
+        let server = session
+            .servers
+            .get(project_id)
+            .or_else(|| session.read_path_servers.get(project_id))
+            .cloned()
+            .expect("attached read server");
+        let runtime = self
+            .runtime_from_session(&session, project_id, server)
+            .map_err(|message| CodeBackendError::refusal("project_routing", message))?;
+        Ok((runtime, relative))
+    }
+
+    fn attach_path_read_server(
+        &self,
+        session_id: &str,
+        project_id: &str,
+        slot: &Arc<ProjectSlot>,
+    ) -> Result<SessionRecord, crate::codemode::CodeBackendError> {
+        use crate::codemode::CodeBackendError;
+        let server = slot.server_for_session();
+        let projects = self.projects.read();
+        if !projects
+            .get(project_id)
+            .is_some_and(|current| Arc::ptr_eq(current, slot))
+        {
+            return Err(CodeBackendError::refusal(
+                "project_routing",
+                "The checkout was unloaded",
+            ));
+        }
+        slot.metadata
+            .write()
+            .session_ids
+            .insert(session_id.to_owned());
+        drop(projects);
+        let mut sessions = self.sessions.write();
+        let Some(session) = sessions.get_mut(session_id) else {
+            drop(sessions);
+            self.detach_project_membership(session_id, project_id);
+            return Err(CodeBackendError::refusal(
+                "unknown_session",
+                "The session closed during read admission",
+            ));
+        };
+        if !session.servers.contains_key(project_id)
+            && session
+                .read_path_servers
+                .get(project_id)
+                .is_none_or(|existing| {
+                    !Arc::ptr_eq(existing.index.data_plane(), server.index.data_plane())
+                })
+        {
+            session
+                .read_path_servers
+                .insert(project_id.to_owned(), server);
+        }
+        Ok(session.clone())
     }
 
     fn render_session_project_inventory(&self, session_id: &str) -> Option<String> {
@@ -5864,7 +6008,8 @@ pub async fn spawn_daemon_at(
     cleanup_daemon_runtime_files_at(control_state_dir);
 
     let listener = TcpListener::bind(daemon_socket_bind_address(&resolved_host)).await?;
-    let port = listener.local_addr()?.port();
+    let listen_address = listener.local_addr()?;
+    let port = listen_address.port();
 
     // Establish the fail-closed auth token and persist it BEFORE the port file.
     // Clients discover the daemon via the port file and then read the token file;
@@ -5879,10 +6024,9 @@ pub async fn spawn_daemon_at(
     // (see `unrecorded_daemon_pid`).
     DAEMON_BOUND.store(true, std::sync::atomic::Ordering::Release);
 
-    let state = Arc::new(DaemonState::with_token_at(
-        auth_token,
-        control_state_dir.clone(),
-    ));
+    let mut state = DaemonState::with_token_at(auth_token, control_state_dir.clone());
+    state.loopback_read_admission_enabled = listen_address.ip().is_loopback();
+    let state = Arc::new(state);
     let app = build_router(Arc::clone(&state));
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -6685,18 +6829,24 @@ async fn call_tool_handler(
             let routing = Arc::clone(&state);
             let routing_session = session_id.clone();
             let mut input = std::mem::take(args);
-            let (selected, input) = tokio::task::spawn_blocking(move || {
-                let selected = routing.runtime_for_read_paths(
-                    &routing_session,
-                    op,
-                    &mut input,
-                    explicit.as_deref(),
-                    None,
-                );
-                (selected, input)
-            })
-            .await
-            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+            let (selected, input) = state
+                .governor
+                .execute_non_abortable("named-read-route", async move {
+                    tokio::task::spawn_blocking(move || {
+                        let selected = routing.runtime_for_read_paths(
+                            &routing_session,
+                            op,
+                            &mut input,
+                            explicit.as_deref(),
+                            None,
+                        );
+                        (selected, input)
+                    })
+                    .await
+                })
+                .await
+                .map_err(|error| (StatusCode::GATEWAY_TIMEOUT, error.to_string()))?
+                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
             runtime = match selected {
                 Ok(selected) => selected,
                 Err(error) => {
@@ -11382,6 +11532,177 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_code_query_admits_an_unopened_normal_checkout_for_reads_only() {
+        use crate::codemode::{CodeReadOp, DaemonCodeQueryRequest, DaemonCodeQueryResponse};
+        let _env = env_lock().await;
+        let home = TempDir::new().unwrap();
+        let a = project_dir("symforge-path-read-home");
+        let b = project_dir("symforge-path-read-git");
+        let output = crate::process_util::hidden_command("git")
+            .args(["init", "--quiet"])
+            .current_dir(b.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        std::fs::write(
+            a.path().join("src/lib.rs"),
+            "pub fn path_read_home_marker() {}\n",
+        )
+        .unwrap();
+        let source = b.path().join("src/lib.rs");
+        std::fs::write(&source, "pub fn path_read_sibling_marker() {}\n").unwrap();
+        let handle = spawn_test_daemon("127.0.0.1", home.path()).await.unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", handle.port);
+        let client = authed_client(&handle);
+        let a_open = handle
+            .state
+            .open_project_session(OpenProjectRequest {
+                project_root: a.path().display().to_string(),
+                client_name: "path-read-fixture".to_owned(),
+                pid: None,
+            })
+            .unwrap();
+        let b_id = project_key(&b.path().canonicalize().unwrap());
+        assert!(!handle.state.projects.read().contains_key(&b_id));
+        let query = |path: &Path| DaemonCodeQueryRequest {
+            op: CodeReadOp::FileContent,
+            kwargs: serde_json::json!({"path": path})
+                .as_object()
+                .unwrap()
+                .clone(),
+            project: None,
+            default_project: None,
+            already_listed: Default::default(),
+            timeout_ms: Some(20_000),
+        };
+        let request = |query: DaemonCodeQueryRequest| {
+            let client = client.clone();
+            let url = format!("{endpoint}/v1/sessions/{}/code-query", a_open.session_id);
+            async move {
+                client
+                    .post(url)
+                    .header(CODE_QUERY_REVISION_HEADER, CODE_QUERY_REVISION)
+                    .json(&query)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json::<DaemonCodeQueryResponse>()
+                    .await
+                    .unwrap()
+            }
+        };
+        let (first, second) = tokio::join!(request(query(&source)), request(query(&source)));
+        let mut generation = None;
+        for result in [first, second] {
+            let DaemonCodeQueryResponse::Ok { value, receipt, .. } = result else {
+                panic!("read-only admission refused: {result:?}");
+            };
+            assert!(
+                value["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("path_read_sibling_marker")
+            );
+            let evidence = receipt.project().unwrap();
+            assert_eq!(evidence.project_id, b_id);
+            assert_eq!(evidence.index_files, 1);
+            assert_eq!(
+                evidence.freshness.as_ref().unwrap().state,
+                crate::protocol::result_status::AnswerFreshnessState::Current
+            );
+            assert_eq!(
+                *generation.get_or_insert(evidence.generation),
+                evidence.generation
+            );
+        }
+        let again = request(query(Path::new("src/lib.rs"))).await;
+        let DaemonCodeQueryResponse::Ok { value, receipt, .. } = again else {
+            panic!("relative read failed: {again:?}");
+        };
+        assert!(
+            value["content"]
+                .as_str()
+                .unwrap()
+                .contains("path_read_home_marker")
+        );
+        assert_eq!(receipt.project().unwrap().project_id, a_open.project_id);
+        assert!(
+            handle
+                .state
+                .runtime_for_target(&a_open.session_id, Some(&b_id))
+                .is_err()
+        );
+        assert!(!handle.state.set_active_project(&a_open.session_id, &b_id));
+        let body = client
+            .post(format!(
+                "{endpoint}/v1/sessions/{}/tools/search_symbols",
+                a_open.session_id
+            ))
+            .json(&serde_json::json!({"query":"path_read_sibling_marker", "projects":["*"]}))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!body.contains("src/lib.rs"), "{body}");
+        let mut explicit = query(&source);
+        explicit.project = Some(b_id.clone());
+        assert!(matches!(
+            request(explicit).await,
+            DaemonCodeQueryResponse::Error { .. }
+        ));
+        handle.state.close_session(&a_open.session_id);
+        let slot = handle.state.projects.read().get(&b_id).cloned().unwrap();
+        assert!(slot.metadata.read().session_ids.is_empty());
+        let _ = handle.shutdown_tx.send(());
+    }
+
+    #[test]
+    fn test_path_read_admission_drops_membership_when_session_closes_during_load() {
+        let state = Arc::new(DaemonState::new());
+        let home = project_dir("symforge-path-close-home");
+        let other = project_dir("symforge-path-close-other");
+        let opened = state
+            .open_project_session(OpenProjectRequest {
+                project_root: home.path().display().to_string(),
+                client_name: "path-close-test".to_owned(),
+                pid: None,
+            })
+            .unwrap();
+        let root = other.path().canonicalize().unwrap();
+        let id = project_key(&root);
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(0);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
+        let worker_state = Arc::clone(&state);
+        let session_id = opened.session_id.clone();
+        let project_id = id.clone();
+        let worker = std::thread::spawn(move || {
+            let slot = worker_state
+                .ensure_project_slot_for_session_with(&session_id, &project_id, || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    ProjectInstance::load_for_session_open(&root)
+                })
+                .unwrap();
+            worker_state
+                .attach_path_read_server(&session_id, &project_id, &slot)
+                .err()
+                .unwrap()
+                .kind
+        });
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(state.close_session(&opened.session_id).is_some());
+        release_tx.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), "unknown_session");
+        let slot = state.projects.read().get(&id).cloned().unwrap();
+        assert!(slot.metadata.read().session_ids.is_empty());
+        assert!(slot.metadata.read().idle_since.is_some());
+    }
+
     // ── Locked contract — default open ACTIVATES the target, keeps the working set ───
     #[test]
     fn test_default_index_folder_open_activates_and_keeps_working_set() {
@@ -11739,7 +12060,8 @@ mod tests {
             EnvVarGuard::set_str(crate::protocol::tools::PROTECTED_ROOT_OVERRIDE_ENV, "1");
         let home_a = project_dir("symforge-protected-session-a");
         let home_b = project_dir("symforge-protected-session-b");
-        let state = DaemonState::new();
+        let mut state = DaemonState::new();
+        state.loopback_read_admission_enabled = true;
         let session_a = state
             .open_project_session(OpenProjectRequest {
                 project_root: home_a.path().display().to_string(),
@@ -11758,6 +12080,15 @@ mod tests {
         let fixture = TempDir::new().expect("protected-root fixture parent");
         let protected = fixture.path().join("System32");
         std::fs::create_dir(&protected).expect("create modeled protected root");
+        assert!(
+            crate::process_util::hidden_command("git")
+                .args(["init", "--quiet"])
+                .current_dir(&protected)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
         std::fs::write(
             protected.join("lib.rs"),
             "pub fn protected_session_symbol() {}\n",
@@ -11821,6 +12152,21 @@ mod tests {
                 .runtime_for_target(&session_b.session_id, Some(&protected_name))
                 .is_err(),
             "a protected project alias must not address another session's membership"
+        );
+        let mut absolute = serde_json::json!({"path":protected.join("lib.rs")})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(
+            state
+                .runtime_for_read_paths(
+                    &session_b.session_id,
+                    crate::codemode::CodeReadOp::FileContent,
+                    &mut absolute,
+                    None,
+                    None,
+                )
+                .is_err()
         );
 
         let refused_b = {
@@ -13575,6 +13921,7 @@ mod tests {
                 home_project_id: "missing-project".to_string(),
                 working_set: Arc::new(RwLock::new(WorkingSet::new())),
                 servers: HashMap::new(),
+                read_path_servers: HashMap::new(),
                 client_name: "codex".to_string(),
                 pid: Some(777),
                 opened_at: SystemTime::now(),
