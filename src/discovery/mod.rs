@@ -3277,7 +3277,11 @@ where
             .and_then(|()| {
                 let empty_ignore = std::fs::symlink_metadata(project_directory.join(".gitignore"))
                     .is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0);
-                if empty_ignore {
+                if empty_ignore
+                    && !crate::live_index::persist::project_local_snapshot_paths_are_git_hidden(
+                        &project_directory,
+                    )
+                {
                     Err(AccessErrorKind::InvalidData)
                 } else {
                     Ok(())

@@ -2050,6 +2050,15 @@ fn refuse_snapshot_paths(
     Ok(())
 }
 
+pub(crate) fn project_local_snapshot_paths_are_git_hidden(state_dir: &Path) -> bool {
+    let final_path = state_dir.join(INDEX_FILENAME);
+    let temp_path = next_snapshot_temp_path(state_dir);
+    let Ok(visibility) = RawWriteGitVisibility::discover(state_dir) else {
+        return false;
+    };
+    refuse_snapshot_paths(visibility.as_ref(), &final_path, &temp_path).is_ok()
+}
+
 fn write_snapshot(
     snapshot: IndexSnapshot,
     state_dir: &ProjectStateDir,
@@ -6451,6 +6460,60 @@ mod tests {
             0
         );
         assert!(super::load_snapshot(root, &resolve()).is_some());
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn ignored_project_state_with_empty_local_ignore_keeps_project_checkpoint() {
+        use crate::protocol::SymForgeServer;
+        use crate::protocol::tools::CheckpointNowInput;
+        use rmcp::handler::server::wrapper::Parameters;
+
+        let project = TempDir::new().unwrap();
+        let storage = TempDir::new().unwrap();
+        let root = project.path();
+        let repository = git2::Repository::init(root).unwrap();
+        set_empty_global_excludes(&repository, root);
+        std::fs::write(root.join(".gitignore"), "/.symforge/\n").unwrap();
+        std::fs::write(root.join("lib.rs"), "pub fn probe() {}\n").unwrap();
+        let local = root.join(".symforge");
+        std::fs::create_dir(&local).unwrap();
+        std::fs::File::create(local.join(".gitignore")).unwrap();
+        let binding = artifact_binding(root, SourceAccessMode::NormalProject);
+        let private = storage.path().join("project");
+        let original = project_local_placement(root);
+        let index = LiveIndex::load_for_state_placement(root, &original).unwrap();
+        super::checkpoint_shared_index(&index, root, &original).unwrap();
+        let placement = crate::discovery::resolve_state_placement_with(
+            &binding,
+            Some(private.clone()),
+            |directory| std::fs::create_dir_all(directory).map_err(|_| AccessErrorKind::Other),
+        );
+        assert_eq!(placement, original);
+        assert!(super::load_snapshot(root, &placement).is_some());
+        let server = SymForgeServer::new_with_state_placement(
+            index,
+            "fixture".to_string(),
+            Arc::new(parking_lot::Mutex::new(
+                crate::watcher::WatcherInfo::default(),
+            )),
+            Some(root.to_path_buf()),
+            Some(placement.clone()),
+            None,
+        );
+
+        let receipt = server
+            .checkpoint_now(Parameters(CheckpointNowInput {
+                verify_after_write: Some(true),
+                export_artifact: Some(true),
+            }))
+            .await;
+
+        assert!(receipt.starts_with("Checkpoint complete"), "{receipt}");
+        assert!(local.join(INDEX_FILENAME).is_file());
+        assert!(local.join("index.bin.zst").is_file());
+        assert!(!private.join(INDEX_FILENAME).exists());
+        assert!(super::load_snapshot(root, &placement).is_some());
     }
 
     #[test]
