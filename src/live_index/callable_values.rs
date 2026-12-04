@@ -19,7 +19,6 @@ pub(crate) type CallableValueIndex = HashMap<String, Arc<CallableFacts>>;
 pub(super) struct ResolvedValue<'a> {
     pub(super) path: &'a str,
     pub(super) reference: &'a ReferenceRecord,
-    pub(super) definition_path: &'a str,
     pub(super) definition_range: (u32, u32),
 }
 
@@ -273,7 +272,6 @@ impl LiveIndex {
                     Some(ResolvedValue {
                         path,
                         reference: &candidate.reference,
-                        definition_path,
                         definition_range: *definition_range,
                     })
                 })

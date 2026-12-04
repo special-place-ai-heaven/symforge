@@ -499,20 +499,6 @@ struct SessionRecord {
     /// does — reconnect verifies home identity against it, and health renders
     /// home and active distinctly.
     home_project_id: String,
-    /// Per-session copy-on-write working set (Feature 012). Seeded on open with a
-    /// SINGLE entry — the active project + its interned shared base + an EMPTY
-    /// overlay — and grown by additive opens. The CROSS-PROJECT read route reads
-    /// it (Phase 3) and LAZILY REFRESHES each targeted entry's base when the
-    /// project's published index has advanced (B2/D12,
-    /// `refresh_working_set_bases`); the single-active path never touches it. NO
-    /// code path writes into its overlay (the no-overlay-writes invariant that
-    /// keeps Principle I airtight). `Arc<RwLock>` is mandatory: `SessionRecord` is
-    /// cloned on every `session_runtime` call and `WorkingSet: Clone` deep-clones
-    /// overlays, so the `Arc` keeps the clone O(1) and the overlay state singular.
-    /// Cache census (C4c): entries hold interned bases pinned per
-    /// publication; every cross-project read lazily re-fences its targeted
-    /// entry against the CURRENT published index (B2/D12) before serving,
-    /// and no path writes into the overlay.
     working_set: Arc<RwLock<WorkingSet>>,
     /// Session-private protocol state, partitioned by project while shared index
     /// and project metrics remain owned by the project instance.
@@ -1255,9 +1241,7 @@ struct SessionRuntime {
     /// (B2/D12, `DaemonState::refresh_working_set_bases`, called from
     /// `call_tool_handler` before the read). The single active-project path NEVER
     /// reads or refreshes this (it dispatches to `server` as before), so
-    /// single-project behavior is byte-identical and frecency-neutral. No overlay
-    /// is written. The active project's id for the targeting contract is
-    /// `project_id` above (the default target when neither param is supplied).
+    /// single-project behavior is byte-identical and frecency-neutral.
     /// Cache census (C4c): same adjudication as `SessionRecord::working_set`
     /// — this is the same `Arc`, re-fenced per read via B2/D12.
     working_set: Arc<RwLock<WorkingSet>>,
@@ -1426,8 +1410,7 @@ impl DaemonState {
     ///
     /// SC-002 preserved: `intern_base_refresh` REPLACES the map value for the key
     /// (one Arc per `BaseKey`). FRECENCY-NEUTRAL: no edit-commit hook fires on this
-    /// read path. `working_set.add` re-attaches a fresh empty overlay fenced to the
-    /// new base, so no `StaleOverlay` skip (US1 overlays are empty).
+    /// read path.
     fn refresh_working_set_bases(&self, working_set: &Arc<RwLock<WorkingSet>>, targets: &Targets) {
         // (1) Snapshot the targeted entries' (project_id, base-index Arc) under the
         // session's own working_set read lock, then DROP it before any daemon lock.
@@ -1490,20 +1473,13 @@ impl DaemonState {
             .map(|(project_id, candidate)| (project_id, self.intern_base_refresh(candidate)))
             .collect();
 
-        // (4) Swap each refreshed base into the working set under its own write
-        // lock — NO daemon-map lock held here. `add` replaces the entry with a
-        // fresh empty overlay re-fenced to the new base (no StaleOverlay skip).
         let mut ws = working_set.write();
         for (project_id, base) in fresh {
-            // ponytail: ws.add attaches a fresh EMPTY overlay — correct because
-            // overlays are always empty (the session-private overlay writer track
-            // was retired 2026-06-29; see docs/superpowers/specs/
-            // 2026-06-29-overlay-track-retirement-design.md). If a real overlay
-            // writer is ever reintroduced, this must rebase the uncommitted deltas
-            // instead, or it silently drops them on every freshness refresh.
-            ws.add(project_id, base);
+            if let Some(entry) = ws.get_mut(&project_id) {
+                entry.base = base;
+            }
         }
-        drop(ws); // release working_set before sweeping the bases table
+        drop(ws);
 
         // (5) GC orphaned bases. A genuine commit-advance changes BaseKey.commit,
         // so step (3)/(4) interned the snapshot under a NEW key and replaced the
@@ -2310,7 +2286,7 @@ impl DaemonState {
     ///    a snapshot failure does NOT roll back the in-memory open, it degrades
     ///    the checkpoint receipt and leaves any prior valid snapshot in place;
     /// 4. attach the project to the session working set with a freshly interned
-    ///    base (fresh EMPTY overlay — the no-overlay-writes invariant holds).
+    ///    base.
     ///
     /// LOCK ORDER (`bases -> projects -> sessions`) is preserved: the reload and
     /// checkpoint run with no registry lock held; the attach helper interns the
@@ -2398,8 +2374,7 @@ impl DaemonState {
     /// Feature 012 (Phase 2): add an already-loaded project to a session's working
     /// set as an additional, non-active project. Returns `false` if the session or
     /// the project is unknown. The base is interned FIRST (no session lock held)
-    /// to preserve the `bases -> projects -> sessions` order; a fresh EMPTY overlay
-    /// is attached (no overlay write). Idempotent: re-adding refreshes the entry.
+    /// to preserve the `bases -> projects -> sessions` order.
     ///
     /// Two lifecycle hardenings (recovered findings #14/#16):
     /// - a session-local server whose `SharedIndex` no longer matches the slot's
@@ -2468,7 +2443,7 @@ impl DaemonState {
     /// its working set. Returns `false` if the session is unknown or `project_id`
     /// is not an open working-set entry (cannot activate a project that is not
     /// open). Only flips `active_project_id`; the working set is untouched (the
-    /// target entry already exists). No overlay is written.
+    /// target entry already exists).
     ///
     /// Production caller: `index_folder_for_session` activates on the default
     /// (non-`add`) spelling, after the open has attached the project.
@@ -7490,9 +7465,6 @@ fn reject_unsupported_cross_project_scoping(
 /// single project is targeted). This is reached ONLY when `targets` is not the
 /// single active project; the active-project path never enters here.
 ///
-/// Read-only by construction: it calls the overlay-aware `WorkingSet` search
-/// methods, which never mutate an overlay (the no-overlay-writes invariant).
-///
 /// SCOPING (B1): the cross-project path builds the SAME `SymbolSearchOptions`/
 /// `TextSearchOptions` the single-project path builds (via
 /// `search_symbols_options_from_input` / `search_text_options_from_input`) and
@@ -10962,6 +10934,8 @@ mod tests {
             output.contains("added to working set"),
             "additive open should report working-set addition: {output}"
         );
+        let project_b_id =
+            project_key(&canonical_project_root(project_b.path()).expect("canonical b"));
 
         let sessions = state.sessions.read();
         let session = sessions.get(&opened.session_id).expect("session");
@@ -10969,15 +10943,8 @@ mod tests {
         assert_eq!(session.active_project_id, active_a, "A still active");
         let ws = session.working_set.read();
         assert_eq!(ws.len(), 2, "working set has A and B after additive open");
-        // Both overlays remain EMPTY (no-overlay-writes invariant).
-        for entry in ws.iter() {
-            assert_eq!(
-                entry.overlay.delta_count(),
-                0,
-                "no overlay write on additive open (project {})",
-                entry.project_id
-            );
-        }
+        assert!(ws.get(&active_a).is_some());
+        assert!(ws.get(&project_b_id).is_some());
     }
 
     /// Task 4 resolver: omission -> home; explicit id -> target; unique display
@@ -11146,13 +11113,8 @@ mod tests {
             .get(&project_b_id)
             .expect("working set gains newly opened project B");
         assert_eq!(
-            entry.overlay.delta_count(),
-            0,
-            "opened-project overlay must be empty"
-        );
-        assert!(
-            entry.overlay.is_valid_against(&entry.base),
-            "re-seeded overlay fenced to its base"
+            entry.base.key.canonical_root,
+            canonical_project_root(project_b.path()).expect("canonical b")
         );
     }
 
@@ -15003,6 +14965,15 @@ mod tests {
         .expect("write source a");
         std::fs::write(&b_source, "pub fn xproj_marker_beta() -> u32 { 2 }\n")
             .expect("write source b");
+        let b_duplicate_path = "src/a_ix13.rs";
+        let b_duplicate = project_b.path().join(b_duplicate_path);
+        let duplicate_source = "pub fn ix13_shared_extra() {}\n\
+                                pub fn ix13_shared() {}\n\
+                                fn call_one() { ix13_shared(); let _ = \"ix13_text_one\"; }\n\
+                                fn call_two() { ix13_shared(); let _ = \"ix13_text_two\"; }\n";
+        std::fs::write(project_a.path().join("src/z_ix13.rs"), duplicate_source)
+            .expect("write duplicate fixture in A");
+        std::fs::write(&b_duplicate, duplicate_source).expect("write duplicate fixture in B");
 
         let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
             .await
@@ -15059,6 +15030,78 @@ mod tests {
         .expect("index B request")
         .error_for_status()
         .expect("index B status");
+
+        let duplicate_queries = [
+            (
+                "search_symbols",
+                serde_json::json!({ "query": "ix13_shared", "projects": ["*"] }),
+                "matches",
+                "  2: fn ix13_shared  (src/z_ix13.rs)\n  1: fn ix13_shared_extra  (src/z_ix13.rs)\n",
+                "  2: fn ix13_shared  (src/a_ix13.rs)\n  1: fn ix13_shared_extra  (src/a_ix13.rs)\n",
+            ),
+            (
+                "search_text",
+                serde_json::json!({ "query": "ix13_text", "projects": ["*"] }),
+                "text matches",
+                "src/z_ix13.rs\n  3: fn call_one() { ix13_shared(); let _ = \"ix13_text_one\"; }\n  \
+                 4: fn call_two() { ix13_shared(); let _ = \"ix13_text_two\"; }\n",
+                "src/a_ix13.rs\n  3: fn call_one() { ix13_shared(); let _ = \"ix13_text_one\"; }\n  \
+                 4: fn call_two() { ix13_shared(); let _ = \"ix13_text_two\"; }\n",
+            ),
+            (
+                "find_references",
+                serde_json::json!({ "name": "ix13_shared", "kind": "call", "projects": ["*"] }),
+                "references",
+                "  src/z_ix13.rs:3 [Call] ix13_shared\n  src/z_ix13.rs:4 [Call] ix13_shared\n",
+                "  src/a_ix13.rs:3 [Call] ix13_shared\n  src/a_ix13.rs:4 [Call] ix13_shared\n",
+            ),
+        ];
+        let b_index = {
+            let projects = handle.state.projects.read();
+            let slot = projects.get(&project_b_id).expect("project B loaded");
+            slot.metadata.read().index.shared()
+        };
+        for b_present in [true, false] {
+            if !b_present {
+                let mut publications = b_index.subscribe_publications();
+                let generation_before = b_index.published_generation().publication_generation;
+                std::fs::remove_file(&b_duplicate).expect("delete duplicate fixture in B");
+                tokio::time::timeout(
+                    Duration::from_secs(15),
+                    publications.wait_for(|_| {
+                        let published = b_index.published_generation();
+                        published.publication_generation > generation_before
+                            && published.live.get_file(b_duplicate_path).is_none()
+                    }),
+                )
+                .await
+                .expect("watcher did not publish B's deletion within 15 seconds")
+                .expect("B's publication channel closed");
+            }
+
+            for (tool, params, label, a_rows, b_rows) in &duplicate_queries {
+                let body = http
+                    .post(format!("{base_url}/v1/sessions/{session_id}/tools/{tool}"))
+                    .json(params)
+                    .send()
+                    .await
+                    .expect("cross-project request")
+                    .error_for_status()
+                    .expect("cross-project status")
+                    .text()
+                    .await
+                    .expect("cross-project body");
+                let count = if b_present { 4 } else { 2 };
+                let mut expected = format!(
+                    "{count} {label} across projects\n\n── project: {} ──\n{a_rows}",
+                    opened.project_id
+                );
+                if b_present {
+                    expected.push_str(&format!("\n── project: {project_b_id} ──\n{b_rows}"));
+                }
+                assert_eq!(body, expected, "{tool}, B fixture present: {b_present}");
+            }
+        }
 
         // Baseline cross-read: B's ORIGINAL symbol present, the new one absent.
         let baseline = http
