@@ -5450,16 +5450,16 @@ impl SymForgeServer {
                 return "Checkpoint failed: no repository root configured.".to_string();
             }
         };
-        let state_placement = match self.capture_state_placement() {
-            Some(placement) => placement,
-            None => {
-                *self.persistence_health.write() = crate::domain::CapabilityStatus::Unavailable {
-                    reason: crate::domain::CapabilityUnavailableReason::PersistentStateUnavailable,
-                };
-                record_read_outcome(ReadOutcome::Found);
-                return "Checkpoint unavailable: persistence_unavailable; applied=false; no resolved project state placement."
-                    .to_string();
-            }
+        let Some(state_placement) = self
+            .capture_state_placement()
+            .filter(|placement| placement.directory().is_some())
+        else {
+            *self.persistence_health.write() = crate::domain::CapabilityStatus::Unavailable {
+                reason: crate::domain::CapabilityUnavailableReason::PersistentStateUnavailable,
+            };
+            record_read_outcome(ReadOutcome::Found);
+            return "Checkpoint unavailable: persistence_unavailable; applied=false; no durable project state placement."
+                .to_string();
         };
         let index = self.index.shared();
         let checkpoint_root = repo_root.clone();

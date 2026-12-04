@@ -1100,6 +1100,96 @@ async fn additive_index_folder_keeps_daemon_code_execute_bound_to_home_project()
 }
 
 #[tokio::test]
+async fn memory_only_checkpoint_is_a_normal_result_in_direct_and_code_mode() {
+    use symforge::domain::StatePlacement;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools =
+        stel_surface_env::EnvVarGuard::set("SYMFORGE_TOOLS", "code_execute,checkpoint_now");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let source = format!("pub fn probe_{}() {{}}\n", std::process::id());
+    std::fs::write(root.join("lib.rs"), source).unwrap();
+    let placement = StatePlacement::MemoryOnly {
+        failures: Vec::new(),
+    };
+    let index = LiveIndex::load_for_state_placement(root, &placement).unwrap();
+    let server = SymForgeServer::new_with_state_placement(
+        index,
+        "fixture".to_string(),
+        Arc::new(Mutex::new(WatcherInfo::default())),
+        Some(root.to_path_buf()),
+        Some(placement),
+        None,
+    );
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let server_task = tokio::spawn(async move {
+        let service = rmcp::serve_server(server, server_io).await.unwrap();
+        service.waiting().await.unwrap();
+    });
+    let (reader, mut writer) = tokio::io::split(client_io);
+    let mut lines = BufReader::new(reader).lines();
+    let mut accepted = [false; 2];
+    for request in [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "checkpoint-test", "version": "0.1.0"},
+        }}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "checkpoint_now", "arguments": {},
+        }}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+            "name": "code_execute", "arguments": {"code": "checkpoint = checkpoint_now()\n{\"checkpoint\": checkpoint}"},
+        }}),
+    ] {
+        writer
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let Some(id) = request["id"].as_u64() else {
+            continue;
+        };
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["id"], id);
+        if id == 1 {
+            continue;
+        }
+        let result = &response["result"];
+        let content = result["content"][0]["text"].as_str().unwrap();
+        let message = if id == 3 {
+            let body: Value = serde_json::from_str(content).unwrap();
+            let checkpoint = &body["value"]["checkpoint"];
+            checkpoint
+                .as_str()
+                .or_else(|| checkpoint["message"].as_str())
+                .unwrap_or_default()
+                .to_owned()
+        } else {
+            content.to_owned()
+        };
+        accepted[(id - 2) as usize] = result["isError"] != true
+            && result["_meta"]["symforge/result_status"]["outcome_class"] == "found"
+            && message.contains("applied=false")
+            && message.contains("persistence_unavailable");
+    }
+    writer.shutdown().await.unwrap();
+    drop(writer);
+    drop(lines);
+    server_task.await.unwrap();
+    assert_eq!(accepted, [true; 2]);
+    assert!(!root.join(".symforge/index.bin").exists());
+}
+
+#[tokio::test]
 async fn nested_checkpoint_failure_is_outer_error_and_success_is_verified() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
