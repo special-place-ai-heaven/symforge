@@ -3273,7 +3273,17 @@ where
         UserLocalPlacementReason::ExplicitProtected
     } else {
         let project_directory = binding.canonical_root.join(".symforge");
-        match prepare_state_directory_with(&project_directory, &mut prepare) {
+        let project_placement = prepare_state_directory_with(&project_directory, &mut prepare)
+            .and_then(|()| {
+                let empty_ignore = std::fs::symlink_metadata(project_directory.join(".gitignore"))
+                    .is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0);
+                if empty_ignore {
+                    Err(AccessErrorKind::InvalidData)
+                } else {
+                    Ok(())
+                }
+            });
+        match project_placement {
             Ok(()) => {
                 return StatePlacement::ProjectLocal {
                     directory: crate::domain::ProjectStateDir::new(project_directory),

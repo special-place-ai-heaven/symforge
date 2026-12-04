@@ -6260,6 +6260,66 @@ mod tests {
         assert_no_checkpoint_artifacts(dir.path());
     }
 
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn empty_project_state_ignore_uses_private_checkpoint_and_restore() {
+        use crate::protocol::SymForgeServer;
+        use crate::protocol::tools::CheckpointNowInput;
+        use rmcp::handler::server::wrapper::Parameters;
+
+        let project = TempDir::new().unwrap();
+        let storage = TempDir::new().unwrap();
+        let root = project.path();
+        let repository = git2::Repository::init(root).unwrap();
+        set_empty_global_excludes(&repository, root);
+        let source = format!("pub fn probe_{}() {{}}\n", std::process::id());
+        std::fs::write(root.join("lib.rs"), source).unwrap();
+        let local = root.join(".symforge");
+        std::fs::create_dir(&local).unwrap();
+        std::fs::File::create(local.join(".gitignore")).unwrap();
+
+        let binding = artifact_binding(root, SourceAccessMode::NormalProject);
+        let private = storage.path().join("project");
+        let resolve = || {
+            crate::discovery::resolve_state_placement_with(
+                &binding,
+                Some(private.clone()),
+                |directory| std::fs::create_dir_all(directory).map_err(|_| AccessErrorKind::Other),
+            )
+        };
+        let placement = resolve();
+        let index = LiveIndex::load_for_state_placement(root, &placement).unwrap();
+        let server = SymForgeServer::new_with_state_placement(
+            index,
+            "fixture".to_string(),
+            Arc::new(parking_lot::Mutex::new(
+                crate::watcher::WatcherInfo::default(),
+            )),
+            Some(root.to_path_buf()),
+            Some(placement.clone()),
+            None,
+        );
+
+        let receipt = server
+            .checkpoint_now(Parameters(CheckpointNowInput {
+                verify_after_write: Some(true),
+                export_artifact: None,
+            }))
+            .await;
+        assert!(
+            receipt.starts_with("Checkpoint complete"),
+            "the private checkpoint must verify"
+        );
+        assert!(matches!(placement, StatePlacement::UserLocal { .. }));
+        assert!(private.join(INDEX_FILENAME).is_file());
+        assert!(!local.join(INDEX_FILENAME).exists());
+        assert_eq!(
+            std::fs::metadata(local.join(".gitignore")).unwrap().len(),
+            0
+        );
+        assert!(super::load_snapshot(root, &resolve()).is_some());
+    }
+
     #[test]
     fn checkpoint_git_stageability_refuses_ignored_tracked_snapshot() {
         let dir = tempfile::TempDir::new().expect("fixture root");
