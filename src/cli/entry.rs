@@ -157,56 +157,73 @@ fn spawn_periodic_checkpoint(
     interval: std::time::Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        use crate::domain::{CapabilityStatus, CapabilityUnavailableReason};
-
-        let index = server.index.shared();
         loop {
             tokio::time::sleep(interval).await;
-            let activation = Arc::clone(&server.code_mode_activation_lane)
-                .lock_owned()
-                .await;
-            let (Some(checkpoint_root), Some(checkpoint_placement)) =
-                (server.capture_repo_root(), server.capture_state_placement())
-            else {
-                continue;
-            };
-            let checkpoint_index = Arc::clone(&index);
-            let persistence_health = Arc::clone(&server.persistence_health);
-            match tokio::task::spawn_blocking(move || {
-                let _activation = activation;
-                let result = persist::checkpoint_shared_index(
-                    &checkpoint_index,
-                    &checkpoint_root,
-                    &checkpoint_placement,
-                );
-                *persistence_health.write() = if result.is_ok() {
-                    CapabilityStatus::Available
-                } else {
-                    CapabilityStatus::Unavailable {
-                        reason: CapabilityUnavailableReason::PersistentStateUnavailable,
-                    }
-                };
-                result
-            })
-            .await
-            {
-                Ok(Ok(report)) => tracing::info!(
-                    bytes = report.bytes,
-                    files = report.files,
-                    path = %report.path.display(),
-                    "periodic checkpoint wrote .symforge/index.bin"
-                ),
-                Ok(Err(error)) => tracing::warn!(
-                    interval_secs = interval.as_secs(),
-                    "periodic checkpoint failed: {error}"
-                ),
-                Err(join_error) => tracing::warn!(
-                    interval_secs = interval.as_secs(),
-                    "periodic checkpoint task panicked: {join_error}"
-                ),
-            }
+            run_periodic_checkpoint(&server, interval).await;
         }
     })
+}
+
+async fn run_periodic_checkpoint(server: &protocol::SymForgeServer, interval: std::time::Duration) {
+    use crate::domain::{CapabilityStatus, CapabilityUnavailableReason};
+
+    let worker_server = server.clone();
+    let checkpoint = tokio::task::spawn_blocking(move || {
+        let (root, placement, generation, input) = {
+            let _activation = worker_server.code_mode_activation_lane.try_lock().ok()?;
+            let root = worker_server.capture_repo_root()?;
+            let placement = worker_server.capture_state_placement()?;
+            let index = worker_server.index.shared();
+            let generation = index.current_project_generation();
+            let input = persist::capture_periodic_checkpoint(&index, &root, &placement);
+            (root, placement, generation, input)
+        };
+        let result =
+            input.and_then(|input| persist::write_periodic_checkpoint(input, &root, &placement));
+        Some((root, placement, generation, result))
+    })
+    .await;
+    let (root, placement, generation, result) = match checkpoint {
+        Ok(Some(checkpoint)) => checkpoint,
+        Ok(None) => return,
+        Err(join_error) => {
+            tracing::warn!(
+                interval_secs = interval.as_secs(),
+                "periodic checkpoint task panicked: {join_error}"
+            );
+            return;
+        }
+    };
+    let Some(result) = result.transpose() else {
+        return;
+    };
+    {
+        let _activation = server.code_mode_activation_lane.lock().await;
+        if server.capture_repo_root().as_ref() == Some(&root)
+            && server.capture_state_placement().as_ref() == Some(&placement)
+            && server.index.shared().current_project_generation() == generation
+        {
+            *server.persistence_health.write() = if result.is_ok() {
+                CapabilityStatus::Available
+            } else {
+                CapabilityStatus::Unavailable {
+                    reason: CapabilityUnavailableReason::PersistentStateUnavailable,
+                }
+            };
+        }
+    }
+    match result {
+        Ok(report) => tracing::info!(
+            bytes = report.bytes,
+            files = report.files,
+            path = %report.path.display(),
+            "periodic checkpoint wrote .symforge/index.bin"
+        ),
+        Err(error) => tracing::warn!(
+            interval_secs = interval.as_secs(),
+            "periodic checkpoint failed: {error}"
+        ),
+    }
 }
 
 fn run_daemon() -> anyhow::Result<()> {
@@ -1054,6 +1071,109 @@ mod tests {
                 .await
                 .contains("persistence=disabled(persistent_state_unavailable)")
         );
+    }
+
+    #[tokio::test]
+    async fn code_execute_starts_while_periodic_snapshot_write_is_blocked() {
+        use crate::protocol::code_mode_tools::CodeExecuteInput;
+        use rmcp::handler::server::wrapper::Parameters;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        std::fs::write(root.join("lib.rs"), "pub fn probe() {}\n").unwrap();
+        let placement = super::persist::project_local_state_placement(&root).unwrap();
+        let index =
+            crate::live_index::LiveIndex::load_for_state_placement(&root, &placement).unwrap();
+        let state = placement.directory().unwrap().as_path();
+        std::fs::create_dir_all(state).unwrap();
+        let active = std::fs::canonicalize(state).unwrap().join("index.bin");
+        let server = crate::protocol::SymForgeServer::new_with_state_placement(
+            index,
+            "fixture".to_string(),
+            super::Arc::new(super::Mutex::new(crate::watcher::WatcherInfo::default())),
+            Some(root.clone()),
+            Some(placement.clone()),
+            None,
+        );
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        super::persist::before_snapshot_write_for_test(active.clone(), move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+        let checkpoint = tokio::spawn({
+            let server = server.clone();
+            async move { super::run_periodic_checkpoint(&server, Duration::ZERO).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("periodic snapshot reached the controlled write")
+            .unwrap();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            server.code_execute_tool(Parameters(CodeExecuteInput {
+                code: "1 + 1".to_string(),
+                project: None,
+                timeout_ms: Some(2_000),
+            })),
+        )
+        .await;
+
+        super::persist::reset_snapshot_state(&root, &placement).unwrap();
+        release_tx.send(()).unwrap();
+        checkpoint.await.unwrap();
+        let result = result
+            .expect("code_execute must start while periodic persistence is blocked")
+            .unwrap();
+        assert!(
+            serde_json::to_string(&result)
+                .unwrap()
+                .contains("\"text\":\"2\""),
+            "code_execute must return the evaluated value: {result:?}"
+        );
+        assert!(
+            !active.exists(),
+            "captured persistence must not undo the reset"
+        );
+    }
+
+    #[test]
+    fn periodic_checkpoint_skips_busy_activation_with_one_blocking_thread() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let project = tempfile::TempDir::new().unwrap();
+                let root = dunce::canonicalize(project.path()).unwrap();
+                let placement = super::persist::project_local_state_placement(&root).unwrap();
+                let server = crate::protocol::SymForgeServer::new_with_state_placement(
+                    crate::live_index::LiveIndex::empty(),
+                    "fixture".to_string(),
+                    super::Arc::new(super::Mutex::new(crate::watcher::WatcherInfo::default())),
+                    Some(root),
+                    Some(placement),
+                    None,
+                );
+                let activation = server.code_mode_activation_lane.lock().await;
+                let (_, unrelated) = tokio::join!(
+                    biased;
+                    super::run_periodic_checkpoint(&server, Duration::ZERO),
+                    async {
+                        let unrelated = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            tokio::task::spawn_blocking(|| ()),
+                        ).await;
+                        drop(activation);
+                        unrelated
+                    },
+                );
+                unrelated
+                    .expect("a busy periodic checkpoint must leave the blocking slot available")
+                    .unwrap();
+            });
     }
 
     /// A local cold start that fails settles its placeholder with the reason

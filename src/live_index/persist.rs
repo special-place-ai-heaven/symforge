@@ -72,7 +72,13 @@ pub const SNAPSHOT_RESET_SCOPE_LABEL: &str = ".symforge/index.bin,.symforge/inde
 pub const CHECKPOINT_INTERVAL_ENV: &str = "SYMFORGE_CHECKPOINT_INTERVAL_SECS";
 pub const MIN_CHECKPOINT_INTERVAL_SECS: u64 = 30;
 pub const MAX_CHECKPOINT_INTERVAL_SECS: u64 = 3600;
-type SnapshotPathLocks = HashMap<PathBuf, Weak<Mutex<()>>>;
+#[derive(Default)]
+struct SnapshotPathLock {
+    write: Mutex<()>,
+    revision: AtomicU64,
+}
+
+type SnapshotPathLocks = HashMap<PathBuf, Weak<SnapshotPathLock>>;
 static SNAPSHOT_PATH_LOCKS: OnceLock<Mutex<SnapshotPathLocks>> = OnceLock::new();
 static SNAPSHOT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static QUARANTINE_REFUSALS: parking_lot::Mutex<VecDeque<(PathBuf, String)>> =
@@ -110,7 +116,7 @@ pub(crate) fn snapshot_quarantine_refusal(state_dir: &ProjectStateDir) -> Option
 
 fn snapshot_path_and_lock(
     state_dir: &ProjectStateDir,
-) -> anyhow::Result<(PathBuf, Arc<Mutex<()>>)> {
+) -> anyhow::Result<(PathBuf, Arc<SnapshotPathLock>)> {
     if !state_dir.as_path().is_absolute() {
         anyhow::bail!(
             "project state directory must be absolute: {}",
@@ -143,7 +149,7 @@ fn snapshot_path_and_lock(
         return Ok((snapshot_path, lock));
     }
 
-    let lock = Arc::new(Mutex::new(()));
+    let lock = Arc::new(SnapshotPathLock::default());
     locks.insert(snapshot_path.clone(), Arc::downgrade(&lock));
     Ok((snapshot_path, lock))
 }
@@ -299,6 +305,18 @@ type SnapshotMutation = (PathBuf, fn(&Path));
 #[cfg(all(test, feature = "server"))]
 static TEST_MUTATE_WRITTEN_SNAPSHOT: parking_lot::Mutex<Option<SnapshotMutation>> =
     parking_lot::Mutex::new(None);
+
+#[cfg(all(test, feature = "server"))]
+type SnapshotWriteHook = (PathBuf, Box<dyn FnOnce() + Send>);
+
+#[cfg(all(test, feature = "server"))]
+static TEST_BEFORE_SNAPSHOT_WRITE: parking_lot::Mutex<Option<SnapshotWriteHook>> =
+    parking_lot::Mutex::new(None);
+
+#[cfg(all(test, feature = "server"))]
+pub(crate) fn before_snapshot_write_for_test(path: PathBuf, hook: impl FnOnce() + Send + 'static) {
+    *TEST_BEFORE_SNAPSHOT_WRITE.lock() = Some((path, Box::new(hook)));
+}
 
 fn resolved_snapshot_state<'a>(
     source_root: &Path,
@@ -495,6 +513,7 @@ fn capture_snapshot_build_input(index: &LiveIndex) -> SnapshotBuildInput {
         code_signals: None,
         trigrams: index.trigram_index.to_persisted(),
         callable_values: index.callable_values.clone(),
+        periodic_dismissals: None,
     }
 }
 
@@ -917,7 +936,7 @@ fn serialize_captured_snapshot(
 ) -> anyhow::Result<(SnapshotWriteReport, Option<SnapshotSourceIdentity>)> {
     let (state_dir, project_id) = resolved_snapshot_state(project_root, state_placement)?;
     let snapshot = build_snapshot(snapshot_input, project_root, project_id)?;
-    write_snapshot(snapshot, state_dir, project_root, verify_after_write)
+    write_snapshot(snapshot, state_dir, project_root, verify_after_write, None)
 }
 
 pub fn serialize_shared_index(
@@ -943,37 +962,107 @@ pub(crate) fn checkpoint_shared_index_with_verification(
     state_placement: &StatePlacement,
     verify_after_write: bool,
 ) -> anyhow::Result<(SnapshotWriteReport, Option<SnapshotSourceIdentity>)> {
-    // A dismissal store edited since the live verdicts were classified (no
-    // watcher, or its event not yet processed) is reconciled first, so the
-    // snapshot below carries verdicts and a digest that agree.
-    if crate::knowledge::secret_dismissals::held_dismissals(project_root).is_some() {
-        crate::live_index::single_file::reconcile_secret_dismissals(shared, project_root);
-    }
-    let snapshot_input = {
-        let published = shared.published_generation();
-        refuse_unverified_seed(&published.live)?;
-        if published.manifest.is_none() {
-            anyhow::bail!(
-                "refusing to checkpoint an unvouched published generation (no manifest); would overwrite a genuine snapshot"
-            );
-        }
-        SnapshotBuildInput {
-            files: published.live.files.clone(),
-            manifest_entries: published.live.manifest_entries.clone(),
-            manifest: published.manifest.as_deref().cloned(),
-            code_signals: Some(PersistedCodeSignals::from_published(
-                published.code_signals.as_ref(),
-            )),
-            trigrams: published.live.trigram_index.to_persisted(),
-            callable_values: published.live.callable_values.clone(),
-        }
-    };
+    reconcile_checkpoint_dismissals(shared, project_root);
+    let published = checkpoint_generation(shared)?;
     serialize_captured_snapshot(
-        snapshot_input,
+        snapshot_input_from_generation(&published),
         project_root,
         state_placement,
         verify_after_write,
     )
+}
+
+fn reconcile_checkpoint_dismissals(shared: &super::store::SharedIndex, project_root: &Path) {
+    if crate::knowledge::secret_dismissals::held_dismissals(project_root).is_some() {
+        super::single_file::reconcile_secret_dismissals(shared, project_root);
+    }
+}
+
+fn checkpoint_generation(
+    shared: &super::store::SharedIndex,
+) -> anyhow::Result<Arc<super::store::PublishedGeneration>> {
+    let published = shared.published_generation();
+    refuse_unverified_seed(&published.live)?;
+    if published.manifest.is_none() {
+        anyhow::bail!(
+            "refusing to checkpoint an unvouched published generation (no manifest); would overwrite a genuine snapshot"
+        );
+    }
+    Ok(published)
+}
+
+fn snapshot_input_from_generation(
+    published: &super::store::PublishedGeneration,
+) -> SnapshotBuildInput {
+    SnapshotBuildInput {
+        files: published.live.files.clone(),
+        manifest_entries: published.live.manifest_entries.clone(),
+        manifest: published.manifest.as_deref().cloned(),
+        code_signals: Some(PersistedCodeSignals::from_published(
+            published.code_signals.as_ref(),
+        )),
+        trigrams: published.live.trigram_index.to_persisted(),
+        callable_values: published.live.callable_values.clone(),
+        periodic_dismissals: None,
+    }
+}
+
+struct SnapshotWriteFence {
+    lock: Arc<SnapshotPathLock>,
+    revision: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("snapshot changed after periodic checkpoint capture")]
+struct SnapshotWriteSuperseded;
+
+#[cfg(feature = "server")]
+pub(crate) struct CapturedPeriodicCheckpoint {
+    generation: Arc<super::store::PublishedGeneration>,
+    dismissals: crate::knowledge::secret_dismissals::HeldDismissals,
+    fence: SnapshotWriteFence,
+}
+
+#[cfg(feature = "server")]
+pub(crate) fn capture_periodic_checkpoint(
+    shared: &super::store::SharedIndex,
+    project_root: &Path,
+    state_placement: &StatePlacement,
+) -> anyhow::Result<CapturedPeriodicCheckpoint> {
+    let (state_dir, _) = resolved_snapshot_state(project_root, state_placement)?;
+    let (_, lock) = snapshot_path_and_lock(state_dir)?;
+    let revision = lock.revision.load(Ordering::Acquire);
+    reconcile_checkpoint_dismissals(shared, project_root);
+    let dismissals = crate::knowledge::secret_dismissals::held_dismissals(project_root)
+        .unwrap_or_else(|| crate::knowledge::secret_dismissals::observe_dismissals(project_root));
+    Ok(CapturedPeriodicCheckpoint {
+        generation: checkpoint_generation(shared)?,
+        dismissals,
+        fence: SnapshotWriteFence { lock, revision },
+    })
+}
+
+#[cfg(feature = "server")]
+pub(crate) fn write_periodic_checkpoint(
+    captured: CapturedPeriodicCheckpoint,
+    project_root: &Path,
+    state_placement: &StatePlacement,
+) -> anyhow::Result<Option<SnapshotWriteReport>> {
+    let (state_dir, project_id) = resolved_snapshot_state(project_root, state_placement)?;
+    let mut input = snapshot_input_from_generation(&captured.generation);
+    input.periodic_dismissals = Some(captured.dismissals);
+    let snapshot = build_snapshot(input, project_root, project_id)?;
+    match write_snapshot(
+        snapshot,
+        state_dir,
+        project_root,
+        false,
+        Some(&captured.fence),
+    ) {
+        Ok((report, _)) => Ok(Some(report)),
+        Err(error) if error.is::<SnapshotWriteSuperseded>() => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// A restored index whose verify has not resolved is an unverified seed.
@@ -1029,9 +1118,11 @@ pub fn reset_snapshot_state(
     let (state_dir, expected_project_id) = resolved_snapshot_state(project_root, state_placement)?;
     let (snapshot_path, snapshot_lock) = snapshot_path_and_lock(state_dir)?;
     let _reset_guard = snapshot_lock
+        .write
         .lock()
         .map_err(|_| anyhow::anyhow!("snapshot path lock poisoned"))?;
 
+    snapshot_lock.revision.fetch_add(1, Ordering::AcqRel);
     if let Ok(existing_bytes) = std::fs::read(&snapshot_path) {
         let mismatch = if let Some(version) = peeked_prior_format_version(&existing_bytes) {
             Some((
@@ -1964,15 +2055,39 @@ fn write_snapshot(
     state_dir: &ProjectStateDir,
     project_root: &Path,
     verify_after_write: bool,
+    fence: Option<&SnapshotWriteFence>,
 ) -> anyhow::Result<(SnapshotWriteReport, Option<SnapshotSourceIdentity>)> {
     // Serialize with postcard
     let bytes = encode_snapshot(&snapshot)?;
     let file_count = snapshot.files.len();
 
     let (final_path, write_lock) = snapshot_path_and_lock(state_dir)?;
+
+    #[cfg(all(test, feature = "server"))]
+    {
+        let hook = {
+            let mut probe = TEST_BEFORE_SNAPSHOT_WRITE.lock();
+            if probe.as_ref().is_some_and(|(path, _)| path == &final_path) {
+                probe.take().map(|(_, hook)| hook)
+            } else {
+                None
+            }
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     let _write_guard = write_lock
+        .write
         .lock()
         .map_err(|_| anyhow::anyhow!("snapshot path lock poisoned"))?;
+    if let Some(fence) = fence
+        && (!Arc::ptr_eq(&fence.lock, &write_lock)
+            || fence.revision != write_lock.revision.load(Ordering::Acquire))
+    {
+        return Err(SnapshotWriteSuperseded.into());
+    }
     let dir = final_path
         .parent()
         .expect("snapshot path must have a parent directory");
@@ -2053,6 +2168,13 @@ fn write_snapshot(
     refuse_snapshot_paths(git_visibility.as_ref(), &final_path, &tmp_path)?;
     if let Err(error) = persist_named_tmp(&tmp_path, &final_path, &bytes, true, || {
         refuse_snapshot_paths(git_visibility.as_ref(), &final_path, &tmp_path)?;
+        if fence.is_some()
+            && snapshot.dismissal_store_digest
+                != crate::knowledge::secret_dismissals::dismissal_store_digest(project_root)
+        {
+            anyhow::bail!("secret dismissal store changed during checkpoint");
+        }
+        write_lock.revision.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }) {
         return Err(error.context(format!(
@@ -2127,6 +2249,7 @@ fn quarantine_bad_snapshot(
     // this cannot self-deadlock.
     let (_canonical_snapshot_path, write_lock) = snapshot_path_and_lock(state_dir)?;
     let _write_guard = write_lock
+        .write
         .lock()
         .map_err(|_| anyhow::anyhow!("snapshot path lock poisoned"))?;
     quarantine_bad_snapshot_locked(state_dir, snapshot_path, bytes, reason, detail)
@@ -2302,6 +2425,7 @@ fn try_quarantine_v10_seed(
     let result = (|| {
         let (_, lock) = snapshot_path_and_lock(state_dir)?;
         let _guard = lock
+            .write
             .lock()
             .map_err(|_| anyhow::anyhow!("snapshot path lock poisoned"))?;
         quarantine_prior_format_seed_locked(state_dir, snapshot_path, bytes, version)
@@ -4111,6 +4235,7 @@ pub(crate) struct SnapshotBuildInput {
     code_signals: Option<PersistedCodeSignals>,
     trigrams: super::trigram::PersistedTrigramIndex,
     callable_values: super::callable_values::CallableValueIndex,
+    periodic_dismissals: Option<crate::knowledge::secret_dismissals::HeldDismissals>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4189,18 +4314,23 @@ fn build_snapshot(
         code_signals,
         trigrams,
         callable_values,
+        periodic_dismissals,
     } = snapshot_input;
     let mut snap_files = HashMap::with_capacity(files.len());
 
     for (path, file) in files {
         // Try to get mtime from disk for the snapshot
         let abs_path = project_root.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
-        let mtime_secs = std::fs::metadata(&abs_path)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let mtime_secs = if periodic_dismissals.is_some() {
+            file.mtime_secs
+        } else {
+            std::fs::metadata(&abs_path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        };
 
         snap_files.insert(
             path.clone(),
@@ -4297,8 +4427,11 @@ fn build_snapshot(
     // ponytail: no held state means no cold load, reload or restore ran for
     // this root in this process (an index assembled by hand); the store as it
     // reads now is the only witness left.
-    let held_dismissals = crate::knowledge::secret_dismissals::held_dismissals(project_root)
-        .unwrap_or_else(|| crate::knowledge::secret_dismissals::observe_dismissals(project_root));
+    let held_dismissals = periodic_dismissals.unwrap_or_else(|| {
+        crate::knowledge::secret_dismissals::held_dismissals(project_root).unwrap_or_else(|| {
+            crate::knowledge::secret_dismissals::observe_dismissals(project_root)
+        })
+    });
 
     let code_signals = code_signals.unwrap_or_else(|| PersistedCodeSignals {
         temporal: super::git_temporal::GitTemporalIndex::pending(),
@@ -6576,7 +6709,9 @@ mod tests {
         super::reset_snapshot_state(project_root, &project_local_placement(project_root))
     }
 
-    fn snapshot_path_and_lock(project_root: &Path) -> anyhow::Result<(PathBuf, Arc<Mutex<()>>)> {
+    fn snapshot_path_and_lock(
+        project_root: &Path,
+    ) -> anyhow::Result<(PathBuf, Arc<SnapshotPathLock>)> {
         super::snapshot_path_and_lock(match &project_local_placement(project_root) {
             StatePlacement::ProjectLocal { directory } => directory,
             _ => unreachable!(),
@@ -13042,13 +13177,13 @@ mod tests {
             "different snapshot paths must not share a lock"
         );
 
-        let first_guard = first_lock.lock().expect("lock first snapshot path");
+        let first_guard = first_lock.write.lock().expect("lock first snapshot path");
         assert!(
-            same_lock.try_lock().is_err(),
+            same_lock.write.try_lock().is_err(),
             "same-path writes must serialize"
         );
         assert!(
-            second_lock.try_lock().is_ok(),
+            second_lock.write.try_lock().is_ok(),
             "different snapshot paths must not block each other"
         );
         drop(first_guard);
@@ -13067,7 +13202,10 @@ mod tests {
         .expect("write valid owned snapshot");
 
         let (_, snapshot_lock) = snapshot_path_and_lock(tmp.path()).expect("resolve snapshot lock");
-        let write_guard = snapshot_lock.lock().expect("hold snapshot write lock");
+        let write_guard = snapshot_lock
+            .write
+            .lock()
+            .expect("hold snapshot write lock");
         let project_root = tmp.path().to_path_buf();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -13117,7 +13255,10 @@ mod tests {
         std::fs::write(&snapshot_path, b"corrupt snapshot bytes").expect("write snapshot");
 
         let (_, snapshot_lock) = snapshot_path_and_lock(tmp.path()).expect("resolve snapshot lock");
-        let write_guard = snapshot_lock.lock().expect("hold snapshot write lock");
+        let write_guard = snapshot_lock
+            .write
+            .lock()
+            .expect("hold snapshot write lock");
         let project_root = tmp.path().to_path_buf();
         let thread_snapshot_path = snapshot_path.clone();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
