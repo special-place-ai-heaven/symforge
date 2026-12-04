@@ -70,6 +70,7 @@ Release status as of 2026-12-04.
 | HK-13 | Impact callers list an import line as a call | Released in 13.0.0 | fix/llm-feedback-hooks | `a2627472`, `2e86e304`. Changed-symbol callers exclude imports. Removed-symbol imports are labeled and appear after call sites. |
 | HK-14 | On a cold start the session-start hook runs before the server is ready, so the first session gets no repo map | Released in 13.0.0 | fix/llm-feedback-hooks | `7e74f1d7`, `06cb240a`. Session start waits briefly for a starting server and records `waited_ms`. |
 | HK-15 | The impact worker await can exceed `budget_ms` when the blocking pool is full | Fixed, 13.0.1 | Next release | Apply the request deadline to publication and test a queued worker. |
+| HK-16 | An impact worker that starts just before the deadline can keep rendering past the request budget | Open | — | Bound rendering and test a worker that starts just before the deadline. |
 
 ## Secrets (SC)
 
@@ -87,6 +88,8 @@ Release status as of 2026-12-04.
 | SC-10 | JSON5 single-quoted strings skip masking of escape-equivalent values | Fixed, 13.0.1 | Next release | Decode single-quoted strings with source byte spans and cover cold and incremental indexing. |
 | SC-11 | Masking scales quadratically on large arrays repeating one escaped known value | Fixed, 13.0.1 | Next release | Build line offsets once and cache dismissal digests per line. |
 | SC-12 | Git errors can carry config text into startup tracing and both health views | Fixed, 13.0.1 | Next release | Final review of #985. Emit fixed refusal codes and safe destination labels. |
+| SC-13 | A single-quoted JSON5 assignment with an escaped apostrophe near the start can have no origin span, leaving the value and an escaped copy visible | Open | — | Preserve the origin span and cover masking of both forms. |
+| SC-14 | The hidden-value pass compares spans across the whole file, taking quadratic time on arrays that repeat an escaped value | Open | — | Measure the pass on growing arrays and bound the span comparison work. |
 
 ## Friction audit: places SymForge blocks a model (FR)
 
@@ -120,6 +123,7 @@ Release status as of 2026-12-04.
 | FR-26 | When code rows exist, matching doc and test files are only mentioned in a note, not served; rg returns them all | Released in 13.0.0 | feat/search-batch | `541d3b6e`, `af7ca6d0`. `text_search_includes_documentation_and_tests_with_ripgrep_parity` checks mixed results, documentation-only results and explicit test exclusion. CI fixtures follow the same defaults. |
 | FR-27 | `edit_plan` reports `Found` for a missing target | Fixed, 13.0.1 | Next release | Carry the typed `NotFound` status through daemon and Code Mode responses. |
 | FR-28 | Structural rewrite glob compatibility lacks a behavior test | Refuted | Next release | A baseline structural rewrite preview with a backslash glob included `src/picked/nested/yes.rs` and excluded `src/else/no.rs`. The unrestricted control included both, and neither file was written. |
+| FR-29 | The nested backslash glob in a structural rewrite preview needs regression coverage | Open | — | Verify a matching path is included, a nonmatching path is excluded, and an unrestricted preview includes both. |
 
 ## Index engine (IX)
 
@@ -162,6 +166,7 @@ Release status as of 2026-12-04.
 | MCP-9 | A checkpoint in bound `MemoryOnly` placement reports `internal_failure` instead of `applied=false` with a reason | Fixed, 13.0.1 | Next release | Cover bound and absent placements in direct MCP and Code Mode. |
 | MCP-10 | Guidance examples name calls the Code Mode surface cannot run | Fixed, 13.0.1 | Next release | Render examples for the active surface and execute a recommended follow-up in a test. |
 | MCP-11 | A same-root `index_folder` refresh still trips the routing fence | Fixed, 13.0.1 | Next release | Compare project IDs after successful opens and cover both refresh and root-switch behavior. |
+| MCP-12 | The `analyze_file_impact` example from `edit_plan` is refused by the default Code Mode policy | Open | — | Offer a read-only follow-up and verify it under the default policy. |
 
 ## Operations (OPS)
 
