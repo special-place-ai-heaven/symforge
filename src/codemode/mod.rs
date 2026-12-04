@@ -20,8 +20,8 @@ use crate::protocol::result_status::OutcomeClass;
 pub(crate) use backend::execute_op_on_generation_until;
 pub use backend::{
     CodeBackendError, CodeReadBackend, CodeReadCompleteness, CodeReadResult, DaemonCodeBackend,
-    DaemonCodeQueryRequest, DaemonCodeQueryResponse, LocalCodeBackend, WithheldFileEntry,
-    WithheldReason, execute_op_on_generation,
+    DaemonCodeQueryRequest, DaemonCodeQueryResponse, LocalCodeBackend, SourceReceipt,
+    WithheldFileEntry, WithheldReason, execute_op_on_generation,
 };
 pub use catalog::{
     CODE_READ_OPS, CODE_TOOL_OPS, CodeReadOp, CodeToolOp, render_idioms, render_stubs,
@@ -169,6 +169,14 @@ fn no_more_calls(count: &usize) -> bool {
     *count == 0
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeReadReceipt {
+    pub call: usize,
+    pub op: CodeReadOp,
+    #[serde(flatten)]
+    pub receipt: SourceReceipt,
+}
+
 /// Structured JSON outcome of one `CodeModeRunner` execution.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExecuteOutcome {
@@ -179,6 +187,8 @@ pub struct ExecuteOutcome {
     pub calls: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<CodeReadNotice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipts: Vec<CodeReadReceipt>,
     pub duration_ms: u64,
     pub output_bytes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -204,6 +214,24 @@ pub struct ExecuteOutcome {
 }
 
 impl ExecuteOutcome {
+    pub(crate) fn common_project_evidence(
+        &self,
+    ) -> Option<&crate::protocol::result_status::ProjectEvidence> {
+        let mut sources = self.receipts.iter().filter_map(|row| row.receipt.project());
+        let first = sources.next()?;
+        let root = first.canonical_root.as_deref()?;
+        if !crate::protocol::result_status::project_evidence_matches_selector(first, None) {
+            return None;
+        }
+        sources
+            .all(|source| {
+                source.canonical_root.as_deref() == Some(root)
+                    && source.generation == first.generation
+                    && source.project_id == first.project_id
+            })
+            .then_some(first)
+    }
+
     #[must_use]
     pub fn outcome_class(&self) -> OutcomeClass {
         match self.status {

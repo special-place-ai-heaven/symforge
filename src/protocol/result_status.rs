@@ -81,6 +81,34 @@ pub struct ProjectEvidence {
     pub stale_because: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness: Option<AnswerFreshness>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerFreshnessState {
+    Current,
+    Unconfirmed,
+    SnapshotOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerFreshness {
+    pub state: AnswerFreshnessState,
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl AnswerFreshness {
+    pub(crate) fn snapshot_only() -> Self {
+        Self {
+            state: AnswerFreshnessState::SnapshotOnly,
+            scope: "publication".to_owned(),
+            reason: Some("working_tree_unchecked".to_owned()),
+        }
+    }
 }
 
 /// Match a daemon receipt to a project selector without turning an ID/name
@@ -371,6 +399,7 @@ mod tests {
             index_symbols: 1,
             stale_because: None,
             secrets_warning: Some("original warning".to_string()),
+            freshness: None,
         };
         with_project_evidence_scope(Some(evidence.clone()), async move {
             record_secrets_warning(2, Some("other warning".to_string()));
@@ -403,6 +432,7 @@ mod tests {
             index_symbols: 1,
             stale_because: None,
             secrets_warning: None,
+            freshness: None,
         };
 
         assert!(project_evidence_matches_selector(&evidence, Some("repo")));

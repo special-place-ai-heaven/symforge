@@ -5612,6 +5612,7 @@ impl SymForgeServer {
                 &generation.live.manifest_entries,
             ),
             secrets_warning: None,
+            freshness: None,
         })
     }
 
@@ -10265,6 +10266,7 @@ mod tests {
             index_symbols: 3,
             stale_because: None,
             secrets_warning: None,
+            freshness: None,
         };
         let requests = [
             crate::stel::StelRequest {

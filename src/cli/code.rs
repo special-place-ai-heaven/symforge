@@ -277,6 +277,7 @@ fn print_query_error(
     let err_json = match op_name {
         Some(op) => json!({
             "status": "error",
+            "receipt": crate::codemode::SourceReceipt::default(),
             "op": op,
             "error": {
                 "kind": kind,
@@ -285,6 +286,7 @@ fn print_query_error(
         }),
         None => json!({
             "status": "error",
+            "receipt": crate::codemode::SourceReceipt::default(),
             "error": {
                 "kind": kind,
                 "message": message.into(),
@@ -416,6 +418,7 @@ pub fn run_query_cli(args: QueryCliArgs) -> anyhow::Result<MainExit> {
                 "status": "ok",
                 "op": op.as_str(),
                 "value": result.value,
+                "receipt": result.receipt,
                 "duration_ms": duration_ms,
             });
             if !result.notes.is_empty() {
@@ -433,11 +436,12 @@ pub fn run_query_cli(args: QueryCliArgs) -> anyhow::Result<MainExit> {
             }
             (payload, MainExit::Success)
         }
-        Err(err) => (
+        Err(mut err) => (
             json!({
                 "status": "error",
                 "op": op.as_str(),
                 "duration_ms": duration_ms,
+                "receipt": err.receipt.take().unwrap_or_default(),
                 "error": err,
             }),
             MainExit::JsonCommandError,

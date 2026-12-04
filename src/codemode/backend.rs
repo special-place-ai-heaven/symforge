@@ -25,6 +25,57 @@ use serde_json::{Map, Value, json};
 
 use super::catalog::CodeReadOp;
 use crate::index_lifecycle::guidance::withheld::WithheldMeta;
+use crate::protocol::result_status::{AnswerFreshness, ProjectEvidence};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnavailableReceiptReason {
+    NoSourceEvidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum SourceReceipt {
+    Project { project: Box<ProjectEvidence> },
+    Unavailable { reason: UnavailableReceiptReason },
+}
+
+impl Default for SourceReceipt {
+    fn default() -> Self {
+        Self::Unavailable {
+            reason: UnavailableReceiptReason::NoSourceEvidence,
+        }
+    }
+}
+
+impl SourceReceipt {
+    fn for_publication(
+        repo_root: Option<&Path>,
+        project_name: &str,
+        generation: &PublishedGeneration,
+    ) -> Self {
+        let Some(root) = repo_root else {
+            return Self::default();
+        };
+        let mut project = crate::daemon::project_evidence_for_publication(
+            &crate::daemon::project_key(root),
+            project_name,
+            root,
+            generation,
+        );
+        project.freshness = Some(AnswerFreshness::snapshot_only());
+        Self::Project {
+            project: Box::new(project),
+        }
+    }
+
+    pub(crate) fn project(&self) -> Option<&ProjectEvidence> {
+        match self {
+            Self::Project { project } => Some(project),
+            Self::Unavailable { .. } => None,
+        }
+    }
+}
 
 /// Error returned by a [`CodeReadBackend`] when a query is refused or invalid.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +86,8 @@ pub struct CodeBackendError {
     pub withheld: Vec<WithheldMeta>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<SourceReceipt>,
 }
 
 impl CodeBackendError {
@@ -49,6 +102,7 @@ impl CodeBackendError {
             },
             withheld: Vec::new(),
             notes: Vec::new(),
+            receipt: None,
         }
     }
 
@@ -59,6 +113,7 @@ impl CodeBackendError {
             message: message.into(),
             withheld: Vec::new(),
             notes: Vec::new(),
+            receipt: None,
         }
     }
 }
@@ -84,6 +139,15 @@ pub struct DaemonCodeQueryRequest {
     pub already_listed: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+}
+
+impl DaemonCodeQueryRequest {
+    pub(crate) fn project_selector(&self) -> Option<&str> {
+        self.project
+            .as_deref()
+            .or_else(|| self.kwargs.get("project").and_then(Value::as_str))
+            .filter(|value| !value.trim().is_empty())
+    }
 }
 
 /// Observed omissions from one row-producing call, separate from its script value.
@@ -131,6 +195,7 @@ pub struct CodeReadResult {
     pub completeness: CodeReadCompleteness,
     pub withheld: Vec<WithheldMeta>,
     pub notes: Vec<String>,
+    pub receipt: SourceReceipt,
 }
 
 /// Wire reply returned by `POST /v1/sessions/{session_id}/code-query`.
@@ -145,10 +210,29 @@ pub enum DaemonCodeQueryResponse {
         withheld: Vec<WithheldMeta>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         notes: Vec<String>,
+        receipt: SourceReceipt,
     },
     Error {
         error: CodeBackendError,
     },
+}
+
+impl From<Result<CodeReadResult, CodeBackendError>> for DaemonCodeQueryResponse {
+    fn from(result: Result<CodeReadResult, CodeBackendError>) -> Self {
+        match result {
+            Ok(result) => Self::Ok {
+                value: result.value,
+                completeness: result.completeness,
+                withheld: result.withheld,
+                notes: result.notes,
+                receipt: result.receipt,
+            },
+            Err(mut error) => {
+                error.receipt.get_or_insert_with(SourceReceipt::default);
+                Self::Error { error }
+            }
+        }
+    }
 }
 
 /// Transport-neutral read-only query backend for `CodeModeRunner` and `symforge q`.
@@ -170,6 +254,7 @@ pub trait CodeReadBackend: Send + Sync {
             completeness: CodeReadCompleteness::default(),
             withheld: Vec::new(),
             notes: Vec::new(),
+            receipt: SourceReceipt::default(),
         })
     }
 
@@ -484,21 +569,27 @@ pub(crate) fn execute_op_on_generation_until(
         &mut withheld,
         &mut notes,
         deadline,
-    )
-    .map_err(|mut error| {
-        for meta in std::mem::take(&mut withheld) {
-            if !error.withheld.contains(&meta) {
-                error.withheld.push(meta);
+    );
+    let receipt = SourceReceipt::for_publication(repo_root, project_name, generation);
+    let value = match value {
+        Ok(value) => value,
+        Err(mut error) => {
+            for meta in std::mem::take(&mut withheld) {
+                if !error.withheld.contains(&meta) {
+                    error.withheld.push(meta);
+                }
             }
+            error.notes = std::mem::take(&mut notes);
+            error.receipt = Some(receipt);
+            return Err(error);
         }
-        error.notes = std::mem::take(&mut notes);
-        error
-    })?;
+    };
     Ok(CodeReadResult {
         value,
         completeness,
         withheld,
         notes,
+        receipt,
     })
 }
 
@@ -1452,6 +1543,7 @@ fn execute_value_on_generation(
                     message,
                     withheld: metadata,
                     notes: Vec::new(),
+                    receipt: None,
                 })?
             } else {
                 return Err(file_not_found(generation, &input.path));
@@ -1562,6 +1654,7 @@ fn execute_value_on_generation(
                         message,
                         withheld: metadata,
                         notes: Vec::new(),
+                        receipt: None,
                     })?;
                     if crate::discovery::is_binary_content(&admitted.real_bytes)
                         || crate::knowledge::detect_lfs_pointer(&admitted.real_bytes).is_some()
@@ -3912,6 +4005,7 @@ fn direct_read_refusal(live: &LiveIndex, path: &str) -> Option<CodeBackendError>
         message,
         withheld,
         notes: Vec::new(),
+        receipt: None,
     })
 }
 
@@ -3930,7 +4024,6 @@ pub struct DaemonCodeBackend {
     project_override: Option<String>,
     owns_session: bool,
     closed: Mutex<bool>,
-    last_evidence: Mutex<Option<crate::protocol::result_status::ProjectEvidence>>,
 }
 
 impl DaemonCodeBackend {
@@ -3959,7 +4052,6 @@ impl DaemonCodeBackend {
             project_override,
             owns_session: false,
             closed: Mutex::new(false),
-            last_evidence: Mutex::new(None),
         }
     }
 
@@ -3977,13 +4069,7 @@ impl DaemonCodeBackend {
             project_override,
             owns_session: true,
             closed: Mutex::new(false),
-            last_evidence: Mutex::new(None),
         }
-    }
-
-    /// Returns the most recent `ProjectEvidence` receipt observed from `/code-query`.
-    pub fn take_last_evidence(&self) -> Option<crate::protocol::result_status::ProjectEvidence> {
-        self.last_evidence.lock().take()
     }
 
     pub fn close_best_effort(&self) {
@@ -4033,16 +4119,12 @@ impl CodeReadBackend for DaemonCodeBackend {
             timeout_ms: None,
         };
         let session = self.session.clone();
-        let (result, evidence) = self.handle.block_on(async move {
+        self.handle.block_on(async move {
             session
                 .call_code_query_with_completeness(&req)
                 .await
                 .map_err(|e| CodeBackendError::refusal("daemon_transport", e.to_string()))
-        })?;
-        if let Some(ev) = evidence {
-            *self.last_evidence.lock() = Some(ev);
-        }
-        result
+        })?
     }
 
     fn execute_op_with_deadline(
@@ -4068,7 +4150,7 @@ impl CodeReadBackend for DaemonCodeBackend {
             ),
         };
         let session = self.session.clone();
-        let (result, evidence) = self.handle.block_on(async move {
+        self.handle.block_on(async move {
             tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
                 session.call_code_query_with_completeness(&req),
@@ -4076,11 +4158,7 @@ impl CodeReadBackend for DaemonCodeBackend {
             .await
             .map_err(|_| timeout_error())?
             .map_err(|error| CodeBackendError::refusal("daemon_transport", error.to_string()))
-        })?;
-        if let Some(ev) = evidence {
-            *self.last_evidence.lock() = Some(ev);
-        }
-        result
+        })?
     }
 }
 

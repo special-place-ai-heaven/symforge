@@ -293,14 +293,7 @@ async fn run_against_daemon(
     tool_project: Option<String>,
     context: Option<RequestContext<RoleServer>>,
     operator_tools: Option<std::collections::BTreeSet<String>>,
-) -> Result<
-    (
-        crate::codemode::ExecuteOutcome,
-        Option<super::result_status::ProjectEvidence>,
-        bool,
-    ),
-    rmcp::ErrorData,
-> {
+) -> Result<(crate::codemode::ExecuteOutcome, bool), rmcp::ErrorData> {
     let handle = tokio::runtime::Handle::current();
     let capabilities = context
         .as_ref()
@@ -317,19 +310,17 @@ async fn run_against_daemon(
     );
     let worker = tokio::task::spawn_blocking(move || {
         let backend = DaemonCodeBackend::new_borrowed(handle, session, project);
-        let outcome = execute_script_with_tools(&request, &backend, &tool_backend);
-        let evidence = backend.take_last_evidence();
-        (outcome, evidence)
+        execute_script_with_tools(&request, &backend, &tool_backend)
     });
     if let Some(context) = context {
         drive_nested_tool_calls(server, receiver, context).await;
     } else {
         drop(receiver);
     }
-    let (outcome, evidence) = worker.await.map_err(|join| {
+    let outcome = worker.await.map_err(|join| {
         rmcp::ErrorData::internal_error(format!("code_execute worker panicked: {join}"), None)
     })?;
-    Ok((outcome, evidence, mutation_started.load(Ordering::Acquire)))
+    Ok((outcome, mutation_started.load(Ordering::Acquire)))
 }
 
 impl CodeToolBackend for McpCodeToolBackend {
@@ -615,7 +606,7 @@ impl SymForgeServer {
             let first_session = daemon_lock.read().await.clone();
             let context = current_request_context();
             let operator_tools = current_operator_tools();
-            let (first_outcome, first_evidence, first_mutation_started) = run_against_daemon(
+            let (first_outcome, first_mutation_started) = run_against_daemon(
                 self,
                 first_session.clone(),
                 exec_req.clone(),
@@ -627,14 +618,6 @@ impl SymForgeServer {
             .await?;
 
             let Some(transport_err) = is_transport_failure(&first_outcome) else {
-                if let Some(ev) = first_evidence
-                    && super::result_status::project_evidence_matches_selector(
-                        &ev,
-                        selector.as_deref(),
-                    )
-                {
-                    super::result_status::record_project_evidence(ev);
-                }
                 self.note_daemon_recovered();
                 return render_execute_call_result(first_outcome);
             };
@@ -693,17 +676,16 @@ impl SymForgeServer {
                 if reconnected {
                     drop(_activation_guard);
                     let retry_session = daemon_lock.read().await.clone();
-                    let (retry_outcome, retry_evidence, retry_mutation_started) =
-                        run_against_daemon(
-                            self,
-                            retry_session.clone(),
-                            exec_req.clone(),
-                            pinned_project_id,
-                            selector.clone(),
-                            context,
-                            operator_tools,
-                        )
-                        .await?;
+                    let (retry_outcome, retry_mutation_started) = run_against_daemon(
+                        self,
+                        retry_session.clone(),
+                        exec_req.clone(),
+                        pinned_project_id,
+                        selector.clone(),
+                        context,
+                        operator_tools,
+                    )
+                    .await?;
                     if let Some(retry_err) = is_transport_failure(&retry_outcome) {
                         self.note_daemon_failure(retry_session.base_url(), retry_err);
                         if retry_mutation_started {
@@ -717,14 +699,6 @@ impl SymForgeServer {
                         self.ensure_local_index().await;
                         self.restore_local_project_evidence();
                     } else {
-                        if let Some(ev) = retry_evidence
-                            && super::result_status::project_evidence_matches_selector(
-                                &ev,
-                                selector.as_deref(),
-                            )
-                        {
-                            super::result_status::record_project_evidence(ev);
-                        }
                         self.note_daemon_recovered();
                         return render_execute_call_result(retry_outcome);
                     }
@@ -804,8 +778,47 @@ const WITHHELD_FILES_MEANING: &str = "withheld_files counts files in this call's
 fn render_execute_call_result(
     mut outcome: crate::codemode::ExecuteOutcome,
 ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+    use super::result_status::{
+        AnswerFreshnessState, clear_project_evidence, record_project_evidence,
+    };
+    use std::fmt::Write as _;
+
+    clear_project_evidence();
+    if let Some(evidence) = outcome.common_project_evidence() {
+        record_project_evidence(evidence.clone());
+    }
     let class = outcome.outcome_class();
     let text = if let Some(mut text) = outcome.lean_text.take() {
+        if !outcome.receipts.is_empty() {
+            text.push_str("\n\nSource receipts");
+        }
+        for row in &outcome.receipts {
+            let _ = write!(text, "\nReceipt #{} {}", row.call, row.op.as_str());
+            if let Some(project) = row.receipt.project() {
+                let (state, scope) = project.freshness.as_ref().map_or(
+                    ("unconfirmed", "unavailable"),
+                    |freshness| {
+                        let state = match freshness.state {
+                            AnswerFreshnessState::Current => "current",
+                            AnswerFreshnessState::Unconfirmed => "unconfirmed",
+                            AnswerFreshnessState::SnapshotOnly => "snapshot_only",
+                        };
+                        (state, freshness.scope.as_str())
+                    },
+                );
+                let _ = write!(
+                    text,
+                    " root={:?} generation={} {state} scope={scope}",
+                    project.canonical_root.as_deref().unwrap_or_default(),
+                    project.generation,
+                );
+                if let Some(reason) = project.freshness.as_ref().and_then(|f| f.reason.as_deref()) {
+                    let _ = write!(text, " reason={reason}");
+                }
+            } else {
+                text.push_str(" unavailable");
+            }
+        }
         if !outcome.notices.is_empty() {
             // Keep notices visible even in clients that display only the first text block.
             text.push_str("\n\nHost-call completeness: ");
@@ -831,6 +844,7 @@ fn render_execute_call_result(
             "duration_ms": outcome.duration_ms,
             "output_bytes": outcome.output_bytes,
             "notices": outcome.notices,
+            "receipts": outcome.receipts,
         });
         if !outcome.notes.is_empty() {
             counters["notes"] = serde_json::json!(outcome.notes);
@@ -855,6 +869,7 @@ mod tests {
             stdout: String::new(),
             calls,
             notices: Vec::new(),
+            receipts: Vec::new(),
             duration_ms: 0,
             output_bytes: 2,
             truncated: None,

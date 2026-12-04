@@ -3255,6 +3255,7 @@ mod tests {
             index_symbols: 13,
             stale_because: None,
             secrets_warning: None,
+            freshness: None,
         };
         let mut headers = HeaderMap::new();
         if state.malformed_evidence_for_tool.as_deref() == Some(tool_name.as_str()) {
@@ -3906,6 +3907,7 @@ mod tests {
             index_symbols: 13,
             stale_because: None,
             secrets_warning: None,
+            freshness: None,
         };
         let (base_url, server_task) =
             spawn_truncated_project_evidence_server(target_evidence).await;
@@ -3927,6 +3929,7 @@ mod tests {
             index_symbols: 8,
             stale_because: None,
             secrets_warning: None,
+            freshness: None,
         };
 
         crate::protocol::result_status::with_project_evidence_scope(Some(home_evidence), async {
@@ -3981,6 +3984,7 @@ mod tests {
             index_symbols: 8,
             stale_because: None,
             secrets_warning: None,
+            freshness: None,
         };
 
         crate::protocol::result_status::with_project_evidence_scope(Some(home_evidence), async {
@@ -4128,6 +4132,7 @@ mod tests {
             index_symbols: 8,
             stale_because: None,
             secrets_warning: None,
+            freshness: None,
         };
         let cases = [
             serde_json::json!({
@@ -4468,6 +4473,7 @@ mod tests {
             index_symbols: 1,
             stale_because: None,
             secrets_warning: None,
+            freshness: None,
         };
         let observed = || {
             repeat::ServeObservation::observed_for_test(repeat::ObservedServe::for_test(
@@ -4883,6 +4889,7 @@ mod tests {
             index_symbols: 8,
             stale_because: None,
             secrets_warning: None,
+            freshness: None,
         };
         let request = crate::stel::StelRequest {
             query: "who references cfg_if".to_string(),
@@ -5174,6 +5181,7 @@ mod tests {
             index_symbols: 8,
             stale_because: None,
             secrets_warning: None,
+            freshness: None,
         };
         let request = crate::stel::StelRequest {
             query: "who references cfg_if".to_string(),

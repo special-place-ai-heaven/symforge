@@ -1165,7 +1165,7 @@ fn default_project_freshness() -> FreshnessStatus {
 // Bump when Code Mode read semantics change incompatibly, even at the same
 // package version. Never use this marker to authorize process replacement.
 const CODE_QUERY_REVISION_HEADER: &str = "x-symforge-code-query-revision";
-const CODE_QUERY_REVISION: &str = "6";
+const CODE_QUERY_REVISION: &str = "7";
 
 fn check_code_query_revision(headers: &HeaderMap) -> anyhow::Result<()> {
     let revisions = headers.get_all(CODE_QUERY_REVISION_HEADER);
@@ -3309,17 +3309,22 @@ impl DaemonSessionClient {
         Result<serde_json::Value, crate::codemode::CodeBackendError>,
         Option<crate::protocol::result_status::ProjectEvidence>,
     )> {
-        let (result, evidence) = self.call_code_query_with_completeness(query).await?;
+        let result = self.call_code_query_with_completeness(query).await?;
+        let source = match &result {
+            Ok(result) => Some(&result.receipt),
+            Err(error) => error.receipt.as_ref(),
+        };
+        let evidence = source
+            .and_then(crate::codemode::SourceReceipt::project)
+            .cloned();
         Ok((result.map(|result| result.value), evidence))
     }
 
     pub(crate) async fn call_code_query_with_completeness(
         &self,
         query: &crate::codemode::DaemonCodeQueryRequest,
-    ) -> anyhow::Result<(
-        Result<crate::codemode::CodeReadResult, crate::codemode::CodeBackendError>,
-        Option<crate::protocol::result_status::ProjectEvidence>,
-    )> {
+    ) -> anyhow::Result<Result<crate::codemode::CodeReadResult, crate::codemode::CodeBackendError>>
+    {
         let timeout = query.timeout_ms.map(Duration::from_millis);
         let request = self
             .http_client
@@ -3346,17 +3351,6 @@ impl DaemonSessionClient {
         let response = response
             .error_for_status()
             .context("daemon code-query status")?;
-        let project_evidence = if let Some(header) = response
-            .headers()
-            .get(crate::protocol::result_status::PROJECT_EVIDENCE_HEADER)
-            && let Ok(evidence) = serde_json::from_slice::<
-                crate::protocol::result_status::ProjectEvidence,
-            >(header.as_bytes())
-        {
-            Some(evidence)
-        } else {
-            None
-        };
         let reply = response
             .json::<crate::codemode::DaemonCodeQueryResponse>()
             .await
@@ -3367,15 +3361,29 @@ impl DaemonSessionClient {
                 completeness,
                 withheld,
                 notes,
+                receipt,
             } => Ok(crate::codemode::CodeReadResult {
                 value,
                 completeness,
                 withheld,
                 notes,
+                receipt,
             }),
             crate::codemode::DaemonCodeQueryResponse::Error { error } => Err(error),
         };
-        Ok((result, project_evidence))
+        let source = match &result {
+            Ok(result) => Some(&result.receipt),
+            Err(error) => error.receipt.as_ref(),
+        };
+        if let Some(evidence) = source.and_then(crate::codemode::SourceReceipt::project)
+            && !crate::protocol::result_status::project_evidence_matches_selector(
+                evidence,
+                query.project_selector(),
+            )
+        {
+            anyhow::bail!("daemon code-query receipt identifies a different project");
+        }
+        Ok(result)
     }
 }
 
@@ -6090,7 +6098,7 @@ fn project_routing_response(
     response
 }
 
-fn project_evidence_for_publication(
+pub(crate) fn project_evidence_for_publication(
     project_id: &str,
     project_name: &str,
     canonical_root: &Path,
@@ -6115,6 +6123,7 @@ fn project_evidence_for_publication(
             &generation.live.manifest_entries,
         ),
         secrets_warning: None,
+        freshness: None,
     }
 }
 
@@ -6663,6 +6672,7 @@ async fn code_query_handler(
     AxumPath(session_id): AxumPath<String>,
     Json(req): Json<crate::codemode::DaemonCodeQueryRequest>,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
+    use crate::codemode::{CodeBackendError, DaemonCodeQueryResponse};
     use axum::response::IntoResponse;
 
     let activity = authorize_daemon_request(&state, &headers).map_err(daemon_auth_error)?;
@@ -6675,28 +6685,17 @@ async fn code_query_handler(
             .into_response());
     }
     let _connection_surface = connection_surface_from_headers(&headers);
-    let selector = req
-        .project
-        .as_deref()
-        .or_else(|| {
-            req.kwargs
-                .get("project")
-                .and_then(serde_json::Value::as_str)
-        })
-        .filter(|s| !s.trim().is_empty());
+    let selector = req.project_selector();
     let runtime = match state.runtime_for_target(&session_id, selector) {
         Ok(rt) => rt,
-        Err(msg) if msg.starts_with("unknown session") => {
-            return Err((StatusCode::NOT_FOUND, msg));
-        }
         Err(msg) => {
-            return Ok((
-                code_query_revision_headers(),
-                Json(crate::codemode::DaemonCodeQueryResponse::Error {
-                    error: crate::codemode::CodeBackendError::refusal("project_routing", msg),
-                }),
-            )
-                .into_response());
+            let (status, kind) = if msg.starts_with("unknown session") {
+                (StatusCode::NOT_FOUND, "unknown_session")
+            } else {
+                (StatusCode::OK, "project_routing")
+            };
+            let body = DaemonCodeQueryResponse::from(Err(CodeBackendError::refusal(kind, msg)));
+            return Ok((status, code_query_revision_headers(), Json(body)).into_response());
         }
     };
     let op = req.op;
@@ -6711,7 +6710,7 @@ async fn code_query_handler(
         state
             .governor
             .execute_non_abortable(&op_label, async move {
-                let (res, evidence) = tokio::task::spawn_blocking(move || {
+                tokio::task::spawn_blocking(move || {
                     runtime.token_stats.record_tool_call(op.as_str());
                     let source_set = runtime.index.data_plane().published_source_set();
                     let generation = source_set.current_generation();
@@ -6720,27 +6719,8 @@ async fn code_query_handler(
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("project");
-                    let evidence = crate::protocol::result_status::ProjectEvidence {
-                        project_id: runtime.project_id.clone(),
-                        project_name: project_name.to_string(),
-                        canonical_root: Some(normalized_path_string(&runtime.canonical_root)),
-                        generation: generation.publication_generation,
-                        index_state: generation.health.status_label().to_string(),
-                        trust: crate::live_index::store::TrustHeadline::of(&generation)
-                            .label()
-                            .to_string(),
-                        load_source: generation.live.load_source().label().to_string(),
-                        index_files: generation.health.file_count,
-                        index_symbols: generation.health.symbol_count,
-                        stale_because:
-                            crate::index_lifecycle::guidance::health::stale_reasons_in_words(
-                                &generation.freshness,
-                                &generation.live.manifest_entries,
-                            ),
-                        secrets_warning: None,
-                    };
                     let server = &runtime.server;
-                    let res = crate::codemode::execute_op_on_generation_until(
+                    crate::codemode::execute_op_on_generation_until(
                         op,
                         kwargs,
                         &already_listed,
@@ -6754,18 +6734,10 @@ async fn code_query_handler(
                             }
                         },
                         deadline,
-                    );
-                    (res, evidence)
+                    )
                 })
                 .await
-                .map_err(|join_err| anyhow::anyhow!("code-query task panicked: {join_err}"))?;
-                Ok::<
-                    (
-                        Result<crate::codemode::CodeReadResult, crate::codemode::CodeBackendError>,
-                        crate::protocol::result_status::ProjectEvidence,
-                    ),
-                    anyhow::Error,
-                >((res, evidence))
+                .map_err(|join_err| anyhow::anyhow!("code-query task panicked: {join_err}"))
             })
             .await
     })
@@ -6777,51 +6749,22 @@ async fn code_query_handler(
         )
     })?;
 
-    let (body, response_evidence) = match outcome {
-        Ok(Ok((Ok(result), evidence))) => (
-            crate::codemode::DaemonCodeQueryResponse::Ok {
-                value: result.value,
-                completeness: result.completeness,
-                withheld: result.withheld,
-                notes: result.notes,
-            },
-            Some(evidence),
-        ),
-        Ok(Ok((Err(error), evidence))) => (
-            crate::codemode::DaemonCodeQueryResponse::Error { error },
-            Some(evidence),
-        ),
-        Ok(Err(join_err)) => (
-            crate::codemode::DaemonCodeQueryResponse::Error {
-                error: crate::codemode::CodeBackendError::refusal(
-                    "internal_error",
-                    join_err.to_string(),
-                ),
-            },
-            None,
-        ),
-        Err(gov_err) => (
-            crate::codemode::DaemonCodeQueryResponse::Error {
-                error: crate::codemode::CodeBackendError::refusal(
-                    "governor_error",
-                    gov_err.to_string(),
-                ),
-            },
-            None,
-        ),
+    let result = match outcome {
+        Ok(Ok(result)) => result,
+        Ok(Err(join_err)) => Err(CodeBackendError::refusal(
+            "internal_error",
+            join_err.to_string(),
+        )),
+        Err(gov_err) => Err(CodeBackendError::refusal(
+            "governor_error",
+            gov_err.to_string(),
+        )),
     };
-
-    let mut response = (code_query_revision_headers(), Json(body)).into_response();
-    if let Some(evidence) = response_evidence
-        && let Ok(json_str) = serde_json::to_string(&evidence)
-        && let Ok(header_val) = axum::http::HeaderValue::try_from(json_str)
-    {
-        response.headers_mut().insert(
-            crate::protocol::result_status::PROJECT_EVIDENCE_HEADER,
-            header_val,
-        );
-    }
-    Ok(response)
+    Ok((
+        code_query_revision_headers(),
+        Json(DaemonCodeQueryResponse::from(result)),
+    )
+        .into_response())
 }
 
 /// Dogfood #6 parity for daemon-proxied sidecar routes: the local sidecar
@@ -8589,7 +8532,7 @@ mod code_query_revision_tests {
 
     // Literal wire name to catch accidental changes on either side of the seam.
     const REVISION_HEADER: &str = "x-symforge-code-query-revision";
-    const CURRENT_WIRE_REVISION: &str = "6";
+    const CURRENT_WIRE_REVISION: &str = "7";
 
     fn peer_reply(revision: Option<&str>, body: impl Serialize) -> Response {
         let mut response = Json(body).into_response();
@@ -8619,7 +8562,7 @@ mod code_query_revision_tests {
             (Some("3"), Some("3"), Some("got 3"), 0, 0),
             (Some("4"), Some("4"), Some("got 4"), 0, 0),
             (Some("5"), Some("5"), Some("got 5"), 0, 0),
-            (Some("7"), Some("7"), Some("got 7"), 0, 0),
+            (Some("6"), Some("6"), Some("got 6"), 0, 0),
             (Some("8"), Some("8"), Some("got 8"), 0, 0),
             (
                 Some(CURRENT_WIRE_REVISION),
@@ -8757,7 +8700,7 @@ mod code_query_revision_tests {
             (Some("3"), None, None),
             (Some("4"), None, None),
             (Some("5"), None, None),
-            (Some("7"), None, None),
+            (Some("6"), None, None),
             (Some("8"), None, None),
             (Some(CURRENT_WIRE_REVISION), None, Some(0)),
             (
@@ -8775,7 +8718,10 @@ mod code_query_revision_tests {
                     let completeness = completeness.clone();
                     async move {
                         assert_eq!(headers.get(REVISION_HEADER).unwrap(), CURRENT_WIRE_REVISION);
-                        let mut body = json!({"status": "ok", "value": [{"line": 5}]});
+                        let mut body = json!({
+                            "status": "ok", "value": [{"line": 5}],
+                            "receipt": crate::codemode::SourceReceipt::default(),
+                        });
                         if let Some(completeness) = completeness {
                             body["completeness"] = completeness;
                         }
@@ -8794,8 +8740,7 @@ mod code_query_revision_tests {
             );
             let outcome = session.call_code_query_with_completeness(&query()).await;
             if let Some(omitted_rows) = expected {
-                let (outcome, _) = outcome.unwrap();
-                let result = outcome.unwrap();
+                let result = outcome.unwrap().unwrap();
                 assert_eq!(result.value, json!([{"line": 5}]));
                 let expected = if omitted_rows == 0 {
                     CodeReadCompleteness::default()
@@ -8850,7 +8795,7 @@ mod code_query_revision_tests {
             Some("3"),
             Some("4"),
             Some("5"),
-            Some("7"),
+            Some("6"),
             Some("8"),
             Some("99"),
             Some(CURRENT_WIRE_REVISION),
@@ -8867,7 +8812,10 @@ mod code_query_revision_tests {
             let response = request.send().await.unwrap();
             if revision == Some(CURRENT_WIRE_REVISION) {
                 assert_eq!(response.status(), StatusCode::NOT_FOUND);
-                assert!(response.text().await.unwrap().contains("unknown session"));
+                let envelope: serde_json::Value = response.json().await.unwrap();
+                assert_eq!(envelope["status"], "error");
+                assert_eq!(envelope["error"]["receipt"]["source"], "unavailable");
+                assert!(envelope["error"]["receipt"].get("project").is_none());
             } else {
                 assert_eq!(response.status(), StatusCode::CONFLICT);
                 assert_eq!(

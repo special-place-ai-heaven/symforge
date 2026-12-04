@@ -152,6 +152,7 @@ struct CallNote {
 
 struct Trail {
     notes: Vec<CallNote>,
+    receipts: Vec<super::CodeReadReceipt>,
     loose: Vec<String>,
     kept: Vec<(String, Value)>,
     kept_bytes: usize,
@@ -168,6 +169,7 @@ impl Trail {
     fn new(ready_wait: Duration) -> Self {
         Self {
             notes: Vec::new(),
+            receipts: Vec::new(),
             loose: Vec::new(),
             kept: Vec::new(),
             kept_bytes: 0,
@@ -311,6 +313,7 @@ impl Trail {
         }
         lines.extend(execution);
         outcome.notes = lines.into_iter().map(cap_note).collect();
+        outcome.receipts = self.receipts;
         outcome.calls += self.outside_calls;
         outcome.failed_calls = self.failed_calls;
         outcome.missed_calls = self.missed_calls;
@@ -1063,6 +1066,14 @@ fn execute_script_inner(
                                 deadline,
                             );
                         }
+                        trail.receipts.push(super::CodeReadReceipt {
+                            call: call_no,
+                            op,
+                            receipt: match &mut attempt {
+                                Ok(result) => std::mem::take(&mut result.receipt),
+                                Err(error) => error.receipt.take().unwrap_or_default(),
+                            },
+                        });
                         match attempt {
                             Ok(mut result) => {
                                 let missed = missed_kind(op, &result);
@@ -1376,6 +1387,7 @@ mod tests {
             stdout: String::new(),
             calls: 1,
             notices: Vec::new(),
+            receipts: Vec::new(),
             duration_ms: 30_001,
             output_bytes: 0,
             truncated: None,
@@ -1588,6 +1600,7 @@ fn finalize_error_with_stdout(
         calls,
         duration_ms,
         notices: Vec::new(),
+        receipts: Vec::new(),
         output_bytes: stdout_buf.len(),
         truncated: stdout_truncated.then_some(true),
         total_bytes,
@@ -1631,6 +1644,7 @@ fn finalize_ok_outcome(
             calls,
             duration_ms,
             notices: Vec::new(),
+            receipts: Vec::new(),
             output_bytes: total_bytes,
             truncated: None,
             spill_path: None,
@@ -1712,6 +1726,7 @@ fn finalize_ok_outcome(
         calls,
         duration_ms,
         notices: Vec::new(),
+        receipts: Vec::new(),
         output_bytes: total_bytes,
         truncated: Some(true),
         spill_path,
