@@ -202,7 +202,7 @@ impl CurationStateIo {
         };
         durable_replace_root_file_beneath(&parent_lease, Path::new(leaf), bytes, prefix, |target| {
             if let Some(visibility) = &visibility {
-                visibility.refuse_if_stageable(target)?;
+                visibility.refuse_if_any_stageable(&[target])?;
             }
             Ok(())
         }, |_, _| Ok(()))

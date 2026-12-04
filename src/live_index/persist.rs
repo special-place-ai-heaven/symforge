@@ -219,6 +219,10 @@ fn persist_named_tmp(
         return Err(error.into());
     }
     drop(file);
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_PERSIST_RENAME.take() {
+        hook(tmp_path);
+    }
     if let Err(error) = before_rename() {
         cleanup_snapshot_temp(tmp_path);
         return Err(error);
@@ -270,6 +274,9 @@ thread_local! {
     static SNAPSHOT_PERSIST_STAGES: std::cell::RefCell<Option<Vec<&'static str>>> =
         const { std::cell::RefCell::new(None) };
     static FAIL_NAMED_TMP_SYNC_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BEFORE_PERSIST_RENAME: std::cell::Cell<Option<fn(&Path)>> = const {
+        std::cell::Cell::new(None)
+    };
 }
 
 fn resolved_snapshot_state<'a>(
@@ -1910,8 +1917,7 @@ fn refuse_snapshot_paths(
     tmp_path: &Path,
 ) -> Result<(), GitVisibilityRefusal> {
     if let Some(visibility) = visibility {
-        visibility.refuse_if_stageable(final_path)?;
-        visibility.refuse_if_stageable(tmp_path)?;
+        visibility.refuse_if_any_stageable(&[final_path, tmp_path])?;
     }
     Ok(())
 }
@@ -6056,6 +6062,44 @@ mod tests {
             assert!(report.contains("repository_discovery_failed"));
             assert!(report.contains("destination=directory"));
         }
+    }
+
+    #[test]
+    fn checkpoint_refreshes_git_index_once_per_phase_and_rechecks_before_rename() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repository = git2::Repository::init(root).unwrap();
+        set_empty_global_excludes(&repository, root);
+        let source = format!("pub fn probe_{}() {{}}\n", std::process::id());
+        std::fs::write(root.join("lib.rs"), source).unwrap();
+        let mut git_index = repository.index().unwrap();
+        git_index.add_path(Path::new("lib.rs")).unwrap();
+        git_index.write().unwrap();
+        let placement = project_local_placement(root);
+        let shared = LiveIndex::load_for_state_placement(root, &placement).unwrap();
+        let (first, loads) = crate::gitignore_hygiene::count_raw_write_index_loads(|| {
+            super::checkpoint_shared_index(&shared, root, &placement)
+        });
+        let first = first.unwrap();
+        let previous = crate::hash::digest(&std::fs::read(&first.path).unwrap());
+
+        super::BEFORE_PERSIST_RENAME.set(Some(|temp| {
+            let repo = git2::Repository::discover(temp.parent().unwrap()).unwrap();
+            let workdir = dunce::canonicalize(repo.workdir().unwrap()).unwrap();
+            let temp = dunce::canonicalize(temp).unwrap();
+            let relative = temp.strip_prefix(workdir).unwrap();
+            let mut index = repo.index().unwrap();
+            index.add_path(relative).unwrap();
+            index.write().unwrap();
+        }));
+        let second = super::checkpoint_shared_index(&shared, root, &placement);
+        assert!(super::BEFORE_PERSIST_RENAME.take().is_none());
+        assert_git_stageability_refusal(second);
+        assert_eq!(
+            crate::hash::digest(&std::fs::read(&first.path).unwrap()),
+            previous
+        );
+        assert_eq!(loads, 3);
     }
 
     #[test]

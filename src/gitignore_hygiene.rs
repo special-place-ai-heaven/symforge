@@ -1,5 +1,6 @@
 use crate::domain::{AccessErrorKind, GitignoreHygiene};
 use ignore::gitignore::GitignoreBuilder;
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -64,6 +65,7 @@ pub enum GitVisibilityRefusal {
 pub(crate) struct RawWriteGitVisibility {
     repository: git2::Repository,
     workdir: PathBuf,
+    index: RefCell<Option<git2::Index>>,
 }
 
 impl RawWriteGitVisibility {
@@ -94,10 +96,11 @@ impl RawWriteGitVisibility {
         Ok(Some(Self {
             repository,
             workdir,
+            index: RefCell::new(None),
         }))
     }
 
-    pub(crate) fn refuse_if_stageable(&self, path: &Path) -> Result<(), GitVisibilityRefusal> {
+    fn worktree_relative_destination(&self, path: &Path) -> Result<PathBuf, GitVisibilityRefusal> {
         let parent = path.parent().ok_or(GitVisibilityRefusal::Unavailable {
             reason: "destination_parent_missing",
             destination: "file",
@@ -120,34 +123,56 @@ impl RawWriteGitVisibility {
         })?;
         #[cfg(test)]
         track_test_write_destination(&self.repository, &canonical_path, relative_path);
-        let mut index = self
-            .repository
-            .index()
-            .map_err(|_| GitVisibilityRefusal::Unavailable {
-                reason: "index_open_failed",
-                destination: "file",
-            })?;
-        index
-            .read(true)
-            .map_err(|_| GitVisibilityRefusal::Unavailable {
-                reason: "index_read_failed",
-                destination: "file",
-            })?;
-        if (0..=3).any(|stage| index.get_path(relative_path, stage).is_some()) {
-            return Err(GitVisibilityRefusal::Stageable {
-                path: path.to_path_buf(),
-            });
+        Ok(relative_path.to_path_buf())
+    }
+
+    pub(crate) fn refuse_if_any_stageable(
+        &self,
+        paths: &[&Path],
+    ) -> Result<(), GitVisibilityRefusal> {
+        let relative_paths = paths
+            .iter()
+            .map(|path| self.worktree_relative_destination(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut index = self.index.borrow_mut();
+        if let Some(index) = index.as_mut() {
+            index
+                .read(true)
+                .map_err(|_| GitVisibilityRefusal::Unavailable {
+                    reason: "index_read_failed",
+                    destination: "file",
+                })?;
+        } else {
+            *index =
+                Some(
+                    self.repository
+                        .index()
+                        .map_err(|_| GitVisibilityRefusal::Unavailable {
+                            reason: "index_open_failed",
+                            destination: "file",
+                        })?,
+                );
         }
-        match self.repository.status_should_ignore(relative_path) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(GitVisibilityRefusal::Stageable {
-                path: path.to_path_buf(),
-            }),
-            Err(_) => Err(GitVisibilityRefusal::Unavailable {
-                reason: "ignore_check_failed",
-                destination: "file",
-            }),
+        #[cfg(test)]
+        TEST_INDEX_LOADS.update(|count| count + 1);
+        let index = index.as_ref().expect("Git index is loaded");
+        for (&path, relative) in paths.iter().zip(relative_paths) {
+            let tracked = (0..=3).any(|stage| index.get_path(&relative, stage).is_some());
+            if tracked
+                || !self
+                    .repository
+                    .status_should_ignore(&relative)
+                    .map_err(|_| GitVisibilityRefusal::Unavailable {
+                        reason: "ignore_check_failed",
+                        destination: "file",
+                    })?
+            {
+                return Err(GitVisibilityRefusal::Stageable {
+                    path: path.to_path_buf(),
+                });
+            }
         }
+        Ok(())
     }
 }
 
@@ -157,7 +182,7 @@ pub(crate) fn refuse_git_visible_raw_write(path: &Path) -> Result<(), GitVisibil
         destination: "file",
     })?;
     if let Some(visibility) = RawWriteGitVisibility::discover(parent)? {
-        visibility.refuse_if_stageable(path)?;
+        visibility.refuse_if_any_stageable(&[path])?;
     }
     Ok(())
 }
@@ -194,6 +219,14 @@ thread_local! {
     static TEST_TRACKED_WRITE_DESTINATION: std::cell::Cell<Option<TestWriteDestination>> = const {
         std::cell::Cell::new(None)
     };
+    static TEST_INDEX_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn count_raw_write_index_loads<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    TEST_INDEX_LOADS.set(0);
+    let result = run();
+    (result, TEST_INDEX_LOADS.get())
 }
 
 #[cfg(test)]
