@@ -5489,20 +5489,16 @@ impl SymForgeServer {
                 }
             };
         match tokio::task::spawn_blocking(move || {
-            let report = crate::live_index::persist::checkpoint_shared_index(
-                &index,
-                &checkpoint_root,
-                &checkpoint_state_placement,
-            )?;
-            if verify_after_write
-                && crate::live_index::persist::load_snapshot(
+            let (report, verified_identity) =
+                crate::live_index::persist::checkpoint_shared_index_with_verification(
+                    &index,
                     &checkpoint_root,
                     &checkpoint_state_placement,
-                )
-                .is_none()
-            {
+                    verify_after_write,
+                )?;
+            if verify_after_write && verified_identity.is_none() {
                 anyhow::bail!(
-                    "checkpoint verification failed: snapshot did not deserialize after write"
+                    "checkpoint verification failed: written snapshot missing or digest mismatch"
                 );
             }
             let artifact_report = if export_artifact {

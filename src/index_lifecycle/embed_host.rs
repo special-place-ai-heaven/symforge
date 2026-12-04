@@ -330,23 +330,25 @@ pub(crate) fn checkpoint(
     // The existing MCP writer snapshots one published generation atomically.
     // It may capture a successor if publication moves just before its read;
     // below we refuse to label that write with the earlier source proof.
-    let written = match crate::live_index::persist::checkpoint_shared_index(
-        &shared,
-        &snapshot.root,
-        &placement,
-    ) {
-        Ok(report) => report,
-        Err(_) => {
-            return Ok(HostCheckpointReceipt {
-                outcome: HostCheckpointOutcome::Uncertain,
-                written_files: 0,
-                written_bytes: 0,
-                artifact: HostArtifactOutcome::NotRequested,
-                proof: None,
-                completed_after_deadline: control.remaining().is_zero(),
-            });
-        }
-    };
+    let (written, verified_identity) =
+        match crate::live_index::persist::checkpoint_shared_index_with_verification(
+            &shared,
+            &snapshot.root,
+            &placement,
+            verify_after_write,
+        ) {
+            Ok(report) => report,
+            Err(_) => {
+                return Ok(HostCheckpointReceipt {
+                    outcome: HostCheckpointOutcome::Uncertain,
+                    written_files: 0,
+                    written_bytes: 0,
+                    artifact: HostArtifactOutcome::NotRequested,
+                    proof: None,
+                    completed_after_deadline: control.remaining().is_zero(),
+                });
+            }
+        };
     let mut receipt = HostCheckpointReceipt {
         outcome: HostCheckpointOutcome::WrittenCurrent,
         written_files: written.files as u64,
@@ -365,15 +367,12 @@ pub(crate) fn checkpoint(
             .generation
             .source_response_envelope()
             .ok_or_else(|| HostRefusal::new(HostRefusalKind::SourceUnavailable))?;
-        let verified = crate::live_index::persist::load_snapshot(&snapshot.root, &placement)
-            .is_some()
-            && crate::live_index::persist::read_written_snapshot(&snapshot.root, &placement)
-                .is_some_and(|written| {
-                    written.manifest.digest == expected.manifest_digest
-                        && written.source_identity.source_id == expected.source.source_id
-                        && written.source_identity.repository_id == expected.source.repository_id
-                        && written.source_identity.source_version == expected.source_version
-                });
+        let verified = verified_identity.is_some_and(|written| {
+            written.manifest_digest == expected.manifest_digest
+                && written.source_id == expected.source.source_id
+                && written.repository_id == expected.source.repository_id
+                && written.source_version == expected.source_version
+        });
         if !verified {
             receipt.outcome = HostCheckpointOutcome::VerificationFailed;
             receipt.proof = None;

@@ -232,6 +232,20 @@ fn persist_named_tmp(
         return Err(error.into());
     }
     note_persist_stage("rename");
+    #[cfg(all(test, feature = "server"))]
+    {
+        let hook = {
+            let mut probe = TEST_MUTATE_WRITTEN_SNAPSHOT.lock();
+            if probe.as_ref().is_some_and(|(path, _)| path == final_path) {
+                probe.take().map(|(_, mutate)| mutate)
+            } else {
+                None
+            }
+        };
+        if let Some(mutate) = hook {
+            mutate(final_path);
+        }
+    }
     #[cfg(unix)]
     {
         let parent = final_path.parent().ok_or_else(|| {
@@ -278,6 +292,13 @@ thread_local! {
         std::cell::Cell::new(None)
     };
 }
+
+#[cfg(all(test, feature = "server"))]
+type SnapshotMutation = (PathBuf, fn(&Path));
+
+#[cfg(all(test, feature = "server"))]
+static TEST_MUTATE_WRITTEN_SNAPSHOT: parking_lot::Mutex<Option<SnapshotMutation>> =
+    parking_lot::Mutex::new(None);
 
 fn resolved_snapshot_state<'a>(
     source_root: &Path,
@@ -892,10 +913,11 @@ fn serialize_captured_snapshot(
     snapshot_input: SnapshotBuildInput,
     project_root: &Path,
     state_placement: &StatePlacement,
-) -> anyhow::Result<SnapshotWriteReport> {
+    verify_after_write: bool,
+) -> anyhow::Result<(SnapshotWriteReport, Option<SnapshotSourceIdentity>)> {
     let (state_dir, project_id) = resolved_snapshot_state(project_root, state_placement)?;
     let snapshot = build_snapshot(snapshot_input, project_root, project_id)?;
-    write_snapshot(snapshot, state_dir, project_root)
+    write_snapshot(snapshot, state_dir, project_root, verify_after_write)
 }
 
 pub fn serialize_shared_index(
@@ -911,6 +933,16 @@ pub fn checkpoint_shared_index(
     project_root: &Path,
     state_placement: &StatePlacement,
 ) -> anyhow::Result<SnapshotWriteReport> {
+    checkpoint_shared_index_with_verification(shared, project_root, state_placement, false)
+        .map(|(report, _)| report)
+}
+
+pub(crate) fn checkpoint_shared_index_with_verification(
+    shared: &crate::live_index::store::SharedIndex,
+    project_root: &Path,
+    state_placement: &StatePlacement,
+    verify_after_write: bool,
+) -> anyhow::Result<(SnapshotWriteReport, Option<SnapshotSourceIdentity>)> {
     // A dismissal store edited since the live verdicts were classified (no
     // watcher, or its event not yet processed) is reconciled first, so the
     // snapshot below carries verdicts and a digest that agree.
@@ -936,7 +968,12 @@ pub fn checkpoint_shared_index(
             callable_values: published.live.callable_values.clone(),
         }
     };
-    serialize_captured_snapshot(snapshot_input, project_root, state_placement)
+    serialize_captured_snapshot(
+        snapshot_input,
+        project_root,
+        state_placement,
+        verify_after_write,
+    )
 }
 
 /// A restored index whose verify has not resolved is an unverified seed.
@@ -1926,7 +1963,8 @@ fn write_snapshot(
     snapshot: IndexSnapshot,
     state_dir: &ProjectStateDir,
     project_root: &Path,
-) -> anyhow::Result<SnapshotWriteReport> {
+    verify_after_write: bool,
+) -> anyhow::Result<(SnapshotWriteReport, Option<SnapshotSourceIdentity>)> {
     // Serialize with postcard
     let bytes = encode_snapshot(&snapshot)?;
     let file_count = snapshot.files.len();
@@ -2023,6 +2061,9 @@ fn write_snapshot(
         )));
     }
 
+    let verified_identity = (verify_after_write
+        && written_snapshot_matches_digest(&final_path, &bytes))
+    .then_some(snapshot.source_identity);
     info!(
         bytes = bytes.len(),
         files = file_count,
@@ -2032,11 +2073,43 @@ fn write_snapshot(
     );
     prune_quarantined_snapshots(&snapshot_quarantine_dir(state_dir), None);
 
-    Ok(SnapshotWriteReport {
-        path: final_path,
-        bytes: bytes.len(),
-        files: file_count,
-    })
+    Ok((
+        SnapshotWriteReport {
+            path: final_path,
+            bytes: bytes.len(),
+            files: file_count,
+        },
+        verified_identity,
+    ))
+}
+
+fn written_snapshot_matches_digest(path: &Path, expected: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let expected_len = expected.len() as u64;
+    if !std::fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == expected_len)
+    {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut file = file.take(expected_len.saturating_add(1));
+    let mut buffer = [0; 8192];
+    let mut hasher = Sha256::new();
+    loop {
+        let Ok(count) = file.read(&mut buffer) else {
+            return false;
+        };
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    let observed: [u8; 32] = hasher.finalize().into();
+    observed == crate::hash::digest(expected)
 }
 
 fn quarantine_bad_snapshot(
@@ -2455,7 +2528,7 @@ pub(crate) fn load_snapshot_with_admitted_dismissals(
     })
 }
 
-#[cfg(any(test, feature = "embed"))]
+#[cfg(test)]
 pub(crate) fn read_written_snapshot(
     project_root: &Path,
     state_placement: &StatePlacement,
@@ -6102,6 +6175,59 @@ mod tests {
         assert_eq!(loads, 3);
     }
 
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn checkpoint_verification_refuses_missing_or_replaced_written_snapshot() {
+        use crate::protocol::SymForgeServer;
+        use crate::protocol::tools::CheckpointNowInput;
+        use rmcp::handler::server::wrapper::Parameters;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let source = format!("pub fn probe_{}() {{}}\n", std::process::id());
+        std::fs::write(root.join("lib.rs"), source).unwrap();
+        let placement = project_local_placement(root);
+        let index = LiveIndex::load_for_state_placement(root, &placement).unwrap();
+        let team = export_artifact_legacy(&index.read(), root).unwrap();
+        let state = placement.directory().unwrap().as_path();
+        let active = std::fs::canonicalize(state).unwrap().join(INDEX_FILENAME);
+        assert!(super::load_snapshot(root, &placement).is_some());
+        assert!(!active.exists());
+
+        let server = SymForgeServer::new_with_state_placement(
+            index,
+            "fixture".to_string(),
+            Arc::new(parking_lot::Mutex::new(
+                crate::watcher::WatcherInfo::default(),
+            )),
+            Some(root.to_path_buf()),
+            Some(placement),
+            None,
+        );
+        let mutations: [fn(&Path); 2] = [
+            |path| std::fs::remove_file(path).unwrap(),
+            |path| {
+                let mut other = decode_snapshot(&std::fs::read(path).unwrap()).unwrap();
+                other.code_signals.computed_for_content_generation += 1;
+                std::fs::write(path, encode_snapshot(&other).unwrap()).unwrap();
+            },
+        ];
+        let mut rejected = Vec::new();
+        for mutate in mutations {
+            *super::TEST_MUTATE_WRITTEN_SNAPSHOT.lock() = Some((active.clone(), mutate));
+            let receipt = server
+                .checkpoint_now(Parameters(CheckpointNowInput {
+                    verify_after_write: Some(true),
+                    export_artifact: None,
+                }))
+                .await;
+            assert!(super::TEST_MUTATE_WRITTEN_SNAPSHOT.lock().take().is_none());
+            rejected.push(receipt.contains("checkpoint verification failed"));
+        }
+        assert!(team.path.is_file());
+        assert_eq!(rejected, [true; 2]);
+    }
+
     #[test]
     fn checkpoint_git_stageability_refuses_visible_missing_snapshot() {
         let dir = tempfile::TempDir::new().expect("fixture root");
@@ -6374,7 +6500,7 @@ mod tests {
         state_placement: &StatePlacement,
     ) -> anyhow::Result<()> {
         let snapshot_input = super::capture_snapshot_build_input(index);
-        super::serialize_captured_snapshot(snapshot_input, project_root, state_placement)
+        super::serialize_captured_snapshot(snapshot_input, project_root, state_placement, false)
             .map(|_| ())
     }
 
