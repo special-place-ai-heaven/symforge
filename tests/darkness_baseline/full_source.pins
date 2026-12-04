@@ -604,7 +604,7 @@ ab4b6335592c9101a8bd0d0d6b98880b392f7ae2bc7631164f23ca859d733a37  protocol/surfa
 
 ea8af001eb43ac3050dac1b976cfe2046206f862f17c70decb3ce600e77c0ba1  protocol/tool_contract.rs
 
-ea6cdf75b7dfb6abf342c419d57ee8faae2cc58c67563305616c2383f6c2d82c  protocol/tools.rs
+dfc7201205e0cb95820cc3d8cde415428193f0a1df8813b3e3ff433ee26e43c2  protocol/tools.rs
 
 0eb7dcca3abac8755b17029b1c5330405770e49b5535c7e5bba1947cd277b853  protocol/tools/tests/find_references.rs
 

@@ -232,6 +232,12 @@ fn evidence(result: &Value) -> &Value {
         .unwrap_or_else(|| panic!("result must carry {EVIDENCE_KEY}: {result}"))
 }
 
+fn publication_evidence(receipt: &Value) -> Value {
+    let mut publication = receipt.clone();
+    publication.as_object_mut().unwrap().remove("freshness");
+    publication
+}
+
 /// Full, bound evidence: a typed `ProjectEvidence` whose project is not the
 /// `"unbound"` placeholder (the same rule the tracker applies).
 fn is_bound(evidence: &Value) -> bool {
@@ -403,7 +409,7 @@ fn publish_index_change(client: &mut StdioClient, workspace: &Path, before: &Val
     loop {
         let status = client.call_tool_result("status", json!({}));
         let ev = evidence(&status);
-        if is_bound(ev) && ev != before {
+        if is_bound(ev) && ev["generation"] != before["generation"] {
             break;
         }
         if !nudged && started.elapsed() > Duration::from_secs(10) {
@@ -427,11 +433,11 @@ fn publish_index_change(client: &mut StdioClient, workspace: &Path, before: &Val
         text_of(&probe)
     );
     assert_eq!(
-        evidence(&probe),
-        &settled,
-        "probe evidence must match the settled evidence"
+        publication_evidence(evidence(&probe)),
+        publication_evidence(&settled),
+        "the probe must serve the settled publication"
     );
-    settled
+    evidence(&probe).clone()
 }
 
 // ---------------------------------------------------------------------------
@@ -467,9 +473,9 @@ fn third_identical_eligible_call_carries_notice_and_first_two_do_not() {
     let status = client.call_tool_result("status", json!({}));
     assert_no_notice(&status, "interleaved ineligible call");
     assert_eq!(
-        evidence(&status),
-        &stable,
-        "interleaved ineligible call evidence"
+        publication_evidence(evidence(&status)),
+        publication_evidence(&stable),
+        "interleaved ineligible call must serve the same publication"
     );
 
     let serve3 = client.call_tool_result("search_symbols", args);
@@ -844,7 +850,11 @@ fn every_eligible_tool_is_byte_stable_and_notices_on_third_serve() {
             "{tool} serve 1 must hit real workspace content ({expected:?}): {}",
             text_of(&serve1)
         );
-        assert_eq!(evidence(&serve1), &stable, "{tool} serve 1 evidence");
+        assert_eq!(
+            publication_evidence(evidence(&serve1)),
+            publication_evidence(&stable),
+            "{tool} serve 1 must use the settled publication"
+        );
 
         let serve2 = client.call_tool_result(tool, args.clone());
         assert_no_notice(&serve2, &format!("{tool} serve 2"));

@@ -16749,12 +16749,11 @@ mod tests {
         let original = b"pub fn alpha() -> usize { 1 }\n";
         let source_path = bound_root.join("src/lib.rs");
         std::fs::write(&source_path, original).expect("bound source");
-        let parsed = crate::parsing::process_file("src/lib.rs", original, LanguageId::Rust);
-        let indexed = IndexedFile::from_parse_result(parsed, original.to_vec());
         let canonical_bound = bound_root.canonicalize().expect("canonical bound root");
         let canonical_foreign = foreign_root.canonicalize().expect("canonical foreign root");
+        let loaded = LiveIndex::load(&canonical_bound).expect("load rooted fixture");
         let server = make_server_with_root(
-            make_live_index_ready(vec![("src/lib.rs".to_string(), indexed)]),
+            loaded.read().as_ref().clone(),
             Some(canonical_bound.clone()),
         );
 
