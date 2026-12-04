@@ -401,7 +401,9 @@ pub(crate) fn resolve_index_folder_binding(
 /// Input for `checkpoint_now`.
 #[derive(Default, Deserialize, Serialize, JsonSchema)]
 pub struct CheckpointNowInput {
-    /// When true, deserialize the snapshot after writing and fail the command if it cannot be read back.
+    #[schemars(
+        description = "When true, verify the exact bytes written at the snapshot path and apply the same compatibility checks used by snapshot restore."
+    )]
     #[serde(default, deserialize_with = "lenient_bool")]
     pub verify_after_write: Option<bool>,
     /// When true, additionally export the Best-tier team artifact
@@ -5498,7 +5500,7 @@ impl SymForgeServer {
                 )?;
             if verify_after_write && verified_identity.is_none() {
                 anyhow::bail!(
-                    "checkpoint verification failed: written snapshot missing or digest mismatch"
+                    "checkpoint verification failed: exact written bytes failed path or restore-compatibility checks"
                 );
             }
             let artifact_report = if export_artifact {

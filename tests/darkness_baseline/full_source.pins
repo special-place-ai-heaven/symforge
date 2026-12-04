@@ -422,7 +422,7 @@ fe062e58c7da2ce6def721e0ca804be49181b396bfa32d88cbd04d5720ffce60  live_index/kno
 
 31c8bdec782769fd3ac350aff34a56a62f015c05abcdda9da4ba40eca26622b1  live_index/mod.rs
 
-025077b6d934c8ae53b21be4763d12031ff9f58c635452a819d510e54183c9a3  live_index/persist.rs
+5690fbcb86a1c18dad5156416717b7273e01f97995b76e7b2df9e6f6c06a53de  live_index/persist.rs
 
 e9bded0e817f58d773b483af7d58856c956096eb8f4ff71130bd3e47d7b3208f  live_index/qualified_usages.rs
 
@@ -602,7 +602,7 @@ ab4b6335592c9101a8bd0d0d6b98880b392f7ae2bc7631164f23ca859d733a37  protocol/surfa
 
 ea8af001eb43ac3050dac1b976cfe2046206f862f17c70decb3ce600e77c0ba1  protocol/tool_contract.rs
 
-9ea319cb17167a378949e2ce75d365f8a0279752ac14b318a5d2939376180aed  protocol/tools.rs
+571d8a34cd18143eaf843e667f16281d225f1ad26ab2007bb4c9fa9d598d3f44  protocol/tools.rs
 
 0eb7dcca3abac8755b17029b1c5330405770e49b5535c7e5bba1947cd277b853  protocol/tools/tests/find_references.rs
 

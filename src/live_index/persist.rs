@@ -240,15 +240,8 @@ fn persist_named_tmp(
     note_persist_stage("rename");
     #[cfg(all(test, feature = "server"))]
     {
-        let hook = {
-            let mut probe = TEST_MUTATE_WRITTEN_SNAPSHOT.lock();
-            if probe.as_ref().is_some_and(|(path, _)| path == final_path) {
-                probe.take().map(|(_, mutate)| mutate)
-            } else {
-                None
-            }
-        };
-        if let Some(mutate) = hook {
+        let mutate = TEST_MUTATE_WRITTEN_SNAPSHOT.lock().remove(final_path);
+        if let Some(mutate) = mutate {
             mutate(final_path);
         }
     }
@@ -300,11 +293,12 @@ thread_local! {
 }
 
 #[cfg(all(test, feature = "server"))]
-type SnapshotMutation = (PathBuf, fn(&Path));
+type SnapshotMutation = fn(&Path);
 
 #[cfg(all(test, feature = "server"))]
-static TEST_MUTATE_WRITTEN_SNAPSHOT: parking_lot::Mutex<Option<SnapshotMutation>> =
-    parking_lot::Mutex::new(None);
+static TEST_MUTATE_WRITTEN_SNAPSHOT: std::sync::LazyLock<
+    parking_lot::Mutex<HashMap<PathBuf, SnapshotMutation>>,
+> = std::sync::LazyLock::new(Default::default);
 
 #[cfg(all(test, feature = "server"))]
 type SnapshotWriteHook = (PathBuf, Box<dyn FnOnce() + Send>);
@@ -2192,13 +2186,37 @@ fn write_snapshot(
         )));
     }
 
-    let verified_identity = (verify_after_write
-        && written_snapshot_matches_digest(&final_path, &bytes))
-    .then_some(snapshot.source_identity);
+    let trigram_postings = snapshot.trigrams.posting_count();
+    let verified_identity =
+        if verify_after_write && written_snapshot_matches_digest(&final_path, &bytes) {
+            let source_identity = snapshot.source_identity.clone();
+            drop(snapshot);
+            dunce::canonicalize(project_root)
+                .ok()
+                .map(|canonical_root| {
+                    let expected_project_id =
+                        crate::discovery::project_id_for_canonical_root(&canonical_root);
+                    let current_dismissal_digest = || {
+                        Some(crate::knowledge::secret_dismissals::dismissal_store_digest(
+                            project_root,
+                        ))
+                    };
+                    validate_snapshot_restore_compatibility(
+                        &bytes,
+                        &expected_project_id,
+                        project_root,
+                        current_dismissal_digest,
+                    )
+                })
+                .and_then(Result::ok)
+                .map(|_| source_identity)
+        } else {
+            None
+        };
     info!(
         bytes = bytes.len(),
         files = file_count,
-        trigram_postings = snapshot.trigrams.posting_count(),
+        trigram_postings,
         path = %final_path.display(),
         "index serialized to project data dir"
     );
@@ -2701,132 +2719,103 @@ fn load_snapshot_with_dismissal_digest(
         }
     };
 
-    if let Some(version) = peeked_prior_format_version(&bytes) {
-        // Frozen 020:T065: a prior-format snapshot is an untrusted seed —
-        // it confers no authority, its original bytes stay in place as the
-        // rollback artifact, and a copy lands in the `.symforge/v11/`
-        // migration quarantine. Rebuild fallback follows. The version is
-        // peeked so a schema this process can no longer decode still takes
-        // this path instead of a corrupt-deserialize quarantine. A higher
-        // varint is left for the decode below: only a payload that still
-        // decodes is a version mismatch.
-        warn!(
-            "index snapshot carries prior format {version} (current {CURRENT_VERSION}) — preserved in place, will re-index"
-        );
-        try_quarantine_v10_seed(state_dir, &path, &bytes, version);
-        return None;
-    }
-
-    let mut snapshot: IndexSnapshot = match decode_snapshot(&bytes) {
-        Ok(s) => s,
-        Err(e) => {
-            warn!("failed to deserialize index snapshot (corrupt?): {e}");
-            try_quarantine_bad_snapshot(
-                state_dir,
-                &path,
-                &bytes,
-                "deserialize-error",
-                e.to_string(),
-            );
+    let snapshot = match validate_snapshot_restore_compatibility(
+        &bytes,
+        &expected_project_id,
+        project_root,
+        dismissal_digest,
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(failure) => {
+            match failure {
+                SnapshotCompatibilityFailure::PriorFormat(version) => {
+                    warn!(
+                        "index snapshot carries prior format {version} (current {CURRENT_VERSION}) — preserved in place, will re-index"
+                    );
+                    try_quarantine_v10_seed(state_dir, &path, &bytes, version);
+                }
+                SnapshotCompatibilityFailure::Deserialize(error) => {
+                    warn!("failed to deserialize index snapshot (corrupt?): {error}");
+                    try_quarantine_bad_snapshot(
+                        state_dir,
+                        &path,
+                        &bytes,
+                        "deserialize-error",
+                        error.to_string(),
+                    );
+                }
+                SnapshotCompatibilityFailure::VersionMismatch(version) => {
+                    warn!(
+                        "index snapshot version mismatch: got {version}, expected {CURRENT_VERSION} — will re-index"
+                    );
+                    try_quarantine_bad_snapshot(
+                        state_dir,
+                        &path,
+                        &bytes,
+                        "version-mismatch",
+                        format!("snapshot version {version}, expected {CURRENT_VERSION}"),
+                    );
+                }
+                SnapshotCompatibilityFailure::SecretPolicyMismatch(version) => {
+                    warn!(
+                        "index snapshot secret policy mismatch: got {version}, expected {} — will re-scout",
+                        crate::knowledge::SECRET_POLICY_VERSION
+                    );
+                    try_quarantine_bad_snapshot(
+                        state_dir,
+                        &path,
+                        &bytes,
+                        "secret-policy-mismatch",
+                        format!(
+                            "snapshot secret policy {version}, expected {}",
+                            crate::knowledge::SECRET_POLICY_VERSION
+                        ),
+                    );
+                }
+                SnapshotCompatibilityFailure::ProjectIdMismatch(actual) => {
+                    warn!(
+                        expected_project_id = %expected_project_id.0,
+                        actual_project_id = %actual.0,
+                        "index snapshot project identity mismatch — refusing foreign state"
+                    );
+                    try_quarantine_bad_snapshot(
+                        state_dir,
+                        &path,
+                        &bytes,
+                        "project-id-mismatch",
+                        format!(
+                            "snapshot project {}, expected {}",
+                            actual.0, expected_project_id.0
+                        ),
+                    );
+                }
+                SnapshotCompatibilityFailure::SourceIdentityMismatch(error) => {
+                    warn!(
+                        detail = %error,
+                        "index snapshot source identity mismatch — refusing foreign or stale state"
+                    );
+                    try_quarantine_bad_snapshot(
+                        state_dir,
+                        &path,
+                        &bytes,
+                        "source-identity-mismatch",
+                        error.to_string(),
+                    );
+                }
+                SnapshotCompatibilityFailure::DismissalMismatch => {
+                    warn!("index snapshot secret dismissals changed — will re-scout");
+                    try_quarantine_bad_snapshot(
+                        state_dir,
+                        &path,
+                        &bytes,
+                        "secret-dismissals-mismatch",
+                        "snapshot secret dismissals differ from the repository's".to_string(),
+                    );
+                }
+            }
             return None;
         }
     };
-
-    if snapshot.version != CURRENT_VERSION {
-        // Defense if the leading varint ever disagrees with the decoded field.
-        if snapshot.version < CURRENT_VERSION {
-            warn!(
-                "index snapshot carries prior format {} (current {}) — preserved in place, will re-index",
-                snapshot.version, CURRENT_VERSION
-            );
-            try_quarantine_v10_seed(state_dir, &path, &bytes, snapshot.version);
-            return None;
-        }
-        warn!(
-            "index snapshot version mismatch: got {}, expected {} — will re-index",
-            snapshot.version, CURRENT_VERSION
-        );
-        try_quarantine_bad_snapshot(
-            state_dir,
-            &path,
-            &bytes,
-            "version-mismatch",
-            format!(
-                "snapshot version {}, expected {}",
-                snapshot.version, CURRENT_VERSION
-            ),
-        );
-        return None;
-    }
-
-    if snapshot.manifest.secret_policy_version != crate::knowledge::SECRET_POLICY_VERSION {
-        warn!(
-            "index snapshot secret policy mismatch: got {}, expected {} — will re-scout",
-            snapshot.manifest.secret_policy_version,
-            crate::knowledge::SECRET_POLICY_VERSION
-        );
-        try_quarantine_bad_snapshot(
-            state_dir,
-            &path,
-            &bytes,
-            "secret-policy-mismatch",
-            format!(
-                "snapshot secret policy {}, expected {}",
-                snapshot.manifest.secret_policy_version,
-                crate::knowledge::SECRET_POLICY_VERSION
-            ),
-        );
-        return None;
-    }
-
-    if snapshot.project_id != expected_project_id {
-        warn!(
-            expected_project_id = %expected_project_id.0,
-            actual_project_id = %snapshot.project_id.0,
-            "index snapshot project identity mismatch — refusing foreign state"
-        );
-        try_quarantine_bad_snapshot(
-            state_dir,
-            &path,
-            &bytes,
-            "project-id-mismatch",
-            format!(
-                "snapshot project {}, expected {}",
-                snapshot.project_id.0, expected_project_id.0
-            ),
-        );
-        return None;
-    }
-
-    if let Err(error) = bind_snapshot_to_current_source(&mut snapshot, project_root) {
-        warn!(
-            detail = %error,
-            "index snapshot source identity mismatch — refusing foreign or stale state"
-        );
-        try_quarantine_bad_snapshot(
-            state_dir,
-            &path,
-            &bytes,
-            "source-identity-mismatch",
-            error.to_string(),
-        );
-        return None;
-    }
-
-    // Checked after identity, so a foreign snapshot is quarantined for being
-    // foreign. A local snapshot's verdicts answer to the dismissal store they
-    // were classified under; a different store here makes them stale.
-    if Some(snapshot.dismissal_store_digest.as_str()) != dismissal_digest().as_deref() {
-        warn!("index snapshot secret dismissals changed — will re-scout");
-        try_quarantine_bad_snapshot(
-            state_dir,
-            &path,
-            &bytes,
-            "secret-dismissals-mismatch",
-            "snapshot secret dismissals differ from the repository's".to_string(),
-        );
-        return None;
-    }
     crate::knowledge::secret_dismissals::set_held_dismissals(
         project_root,
         crate::knowledge::secret_dismissals::HeldDismissals {
@@ -2836,6 +2825,52 @@ fn load_snapshot_with_dismissal_digest(
     );
 
     Some(snapshot)
+}
+
+enum SnapshotCompatibilityFailure {
+    PriorFormat(u32),
+    Deserialize(anyhow::Error),
+    VersionMismatch(u32),
+    SecretPolicyMismatch(u32),
+    ProjectIdMismatch(ProjectId),
+    SourceIdentityMismatch(anyhow::Error),
+    DismissalMismatch,
+}
+
+fn validate_snapshot_restore_compatibility(
+    bytes: &[u8],
+    expected_project_id: &ProjectId,
+    project_root: &Path,
+    dismissal_digest: impl FnOnce() -> Option<String>,
+) -> Result<IndexSnapshot, SnapshotCompatibilityFailure> {
+    if let Some(version) = peeked_prior_format_version(bytes) {
+        return Err(SnapshotCompatibilityFailure::PriorFormat(version));
+    }
+    let mut snapshot = decode_snapshot(bytes).map_err(SnapshotCompatibilityFailure::Deserialize)?;
+    if snapshot.version != CURRENT_VERSION {
+        if snapshot.version < CURRENT_VERSION {
+            return Err(SnapshotCompatibilityFailure::PriorFormat(snapshot.version));
+        }
+        return Err(SnapshotCompatibilityFailure::VersionMismatch(
+            snapshot.version,
+        ));
+    }
+    if snapshot.manifest.secret_policy_version != crate::knowledge::SECRET_POLICY_VERSION {
+        return Err(SnapshotCompatibilityFailure::SecretPolicyMismatch(
+            snapshot.manifest.secret_policy_version,
+        ));
+    }
+    if snapshot.project_id != *expected_project_id {
+        return Err(SnapshotCompatibilityFailure::ProjectIdMismatch(
+            snapshot.project_id,
+        ));
+    }
+    bind_snapshot_to_current_source(&mut snapshot, project_root)
+        .map_err(SnapshotCompatibilityFailure::SourceIdentityMismatch)?;
+    if Some(snapshot.dismissal_store_digest.as_str()) != dismissal_digest().as_deref() {
+        return Err(SnapshotCompatibilityFailure::DismissalMismatch);
+    }
+    Ok(snapshot)
 }
 
 /// The project-local state placement for `project_root`
@@ -6356,18 +6391,82 @@ mod tests {
         ];
         let mut rejected = Vec::new();
         for mutate in mutations {
-            *super::TEST_MUTATE_WRITTEN_SNAPSHOT.lock() = Some((active.clone(), mutate));
+            super::TEST_MUTATE_WRITTEN_SNAPSHOT
+                .lock()
+                .insert(active.clone(), mutate);
             let receipt = server
                 .checkpoint_now(Parameters(CheckpointNowInput {
                     verify_after_write: Some(true),
                     export_artifact: None,
                 }))
                 .await;
-            assert!(super::TEST_MUTATE_WRITTEN_SNAPSHOT.lock().take().is_none());
+            assert!(
+                !super::TEST_MUTATE_WRITTEN_SNAPSHOT
+                    .lock()
+                    .contains_key(&active)
+            );
             rejected.push(receipt.contains("checkpoint verification failed"));
         }
         assert!(team.path.is_file());
         assert_eq!(rejected, [true; 2]);
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn checkpoint_verification_rejects_dismissal_store_drift() {
+        use crate::protocol::SymForgeServer;
+        use crate::protocol::tools::CheckpointNowInput;
+        use rmcp::handler::server::wrapper::Parameters;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("lib.rs"), "pub fn probe() {}\n").unwrap();
+        let placement = project_local_placement(root);
+        let index = LiveIndex::load_for_state_placement(root, &placement).unwrap();
+        let server = SymForgeServer::new_with_state_placement(
+            index,
+            "fixture".to_string(),
+            Arc::new(parking_lot::Mutex::new(
+                crate::watcher::WatcherInfo::default(),
+            )),
+            Some(root.to_path_buf()),
+            Some(placement.clone()),
+            None,
+        );
+        std::fs::create_dir_all(placement.directory().unwrap().as_path()).unwrap();
+        let active = std::fs::canonicalize(placement.directory().unwrap().as_path())
+            .unwrap()
+            .join(INDEX_FILENAME);
+        super::TEST_MUTATE_WRITTEN_SNAPSHOT
+            .lock()
+            .insert(active.clone(), |path| {
+                std::fs::write(
+                    path.parent().unwrap().join("secret-dismissals.json"),
+                    b"changed",
+                )
+                .unwrap();
+            });
+
+        let receipt = server
+            .checkpoint_now(Parameters(CheckpointNowInput {
+                verify_after_write: Some(true),
+                export_artifact: None,
+            }))
+            .await;
+
+        assert!(
+            !super::TEST_MUTATE_WRITTEN_SNAPSHOT
+                .lock()
+                .contains_key(&active)
+        );
+        assert!(
+            receipt.contains("checkpoint verification failed"),
+            "a snapshot incompatible with the current dismissal store must fail verification: {receipt}"
+        );
+        assert!(
+            super::load_snapshot(root, &placement).is_none(),
+            "the same written bytes must fail the real restore compatibility path"
+        );
     }
 
     #[test]
