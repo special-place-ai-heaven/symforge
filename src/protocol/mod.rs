@@ -1072,6 +1072,7 @@ impl SymForgeServer {
     /// because the transport returned a syntactically valid header.
     fn validate_daemon_project_evidence(
         &self,
+        tool_name: &str,
         params: &serde_json::Value,
         expected_project_id: Option<&str>,
     ) {
@@ -1128,7 +1129,19 @@ impl SymForgeServer {
         };
         let receipt_selector = expected_project_id.or(selector);
         let valid = result_status::current_project_evidence().is_some_and(|evidence| {
-            result_status::project_evidence_matches_selector(&evidence, receipt_selector)
+            match (
+                crate::codemode::read_routes::compatibility_read_op(tool_name),
+                params.as_object(),
+            ) {
+                (Some(op), Some(args)) => crate::codemode::read_routes::read_receipt_matches(
+                    op,
+                    args,
+                    &evidence,
+                    receipt_selector,
+                    None,
+                ),
+                _ => result_status::project_evidence_matches_selector(&evidence, receipt_selector),
+            }
         });
         if !valid {
             result_status::clear_project_evidence();
@@ -1235,6 +1248,12 @@ impl SymForgeServer {
                 return Some(format!("Daemon proxy serialization failed: {error}"));
             }
         };
+        let follows_absolute_path = value.get("project").is_none_or(serde_json::Value::is_null)
+            && crate::codemode::read_routes::compatibility_read_op(tool_name)
+                .zip(value.as_object())
+                .is_some_and(|(op, args)| {
+                    crate::codemode::read_routes::has_absolute_read_path(op, args) == Ok(true)
+                });
         // A daemon session may target an ACTIVE sibling even when the caller
         // omitted `project`. If transport recovery ultimately fails, executing
         // the same request against this adapter's immutable HOME would return
@@ -1255,6 +1274,11 @@ impl SymForgeServer {
                          adapter HOME project '{}'. Restore daemon routing and retry.",
                         client.project_id()
                     )),
+                    None,
+                )
+            } else if follows_absolute_path {
+                (
+                    Some("Error: project_routing: restore daemon routing before retrying an absolute path read.".to_owned()),
                     None,
                 )
             } else {
@@ -1372,6 +1396,7 @@ impl SymForgeServer {
             {
                 Ok(Ok(result)) => {
                     self.validate_daemon_project_evidence(
+                        tool_name,
                         &value,
                         expected_daemon_project_id.as_deref(),
                     );
@@ -1519,6 +1544,7 @@ impl SymForgeServer {
             {
                 Ok(Ok(result)) => {
                     self.validate_daemon_project_evidence(
+                        tool_name,
                         &value,
                         expected_daemon_project_id.as_deref(),
                     );
@@ -2661,6 +2687,37 @@ impl SymForgeServer {
                     return Ok(rmcp::model::CallToolResponse::Complete(refusal));
                 }
             };
+        if self.daemon_client.is_none()
+            && let Some(op) =
+                crate::codemode::read_routes::compatibility_read_op(request.name.as_ref())
+            && let Some(args) = request.arguments.as_mut()
+        {
+            let result = crate::codemode::read_routes::has_absolute_read_path(op, args).and_then(
+                |absolute| {
+                    if !absolute {
+                        return Ok(());
+                    }
+                    let root = self.capture_repo_root();
+                    let authority = self
+                        .index
+                        .with_admitted_replay_source(|_, _, authority| Arc::clone(authority))
+                        .ok()
+                        .flatten();
+                    crate::codemode::read_routes::route_bound_read_paths(
+                        op,
+                        args,
+                        root.as_deref(),
+                        authority.as_deref(),
+                    )
+                },
+            );
+            if let Err(error) = result {
+                return Ok(rmcp::model::CallToolResponse::Complete(
+                    result_status::ResultStatus::new(result_status::OutcomeClass::InvalidRequest)
+                        .into_call_tool_result(format!("Error: {}: {}", error.kind, error.message)),
+                ));
+            }
+        }
         if let Some(response) = elicitation::confirm(self, &request, &context).await {
             return Ok(response);
         }

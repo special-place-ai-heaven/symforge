@@ -1165,7 +1165,7 @@ fn default_project_freshness() -> FreshnessStatus {
 // Bump when Code Mode read semantics change incompatibly, even at the same
 // package version. Never use this marker to authorize process replacement.
 const CODE_QUERY_REVISION_HEADER: &str = "x-symforge-code-query-revision";
-const CODE_QUERY_REVISION: &str = "7";
+const CODE_QUERY_REVISION: &str = "8";
 
 fn check_code_query_revision(headers: &HeaderMap) -> anyhow::Result<()> {
     let revisions = headers.get_all(CODE_QUERY_REVISION_HEADER);
@@ -2636,6 +2636,104 @@ impl DaemonState {
         })
     }
 
+    fn runtime_for_read_paths(
+        &self,
+        session_id: &str,
+        op: crate::codemode::CodeReadOp,
+        args: &mut serde_json::Map<String, serde_json::Value>,
+        explicit_project: Option<&str>,
+        default_project: Option<&str>,
+    ) -> Result<SessionRuntime, crate::codemode::CodeBackendError> {
+        use crate::codemode::CodeBackendError;
+        use crate::codemode::read_routes::{
+            admit_relative_read, classify_read_path, relative_to_checkout, visit_read_paths,
+        };
+        let default = self
+            .runtime_for_target(session_id, explicit_project.or(default_project))
+            .map_err(|message| {
+                let kind = if message.starts_with("unknown session") {
+                    "unknown_session"
+                } else {
+                    "project_routing"
+                };
+                CodeBackendError::refusal(kind, message)
+            })?;
+        let mut selected: Option<SessionRuntime> = None;
+        let mut relative_path_present = false;
+        let conflicting_paths = || {
+            CodeBackendError::refusal(
+                "project_routing",
+                "The selector and all read paths must resolve to one repository",
+            )
+        };
+        visit_read_paths(op, args, |raw| {
+            if raw.is_empty() {
+                return Ok(());
+            }
+            let path = Path::new(raw);
+            if !classify_read_path(path)? {
+                relative_path_present = true;
+                if selected
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.project_id != default.project_id)
+                {
+                    return Err(conflicting_paths());
+                }
+                return Ok(());
+            }
+            let target = default
+                .working_set
+                .read()
+                .iter()
+                .filter_map(|entry| {
+                    let root = &entry.base.key.canonical_root;
+                    let relative = relative_to_checkout(path, root)?;
+                    Some((
+                        root.components().count(),
+                        entry.project_id.clone(),
+                        relative,
+                    ))
+                })
+                .max_by_key(|(depth, _, _)| *depth)
+                .ok_or_else(|| {
+                    CodeBackendError::refusal(
+                        "project_routing",
+                        "The absolute path is outside the repositories opened by this session",
+                    )
+                })?;
+            let (_, target_id, relative) = target;
+            if (explicit_project.is_some() || relative_path_present)
+                && target_id != default.project_id
+                || selected
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.project_id != target_id)
+            {
+                return Err(conflicting_paths());
+            }
+            if selected.is_none() {
+                selected = Some(
+                    self.runtime_for_target(session_id, Some(&target_id))
+                        .map_err(|message| CodeBackendError::refusal("project_routing", message))?,
+                );
+            }
+            let runtime = selected.as_ref().expect("selected read runtime");
+            let authority = runtime
+                .index
+                .with_admitted_replay_source(|_, _, authority| Arc::clone(authority))
+                .ok()
+                .flatten()
+                .ok_or_else(|| {
+                    CodeBackendError::refusal(
+                        "project_routing",
+                        "The repository root is unverified",
+                    )
+                })?;
+            *raw = admit_relative_read(&runtime.canonical_root, &authority, &relative)?;
+            Ok(())
+        })?;
+        Ok(selected.unwrap_or(default))
+    }
+
     fn render_session_project_inventory(&self, session_id: &str) -> Option<String> {
         self.session_project_inventory(session_id)
             .map(|(text, _)| text)
@@ -3398,9 +3496,12 @@ impl DaemonSessionClient {
             Err(error) => error.receipt.as_ref(),
         };
         if let Some(evidence) = source.and_then(crate::codemode::SourceReceipt::project)
-            && !crate::protocol::result_status::project_evidence_matches_selector(
+            && !crate::codemode::read_routes::read_receipt_matches(
+                query.op,
+                &query.kwargs,
                 evidence,
                 query.project_selector(),
+                query.default_project.as_deref(),
             )
         {
             anyhow::bail!("daemon code-query receipt identifies a different project");
@@ -6473,7 +6574,7 @@ async fn call_tool_handler(
     // ACTIVE project. The three cross-project
     // discovery verbs (search_symbols/search_text/find_references) keep their
     // own `project`/`projects` handling inside `execute_tool_call`.
-    let runtime = if let Some(project) = private_project_route_pin.as_deref() {
+    let mut runtime = if let Some(project) = private_project_route_pin.as_deref() {
         match state.runtime_for_target(&session_id, Some(project)) {
             Ok(runtime) => runtime,
             Err(message) if message.starts_with("unknown session") => {
@@ -6560,6 +6661,55 @@ async fn call_tool_handler(
     // the resolved runtime before dispatch. Returned out-of-band as a response
     // header so the human-readable body stays byte-identical; the adapter
     // parses it into the typed receipt and attaches it to `_meta`.
+    if let Some(op) = crate::codemode::read_routes::compatibility_read_op(&tool_name)
+        && let Some(args) = params.as_object_mut()
+    {
+        let absolute = match crate::codemode::read_routes::has_absolute_read_path(op, args) {
+            Ok(absolute) => absolute,
+            Err(error) => {
+                return Ok(project_routing_response(
+                    &tool_name,
+                    format!("Error: {}: {}", error.kind, error.message).into_response(),
+                ));
+            }
+        };
+        if absolute {
+            if has_explicit_project_set {
+                return Ok(project_routing_response(
+                    &tool_name,
+                    "Error: project_routing: use one repository for an absolute path read"
+                        .into_response(),
+                ));
+            }
+            let explicit = raw_project.clone().or(private_project_route_pin.clone());
+            let routing = Arc::clone(&state);
+            let routing_session = session_id.clone();
+            let mut input = std::mem::take(args);
+            let (selected, input) = tokio::task::spawn_blocking(move || {
+                let selected = routing.runtime_for_read_paths(
+                    &routing_session,
+                    op,
+                    &mut input,
+                    explicit.as_deref(),
+                    None,
+                );
+                (selected, input)
+            })
+            .await
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+            runtime = match selected {
+                Ok(selected) => selected,
+                Err(error) => {
+                    return Ok(project_routing_response(
+                        &tool_name,
+                        format!("Error: {}: {}", error.kind, error.message).into_response(),
+                    ));
+                }
+            };
+            *args = input;
+        }
+    }
+
     let initial_call_evidence = if has_explicit_project_set {
         // A set-valued result has no honest single ProjectEvidence identity.
         // The adapter clears its HOME seed before proxying and will disclose
@@ -6768,21 +6918,10 @@ async fn code_query_handler(
             .into_response());
     }
     let _connection_surface = connection_surface_from_headers(&headers);
-    let selector = req.project_selector();
-    let runtime = match state.runtime_for_target(&session_id, selector) {
-        Ok(rt) => rt,
-        Err(msg) => {
-            let (status, kind) = if msg.starts_with("unknown session") {
-                (StatusCode::NOT_FOUND, "unknown_session")
-            } else {
-                (StatusCode::OK, "project_routing")
-            };
-            let body = DaemonCodeQueryResponse::from(Err(CodeBackendError::refusal(kind, msg)));
-            return Ok((status, code_query_revision_headers(), Json(body)).into_response());
-        }
-    };
+    let selector = req.project_selector().map(str::to_owned);
+    let default_project = req.default_project;
     let op = req.op;
-    let kwargs = req.kwargs;
+    let mut kwargs = req.kwargs;
     let already_listed = req.already_listed;
     let deadline = req
         .timeout_ms
@@ -6790,10 +6929,18 @@ async fn code_query_handler(
     let op_label = format!("code-query/{}", op.as_str());
     let outcome = tokio::spawn(async move {
         let _activity = activity;
+        let routing_state = Arc::clone(&state);
         state
             .governor
             .execute_non_abortable(&op_label, async move {
                 tokio::task::spawn_blocking(move || {
+                    let runtime = routing_state.runtime_for_read_paths(
+                        &session_id,
+                        op,
+                        &mut kwargs,
+                        selector.as_deref(),
+                        default_project.as_deref(),
+                    )?;
                     runtime.token_stats.record_tool_call(op.as_str());
                     let source_set = runtime.index.data_plane().published_source_set();
                     let generation = source_set.current_generation();
@@ -6855,7 +7002,13 @@ async fn code_query_handler(
             gov_err.to_string(),
         )),
     };
+    let status = if matches!(&result, Err(error) if error.kind == "unknown_session") {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::OK
+    };
     Ok((
+        status,
         code_query_revision_headers(),
         Json(DaemonCodeQueryResponse::from(result)),
     )
@@ -8665,7 +8818,7 @@ mod code_query_revision_tests {
 
     // Literal wire name to catch accidental changes on either side of the seam.
     const REVISION_HEADER: &str = "x-symforge-code-query-revision";
-    const CURRENT_WIRE_REVISION: &str = "7";
+    const CURRENT_WIRE_REVISION: &str = "8";
 
     fn peer_reply(revision: Option<&str>, body: impl Serialize) -> Response {
         let mut response = Json(body).into_response();
@@ -8696,7 +8849,7 @@ mod code_query_revision_tests {
             (Some("4"), Some("4"), Some("got 4"), 0, 0),
             (Some("5"), Some("5"), Some("got 5"), 0, 0),
             (Some("6"), Some("6"), Some("got 6"), 0, 0),
-            (Some("8"), Some("8"), Some("got 8"), 0, 0),
+            (Some("7"), Some("7"), Some("got 7"), 0, 0),
             (
                 Some(CURRENT_WIRE_REVISION),
                 None,
@@ -8818,6 +8971,7 @@ mod code_query_revision_tests {
             op: CodeReadOp::SearchText,
             kwargs: Map::new(),
             project: None,
+            default_project: None,
             already_listed: Default::default(),
             timeout_ms: None,
         }
@@ -8834,7 +8988,7 @@ mod code_query_revision_tests {
             (Some("4"), None, None),
             (Some("5"), None, None),
             (Some("6"), None, None),
-            (Some("8"), None, None),
+            (Some("7"), None, None),
             (Some(CURRENT_WIRE_REVISION), None, Some(0)),
             (
                 Some(CURRENT_WIRE_REVISION),
@@ -8929,7 +9083,7 @@ mod code_query_revision_tests {
             Some("4"),
             Some("5"),
             Some("6"),
-            Some("8"),
+            Some("7"),
             Some("99"),
             Some(CURRENT_WIRE_REVISION),
         ] {
@@ -11135,6 +11289,97 @@ mod tests {
         assert_eq!(selected.0, sibling_id);
         assert_eq!(selected.1, sibling);
         assert!(!selected.2);
+    }
+
+    #[test]
+    fn test_read_paths_choose_deepest_open_root_and_linked_worktree() {
+        use crate::codemode::CodeReadOp;
+        let fixture = TempDir::new().unwrap();
+        let home = fixture.path().join("repo");
+        let nested = home.join("nested");
+        let linked = fixture.path().join("repo-linked");
+        std::fs::create_dir_all(&nested).unwrap();
+        let git = |root: &Path, args: &[&str]| {
+            let output = crate::process_util::hidden_command("git")
+                .current_dir(root)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgSign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git fixture: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&home, &["init", "--quiet"]);
+        std::fs::write(home.join("lib.rs"), "pub fn home_route() {}\n").unwrap();
+        git(&home, &["add", "--", "lib.rs"]);
+        git(&home, &["commit", "--quiet", "-m", "fixture"]);
+        git(
+            &home,
+            &["worktree", "add", "--detach", linked.to_str().unwrap()],
+        );
+        git(&nested, &["init", "--quiet"]);
+        std::fs::write(nested.join("lib.rs"), "pub fn nested_route() {}\n").unwrap();
+        std::fs::write(linked.join("lib.rs"), "pub fn dirty_linked_route() {}\n").unwrap();
+
+        let state = DaemonState::new();
+        let session = state
+            .open_project_session(OpenProjectRequest {
+                project_root: home.display().to_string(),
+                client_name: "path-fixture".to_owned(),
+                pid: None,
+            })
+            .unwrap();
+        let read = |path: &Path| {
+            let mut args = serde_json::json!({"path": path})
+                .as_object()
+                .unwrap()
+                .clone();
+            let runtime = state.runtime_for_read_paths(
+                &session.session_id,
+                CodeReadOp::FileContent,
+                &mut args,
+                None,
+                Some(&session.project_id),
+            )?;
+            Ok::<_, crate::codemode::CodeBackendError>((runtime, args))
+        };
+        assert!(read(&nested.join("lib.rs")).is_err());
+        for root in [&nested, &linked] {
+            state
+                .index_folder_for_session(
+                    &session.session_id,
+                    IndexFolderInput {
+                        path: root.display().to_string(),
+                        idempotency_key: None,
+                        add: Some(true),
+                        allow_protected_root: None,
+                    },
+                )
+                .unwrap();
+        }
+        for (root, marker) in [(&nested, "nested_route"), (&linked, "dirty_linked_route")] {
+            let (runtime, args) = read(&root.join("lib.rs")).unwrap();
+            assert_eq!(runtime.canonical_root, root.canonicalize().unwrap());
+            assert_eq!(args["path"], "lib.rs");
+            let generation = runtime.index.data_plane().published_generation();
+            let file = generation.live.get_file("lib.rs").unwrap();
+            assert!(std::str::from_utf8(&file.content).unwrap().contains(marker));
+        }
+        assert!(read(&fixture.path().join("repo-linked-other/lib.rs")).is_err());
+        assert_eq!(
+            read(Path::new("lib.rs")).unwrap().0.project_id,
+            session.project_id
+        );
     }
 
     // ── Locked contract — default open ACTIVATES the target, keeps the working set ───

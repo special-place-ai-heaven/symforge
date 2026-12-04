@@ -7,6 +7,7 @@
 pub mod backend;
 pub mod catalog;
 pub mod lean;
+pub(crate) mod read_routes;
 pub mod runner;
 pub mod value;
 

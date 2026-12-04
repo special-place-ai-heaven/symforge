@@ -844,6 +844,39 @@ pub(crate) fn entry_metadata_beneath(
     }))
 }
 
+#[cfg(feature = "server")]
+pub(crate) fn refuse_nested_repository(
+    lease: &PhysicalRootLease,
+    relative: &Path,
+) -> Result<(), RootRefusal> {
+    let directory = lease.capability()?;
+    for ancestor in relative
+        .ancestors()
+        .take_while(|path| !path.as_os_str().is_empty())
+    {
+        match directory.symlink_metadata(ancestor.join(".git")) {
+            Ok(_) => {
+                return Err(RootRefusal::Unreadable {
+                    path: ancestor.to_path_buf(),
+                    message: "path belongs to a nested checkout".to_owned(),
+                });
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => {
+                return Err(RootRefusal::Unreadable {
+                    path: ancestor.to_path_buf(),
+                    message: error.to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Confirm each component uses the exact name returned by the admitted
 /// directory handle. On case-insensitive filesystems a non-exact alias may
 /// otherwise open bytes that the index admitted under a different name.

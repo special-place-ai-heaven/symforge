@@ -1273,7 +1273,7 @@ async fn additive_index_folder_keeps_daemon_code_execute_bound_to_home_project()
     let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
     let _tools = stel_surface_env::EnvVarGuard::set(
         "SYMFORGE_TOOLS",
-        "code_execute,index_folder,search_symbols",
+        "code_execute,index_folder,search_symbols,get_file_content",
     );
     let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
 
@@ -1291,6 +1291,12 @@ async fn additive_index_folder_keeps_daemon_code_execute_bound_to_home_project()
         "pub fn second_only_symbol() -> bool { true }\n",
     )
     .expect("write second source");
+    for (root, text) in [
+        (home.path(), "home_path_receipt"),
+        (second.path(), "second_path_receipt"),
+    ] {
+        std::fs::write(root.join("src/lib.rs"), format!("pub fn {text}() {{}}\n")).unwrap();
+    }
 
     let daemon_home = TempDir::new().expect("daemon home");
     let control_state = ControlStateDir::new(daemon_home.path().to_path_buf());
@@ -1325,6 +1331,10 @@ async fn additive_index_folder_keeps_daemon_code_execute_bound_to_home_project()
          string_matches = search_symbols(query=\"home_only_symbol\", kind=\"fn\")\n\
          {{\"opened_bool\": opened_bool, \"native_matches\": native_matches, \"opened_string\": opened_string, \"string_matches\": string_matches}}"
     );
+    let absolute_second = serde_json::to_string(&second.path().join("src/lib.rs")).unwrap();
+    let path_code = format!(
+        "second = file_content(path={absolute_second})\nhome = file_content(path=\"src/lib.rs\")\n[second[\"content\"], home[\"content\"]]"
+    );
     let requests = [
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-11-25", "capabilities": {},
@@ -1337,9 +1347,17 @@ async fn additive_index_folder_keeps_daemon_code_execute_bound_to_home_project()
         json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
             "name": "code_execute", "arguments": {"code": after_code},
         }}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+            "name": "code_execute", "arguments": {"code": path_code},
+        }}),
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+            "name": "code_execute", "arguments": {"code": "file_content(path=\"src/lib.rs\")[\"content\"]"},
+        }}),
     ];
     let mut before = Value::Null;
     let mut after = Value::Null;
+    let mut routed = Value::Null;
+    let mut follow_up = Value::Null;
     for request in requests {
         writer
             .write_all(format!("{request}\n").as_bytes())
@@ -1356,6 +1374,8 @@ async fn additive_index_folder_keeps_daemon_code_execute_bound_to_home_project()
             match id {
                 2 => before = response,
                 3 => after = response,
+                4 => routed = response,
+                5 => follow_up = response,
                 _ => {}
             }
         }
@@ -1417,6 +1437,40 @@ async fn additive_index_folder_keeps_daemon_code_execute_bound_to_home_project()
         .expect("post-index project evidence")
         .to_owned();
     assert_eq!(after_project, before_project);
+    let decode = |response: &Value| {
+        serde_json::from_str::<Value>(response["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap()
+    };
+    let routed = decode(&routed);
+    assert_eq!(routed["status"], "ok", "{routed}");
+    for (index, (root, marker)) in [
+        (second.path(), "second_path_receipt"),
+        (home.path(), "home_path_receipt"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(routed["value"][index].as_str().unwrap().contains(marker));
+        let project = &routed["receipts"][index]["project"];
+        assert_eq!(
+            std::path::Path::new(project["canonical_root"].as_str().unwrap())
+                .canonicalize()
+                .unwrap(),
+            root.canonicalize().unwrap()
+        );
+        assert!(project["generation"].as_u64().unwrap() > 0);
+    }
+    let follow_up = decode(&follow_up);
+    assert!(
+        follow_up["value"]
+            .as_str()
+            .unwrap()
+            .contains("home_path_receipt")
+    );
+    assert_eq!(
+        follow_up["receipts"][0]["project"]["project_id"],
+        before_project
+    );
 }
 
 #[tokio::test]
@@ -1843,6 +1897,7 @@ async fn daemon_proxied_code_execute_preserves_session_across_multiple_calls_and
             op: symforge::codemode::CodeReadOp::SearchSymbols,
             kwargs: serde_json::from_value(json!({"query": "triple"})).unwrap(),
             project: None,
+            default_project: None,
             already_listed: BTreeSet::new(),
             timeout_ms: None,
         })

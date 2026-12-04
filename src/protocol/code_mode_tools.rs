@@ -298,6 +298,8 @@ async fn run_against_daemon(
     let capabilities = context
         .as_ref()
         .and_then(|context| context.extensions.get::<RequestToolCapabilities>().copied());
+    let bind_read_project =
+        tool_project.is_some() || capabilities.is_some_and(|value| value.fixed_project);
     let (tool_backend, receiver, mutation_started) = code_tool_bridge(
         tool_project,
         project.clone(),
@@ -309,7 +311,11 @@ async fn run_against_daemon(
         operator_tools,
     );
     let worker = tokio::task::spawn_blocking(move || {
-        let backend = DaemonCodeBackend::new_borrowed(handle, session, project);
+        let backend = if bind_read_project {
+            DaemonCodeBackend::new_borrowed(handle, session, project)
+        } else {
+            DaemonCodeBackend::new_borrowed(handle, session, None).with_default_project(project)
+        };
         execute_script_with_tools(&request, &backend, &tool_backend)
     });
     if let Some(context) = context {

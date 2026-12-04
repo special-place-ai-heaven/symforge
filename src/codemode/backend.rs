@@ -135,6 +135,8 @@ pub struct DaemonCodeQueryRequest {
     pub kwargs: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_project: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub already_listed: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -576,6 +578,15 @@ pub(crate) fn execute_op_on_generation_until(
     let mut completeness = CodeReadCompleteness::default();
     let mut withheld = Vec::new();
     let mut notes = Vec::new();
+    let mut receipt = SourceReceipt::for_publication(repo_root, project_name, generation);
+    let scope = receipt.project().map(|project| project.project_id.as_str());
+    let already_listed = already_listed
+        .iter()
+        .filter_map(|path| match path.split_once('\0') {
+            Some((project_id, path)) => (Some(project_id) == scope).then_some(path.to_owned()),
+            None => Some(path.to_owned()),
+        })
+        .collect();
     let exact = is_exact_read(op);
     let paths = RefCell::new(BTreeSet::new());
     let disk_read = Cell::new(false);
@@ -591,7 +602,7 @@ pub(crate) fn execute_op_on_generation_until(
     let value = execute_value_on_generation(
         op,
         kwargs,
-        already_listed,
+        &already_listed,
         generation,
         source_set,
         repo_root,
@@ -609,7 +620,6 @@ pub(crate) fn execute_op_on_generation_until(
         authority,
         &disk_read,
     );
-    let mut receipt = SourceReceipt::for_publication(repo_root, project_name, generation);
     let mut value = match value {
         Ok(value) => value,
         Err(mut error) => {
@@ -4254,6 +4264,7 @@ pub struct DaemonCodeBackend {
     handle: tokio::runtime::Handle,
     session: crate::daemon::DaemonSessionClient,
     project_override: Option<String>,
+    default_project: Option<String>,
     owns_session: bool,
     closed: Mutex<bool>,
 }
@@ -4282,6 +4293,7 @@ impl DaemonCodeBackend {
             handle,
             session,
             project_override,
+            default_project: None,
             owns_session: false,
             closed: Mutex::new(false),
         }
@@ -4299,9 +4311,15 @@ impl DaemonCodeBackend {
             handle,
             session,
             project_override,
+            default_project: None,
             owns_session: true,
             closed: Mutex::new(false),
         }
+    }
+
+    pub(crate) fn with_default_project(mut self, project: Option<String>) -> Self {
+        self.default_project = project;
+        self
     }
 
     pub fn close_best_effort(&self) {
@@ -4347,6 +4365,7 @@ impl CodeReadBackend for DaemonCodeBackend {
             op,
             kwargs,
             project: self.project_override.clone(),
+            default_project: self.default_project.clone(),
             already_listed: already_listed.clone(),
             timeout_ms: None,
         };
@@ -4376,6 +4395,7 @@ impl CodeReadBackend for DaemonCodeBackend {
             op,
             kwargs,
             project: self.project_override.clone(),
+            default_project: self.default_project.clone(),
             already_listed: already_listed.clone(),
             timeout_ms: Some(
                 u64::try_from(timeout.as_millis().saturating_add(1)).unwrap_or(u64::MAX),
