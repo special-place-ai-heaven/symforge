@@ -85,7 +85,7 @@ jobs:
     permissions:
       actions: write
       contents: read
-    timeout-minutes: 10
+    timeout-minutes: ${{ needs.plan.outputs.linux == '"ubuntu-latest"' && 20 || 10 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -127,7 +127,7 @@ jobs:
     permissions:
       actions: write
       contents: read
-    timeout-minutes: 15
+    timeout-minutes: ${{ needs.plan.outputs.linux == '"ubuntu-latest"' && 30 || 15 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -199,7 +199,7 @@ jobs:
     permissions:
       actions: write
       contents: read
-    timeout-minutes: 20
+    timeout-minutes: ${{ needs.plan.outputs.linux == '"ubuntu-latest"' && 40 || 20 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -307,7 +307,7 @@ jobs:
     permissions:
       actions: write
       contents: read
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.plan.outputs.linux == '"ubuntu-latest"' && 90 || 45 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -429,7 +429,7 @@ jobs:
     permissions:
       actions: write
       contents: read
-    timeout-minutes: 30
+    timeout-minutes: ${{ needs.plan.outputs.linux == '"ubuntu-latest"' && 60 || 30 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -493,7 +493,7 @@ jobs:
     permissions:
       actions: write
       contents: read
-    timeout-minutes: 25
+    timeout-minutes: ${{ needs.plan.outputs.linux == '"ubuntu-latest"' && 50 || 25 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -574,7 +574,7 @@ jobs:
     permissions:
       actions: write
       contents: read
-    timeout-minutes: 20
+    timeout-minutes: ${{ needs.plan.outputs.linux == '"ubuntu-latest"' && 40 || 20 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -665,7 +665,7 @@ jobs:
     permissions:
       actions: write
       contents: read
-    timeout-minutes: 30
+    timeout-minutes: ${{ needs.plan.outputs.linux == '"ubuntu-latest"' && 60 || 30 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -742,7 +742,7 @@ jobs:
     permissions:
       actions: write
       contents: read
-    timeout-minutes: 20
+    timeout-minutes: ${{ needs.plan.outputs.linux == '"ubuntu-latest"' && 40 || 20 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -840,7 +840,7 @@ jobs:
     permissions:
       actions: write
       contents: read
-    timeout-minutes: 90
+    timeout-minutes: ${{ needs.plan.outputs.linux == '"ubuntu-latest"' && 180 || 90 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -883,7 +883,7 @@ jobs:
     permissions:
       actions: write
       contents: read
-    timeout-minutes: 30
+    timeout-minutes: ${{ needs.plan.outputs.linux == '"ubuntu-latest"' && 60 || 30 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -924,7 +924,7 @@ jobs:
     permissions:
       actions: write
       contents: read
-    timeout-minutes: 10
+    timeout-minutes: ${{ needs.plan.outputs.linux == '"ubuntu-latest"' && 20 || 10 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -957,7 +957,7 @@ jobs:
     permissions:
       actions: write
       contents: read
-    timeout-minutes: 10
+    timeout-minutes: ${{ needs.plan.outputs.linux == '"ubuntu-latest"' && 20 || 10 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

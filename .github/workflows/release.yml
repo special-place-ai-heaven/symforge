@@ -298,7 +298,7 @@ jobs:
   verify-release-ref:
     needs: resolve-release-ref
     runs-on: ${{ fromJSON(needs.resolve-release-ref.outputs.linux) }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.resolve-release-ref.outputs.linux == '"ubuntu-latest"' && 90 || 45 }}
     # `gh run list` (last successful Release run) needs actions: read.
     permissions:
       actions: read
@@ -2480,7 +2480,7 @@ jobs:
     # Linux uses the planned self-hosted/hosted runner; Windows uses windows-latest.
     # macOS is not built.
     runs-on: ${{ fromJSON(matrix.os == 'linux' && needs.resolve-release-ref.outputs.linux || '"windows-latest"') }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ matrix.os == 'linux' && needs.resolve-release-ref.outputs.linux == '"ubuntu-latest"' && 90 || 45 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2725,7 +2725,7 @@ jobs:
       - upload-release-assets
     if: ${{ !cancelled() && needs.resolve-release-ref.result == 'success' && needs.gate-release-ref.result == 'success' && needs.prepare-release.result == 'success' && needs.build.result == 'success' && needs.build-npm-package.result == 'success' && needs.upload-release-assets.result == 'success' && needs.prepare-release.outputs.release_created == 'true' }}
     runs-on: ${{ fromJSON(needs.resolve-release-ref.outputs.linux) }}
-    timeout-minutes: 20
+    timeout-minutes: ${{ needs.resolve-release-ref.outputs.linux == '"ubuntu-latest"' && 40 || 20 }}
     environment: cargo-publish
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

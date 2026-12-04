@@ -75,6 +75,7 @@ missing-crate error as a code defect until the build directory is known clean.
 - PR CI (as_of 2026-12-03) runs version sync and npm tests. Code changes also run
   `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, the Rust
   suite through nextest, and `cargo build --release`.
+- In CI and Release (as_of 2026-12-04), jobs routed through the Linux runner plan get twice the timeout on GitHub-hosted Linux and keep their original timeout on self-hosted Linux.
 - The former `rust` job was compile-dominated in measurements on 2026-08-05
   (~25 min wall, including ~3.5 min for tests). **Do not re-add the four-key
   `Swatinem/rust-cache` configuration** — it was tried and MEASURED SLOWER, then reverted. Warm

@@ -1877,10 +1877,10 @@ fn full_source_set_matches_reviewed_darkness_baseline() {
 // test shards add only nextest's `--partition` selector. Three cargo lines out,
 // three in, none a doctest lane; census still 91/53/2.
 const WORKFLOW_FINGERPRINTS: &[(&str, &str)] = &[
-    ("ci.yml", "ed307fea886a9e61:50938"),
+    ("ci.yml", "df3cf3068bb56768:51745"),
     // Refreshed 2026-11-30 for release.yml runner-plan, ci_prepare, zccache 1.15.6,
     // nextest, and verified release-please version-bump skip; census 100/50/2, no doctests.
-    ("release.yml", "8dfb504d74dd681f:125714"),
+    ("release.yml", "43b513a2a668754e:125969"),
 ];
 
 /// The repo's cargo config, verbatim. Pinned rather than parsed: an
