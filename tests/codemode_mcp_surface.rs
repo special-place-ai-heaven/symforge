@@ -1656,6 +1656,30 @@ async fn code_only_session_cannot_open_the_cases_that_stay_operator_gated() {
 }
 
 #[tokio::test]
+async fn an_operator_allow_list_without_index_folder_still_refuses_the_add_open() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("code");
+    let _tools =
+        stel_surface_env::EnvVarGuard::set("SYMFORGE_TOOLS", "code_search,code_execute,status");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let a = git_checkout("home_listed_marker");
+    let b = git_checkout("second_listed_marker");
+    let mut fixture = DaemonScripts::start(a.path()).await;
+    let b_path = serde_json::to_string(b.path()).unwrap();
+    let outcome = fixture
+        .script(&format!("index_folder(path={b_path}, add=True)"))
+        .await;
+    let inventory = fixture.inventory().await;
+    fixture.finish().await;
+
+    assert_eq!(outcome["value"]["error"], "not_available", "{outcome}");
+    assert!(
+        inventory.iter().all(|row| !row.contains(&folder_name(&b))),
+        "{inventory:?}"
+    );
+}
+
+#[tokio::test]
 async fn daemonless_stdio_reads_absolute_git_checkout_then_its_relative_home() {
     let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
     let _surface = stel_surface_env::set_symforge_surface("code");

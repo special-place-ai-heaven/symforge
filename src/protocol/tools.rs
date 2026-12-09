@@ -9147,11 +9147,21 @@ impl SymForgeServer {
                     let plan_summary = edit_plan_summary_line(&plan);
                     let session_tokens_served = self.session_context.snapshot().total_tokens as i64;
                     let tool_body = format_already_applied_body(&symbol);
+                    let target_line = self
+                        .capture_repo_root()
+                        .map(|root| {
+                            format!(
+                                "Target project: {} root={}\n",
+                                crate::daemon::project_key(&root),
+                                crate::daemon::normalized_path_string(&root)
+                            )
+                        })
+                        .unwrap_or_default();
                     let routing_meta = format!(
                         "Mode: guarded apply (already applied)\n\
                          Route confidence: {}\n\
                          Chosen tool: replace_symbol_body\n\
-                         Economics: {} ({})",
+                         {target_line}Economics: {} ({})",
                         confidence_label(plan.confidence),
                         decision.decision.as_str(),
                         decision.decision_reason,

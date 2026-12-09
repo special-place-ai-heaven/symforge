@@ -2206,7 +2206,10 @@ impl DaemonState {
                 ));
             }
         };
-        if checkout_only && let Some(refusal) = checkout_only_refusal(&input) {
+        if checkout_only
+            && let Some(refusal) =
+                checkout_only_refusal(&input, self.loopback_read_admission_enabled)
+        {
             return Ok(refusal);
         }
         let target_root = &binding.canonical_root;
@@ -6343,8 +6346,9 @@ fn take_checkout_only_open_marker(
         .ok_or_else(|| "the daemon-private checkout-only marker must be a boolean.".to_string())
 }
 
-fn checkout_only_refusal(input: &IndexFolderInput) -> Option<String> {
-    let admitted = input.add == Some(true)
+fn checkout_only_refusal(input: &IndexFolderInput, path_reads_admitted: bool) -> Option<String> {
+    let admitted = path_reads_admitted
+        && input.add == Some(true)
         && crate::codemode::read_routes::is_checkout_root(Path::new(&input.path));
     (!admitted).then(|| {
         format!(
@@ -20543,7 +20547,32 @@ mod tests {
             .expect("write protected source");
         git_init(&protected);
 
-        let state = DaemonState::new();
+        let mut state = DaemonState::new();
+        let closed_state = DaemonState::new();
+        let closed_session = closed_state
+            .open_project_session(OpenProjectRequest {
+                project_root: home.path().display().to_string(),
+                client_name: "checkout-only-closed".to_string(),
+                pid: None,
+            })
+            .expect("closed session");
+        let closed_reply = closed_state
+            .index_folder_for_session_scoped(
+                &closed_session.session_id,
+                IndexFolderInput {
+                    path: sibling.path().display().to_string(),
+                    idempotency_key: None,
+                    add: Some(true),
+                    allow_protected_root: None,
+                },
+                true,
+            )
+            .expect("a refusal is a clean Ok reply");
+        assert!(
+            closed_reply.starts_with("checkout_only_refused"),
+            "a daemon that refuses path reads must refuse the marked open: {closed_reply}"
+        );
+        state.loopback_read_admission_enabled = true;
         let opened = state
             .open_project_session(OpenProjectRequest {
                 project_root: home.path().display().to_string(),
@@ -20600,6 +20629,10 @@ mod tests {
 
         let admitted = open(sibling.path(), Some(true), true);
         assert!(admitted.starts_with("Indexed "), "{admitted}");
+        assert!(
+            admitted.contains("gitignore_hygiene="),
+            "the add-only reply keeps the gitignore receipt: {admitted}"
+        );
         assert_eq!(
             state
                 .sessions
@@ -20610,6 +20643,92 @@ mod tests {
             active_before,
             "an add-only open never moves the active project"
         );
+    }
+
+    #[tokio::test]
+    async fn test_adapter_forwards_the_checkout_only_marker_to_the_daemon() {
+        let _env_lock = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let _home_guard = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+        let a = project_dir("symforge-marker-a");
+        let b = project_dir("symforge-marker-b");
+        for checkout in [&a, &b] {
+            assert!(
+                crate::process_util::hidden_command("git")
+                    .args(["init", "--quiet"])
+                    .current_dir(checkout.path())
+                    .output()
+                    .expect("git init")
+                    .status
+                    .success()
+            );
+        }
+        let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let base_url = format!("http://127.0.0.1:{}", handle.port);
+        let opened = authed_client(&handle)
+            .post(format!("{base_url}/v1/sessions/open"))
+            .json(&OpenProjectRequest {
+                project_root: a.path().display().to_string(),
+                client_name: "marker".to_string(),
+                pid: Some(std::process::id()),
+            })
+            .send()
+            .await
+            .expect("open request")
+            .error_for_status()
+            .expect("open status")
+            .json::<OpenProjectResponse>()
+            .await
+            .expect("open body");
+        let client = DaemonSessionClient::new_for_test_at(
+            base_url.clone(),
+            opened.project_id.clone(),
+            opened.session_id.clone(),
+            opened.project_name.clone(),
+            test_control_state(daemon_home.path()),
+        )
+        .with_project_root(a.path().to_path_buf());
+        let server = crate::protocol::SymForgeServer::new_daemon_proxy(client);
+        let open = |path: PathBuf| {
+            let server = server.clone();
+            async move {
+                server
+                    .index_folder(Parameters(IndexFolderInput {
+                        path: path.display().to_string(),
+                        idempotency_key: None,
+                        add: Some(true),
+                        allow_protected_root: None,
+                    }))
+                    .await
+            }
+        };
+        let subfolder = b.path().join("src");
+
+        let marked =
+            crate::protocol::code_mode_tools::with_checkout_only_open(open(subfolder.clone()))
+                .await;
+        assert!(
+            marked.starts_with("checkout_only_refused"),
+            "the adapter must forward the marker so the daemon refuses a subfolder: {marked}"
+        );
+        let root =
+            crate::protocol::code_mode_tools::with_checkout_only_open(open(b.path().to_path_buf()))
+                .await;
+        assert!(root.starts_with("Indexed "), "{root}");
+        let unmarked = open(subfolder).await;
+        assert!(
+            unmarked.starts_with("Indexed "),
+            "an operator add-open without the marker is unchanged: {unmarked}"
+        );
+
+        let _ = handle.shutdown_tx.send(());
+        wait_for_path_absent(&test_daemon_path(
+            daemon_home.path(),
+            LEGACY_DAEMON_PORT_FILE,
+        ))
+        .await;
     }
 
     #[test]

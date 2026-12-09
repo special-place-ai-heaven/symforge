@@ -330,7 +330,12 @@ async fn symforge_edit_apply_already_applied_is_idempotent_without_rewrite() {
     )
     .await;
 
-    for needle in ["already applied", "Write mode: already_applied", "ledger:"] {
+    for needle in [
+        "already applied",
+        "Write mode: already_applied",
+        "ledger:",
+        "Target project: ",
+    ] {
         assert!(output.contains(needle), "missing `{needle}` in:\n{output}");
     }
     let meta = ledger_meta_from_output(&output);

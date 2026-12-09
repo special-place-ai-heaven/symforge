@@ -59,6 +59,11 @@ pub(crate) fn checkout_only_open_active() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(test)]
+pub(crate) async fn with_checkout_only_open<F: Future>(future: F) -> F::Output {
+    NESTED_CHECKOUT_ONLY_OPEN.scope(true, future).await
+}
+
 fn additive_checkout_open(kwargs: &Map<String, Value>) -> bool {
     let (Some(Value::Bool(true)), Some(Value::String(path))) =
         (kwargs.get("add"), kwargs.get("path"))
@@ -360,6 +365,12 @@ impl CodeToolBackend for McpCodeToolBackend {
         mut kwargs: Map<String, Value>,
         deadline: Instant,
     ) -> Result<CodeToolResult, CodeBackendError> {
+        if op == CodeToolOp::IndexFolder && !self.allow_index_folder {
+            return Err(CodeBackendError::refusal(
+                "operator_policy",
+                "index_folder is disabled for this fixed-project server; ask the operator to enable --allow-index-folder",
+            ));
+        }
         let mut checkout_only_open = false;
         if op.is_mutating() && !is_preview(op, &kwargs) {
             let admitted = self
@@ -383,12 +394,6 @@ impl CodeToolBackend for McpCodeToolBackend {
                     ),
                 ));
             }
-        }
-        if op == CodeToolOp::IndexFolder && !self.allow_index_folder {
-            return Err(CodeBackendError::refusal(
-                "operator_policy",
-                "index_folder is disabled for this fixed-project server; ask the operator to enable --allow-index-folder",
-            ));
         }
         if !nested_project_scope_allowed(op, self.project.as_deref(), self.fixed_project, &kwargs) {
             return Err(CodeBackendError::refusal(
@@ -1105,6 +1110,37 @@ mod tests {
         );
         assert_eq!(verdict.kind, "operator_policy", "{verdict}");
         assert!(verdict.message.contains("fixed-project"), "{verdict}");
+        let plain = tempfile::Builder::new().prefix("gate-").tempdir().unwrap();
+        let verdict = gate_verdict(
+            serde_json::json!({"path": plain.path().display().to_string()}),
+            false,
+        );
+        assert!(verdict.message.contains("fixed-project"), "{verdict}");
+    }
+
+    #[test]
+    fn a_linked_folder_is_not_admitted_as_a_checkout_root() {
+        let checkout = git_checkout_dir();
+        let parent = tempfile::Builder::new().prefix("gate-").tempdir().unwrap();
+        let link = parent.path().join("linked");
+        #[cfg(windows)]
+        assert!(
+            crate::process_util::hidden_command("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(checkout.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(checkout.path(), &link).unwrap();
+        let verdict = gate_verdict(
+            serde_json::json!({"path": link.display().to_string(), "add": true}),
+            true,
+        );
+        assert_eq!(verdict.kind, "operator_policy", "{verdict}");
     }
 
     #[test]
