@@ -271,24 +271,21 @@ mod tests {
         );
     }
 
-    /// `project` and `working_directory` are routing fields the daemon supplies
-    /// or peeks before decode. They must stay OUT of the advertised compact
-    /// schema (A-025 byte budget) while still deserializing — unhiding either
-    /// one silently blows the budget, and dropping deserialization silently
-    /// sends the edit to the wrong repository.
     #[test]
-    fn routing_fields_are_schema_hidden_but_still_deserialized() {
+    fn project_is_advertised_and_working_directory_stays_hidden() {
         let edit = compact_surface_tools()
             .into_iter()
             .find(|t| t.name == CompactSurfaceTool::SymforgeEdit.as_str())
             .expect("symforge_edit compact surface tool");
         let schema = serde_json::to_string(&edit.input_schema).expect("schema serializes");
-        for field in ["project", "working_directory"] {
-            assert!(
-                !schema.contains(field),
-                "{field} must stay hidden from the compact symforge_edit schema"
-            );
-        }
+        assert!(
+            schema.contains("\"project\""),
+            "project must be advertised in the compact symforge_edit schema"
+        );
+        assert!(
+            !schema.contains("working_directory"),
+            "working_directory must stay hidden from the compact symforge_edit schema"
+        );
 
         let request: crate::stel::StelEditRequest = serde_json::from_value(serde_json::json!({
             "path": "src/lib.rs",

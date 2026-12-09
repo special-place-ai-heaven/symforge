@@ -346,10 +346,15 @@ impl CodeToolBackend for McpCodeToolBackend {
                 .as_ref()
                 .is_some_and(|tools| tools.contains("code_execute") && tools.contains(op.as_str()));
             if !admitted {
+                let preview_note = if op == CodeToolOp::IndexFolder {
+                    ""
+                } else {
+                    "; preview remains available"
+                };
                 return Err(CodeBackendError::refusal(
                     "operator_policy",
                     format!(
-                        "{} apply is disabled in code_execute unless SYMFORGE_TOOLS explicitly includes both code_execute and {}; preview remains available",
+                        "{} apply is disabled in code_execute unless SYMFORGE_TOOLS explicitly includes both code_execute and {}{preview_note}",
                         op.as_str(),
                         op.as_str()
                     ),
@@ -938,6 +943,61 @@ mod tests {
             CodeToolOp::CurateKnowledge,
             &serde_json::from_value(serde_json::json!({"apply": true})).unwrap()
         ));
+    }
+
+    fn refusal_for(op: CodeToolOp, kwargs: serde_json::Value) -> CodeBackendError {
+        let (backend, _receiver, _mutation_started) =
+            code_tool_bridge(None, None, true, false, None, None);
+        match backend.execute_tool(
+            op,
+            kwargs.as_object().expect("object kwargs").clone(),
+            Instant::now() + std::time::Duration::from_secs(5),
+        ) {
+            Err(refusal) => refusal,
+            Ok(_) => panic!("{} must be refused without operator tools", op.as_str()),
+        }
+    }
+
+    #[test]
+    fn index_folder_refusal_does_not_promise_a_preview() {
+        let refusal = refusal_for(
+            CodeToolOp::IndexFolder,
+            serde_json::json!({"path": "somewhere"}),
+        );
+        assert_eq!(refusal.kind, "operator_policy");
+        assert!(refusal.message.contains("SYMFORGE_TOOLS"), "{refusal}");
+        assert!(
+            !refusal.message.contains("preview remains available"),
+            "{refusal}"
+        );
+        let refusal = refusal_for(CodeToolOp::BatchEdit, serde_json::json!({"edits": []}));
+        assert_eq!(refusal.kind, "operator_policy");
+        assert!(
+            refusal.message.contains("preview remains available"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn opens_that_must_stay_operator_gated_are_refused_without_operator_tools() {
+        let plain = tempfile::TempDir::new().unwrap();
+        let plain_path = plain.path().display().to_string();
+        let cases = [
+            serde_json::json!({"path": plain_path}),
+            serde_json::json!({"path": plain_path, "add": false}),
+            serde_json::json!({"path": plain_path, "add": "false"}),
+            serde_json::json!({"path": plain_path, "add": "0"}),
+            serde_json::json!({"path": plain_path, "add": true}),
+        ];
+        for kwargs in cases {
+            let refusal = refusal_for(CodeToolOp::IndexFolder, kwargs.clone());
+            assert_eq!(refusal.kind, "operator_policy", "{kwargs}: {refusal}");
+        }
+        let refusal = refusal_for(
+            CodeToolOp::BatchEdit,
+            serde_json::json!({"edits": [], "dry_run": false}),
+        );
+        assert_eq!(refusal.kind, "operator_policy", "{refusal}");
     }
 
     #[test]

@@ -9208,11 +9208,18 @@ impl SymForgeServer {
         } else {
             "Mode: preview-only (dry_run); default when apply is omitted or false"
         };
+        let target_line = super::result_status::current_project_evidence()
+            .and_then(|evidence| {
+                evidence
+                    .canonical_root
+                    .map(|root| format!("Target project: {} root={root}\n", evidence.project_id))
+            })
+            .unwrap_or_default();
         let routing_meta = format!(
             "{mode_line}\n\
              Route confidence: {}\n\
              Chosen tool: {}\n\
-             Invocation: {}\n\
+             {target_line}Invocation: {}\n\
              Rationale: {}\n\
              Economics: {} ({})",
             confidence_label(plan.confidence),

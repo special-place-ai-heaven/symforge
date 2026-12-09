@@ -28,6 +28,8 @@ impl EditValidationError {
     }
 }
 
+const OTHER_CHECKOUT_HINT: &str = "To edit another checkout, open it with index_folder(path=<checkout root>, add=True), then call symforge_edit(project=<project_id from that reply>, path=<repository-relative path>).";
+
 /// Validate compact-surface edit inputs before planning.
 pub fn validate_edit_request(request: &StelEditRequest) -> Result<(), EditValidationError> {
     let path = request.path.as_str();
@@ -40,14 +42,14 @@ pub fn validate_edit_request(request: &StelEditRequest) -> Result<(), EditValida
         ));
     }
     if path.starts_with('/') || path.starts_with('\\') {
-        return Err(EditValidationError::new(
-            "path must be repository-relative, not absolute",
-        ));
+        return Err(EditValidationError::new(format!(
+            "path must be repository-relative, not absolute. {OTHER_CHECKOUT_HINT}"
+        )));
     }
     if path.contains(':') {
-        return Err(EditValidationError::new(
-            "path must be repository-relative (no drive or scheme prefixes)",
-        ));
+        return Err(EditValidationError::new(format!(
+            "path must be repository-relative (no drive or scheme prefixes). {OTHER_CHECKOUT_HINT}"
+        )));
     }
     let symbol = request
         .symbol
@@ -282,6 +284,54 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.message.contains(".."));
+    }
+
+    #[test]
+    fn validate_refuses_absolute_and_prefixed_paths_and_names_the_open_call() {
+        for path in ["/srv/other/src/lib.rs", "\\srv\\other\\src\\lib.rs"] {
+            let err = validate_edit_request(&StelEditRequest {
+                path: path.to_string(),
+                symbol: Some("foo".to_string()),
+                body: Some("fn foo() {}".to_string()),
+                ..Default::default()
+            })
+            .unwrap_err();
+            assert!(
+                err.message
+                    .starts_with("path must be repository-relative, not absolute"),
+                "{path}: {}",
+                err.message
+            );
+            assert!(
+                err.message.contains("index_folder(path="),
+                "{}",
+                err.message
+            );
+            assert!(err.message.contains("add=True"), "{}", err.message);
+            assert!(err.message.contains("project="), "{}", err.message);
+        }
+        for path in ["C:/other/src/lib.rs", "file:src/lib.rs"] {
+            let err = validate_edit_request(&StelEditRequest {
+                path: path.to_string(),
+                symbol: Some("foo".to_string()),
+                body: Some("fn foo() {}".to_string()),
+                ..Default::default()
+            })
+            .unwrap_err();
+            assert!(
+                err.message
+                    .starts_with("path must be repository-relative (no drive or scheme prefixes)"),
+                "{path}: {}",
+                err.message
+            );
+            assert!(
+                err.message.contains("index_folder(path="),
+                "{}",
+                err.message
+            );
+            assert!(err.message.contains("add=True"), "{}", err.message);
+            assert!(err.message.contains("project="), "{}", err.message);
+        }
     }
 
     #[test]
