@@ -5890,7 +5890,16 @@ impl SymForgeServer {
             None
         };
 
-        if let Some(result) = self.proxy_tool_call("index_folder", &input).await {
+        let mut forwarded = serde_json::to_value(&input).unwrap_or_default();
+        if super::code_mode_tools::checkout_only_open_active()
+            && let Some(object) = forwarded.as_object_mut()
+        {
+            object.insert(
+                crate::daemon::CHECKOUT_ONLY_OPEN_MARKER.to_owned(),
+                serde_json::Value::Bool(true),
+            );
+        }
+        if let Some(result) = self.proxy_tool_call("index_folder", &forwarded).await {
             // Locked contract: a daemon `index_folder` opens/refreshes the
             // target in the daemon-owned working set; the default spelling
             // additionally makes it this session's ACTIVE project

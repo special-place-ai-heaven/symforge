@@ -154,6 +154,8 @@ Update clients that discover granular tools through `tools/list` to use `code_se
 
 Code Mode can read and preview by default. To authorize a write from a script, the operator allows both the entry point and the operation, for example `SYMFORGE_TOOLS=code_search,code_execute,batch_edit`. The same edit preconditions apply. If an operation needs multi-round confirmation, use its allow-listed direct call.
 
+One write needs no operator setting: a script on the daemon can add a second local Git checkout with `index_folder(path=<checkout root>, add=True)`. The path must be the root folder of the checkout, `add` must be the boolean `True`, and the open never changes the active project. Subfolders, non-Git folders, protected or credential folders and every other `index_folder` form still need `SYMFORGE_TOOLS` to name `code_execute` and `index_folder`. The reply prints the `symforge_edit(project=<project_id>, path=<repository-relative path>, ...)` call that edits the added checkout.
+
 The protocol layer runs on vendored `rmcp 3.10.0`, serving MCP **2026-07-28** alongside `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` from a frozen allow-list.
 
 <p align="center">

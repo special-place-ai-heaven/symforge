@@ -2169,10 +2169,20 @@ impl DaemonState {
         Some(summaries)
     }
 
+    #[cfg(test)]
     fn index_folder_for_session(
         &self,
         session_id: &str,
         input: IndexFolderInput,
+    ) -> anyhow::Result<String> {
+        self.index_folder_for_session_scoped(session_id, input, false)
+    }
+
+    fn index_folder_for_session_scoped(
+        &self,
+        session_id: &str,
+        input: IndexFolderInput,
+        checkout_only: bool,
     ) -> anyhow::Result<String> {
         // Operator configuration, never the tool field, admits protected roots.
         let binding = match crate::protocol::tools::resolve_explicit_index_folder_root(Path::new(
@@ -2196,6 +2206,9 @@ impl DaemonState {
                 ));
             }
         };
+        if checkout_only && let Some(refusal) = checkout_only_refusal(&input) {
+            return Ok(refusal);
+        }
         let target_root = &binding.canonical_root;
 
         // Per-session activation (locked contract): the omitted-`add` default
@@ -6308,6 +6321,39 @@ fn strict_daemon_project_selectors(
 /// or combine it with public selector fields.
 pub(crate) const PRIVATE_PROJECT_ROUTE_PIN: &str = "_symforge_project_route_pin";
 
+pub(crate) const CHECKOUT_ONLY_OPEN_MARKER: &str = "_symforge_checkout_only_open";
+
+fn take_checkout_only_open_marker(
+    tool_name: &str,
+    params: &mut serde_json::Value,
+) -> Result<bool, String> {
+    let Some(marker) = params
+        .as_object_mut()
+        .and_then(|object| object.remove(CHECKOUT_ONLY_OPEN_MARKER))
+    else {
+        return Ok(false);
+    };
+    if tool_name != "index_folder" {
+        return Err(format!(
+            "tool '{tool_name}' does not accept the daemon-private checkout-only marker."
+        ));
+    }
+    marker
+        .as_bool()
+        .ok_or_else(|| "the daemon-private checkout-only marker must be a boolean.".to_string())
+}
+
+fn checkout_only_refusal(input: &IndexFolderInput) -> Option<String> {
+    let admitted = input.add == Some(true)
+        && crate::codemode::read_routes::is_checkout_root(Path::new(&input.path));
+    (!admitted).then(|| {
+        format!(
+            "checkout_only_refused: code_execute may only add the root folder of a local Git checkout without activating it: {}. Other opens need SYMFORGE_TOOLS to include code_execute and index_folder.",
+            input.path
+        )
+    })
+}
+
 pub(crate) fn private_project_routed_tool(tool_name: &str) -> bool {
     matches!(
         tool_name,
@@ -6476,6 +6522,15 @@ async fn call_tool_handler(
             ));
         }
     };
+    let checkout_only_open = match take_checkout_only_open_marker(&tool_name, &mut params) {
+        Ok(flag) => flag,
+        Err(message) => {
+            return Ok(project_routing_response(
+                &tool_name,
+                format!("Error: project_routing: {message}").into_response(),
+            ));
+        }
+    };
     // Feature 036: the daemon route is independently callable, so it applies the same mode
     // rules as the front end (a lone argument selects its mode; an argument outside its
     // mode is refused naming it). Unknown keys are refused by `decode_params`.
@@ -6526,7 +6581,11 @@ async fn call_tool_handler(
             .governor
             .execute_non_abortable("index_folder", async move {
                 tokio::task::spawn_blocking(move || {
-                    state_for_index.index_folder_for_session(&session_id_owned, input)
+                    state_for_index.index_folder_for_session_scoped(
+                        &session_id_owned,
+                        input,
+                        checkout_only_open,
+                    )
                 })
                 .await
                 .map_err(|join_err| anyhow::anyhow!("index_folder task panicked: {join_err}"))?
@@ -20452,6 +20511,124 @@ mod tests {
             message.contains("index_folder(path=..., add=True)"),
             "advice must be the additive open: {message}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_checkout_only_open_admits_nothing_a_path_read_would_refuse() {
+        let _guard = env_lock().await;
+        let state_home = TempDir::new().expect("state home");
+        let _home = EnvVarGuard::set("SYMFORGE_HOME", state_home.path());
+        let _operator =
+            EnvVarGuard::set_str(crate::protocol::tools::PROTECTED_ROOT_OVERRIDE_ENV, "1");
+        let git_init = |dir: &Path| {
+            assert!(
+                crate::process_util::hidden_command("git")
+                    .args(["init", "--quiet"])
+                    .current_dir(dir)
+                    .output()
+                    .expect("git init")
+                    .status
+                    .success()
+            );
+        };
+        let home = project_dir("symforge-checkout-only-home");
+        git_init(home.path());
+        let sibling = project_dir("symforge-checkout-only-sibling");
+        git_init(sibling.path());
+        let plain = project_dir("symforge-checkout-only-plain");
+        let fixture = TempDir::new().expect("protected fixture parent");
+        let protected = fixture.path().join("System32");
+        std::fs::create_dir(&protected).expect("create modeled protected root");
+        std::fs::write(protected.join("lib.rs"), "pub fn protected_symbol() {}\n")
+            .expect("write protected source");
+        git_init(&protected);
+
+        let state = DaemonState::new();
+        let opened = state
+            .open_project_session(OpenProjectRequest {
+                project_root: home.path().display().to_string(),
+                client_name: "checkout-only".to_string(),
+                pid: None,
+            })
+            .expect("session");
+        let open = |path: &Path, add: Option<bool>, checkout_only: bool| {
+            state
+                .index_folder_for_session_scoped(
+                    &opened.session_id,
+                    IndexFolderInput {
+                        path: path.display().to_string(),
+                        idempotency_key: None,
+                        add,
+                        allow_protected_root: None,
+                    },
+                    checkout_only,
+                )
+                .expect("a refusal is a clean Ok reply")
+        };
+        let projects_before = state.list_projects().len();
+        let active_before = state
+            .sessions
+            .read()
+            .get(&opened.session_id)
+            .expect("session")
+            .active_project_id
+            .clone();
+
+        let subfolder = sibling.path().join("src");
+        for (label, reply) in [
+            ("subfolder", open(&subfolder, Some(true), true)),
+            ("non-git folder", open(plain.path(), Some(true), true)),
+            ("protected root", open(&protected, Some(true), true)),
+            ("default open", open(sibling.path(), None, true)),
+            (
+                "explicit add=false",
+                open(sibling.path(), Some(false), true),
+            ),
+        ] {
+            assert!(
+                reply.starts_with("checkout_only_refused"),
+                "{label} must be refused: {reply}"
+            );
+        }
+        assert_eq!(state.list_projects().len(), projects_before);
+
+        let direct = open(&protected, Some(true), false);
+        assert!(
+            direct.starts_with("Indexed "),
+            "the operator override still admits the protected root without the marker: {direct}"
+        );
+
+        let admitted = open(sibling.path(), Some(true), true);
+        assert!(admitted.starts_with("Indexed "), "{admitted}");
+        assert_eq!(
+            state
+                .sessions
+                .read()
+                .get(&opened.session_id)
+                .expect("session")
+                .active_project_id,
+            active_before,
+            "an add-only open never moves the active project"
+        );
+    }
+
+    #[test]
+    fn test_checkout_only_marker_is_taken_only_for_index_folder() {
+        let mut marked = serde_json::json!({"path": "x", CHECKOUT_ONLY_OPEN_MARKER: true});
+        assert_eq!(
+            take_checkout_only_open_marker("index_folder", &mut marked),
+            Ok(true)
+        );
+        assert!(marked.get(CHECKOUT_ONLY_OPEN_MARKER).is_none());
+        let mut unmarked = serde_json::json!({"path": "x"});
+        assert_eq!(
+            take_checkout_only_open_marker("index_folder", &mut unmarked),
+            Ok(false)
+        );
+        let mut other = serde_json::json!({"query": "x", CHECKOUT_ONLY_OPEN_MARKER: true});
+        assert!(take_checkout_only_open_marker("search_symbols", &mut other).is_err());
+        let mut not_bool = serde_json::json!({"path": "x", CHECKOUT_ONLY_OPEN_MARKER: "yes"});
+        assert!(take_checkout_only_open_marker("index_folder", &mut not_bool).is_err());
     }
 
     /// Spec 036 argument values on the daemon lane, through the real proxy path (front-end
