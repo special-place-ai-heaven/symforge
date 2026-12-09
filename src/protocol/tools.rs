@@ -961,6 +961,13 @@ fn parse_state_for_file(file: &IndexedFile) -> &'static str {
 
 use crate::index_lifecycle::guidance::symbol_context::context_bundle_completeness_label;
 
+fn target_project_line(target: Option<(String, String)>) -> String {
+    match target {
+        Some((project_id, root)) => format!("Target project: {project_id} root={root}\n"),
+        None => "Target project: unknown\n".to_string(),
+    }
+}
+
 fn worktree_routing_health_status() -> String {
     match crate::worktree::routing_policy_from_env() {
         WorktreeRoutingPolicy::ExplicitCallTime => "explicit-call enabled".to_string(),
@@ -9147,16 +9154,12 @@ impl SymForgeServer {
                     let plan_summary = edit_plan_summary_line(&plan);
                     let session_tokens_served = self.session_context.snapshot().total_tokens as i64;
                     let tool_body = format_already_applied_body(&symbol);
-                    let target_line = self
-                        .capture_repo_root()
-                        .map(|root| {
-                            format!(
-                                "Target project: {} root={}\n",
-                                crate::daemon::project_key(&root),
-                                crate::daemon::normalized_path_string(&root)
-                            )
-                        })
-                        .unwrap_or_default();
+                    let target_line = target_project_line(self.capture_repo_root().map(|root| {
+                        (
+                            crate::daemon::project_key(&root),
+                            crate::daemon::normalized_path_string(&root),
+                        )
+                    }));
                     let routing_meta = format!(
                         "Mode: guarded apply (already applied)\n\
                          Route confidence: {}\n\
@@ -9227,13 +9230,13 @@ impl SymForgeServer {
         } else {
             "Mode: preview-only (dry_run); default when apply is omitted or false"
         };
-        let target_line = super::result_status::current_project_evidence()
-            .and_then(|evidence| {
+        let target_line = target_project_line(
+            super::result_status::current_project_evidence().and_then(|evidence| {
                 evidence
                     .canonical_root
-                    .map(|root| format!("Target project: {} root={root}\n", evidence.project_id))
-            })
-            .unwrap_or_default();
+                    .map(|root| (evidence.project_id, root))
+            }),
+        );
         let routing_meta = format!(
             "{mode_line}\n\
              Route confidence: {}\n\
@@ -10247,6 +10250,18 @@ mod tests {
     use rmcp::handler::server::tool::IntoCallToolResult;
     use rmcp::handler::server::wrapper::Parameters;
     use tempfile::TempDir;
+
+    #[test]
+    fn target_project_line_names_the_project_or_says_unknown() {
+        assert_eq!(
+            super::target_project_line(Some(("project-v1-x".to_string(), "C:/work/b".to_string()))),
+            "Target project: project-v1-x root=C:/work/b\n"
+        );
+        assert_eq!(
+            super::target_project_line(None),
+            "Target project: unknown\n"
+        );
+    }
 
     // ── Test helpers ─────────────────────────────────────────────────────────
 

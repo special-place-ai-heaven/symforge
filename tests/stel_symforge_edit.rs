@@ -338,6 +338,15 @@ async fn symforge_edit_apply_already_applied_is_idempotent_without_rewrite() {
     ] {
         assert!(output.contains(needle), "missing `{needle}` in:\n{output}");
     }
+    let target_line = output
+        .lines()
+        .find(|line| line.starts_with("Target project: "))
+        .unwrap_or_else(|| panic!("no target line in:\n{output}"));
+    let folder = dir.path().file_name().unwrap().to_str().unwrap();
+    assert!(
+        target_line.contains("root=") && target_line.contains(folder),
+        "the already-applied reply must name this repo ({folder}): {target_line}"
+    );
     let meta = ledger_meta_from_output(&output);
     assert!(
         !meta.legacy_executed,
