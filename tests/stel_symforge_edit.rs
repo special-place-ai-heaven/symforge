@@ -969,6 +969,18 @@ fn edit_parity_observation(
         tail[..end].to_string()
     });
     let body = edit_body_section(text, routing.as_deref());
+    let routing = routing.map(|summary| {
+        let mut lines: Vec<&str> = summary.split('\n').collect();
+        assert!(
+            lines
+                .get(3)
+                .is_some_and(|line| line.starts_with("Target project: "))
+                && text.matches("\nTarget project: ").count() == 1,
+            "MCP symforge_edit must name its target project once, under `Chosen tool:`:\n{text}"
+        );
+        lines.remove(3);
+        lines.join("\n")
+    });
     serde_json::json!({
         "outcome": outcome,
         "is_error": is_error,
