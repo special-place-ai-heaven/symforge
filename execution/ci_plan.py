@@ -206,7 +206,7 @@ def api_get(url: str, token: str) -> object:
 def runner_status(env: dict[str, str]) -> tuple[dict[str, Optional[bool]], str]:
     token = env.get("RUNNER_STATUS_TOKEN", "")
     if not token:
-        return {}, "CI_RUNNER_STATUS_TOKEN is not set, so runner status was not checked"
+        return {}, "RUNNER_STATUS_TOKEN is not set, so runner status was not checked"
     runners: list[dict] = []
     failures = []
     for scope in (f"orgs/{env.get('REPOSITORY_OWNER', '')}", f"repos/{env.get('REPOSITORY', '')}"):
