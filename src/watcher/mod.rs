@@ -280,6 +280,9 @@ fn path_exclusion_proof(
     relative_path: &str,
     authority: &crate::index_lifecycle::activation::ProjectSourceAuthority,
 ) -> Result<bool, String> {
+    if crate::discovery::path_is_in_nested_linked_worktree(repo_root, Path::new(relative_path)) {
+        return Ok(true);
+    }
     if crate::discovery::path_is_root_build_output(repo_root, relative_path) {
         let candidate = repo_root.join(relative_path);
         let tracked = crate::git::GitRepo::open(repo_root)?.is_tracked(&candidate)?;

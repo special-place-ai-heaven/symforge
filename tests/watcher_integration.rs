@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use symforge::live_index::LiveIndex;
+use symforge::process_util::hidden_command;
 use symforge::watcher::{WatcherInfo, WatcherState, run_watcher};
 use tempfile::TempDir;
 
@@ -105,6 +106,115 @@ fn symbol_names(index: &LiveIndex, path: &str) -> Vec<String> {
         .get_file(path)
         .map(|f| f.symbols.iter().map(|s| s.name.clone()).collect())
         .unwrap_or_default()
+}
+
+fn run_git(root: &Path, args: &[&str]) {
+    let output = hidden_command("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap_or_else(|error| panic!("git {args:?} spawn failed: {error}"));
+    assert!(
+        output.status.success(),
+        "git {args:?} failed in {}:\n{}",
+        root.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watcher_evicts_folder_converted_to_linked_worktree() {
+    const RUST_SOURCE: &str = "pub fn linked_entry() {}\n";
+    const PYTHON_SOURCE: &str = "def linked_python_entry():\n    return 1\n";
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    write_file(root, "src/shared.rs", RUST_SOURCE);
+    write_file(root, "src/shared.py", PYTHON_SOURCE);
+    write_file(root, "src/parent.rs", "fn parent_before() {}\n");
+    run_git(root, &["init", "-b", "main"]);
+    run_git(root, &["config", "user.email", "test@example.com"]);
+    run_git(root, &["config", "user.name", "symforge-regression-test"]);
+    run_git(root, &["add", "-A"]);
+    run_git(root, &["commit", "-m", "fixture"]);
+
+    let nested_root = root.join("nested-checkout");
+    write_file(root, "nested-checkout/src/shared.rs", RUST_SOURCE);
+    write_file(root, "nested-checkout/src/shared.py", PYTHON_SOURCE);
+
+    let shared = LiveIndex::load(root).unwrap();
+    let _watcher_info = spawn_watcher(&dir, &shared).await;
+    {
+        let index = shared.read();
+        assert_eq!(
+            symbol_names(&index, "nested-checkout/src/shared.rs"),
+            ["linked_entry"]
+        );
+        assert_eq!(
+            symbol_names(&index, "nested-checkout/src/shared.py"),
+            ["linked_python_entry"]
+        );
+    }
+
+    let moved_ordinary = root.join("ordinary-folder-moved");
+    fs::rename(&nested_root, &moved_ordinary).unwrap();
+    run_git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "regression/converted-folder",
+            nested_root.to_str().unwrap(),
+        ],
+    );
+    fs::remove_dir_all(moved_ordinary).unwrap();
+    assert!(nested_root.join("src/shared.rs").is_file());
+
+    wait_for_index(&shared, |index| {
+        index.get_file("nested-checkout/src/shared.rs").is_none()
+            && index.get_file("nested-checkout/src/shared.py").is_none()
+    })
+    .await;
+    {
+        let index = shared.read();
+        assert!(index.get_file("nested-checkout/src/shared.rs").is_none());
+        assert!(index.get_file("nested-checkout/src/shared.py").is_none());
+    }
+
+    write_file(root, "src/parent.rs", "fn parent_after() {}\n");
+    wait_for_index(&shared, |index| {
+        symbol_names(index, "src/parent.rs") == ["parent_after"]
+    })
+    .await;
+    assert_eq!(
+        symbol_names(&shared.read(), "src/parent.rs"),
+        ["parent_after"]
+    );
+
+    let reloaded_parent = LiveIndex::load(root).unwrap();
+    assert!(
+        reloaded_parent
+            .read()
+            .get_file("nested-checkout/src/shared.rs")
+            .is_none()
+    );
+    assert!(
+        reloaded_parent
+            .read()
+            .get_file("nested-checkout/src/shared.py")
+            .is_none()
+    );
+
+    let explicitly_opened = LiveIndex::load(&nested_root).unwrap();
+    assert_eq!(
+        symbol_names(&explicitly_opened.read(), "src/shared.rs"),
+        ["linked_entry"]
+    );
+    assert_eq!(
+        symbol_names(&explicitly_opened.read(), "src/shared.py"),
+        ["linked_python_entry"]
+    );
 }
 
 // ---------------------------------------------------------------------------

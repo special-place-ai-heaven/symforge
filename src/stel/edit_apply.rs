@@ -45,6 +45,16 @@ pub(crate) fn normalize_for_match(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Accept either raw symbol bytes or the source span displayed by `get_symbol`.
+pub(crate) fn if_match_matches_symbol(
+    if_match: &[u8],
+    current_body: &[u8],
+    shown_body: &[u8],
+) -> bool {
+    let if_match = normalize_for_match(if_match);
+    if_match == normalize_for_match(current_body) || if_match == normalize_for_match(shown_body)
+}
+
 /// Resolved symbol span used for apply metadata and pre-flight gates.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedEditSymbol {
@@ -136,13 +146,15 @@ pub fn run_pre_apply_gates_on_ready(
     // op, and within-edits remain naturally idempotent (a missing `old_text` is a
     // no-op the internal tool reports).
     if super::edit_planner::effective_op(request) == super::types::StelEditOp::Replace {
-        // Pre-flight compare is NORMALIZED (CRLF/LF + optional BOM) so an
-        // `if_match` that matches the current body apart from line endings or a
-        // BOM is not falsely rejected. The byte-exact write-time splice guard is
-        // unaffected (it re-reads and compares raw bytes).
+        // Accept either the raw symbol body or get_symbol's displayed span,
+        // including attached docs. Normalize CRLF/LF and an optional BOM in
+        // both forms. The byte-exact write-time splice guard remains unchanged.
         if let Some(if_match) = request.if_match.as_deref()
-            && normalize_for_match(if_match.as_bytes())
-                != normalize_for_match(resolved.current_body.as_bytes())
+            && !if_match_matches_symbol(
+                if_match.as_bytes(),
+                resolved.current_body.as_bytes(),
+                resolved.shown_body.as_bytes(),
+            )
         {
             return Err(EditValidationError::new(
                 "if_match does not match current symbol body",

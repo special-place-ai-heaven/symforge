@@ -915,6 +915,135 @@ async fn doc_commented_member_bodies_land_with_single_indentation() {
 }
 
 #[tokio::test]
+async fn rust_doc_display_and_raw_if_match_guards_round_trip_and_reject_stale_docs() {
+    let path = "documented.rs";
+    let doc = "/// Size documentation.\n";
+    let raw = |value: u32| format!("pub fn documented() -> u32 {{\n    {value}\n}}");
+    let source = format!("{doc}{}\n", raw(1));
+    let (root, index) = fixture(path, &source);
+    let backend = LocalCodeBackend::new(
+        index.clone(),
+        Some(root.path().into()),
+        "symbol-spans",
+        None,
+    );
+    let server = item_server(&root, &index);
+    let initial_shown = read(&backend, json!({"path": path, "name": "documented"}))[0]["source"]
+        .as_str()
+        .expect("get_symbol source")
+        .to_owned();
+    assert_eq!(initial_shown, format!("{doc}{}", raw(1)));
+
+    let (_, facade_displayed) = call(
+        &server,
+        "symforge_edit",
+        json!({"path": path, "symbol": "documented", "op": "replace", "body": raw(2), "if_match": initial_shown, "apply": true}),
+    )
+    .await;
+    let expected = format!("{doc}{}\n", raw(2));
+    assert_eq!(
+        std::fs::read_to_string(root.path().join(path)).unwrap(),
+        expected
+    );
+    assert_eq!(expected.matches("/// Size documentation.").count(), 1);
+    assert!(
+        facade_displayed.contains("Write semantics:"),
+        "{facade_displayed}"
+    );
+
+    let (direct_error, direct_raw) = call(
+        &server,
+        "replace_symbol_body",
+        json!({"path": path, "name": "documented", "new_body": raw(3), "if_match": raw(2)}),
+    )
+    .await;
+    assert!(!direct_error, "{direct_raw}");
+    let expected = format!("{doc}{}\n", raw(3));
+    assert_eq!(
+        std::fs::read_to_string(root.path().join(path)).unwrap(),
+        expected
+    );
+    assert_eq!(expected.matches("/// Size documentation.").count(), 1);
+
+    let (_, facade_raw) = call(
+        &server,
+        "symforge_edit",
+        json!({"path": path, "symbol": "documented", "op": "replace", "body": raw(4), "if_match": raw(3), "apply": true}),
+    )
+    .await;
+    let expected = format!("{doc}{}\n", raw(4));
+    assert_eq!(
+        std::fs::read_to_string(root.path().join(path)).unwrap(),
+        expected
+    );
+    assert_eq!(expected.matches("/// Size documentation.").count(), 1);
+    assert!(facade_raw.contains("Write semantics:"), "{facade_raw}");
+
+    let current_shown = format!("{doc}{}", raw(4));
+    let (direct_error, direct_displayed) = call(
+        &server,
+        "replace_symbol_body",
+        json!({"path": path, "name": "documented", "new_body": raw(5), "if_match": current_shown}),
+    )
+    .await;
+    assert!(
+        !direct_error,
+        "{direct_displayed}; if_match={current_shown:?}; disk={:?}",
+        std::fs::read_to_string(root.path().join(path)).unwrap()
+    );
+    let expected = format!("{doc}{}\n", raw(5));
+    assert_eq!(
+        std::fs::read_to_string(root.path().join(path)).unwrap(),
+        expected
+    );
+    assert_eq!(expected.matches("/// Size documentation.").count(), 1);
+
+    let post_edit_index = LiveIndex::load(root.path()).unwrap();
+    let post_edit_backend = LocalCodeBackend::new(
+        post_edit_index,
+        Some(root.path().into()),
+        "symbol-spans",
+        None,
+    );
+    let post_edit_shown = read(
+        &post_edit_backend,
+        json!({"path": path, "name": "documented"}),
+    )[0]["source"]
+        .as_str()
+        .expect("get_symbol source after last accepted edit")
+        .to_owned();
+    assert_eq!(post_edit_shown, format!("{doc}{}", raw(5)));
+    let changed_docs = format!("/// Updated documentation.\n{}\n", raw(5));
+    assert_eq!(
+        post_edit_shown
+            .split_once('\n')
+            .expect("displayed docs and body")
+            .1,
+        changed_docs
+            .split_once('\n')
+            .expect("updated docs and body")
+            .1
+            .trim_end_matches('\n')
+    );
+    let (stale_root, stale_index) = fixture(path, &changed_docs);
+    let stale_server = item_server(&stale_root, &stale_index);
+    let (is_error, stale) = call(
+        &stale_server,
+        "symforge_edit",
+        json!({"path": path, "symbol": "documented", "op": "replace", "body": raw(6), "if_match": post_edit_shown, "apply": true}),
+    )
+    .await;
+    assert!(
+        is_error || stale.contains("if_match does not match"),
+        "{stale}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(stale_root.path().join(path)).unwrap(),
+        changed_docs
+    );
+}
+
+#[tokio::test]
 async fn bodies_outside_the_shown_style_keep_the_previous_indentation() {
     let ts = "export class Box {\n  size(): number {\n    return 1;\n  }\n}\n";
     let rs =

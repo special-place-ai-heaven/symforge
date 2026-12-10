@@ -8,6 +8,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -40,9 +41,24 @@ def init_repo(root: Path, multiplier: int) -> None:
         encoding="utf-8",
         newline="\n",
     )
+    (root / "src").mkdir()
+    (root / "src" / "shared.rs").write_text(
+        "pub fn linked_entry() {}\n", encoding="utf-8", newline="\n"
+    )
+    (root / "src" / "shared.py").write_text(
+        "def linked_python_entry():\n    return 1\n", encoding="utf-8", newline="\n"
+    )
+    (root / "src" / "parent.rs").write_text(
+        "fn parent_before() {}\n", encoding="utf-8", newline="\n"
+    )
+    (root / "documented.rs").write_text(
+        "/// Size documentation.\npub fn documented() -> u32 {\n    1\n}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
     for args in (
         ["git", "init", "-q"],
-        ["git", "add", "units.py"],
+        ["git", "add", "units.py", "documented.rs", "src/shared.rs", "src/shared.py", "src/parent.rs"],
         [
             "git",
             "-c",
@@ -58,6 +74,10 @@ def init_repo(root: Path, multiplier: int) -> None:
         result = hidden_run(args, root)
         if result.returncode:
             raise RuntimeError(f"{args[1]} failed in disposable fixture: {result.stderr.strip()}")
+    nested = root / "nested-checkout" / "src"
+    nested.mkdir(parents=True)
+    shutil.copyfile(root / "src" / "shared.rs", nested / "shared.rs")
+    shutil.copyfile(root / "src" / "shared.py", nested / "shared.py")
 
 
 class StdioClient:
@@ -157,6 +177,153 @@ def symbol_source(client: StdioClient, project: str | None) -> str:
         project=project,
     )
     return ast.literal_eval(output.splitlines()[0])
+
+
+def symbol_source_at(
+    client: StdioClient, project: str | None, path: str, name: str
+) -> str | None:
+    output = client.code(
+        f"repr(get_symbol(path={path!r}, name={name!r})[0]['source'])",
+        project=project,
+    )
+    try:
+        return ast.literal_eval(output.splitlines()[0])
+    except (IndexError, SyntaxError, ValueError):
+        return None
+
+
+def replace_documented(
+    client: StdioClient,
+    project: str | None,
+    body: str,
+    if_match: str,
+) -> dict[str, Any]:
+    arguments = {
+        "op": "replace",
+        "path": "documented.rs",
+        "symbol": "documented",
+        "body": body,
+        "if_match": if_match,
+        "apply": True,
+    }
+    if project is not None:
+        arguments["project"] = project
+    return client.tool("symforge_edit", arguments)
+
+
+def exercise_documented(client: StdioClient, root: Path, label: str, project: str | None) -> dict[str, str]:
+    path = root / "documented.rs"
+    initial = symbol_source_at(client, project, "documented.rs", "documented")
+    if initial is None or "/// Size documentation." not in initial:
+        raise AssertionError(f"{label}: get_symbol did not display Rust docs: {initial!r}")
+
+    raw = lambda value: f"pub fn documented() -> u32 {{\n    {value}\n}}"
+    expected = "/// Size documentation.\n" + raw(2) + "\n"
+    facade_displayed = replace_documented(client, project, raw(2), initial)
+    if is_refusal(facade_displayed) or "Write semantics:" not in StdioClient.text(facade_displayed):
+        raise AssertionError(f"{label}: displayed facade guard failed: {StdioClient.text(facade_displayed)}")
+    if path.read_bytes() != expected.encode("utf-8"):
+        raise AssertionError(f"{label}: displayed facade replacement duplicated or lost docs")
+
+    raw_guard = replace_documented(client, project, raw(3), raw(2))
+    expected = "/// Size documentation.\n" + raw(3) + "\n"
+    if is_refusal(raw_guard) or path.read_bytes() != expected.encode("utf-8"):
+        raise AssertionError(f"{label}: raw facade guard failed: {StdioClient.text(raw_guard)}")
+
+    facade_raw = replace_documented(client, project, raw(4), raw(3))
+    expected = "/// Size documentation.\n" + raw(4) + "\n"
+    if is_refusal(facade_raw) or path.read_bytes() != expected.encode("utf-8"):
+        raise AssertionError(f"{label}: facade raw guard failed: {StdioClient.text(facade_raw)}")
+
+    current_displayed = symbol_source_at(client, project, "documented.rs", "documented")
+    if current_displayed is None:
+        raise AssertionError(f"{label}: updated documented symbol disappeared")
+    displayed_guard = replace_documented(client, project, raw(5), current_displayed)
+    expected = "/// Size documentation.\n" + raw(5) + "\n"
+    if is_refusal(displayed_guard) or path.read_bytes() != expected.encode("utf-8"):
+        raise AssertionError(f"{label}: displayed facade guard failed: {StdioClient.text(displayed_guard)}")
+
+    post_edit_displayed = symbol_source_at(client, project, "documented.rs", "documented")
+    if post_edit_displayed != expected.removesuffix("\n"):
+        raise AssertionError(
+            f"{label}: get_symbol did not publish the last accepted edit: {post_edit_displayed!r}"
+        )
+
+    path.write_text("/// Updated documentation.\n" + raw(5) + "\n", encoding="utf-8", newline="\n")
+    deadline = time.monotonic() + 15
+    updated_displayed = None
+    while time.monotonic() < deadline:
+        updated_displayed = symbol_source_at(client, project, "documented.rs", "documented")
+        if updated_displayed is not None and "/// Updated documentation." in updated_displayed:
+            break
+        time.sleep(0.1)
+    if updated_displayed is None or "/// Updated documentation." not in updated_displayed:
+        raise AssertionError(f"{label}: watcher did not publish docs-only update: {updated_displayed!r}")
+    if updated_displayed.split("\n", 1)[1] != post_edit_displayed.split("\n", 1)[1]:
+        raise AssertionError(f"{label}: docs-only update changed the raw function body")
+
+    before_stale = path.read_bytes()
+    stale = replace_documented(client, project, raw(6), post_edit_displayed)
+    if not is_refusal(stale):
+        raise AssertionError(f"{label}: stale displayed guard was accepted: {StdioClient.text(stale)}")
+    if path.read_bytes() != before_stale:
+        raise AssertionError(f"{label}: stale displayed guard overwrote newer docs")
+    return {"current_raw_and_displayed": "accepted", "stale_docs_only_guard": "refused_without_write"}
+
+
+def exercise_worktree_root(
+    client: StdioClient, root: Path, label: str, project: str | None
+) -> dict[str, str]:
+    nested = root / "nested-checkout"
+    rust_path = "nested-checkout/src/shared.rs"
+    python_path = "nested-checkout/src/shared.py"
+    if symbol_source_at(client, project, rust_path, "linked_entry") is None:
+        raise AssertionError(f"{label}: ordinary nested Rust source was not indexed before conversion")
+    if symbol_source_at(client, project, python_path, "linked_python_entry") is None:
+        raise AssertionError(f"{label}: ordinary nested Python source was not indexed before conversion")
+
+    moved = root / "ordinary-folder-moved"
+    nested.rename(moved)
+    result = hidden_run(
+        ["git", "worktree", "add", "-b", f"regression/converted-{label}", str(nested)],
+        root,
+    )
+    if result.returncode:
+        raise RuntimeError(f"{label}: git worktree add failed: {result.stderr.strip()}")
+    shutil.rmtree(moved)
+    if not (nested / "src" / "shared.rs").is_file():
+        raise AssertionError(f"{label}: Rust source disappeared during worktree conversion")
+
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if (
+            symbol_source_at(client, project, rust_path, "linked_entry") is None
+            and symbol_source_at(client, project, python_path, "linked_python_entry") is None
+        ):
+            break
+        time.sleep(0.1)
+    if symbol_source_at(client, project, rust_path, "linked_entry") is not None:
+        raise AssertionError(f"{label}: parent watcher kept nested worktree Rust source searchable")
+    if symbol_source_at(client, project, python_path, "linked_python_entry") is not None:
+        raise AssertionError(f"{label}: parent watcher kept nested worktree Python source searchable")
+
+    (root / "src" / "parent.rs").write_text("fn parent_after() {}\n", encoding="utf-8", newline="\n")
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if symbol_source_at(client, project, "src/parent.rs", "parent_after") is not None:
+            break
+        time.sleep(0.1)
+    if symbol_source_at(client, project, "src/parent.rs", "parent_after") is None:
+        raise AssertionError(f"{label}: ordinary parent watcher update stopped working")
+
+    if symbol_source_at(client, project, rust_path, "linked_entry") is not None:
+        raise AssertionError(f"{label}: parent index reintroduced linked worktree source")
+    linked_project = open_project(client, nested)
+    if symbol_source_at(client, linked_project, "src/shared.rs", "linked_entry") is None:
+        raise AssertionError(f"{label}: explicitly opened worktree Rust source was not indexed")
+    if symbol_source_at(client, linked_project, "src/shared.py", "linked_python_entry") is None:
+        raise AssertionError(f"{label}: explicitly opened worktree Python source was not indexed")
+    return {"parent_evicted": "true", "ordinary_updates": "true", "explicit_worktree": "true"}
 
 
 def disk_bytes(root: Path) -> bytes:
@@ -376,6 +543,14 @@ def main() -> None:
             except Exception as error:
                 failures["primary"] = f"{type(error).__name__}: {error}"
             try:
+                results["primary_documented"] = exercise_documented(client, primary, "primary", None)
+            except Exception as error:
+                failures["primary_documented"] = f"{type(error).__name__}: {error}"
+            try:
+                results["primary_worktree"] = exercise_worktree_root(client, primary, "primary", None)
+            except Exception as error:
+                failures["primary_worktree"] = f"{type(error).__name__}: {error}"
+            try:
                 results["primary_concurrent"] = concurrent_guard_race(
                     binary, primary, home, primary, "primary", False
                 )
@@ -392,6 +567,12 @@ def main() -> None:
             secondary_project: str | None = None
             try:
                 secondary_project = open_project(client, secondary)
+                results["secondary_documented"] = exercise_documented(
+                    client, secondary, "secondary", secondary_project
+                )
+                results["secondary_worktree"] = exercise_worktree_root(
+                    client, secondary, "secondary", secondary_project
+                )
                 results["secondary"] = exercise_root(
                     client, secondary, "secondary", 3, secondary_project
                 )
