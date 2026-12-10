@@ -2169,10 +2169,20 @@ impl DaemonState {
         Some(summaries)
     }
 
+    #[cfg(test)]
     fn index_folder_for_session(
         &self,
         session_id: &str,
         input: IndexFolderInput,
+    ) -> anyhow::Result<String> {
+        self.index_folder_for_session_scoped(session_id, input, false)
+    }
+
+    fn index_folder_for_session_scoped(
+        &self,
+        session_id: &str,
+        input: IndexFolderInput,
+        checkout_only: bool,
     ) -> anyhow::Result<String> {
         // Operator configuration, never the tool field, admits protected roots.
         let binding = match crate::protocol::tools::resolve_explicit_index_folder_root(Path::new(
@@ -2196,6 +2206,12 @@ impl DaemonState {
                 ));
             }
         };
+        if checkout_only
+            && let Some(refusal) =
+                checkout_only_refusal(&input, self.loopback_read_admission_enabled)
+        {
+            return Ok(refusal);
+        }
         let target_root = &binding.canonical_root;
 
         // Per-session activation (locked contract): the omitted-`add` default
@@ -2243,7 +2259,12 @@ impl DaemonState {
 
         match self.open_project_for_session(session_id, &binding) {
             Ok(mut output) => {
-                if activate && self.set_active_project(session_id, &binding.root_id.0) {
+                if !activate {
+                    output.push_str(&format!(
+                        "edit_call=symforge_edit(project={}, path=<repository-relative path>, symbol=<name>, body=<new source>, apply=true)\n",
+                        binding.root_id.0
+                    ));
+                } else if self.set_active_project(session_id, &binding.root_id.0) {
                     output.push_str(&format!(
                         "active_project={} (default index_folder: unqualified reads on this session now target this project)\n",
                         binding.root_id.0
@@ -2583,7 +2604,7 @@ impl DaemonState {
                         0 => {
                             return Err(format!(
                                 "project '{selector}' is not open in this session. Open \
-                                 projects: [{}]. Open it first with index_folder(path=...).",
+                                 projects: [{}]. Open it first with index_folder(path=..., add=True).",
                                 candidates.join(", ")
                             ));
                         }
@@ -6303,6 +6324,40 @@ fn strict_daemon_project_selectors(
 /// or combine it with public selector fields.
 pub(crate) const PRIVATE_PROJECT_ROUTE_PIN: &str = "_symforge_project_route_pin";
 
+pub(crate) const CHECKOUT_ONLY_OPEN_MARKER: &str = "_symforge_checkout_only_open";
+
+fn take_checkout_only_open_marker(
+    tool_name: &str,
+    params: &mut serde_json::Value,
+) -> Result<bool, String> {
+    let Some(marker) = params
+        .as_object_mut()
+        .and_then(|object| object.remove(CHECKOUT_ONLY_OPEN_MARKER))
+    else {
+        return Ok(false);
+    };
+    if tool_name != "index_folder" {
+        return Err(format!(
+            "tool '{tool_name}' does not accept the daemon-private checkout-only marker."
+        ));
+    }
+    marker
+        .as_bool()
+        .ok_or_else(|| "the daemon-private checkout-only marker must be a boolean.".to_string())
+}
+
+fn checkout_only_refusal(input: &IndexFolderInput, path_reads_admitted: bool) -> Option<String> {
+    let admitted = path_reads_admitted
+        && input.add == Some(true)
+        && crate::codemode::read_routes::is_checkout_root(Path::new(&input.path));
+    (!admitted).then(|| {
+        format!(
+            "checkout_only_refused: code_execute may only add the root folder of a local Git checkout without activating it: {}. Other opens need SYMFORGE_TOOLS to include code_execute and index_folder.",
+            input.path
+        )
+    })
+}
+
 pub(crate) fn private_project_routed_tool(tool_name: &str) -> bool {
     matches!(
         tool_name,
@@ -6471,6 +6526,15 @@ async fn call_tool_handler(
             ));
         }
     };
+    let checkout_only_open = match take_checkout_only_open_marker(&tool_name, &mut params) {
+        Ok(flag) => flag,
+        Err(message) => {
+            return Ok(project_routing_response(
+                &tool_name,
+                format!("Error: project_routing: {message}").into_response(),
+            ));
+        }
+    };
     // Feature 036: the daemon route is independently callable, so it applies the same mode
     // rules as the front end (a lone argument selects its mode; an argument outside its
     // mode is refused naming it). Unknown keys are refused by `decode_params`.
@@ -6521,7 +6585,11 @@ async fn call_tool_handler(
             .governor
             .execute_non_abortable("index_folder", async move {
                 tokio::task::spawn_blocking(move || {
-                    state_for_index.index_folder_for_session(&session_id_owned, input)
+                    state_for_index.index_folder_for_session_scoped(
+                        &session_id_owned,
+                        input,
+                        checkout_only_open,
+                    )
                 })
                 .await
                 .map_err(|join_err| anyhow::anyhow!("index_folder task panicked: {join_err}"))?
@@ -20289,6 +20357,422 @@ mod tests {
             LEGACY_DAEMON_PORT_FILE,
         ))
         .await;
+    }
+
+    #[tokio::test]
+    async fn test_symforge_edit_project_field_routes_to_an_additively_opened_checkout() {
+        let _env_lock = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let _home_guard = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+        let _surface_guard = EnvVarGuard::set_str("SYMFORGE_SURFACE", "compact");
+
+        let a = project_dir("symforge-edit-route-a");
+        let b = project_dir("symforge-edit-route-b");
+        for checkout in [&a, &b] {
+            let output = crate::process_util::hidden_command("git")
+                .args(["init", "--quiet"])
+                .current_dir(checkout.path())
+                .output()
+                .expect("git init");
+            assert!(output.status.success());
+            std::fs::write(
+                checkout.path().join("src").join("lib.rs"),
+                "pub fn shared_symbol() -> u32 { 1 }\n",
+            )
+            .expect("write shared source");
+        }
+
+        let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let base_url = format!("http://127.0.0.1:{}", handle.port);
+        let opened = authed_client(&handle)
+            .post(format!("{base_url}/v1/sessions/open"))
+            .json(&OpenProjectRequest {
+                project_root: a.path().display().to_string(),
+                client_name: "edit-route".to_string(),
+                pid: Some(std::process::id()),
+            })
+            .send()
+            .await
+            .expect("open request")
+            .error_for_status()
+            .expect("open status")
+            .json::<OpenProjectResponse>()
+            .await
+            .expect("open body");
+        let client = DaemonSessionClient::new_for_test_at(
+            base_url.clone(),
+            opened.project_id.clone(),
+            opened.session_id.clone(),
+            opened.project_name.clone(),
+            test_control_state(daemon_home.path()),
+        )
+        .with_project_root(a.path().to_path_buf());
+        let server = crate::protocol::SymForgeServer::new_daemon_proxy(client);
+
+        let indexed_a = server
+            .index_folder(Parameters(IndexFolderInput {
+                path: a.path().display().to_string(),
+                idempotency_key: None,
+                add: None,
+                allow_protected_root: None,
+            }))
+            .await;
+        assert!(indexed_a.starts_with("Indexed "), "{indexed_a}");
+        let opened_b = server
+            .index_folder(Parameters(IndexFolderInput {
+                path: b.path().display().to_string(),
+                idempotency_key: None,
+                add: Some(true),
+                allow_protected_root: None,
+            }))
+            .await;
+        assert!(opened_b.starts_with("Indexed "), "{opened_b}");
+        let a_id = project_key(&canonical_project_root(a.path()).expect("canonical a"));
+        let b_id = project_key(&canonical_project_root(b.path()).expect("canonical b"));
+        let a_root = normalized_path_string(&canonical_project_root(a.path()).expect("root a"));
+        let b_root = normalized_path_string(&canonical_project_root(b.path()).expect("root b"));
+        assert!(
+            opened_b.contains(&format!("symforge_edit(project={b_id}, path=")),
+            "the open reply must print the edit call: {opened_b}"
+        );
+        assert_eq!(
+            handle
+                .state
+                .sessions
+                .read()
+                .get(&opened.session_id)
+                .expect("session")
+                .active_project_id,
+            a_id,
+            "an additive open must not move the active project"
+        );
+
+        let edit = |project: Option<String>, body: &'static str| {
+            let server = server.clone();
+            async move {
+                let result = crate::protocol::result_status::with_project_evidence_scope(
+                    None,
+                    server.symforge_edit_facade_tool(Parameters(crate::stel::StelEditRequest {
+                        path: "src/lib.rs".to_string(),
+                        project,
+                        symbol: Some("shared_symbol".to_string()),
+                        body: Some(body.to_string()),
+                        apply: Some(true),
+                        ..Default::default()
+                    })),
+                )
+                .await
+                .expect("symforge_edit dispatch");
+                serde_json::to_value(&result).expect("serialize symforge_edit result")["content"][0]
+                    ["text"]
+                    .as_str()
+                    .expect("symforge_edit result text")
+                    .to_owned()
+            }
+        };
+        let read = |checkout: &TempDir| {
+            std::fs::read_to_string(checkout.path().join("src").join("lib.rs")).expect("read")
+        };
+
+        let routed = edit(Some(b_id.clone()), "pub fn shared_symbol() -> u32 { 2 }").await;
+        assert!(
+            read(&b).contains("{ 2 }"),
+            "edit with project= must land in B: {routed}"
+        );
+        assert!(
+            read(&a).contains("{ 1 }"),
+            "edit with project= must not touch A: {routed}"
+        );
+        assert!(
+            routed.contains(&b_id),
+            "reply must name the target project: {routed}"
+        );
+        assert!(
+            routed.contains(&b_root),
+            "reply must name the target root: {routed}"
+        );
+
+        let unrouted = edit(None, "pub fn shared_symbol() -> u32 { 3 }").await;
+        assert!(
+            read(&a).contains("{ 3 }"),
+            "edit without project= must land in A: {unrouted}"
+        );
+        assert!(
+            read(&b).contains("{ 2 }"),
+            "edit without project= must not touch B: {unrouted}"
+        );
+        assert!(
+            unrouted.contains(&a_id),
+            "reply must name the target project: {unrouted}"
+        );
+        assert!(
+            unrouted.contains(&a_root),
+            "reply must name the target root: {unrouted}"
+        );
+
+        let _ = handle.shutdown_tx.send(());
+        wait_for_path_absent(&test_daemon_path(
+            daemon_home.path(),
+            LEGACY_DAEMON_PORT_FILE,
+        ))
+        .await;
+    }
+
+    #[test]
+    fn test_unopened_project_selector_advice_is_the_additive_open() {
+        let home = project_dir("symforge-advice-home");
+        let state = DaemonState::new();
+        let opened = state
+            .open_project_session(OpenProjectRequest {
+                project_root: home.path().display().to_string(),
+                client_name: "advice".to_string(),
+                pid: None,
+            })
+            .expect("open home");
+        let message = match state.runtime_for_target(&opened.session_id, Some("not-open-anywhere"))
+        {
+            Err(message) => message,
+            Ok(_) => panic!("an unopened selector must be refused"),
+        };
+        assert!(
+            message.contains("index_folder(path=..., add=True)"),
+            "advice must be the additive open: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_checkout_only_open_admits_nothing_a_path_read_would_refuse() {
+        let _guard = env_lock().await;
+        let state_home = TempDir::new().expect("state home");
+        let _home = EnvVarGuard::set("SYMFORGE_HOME", state_home.path());
+        let _operator =
+            EnvVarGuard::set_str(crate::protocol::tools::PROTECTED_ROOT_OVERRIDE_ENV, "1");
+        let git_init = |dir: &Path| {
+            assert!(
+                crate::process_util::hidden_command("git")
+                    .args(["init", "--quiet"])
+                    .current_dir(dir)
+                    .output()
+                    .expect("git init")
+                    .status
+                    .success()
+            );
+        };
+        let home = project_dir("symforge-checkout-only-home");
+        git_init(home.path());
+        let sibling = project_dir("symforge-checkout-only-sibling");
+        git_init(sibling.path());
+        let plain = project_dir("symforge-checkout-only-plain");
+        let fixture = TempDir::new().expect("protected fixture parent");
+        let protected = fixture.path().join("System32");
+        std::fs::create_dir(&protected).expect("create modeled protected root");
+        std::fs::write(protected.join("lib.rs"), "pub fn protected_symbol() {}\n")
+            .expect("write protected source");
+        git_init(&protected);
+
+        let mut state = DaemonState::new();
+        let closed_state = DaemonState::new();
+        let closed_session = closed_state
+            .open_project_session(OpenProjectRequest {
+                project_root: home.path().display().to_string(),
+                client_name: "checkout-only-closed".to_string(),
+                pid: None,
+            })
+            .expect("closed session");
+        let closed_reply = closed_state
+            .index_folder_for_session_scoped(
+                &closed_session.session_id,
+                IndexFolderInput {
+                    path: sibling.path().display().to_string(),
+                    idempotency_key: None,
+                    add: Some(true),
+                    allow_protected_root: None,
+                },
+                true,
+            )
+            .expect("a refusal is a clean Ok reply");
+        assert!(
+            closed_reply.starts_with("checkout_only_refused"),
+            "a daemon that refuses path reads must refuse the marked open: {closed_reply}"
+        );
+        state.loopback_read_admission_enabled = true;
+        let opened = state
+            .open_project_session(OpenProjectRequest {
+                project_root: home.path().display().to_string(),
+                client_name: "checkout-only".to_string(),
+                pid: None,
+            })
+            .expect("session");
+        let open = |path: &Path, add: Option<bool>, checkout_only: bool| {
+            state
+                .index_folder_for_session_scoped(
+                    &opened.session_id,
+                    IndexFolderInput {
+                        path: path.display().to_string(),
+                        idempotency_key: None,
+                        add,
+                        allow_protected_root: None,
+                    },
+                    checkout_only,
+                )
+                .expect("a refusal is a clean Ok reply")
+        };
+        let projects_before = state.list_projects().len();
+        let active_before = state
+            .sessions
+            .read()
+            .get(&opened.session_id)
+            .expect("session")
+            .active_project_id
+            .clone();
+
+        let subfolder = sibling.path().join("src");
+        for (label, reply) in [
+            ("subfolder", open(&subfolder, Some(true), true)),
+            ("non-git folder", open(plain.path(), Some(true), true)),
+            ("protected root", open(&protected, Some(true), true)),
+            ("default open", open(sibling.path(), None, true)),
+            (
+                "explicit add=false",
+                open(sibling.path(), Some(false), true),
+            ),
+        ] {
+            assert!(
+                reply.starts_with("checkout_only_refused"),
+                "{label} must be refused: {reply}"
+            );
+        }
+        assert_eq!(state.list_projects().len(), projects_before);
+
+        let direct = open(&protected, Some(true), false);
+        assert!(
+            direct.starts_with("Indexed "),
+            "the operator override still admits the protected root without the marker: {direct}"
+        );
+
+        let admitted = open(sibling.path(), Some(true), true);
+        assert!(admitted.starts_with("Indexed "), "{admitted}");
+        assert!(
+            admitted.contains("gitignore_hygiene="),
+            "the add-only reply keeps the gitignore receipt: {admitted}"
+        );
+        assert_eq!(
+            state
+                .sessions
+                .read()
+                .get(&opened.session_id)
+                .expect("session")
+                .active_project_id,
+            active_before,
+            "an add-only open never moves the active project"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_adapter_forwards_the_checkout_only_marker_to_the_daemon() {
+        let _env_lock = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let _home_guard = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+        let a = project_dir("symforge-marker-a");
+        let b = project_dir("symforge-marker-b");
+        for checkout in [&a, &b] {
+            assert!(
+                crate::process_util::hidden_command("git")
+                    .args(["init", "--quiet"])
+                    .current_dir(checkout.path())
+                    .output()
+                    .expect("git init")
+                    .status
+                    .success()
+            );
+        }
+        let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let base_url = format!("http://127.0.0.1:{}", handle.port);
+        let opened = authed_client(&handle)
+            .post(format!("{base_url}/v1/sessions/open"))
+            .json(&OpenProjectRequest {
+                project_root: a.path().display().to_string(),
+                client_name: "marker".to_string(),
+                pid: Some(std::process::id()),
+            })
+            .send()
+            .await
+            .expect("open request")
+            .error_for_status()
+            .expect("open status")
+            .json::<OpenProjectResponse>()
+            .await
+            .expect("open body");
+        let client = DaemonSessionClient::new_for_test_at(
+            base_url.clone(),
+            opened.project_id.clone(),
+            opened.session_id.clone(),
+            opened.project_name.clone(),
+            test_control_state(daemon_home.path()),
+        )
+        .with_project_root(a.path().to_path_buf());
+        let server = crate::protocol::SymForgeServer::new_daemon_proxy(client);
+        let open = |path: PathBuf| {
+            let server = server.clone();
+            async move {
+                server
+                    .index_folder(Parameters(IndexFolderInput {
+                        path: path.display().to_string(),
+                        idempotency_key: None,
+                        add: Some(true),
+                        allow_protected_root: None,
+                    }))
+                    .await
+            }
+        };
+        let subfolder = b.path().join("src");
+
+        let marked =
+            crate::protocol::code_mode_tools::with_checkout_only_open(open(subfolder.clone()))
+                .await;
+        assert!(
+            marked.starts_with("checkout_only_refused"),
+            "the adapter must forward the marker so the daemon refuses a subfolder: {marked}"
+        );
+        let root =
+            crate::protocol::code_mode_tools::with_checkout_only_open(open(b.path().to_path_buf()))
+                .await;
+        assert!(root.starts_with("Indexed "), "{root}");
+        let unmarked = open(subfolder).await;
+        assert!(
+            unmarked.starts_with("Indexed "),
+            "an operator add-open without the marker is unchanged: {unmarked}"
+        );
+
+        let _ = handle.shutdown_tx.send(());
+        wait_for_path_absent(&test_daemon_path(
+            daemon_home.path(),
+            LEGACY_DAEMON_PORT_FILE,
+        ))
+        .await;
+    }
+
+    #[test]
+    fn test_checkout_only_marker_is_taken_only_for_index_folder() {
+        let mut marked = serde_json::json!({"path": "x", CHECKOUT_ONLY_OPEN_MARKER: true});
+        assert_eq!(
+            take_checkout_only_open_marker("index_folder", &mut marked),
+            Ok(true)
+        );
+        assert!(marked.get(CHECKOUT_ONLY_OPEN_MARKER).is_none());
+        let mut unmarked = serde_json::json!({"path": "x"});
+        assert_eq!(
+            take_checkout_only_open_marker("index_folder", &mut unmarked),
+            Ok(false)
+        );
+        let mut other = serde_json::json!({"query": "x", CHECKOUT_ONLY_OPEN_MARKER: true});
+        assert!(take_checkout_only_open_marker("search_symbols", &mut other).is_err());
+        let mut not_bool = serde_json::json!({"path": "x", CHECKOUT_ONLY_OPEN_MARKER: "yes"});
+        assert!(take_checkout_only_open_marker("index_folder", &mut not_bool).is_err());
     }
 
     /// Spec 036 argument values on the daemon lane, through the real proxy path (front-end

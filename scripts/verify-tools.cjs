@@ -195,6 +195,11 @@ function runOracleComparatorSelfTest() {
   if (complete.verdict !== "PASS" || omitted.verdict !== "REVIEW" || declaredEmpty.verdict !== "PASS") {
     throw new Error("grep path:line oracle comparator self-test failed");
   }
+  const reply = (root) => `· ~214 tok served (est.) ──\nTarget project: project-v1-0a1b root=${root}\n`;
+  const elsewhere = reply(path.join(FIXTURE, "..", "other"));
+  if (normalize(reply(FIXTURE)).includes(FIXTURE) || normalize(elsewhere) !== elsewhere) {
+    throw new Error("target project redaction self-test failed");
+  }
 }
 
 // Redact ONLY fields tied to LIVE index-generation state; everything else stays
@@ -211,8 +216,16 @@ function runOracleComparatorSelfTest() {
 //     stored value is redacted here on BOTH sides at compare time, and leaving
 //     the file bytes unchanged preserves the self-referential byte-offset
 //     fixpoint.)
-function normalize(text) {
+function redactFixtureTarget(text) {
+  const target = text.match(/^Target project: project-v1-[0-9a-f]+ root=(.+)$/m);
+  if (!target || path.relative(FIXTURE, target[1].replace(/^[\\/]{2}\?[\\/]/, "")) !== "") return text;
   return text
+    .replace(target[0], "Target project: <id> root=<fixture>")
+    .replace(/~\d+ tok served \(est\.\)/, "~<n> tok served (est.)");
+}
+
+function normalize(text) {
+  return redactFixtureTarget(text)
     .replace(/publication=\d+/g, "publication=<gen>")
     .replace(/content=\d+/g, "content=<gen>")
     .replace(/generation=\d+/g, "generation=<gen>")

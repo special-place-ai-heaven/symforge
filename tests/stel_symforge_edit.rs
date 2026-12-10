@@ -330,9 +330,23 @@ async fn symforge_edit_apply_already_applied_is_idempotent_without_rewrite() {
     )
     .await;
 
-    for needle in ["already applied", "Write mode: already_applied", "ledger:"] {
+    for needle in [
+        "already applied",
+        "Write mode: already_applied",
+        "ledger:",
+        "Target project: ",
+    ] {
         assert!(output.contains(needle), "missing `{needle}` in:\n{output}");
     }
+    let target_line = output
+        .lines()
+        .find(|line| line.starts_with("Target project: "))
+        .unwrap_or_else(|| panic!("no target line in:\n{output}"));
+    let folder = dir.path().file_name().unwrap().to_str().unwrap();
+    assert!(
+        target_line.contains("root=") && target_line.contains(folder),
+        "the already-applied reply must name this repo ({folder}): {target_line}"
+    );
     let meta = ledger_meta_from_output(&output);
     assert!(
         !meta.legacy_executed,
@@ -955,6 +969,18 @@ fn edit_parity_observation(
         tail[..end].to_string()
     });
     let body = edit_body_section(text, routing.as_deref());
+    let routing = routing.map(|summary| {
+        let mut lines: Vec<&str> = summary.split('\n').collect();
+        assert!(
+            lines
+                .get(3)
+                .is_some_and(|line| line.starts_with("Target project: "))
+                && text.matches("\nTarget project: ").count() == 1,
+            "MCP symforge_edit must name its target project once, under `Chosen tool:`:\n{text}"
+        );
+        lines.remove(3);
+        lines.join("\n")
+    });
     serde_json::json!({
         "outcome": outcome,
         "is_error": is_error,

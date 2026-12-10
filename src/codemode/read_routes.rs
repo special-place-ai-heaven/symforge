@@ -138,6 +138,20 @@ pub(crate) fn discover_read_checkout(
     Err(refused())
 }
 
+pub(crate) fn is_checkout_root(path: &Path) -> bool {
+    use crate::domain::{RootResolution, SourceAccessMode};
+
+    let Ok(checkout) = discover_read_checkout(path) else {
+        return false;
+    };
+    matches!(
+        crate::protocol::tools::resolve_explicit_index_folder_root(path),
+        RootResolution::Bound(binding)
+            if binding.access_mode == SourceAccessMode::NormalProject
+                && binding.canonical_root == checkout.canonical_root
+    )
+}
+
 pub(crate) fn relative_to_checkout(path: &Path, root: &Path) -> Option<PathBuf> {
     let path = dunce::simplified(path);
     let root = dunce::simplified(root);

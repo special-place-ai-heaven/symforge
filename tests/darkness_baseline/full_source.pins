@@ -56,13 +56,13 @@ afd6b2491b83645a0efbf5b6df1ce5898b9ec6450cc2bd17aaed56bc251660db  cli/update.rs
 
 a5a37e1d119adccb98ade6a788ea0adb0447c519e4658238956e9d0c956ded17  codemode/mod.rs
 
-be915d96717b43ec17124cd81be714fd3ddd955ff96ea4be271e0af6cd45321b  codemode/read_routes.rs
+f5a77bc55fa26638b3eff1ec515091503b9063a0b8caa117f7ddb68edf227d02  codemode/read_routes.rs
 
 52bd9fc1df1cc7cf3247a63dfd72fecc642db71fd0a24163c88aa59cfb4a9a1a  codemode/runner.rs
 
 371981b6ba6e25774abae058deec8ea039b3b01f067d08a83bea8c3879c06489  codemode/value.rs
 
-2c0a282e78cdb6c420ffe1f16147545916b3cdc4e6a15104bca7a46e80e9c141  daemon.rs
+9cd9c395c71eb9e595870b8a65d68d30be7f340a2de61b0e88f65bc1b4a4e3dd  daemon.rs
 
 d5d62175ea8884e24ed6cf45031071bb03e77ee72d4c55a8f38e391a130aa03a  discovery/mod.rs
 
@@ -282,7 +282,7 @@ d48576ded0753503019f848543de047b2499e0519053d09da23a8307da7cdcb0  index_lifecycl
 
 37cc6dff8e779f805e4c2c1a52bb91068001c953ba8a327cfe346d2bf3ecdb0f  index_lifecycle/guidance/reference_read.rs
 
-d1dfe05dffe4566f967db4c5bd6f72a5f05564a74f94cccc7c664ec930d37af9  index_lifecycle/guidance/request_refusal.rs
+992805c8d2dc9c2feff4e59be82edd0792fcc42ac8415dd203b0061722e9fdb7  index_lifecycle/guidance/request_refusal.rs
 
 736ee57cac63c3caa1f0c5557c6fbe9eb7ba508ae7ba9115b343185b6794816b  index_lifecycle/guidance/routing.rs
 
@@ -538,7 +538,7 @@ b3a33c9e3fe095810aaa6ffb6ba477dbe68811593ae687c28219078d1e2de0ff  protocol/ccr.r
 
 0f188f34cfe1bd81085893403ba646b994c1e29e5c3c514b737a33bd7c8aa3b2  protocol/claim_provenance.rs
 
-80996bd5b867a002227a5a0adc7893e249dcd32a7db19aa54f9263da2cc0dcd9  protocol/code_mode_tools.rs
+cdb32646f9c91c1f34e590f0009426a2b992eb7d96c81e35675fa6e1057cae6c  protocol/code_mode_tools.rs
 
 c0e9d9801b08df63b39366eb24fb8d0c69ee329f796c7a8c2c468b088b8785cd  protocol/conventions.rs
 
@@ -604,7 +604,7 @@ ab4b6335592c9101a8bd0d0d6b98880b392f7ae2bc7631164f23ca859d733a37  protocol/surfa
 
 ea8af001eb43ac3050dac1b976cfe2046206f862f17c70decb3ce600e77c0ba1  protocol/tool_contract.rs
 
-dfc7201205e0cb95820cc3d8cde415428193f0a1df8813b3e3ff433ee26e43c2  protocol/tools.rs
+15286cc427ab0bc87e664938cd1d1cec8a1278d1b2a86a06ee70922998bd14a4  protocol/tools.rs
 
 0eb7dcca3abac8755b17029b1c5330405770e49b5535c7e5bba1947cd277b853  protocol/tools/tests/find_references.rs
 
@@ -656,7 +656,7 @@ ecd72bad6f5845e443066cbf39f0233771854458440526ba77be2d0ef03180f7  sidecar/router
 
 26149ca4f3467990544bb3994afa8aa04c8f28cd29cf7321a1040a341f5d073e  stel/edit_apply.rs
 
-4649408ed4a937169c7e71db14a85fa8d339e61f1381d0a817c27247ee6bf5c4  stel/edit_planner.rs
+a97bc6957b3c868fd54e7d73893201a58a8e02614a9a946ab435769748712a94  stel/edit_planner.rs
 
 d3176c4e1c9ddd131dbebb896eb6635faf0c764b1301915b8b10a0a9be6b8814  stel/envelope.rs
 
@@ -680,7 +680,7 @@ cba264a37ee1f80060eecce5bc80fee073a22b432ee9ec507f0b078d95ac1050  stel/runtime.r
 
 ca58b3ddfe0f011feecf72aefef9c4df752bc7770bdb01028ca9d07d9e329c8a  stel/surface.rs
 
-255fa6abba0f0eb37cbd5cad53847c2be2a7a83af93c6fd180db9736c2d46fc6  stel/surface_list.rs
+be7fec0d2a0c2dcb3fbefc308ef0e16f293e0eb9ad37e4988a728b78da2cd840  stel/surface_list.rs
 
 6939025d17ccfeaf992bd41f22948ac19509c83ed08edee2c22ae06462285eb2  stel_core/calibration.rs
 
@@ -690,7 +690,7 @@ ca58b3ddfe0f011feecf72aefef9c4df752bc7770bdb01028ca9d07d9e329c8a  stel/surface.r
 
 91a3b13da6ca84ae4ddd87b3311146ff63317ad767e75a21b058694e5f71fc52  stel_core/mod.rs
 
-85ff3acb36e16210698850bf1451595c1c9d7532d5920762a3a790f7457b2636  stel_core/types.rs
+da7930e44e8b3cc1e81f1650a0e09d08dc019beb26054cbbf7a36d27f3579539  stel_core/types.rs
 
 2c7a6157ca3e486722db91bce3576d477eb9f0090b369d79017e9e13e8ca60d1  version_registry.rs
 

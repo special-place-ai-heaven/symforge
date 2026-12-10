@@ -1275,6 +1275,7 @@ pub(crate) static TOOL_ARGUMENTS: &[(&str, &[&str])] = &[
             "old_text",
             "op",
             "path",
+            "project",
             "replace_all",
             "symbol",
         ],

@@ -28,6 +28,7 @@ pub const CODE_EXECUTE_META_KEY: &str = "symforge/code_execute";
 tokio::task_local! {
     static CURRENT_REQUEST_CONTEXT: RequestContext<RoleServer>;
     static NESTED_CODE_TOOL_DISPATCH: bool;
+    static NESTED_CHECKOUT_ONLY_OPEN: bool;
 }
 
 pub(crate) async fn with_request_context<F, T>(context: RequestContext<RoleServer>, future: F) -> T
@@ -52,6 +53,26 @@ pub(crate) fn nested_dispatch_active() -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) fn checkout_only_open_active() -> bool {
+    NESTED_CHECKOUT_ONLY_OPEN
+        .try_with(|active| *active)
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+pub(crate) async fn with_checkout_only_open<F: Future>(future: F) -> F::Output {
+    NESTED_CHECKOUT_ONLY_OPEN.scope(true, future).await
+}
+
+fn additive_checkout_open(kwargs: &Map<String, Value>) -> bool {
+    let (Some(Value::Bool(true)), Some(Value::String(path))) =
+        (kwargs.get("add"), kwargs.get("path"))
+    else {
+        return false;
+    };
+    crate::codemode::read_routes::is_checkout_root(std::path::Path::new(path))
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct RequestToolCapabilities {
     pub allow_index_folder: bool,
@@ -63,6 +84,7 @@ struct NestedCodeToolCall {
     kwargs: Map<String, Value>,
     pinned_project_id: Option<String>,
     explicit_project: bool,
+    checkout_only_open: bool,
     deadline: Instant,
     local_project_binding: Option<Arc<Mutex<LocalCodeBinding>>>,
     response: oneshot::Sender<Result<CodeToolResult, CodeBackendError>>,
@@ -212,8 +234,11 @@ async fn drive_nested_tool_calls(
             let dispatched = NESTED_CODE_TOOL_DISPATCH
                 .scope(
                     true,
-                    super::with_code_execute_no_proxy_retry(
-                        server.dispatch_gated_tool_call(request, context.clone()),
+                    NESTED_CHECKOUT_ONLY_OPEN.scope(
+                        call.checkout_only_open,
+                        super::with_code_execute_no_proxy_retry(
+                            server.dispatch_gated_tool_call(request, context.clone()),
+                        ),
                     ),
                 )
                 .await
@@ -340,27 +365,35 @@ impl CodeToolBackend for McpCodeToolBackend {
         mut kwargs: Map<String, Value>,
         deadline: Instant,
     ) -> Result<CodeToolResult, CodeBackendError> {
-        if op.is_mutating() && !is_preview(op, &kwargs) {
-            let admitted = self
-                .operator_tools
-                .as_ref()
-                .is_some_and(|tools| tools.contains("code_execute") && tools.contains(op.as_str()));
-            if !admitted {
-                return Err(CodeBackendError::refusal(
-                    "operator_policy",
-                    format!(
-                        "{} apply is disabled in code_execute unless SYMFORGE_TOOLS explicitly includes both code_execute and {}; preview remains available",
-                        op.as_str(),
-                        op.as_str()
-                    ),
-                ));
-            }
-        }
         if op == CodeToolOp::IndexFolder && !self.allow_index_folder {
             return Err(CodeBackendError::refusal(
                 "operator_policy",
                 "index_folder is disabled for this fixed-project server; ask the operator to enable --allow-index-folder",
             ));
+        }
+        let mut checkout_only_open = false;
+        if op.is_mutating() && !is_preview(op, &kwargs) {
+            let admitted = self
+                .operator_tools
+                .as_ref()
+                .is_some_and(|tools| tools.contains("code_execute") && tools.contains(op.as_str()));
+            checkout_only_open =
+                !admitted && op == CodeToolOp::IndexFolder && additive_checkout_open(&kwargs);
+            if !admitted && !checkout_only_open {
+                let preview_note = if op == CodeToolOp::IndexFolder {
+                    ""
+                } else {
+                    "; preview remains available"
+                };
+                return Err(CodeBackendError::refusal(
+                    "operator_policy",
+                    format!(
+                        "{} apply is disabled in code_execute unless SYMFORGE_TOOLS explicitly includes both code_execute and {}{preview_note}",
+                        op.as_str(),
+                        op.as_str()
+                    ),
+                ));
+            }
         }
         if !nested_project_scope_allowed(op, self.project.as_deref(), self.fixed_project, &kwargs) {
             return Err(CodeBackendError::refusal(
@@ -390,6 +423,7 @@ impl CodeToolBackend for McpCodeToolBackend {
                 kwargs,
                 pinned_project_id: self.pinned_project_id.clone(),
                 explicit_project: self.project.is_some(),
+                checkout_only_open,
                 deadline,
                 local_project_binding: self.local_project_binding.clone(),
                 response,
@@ -938,6 +972,175 @@ mod tests {
             CodeToolOp::CurateKnowledge,
             &serde_json::from_value(serde_json::json!({"apply": true})).unwrap()
         ));
+    }
+
+    fn refusal_for(op: CodeToolOp, kwargs: serde_json::Value) -> CodeBackendError {
+        let (backend, _receiver, _mutation_started) =
+            code_tool_bridge(None, None, true, false, None, None);
+        match backend.execute_tool(
+            op,
+            kwargs.as_object().expect("object kwargs").clone(),
+            Instant::now() + std::time::Duration::from_secs(5),
+        ) {
+            Err(refusal) => refusal,
+            Ok(_) => panic!("{} must be refused without operator tools", op.as_str()),
+        }
+    }
+
+    #[test]
+    fn index_folder_refusal_does_not_promise_a_preview() {
+        let refusal = refusal_for(
+            CodeToolOp::IndexFolder,
+            serde_json::json!({"path": "somewhere"}),
+        );
+        assert_eq!(refusal.kind, "operator_policy");
+        assert!(refusal.message.contains("SYMFORGE_TOOLS"), "{refusal}");
+        assert!(
+            !refusal.message.contains("preview remains available"),
+            "{refusal}"
+        );
+        let refusal = refusal_for(CodeToolOp::BatchEdit, serde_json::json!({"edits": []}));
+        assert_eq!(refusal.kind, "operator_policy");
+        assert!(
+            refusal.message.contains("preview remains available"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn opens_that_must_stay_operator_gated_are_refused_without_operator_tools() {
+        let plain = tempfile::TempDir::new().unwrap();
+        let plain_path = plain.path().display().to_string();
+        let cases = [
+            serde_json::json!({"path": plain_path}),
+            serde_json::json!({"path": plain_path, "add": false}),
+            serde_json::json!({"path": plain_path, "add": "false"}),
+            serde_json::json!({"path": plain_path, "add": "0"}),
+            serde_json::json!({"path": plain_path, "add": true}),
+        ];
+        for kwargs in cases {
+            let refusal = refusal_for(CodeToolOp::IndexFolder, kwargs.clone());
+            assert_eq!(refusal.kind, "operator_policy", "{kwargs}: {refusal}");
+        }
+        let refusal = refusal_for(
+            CodeToolOp::BatchEdit,
+            serde_json::json!({"edits": [], "dry_run": false}),
+        );
+        assert_eq!(refusal.kind, "operator_policy", "{refusal}");
+    }
+
+    fn git_checkout_dir() -> tempfile::TempDir {
+        let dir = tempfile::Builder::new().prefix("gate-").tempdir().unwrap();
+        let output = crate::process_util::hidden_command("git")
+            .args(["init", "--quiet"])
+            .current_dir(dir.path())
+            .output()
+            .expect("git init");
+        assert!(output.status.success());
+        dir
+    }
+
+    fn gate_verdict(kwargs: serde_json::Value, allow_index_folder: bool) -> CodeBackendError {
+        let (backend, receiver, _mutation_started) =
+            code_tool_bridge(None, None, allow_index_folder, false, None, None);
+        drop(receiver);
+        backend
+            .execute_tool(
+                CodeToolOp::IndexFolder,
+                kwargs.as_object().expect("object kwargs").clone(),
+                Instant::now() + std::time::Duration::from_secs(5),
+            )
+            .expect_err("a closed dispatcher or a refusal")
+    }
+
+    #[test]
+    fn an_additive_open_of_a_git_checkout_root_passes_the_gate() {
+        let checkout = git_checkout_dir();
+        let verdict = gate_verdict(
+            serde_json::json!({"path": checkout.path().display().to_string(), "add": true}),
+            true,
+        );
+        assert_eq!(verdict.kind, "tool_dispatch_closed", "{verdict}");
+    }
+
+    #[test]
+    fn the_gate_exemption_needs_a_strict_true_and_a_checkout_root() {
+        let checkout = git_checkout_dir();
+        let root = checkout.path().display().to_string();
+        let subfolder = checkout.path().join("src");
+        std::fs::create_dir(&subfolder).unwrap();
+        let plain = tempfile::Builder::new().prefix("gate-").tempdir().unwrap();
+        let credential_parent = tempfile::Builder::new().prefix("gate-").tempdir().unwrap();
+        let credential = credential_parent.path().join(".ssh");
+        std::fs::create_dir(&credential).unwrap();
+        assert!(
+            crate::process_util::hidden_command("git")
+                .args(["init", "--quiet"])
+                .current_dir(&credential)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let cases = [
+            serde_json::json!({"path": root, "add": "true"}),
+            serde_json::json!({"path": root, "add": "yes"}),
+            serde_json::json!({"path": root, "add": "1"}),
+            serde_json::json!({"path": root, "add": 1}),
+            serde_json::json!({"path": root, "add": null}),
+            serde_json::json!({"path": root}),
+            serde_json::json!({"path": subfolder.display().to_string(), "add": true}),
+            serde_json::json!({"path": plain.path().display().to_string(), "add": true}),
+            serde_json::json!({"path": credential.display().to_string(), "add": true}),
+            serde_json::json!({"path": "relative/path", "add": true}),
+            serde_json::json!({"add": true}),
+        ];
+        for kwargs in cases {
+            let verdict = gate_verdict(kwargs.clone(), true);
+            assert_eq!(verdict.kind, "operator_policy", "{kwargs}: {verdict}");
+        }
+    }
+
+    #[test]
+    fn an_admitted_open_still_meets_the_fixed_project_refusal() {
+        let checkout = git_checkout_dir();
+        let verdict = gate_verdict(
+            serde_json::json!({"path": checkout.path().display().to_string(), "add": true}),
+            false,
+        );
+        assert_eq!(verdict.kind, "operator_policy", "{verdict}");
+        assert!(verdict.message.contains("fixed-project"), "{verdict}");
+        let plain = tempfile::Builder::new().prefix("gate-").tempdir().unwrap();
+        let verdict = gate_verdict(
+            serde_json::json!({"path": plain.path().display().to_string()}),
+            false,
+        );
+        assert!(verdict.message.contains("fixed-project"), "{verdict}");
+    }
+
+    #[test]
+    fn a_linked_folder_is_not_admitted_as_a_checkout_root() {
+        let checkout = git_checkout_dir();
+        let parent = tempfile::Builder::new().prefix("gate-").tempdir().unwrap();
+        let link = parent.path().join("linked");
+        #[cfg(windows)]
+        assert!(
+            crate::process_util::hidden_command("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(checkout.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(checkout.path(), &link).unwrap();
+        let verdict = gate_verdict(
+            serde_json::json!({"path": link.display().to_string(), "add": true}),
+            true,
+        );
+        assert_eq!(verdict.kind, "operator_policy", "{verdict}");
     }
 
     #[test]

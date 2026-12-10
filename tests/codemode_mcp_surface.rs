@@ -1473,6 +1473,314 @@ async fn additive_index_folder_keeps_daemon_code_execute_bound_to_home_project()
     );
 }
 
+struct DaemonScripts {
+    daemon: symforge::daemon::DaemonHandle,
+    session: symforge::daemon::DaemonSessionClient,
+    client: McpTestClient,
+    _daemon_home: TempDir,
+}
+
+impl DaemonScripts {
+    async fn start(home: &Path) -> Self {
+        Self::start_bound(home, &std::net::Ipv4Addr::LOCALHOST.to_string()).await
+    }
+
+    async fn start_bound(home: &Path, bind_host: &str) -> Self {
+        let daemon_home = TempDir::new().expect("daemon home");
+        let control_state = ControlStateDir::new(daemon_home.path().to_path_buf());
+        let daemon = spawn_daemon_at(bind_host, &control_state)
+            .await
+            .expect("spawn isolated daemon");
+        let session = connect_existing_session_at(
+            home,
+            "mcp-code-open-test",
+            Some(std::process::id()),
+            &control_state,
+        )
+        .await
+        .expect("connect daemon session")
+        .expect("daemon session available");
+        let client =
+            McpTestClient::connect(SymForgeServer::new_daemon_proxy(session.clone())).await;
+        Self {
+            daemon,
+            session,
+            client,
+            _daemon_home: daemon_home,
+        }
+    }
+
+    async fn script(&mut self, code: &str) -> Value {
+        let result = self
+            .client
+            .call("code_execute", json!({"code": code}))
+            .await;
+        serde_json::from_str(result["content"][0]["text"].as_str().expect("script text"))
+            .expect("script outcome JSON")
+    }
+
+    async fn inventory(&mut self) -> Vec<String> {
+        let result = self.client.call("status", json!({})).await;
+        result["content"][0]["text"]
+            .as_str()
+            .expect("status text")
+            .lines()
+            .filter(|line| line.contains(" root=") && line.contains(" name="))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    async fn finish(self) {
+        self.client.close().await;
+        let _ = self.session.close().await;
+        let _ = self.daemon.shutdown_tx.send(());
+    }
+}
+
+fn git_checkout(marker: &str) -> TempDir {
+    let dir = TempDir::new().expect("checkout");
+    assert!(
+        symforge::process_util::hidden_command("git")
+            .args(["init", "--quiet"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/lib.rs"),
+        format!("pub fn {marker}() {{}}\n"),
+    )
+    .unwrap();
+    dir
+}
+
+fn folder_name(dir: &TempDir) -> String {
+    dir.path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("temp folder name")
+        .to_owned()
+}
+
+#[tokio::test]
+async fn code_only_session_adds_a_second_git_checkout_and_is_told_the_edit_call() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("code");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let a = git_checkout("home_checkout_marker");
+    let b = git_checkout("second_checkout_marker");
+    let mut fixture = DaemonScripts::start(a.path()).await;
+    let b_path = serde_json::to_string(b.path()).unwrap();
+
+    let opened = fixture
+        .script(&format!("index_folder(path={b_path}, add=True)"))
+        .await;
+    let inventory = fixture.inventory().await;
+    let home = fixture
+        .script("file_content(path=\"src/lib.rs\")[\"content\"]")
+        .await;
+    fixture.finish().await;
+
+    assert_eq!(opened["status"], "ok", "{opened}");
+    let reply = opened["value"]
+        .as_str()
+        .unwrap_or_else(|| panic!("open was refused: {opened}"));
+    assert!(reply.starts_with("Indexed "), "{reply}");
+    assert!(reply.contains("symforge_edit(project="), "{reply}");
+    assert_eq!(inventory.len(), 2, "{inventory:?}");
+    let active: Vec<_> = inventory
+        .iter()
+        .filter(|row| row.contains(" active=yes"))
+        .collect();
+    assert_eq!(active.len(), 1, "{inventory:?}");
+    assert!(active[0].contains(&folder_name(&a)), "{inventory:?}");
+    assert!(
+        inventory
+            .iter()
+            .any(|row| row.contains(&folder_name(&b)) && !row.contains(" active=yes")),
+        "{inventory:?}"
+    );
+    assert!(
+        home["value"]
+            .as_str()
+            .is_some_and(|text| text.contains("home_checkout_marker")),
+        "{home}"
+    );
+}
+
+#[tokio::test]
+async fn code_only_session_cannot_open_the_cases_that_stay_operator_gated() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("code");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let a = git_checkout("home_gated_marker");
+    let b = git_checkout("second_gated_marker");
+    let plain = TempDir::new().unwrap();
+    let sensitive = if cfg!(windows) {
+        "C:\\Windows\\System32"
+    } else {
+        "/etc"
+    };
+    let mut fixture = DaemonScripts::start(a.path()).await;
+    let b_path = serde_json::to_string(b.path()).unwrap();
+    let plain_path = serde_json::to_string(plain.path()).unwrap();
+    let sensitive_path = serde_json::to_string(sensitive).unwrap();
+    let scripts = [
+        format!("index_folder(path={b_path})"),
+        format!("index_folder(path={b_path}, add=False)"),
+        format!("index_folder(path={b_path}, add=\"false\")"),
+        format!("index_folder(path={plain_path}, add=True)"),
+        format!("index_folder(path={sensitive_path}, add=True)"),
+        "batch_edit(edits=[], dry_run=False)".to_owned(),
+    ];
+    let mut outcomes = Vec::new();
+    for script in &scripts {
+        outcomes.push(fixture.script(script).await);
+    }
+    let inventory = fixture.inventory().await;
+    fixture.finish().await;
+
+    for (script, outcome) in scripts.iter().zip(&outcomes) {
+        assert_eq!(
+            outcome["value"]["error"], "operator_policy",
+            "{script}: {outcome}"
+        );
+    }
+    assert!(inventory.len() <= 1, "{inventory:?}");
+    assert!(
+        inventory.iter().all(|row| !row.contains(&folder_name(&b))),
+        "{inventory:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_operator_allow_list_without_index_folder_still_refuses_the_add_open() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("code");
+    let _tools =
+        stel_surface_env::EnvVarGuard::set("SYMFORGE_TOOLS", "code_search,code_execute,status");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let a = git_checkout("home_listed_marker");
+    let b = git_checkout("second_listed_marker");
+    let mut fixture = DaemonScripts::start(a.path()).await;
+    let b_path = serde_json::to_string(b.path()).unwrap();
+    let outcome = fixture
+        .script(&format!("index_folder(path={b_path}, add=True)"))
+        .await;
+    let inventory = fixture.inventory().await;
+    fixture.finish().await;
+
+    assert_eq!(outcome["value"]["error"], "not_available", "{outcome}");
+    assert!(
+        inventory.iter().all(|row| !row.contains(&folder_name(&b))),
+        "{inventory:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_daemon_that_refuses_path_reads_refuses_the_add_open_end_to_end() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("code");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let _bind = stel_surface_env::EnvVarGuard::unset("SYMFORGE_DAEMON_BIND");
+    let _allow = stel_surface_env::EnvVarGuard::set("SYMFORGE_DAEMON_ALLOW_NON_LOOPBACK", "1");
+    let a = git_checkout("home_remote_marker");
+    let b = git_checkout("second_remote_marker");
+    let mut fixture = DaemonScripts::start_bound(a.path(), "0.0.0.0").await;
+    let b_path = serde_json::to_string(b.path()).unwrap();
+    let outcome = fixture
+        .script(&format!("index_folder(path={b_path}, add=True)"))
+        .await;
+    let inventory = fixture.inventory().await;
+    fixture.finish().await;
+
+    assert_eq!(outcome["value"]["error"], "tool_error", "{outcome}");
+    let message = outcome["value"]["message"].as_str().unwrap_or_default();
+    assert!(message.starts_with("checkout_only_refused"), "{outcome}");
+    assert!(
+        inventory.iter().all(|row| !row.contains(&folder_name(&b))),
+        "{inventory:?}"
+    );
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let output = symforge::process_util::hidden_command("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("spawn git");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[tokio::test]
+async fn code_only_session_opens_a_linked_worktree_and_leaves_its_main_checkout_alone() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("code");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let a = git_checkout("home_worktree_marker");
+    let main = git_checkout("main_worktree_marker");
+    run_git(main.path(), &["config", "user.email", "test@example.com"]);
+    run_git(main.path(), &["config", "user.name", "worktree-test"]);
+    run_git(main.path(), &["add", "-A"]);
+    run_git(main.path(), &["commit", "--quiet", "-m", "initial"]);
+    let parent = TempDir::new().expect("worktree parent");
+    let linked = parent.path().join("linked_checkout");
+    run_git(
+        main.path(),
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "linked-branch",
+            linked.to_str().expect("utf-8 worktree path"),
+        ],
+    );
+    let status_before = run_git(main.path(), &["status", "--porcelain"]);
+    let exclude_path = main.path().join(".git").join("info").join("exclude");
+    let exclude_before = std::fs::read(&exclude_path).ok();
+    let mut fixture = DaemonScripts::start(a.path()).await;
+    let linked_path = serde_json::to_string(&linked).unwrap();
+
+    let opened = fixture
+        .script(&format!("index_folder(path={linked_path}, add=True)"))
+        .await;
+    let inventory = fixture.inventory().await;
+    fixture.finish().await;
+
+    let reply = opened["value"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the linked worktree open was refused: {opened}"));
+    assert!(reply.starts_with("Indexed "), "{reply}");
+    assert!(
+        inventory.iter().any(|row| row.contains("linked_checkout")),
+        "{inventory:?}"
+    );
+    assert!(
+        inventory
+            .iter()
+            .all(|row| !row.contains(&folder_name(&main))),
+        "the main checkout must not be opened: {inventory:?}"
+    );
+    assert_eq!(
+        run_git(main.path(), &["status", "--porcelain"]),
+        status_before
+    );
+    assert_eq!(std::fs::read(&exclude_path).ok(), exclude_before);
+}
+
 #[tokio::test]
 async fn daemonless_stdio_reads_absolute_git_checkout_then_its_relative_home() {
     let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;

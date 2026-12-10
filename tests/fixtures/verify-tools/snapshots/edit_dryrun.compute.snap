@@ -1,8 +1,9 @@
-── stel · edit → replace_symbol_body (exact) · serve · ~174 tok served (est.) ──
+── stel · edit → replace_symbol_body (exact) · serve · ~<n> tok served (est.) ──
 
 Mode: preview-only (dry_run); default when apply is omitted or false
 Route confidence: exact
 Chosen tool: replace_symbol_body
+Target project: <id> root=<fixture>
 Invocation: {"dry_run":true,"name":"compute","new_body":"pub fn compute(a: i64, b: i64) -> i64 {\n    a.saturating_add(b)\n}","path":"src/edit_target.rs"}
 Rationale: explicit path, symbol, and body
 Economics: serve (predicted_net=-185 (est.); structural edit always serves)
