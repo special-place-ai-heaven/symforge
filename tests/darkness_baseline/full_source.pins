@@ -64,7 +64,7 @@ f5a77bc55fa26638b3eff1ec515091503b9063a0b8caa117f7ddb68edf227d02  codemode/read_
 
 9cd9c395c71eb9e595870b8a65d68d30be7f340a2de61b0e88f65bc1b4a4e3dd  daemon.rs
 
-d5d62175ea8884e24ed6cf45031071bb03e77ee72d4c55a8f38e391a130aa03a  discovery/mod.rs
+b373a4e46fa0e757009d4f09eb4df1d6926269020443f96a087ada7a8b4eb574  discovery/mod.rs
 
 20281b9543c2297f9b22ab4a1440d9ac264321cf08c3a9bf4fd8965344d3a133  discovery/os_response.rs
 
@@ -388,7 +388,7 @@ abc492b3381b96c401b2f42d1c9d7ea52255051d12bce42f6ebfb637fafefa9b  lib.rs
 
 0766ab2b3c8633d7f51386feb308271a53340fd40ef69cabf273cb569b6cfe29  lifecycle_identity.rs
 
-d66dbf9b67d37fae822910f163d4456f0b9578e14acabad9c728ed57aba6f5e8  live_index/callable_values.rs
+22fa67ea537d02e0b6af103ffead8bfed40e95402e60815c895deed820d6b5a7  live_index/callable_values.rs
 
 51cd6cccef0b0066d23fc9a28d61537ce1d2dbc8a11b1ef687bd464924aef66d  live_index/context_bundle.rs
 
@@ -424,7 +424,7 @@ fe062e58c7da2ce6def721e0ca804be49181b396bfa32d88cbd04d5720ffce60  live_index/kno
 
 31c8bdec782769fd3ac350aff34a56a62f015c05abcdda9da4ba40eca26622b1  live_index/mod.rs
 
-3c6a66e31f1a07d95c18365060b64a500a45bf05eaf593956fac0f2b9cac1ed2  live_index/persist.rs
+4c645a1884df155779f67ef92deca0b86fa3c8c35698b2eff1ef7334a0c5ee5d  live_index/persist.rs
 
 e9bded0e817f58d773b483af7d58856c956096eb8f4ff71130bd3e47d7b3208f  live_index/qualified_usages.rs
 
@@ -544,7 +544,7 @@ c0e9d9801b08df63b39366eb24fb8d0c69ee329f796c7a8c2c468b088b8785cd  protocol/conve
 
 ca494e7658fb182d78c828d9a47d1f1404efd9b33a85a52b275f89c6be4f5c9e  protocol/deferred_stdio.rs
 
-cc730c024c607a2d71a886b160d996fa4e2bb2bfb9e38e1a8ba30e35f714f371  protocol/edit.rs
+33e5309f3cbb4fb170219b5c5e1e32c503cc61661f6e03f62ed71b3c65819d2d  protocol/edit.rs
 
 753072fe693836a65b7e8d78ed8f0b4263fa595dc211f1e584f6a811eeb39feb  protocol/edit_format.rs
 
@@ -552,7 +552,7 @@ cc730c024c607a2d71a886b160d996fa4e2bb2bfb9e38e1a8ba30e35f714f371  protocol/edit.
 
 238c718527c679c28c2a0fb55a6513ded5bb89b886ab84760d92866a026f702c  protocol/edit_plan.rs
 
-7e95510b2019fffb116e6a69ab69ebc154feafedef70606921320cbccae814bf  protocol/edit_tools.rs
+0f9113c7d7ef6815e67667933579bc08b345aa52b4a9e6cadaeb894725fa1ec6  protocol/edit_tools.rs
 
 c179d12d62970302bce416b74b5caa1bcb1e484e17f488abde272712cd344d63  protocol/elicitation.rs
 
@@ -654,7 +654,7 @@ ecd72bad6f5845e443066cbf39f0233771854458440526ba77be2d0ef03180f7  sidecar/router
 
 246b8b10de904f62e8ecf188aba5861824393b099ccb074a46c7069ebcd85501  stel/controller.rs
 
-26149ca4f3467990544bb3994afa8aa04c8f28cd29cf7321a1040a341f5d073e  stel/edit_apply.rs
+bf7bdd0a31ddb0f8f78421aaceeeaf656cca7e077206d9e9acfa5b077cc6db8c  stel/edit_apply.rs
 
 a97bc6957b3c868fd54e7d73893201a58a8e02614a9a946ab435769748712a94  stel/edit_planner.rs
 
@@ -694,7 +694,7 @@ da7930e44e8b3cc1e81f1650a0e09d08dc019beb26054cbbf7a36d27f3579539  stel_core/type
 
 2c7a6157ca3e486722db91bce3576d477eb9f0090b369d79017e9e13e8ca60d1  version_registry.rs
 
-41493b99a2bd79fccb9a70c85452f9388435231f9d03fed131a7cdd740c1de4f  watcher/mod.rs
+94f8893dbda02212b93743339f13c61a4ed5a4e500da7dc2037292233c5aaf32  watcher/mod.rs
 
 45ad83473a0c9d3ceea9ee9b56fc194b65d65a3d288c0175eb2fde30d8bfc81c  watcher_state.rs
 
