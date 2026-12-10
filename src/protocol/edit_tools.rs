@@ -1146,6 +1146,17 @@ impl SymForgeServer {
             Ok(s) => s,
             Err(e) => return fail_and_return_bound_mutation_replay(&idempotency, e),
         };
+        if let Some(if_match) = params.0.if_match.as_deref()
+            && crate::stel::edit_apply::normalize_for_match(if_match.as_bytes())
+                != crate::stel::edit_apply::normalize_for_match(
+                    &file.content[sym.byte_range.0 as usize..sym.byte_range.1 as usize],
+                )
+        {
+            return fail_and_return_bound_mutation_replay(
+                &idempotency,
+                "Error: if_match does not match current symbol body".to_string(),
+            );
+        }
         let evidence_anchor = symbol_anchor(&params.0.path, &sym);
         let source = crate::edit_safety::structural::SourceTree::new(
             &file.content,

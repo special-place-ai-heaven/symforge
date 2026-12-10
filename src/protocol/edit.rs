@@ -404,11 +404,10 @@ pub struct ReplaceSymbolBodyInput {
     #[serde(default)]
     pub idempotency_key: Option<String>,
     /// Optimistic-concurrency guard (TR-06/FR-009), forwarded from
-    /// `StelEditRequest.if_match`. Presence enables a write-time whole-file check:
-    /// compare the bytes used to plan the splice with current disk bytes; reject
-    /// without writing if they differ. This string is not compared here; STEL
-    /// preflight checks it against the current symbol body. The whole-file check
-    /// prevents clobbering changes made after the caller's read.
+    /// `StelEditRequest.if_match`. It must match the resolved current symbol
+    /// body; a write-time whole-file check also rejects bytes changed after the
+    /// splice was planned. The symbol check is repeated here so daemon-proxied
+    /// applies enforce the same guard as local STEL preflight.
     #[serde(default)]
     pub if_match: Option<String>,
     /// Caller's working directory (absolute path). Consumed by the

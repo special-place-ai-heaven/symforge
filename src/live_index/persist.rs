@@ -3915,6 +3915,11 @@ fn discover_files_from_source_anchor_within(
                 }
                 for entry in entries {
                     if crate::discovery::path_is_hard_scope_excluded(&entry.relative)
+                        || (matches!(&entry.kind, AnchoredEntryKind::Directory)
+                            && crate::discovery::path_is_in_nested_linked_worktree(
+                                root,
+                                &entry.relative,
+                            ))
                         || exclusions.excludes_relative(&entry.relative)
                     {
                         continue;
@@ -4064,7 +4069,7 @@ fn publish_snapshot_verify_from_source_anchor(
         files,
         completion,
         |relative, _| {
-            if verify_path_excluded(index, relative) {
+            if verify_path_excluded(index, root, relative) {
                 return true;
             }
             let absent = authority
@@ -4081,7 +4086,7 @@ fn publish_snapshot_verify_from_source_anchor(
             absent || path_ignored_from_source_anchor(root, relative, authority).unwrap_or(false)
         },
         |relative, scouted| {
-            if verify_path_excluded(index, relative)
+            if verify_path_excluded(index, root, relative)
                 || !matches!(
                     path_ignored_from_source_anchor(root, relative, authority),
                     Ok(false)
@@ -4688,9 +4693,15 @@ pub(crate) fn background_verify_bound<C>(
 /// confirmed absence; a read or publication the seam could not complete is
 /// the caller's to report, with the reason returned here.
 #[cfg(any(feature = "server", feature = "embed"))]
-fn verify_path_excluded(index: &crate::live_index::store::SharedIndex, relative: &str) -> bool {
+fn verify_path_excluded(
+    index: &crate::live_index::store::SharedIndex,
+    root: &Path,
+    relative: &str,
+) -> bool {
     let path = Path::new(relative);
-    crate::discovery::path_is_hard_scope_excluded(path) || index.is_source_excluded(path)
+    crate::discovery::path_is_hard_scope_excluded(path)
+        || crate::discovery::path_is_in_nested_linked_worktree(root, path)
+        || index.is_source_excluded(path)
 }
 
 #[cfg(any(feature = "server", feature = "embed"))]
@@ -4890,7 +4901,7 @@ fn reverify_through_canonical_seam(
         if stop() {
             return Err("the admitted re-read was cancelled".to_string());
         }
-        let excluded = if verify_path_excluded(index, rel_path) {
+        let excluded = if verify_path_excluded(index, root, rel_path) {
             true
         } else {
             path_ignored_from_source_anchor(root, rel_path, authority)?
@@ -5075,7 +5086,37 @@ fn run_background_verify<F, C>(
 
     // 1. Stat-check all files (fast: just metadata reads).
     let base = index.read();
-    let verify_view = capture_verify_view(&base);
+    let mut verify_view = capture_verify_view(&base);
+    let mut nested_worktree_paths: Vec<String> = verify_view
+        .files
+        .iter()
+        .filter(|file| {
+            crate::discovery::path_is_in_nested_linked_worktree(
+                root,
+                Path::new(&file.relative_path),
+            )
+        })
+        .map(|file| file.relative_path.clone())
+        .chain(
+            verify_view
+                .terminal_catalog_paths
+                .iter()
+                .filter(|(path, _)| {
+                    crate::discovery::path_is_in_nested_linked_worktree(root, Path::new(path))
+                })
+                .map(|(path, _)| path.clone()),
+        )
+        .collect();
+    nested_worktree_paths.sort();
+    nested_worktree_paths.dedup();
+    verify_view.files.retain(|file| {
+        nested_worktree_paths
+            .binary_search(&file.relative_path)
+            .is_err()
+    });
+    verify_view
+        .terminal_catalog_paths
+        .retain(|(path, _)| nested_worktree_paths.binary_search(path).is_err());
     #[cfg(any(feature = "server", feature = "embed"))]
     let mut ignore_rules = AnchoredIgnoreRules::new(root, authority);
     #[cfg(any(feature = "server", feature = "embed"))]
@@ -5128,9 +5169,12 @@ fn run_background_verify<F, C>(
     let stat_result = stat_check_files_from_view(&verify_view, snapshot_mtimes, root, &|| {
         stopped("the stat pass")
     });
-    let Some(stat_result) = stat_result else {
+    let Some(mut stat_result) = stat_result else {
         return;
     };
+    stat_result.deleted.extend(nested_worktree_paths);
+    stat_result.deleted.sort();
+    stat_result.deleted.dedup();
     let changed_count = stat_result.changed.len();
     let deleted_count = stat_result.deleted.len();
     let new_count = stat_result.new_files.len();
@@ -5266,7 +5310,7 @@ fn run_background_verify<F, C>(
     #[cfg_attr(any(feature = "server", feature = "embed"), allow(unused_mut))]
     let mut reported: Vec<String> = spot_mismatches.clone();
     #[cfg(any(feature = "server", feature = "embed"))]
-    reported.retain(|path| !verify_path_excluded(index, path));
+    reported.retain(|path| !verify_path_excluded(index, root, path));
     // No path stands for the files nobody could discover. The error goes in
     // its own field, without the machine's absolute project root.
     let discovery_error = stat_result.discovery_error.as_deref().map(|error| {
@@ -5364,7 +5408,7 @@ fn run_background_verify<F, C>(
             }
             let mut ignore_rules = AnchoredIgnoreRules::new(root, authority);
             for path in chunk {
-                let excluded = if verify_path_excluded(index, path) {
+                let excluded = if verify_path_excluded(index, root, path) {
                     Ok(true)
                 } else {
                     match &mut ignore_rules {

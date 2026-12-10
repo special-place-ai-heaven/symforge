@@ -13,16 +13,15 @@ use crate::live_index::{IndexedFile, LiveIndex};
 use super::edit_planner::EditValidationError;
 use super::types::StelEditRequest;
 
-/// Normalize bytes for a PRE-FLIGHT equality compare only (012 D6 /
-/// contracts §3c): strip a leading UTF-8 BOM and fold CRLF/CR line endings to
+/// Normalize bytes for a symbol-body equality compare (012 D6 / contracts §3c):
+/// strip a leading UTF-8 BOM and fold CRLF/CR line endings to
 /// LF, so an `if_match` or index-vs-disk compare that differs ONLY by line
 /// endings or a BOM is not falsely rejected.
 ///
-/// IMPORTANT: this is for the pre-flight gate ONLY. The write path's byte-exact
-/// splice guard (`protocol::edit::guarded_atomic_write_file`) is intentionally
-/// NOT normalized — it must compare the exact bytes being written so the
-/// optimistic-concurrency guarantee (Principle IV idempotency) is preserved.
-fn normalize_for_match(bytes: &[u8]) -> Vec<u8> {
+/// The write path's byte-exact splice guard (`protocol::edit::guarded_atomic_write_file`)
+/// remains unnormalized so the optimistic-concurrency guarantee (Principle IV
+/// idempotency) compares the exact bytes being written.
+pub(crate) fn normalize_for_match(bytes: &[u8]) -> Vec<u8> {
     // Strip a single leading UTF-8 BOM (EF BB BF) if present.
     let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
 

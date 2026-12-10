@@ -312,12 +312,20 @@ fn python_paths(importer: &str, module: &str) -> Option<Vec<String>> {
     } else {
         let mut parts: Vec<_> = importer.split('/').collect();
         // Exclude the importing filename; each extra dot goes up one package.
-        let keep = parts.len().checked_sub(dots).filter(|&keep| keep > 0)?;
+        let keep = parts.len().checked_sub(dots)?;
+        if keep == 0 && dots > 1 {
+            return None;
+        }
         parts.truncate(keep);
         if suffix.is_empty() {
             // `from . import cb` names the containing package, not a
             // same-named sibling module such as `pkg.py`.
-            return Some(vec![format!("{}/__init__.py", parts.join("/"))]);
+            let package = parts.join("/");
+            return Some(vec![if package.is_empty() {
+                "__init__.py".to_string()
+            } else {
+                format!("{package}/__init__.py")
+            }]);
         }
         parts.push(&suffix);
         let base = parts.join("/");

@@ -838,6 +838,9 @@ fn repository_walk(
             .strip_prefix(&filter_root)
             .is_ok_and(|relative| {
                 !path_is_hard_scope_excluded(relative)
+                    && !(entry.file_type().is_some_and(|kind| kind.is_dir())
+                        && !relative.as_os_str().is_empty()
+                        && is_linked_worktree_root(entry.path()))
                     && !exclusions.excludes_relative(relative)
                     && !rules.as_ref().is_some_and(|rules| {
                         let (matched, error) = rules.lock().matched(
@@ -854,6 +857,33 @@ fn repository_walk(
     builder
         .build()
         .chain(std::iter::from_fn(move || errors.lock().pop().map(Err)))
+}
+
+/// A nested linked worktree is a separate checkout, not part of the default
+/// source tree opened at its parent. Prune it before discovery so every index
+/// surface (symbols, references, regex and text search) shares that boundary.
+/// The selected root itself remains openable because `repository_walk` only
+/// applies this check to non-root directory entries.
+fn is_linked_worktree_root(path: &Path) -> bool {
+    let marker = path.join(".git");
+    std::fs::symlink_metadata(&marker).is_ok_and(|metadata| metadata.is_file())
+        && git2::Repository::open(path).is_ok_and(|repository| repository.is_worktree())
+}
+
+/// Whether `relative_path` is inside a linked checkout nested under `root`.
+/// Watcher events use the same boundary as the initial source walk.
+pub(crate) fn path_is_in_nested_linked_worktree(root: &Path, relative_path: &Path) -> bool {
+    let mut candidate = root.to_path_buf();
+    for component in relative_path.components() {
+        let std::path::Component::Normal(name) = component else {
+            return false;
+        };
+        candidate.push(name);
+        if candidate != root && is_linked_worktree_root(&candidate) {
+            return true;
+        }
+    }
+    false
 }
 
 fn record_ignore_issue(errors: &mut Vec<ignore::Error>, error: ignore::Error) {

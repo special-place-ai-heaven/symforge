@@ -1096,6 +1096,7 @@ pub(crate) fn process_events(
             }
             let relative = Path::new(&relative_path);
             if crate::discovery::path_is_hard_scope_excluded(relative)
+                || crate::discovery::path_is_in_nested_linked_worktree(repo_root, relative)
                 || shared.is_source_excluded(relative)
                 || shared.read().is_path_gitignored(&relative_path)
                 || (crate::discovery::path_is_root_build_output(repo_root, &relative_path)
