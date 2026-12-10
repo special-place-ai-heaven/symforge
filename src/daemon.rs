@@ -11698,7 +11698,6 @@ mod tests {
             }
         };
         let (first, second) = tokio::join!(request(query(&source)), request(query(&source)));
-        let mut generation = None;
         for result in [first, second] {
             let DaemonCodeQueryResponse::Ok { value, receipt, .. } = result else {
                 panic!("read-only admission refused: {result:?}");
@@ -11716,10 +11715,36 @@ mod tests {
                 evidence.freshness.as_ref().unwrap().state,
                 crate::protocol::result_status::AnswerFreshnessState::Current
             );
-            assert_eq!(
-                *generation.get_or_insert(evidence.generation),
-                evidence.generation
-            );
+            assert_eq!(evidence.index_symbols, 1);
+        }
+        let slot = handle.state.projects.read().get(&b_id).cloned().unwrap();
+        let index = slot.metadata.read().index.shared();
+        let publication = || index.published_generation().publication_generation;
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let before = publication();
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                if slot.metadata.read().watcher_info.lock().state
+                    == crate::watcher::WatcherState::Active
+                    && matches!(
+                        index.published_generation().code_signals.state,
+                        crate::live_index::git_temporal::GitTemporalState::Ready
+                            | crate::live_index::git_temporal::GitTemporalState::Unavailable(_)
+                    )
+                    && publication() == before
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("background publications never settled");
+        let (third, fourth) = tokio::join!(request(query(&source)), request(query(&source)));
+        for result in [third, fourth] {
+            let DaemonCodeQueryResponse::Ok { receipt, .. } = result else {
+                panic!("settled read refused: {result:?}");
+            };
+            assert_eq!(receipt.project().unwrap().generation, publication());
         }
         let again = request(query(Path::new("src/lib.rs"))).await;
         let DaemonCodeQueryResponse::Ok { value, receipt, .. } = again else {
