@@ -216,7 +216,7 @@ tikv-jemalloc-sys = { version = "0.7", optional = true }
 # Native Win32 calls: the self-update move-aside fallback (cli/update.rs),
 # sidecar process waits, filesystem identity queries, and the process
 # resident-memory line in health.
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Security",
@@ -232,7 +232,7 @@ windows = { version = "0.62", features = [
 # Named-pipe server for the read-gate hang test. `CreateNamedPipeW` is gated
 # on `Win32_Security` as well as the pipes module. Test-only: production opens
 # use `GetFileType` from `Win32_Storage_FileSystem`.
-windows = { version = "0.62", features = ["Win32_System_Pipes", "Win32_Security"] }
+windows = { version = "0.101", features = ["Win32_System_Pipes", "Win32_Security"] }
 
 [dev-dependencies]
 # Self-dependency: integration tests and benches build the lib with the
