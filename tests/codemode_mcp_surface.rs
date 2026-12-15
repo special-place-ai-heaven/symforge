@@ -1562,7 +1562,7 @@ impl DaemonScripts {
     }
 }
 
-fn git_checkout(marker: &str) -> TempDir {
+fn empty_git_checkout() -> TempDir {
     let dir = TempDir::new().expect("checkout");
     assert!(
         symforge::process_util::hidden_command("git")
@@ -1573,6 +1573,11 @@ fn git_checkout(marker: &str) -> TempDir {
             .status
             .success()
     );
+    dir
+}
+
+fn git_checkout(marker: &str) -> TempDir {
+    let dir = empty_git_checkout();
     std::fs::create_dir_all(dir.path().join("src")).unwrap();
     std::fs::write(
         dir.path().join("src/lib.rs"),
@@ -1671,6 +1676,28 @@ async fn code_only_session_adds_a_second_git_checkout_and_is_told_the_edit_call(
             .is_some_and(|text| text.contains("home_checkout_marker")),
         "{home}"
     );
+}
+
+#[tokio::test]
+async fn empty_selected_project_keeps_the_complete_index_action_in_lean_output() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("code");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _output = stel_surface_env::EnvVarGuard::unset("SYMFORGE_CODE_OUTPUT");
+    let home = empty_git_checkout();
+    let mut fixture = DaemonScripts::start(home.path()).await;
+    let result = fixture
+        .client
+        .call(
+            "code_execute",
+            json!({"project": fixture.session.project_id(), "code": "search_symbols(query='later')"}),
+        )
+        .await;
+    fixture.finish().await;
+    let text = result["content"][0]["text"].as_str().unwrap();
+    for hint in ["index_folder(", "add=True", "without project", "project_id"] {
+        assert!(text.contains(hint), "missing {hint} in {text}");
+    }
 }
 
 #[tokio::test]

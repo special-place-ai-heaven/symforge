@@ -48,7 +48,7 @@ fn current_operator_tools() -> Option<std::collections::BTreeSet<String>> {
 }
 
 pub(super) const STDIO_INDEX_HINT: &str = "On standalone stdio, run repo_map(path=\"<absolute Git root>\") in code_execute without project to open a checkout on demand. Use absolute paths for reads. For a stale bound index, a rebuild requires operator permission for index_folder.";
-const DAEMON_INDEX_HINT: &str = "On the local daemon, run index_folder(path=\"<absolute Git root>\", add=True) in a separate code_execute call without project to index or reindex without switching. Pass the returned project_id as project on the next read or edit preview. Narrow reads with path_prefix.";
+const DAEMON_INDEX_HINT: &str = "On the local daemon, run index_folder(path=\"<absolute Git root>\", add=True) in code_execute without project to index or reindex. Use the returned project_id as project for reads or edit previews. Narrow reads with path_prefix.";
 const ALLOWED_INDEX_HINT: &str = "Run index_folder(path=\"<absolute folder>\") in a separate code_execute call without project to index or reindex locally and activate the folder. On the daemon, add=True keeps the current project active.";
 
 const FIXED_INDEX_HINT: &str = "On this fixed-project server, choose a configured project by alias or ask the operator to add the folder.";
