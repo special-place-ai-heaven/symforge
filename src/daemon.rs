@@ -2220,6 +2220,14 @@ impl DaemonState {
         {
             return Ok(refusal);
         }
+        if self
+            .projects
+            .read()
+            .get(&binding.root_id.0)
+            .is_some_and(|slot| slot.metadata.read().index_loading())
+        {
+            return Ok(INDEX_FOLDER_LOADING.to_string());
+        }
         let target_root = &binding.canonical_root;
 
         // Per-session activation (locked contract): the omitted-`add` default
@@ -4882,6 +4890,11 @@ impl ProjectInstance {
         Self::load_rooted(canonical_root, Some(SESSION_OPEN_COLD_INDEX_BUDGET))
     }
 
+    fn index_loading(&self) -> bool {
+        self.index.data_plane().published_state().status
+            == live_index::PublishedIndexStatus::Loading
+    }
+
     fn load_rooted(
         canonical_root: &Path,
         cold_index_budget: Option<Duration>,
@@ -5278,6 +5291,7 @@ impl ProjectSlot {
         let _mutation = self.mutation.lock();
         let (index, watcher_info, mut watcher_task, old_stop_token) = {
             let mut project = self.metadata.write();
+            anyhow::ensure!(!project.index_loading(), INDEX_FOLDER_LOADING);
             (
                 project.index.shared(),
                 Arc::clone(&project.watcher_info),
@@ -5461,6 +5475,8 @@ fn bootstrap_project_index(
 /// [`ProjectInstance::load_for_session_open`]). Small repositories finish well
 /// inside it and open exactly as before; a large one opens `Loading`.
 const SESSION_OPEN_COLD_INDEX_BUDGET: Duration = Duration::from_secs(5);
+
+const INDEX_FOLDER_LOADING: &str = "Index is loading... This checkout is already being indexed. No second build was started. Check status and retry the same call shortly.";
 
 /// Whether the index handed back by a bootstrap has been loaded, or is a
 /// placeholder a background task is still filling.
@@ -11484,6 +11500,47 @@ mod tests {
         assert_eq!(ws.len(), 2, "working set has A and B after additive open");
         assert!(ws.get(&active_a).is_some());
         assert!(ws.get(&project_b_id).is_some());
+    }
+
+    #[test]
+    fn refresh_does_not_race_the_same_projects_cold_load() {
+        let dir = project_dir("symforge-refresh-loading");
+        let state = DaemonState::new();
+        let opened = state
+            .open_project_session(OpenProjectRequest {
+                project_root: dir.path().display().to_string(),
+                client_name: "loading".into(),
+                pid: None,
+            })
+            .unwrap();
+        let slot = state.projects.read()[&opened.project_id].clone();
+        let loading = LiveIndex::empty();
+        loading.mark_bootstrap_loading();
+        slot.metadata.write().index =
+            crate::live_index::index_lifecycle::activation::ProjectRuntimeHandle::bind(
+                loading.clone(),
+            );
+        let refresh = || {
+            state
+                .index_folder_for_session(
+                    &opened.session_id,
+                    IndexFolderInput {
+                        path: dir.path().display().to_string(),
+                        idempotency_key: None,
+                        add: Some(true),
+                        allow_protected_root: None,
+                    },
+                )
+                .unwrap()
+        };
+        assert!(refresh().starts_with("Index is loading"));
+        assert!(
+            slot.reload_with(dir.path(), |_, _| panic!("overlapping reload"))
+                .is_err()
+        );
+        assert_eq!(loading.current_project_generation(), 0);
+        loading.reload(&dir.path().canonicalize().unwrap()).unwrap();
+        assert!(refresh().starts_with("Indexed "));
     }
 
     /// Task 4 resolver: omission -> home; explicit id -> target; unique display
