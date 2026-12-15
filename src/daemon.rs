@@ -4891,8 +4891,9 @@ impl ProjectInstance {
     }
 
     fn index_loading(&self) -> bool {
-        self.index.data_plane().published_state().status
-            == live_index::PublishedIndexStatus::Loading
+        let published = self.index.data_plane().published_generation();
+        published.live.load_source() == live_index::IndexLoadSource::EmptyBootstrap
+            && published.health.status == live_index::PublishedIndexStatus::Loading
     }
 
     fn load_rooted(
