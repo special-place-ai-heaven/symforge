@@ -46,6 +46,13 @@ Embedders keep their own response bytes and check them with `ReplayOutcome::resp
 
 AAP S14-S16 add opt-in refresh-safe snapshot reads for Graph, File, SymbolSearch, and References via `EmbeddedSourceHandle::query_allowing_refresh`; the claim keeps the prior publication identity and reports `Refreshing`. Strict `query` remains Current-only, and mutating/mixed-disk variants are refused before freshening. `change_version` plus blocking `wait_for_change` provide lossless phase/publication event waits. `begin_graph_publication_lease` pins one Graph snapshot across pages for at most 30 seconds; no more than eight leases are live per source, and expired leases return `GraphPublicationLeaseExpired`.
 
+## [13.1.4](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.3...v13.1.4) (2026-12-15)
+
+
+### Bug Fixes
+
+* **index:** open other checkouts during cold starts and avoid duplicate parsing ([#1010](https://github.com/special-place-ai-heaven/symforge/issues/1010)) ([b69fe7e](https://github.com/special-place-ai-heaven/symforge/commit/b69fe7e7149010501222f0583e13fb758eee973d))
+
 ## [13.1.3](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.2...v13.1.3) (2026-12-15)
 
 
