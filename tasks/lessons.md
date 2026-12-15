@@ -1,5 +1,7 @@
 # Lessons
 
+- 2026-12-15 — Protect recovery commands, required arguments, project selectors and policy warnings when shortening agent output. Verify the delivered lean and JSON notes even when the script discards a failed result. Keep arbitrary content masked and bounded.
+
 - 2026-11-24: Measure LLM context savings against the full files a model would otherwise read to answer the same question. Include the tool response overhead and verify the returned evidence against the pinned source.
 
 - 2026-11-24: When the owner asks the lead to orchestrate an agreed fix, dispatch implementation and verification and follow the measured result through review.

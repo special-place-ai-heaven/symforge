@@ -1693,10 +1693,20 @@ async fn empty_selected_project_keeps_the_complete_index_action_in_lean_output()
             json!({"project": fixture.session.project_id(), "code": "search_symbols(query='later')"}),
         )
         .await;
+    let path = serde_json::to_string(home.path()).unwrap();
+    let denied = fixture
+        .client
+        .call(
+            "code_execute",
+            json!({"code": format!("attempt = index_folder(path={path})\n'finished'")}),
+        )
+        .await;
     fixture.finish().await;
-    let text = result["content"][0]["text"].as_str().unwrap();
-    for hint in ["index_folder(", "add=True", "without project", "project_id"] {
-        assert!(text.contains(hint), "missing {hint} in {text}");
+    for response in [result, denied] {
+        let text = response["content"][0]["text"].as_str().unwrap();
+        for hint in ["index_folder(", "add=True", "without project", "project_id"] {
+            assert!(text.contains(hint), "missing {hint} in {text}");
+        }
     }
 }
 
@@ -1948,6 +1958,12 @@ async fn unbound_stdio_guides_indexing_and_can_read_an_absolute_checkout() {
             json!({"code":format!("index_folder(path={path})")}),
         )
         .await;
+    let assigned = client
+        .call(
+            "code_execute",
+            json!({"code":format!("attempt = index_folder(path={path})\n'finished'")}),
+        )
+        .await;
     let additive = client
         .call(
             "code_execute",
@@ -2003,6 +2019,7 @@ async fn unbound_stdio_guides_indexing_and_can_read_an_absolute_checkout() {
         status,
         discovery,
         refused,
+        assigned,
         additive,
         miss,
         lean,
