@@ -538,7 +538,6 @@ struct EmbeddedBinding {
     wake: Condvar,
     worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     shutdown_started: AtomicBool,
-    progress: Arc<crate::live_index::store::ReloadProgressSink>,
     /// `true` while a test parks the observer's disk poll; an iteration holds
     /// the lock while it observes and republishes. See `hold_observer_for_test`.
     #[cfg(feature = "__test-internals")]
@@ -677,7 +676,6 @@ impl EmbeddedBinding {
             wake: Condvar::new(),
             worker: std::sync::Mutex::new(None),
             shutdown_started: AtomicBool::new(false),
-            progress: crate::live_index::store::ReloadProgressSink::new(),
             #[cfg(feature = "__test-internals")]
             observer_held: std::sync::Mutex::new(false),
             #[cfg(feature = "__test-internals")]
@@ -859,11 +857,7 @@ impl EmbeddedBinding {
             self.set_blocked();
             return None;
         }
-        self.progress.reset();
-        let _progress = crate::live_index::store::register_reload_progress(
-            &self.root,
-            Arc::clone(&self.progress),
-        );
+        self.runtime.data_plane().reload_progress.reset();
         let exclusions = crate::discovery::SourceExclusions::for_state_placement(
             &self.root,
             &self.state_placement,
@@ -3175,7 +3169,8 @@ impl EmbeddedSourceHandle {
         self.binding
             .as_ref()
             .map_or_else(super::public_api::IndexProgress::default, |binding| {
-                let (files_discovered, files_parsed, symbols_found) = binding.progress.snapshot();
+                let (files_discovered, files_parsed, symbols_found) =
+                    binding.runtime.data_plane().reload_progress.snapshot();
                 super::public_api::IndexProgress {
                     files_discovered,
                     files_parsed,
