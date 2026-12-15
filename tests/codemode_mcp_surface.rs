@@ -1576,21 +1576,29 @@ async fn code_only_session_adds_a_second_git_checkout_and_is_told_the_edit_call(
     let mut fixture = DaemonScripts::start(a.path()).await;
     let b_path = serde_json::to_string(b.path()).unwrap();
 
-    let opened = fixture
-        .script(&format!("index_folder(path={b_path}, add=True)"))
-        .await;
+    std::fs::write(b.path().join(".gitignore"), "target/\n").unwrap();
+    let command = format!("index_folder(path={b_path}, add=True)");
+    let opened = fixture.script(&command).await;
+    let reopened = fixture.script(&command).await;
     let inventory = fixture.inventory().await;
     let home = fixture
         .script("file_content(path=\"src/lib.rs\")[\"content\"]")
         .await;
     fixture.finish().await;
 
-    assert_eq!(opened["status"], "ok", "{opened}");
-    let reply = opened["value"]
-        .as_str()
-        .unwrap_or_else(|| panic!("open was refused: {opened}"));
-    assert!(reply.starts_with("Indexed "), "{reply}");
-    assert!(reply.contains("symforge_edit(project="), "{reply}");
+    for (result, changed) in [(opened, true), (reopened, false)] {
+        assert_eq!(result["status"], "ok", "{result}");
+        let reply = result["value"]
+            .as_str()
+            .unwrap_or_else(|| panic!("open was refused: {result}"));
+        assert!(reply.starts_with("Indexed "), "{reply}");
+        assert!(
+            reply.contains(&format!(
+                "\ngitignore_hygiene=effective changed={changed}\nedit_call=symforge_edit(project="
+            )),
+            "{reply}"
+        );
+    }
     assert_eq!(inventory.len(), 2, "{inventory:?}");
     let active: Vec<_> = inventory
         .iter()

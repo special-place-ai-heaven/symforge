@@ -2392,7 +2392,7 @@ impl DaemonState {
             )
         };
         Ok(format!(
-            "Indexed {file_count} files, {symbol_count} symbols (added to working set).\nproject_id={target_project_id} project_name={project_name} root={root_text} source_access={source_access_mode:?} state={state_location} {checkpoint}\n{}",
+            "Indexed {file_count} files, {symbol_count} symbols (added to working set).\nproject_id={target_project_id} project_name={project_name} root={root_text} source_access={source_access_mode:?} state={state_location} {checkpoint}\n{}\n",
             gitignore_hygiene.receipt()
         ))
     }
@@ -11937,7 +11937,7 @@ mod tests {
             .expect("open target");
 
         assert!(
-            receipt.contains("gitignore_hygiene=effective changed=true"),
+            receipt.contains("\ngitignore_hygiene=effective changed=true\nactive_project="),
             "daemon indexing must report the hygiene mutation: {receipt}"
         );
         assert_eq!(
