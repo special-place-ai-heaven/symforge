@@ -1,5 +1,9 @@
 # Lessons
 
+- 2026-12-15 — Test checkout discovery, add, and a targeted read while the default project is still loading. Check that the original project finishes and stays active. Measure cold builds, warm restores, and explicit refreshes separately. A loading response alone proves none of them succeeded.
+
+- 2026-12-15 — For an authorized SymForge release, follow a reviewed fix through merge, publication, a real upgrade from the previous version and a live query with the installed binary. Verify the release digest and that the updater preserved personal instructions in every checked harness. Track old sessions separately from fresh connections.
+
 - 2026-12-15 — Protect recovery commands, required arguments, project selectors and policy warnings when shortening agent output. Verify the delivered lean and JSON notes even when the script discards a failed result. Keep arbitrary content masked and bounded.
 
 - 2026-11-24: Measure LLM context savings against the full files a model would otherwise read to answer the same question. Include the tool response overhead and verify the returned evidence against the pinned source.

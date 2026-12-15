@@ -3812,7 +3812,7 @@ SymForge runs in code mode. Discover functions with `code_search` and run them i
 - `code_search` — exact signatures; omit `query` to list all operations.
 - `code_execute` — a Python script with pre-bound read functions. Prefer keyword arguments and end with the value to return. Positional arguments bind in signature order. Look for `Note:` lines for bound positional or ignored unknown arguments.
 - `symforge_edit` — structural edits (`op=replace|insert_before|insert_after|edit_within`).
-- `status` — index health. If the index is loading, retry the same call shortly.
+- `status` — index health. With auto-indexing enabled, the default project starts loading when SymForge launches. Check progress here and retry pending reads shortly. On the daemon you can add and query another checkout while it loads.
 
 For a missing, stale or wrong index, call `code_search(query="reindex")` and run the suggested action yourself. You can index or reindex locally with no API fees. On the local daemon, run `index_folder(path="<absolute Git root>", add=True)` in a separate `code_execute` call without `project`. The active project stays put. Pass the returned `project_id` as `project` on the next `code_execute` or `symforge_edit` call. For a subfolder, open its Git root and narrow the search with `path_prefix`. On standalone stdio, use `repo_map(path="<absolute Git root>")` in `code_execute` without `project` to open another checkout on demand. Use absolute paths for reads. For a stale bound index, rebuild with an operator-authorized `index_folder(path="<absolute Git root>")`. Other folders and activation require operator permission.
 

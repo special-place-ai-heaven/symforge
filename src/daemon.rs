@@ -1549,11 +1549,19 @@ impl DaemonState {
         &self,
         session_id: &str,
         binding: &RootBinding,
-    ) -> anyhow::Result<Arc<ProjectSlot>> {
-        self.ensure_project_slot_for_session_with(session_id, &binding.root_id.0, || {
-            let state_placement = crate::discovery::resolve_state_placement(binding);
-            ProjectInstance::load_bound(binding, state_placement)
-        })
+    ) -> anyhow::Result<(Arc<ProjectSlot>, bool)> {
+        let loaded = std::cell::Cell::new(None);
+        let slot =
+            self.ensure_project_slot_for_session_with(session_id, &binding.root_id.0, || {
+                let state_placement = crate::discovery::resolve_state_placement(binding);
+                let project = ProjectInstance::load_bound(binding, state_placement)?;
+                loaded.set(Some(project.index.shared()));
+                Ok(project)
+            })?;
+        let created = loaded
+            .into_inner()
+            .is_some_and(|index| Arc::ptr_eq(&index, slot.metadata.read().index.data_plane()));
+        Ok((slot, created))
     }
 
     fn ensure_project_slot_for_session_with<F>(
@@ -2324,12 +2332,12 @@ impl DaemonState {
     ) -> anyhow::Result<String> {
         let target_project_id = &binding.root_id.0;
         let target_root = &binding.canonical_root;
-        let target_slot = self.ensure_project_slot_for_binding(session_id, binding)?;
+        let (target_slot, created) = self.ensure_project_slot_for_binding(session_id, binding)?;
         // Reload while the slot can still be Inactive so the first observer is
         // the post-reload watcher. activate()-then-reload used to start a
         // watcher only to hard-abort it under spawn_blocking, which raced the
         // cooperative WatcherUnavailable latch (see abort_watcher_task).
-        let (file_count, symbol_count) = target_slot.reload_for_binding(binding)?;
+        let (file_count, symbol_count) = target_slot.reload_for_binding(binding, created)?;
         target_slot.activate();
 
         let (index, source_access_mode, state_placement, persistence_health) = {
@@ -2804,7 +2812,7 @@ impl DaemonState {
         let authority = crate::index_lifecycle::activation::project_source_authority(root);
         let relative = read_routes::admit_relative_read(root, &authority, &relative)?;
         let project_id = &binding.root_id.0;
-        let slot = self
+        let (slot, _) = self
             .ensure_project_slot_for_binding(session_id, binding)
             .map_err(|_| {
                 CodeBackendError::refusal(
@@ -5226,7 +5234,24 @@ impl ProjectSlot {
         server
     }
 
-    fn reload_for_binding(&self, binding: &RootBinding) -> anyhow::Result<(usize, usize)> {
+    fn reload_for_binding(
+        &self,
+        binding: &RootBinding,
+        created: bool,
+    ) -> anyhow::Result<(usize, usize)> {
+        if created && !crate::protocol::tools::index_folder_reset_requested() {
+            let _mutation = self.mutation.lock();
+            let project = self.metadata.read();
+            let index = project.index.data_plane();
+            let published = index.published_generation();
+            if project.activation_state == ActivationState::Inactive
+                && published.live.load_source() == live_index::IndexLoadSource::FreshLoad
+                && published.health.status == live_index::PublishedIndexStatus::Ready
+            {
+                spawn_local_ref_reconcile(Arc::clone(index), binding.canonical_root.clone());
+                return Ok((published.health.file_count, published.health.symbol_count));
+            }
+        }
         let (project_state_dir, source_exclusions) = {
             let project = self.metadata.read();
             (
@@ -11424,6 +11449,32 @@ mod tests {
         );
         let project_b_id =
             project_key(&canonical_project_root(project_b.path()).expect("canonical b"));
+
+        let index = state.projects.read()[&project_b_id]
+            .metadata
+            .read()
+            .index
+            .shared();
+        assert_eq!(
+            index.current_project_generation(),
+            0,
+            "fresh checkout was rebuilt twice"
+        );
+        let files = index.published_state().file_count;
+        std::fs::write(project_b.path().join("src/added.rs"), "fn added() {}\n").unwrap();
+        state
+            .index_folder_for_session(
+                &opened.session_id,
+                IndexFolderInput {
+                    path: project_b.path().display().to_string(),
+                    idempotency_key: None,
+                    add: Some(true),
+                    allow_protected_root: None,
+                },
+            )
+            .expect("explicit reindex");
+        assert!(index.current_project_generation() > 0);
+        assert_eq!(index.published_state().file_count, files + 1);
 
         let sessions = state.sessions.read();
         let session = sessions.get(&opened.session_id).expect("session");

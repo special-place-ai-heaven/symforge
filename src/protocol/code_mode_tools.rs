@@ -332,7 +332,7 @@ async fn drive_nested_tool_calls(
                     NESTED_CHECKOUT_ONLY_OPEN.scope(
                         call.checkout_only_open,
                         super::with_code_execute_no_proxy_retry(
-                            server.dispatch_gated_tool_call(request, context.clone()),
+                            Box::pin(server.dispatch_gated_tool_call(request, context.clone())),
                         ),
                     ),
                 )

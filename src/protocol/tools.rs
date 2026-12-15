@@ -9500,6 +9500,14 @@ impl SymForgeServer {
         )
         .into_iter()
         .collect();
+        if published.health.status == crate::live_index::PublishedIndexStatus::Loading {
+            let (discovered, parsed, symbols) = self.index.data_plane().reload_progress.snapshot();
+            if discovered > 0 {
+                trailing_lines.push(format!(
+                    "Indexing: {discovered} candidates discovered, {parsed} files parsed, {symbols} symbols found. Skipped files are not parsed."
+                ));
+            }
+        }
         if matches!(surface_label, "code" | "full")
             && (published.health.status == crate::live_index::PublishedIndexStatus::Empty
                 || (published.health.status == crate::live_index::PublishedIndexStatus::Ready
