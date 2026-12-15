@@ -389,6 +389,7 @@ pub struct DaemonState {
     /// In-flight cold loads keyed by project id. The first opener runs
     /// `ProjectInstance::load`; concurrent first opens wait on the same gate.
     cold_load_flights: Mutex<HashMap<String, Arc<ColdLoadFlight>>>,
+    open_gates: Mutex<HashMap<String, std::sync::Weak<RwLock<()>>>>,
     sessions: RwLock<HashMap<String, SessionRecord>>,
     identity: DaemonIdentity,
     /// Boot epoch minted once per daemon process (unix seconds). Served on
@@ -1306,6 +1307,7 @@ impl DaemonState {
             base_generation_seq: AtomicU64::new(1),
             projects: RwLock::new(HashMap::new()),
             cold_load_flights: Mutex::new(HashMap::new()),
+            open_gates: Mutex::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
             identity: current_daemon_identity(),
             started_at_unix_secs: now_epoch_millis() / 1000,
@@ -1537,12 +1539,25 @@ impl DaemonState {
         project_id: &str,
         canonical_root: &Path,
     ) -> anyhow::Result<Arc<ProjectSlot>> {
+        let gate = self.project_open_gate(project_id);
+        let _opening = gate.read();
         let slot = self.ensure_project_slot_for_session_with(session_id, project_id, || {
             ProjectInstance::load_for_session_open(canonical_root)
         })?;
         // Only a plain open retries: `index_folder` reloads inline anyway.
         slot.retry_failed_background_load();
         Ok(slot)
+    }
+
+    fn project_open_gate(&self, project_id: &str) -> Arc<RwLock<()>> {
+        let mut gates = self.open_gates.lock();
+        if let Some(gate) = gates.get(project_id).and_then(std::sync::Weak::upgrade) {
+            return gate;
+        }
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        let gate = Arc::new(RwLock::new(()));
+        gates.insert(project_id.to_owned(), Arc::downgrade(&gate));
+        gate
     }
 
     fn ensure_project_slot_for_binding(
@@ -2220,13 +2235,20 @@ impl DaemonState {
         {
             return Ok(refusal);
         }
-        if checkout_only
-            && input.idempotency_key.is_none()
-            && self
-                .projects
-                .read()
-                .get(&binding.root_id.0)
-                .is_some_and(|slot| slot.metadata.read().index_loading())
+        let gate = self.project_open_gate(&binding.root_id.0);
+        let Some(_opening) = gate.try_write() else {
+            return Ok(INDEX_FOLDER_LOADING.to_string());
+        };
+        if self
+            .projects
+            .read()
+            .get(&binding.root_id.0)
+            .is_some_and(|slot| {
+                let project = slot.metadata.read();
+                project.index_loading()
+                    || project.background_load.retry_queued.load(Ordering::Acquire)
+                    || project.background_load.reload.is_locked()
+            })
         {
             return Ok(INDEX_FOLDER_LOADING.to_string());
         }
@@ -2822,6 +2844,10 @@ impl DaemonState {
         let authority = crate::index_lifecycle::activation::project_source_authority(root);
         let relative = read_routes::admit_relative_read(root, &authority, &relative)?;
         let project_id = &binding.root_id.0;
+        let gate = self.project_open_gate(project_id);
+        let opening = gate
+            .try_read()
+            .ok_or_else(|| CodeBackendError::refusal("project_routing", INDEX_FOLDER_LOADING))?;
         let (slot, _) = self
             .ensure_project_slot_for_binding(session_id, binding)
             .map_err(|_| {
@@ -2830,6 +2856,7 @@ impl DaemonState {
                     "The checkout could not be loaded for reading",
                 )
             })?;
+        drop(opening);
         let index = slot.metadata.read().index.clone();
         let root_matches = index
             .with_admitted_replay_source(|_, _, admitted| {
@@ -3380,8 +3407,7 @@ impl DaemonSessionClient {
         let siblings: Vec<PathBuf> = self.opened_roots.lock().clone();
         for root in &siblings {
             let response = new_client
-                .call_tool_value(
-                    "index_folder",
+                .reopen_for_reconnect(
                     serde_json::json!({ "path": root.display().to_string(), "add": true }),
                 )
                 .await
@@ -3417,8 +3443,7 @@ impl DaemonSessionClient {
                 .unwrap_or(false);
             if !is_home {
                 let response = new_client
-                    .call_tool_value(
-                        "index_folder",
+                    .reopen_for_reconnect(
                         serde_json::json!({ "path": active.display().to_string() }),
                     )
                     .await
@@ -3441,6 +3466,22 @@ impl DaemonSessionClient {
             }
         }
         Ok(())
+    }
+
+    async fn reopen_for_reconnect(&self, params: serde_json::Value) -> anyhow::Result<String> {
+        let deadline = tokio::time::Instant::now() + SESSION_OPEN_COLD_INDEX_BUDGET;
+        loop {
+            let response = self.call_tool_value("index_folder", params.clone()).await?;
+            if response != INDEX_FOLDER_LOADING {
+                return Ok(response);
+            }
+            let next = tokio::time::Instant::now() + Duration::from_millis(200);
+            anyhow::ensure!(
+                next < deadline,
+                "project is still loading, retry reconnect shortly"
+            );
+            tokio::time::sleep_until(next).await;
+        }
     }
 
     pub async fn call_tool_value(
@@ -5506,6 +5547,7 @@ enum ColdLoadHandoff {
 #[derive(Default)]
 struct BackgroundLoad {
     reload: Mutex<()>,
+    retry_queued: AtomicBool,
     /// Set when the slot stops. The load abandons its unpublished candidate
     /// and its outcome is dropped: there is no project left to report it to.
     cancel: AtomicBool,
@@ -5620,6 +5662,7 @@ impl ColdLoadJob {
         L: FnOnce(&SharedIndex, &AtomicBool) -> anyhow::Result<()> + Send + 'static,
     {
         self.index.set_local_empty_reason(None);
+        self.background.retry_queued.store(true, Ordering::Release);
         self.index.mark_bootstrap_loading();
         self.index.arm_deferred_cold_knowledge();
         runtime.spawn_blocking(move || {
@@ -5662,6 +5705,7 @@ impl ColdLoadJob {
         L: FnOnce(&SharedIndex, &AtomicBool) -> anyhow::Result<()>,
     {
         let _reload = self.background.reload.lock();
+        self.background.retry_queued.store(false, Ordering::Release);
         load_catching_panic(|| load(&self.index, &self.background.cancel))
     }
 
@@ -9142,6 +9186,47 @@ mod code_query_revision_tests {
     }
 
     #[tokio::test]
+    async fn reconnect_retries_only_the_exact_loading_reply() {
+        let home = TempDir::new().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let (port, server) = listen(Router::new().route(
+            "/v1/sessions/session-test/tools/index_folder",
+            post(move || {
+                let attempt = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                async move {
+                    match attempt {
+                        0 => INDEX_FOLDER_LOADING,
+                        1 => "Indexed 1 files\nproject_id=sibling",
+                        _ => "Index is loading... different response",
+                    }
+                }
+            }),
+        ))
+        .await;
+        let client = DaemonSessionClient::new_with_auth_token(
+            format!("http://127.0.0.1:{port}"),
+            "home".into(),
+            "session-test".into(),
+            "test".into(),
+            None,
+            ControlStateDir::new(home.path().to_path_buf()),
+        );
+        let response = client
+            .reopen_for_reconnect(json!({"path":"sibling","add":true}))
+            .await
+            .unwrap();
+        assert!(response.contains("project_id=sibling"));
+        let other = client
+            .reopen_for_reconnect(json!({"path":"sibling"}))
+            .await
+            .unwrap();
+        assert_eq!(other, "Index is loading... different response");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn same_identity_cli_and_stdio_attach_require_the_code_revision() {
         let project = TempDir::new().unwrap();
         let root = project.path().canonicalize().unwrap();
@@ -11558,16 +11643,33 @@ mod tests {
                 )
                 .unwrap()
         };
+        let keyed = || refresh(true, Some("loading-replay".into()));
+        let gate = state.project_open_gate(&opened.project_id);
+        let opening = gate.read();
+        assert_eq!(keyed(), INDEX_FOLDER_LOADING);
+        drop(opening);
+        let background = Arc::clone(&slot.metadata.read().background_load);
+        background.retry_queued.store(true, Ordering::Release);
+        assert_eq!(keyed(), INDEX_FOLDER_LOADING);
+        background.retry_queued.store(false, Ordering::Release);
+        let building = background.reload.lock();
+        assert_eq!(keyed(), INDEX_FOLDER_LOADING);
+        drop(building);
         let loading = mark_loading();
-        assert!(refresh(true, None).starts_with("Index is loading"));
+        assert_eq!(refresh(true, None), INDEX_FOLDER_LOADING);
+        assert_eq!(refresh(false, None), INDEX_FOLDER_LOADING);
+        assert_eq!(keyed(), INDEX_FOLDER_LOADING);
         assert_eq!(loading.current_project_generation(), 0);
+        let root = canonical_project_root(dir.path()).unwrap();
+        loading.reload(&root).unwrap();
         let reconnect = refresh(false, None);
         assert!(reconnect.starts_with("Indexed "), "{reconnect}");
         assert!(reconnect.contains(&format!("project_id={}", opened.project_id)));
-        let keyed = || refresh(true, Some("loading-replay".into()));
         let receipt = keyed();
         assert!(receipt.starts_with("Indexed "), "{receipt}");
-        mark_loading();
+        let loading = mark_loading();
+        assert_eq!(keyed(), INDEX_FOLDER_LOADING);
+        loading.reload(&root).unwrap();
         assert_eq!(keyed(), receipt);
     }
 
