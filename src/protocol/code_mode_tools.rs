@@ -48,8 +48,8 @@ fn current_operator_tools() -> Option<std::collections::BTreeSet<String>> {
 }
 
 pub(super) const STDIO_INDEX_HINT: &str = "On standalone stdio, run repo_map(path=\"<absolute Git root>\") in code_execute without project to open a checkout on demand. Use absolute paths for reads. For a stale bound index, a rebuild requires operator permission for index_folder.";
-const DAEMON_INDEX_HINT: &str = "On the local daemon, run index_folder(path=\"<absolute Git root>\", add=True) in code_execute to index or reindex without switching. Use the returned project_id as project on the next call. Narrow reads with path_prefix.";
-const ALLOWED_INDEX_HINT: &str = "Run index_folder(path=\"<absolute folder>\") in code_execute to index or reindex locally and activate the folder. On the daemon, add=True keeps the current project active.";
+const DAEMON_INDEX_HINT: &str = "On the local daemon, run index_folder(path=\"<absolute Git root>\", add=True) in a separate code_execute call without project to index or reindex without switching. Pass the returned project_id as project on the next read or edit preview. Narrow reads with path_prefix.";
+const ALLOWED_INDEX_HINT: &str = "Run index_folder(path=\"<absolute folder>\") in a separate code_execute call without project to index or reindex locally and activate the folder. On the daemon, add=True keeps the current project active.";
 
 const FIXED_INDEX_HINT: &str = "On this fixed-project server, choose a configured project by alias or ask the operator to add the folder.";
 const RESTRICTED_INDEX_HINT: &str = "This connection restricts indexing. Use an open project or ask the operator to allow indexing.";
@@ -482,10 +482,15 @@ impl CodeToolBackend for McpCodeToolBackend {
             }
         }
         if !nested_project_scope_allowed(op, self.project.as_deref(), self.fixed_project, &kwargs) {
-            return Err(CodeBackendError::refusal(
-                "project_routing",
-                "nested project selectors cannot change or fan out from the project pinned by code_execute",
-            ));
+            let message = if op == CodeToolOp::IndexFolder
+                && self.project.is_some()
+                && !self.fixed_project
+            {
+                "Run index_folder in a separate code_execute call without project. On the daemon, pass the returned project_id as project on the next read or edit preview."
+            } else {
+                "nested project selectors cannot change or fan out from the project pinned by code_execute"
+            };
+            return Err(CodeBackendError::refusal("project_routing", message));
         }
         if (!self.fixed_project || op == CodeToolOp::CurateKnowledge)
             && op.descriptor().params.contains(&"project")
@@ -1094,7 +1099,13 @@ mod tests {
             serde_json::json!({"path": "somewhere"}),
         );
         assert_eq!(refusal.kind, "operator_policy");
-        for hint in ["SYMFORGE_TOOLS", "index_folder(", "add=True", "Git root"] {
+        for hint in [
+            "SYMFORGE_TOOLS",
+            "index_folder(",
+            "add=True",
+            "Git root",
+            "without project",
+        ] {
             assert!(
                 refusal.message.contains(hint),
                 "missing {hint} in {refusal}"

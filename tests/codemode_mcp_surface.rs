@@ -189,7 +189,12 @@ async fn ledger_mcp_7_first_code_search_explains_all_three_workflows() {
             .unwrap();
         let text = first_text_block(&result);
         assert!(!text.contains("No Code Mode stub matched"), "{text}");
-        for hint in ["def index_folder(", "add=True", "project_id"] {
+        for hint in [
+            "def index_folder(",
+            "add=True",
+            "without project",
+            "project_id",
+        ] {
             assert!(text.contains(hint), "{query} missing {hint} in {text}");
         }
     }
@@ -963,6 +968,7 @@ async fn code_surface_advertises_four_tools_under_4800_bytes_and_gates_legacy_to
     for hint in [
         "code_search(query=\"reindex\")",
         "add=True",
+        "without project",
         "project_id",
         "no API fees",
     ] {
@@ -1605,6 +1611,10 @@ async fn code_only_session_adds_a_second_git_checkout_and_is_told_the_edit_call(
         .split_whitespace()
         .find_map(|field| field.strip_prefix("project_id="))
         .unwrap();
+    let pinned = fixture
+        .client
+        .call("code_execute", json!({"project": project, "code": command}))
+        .await;
     let targeted = fixture
         .client
         .call(
@@ -1618,6 +1628,11 @@ async fn code_only_session_adds_a_second_git_checkout_and_is_told_the_edit_call(
         .await;
     fixture.finish().await;
 
+    let error = pinned["content"][0]["text"].as_str().unwrap();
+    assert!(
+        error.contains("project_routing") && error.contains("without project"),
+        "{error}"
+    );
     for (result, changed) in [(opened, true), (reopened, false)] {
         assert_eq!(result["status"], "ok", "{result}");
         let reply = result["value"]
