@@ -229,7 +229,7 @@ impl DeferredStdioServer {
         );
         let args = request.arguments.as_ref();
         let routed = match request.name.as_ref() {
-            "code_search" | "code_execute" => true,
+            "code_execute" => true,
             "index_folder" => {
                 args.and_then(|a| a.get("add"))
                     .and_then(serde_json::Value::as_bool)
@@ -266,7 +266,11 @@ impl DeferredStdioServer {
                     ])));
                 }
                 StdioStartup::Starting => {}
-                StdioStartup::Ready(server) if diagnostic || routed => {
+                StdioStartup::Ready(server)
+                    if diagnostic
+                        || request.name.as_ref() == "code_search"
+                        || (routed && server.daemon_client.is_some()) =>
+                {
                     let mut response = server.call_tool(request, context).await?;
                     if diagnostic
                         && let CallToolResponse::Complete(result) = &mut response
@@ -635,7 +639,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn code_mode_routes_while_the_home_index_loads() {
+    async fn standalone_discovers_indexing_but_waits_before_retargeting_while_loading() {
         let _surface = crate::protocol::surface_probe::SurfaceEnvVarGuard::set(
             "SYMFORGE_SURFACE",
             Some("code"),
@@ -654,11 +658,14 @@ mod tests {
         );
         let other = tempfile::tempdir().unwrap();
         let path = serde_json::to_string(other.path()).unwrap();
-        let code = format!("index_folder(path={path}, add=True)");
-        let denied = client
+        let code = format!("index_folder(path={path})");
+        let pending = client
             .call_with(3, "code_execute", json!({"code": code}), None)
             .await;
-        assert!(tool_text(&denied).contains("operator_policy"), "{denied}");
+        assert!(
+            tool_text(&pending).starts_with("Index is loading"),
+            "{pending}"
+        );
         let status = client.call(4, "status", None).await;
         assert!(
             tool_text(&status).contains(INDEXING_IN_PROGRESS),
