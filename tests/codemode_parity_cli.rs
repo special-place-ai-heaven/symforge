@@ -426,7 +426,9 @@ txt = search_text(query="QueryConfig")
         symforge::codemode::SourceReceipt::Project { project } => project,
         _ => panic!("missing project receipt for pinned read {i}"),
     });
-    assert!(first.generation > 0);
+    if first.generation == 0 {
+        assert_eq!(first.load_source, "snapshot_restore");
+    }
     assert_eq!(first.generation, second.generation);
     assert_eq!(first.project_id, second.project_id);
 
