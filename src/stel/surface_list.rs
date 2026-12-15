@@ -166,7 +166,7 @@ pub fn code_surface_tools() -> Vec<rmcp::model::Tool> {
 
     let mut execute = surface_tool(
         "code_execute",
-        "Run a sandboxed Python script with SymForge functions. Explicit host calls can edit files or change index state. Returns the final value as lean text.",
+        "Run sandboxed Python. Host calls can edit files or change index state. On the local daemon, index or reindex with index_folder(path='<absolute Git root>', add=True). Returns the final value as lean text.",
         schema_object::<crate::protocol::code_mode_tools::CodeExecuteInput>(),
     );
     let mut execute_annotations = rmcp::model::ToolAnnotations::default();

@@ -182,6 +182,22 @@ async fn ledger_mcp_7_first_code_search_explains_all_three_workflows() {
         }
         assert!(text.contains("def search_symbols("));
     }
+    for query in ["index", "reindex", "refresh"] {
+        let result = server
+            .dispatch_tool_result_for_tests("code_search", json!({"query": query, "limit": 1}))
+            .await
+            .unwrap();
+        let text = first_text_block(&result);
+        assert!(!text.contains("No Code Mode stub matched"), "{text}");
+        for hint in [
+            "def index_folder(",
+            "add=True",
+            "without project",
+            "project_id",
+        ] {
+            assert!(text.contains(hint), "{query} missing {hint} in {text}");
+        }
+    }
 }
 
 async fn code_execute_text(server: &SymForgeServer, code: &str) -> String {
@@ -949,6 +965,15 @@ async fn code_surface_advertises_four_tools_under_4800_bytes_and_gates_legacy_to
     // Instructions budget check
     let instr = server_instructions(SurfaceProfile::Code).expect("code instructions");
     assert_eq!(instr, CODE_SURFACE_INSTRUCTIONS);
+    for hint in [
+        "code_search(query=\"reindex\")",
+        "add=True",
+        "without project",
+        "project_id",
+        "no API fees",
+    ] {
+        assert!(instr.contains(hint), "missing {hint} in {instr}");
+    }
     assert!(
         instr.len() <= SERVER_INSTRUCTIONS_MAX_BYTES,
         "CODE_SURFACE_INSTRUCTIONS must fit <= {} B, got {} B",
@@ -1537,7 +1562,7 @@ impl DaemonScripts {
     }
 }
 
-fn git_checkout(marker: &str) -> TempDir {
+fn empty_git_checkout() -> TempDir {
     let dir = TempDir::new().expect("checkout");
     assert!(
         symforge::process_util::hidden_command("git")
@@ -1548,6 +1573,11 @@ fn git_checkout(marker: &str) -> TempDir {
             .status
             .success()
     );
+    dir
+}
+
+fn git_checkout(marker: &str) -> TempDir {
+    let dir = empty_git_checkout();
     std::fs::create_dir_all(dir.path().join("src")).unwrap();
     std::fs::write(
         dir.path().join("src/lib.rs"),
@@ -1576,8 +1606,26 @@ async fn code_only_session_adds_a_second_git_checkout_and_is_told_the_edit_call(
     let mut fixture = DaemonScripts::start(a.path()).await;
     let b_path = serde_json::to_string(b.path()).unwrap();
 
-    let opened = fixture
-        .script(&format!("index_folder(path={b_path}, add=True)"))
+    std::fs::write(b.path().join(".gitignore"), "target/\n").unwrap();
+    let command = format!("index_folder(path={b_path}, add=True)");
+    let opened = fixture.script(&command).await;
+    let reopened = fixture.script(&command).await;
+    let project = reopened["value"]
+        .as_str()
+        .unwrap()
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("project_id="))
+        .unwrap();
+    let pinned = fixture
+        .client
+        .call("code_execute", json!({"project": project, "code": command}))
+        .await;
+    let targeted = fixture
+        .client
+        .call(
+            "code_execute",
+            json!({"project": project, "code": "file_content(path='src/lib.rs')['content']"}),
+        )
         .await;
     let inventory = fixture.inventory().await;
     let home = fixture
@@ -1585,12 +1633,30 @@ async fn code_only_session_adds_a_second_git_checkout_and_is_told_the_edit_call(
         .await;
     fixture.finish().await;
 
-    assert_eq!(opened["status"], "ok", "{opened}");
-    let reply = opened["value"]
-        .as_str()
-        .unwrap_or_else(|| panic!("open was refused: {opened}"));
-    assert!(reply.starts_with("Indexed "), "{reply}");
-    assert!(reply.contains("symforge_edit(project="), "{reply}");
+    let error = pinned["content"][0]["text"].as_str().unwrap();
+    assert!(
+        error.contains("project_routing") && error.contains("without project"),
+        "{error}"
+    );
+    for (result, changed) in [(opened, true), (reopened, false)] {
+        assert_eq!(result["status"], "ok", "{result}");
+        let reply = result["value"]
+            .as_str()
+            .unwrap_or_else(|| panic!("open was refused: {result}"));
+        assert!(reply.starts_with("Indexed "), "{reply}");
+        assert!(
+            reply.contains(&format!(
+                "\ngitignore_hygiene=effective changed={changed}\nedit_call=symforge_edit(project="
+            )),
+            "{reply}"
+        );
+    }
+    assert!(
+        targeted["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("second_checkout_marker")),
+        "{targeted}"
+    );
     assert_eq!(inventory.len(), 2, "{inventory:?}");
     let active: Vec<_> = inventory
         .iter()
@@ -1610,6 +1676,38 @@ async fn code_only_session_adds_a_second_git_checkout_and_is_told_the_edit_call(
             .is_some_and(|text| text.contains("home_checkout_marker")),
         "{home}"
     );
+}
+
+#[tokio::test]
+async fn empty_selected_project_keeps_the_complete_index_action_in_lean_output() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("code");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _output = stel_surface_env::EnvVarGuard::unset("SYMFORGE_CODE_OUTPUT");
+    let home = empty_git_checkout();
+    let mut fixture = DaemonScripts::start(home.path()).await;
+    let result = fixture
+        .client
+        .call(
+            "code_execute",
+            json!({"project": fixture.session.project_id(), "code": "search_symbols(query='later')"}),
+        )
+        .await;
+    let path = serde_json::to_string(home.path()).unwrap();
+    let denied = fixture
+        .client
+        .call(
+            "code_execute",
+            json!({"code": format!("attempt = index_folder(path={path})\n'finished'")}),
+        )
+        .await;
+    fixture.finish().await;
+    for response in [result, denied] {
+        let text = response["content"][0]["text"].as_str().unwrap();
+        for hint in ["index_folder(", "add=True", "without project", "project_id"] {
+            assert!(text.contains(hint), "missing {hint} in {text}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -1672,8 +1770,18 @@ async fn an_operator_allow_list_without_index_folder_still_refuses_the_add_open(
     let outcome = fixture
         .script(&format!("index_folder(path={b_path}, add=True)"))
         .await;
+    let guide = fixture
+        .client
+        .call("code_search", json!({"query": "reindex"}))
+        .await;
     let inventory = fixture.inventory().await;
     fixture.finish().await;
+
+    let text = guide["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !text.contains("def index_folder(") && !text.contains("add=True"),
+        "{text}"
+    );
 
     assert_eq!(outcome["value"]["error"], "not_available", "{outcome}");
     assert!(
@@ -1822,6 +1930,104 @@ async fn daemonless_stdio_reads_absolute_git_checkout_then_its_relative_home() {
                 .unwrap(),
             root.canonicalize().unwrap()
         );
+    }
+}
+
+#[tokio::test]
+async fn unbound_stdio_guides_indexing_and_can_read_an_absolute_checkout() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("code");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let root = git_checkout("unbound_marker");
+    let path = serde_json::to_string(root.path()).unwrap();
+    let server = SymForgeServer::new(
+        LiveIndex::empty(),
+        "unbound".into(),
+        Arc::new(Mutex::new(WatcherInfo::default())),
+        None,
+        None,
+    );
+    let server = server.with_stdio_transport_lane();
+    let mut client = McpTestClient::connect(server.clone()).await;
+    let status = client.call("status", json!({})).await;
+    let discovery = client.call("code_search", json!({"query":"reindex"})).await;
+    let refused = client
+        .call(
+            "code_execute",
+            json!({"code":format!("index_folder(path={path})")}),
+        )
+        .await;
+    let assigned = client
+        .call(
+            "code_execute",
+            json!({"code":format!("attempt = index_folder(path={path})\n'finished'")}),
+        )
+        .await;
+    let additive = client
+        .call(
+            "code_execute",
+            json!({"code":format!("index_folder(path={path}, add=True)")}),
+        )
+        .await;
+    let miss = client
+        .call("code_execute", json!({"code": "repo_map()"}))
+        .await;
+    let lean = {
+        let _lean = stel_surface_env::EnvVarGuard::unset("SYMFORGE_CODE_OUTPUT");
+        client
+            .call(
+                "code_execute",
+                json!({"code": "search_symbols(query='missing')"}),
+            )
+            .await
+    };
+    let read = client
+        .call(
+            "code_execute",
+            json!({"code": format!("repo_map(path={path})")}),
+        )
+        .await;
+    client.close().await;
+
+    let result: Value = serde_json::from_str(read["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(result["value"]["total_files"], 1, "{result}");
+    let _tools = stel_surface_env::EnvVarGuard::set(
+        "SYMFORGE_TOOLS",
+        "code_search,code_execute,status,get_repo_map",
+    );
+    let mut client = McpTestClient::connect(server).await;
+    let listed_status = client.call("status", json!({})).await;
+    let listed_guide = client.call("code_search", json!({"query":"reindex"})).await;
+    let listed_empty = client
+        .call("code_execute", json!({"code": "repo_map()"}))
+        .await;
+    let listed_map = client
+        .call(
+            "code_execute",
+            json!({"code": format!("repo_map(path={path})")}),
+        )
+        .await;
+    client.close().await;
+    let mapped: Value =
+        serde_json::from_str(listed_map["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(mapped["value"]["total_files"], 1, "{mapped}");
+    for response in [
+        listed_status,
+        listed_guide,
+        listed_empty,
+        status,
+        discovery,
+        refused,
+        assigned,
+        additive,
+        miss,
+        lean,
+    ] {
+        let text = response["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("repo_map(path="), "{text}");
+        assert!(!text.contains("add=True"), "{text}");
+        assert!(text.contains("bound") && text.contains("rebuild"), "{text}");
     }
 }
 

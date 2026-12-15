@@ -5844,7 +5844,7 @@ impl SymForgeServer {
     /// projects stay in the working set. Pass `add:true` to open additively
     /// without switching the active project.
     #[tool(
-        description = "Open or refresh a directory and make it ACTIVE for this connection (add=true opens without switching). Not a single-file reindex (analyze_file_impact) or snapshot write (checkpoint_now).",
+        description = "Index or reindex an allowed folder locally (no API fees). Makes it ACTIVE for this connection. Use add=true on the daemon to keep the current project active.",
         annotations(
             // Non-destructive: the working set is retained; only the
             // per-session active pointer moves. Idempotent: re-running with
@@ -5953,11 +5953,16 @@ impl SymForgeServer {
         // add to — refuse honestly instead of silently falling back to a
         // single-project retarget that would discard the active project.
         if input.add == Some(true) {
-            return "index_folder(add:true) requires the daemon: additive \
-                multi-project opens are only available over the daemon transport, \
-                not on stdio/embed. Start the daemon (the default desktop topology) \
-                to open multiple projects in one session."
-                .to_string();
+            let hint = if nested
+                && super::code_mode_tools::standalone_stdio(self)
+                && super::surface_probe::connection_allow_list().is_none()
+            {
+                super::code_mode_tools::STDIO_INDEX_HINT
+            } else {
+                super::code_mode_tools::served_index_hint()
+                    .unwrap_or("Omit add to index the folder and make it active.")
+            };
+            return format!("index_folder(add:true) requires the daemon. {hint}");
         }
         let binding = match resolve_index_folder_binding(&input) {
             Ok(binding) => binding,
@@ -6307,10 +6312,16 @@ impl SymForgeServer {
             // Surface-aware recovery (TR-02 / FR-012): `index_folder` is gated on
             // the compact surface, so name only callable recovery there. `since=`
             // is always valid and is offered on every surface.
+            record_read_outcome(ReadOutcome::Unavailable { retryable: false });
+            if let Some(hint) = super::code_mode_tools::index_access_hint(Some(self)) {
+                return format!("No repo root attached; pass since=... for recent changes. {hint}");
+            }
             let attach = match crate::protocol::surface_probe::connection_surface_or_env() {
-                crate::protocol::surface_probe::SurfaceProfile::Compact
-                | crate::protocol::surface_probe::SurfaceProfile::Code => {
+                crate::protocol::surface_probe::SurfaceProfile::Compact => {
                     "set SYMFORGE_WORKSPACE_ROOT (or run `symforge init`) and reconnect"
+                }
+                crate::protocol::surface_probe::SurfaceProfile::Code => {
+                    "use code_search(query=\"reindex\") to find the local indexing call"
                 }
                 crate::protocol::surface_probe::SurfaceProfile::Core
                 | crate::protocol::surface_probe::SurfaceProfile::Full
@@ -6318,7 +6329,6 @@ impl SymForgeServer {
                     "call index_folder(path=...)"
                 }
             };
-            record_read_outcome(ReadOutcome::Unavailable { retryable: false });
             return format!("No repo root attached; {attach} or pass since=...");
         }
         let options = WhatChangedOptions {
@@ -9490,6 +9500,13 @@ impl SymForgeServer {
         )
         .into_iter()
         .collect();
+        if matches!(surface_label, "code" | "full")
+            && (published.health.status == crate::live_index::PublishedIndexStatus::Empty
+                || (published.health.status == crate::live_index::PublishedIndexStatus::Ready
+                    && published.health.file_count == 0))
+        {
+            trailing_lines.push(super::code_mode_tools::index_recovery_hint(Some(self)));
+        }
         trailing_lines.push(Self::secret_dismissals_line(
             self.capture_repo_root().as_deref(),
         ));

@@ -246,6 +246,23 @@ Required safety: structural",
             "full-connection stale recovery must name index_folder (callable there): {recovery}"
         );
     }
+
+    #[tokio::test]
+    async fn stale_code_session_guides_reindexing_within_connection_policy() {
+        use crate::protocol::surface_probe::{connection_tools_from_header, with_connection_tools};
+
+        with_connection_surface(Some(SurfaceProfile::Code), async {
+            let hint = with_connection_tools(None, async { session_stale_recovery() }).await;
+            assert!(
+                hint.contains("add=True") && hint.contains("project_id"),
+                "{hint}"
+            );
+            let restricted = connection_tools_from_header(Some(b"code_execute,search_symbols"));
+            let hint = with_connection_tools(restricted, async { session_stale_recovery() }).await;
+            assert!(!hint.contains("index_folder"), "{hint}");
+        })
+        .await;
+    }
 }
 
 fn project_config_trust_response_suffix(repo_root: &Path) -> Result<Option<String>, String> {
@@ -476,13 +493,17 @@ fn session_stale_recovery() -> String {
                 .to_string()
         }
         crate::protocol::surface_probe::SurfaceProfile::Code => {
-            "allow code_execute and index_folder via SYMFORGE_TOOLS before reindexing in code_execute"
-                .to_string()
+            format!(
+                "{} Check the target project and preview the edit again.",
+                super::code_mode_tools::index_recovery_hint(None)
+            )
         }
         crate::protocol::surface_probe::SurfaceProfile::Core
         | crate::protocol::surface_probe::SurfaceProfile::Full
         | crate::protocol::surface_probe::SurfaceProfile::Meta => {
-            "call index_folder to refresh repo_root".to_string()
+            super::code_mode_tools::index_access_hint(None)
+                .unwrap_or("call index_folder to refresh repo_root")
+                .to_owned()
         }
     }
 }
