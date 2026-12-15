@@ -2220,11 +2220,13 @@ impl DaemonState {
         {
             return Ok(refusal);
         }
-        if self
-            .projects
-            .read()
-            .get(&binding.root_id.0)
-            .is_some_and(|slot| slot.metadata.read().index_loading())
+        if checkout_only
+            && input.idempotency_key.is_none()
+            && self
+                .projects
+                .read()
+                .get(&binding.root_id.0)
+                .is_some_and(|slot| slot.metadata.read().index_loading())
         {
             return Ok(INDEX_FOLDER_LOADING.to_string());
         }
@@ -5289,10 +5291,15 @@ impl ProjectSlot {
     where
         F: FnOnce(&SharedIndex, &Path) -> anyhow::Result<()>,
     {
+        let background = Arc::clone(&self.metadata.read().background_load);
+        let _reload = background.reload.lock();
         let _mutation = self.mutation.lock();
+        anyhow::ensure!(
+            !background.cancel.load(Ordering::Acquire),
+            "project was closed"
+        );
         let (index, watcher_info, mut watcher_task, old_stop_token) = {
             let mut project = self.metadata.write();
-            anyhow::ensure!(!project.index_loading(), INDEX_FOLDER_LOADING);
             (
                 project.index.shared(),
                 Arc::clone(&project.watcher_info),
@@ -5498,6 +5505,7 @@ enum ColdLoadHandoff {
 /// What a project slot shares with its background cold load.
 #[derive(Default)]
 struct BackgroundLoad {
+    reload: Mutex<()>,
     /// Set when the slot stops. The load abandons its unpublished candidate
     /// and its outcome is dropped: there is no project left to report it to.
     cancel: AtomicBool,
@@ -5653,6 +5661,7 @@ impl ColdLoadJob {
     where
         L: FnOnce(&SharedIndex, &AtomicBool) -> anyhow::Result<()>,
     {
+        let _reload = self.background.reload.lock();
         load_catching_panic(|| load(&self.index, &self.background.cancel))
     }
 
@@ -11506,7 +11515,18 @@ mod tests {
     #[test]
     fn refresh_does_not_race_the_same_projects_cold_load() {
         let dir = project_dir("symforge-refresh-loading");
-        let state = DaemonState::new();
+        assert!(
+            crate::process_util::hidden_command("git")
+                .args(["init", "--quiet"])
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let home = TempDir::new().unwrap();
+        let mut state = DaemonState::new();
+        state.control_state_dir = Some(test_control_state(home.path()));
+        state.loopback_read_admission_enabled = true;
         let opened = state
             .open_project_session(OpenProjectRequest {
                 project_root: dir.path().display().to_string(),
@@ -11515,33 +11535,40 @@ mod tests {
             })
             .unwrap();
         let slot = state.projects.read()[&opened.project_id].clone();
-        let loading = LiveIndex::empty();
-        loading.mark_bootstrap_loading();
-        slot.metadata.write().index =
-            crate::live_index::index_lifecycle::activation::ProjectRuntimeHandle::bind(
-                loading.clone(),
-            );
-        let refresh = || {
+        let mark_loading = || {
+            let loading = LiveIndex::empty();
+            loading.mark_bootstrap_loading();
+            slot.metadata.write().index =
+                crate::live_index::index_lifecycle::activation::ProjectRuntimeHandle::bind(
+                    loading.clone(),
+                );
+            loading
+        };
+        let refresh = |checkout_only, idempotency_key| {
             state
-                .index_folder_for_session(
+                .index_folder_for_session_scoped(
                     &opened.session_id,
                     IndexFolderInput {
                         path: dir.path().display().to_string(),
-                        idempotency_key: None,
+                        idempotency_key,
                         add: Some(true),
                         allow_protected_root: None,
                     },
+                    checkout_only,
                 )
                 .unwrap()
         };
-        assert!(refresh().starts_with("Index is loading"));
-        assert!(
-            slot.reload_with(dir.path(), |_, _| panic!("overlapping reload"))
-                .is_err()
-        );
+        let loading = mark_loading();
+        assert!(refresh(true, None).starts_with("Index is loading"));
         assert_eq!(loading.current_project_generation(), 0);
-        loading.reload(&dir.path().canonicalize().unwrap()).unwrap();
-        assert!(refresh().starts_with("Indexed "));
+        let reconnect = refresh(false, None);
+        assert!(reconnect.starts_with("Indexed "), "{reconnect}");
+        assert!(reconnect.contains(&format!("project_id={}", opened.project_id)));
+        let keyed = || refresh(true, Some("loading-replay".into()));
+        let receipt = keyed();
+        assert!(receipt.starts_with("Indexed "), "{receipt}");
+        mark_loading();
+        assert_eq!(keyed(), receipt);
     }
 
     /// Task 4 resolver: omission -> home; explicit id -> target; unique display
@@ -23179,6 +23206,52 @@ mod tests {
             persistence_status: CapabilityStatus::Available,
             background: Arc::default(),
         }
+    }
+
+    #[test]
+    fn explicit_reload_waits_for_the_same_projects_cold_load() {
+        let dir = project_dir("symforge-serialized-reload");
+        let root = canonical_project_root(dir.path()).unwrap();
+        let state = DaemonState::new();
+        let opened = state
+            .open_project_session(OpenProjectRequest {
+                project_root: root.display().to_string(),
+                client_name: "loading".into(),
+                pid: None,
+            })
+            .unwrap();
+        let slot = state.projects.read()[&opened.project_id].clone();
+        let mut job = cold_load_job(&root);
+        job.background = Arc::clone(&slot.metadata.read().background_load);
+        job.index = slot.metadata.read().index.shared();
+        let (started, ready) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (attempt, attempting) = std::sync::mpsc::channel();
+        let (entered, reload) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                job.run(|_, _| {
+                    started.send(())?;
+                    wait.recv_timeout(Duration::from_secs(5))?;
+                    Ok(())
+                })
+                .unwrap();
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            scope.spawn(|| {
+                attempt.send(()).unwrap();
+                slot.reload_with(&root, |_, _| {
+                    entered.send(())?;
+                    Ok(())
+                })
+                .unwrap();
+            });
+            attempting.recv_timeout(Duration::from_secs(5)).unwrap();
+            let early = reload.recv_timeout(Duration::from_millis(100));
+            release.send(()).unwrap();
+            assert_eq!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+            reload.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
     }
 
     /// `load`, held until the test opens the gate. Opened only after the
