@@ -501,7 +501,7 @@ fn session_stale_recovery() -> String {
         crate::protocol::surface_probe::SurfaceProfile::Core
         | crate::protocol::surface_probe::SurfaceProfile::Full
         | crate::protocol::surface_probe::SurfaceProfile::Meta => {
-            super::code_mode_tools::index_access_hint()
+            super::code_mode_tools::index_access_hint(None)
                 .unwrap_or("call index_folder to refresh repo_root")
                 .to_owned()
         }

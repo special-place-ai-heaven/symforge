@@ -597,7 +597,7 @@ pub fn empty_index_recovery_hint(profile: SurfaceProfile) -> String {
             )
         }
         SurfaceProfile::Core | SurfaceProfile::Full | SurfaceProfile::Meta => {
-            let hint = super::code_mode_tools::index_access_hint()
+            let hint = super::code_mode_tools::index_access_hint(None)
                 .unwrap_or("Call index_folder to index a directory.");
             format!("Index not loaded. {hint}")
         }

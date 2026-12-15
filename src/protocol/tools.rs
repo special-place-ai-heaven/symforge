@@ -5953,10 +5953,14 @@ impl SymForgeServer {
         // add to — refuse honestly instead of silently falling back to a
         // single-project retarget that would discard the active project.
         if input.add == Some(true) {
-            let hint = if nested && super::surface_probe::connection_allow_list().is_none() {
+            let hint = if nested
+                && super::code_mode_tools::standalone_stdio(self)
+                && super::surface_probe::connection_allow_list().is_none()
+            {
                 super::code_mode_tools::STDIO_INDEX_HINT
             } else {
-                "Omit add to index the folder and make it active."
+                super::code_mode_tools::served_index_hint()
+                    .unwrap_or("Omit add to index the folder and make it active.")
             };
             return format!("index_folder(add:true) requires the daemon. {hint}");
         }
@@ -6309,7 +6313,7 @@ impl SymForgeServer {
             // the compact surface, so name only callable recovery there. `since=`
             // is always valid and is offered on every surface.
             record_read_outcome(ReadOutcome::Unavailable { retryable: false });
-            if let Some(hint) = super::code_mode_tools::index_access_hint() {
+            if let Some(hint) = super::code_mode_tools::index_access_hint(Some(self)) {
                 return format!("No repo root attached; pass since=... for recent changes. {hint}");
             }
             let attach = match crate::protocol::surface_probe::connection_surface_or_env() {

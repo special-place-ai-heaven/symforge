@@ -1896,7 +1896,8 @@ async fn unbound_stdio_guides_indexing_and_can_read_an_absolute_checkout() {
         None,
         None,
     );
-    let mut client = McpTestClient::connect(server.with_stdio_transport_lane()).await;
+    let server = server.with_stdio_transport_lane();
+    let mut client = McpTestClient::connect(server.clone()).await;
     let status = client.call("status", json!({})).await;
     let discovery = client.call("code_search", json!({"query":"reindex"})).await;
     let refused = client
@@ -1933,10 +1934,41 @@ async fn unbound_stdio_guides_indexing_and_can_read_an_absolute_checkout() {
 
     let result: Value = serde_json::from_str(read["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(result["value"]["total_files"], 1, "{result}");
-    for response in [status, discovery, refused, additive, miss, lean] {
+    let _tools = stel_surface_env::EnvVarGuard::set(
+        "SYMFORGE_TOOLS",
+        "code_search,code_execute,status,get_repo_map",
+    );
+    let mut client = McpTestClient::connect(server).await;
+    let listed_status = client.call("status", json!({})).await;
+    let listed_guide = client.call("code_search", json!({"query":"reindex"})).await;
+    let listed_empty = client
+        .call("code_execute", json!({"code": "repo_map()"}))
+        .await;
+    let listed_map = client
+        .call(
+            "code_execute",
+            json!({"code": format!("repo_map(path={path})")}),
+        )
+        .await;
+    client.close().await;
+    let mapped: Value =
+        serde_json::from_str(listed_map["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(mapped["value"]["total_files"], 1, "{mapped}");
+    for response in [
+        listed_status,
+        listed_guide,
+        listed_empty,
+        status,
+        discovery,
+        refused,
+        additive,
+        miss,
+        lean,
+    ] {
         let text = response["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("repo_map(path="), "{text}");
         assert!(!text.contains("add=True"), "{text}");
+        assert!(text.contains("bound") && text.contains("rebuild"), "{text}");
     }
 }
 

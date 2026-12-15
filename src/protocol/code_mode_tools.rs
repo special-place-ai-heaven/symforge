@@ -47,43 +47,61 @@ fn current_operator_tools() -> Option<std::collections::BTreeSet<String>> {
         .map(|list| list.allowed.into_iter().map(str::to_owned).collect())
 }
 
-pub(super) const STDIO_INDEX_HINT: &str = "On standalone stdio, run repo_map(path=\"<absolute Git root>\") in code_execute to index on demand. Use absolute paths for subsequent reads.";
+pub(super) const STDIO_INDEX_HINT: &str = "On standalone stdio, run repo_map(path=\"<absolute Git root>\") in code_execute without project to open a checkout on demand. Use absolute paths for reads. For a stale bound index, a rebuild requires operator permission for index_folder.";
 const DAEMON_INDEX_HINT: &str = "On the local daemon, run index_folder(path=\"<absolute Git root>\", add=True) in code_execute to index or reindex without switching. Use the returned project_id as project on the next call. Narrow reads with path_prefix.";
 const ALLOWED_INDEX_HINT: &str = "Run index_folder(path=\"<absolute folder>\") in code_execute to index or reindex locally and activate the folder. On the daemon, add=True keeps the current project active.";
 
 const FIXED_INDEX_HINT: &str = "On this fixed-project server, choose a configured project by alias or ask the operator to add the folder.";
 const RESTRICTED_INDEX_HINT: &str = "This connection restricts indexing. Use an open project or ask the operator to allow indexing.";
 
-fn standalone_stdio(server: &SymForgeServer) -> bool {
+pub(super) fn standalone_stdio(server: &SymForgeServer) -> bool {
     server.daemon_client.is_none()
         && matches!(server.transport_lane, super::repeat::TransportLane::Stdio)
 }
 
-fn fixed_projects_only() -> bool {
-    current_request_context().is_some_and(|context| {
-        context
-            .extensions
-            .get::<RequestToolCapabilities>()
-            .is_some_and(|caps| !caps.allow_index_folder)
-    })
+fn single_project_index_hint() -> &'static str {
+    if super::surface_probe::connection_surface_or_env()
+        == super::surface_probe::SurfaceProfile::Code
+    {
+        "This server can switch its single project. To index or reindex in Code Mode, the operator must include code_execute and index_folder in SYMFORGE_TOOLS."
+    } else {
+        "Call index_folder directly with an absolute folder path and omit add to index or reindex locally (no API fees). This switches the server's active project."
+    }
 }
 
-pub(super) fn index_access_hint() -> Option<&'static str> {
-    if fixed_projects_only() {
+pub(super) fn served_index_hint() -> Option<&'static str> {
+    let context = current_request_context()?;
+    let caps = context.extensions.get::<RequestToolCapabilities>()?;
+    if !caps.allow_index_folder {
         return Some(FIXED_INDEX_HINT);
     }
-    let list = super::surface_probe::connection_allow_list()?;
-    Some(if !list.allows("index_folder") {
-        RESTRICTED_INDEX_HINT
-    } else if list.allows("code_execute") {
-        ALLOWED_INDEX_HINT
+    (caps.fixed_project && super::surface_probe::connection_allow_list().is_none())
+        .then(single_project_index_hint)
+}
+
+fn listed_index_hint(tools: &std::collections::BTreeSet<String>, standalone: bool) -> &'static str {
+    if tools.contains("index_folder") {
+        if tools.contains("code_execute") {
+            return ALLOWED_INDEX_HINT;
+        }
+        return "Call index_folder with the absolute folder path to index or reindex locally. It activates the folder. On the daemon, add=true keeps the current project active.";
+    }
+    if standalone && tools.contains("code_execute") && tools.contains("get_repo_map") {
+        STDIO_INDEX_HINT
     } else {
-        "Call index_folder with the absolute folder path to index or reindex locally. It activates the folder. On the daemon, add=true keeps the current project active."
+        RESTRICTED_INDEX_HINT
+    }
+}
+
+pub(super) fn index_access_hint(server: Option<&SymForgeServer>) -> Option<&'static str> {
+    served_index_hint().or_else(|| {
+        current_operator_tools()
+            .map(|tools| listed_index_hint(&tools, server.is_some_and(standalone_stdio)))
     })
 }
 
 pub(super) fn index_recovery_hint(server: Option<&SymForgeServer>) -> String {
-    if let Some(hint) = index_access_hint() {
+    if let Some(hint) = index_access_hint(server) {
         return hint.to_owned();
     }
     match server {
@@ -410,14 +428,13 @@ impl CodeToolBackend for McpCodeToolBackend {
             return Some(FIXED_INDEX_HINT);
         }
         if let Some(tools) = &self.operator_tools {
-            return Some(if tools.contains("index_folder") {
-                ALLOWED_INDEX_HINT
-            } else {
-                RESTRICTED_INDEX_HINT
-            });
+            let standalone = !self.fixed_project
+                && self.project.is_none()
+                && self.local_project_binding.is_some();
+            return Some(listed_index_hint(tools, standalone));
         }
         if self.fixed_project {
-            return None;
+            return Some(single_project_index_hint());
         }
         Some(if self.local_project_binding.is_some() {
             STDIO_INDEX_HINT
@@ -592,7 +609,7 @@ impl SymForgeServer {
             term.to_ascii_lowercase().as_str(),
             "index" | "index_folder" | "reindex" | "refresh"
         );
-        let unavailable = fixed_projects_only()
+        let unavailable = served_index_hint().is_some()
             || match &allowed {
                 Some(tools) => !tools.contains("index_folder") || !tools.contains("code_execute"),
                 None => standalone_stdio(self),
@@ -1117,6 +1134,21 @@ mod tests {
             .expect_err("the connection does not allow batch edits");
         assert_eq!(denied.kind, "operator_policy");
         assert!(!denied.message.contains("preview"), "{denied}");
+    }
+
+    #[tokio::test]
+    async fn single_project_code_mode_requires_nested_index_permission() {
+        use crate::protocol::surface_probe::{SurfaceProfile, with_connection_surface};
+
+        let (server, _, _) = code_tool_bridge(None, None, true, true, None, None);
+        with_connection_surface(Some(SurfaceProfile::Code), async {
+            let hint = server.empty_index_note().unwrap();
+            assert!(
+                hint.contains("SYMFORGE_TOOLS") && !hint.contains("directly"),
+                "{hint}"
+            );
+        })
+        .await;
     }
 
     #[test]

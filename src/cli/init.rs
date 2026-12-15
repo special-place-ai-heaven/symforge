@@ -3814,7 +3814,7 @@ SymForge runs in code mode. Discover functions with `code_search` and run them i
 - `symforge_edit` — structural edits (`op=replace|insert_before|insert_after|edit_within`).
 - `status` — index health. If the index is loading, retry the same call shortly.
 
-If the index is missing, stale or for another folder, index or reindex it locally (no API fees). On the local daemon, run `index_folder(path="<absolute Git root>", add=True)` in `code_execute`. The active project stays put. Pass the returned `project_id` as `project` on the next `code_execute` or `symforge_edit` call. For a subfolder, open its Git root and narrow the search with `path_prefix`. Standalone stdio can read absolute Git paths with `repo_map(path="<absolute Git root>")`. Other folders and activation require operator permission.
+If the index is missing, stale or for another folder, index or reindex it locally (no API fees). On the local daemon, run `index_folder(path="<absolute Git root>", add=True)` in `code_execute`. The active project stays put. Pass the returned `project_id` as `project` on the next `code_execute` or `symforge_edit` call. For a subfolder, open its Git root and narrow the search with `path_prefix`. On standalone stdio, use `repo_map(path="<absolute Git root>")` in `code_execute` without `project` to open another checkout on demand. Use absolute paths for reads. For a stale bound index, rebuild with an operator-authorized `index_folder(path="<absolute Git root>")`. Other folders and activation require operator permission.
 
 ```python
 ctx = file_context(path="src/lib.rs")
