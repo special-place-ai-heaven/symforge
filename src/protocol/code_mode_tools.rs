@@ -47,6 +47,52 @@ fn current_operator_tools() -> Option<std::collections::BTreeSet<String>> {
         .map(|list| list.allowed.into_iter().map(str::to_owned).collect())
 }
 
+pub(super) const STDIO_INDEX_HINT: &str = "On standalone stdio, run repo_map(path=\"<absolute Git root>\") in code_execute to index on demand. Use absolute paths for subsequent reads.";
+const DAEMON_INDEX_HINT: &str = "On the local daemon, run index_folder(path=\"<absolute Git root>\", add=True) in code_execute to index or reindex without switching. Use the returned project_id as project on the next call. Narrow reads with path_prefix.";
+const ALLOWED_INDEX_HINT: &str = "Run index_folder(path=\"<absolute folder>\") in code_execute to index or reindex locally and activate the folder. On the daemon, add=True keeps the current project active.";
+
+const FIXED_INDEX_HINT: &str = "On this fixed-project server, choose a configured project by alias or ask the operator to add the folder.";
+const RESTRICTED_INDEX_HINT: &str = "This connection restricts indexing. Use an open project or ask the operator to allow indexing.";
+
+fn standalone_stdio(server: &SymForgeServer) -> bool {
+    server.daemon_client.is_none()
+        && matches!(server.transport_lane, super::repeat::TransportLane::Stdio)
+}
+
+fn fixed_projects_only() -> bool {
+    current_request_context().is_some_and(|context| {
+        context
+            .extensions
+            .get::<RequestToolCapabilities>()
+            .is_some_and(|caps| !caps.allow_index_folder)
+    })
+}
+
+pub(super) fn index_access_hint() -> Option<&'static str> {
+    if fixed_projects_only() {
+        return Some(FIXED_INDEX_HINT);
+    }
+    let list = super::surface_probe::connection_allow_list()?;
+    Some(if !list.allows("index_folder") {
+        RESTRICTED_INDEX_HINT
+    } else if list.allows("code_execute") {
+        ALLOWED_INDEX_HINT
+    } else {
+        "Call index_folder with the absolute folder path to index or reindex locally. It activates the folder. On the daemon, add=true keeps the current project active."
+    })
+}
+
+pub(super) fn index_recovery_hint(server: Option<&SymForgeServer>) -> String {
+    if let Some(hint) = index_access_hint() {
+        return hint.to_owned();
+    }
+    match server {
+        Some(server) if standalone_stdio(server) => STDIO_INDEX_HINT.to_owned(),
+        Some(_) => DAEMON_INDEX_HINT.to_owned(),
+        None => format!("{DAEMON_INDEX_HINT} {STDIO_INDEX_HINT}"),
+    }
+}
+
 pub(crate) fn nested_dispatch_active() -> bool {
     NESTED_CODE_TOOL_DISPATCH
         .try_with(|active| *active)
@@ -359,6 +405,27 @@ impl CodeToolBackend for McpCodeToolBackend {
         true
     }
 
+    fn empty_index_note(&self) -> Option<&'static str> {
+        if !self.allow_index_folder {
+            return Some(FIXED_INDEX_HINT);
+        }
+        if let Some(tools) = &self.operator_tools {
+            return Some(if tools.contains("index_folder") {
+                ALLOWED_INDEX_HINT
+            } else {
+                RESTRICTED_INDEX_HINT
+            });
+        }
+        if self.fixed_project {
+            return None;
+        }
+        Some(if self.local_project_binding.is_some() {
+            STDIO_INDEX_HINT
+        } else {
+            DAEMON_INDEX_HINT
+        })
+    }
+
     fn execute_tool(
         &self,
         op: CodeToolOp,
@@ -368,7 +435,7 @@ impl CodeToolBackend for McpCodeToolBackend {
         if op == CodeToolOp::IndexFolder && !self.allow_index_folder {
             return Err(CodeBackendError::refusal(
                 "operator_policy",
-                "index_folder is disabled for this fixed-project server; ask the operator to enable --allow-index-folder",
+                format!("index_folder is disabled. {FIXED_INDEX_HINT}"),
             ));
         }
         let mut checkout_only_open = false;
@@ -380,19 +447,21 @@ impl CodeToolBackend for McpCodeToolBackend {
             checkout_only_open =
                 !admitted && op == CodeToolOp::IndexFolder && additive_checkout_open(&kwargs);
             if !admitted && !checkout_only_open {
-                let preview_note = if op == CodeToolOp::IndexFolder {
-                    ""
-                } else {
-                    "; preview remains available"
+                let name = op.as_str();
+                let mut message = format!(
+                    "This {name} call requires SYMFORGE_TOOLS to include code_execute and {name}."
+                );
+                let hint = match op {
+                    CodeToolOp::IndexFolder => self.empty_index_note(),
+                    CodeToolOp::CheckpointNow | CodeToolOp::AnalyzeFileImpact => None,
+                    _ if self.operator_tools.is_none() => Some("A preview remains available."),
+                    _ => None,
                 };
-                return Err(CodeBackendError::refusal(
-                    "operator_policy",
-                    format!(
-                        "{} apply is disabled in code_execute unless SYMFORGE_TOOLS explicitly includes both code_execute and {}{preview_note}",
-                        op.as_str(),
-                        op.as_str()
-                    ),
-                ));
+                if let Some(hint) = hint {
+                    message.push(' ');
+                    message.push_str(hint);
+                }
+                return Err(CodeBackendError::refusal("operator_policy", message));
             }
         }
         if !nested_project_scope_allowed(op, self.project.as_deref(), self.fixed_project, &kwargs) {
@@ -517,15 +586,23 @@ impl SymForgeServer {
         let limit = params.0.limit.map(|n| (n as usize).max(1));
         let mut text = super::skills::code_workflow_summary();
         let query = params.0.query.as_deref();
-        let allowed = super::surface_probe::connection_allow_list().map(|list| {
-            list.allowed
-                .into_iter()
-                .map(str::to_owned)
-                .collect::<std::collections::BTreeSet<_>>()
-        });
+        let mut allowed = current_operator_tools();
         let term = query.map(str::trim).unwrap_or_default();
+        let indexing = matches!(
+            term.to_ascii_lowercase().as_str(),
+            "index" | "index_folder" | "reindex" | "refresh"
+        );
+        let unavailable = fixed_projects_only()
+            || match &allowed {
+                Some(tools) => !tools.contains("index_folder") || !tools.contains("code_execute"),
+                None => standalone_stdio(self),
+            };
+        if indexing && unavailable {
+            return Ok(ResultStatus::new(OutcomeClass::Found)
+                .into_call_tool_result(index_recovery_hint(Some(self))));
+        }
         let mut read_matches = 0;
-        if CodeToolOp::from_name(term).is_none() {
+        if !indexing && CodeToolOp::from_name(term).is_none() {
             let (stubs, matched) = render_stubs_filtered(query, limit, allowed.as_ref());
             text.push_str(&stubs);
             read_matches = matched;
@@ -534,6 +611,16 @@ impl SymForgeServer {
         if term.is_empty()
             || (remaining > 0 && crate::codemode::CodeReadOp::from_name(term).is_none())
         {
+            if unavailable {
+                allowed
+                    .get_or_insert_with(|| {
+                        crate::codemode::CODE_TOOL_OPS
+                            .iter()
+                            .map(|op| op.name.to_owned())
+                            .collect()
+                    })
+                    .remove("index_folder");
+            }
             text.push_str(&render_tool_stubs(query, Some(remaining), allowed.as_ref()));
         }
         Ok(ResultStatus::new(OutcomeClass::Found).into_call_tool_result(text))
@@ -785,11 +872,7 @@ impl SymForgeServer {
                 LocalCodeBackend::new(shared, repo_root, self.project_name.clone(), None)
                     .with_source_authority(authority)
                     .for_project_binding(Arc::clone(&project_binding));
-            if !fixed_project
-                && selector.is_none()
-                && self.daemon_client.is_none()
-                && matches!(self.transport_lane, super::repeat::TransportLane::Stdio)
-            {
+            if !fixed_project && selector.is_none() && standalone_stdio(self) {
                 backend = backend.with_read_admission(false);
             }
             (backend, project_binding, fixed_project_key)
@@ -994,7 +1077,17 @@ mod tests {
             serde_json::json!({"path": "somewhere"}),
         );
         assert_eq!(refusal.kind, "operator_policy");
-        assert!(refusal.message.contains("SYMFORGE_TOOLS"), "{refusal}");
+        for hint in ["SYMFORGE_TOOLS", "index_folder(", "add=True", "Git root"] {
+            assert!(
+                refusal.message.contains(hint),
+                "missing {hint} in {refusal}"
+            );
+        }
+        for op in [CodeToolOp::AnalyzeFileImpact, CodeToolOp::CheckpointNow] {
+            let denied = refusal_for(op, serde_json::json!({}));
+            assert_eq!(denied.kind, "operator_policy");
+            assert!(!denied.message.contains("preview"), "{denied}");
+        }
         assert!(
             !refusal.message.contains("preview remains available"),
             "{refusal}"
@@ -1005,6 +1098,25 @@ mod tests {
             refusal.message.contains("preview remains available"),
             "{refusal}"
         );
+    }
+
+    #[test]
+    fn restricted_connections_only_suggest_available_actions() {
+        let (fixed, _, _) = code_tool_bridge(None, None, false, true, None, None);
+        assert!(fixed.empty_index_note().unwrap().contains("alias"));
+        let tools = Some(["code_execute".to_owned()].into_iter().collect());
+        let (restricted, _, _) = code_tool_bridge(None, None, true, false, None, tools);
+        let hint = restricted.empty_index_note().unwrap();
+        assert!(hint.contains("open project") && !hint.contains("index_folder"));
+        let denied = restricted
+            .execute_tool(
+                CodeToolOp::BatchEdit,
+                Map::new(),
+                Instant::now() + std::time::Duration::from_secs(5),
+            )
+            .expect_err("the connection does not allow batch edits");
+        assert_eq!(denied.kind, "operator_policy");
+        assert!(!denied.message.contains("preview"), "{denied}");
     }
 
     #[test]

@@ -249,10 +249,10 @@ pub const CODE_TOOL_OPS: &[CodeToolDescriptor] = &[
     CodeToolDescriptor {
         op: CodeToolOp::IndexFolder,
         name: "index_folder",
-        summary: "Open or activate a repository root for this server session.",
+        summary: "Index or reindex locally (no API fees). On the local daemon, use index_folder(path=\"<absolute Git root>\", add=True) without switching projects. Pass the returned project_id as project on your next code_execute call. With operator permission, index_folder(path=\"<absolute folder>\") activates an allowed folder, including non-Git folders.",
         params: &["path", "idempotency_key", "add", "allow_protected_root"],
         required: &["path"],
-        keywords: &["index", "folder", "root", "open"],
+        keywords: &["index", "reindex", "refresh", "folder", "root", "open"],
     },
     CodeToolDescriptor {
         op: CodeToolOp::SecretRemediate,

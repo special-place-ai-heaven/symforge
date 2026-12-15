@@ -591,12 +591,15 @@ pub fn empty_index_recovery_hint(profile: SurfaceProfile) -> String {
              Switch to SYMFORGE_SURFACE=code for manual indexing."
             .to_string(),
         SurfaceProfile::Code => {
-            "Index not loaded. Set SYMFORGE_WORKSPACE_ROOT and reconnect, or ask the operator to \
-             allow code_execute and index_folder via SYMFORGE_TOOLS before indexing in code_execute."
-                .to_string()
+            format!(
+                "Index not loaded. {}",
+                super::code_mode_tools::index_recovery_hint(None)
+            )
         }
         SurfaceProfile::Core | SurfaceProfile::Full | SurfaceProfile::Meta => {
-            "Index not loaded. Call index_folder to index a directory.".to_string()
+            let hint = super::code_mode_tools::index_access_hint()
+                .unwrap_or("Call index_folder to index a directory.");
+            format!("Index not loaded. {hint}")
         }
     }
 }

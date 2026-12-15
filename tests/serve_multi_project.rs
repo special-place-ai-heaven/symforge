@@ -258,6 +258,22 @@ async fn client_index_folder_is_refused_and_changes_nothing() {
         );
     }
 
+    for query in ["reindex", ""] {
+        let (guide, error) = call(
+            url,
+            "code_search",
+            serde_json::json!({"project": "a", "query": query}),
+        )
+        .await;
+        assert!(!error && !guide.contains("def index_folder("), "{guide}");
+        if !query.is_empty() {
+            assert!(
+                guide.contains("fixed") && guide.contains("alias"),
+                "{guide}"
+            );
+        }
+    }
+
     let (a, _) = call(
         url,
         "search_symbols",

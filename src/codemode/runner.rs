@@ -102,6 +102,10 @@ pub trait CodeToolBackend: Send + Sync {
         false
     }
 
+    fn empty_index_note(&self) -> Option<&'static str> {
+        None
+    }
+
     fn execute_tool(
         &self,
         op: CodeToolOp,
@@ -137,6 +141,15 @@ pub fn execute_script_with_tools(
     let mut outcome =
         execute_script_inner(request, backend, tool_backend, &mut notices, &mut trail);
     outcome.notices = notices;
+    if (trail.failure_kinds.iter().any(|kind| kind == "index_empty")
+        || trail
+            .notes
+            .iter()
+            .any(|note| note.text.starts_with(super::backend::NO_FILES_INDEXED)))
+        && let Some(hint) = tool_backend.empty_index_note()
+    {
+        trail.loose.push(hint.to_owned());
+    }
     trail.finish(&mut outcome, &limits);
     outcome
 }

@@ -3812,7 +3812,9 @@ SymForge runs in code mode. Discover functions with `code_search` and run them i
 - `code_search` — exact signatures; omit `query` to list all operations.
 - `code_execute` — a Python script with pre-bound read functions. Prefer keyword arguments and end with the value to return. Positional arguments bind in signature order. Look for `Note:` lines for bound positional or ignored unknown arguments.
 - `symforge_edit` — structural edits (`op=replace|insert_before|insert_after|edit_within`).
-- `status` — index health.
+- `status` — index health. If the index is loading, retry the same call shortly.
+
+If the index is missing, stale or for another folder, index or reindex it locally (no API fees). On the local daemon, run `index_folder(path="<absolute Git root>", add=True)` in `code_execute`. The active project stays put. Pass the returned `project_id` as `project` on the next `code_execute` or `symforge_edit` call. For a subfolder, open its Git root and narrow the search with `path_prefix`. Standalone stdio can read absolute Git paths with `repo_map(path="<absolute Git root>")`. Other folders and activation require operator permission.
 
 ```python
 ctx = file_context(path="src/lib.rs")
@@ -3850,6 +3852,7 @@ Direct tools:
 
 | Task | Call |
 |---|---|
+| Missing or stale index | Index or reindex an allowed folder locally with `index_folder` (no API fees). The default activates it. On a local daemon, use `index_folder(path="<absolute Git root>", add=True)` inside `code_execute` to keep the current project active. Pass the returned `project_id` as `project` on the next call. |
 | Repo overview | `get_repo_map` (low detail first on large repos) |
 | Before reading a file | `get_file_context` — outline/imports/consumers; full read only when exact text is needed |
 | Before grepping | `search_text` (use match rows to locate source, or `group_by="count"` for per-file totals) |
@@ -6486,6 +6489,17 @@ url = 'http://127.0.0.1:9/mcp'
 
         let full = guidance_block(InitSurface::Full);
         assert!(full.contains("Direct tools:") && !full.contains("both live"));
+        for guidance in [&code, &full] {
+            for hint in [
+                "index_folder",
+                "reindex",
+                "no API fees",
+                "add=True",
+                "project_id",
+            ] {
+                assert!(guidance.contains(hint), "missing {hint} in {guidance}");
+            }
+        }
         // Every tool the full table names must be a registered tool.
         for name in [
             "get_repo_map",

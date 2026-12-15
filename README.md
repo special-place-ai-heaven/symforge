@@ -154,7 +154,11 @@ Update clients that discover granular tools through `tools/list` to use `code_se
 
 Code Mode can read and preview by default. To authorize a write from a script, the operator allows both the entry point and the operation, for example `SYMFORGE_TOOLS=code_search,code_execute,batch_edit`. The same edit preconditions apply. If an operation needs multi-round confirmation, use its allow-listed direct call.
 
-One write needs no operator setting: a script on the daemon can add a second local Git checkout with `index_folder(path=<checkout root>, add=True)`. The path must be the root folder of the checkout, `add` must be the boolean `True`, and the open never changes the active project. Subfolders, non-Git folders, protected or credential folders and every other `index_folder` form still need `SYMFORGE_TOOLS` to name `code_execute` and `index_folder`. The reply prints the `symforge_edit(project=<project_id>, path=<repository-relative path>, ...)` call that edits the added checkout.
+**Missing or stale index?** Check `status`. If it says loading, retry the same call shortly. Otherwise, index or reindex the folder you need. SymForge builds the index locally without model calls or API fees. Large folders still take time and disk space. When the daemon opens a project, it can write a local snapshot and add `.symforge/` to an existing `.gitignore`.
+
+- On the default local daemon, run `index_folder(path="/work/repo", add=True)` inside `code_execute` with the checkout's absolute Git root and the boolean `True`. Repeat the call to refresh. The active project stays the same. Pass the returned `project_id` as `project` on your next `code_execute` or `symforge_edit` call. For a subfolder, narrow the search with `path_prefix`.
+- On standalone stdio, use `repo_map(path="/work/repo")` in `code_execute` to index a local Git checkout on demand. Use absolute paths for subsequent reads.
+- For a non-Git folder or to activate a project from a script, the operator must allow both `code_execute` and `index_folder` in `SYMFORGE_TOOLS`. If your client lists `index_folder` directly, you can call it with the absolute folder path. Omitting `add` activates the folder. Explicit tool restrictions, fixed-project servers and protected-path checks still apply.
 
 The protocol layer runs on vendored `rmcp 3.10.0`, serving MCP **2026-07-28** alongside `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` from a frozen allow-list.
 

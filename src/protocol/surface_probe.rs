@@ -367,10 +367,10 @@ pub const COMPACT_SURFACE_INSTRUCTIONS: &str = "SymForge indexes this repository
 
 /// Core-profile routing hint (opt-in profile). Names only core tools, and says in
 /// one sentence that more exist and how the operator lists them.
-pub const CORE_SURFACE_INSTRUCTIONS: &str = "SymForge indexes this repository. Start with search_symbols to find a function or type, get_symbol to read its body (pass targets[] to fetch several in one call), and find_references for callers and usages. Use search_text for code text. For exact literal match counts your own grep is fine. Read raw files with get_file_content only for docs, configs or exact bytes. The project/projects parameters select an open project by ID or alias, never a path. Switch to Code Mode to discover all functions.";
+pub const CORE_SURFACE_INSTRUCTIONS: &str = "Use index_folder to index or reindex an allowed folder locally (no API fees). Start with search_symbols to find a function or type, get_symbol to read its body (pass targets[] to fetch several in one call), and find_references for callers and usages. Use search_text for code text. For exact literal match counts your own grep is fine. Read raw files with get_file_content only for docs, configs or exact bytes. The project/projects parameters select an open project by ID or alias, never a path. Switch to Code Mode to discover all functions.";
 
 /// Code-surface routing hint (`SYMFORGE_SURFACE=code`).
-pub const CODE_SURFACE_INSTRUCTIONS: &str = "SymForge Code Mode. Discover Python function signatures with code_search (omit query for the index). Chain calls in code_execute (Python 3.14 subset; final value returned as lean text). Use symforge_edit for symbol edits and status for index state.";
+pub const CODE_SURFACE_INSTRUCTIONS: &str = "SymForge Code Mode. Discover Python signatures with code_search, run them in code_execute (Python 3.14 subset, final value returned as lean text), edit with symforge_edit and check status. If loading, retry shortly. For a missing, stale or wrong index, use code_search(query=\"reindex\") and run the suggested call yourself. Indexing runs locally with no API fees. On a local daemon, add=True keeps the active project. Pass the returned project_id as project on the next code_execute call.";
 
 /// Instructions for the surface this process serves. The meta probe is a
 /// measurement surface and gets none.
@@ -419,9 +419,14 @@ pub fn allow_list_instructions(list: &ToolAllowList, conflict: Option<&str>) -> 
         [&unknown_full, &unknown_short]
     };
     let conflict = conflict.map(|c| format!(" {c}.")).unwrap_or_default();
+    let intro = if list.allows("index_folder") {
+        "Use index_folder to index or reindex an allowed folder locally (no API fees)."
+    } else {
+        "SymForge indexes this repository."
+    };
     let render = |tools: &str, unknown: &str| {
         format!(
-            "SymForge indexes this repository. Tools on this connection ({TOOLS_ENV}): {tools}. \
+            "{intro} Tools on this connection ({TOOLS_ENV}): {tools}. \
              Tool names in answers that are not listed here are not callable.{unknown}{conflict}"
         )
     };
@@ -511,10 +516,6 @@ const CORE_DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "search_symbols",
         "Find functions/types by name (kind and path_prefix filters; omit query to browse). Not code text (search_text).",
-    ),
-    (
-        "index_folder",
-        "Open or refresh a directory and make it ACTIVE for this connection (add=true opens without switching).",
     ),
     (
         "find_references",
