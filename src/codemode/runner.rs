@@ -368,7 +368,14 @@ impl Trail {
             for (_, value) in self.kept {
                 drop_json_iteratively(value);
             }
+            let failed = outcome.outcome_class().is_error();
             if let Some(text) = outcome.lean_text.as_mut() {
+                if failed {
+                    text.insert_str(
+                        0,
+                        "Error: host operation failed; the result below is unavailable.\n",
+                    );
+                }
                 push_note_lines(text, &outcome.notes);
             }
         }
