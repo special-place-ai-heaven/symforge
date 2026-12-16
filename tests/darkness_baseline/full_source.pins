@@ -538,7 +538,7 @@ b3a33c9e3fe095810aaa6ffb6ba477dbe68811593ae687c28219078d1e2de0ff  protocol/ccr.r
 
 0f188f34cfe1bd81085893403ba646b994c1e29e5c3c514b737a33bd7c8aa3b2  protocol/claim_provenance.rs
 
-8cd12c53ddbb576ad185c892ebdf270f30d0d611fd1b2dce6aab30065214643a  protocol/code_mode_tools.rs
+42a0982c7af11985899d40ce930b31f874d4318524f605e521f719e97879ab3b  protocol/code_mode_tools.rs
 
 c0e9d9801b08df63b39366eb24fb8d0c69ee329f796c7a8c2c468b088b8785cd  protocol/conventions.rs
 
@@ -554,7 +554,7 @@ cc730c024c607a2d71a886b160d996fa4e2bb2bfb9e38e1a8ba30e35f714f371  protocol/edit.
 
 1ab1fafec10fb4a9ebf03707269c75cb932995d16725754ebea46dc109cfaf5c  protocol/edit_tools.rs
 
-c179d12d62970302bce416b74b5caa1bcb1e484e17f488abde272712cd344d63  protocol/elicitation.rs
+2a1e87abd146e8fb92001a811a0e0513263a187768db4cda35cf44428689591d  protocol/elicitation.rs
 
 36f3df91c8e354e9b967392117104a90983946b4dcc5838f6d95ec7f3b49b1e0  protocol/explore.rs
 
@@ -572,7 +572,7 @@ d0d7c6f216f3019eb748be589506fe132e876774e1a36499e92c54c68e436bb2  protocol/knowl
 
 073fe44cb542d6c44701a185eb3858711475e95fb85581c3ae6efd6b7cd6cb6a  protocol/knowledge_search.rs
 
-77f3eaa361b526bcff4878da907820f4bf5e6324cc1965d06aae6badbbfc617a  protocol/mod.rs
+27076cbfad57cf4620c2ba13183838f8c3f375f74691529d83018da2200b4ed4  protocol/mod.rs
 
 82d82bb30549478ff48a6efd671cf6e2a6abdf9f5bfb7a490fc38f232bf9654e  protocol/prompts.rs
 
