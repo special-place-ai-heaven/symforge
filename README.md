@@ -101,6 +101,10 @@ Details: [Install and Client Setup, Install](https://github.com/special-place-ai
 
 Code Mode chains discovery, references, and symbol reads in one call. The Python-subset scripts run in Monty, a Rust bytecode VM compiled into the SymForge binary.
 
+If a read reports `Index is loading` or `index_loading`, check `status` and retry that read when its project is ready. The default readiness wait is zero. A loading response gives no evidence about matches. If a script also ran a mutation, check its receipt before retrying anything.
+
+Keep the returned value small. Use `get_symbol` for one definition and select the fields you need from reference rows. Check coverage notices before assuming you found every caller. After adding a checkout on the daemon, reuse its `project_id` as `project` for subsequent reads in that session. Repeating `index_folder` requests a refresh.
+
 1. **MCP Code Mode** is the default. Use `code_search` to discover keyword arguments and `code_execute` to run a script. `symforge_edit` and `status` are available as direct calls.
 2. **Shell CLI + `SKILL.md`** (`symforge init --code-skill --skill-only`): zero MCP tools, invoking `symforge q` for single queries and `symforge code run` for multi-step scripts against the warm daemon (`/v1/sessions/{id}/code-query`, preserving `ProjectEvidence`) or read-only `.symforge/index.bin`.
 
