@@ -53,7 +53,7 @@ pub const DEFAULT_MAX_OUTPUT_CHARS: usize = 32_000;
 /// Hard ceiling on inline UTF-8 characters (256 Ki chars).
 pub const MAX_OUTPUT_CHARS_CEILING: usize = 256 * 1024;
 /// Default time one execution may spend waiting for a loading index.
-pub const DEFAULT_READY_WAIT: Duration = Duration::from_secs(5);
+pub const DEFAULT_READY_WAIT: Duration = Duration::ZERO;
 /// Hard ceiling on the per-execution index readiness wait.
 pub const READY_WAIT_CEILING: Duration = Duration::from_secs(10);
 

@@ -5275,11 +5275,16 @@ impl SharedIndexHandle {
             .iter()
             .any(|entry| entry == &manifest_entry)
             && (retains_last_valid_content || !current.files.contains_key(path))
-            && self.scout_plan.load_full().is_some_and(|plan| {
-                plan.entries
+            && match self.scout_plan.load_full() {
+                Some(plan) => plan
+                    .entries
                     .iter()
-                    .any(|entry| same_scouted_file(entry, &scouted))
-            });
+                    .any(|entry| same_scouted_file(entry, &scouted)),
+                None => {
+                    !retains_last_valid_content
+                        && !current.withheld_since_restore().contains_key(path)
+                }
+            };
         if already_published {
             return Some(self.published_generation());
         }
@@ -13714,6 +13719,32 @@ mod tests {
         ));
         assert!(entry.content_hash.is_none());
         assert!(index.get_file("notes.txt").is_none());
+    }
+
+    #[test]
+    fn restored_catalog_only_file_does_not_republish_unchanged_content() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("notes.txt");
+        let mut bytes = vec![b'a'; crate::domain::index::BINARY_SNIFF_BYTES];
+        bytes.push(0xff);
+        std::fs::write(&path, &bytes).unwrap();
+        let seed = LiveIndex::load(tmp.path()).unwrap();
+        let restored = SharedIndexHandle::shared((*seed.read()).clone());
+        assert!(restored.scout_plan().is_none());
+        let before = restored.published_generation();
+        assert!(before.live.get_file("notes.txt").is_none());
+
+        crate::watcher::reconcile_stale_files(tmp.path(), &restored);
+
+        let after = restored.published_generation();
+        assert!(after.scout_plan.is_some());
+        assert_eq!(before.content_generation, after.content_generation);
+        assert!(Arc::ptr_eq(&before.bridge, &after.bridge));
+        assert!(after.live.get_file("notes.txt").is_none());
+
+        std::fs::write(&path, "valid text").unwrap();
+        crate::watcher::reconcile_stale_files(tmp.path(), &restored);
+        assert!(restored.read().get_file("notes.txt").is_some());
     }
 
     #[test]
