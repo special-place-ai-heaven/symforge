@@ -13721,6 +13721,7 @@ mod tests {
         assert!(index.get_file("notes.txt").is_none());
     }
 
+    #[cfg(feature = "server")]
     #[test]
     fn restored_catalog_only_file_does_not_republish_unchanged_content() {
         let tmp = TempDir::new().unwrap();
