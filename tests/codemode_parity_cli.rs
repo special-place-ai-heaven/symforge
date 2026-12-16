@@ -733,7 +733,7 @@ fn cli_q_supports_quote_free_key_value_args_for_windows_and_powershell() {
     assert!(no_data_out.stderr.is_empty());
     let no_data_parsed: Value =
         serde_json::from_slice(&no_data_out.stdout).expect("valid json stdout");
-    assert_eq!(no_data_parsed["status"], "ok");
+    assert_eq!(no_data_parsed["status"], "error");
     assert!(
         no_data_parsed["notes"][0]
             .as_str()

@@ -14,7 +14,8 @@ pub mod value;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::protocol::result_status::OutcomeClass;
 
@@ -181,7 +182,7 @@ pub struct CodeReadReceipt {
 }
 
 /// Structured JSON outcome of one `CodeModeRunner` execution.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ExecuteOutcome {
     pub status: ExecuteStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -217,6 +218,17 @@ pub struct ExecuteOutcome {
 }
 
 impl ExecuteOutcome {
+    /// Wire status: a completed script whose host operations all failed with an
+    /// error class must not serialize as `"status":"ok"`.
+    #[must_use]
+    pub fn wire_status(&self) -> ExecuteStatus {
+        if self.status == ExecuteStatus::Ok && self.outcome_class().is_error() {
+            ExecuteStatus::Error
+        } else {
+            self.status
+        }
+    }
+
     pub(crate) fn common_project_evidence(
         &self,
     ) -> Option<crate::protocol::result_status::ProjectEvidence> {
@@ -278,6 +290,48 @@ impl ExecuteOutcome {
             }
             ExecuteStatus::Error => OutcomeClass::InvalidRequest,
         }
+    }
+}
+
+impl Serialize for ExecuteOutcome {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut state = serializer.serialize_struct("ExecuteOutcome", 14)?;
+        state.serialize_field("status", &self.wire_status())?;
+        if let Some(value) = &self.value {
+            state.serialize_field("value", value)?;
+        }
+        state.serialize_field("stdout", &self.stdout)?;
+        state.serialize_field("calls", &self.calls)?;
+        if !self.notices.is_empty() {
+            state.serialize_field("notices", &self.notices)?;
+        }
+        if !self.receipts.is_empty() {
+            state.serialize_field("receipts", &self.receipts)?;
+        }
+        state.serialize_field("duration_ms", &self.duration_ms)?;
+        state.serialize_field("output_bytes", &self.output_bytes)?;
+        if let Some(truncated) = &self.truncated {
+            state.serialize_field("truncated", truncated)?;
+        }
+        if let Some(spill_path) = &self.spill_path {
+            state.serialize_field("spill_path", spill_path)?;
+        }
+        if let Some(total_bytes) = &self.total_bytes {
+            state.serialize_field("total_bytes", total_bytes)?;
+        }
+        if let Some(error) = &self.error {
+            state.serialize_field("error", error)?;
+        }
+        if !self.notes.is_empty() {
+            state.serialize_field("notes", &self.notes)?;
+        }
+        if let Some(partial) = &self.partial {
+            state.serialize_field("partial", partial)?;
+        }
+        state.end()
     }
 }
 
