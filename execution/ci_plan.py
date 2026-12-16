@@ -79,15 +79,16 @@ def choose_runners(
         reason = f"pull request carries the {HOSTED_LABEL} label"
     elif setting in ("hosted", "hosted-linux"):
         reason = f"repository variable CI_RUNNERS={setting}"
-    elif linux_online is False:
-        reason = "the runners API lists no free self-hosted runner with these labels"
     else:
+        # Trusted Linux events always queue for the self-hosted pool; a busy or
+        # offline pool must not silently fall back to GitHub-hosted runners.
         linux_runner = SELF_HOSTED["linux"]
-        reason = (
-            "self-hosted runner free"
-            if linux_online
-            else "default for trusted events (runner status not checked)"
-        )
+        if linux_online is True:
+            reason = "self-hosted runner free"
+        elif linux_online is False:
+            reason = "trusted Linux event waits for the self-hosted pool when it is busy or offline"
+        else:
+            reason = "default for trusted events (runner status not checked)"
     return {
         "linux": (linux_runner, reason),
         "windows": (HOSTED["windows"], "Windows jobs always use GitHub-hosted runners"),
