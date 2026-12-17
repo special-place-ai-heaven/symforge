@@ -1544,7 +1544,7 @@ impl SymForgeServer {
         // or mutate the wrong repository. Precompute the safe fallback policy
         // from the exact serialized selector and the client's pinned working
         // set; a successful initial/retry daemon call is unaffected.
-        let (local_fallback_refusal, expected_daemon_project_id) = {
+        let (local_fallback_refusal, expected_daemon_project_id, known_daemon_project) = {
             let client = daemon_lock.read().await;
             let has_project_topology =
                 client.project_root().is_some() || client.activated_root().is_some();
@@ -1559,17 +1559,19 @@ impl SymForgeServer {
                         client.project_id()
                     )),
                     None,
+                    false,
                 )
             } else if follows_absolute_path {
                 (
                     Some("Error: project_routing: restore daemon routing before retrying an absolute path read.".to_owned()),
                     None,
+                    false,
                 )
             } else {
                 match value.get("project") {
                     Some(serde_json::Value::String(selector)) if !selector.trim().is_empty() => {
                         match client.opened_project_for_selector(Some(selector)) {
-                            Some((project_id, _, true)) => (None, Some(project_id)),
+                            Some((project_id, _, true)) => (None, Some(project_id), true),
                             Some((project_id, _, false)) => (
                                 Some(format!(
                                     "Error: project_routing: daemon project '{project_id}' cannot \
@@ -1578,6 +1580,7 @@ impl SymForgeServer {
                                     client.project_id()
                                 )),
                                 Some(project_id),
+                                true,
                             ),
                             None => (
                                 Some(format!(
@@ -1594,6 +1597,7 @@ impl SymForgeServer {
                                 } else {
                                     selector.to_string()
                                 }),
+                                false,
                             ),
                         }
                     }
@@ -1610,6 +1614,7 @@ impl SymForgeServer {
                                 )
                             }),
                             has_project_topology.then_some(active_project_id),
+                            true,
                         )
                     }
                     Some(_) => (
@@ -1619,6 +1624,7 @@ impl SymForgeServer {
                             client.project_id()
                         )),
                         None,
+                        false,
                     ),
                 }
             }
@@ -1814,17 +1820,21 @@ impl SymForgeServer {
                         return Some(write_not_sent_error(tool_name));
                     }
                 }
-                if local_fallback_refusal.is_some() {
+                if let Some(refusal) = local_fallback_refusal.clone() {
                     result_status::clear_project_evidence();
-                    result_status::record_read_outcome(result_status::ReadOutcome::Unavailable {
-                        retryable: true,
-                    });
-                    return Some(daemon_recovery_failed_read_error(
-                        &recovery_project.1,
-                        &recovery_project.0,
-                        &format!("read '{tool_name}'"),
-                        &reconnect_error,
-                    ));
+                    if known_daemon_project {
+                        result_status::record_read_outcome(
+                            result_status::ReadOutcome::Unavailable { retryable: true },
+                        );
+                        return Some(daemon_recovery_failed_read_error(
+                            &recovery_project.1,
+                            &recovery_project.0,
+                            &format!("read '{tool_name}'"),
+                            &reconnect_error,
+                        ));
+                    }
+                    result_status::record_read_outcome(result_status::ReadOutcome::InvalidRequest);
+                    return Some(refusal);
                 }
                 self.ensure_local_index().await;
                 self.restore_local_project_evidence();
@@ -1850,6 +1860,10 @@ impl SymForgeServer {
                     return None;
                 }
                 result_status::clear_project_evidence();
+                if !known_daemon_project {
+                    result_status::record_read_outcome(result_status::ReadOutcome::InvalidRequest);
+                    return local_fallback_refusal;
+                }
                 result_status::record_read_outcome(result_status::ReadOutcome::Unavailable {
                     retryable: true,
                 });
