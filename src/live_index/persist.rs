@@ -6440,9 +6440,26 @@ mod tests {
                                 "test",
                                 String::new(),
                             );
-                            assert_eq!(snapshot.exists(), result.is_err());
+                            assert!(
+                                !snapshot.exists(),
+                                "rejected active snapshot is removed independently of quarantine copy outcome"
+                            );
                             if let Ok(path) = &result {
                                 assert_eq!(std::fs::read(path)?, bytes);
+                            } else {
+                                let wrote_quarantine_bin = std::fs::read_dir(
+                                    state.as_path().join("quarantine/index-snapshots"),
+                                )
+                                .map(|entries| {
+                                    entries.filter_map(Result::ok).any(|entry| {
+                                        entry.file_name().to_string_lossy().ends_with(".bin")
+                                    })
+                                })
+                                .unwrap_or(false);
+                                assert!(
+                                    !wrote_quarantine_bin,
+                                    "refused snapshot quarantine must not write a .bin copy"
+                                );
                             }
                             result
                         }
@@ -7855,12 +7872,25 @@ mod tests {
             dir.path(),
             &placement,
         ));
+        let marker = dir.path().join(".symforge/index.bin.rejected");
         assert!(
-            corrupt_bytes.as_slice()
-                == std::fs::read(&snapshot)
-                    .expect("snapshot remains")
-                    .as_slice()
+            !snapshot.exists() || marker.is_file(),
+            "rejected active snapshot must be removed despite quarantine refusal, or protected by a rejection marker if removal fails"
         );
+        if snapshot.exists() {
+            assert_eq!(
+                std::fs::read(&snapshot)
+                    .expect("remaining snapshot readable")
+                    .as_slice(),
+                corrupt_bytes.as_slice(),
+                "only the rejected bytes may remain when active removal fails"
+            );
+        } else {
+            assert!(
+                !marker.exists(),
+                "removed active snapshot must not leave a rejection marker"
+            );
+        }
         let quarantine = dir.path().join(".symforge/quarantine/index-snapshots");
         assert!(
             !std::fs::read_dir(quarantine)
