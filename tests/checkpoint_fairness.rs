@@ -1,0 +1,878 @@
+//! #1021 IX-22 / IX-23: periodic checkpoint capture must not starve standalone
+//! Code Mode reads or skip periodic intervals forever under guarded nested
+//! traffic.
+//!
+//! The tests drive the real standalone MCP stdio binary. The pre-existing
+//! release clamp keeps the periodic interval at 30 s; the deterministic
+//! candidate seam `SYMFORGE_TEST_CHECKPOINT_INTERVAL_MS` shortens it in debug
+//! builds. The baseline ignores that seam, so its cases use the real 30 s
+//! interval and the fixture is large enough that dismissal reconciliation
+//! naturally reindexes a multi-megabyte source file while holding the
+//! activation lane. The candidate's shorter interval keeps the green run fast.
+
+#![cfg(feature = "server")]
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const TEST_INTERVAL_MS: u64 = 400;
+const PAYLOAD_FUNCTIONS: usize = 50_000;
+const PROBE_SCRIPT: &str = r#"search_symbols(query="checkpoint_probe")"#;
+const RECONCILE_MARKER: &str = "reconcile_probe_marker_1021";
+const READ_LATENCY_BOUND: Duration = Duration::from_millis(900);
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial_guard() -> MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn git(cwd: &Path, args: &[&str]) -> String {
+    let output = symforge::process_util::hidden_command("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .unwrap_or_else(|error| panic!("spawn git {args:?} in {}: {error}", cwd.display()));
+    assert!(
+        output.status.success(),
+        "git {args:?} in {} failed:\nstdout:\n{}\nstderr:\n{}",
+        cwd.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn write_file(root: &Path, relative: &str, contents: &str) {
+    let path = root.join(relative);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create fixture directory");
+    }
+    std::fs::write(path, contents).expect("write fixture file");
+}
+
+fn payload_source() -> String {
+    let mut source = String::with_capacity(PAYLOAD_FUNCTIONS * 72);
+    for index in 0..PAYLOAD_FUNCTIONS {
+        source.push_str(&format!(
+            "pub fn payload_{index:05}(value: usize) -> usize {{\n    value + {}\n}}\n\n",
+            index % 997
+        ));
+    }
+    source
+}
+
+struct Fixture {
+    _base: TempDir,
+    repo: PathBuf,
+    external_store: PathBuf,
+    external_payload: PathBuf,
+    initial_payload: String,
+    store_digest_after_change: Mutex<Option<String>>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let base = TempDir::new().expect("fixture base");
+        let base_root = std::fs::canonicalize(base.path()).expect("canonical fixture base");
+        let repo = base_root.join("repo");
+        let external = base_root.join("external");
+        std::fs::create_dir_all(&external).expect("create external directory");
+
+        write_file(
+            &repo,
+            "src/lib.rs",
+            "pub fn checkpoint_probe() -> &'static str {\n    \"checkpoint_probe\"\n}\n",
+        );
+        write_file(&repo, "src/payload.rs", &payload_source());
+        write_file(
+            &repo,
+            ".symforge/secret-dismissals.json",
+            "{\"records\":[]}\n",
+        );
+        write_file(&repo, ".gitignore", "target/\n");
+
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+        git(&repo, &["config", "user.name", "SymForge Fixture"]);
+        git(&repo, &["config", "commit.gpgsign", "false"]);
+        git(&repo, &["config", "core.autocrlf", "false"]);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "fixture baseline"]);
+
+        let external_store = external.join("secret-dismissals.json");
+        let external_payload = external.join("payload.rs");
+        std::fs::hard_link(
+            repo.join(".symforge/secret-dismissals.json"),
+            &external_store,
+        )
+        .expect("hard-link dismissal store outside watched checkout");
+        std::fs::hard_link(repo.join("src/payload.rs"), &external_payload)
+            .expect("hard-link payload outside watched checkout");
+
+        let initial_payload =
+            std::fs::read_to_string(repo.join("src/payload.rs")).expect("read initial payload");
+        Self {
+            _base: base,
+            repo,
+            external_store,
+            external_payload,
+            initial_payload,
+            store_digest_after_change: Mutex::new(None),
+        }
+    }
+
+    fn changed_store_bytes() -> String {
+        let record = r#"{"path":"src/payload.rs","line_digest":"d","rule_id":"r"}"#;
+        let mut store = String::from("{\"records\":[");
+        for index in 0..3_300 {
+            if index > 0 {
+                store.push(',');
+            }
+            store.push_str(record);
+        }
+        store.push_str("]}\n");
+        assert!(
+            store.len() < 256 * 1024,
+            "dismissal store must stay under the loader cap: {} bytes",
+            store.len()
+        );
+        store
+    }
+
+    fn write_changed_store_and_payload_through_external_links(&self) {
+        std::fs::write(&self.external_store, Self::changed_store_bytes())
+            .expect("write changed dismissal store through external hardlink");
+        let mut changed_payload = self.initial_payload.clone();
+        changed_payload.push_str(&format!(
+            "pub fn {RECONCILE_MARKER}() -> &'static str {{\n    \"reconciled_1021\"\n}}\n"
+        ));
+        std::fs::write(&self.external_payload, changed_payload)
+            .expect("write changed payload through external hardlink");
+        let digest = symforge::knowledge::secret_dismissals::dismissal_store_digest(&self.repo);
+        *self.store_digest_after_change.lock().unwrap() = Some(digest);
+    }
+
+    fn snapshot_path(&self) -> PathBuf {
+        self.repo.join(".symforge/index.bin")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProjectIdentity {
+    project_id: String,
+    project_name: String,
+    canonical_root: String,
+}
+
+fn project_identity(envelope: &Value, label: &str) -> Result<ProjectIdentity, String> {
+    let receipts = envelope["receipts"]
+        .as_array()
+        .ok_or_else(|| format!("{label}: envelope has no receipts array: {envelope}"))?;
+    let project = receipts
+        .iter()
+        .find_map(|receipt| {
+            (receipt["source"] == json!("project"))
+                .then(|| receipt.get("project"))
+                .flatten()
+                .filter(|project| project.is_object())
+        })
+        .ok_or_else(|| format!("{label}: no project receipt in {envelope}"))?;
+    Ok(ProjectIdentity {
+        project_id: project["project_id"]
+            .as_str()
+            .ok_or_else(|| format!("{label}: project missing project_id: {project}"))?
+            .to_owned(),
+        project_name: project["project_name"]
+            .as_str()
+            .ok_or_else(|| format!("{label}: project missing project_name: {project}"))?
+            .to_owned(),
+        canonical_root: project["canonical_root"]
+            .as_str()
+            .ok_or_else(|| format!("{label}: project missing canonical_root: {project}"))?
+            .to_owned(),
+    })
+}
+
+#[derive(Debug)]
+struct ScriptReply {
+    envelope: Value,
+    text: String,
+    elapsed: Duration,
+}
+
+struct Client {
+    child: Mutex<Child>,
+    stdin: Mutex<Option<ChildStdin>>,
+    pending: Arc<Mutex<HashMap<u64, Sender<Value>>>>,
+    next_id: AtomicU64,
+    logs: Arc<Mutex<Vec<(Instant, String)>>>,
+    stdout_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    stderr_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    finished: AtomicBool,
+    _control_home: TempDir,
+}
+
+impl Client {
+    fn start(fixture: &Fixture, extra_env: &[(&str, &str)]) -> Arc<Self> {
+        let control_home = TempDir::new().expect("private SYMFORGE_HOME");
+        let mut command = symforge::process_util::hidden_command(env!("CARGO_BIN_EXE_symforge"));
+        command
+            .current_dir(&fixture.repo)
+            .env("RUST_LOG", "info")
+            .env("NO_COLOR", "1")
+            .env("SYMFORGE_NO_DAEMON", "1")
+            .env("SYMFORGE_DAEMON_AUTOSPAWN", "off")
+            .env("SYMFORGE_RECONCILE_INTERVAL", "0")
+            .env("SYMFORGE_CHECKPOINT_INTERVAL_SECS", "30")
+            .env(
+                "SYMFORGE_TEST_CHECKPOINT_INTERVAL_MS",
+                TEST_INTERVAL_MS.to_string(),
+            )
+            .env("SYMFORGE_HOME", control_home.path())
+            .env("SYMFORGE_SURFACE", "code")
+            .env("SYMFORGE_CODE_OUTPUT", "json")
+            .env("SYMFORGE_WORKSPACE_ROOT", &fixture.repo)
+            .env_remove("SYMFORGE_TOOLS");
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn standalone symforge MCP server");
+        let stdin = child.stdin.take().expect("child stdin");
+        let stdout = child.stdout.take().expect("child stdout");
+        let stderr = child.stderr.take().expect("child stderr");
+
+        let pending: Arc<Mutex<HashMap<u64, Sender<Value>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let logs: Arc<Mutex<Vec<(Instant, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let pending_reader = Arc::clone(&pending);
+        let logs_reader = Arc::clone(&logs);
+
+        let stdout_thread = std::thread::spawn(move || read_stdout(stdout, pending_reader));
+        let stderr_thread = std::thread::spawn(move || read_stderr(stderr, logs_reader));
+
+        let client = Arc::new(Self {
+            child: Mutex::new(child),
+            stdin: Mutex::new(Some(stdin)),
+            pending,
+            next_id: AtomicU64::new(1),
+            logs,
+            stdout_thread: Mutex::new(Some(stdout_thread)),
+            stderr_thread: Mutex::new(Some(stderr_thread)),
+            finished: AtomicBool::new(false),
+            _control_home: control_home,
+        });
+        client.handshake();
+        client.wait_ready();
+        client
+    }
+
+    fn write_message(&self, message: Value) {
+        let mut stdin_guard = self.stdin.lock().unwrap();
+        let stdin = stdin_guard.as_mut().expect("child stdin still open");
+        serde_json::to_writer(&mut *stdin, &message).expect("write JSON-RPC message");
+        stdin.write_all(b"\n").expect("write newline");
+        stdin.flush().expect("flush stdin");
+    }
+
+    fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (sender, receiver) = channel();
+        self.pending.lock().unwrap().insert(id, sender);
+        self.write_message(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }));
+        let message = match receiver.recv_timeout(timeout) {
+            Ok(message) => message,
+            Err(RecvTimeoutError::Timeout) => {
+                self.pending.lock().unwrap().remove(&id);
+                return Err(format!(
+                    "{method} request {id} timed out after {timeout:?}; stderr tail:\n{}",
+                    self.log_tail(40)
+                ));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                self.pending.lock().unwrap().remove(&id);
+                return Err(format!(
+                    "{method} request {id} lost its response channel; stderr tail:\n{}",
+                    self.log_tail(40)
+                ));
+            }
+        };
+        if let Some(error) = message.get("error") {
+            return Err(format!("JSON-RPC error for {method} request {id}: {error}"));
+        }
+        message
+            .get("result")
+            .cloned()
+            .ok_or_else(|| format!("response {id} has no result: {message}"))
+    }
+
+    fn call_tool(&self, name: &str, arguments: Value, timeout: Duration) -> Result<Value, String> {
+        self.request(
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+            timeout,
+        )
+    }
+
+    fn script_json(&self, code: &str, timeout: Duration) -> Result<ScriptReply, String> {
+        let started = Instant::now();
+        let tool = self.call_tool("code_execute", json!({"code": code}), timeout)?;
+        let elapsed = started.elapsed();
+        let text = tool["content"]
+            .as_array()
+            .and_then(|blocks| blocks.first())
+            .and_then(|block| block["text"].as_str())
+            .ok_or_else(|| format!("MCP tool result has no text content: {tool}"))?
+            .to_owned();
+        if tool["isError"] == json!(true) {
+            return Err(format!("code_execute returned isError=true: {text}"));
+        }
+        let envelope: Value = serde_json::from_str(&text)
+            .map_err(|error| format!("expected code_execute JSON envelope ({error}): {text}"))?;
+        Ok(ScriptReply {
+            envelope,
+            text,
+            elapsed,
+        })
+    }
+
+    fn handshake(&self) {
+        let result = self
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "checkpoint-fairness", "version": "0.1.0"},
+                }),
+                Duration::from_secs(30),
+            )
+            .unwrap_or_else(|error| panic!("initialize failed: {error}"));
+        assert!(result.is_object(), "unexpected initialize result: {result}");
+        self.write_message(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+            "params": {},
+        }));
+    }
+
+    fn wait_ready(&self) -> ScriptReply {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let last = match self.script_json(PROBE_SCRIPT, Duration::from_secs(30)) {
+                Ok(reply)
+                    if reply.envelope["status"] == json!("ok")
+                        && reply.text.contains("checkpoint_probe") =>
+                {
+                    return reply;
+                }
+                Ok(reply) => format!("unexpected reply: {}", reply.text),
+                Err(error) => error,
+            };
+            assert!(
+                Instant::now() < deadline,
+                "standalone index never became ready; last={last}; stderr tail:\n{}",
+                self.log_tail(40)
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn log_tail(&self, count: usize) -> String {
+        let logs = self.logs.lock().unwrap();
+        let start = logs.len().saturating_sub(count);
+        logs[start..]
+            .iter()
+            .map(|(_, line)| line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn log_mark(&self) -> usize {
+        self.logs.lock().unwrap().len()
+    }
+
+    fn lines_since(&self, mark: usize) -> Vec<String> {
+        let logs = self.logs.lock().unwrap();
+        logs.iter()
+            .skip(mark)
+            .map(|(_, line)| line.clone())
+            .collect()
+    }
+
+    fn periodic_write_count_since(&self, mark: usize) -> usize {
+        self.lines_since(mark)
+            .into_iter()
+            .filter(|line| line.contains("periodic checkpoint wrote .symforge/index.bin"))
+            .count()
+    }
+
+    fn periodic_failures_since(&self, mark: usize) -> Vec<String> {
+        self.lines_since(mark)
+            .into_iter()
+            .filter(|line| line.contains("periodic checkpoint failed"))
+            .collect()
+    }
+
+    fn wait_enabled_timing(&self, wait: Duration) -> (Instant, Duration) {
+        let deadline = Instant::now() + wait;
+        loop {
+            {
+                let logs = self.logs.lock().unwrap();
+                if let Some((at, line)) = logs
+                    .iter()
+                    .find(|(_, line)| line.contains("periodic checkpointing enabled"))
+                {
+                    let interval = parse_enabled_interval(line);
+                    return (*at, interval);
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "periodic checkpointing enabled log never appeared; stderr tail:\n{}",
+                self.log_tail(40)
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn shutdown(&self) {
+        if self.finished.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.stdin.lock().unwrap().take();
+        let mut child = self.child.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Err(_) => break,
+            }
+        }
+        drop(child);
+        if let Some(thread) = self.stdout_thread.lock().unwrap().take() {
+            let _ = thread.join();
+        }
+        if let Some(thread) = self.stderr_thread.lock().unwrap().take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Some(stdin) = self.stdin.lock().unwrap().take() {
+            drop(stdin);
+        }
+        if !self.finished.load(Ordering::SeqCst) {
+            let mut child = self.child.lock().unwrap();
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn read_stdout(stdout: ChildStdout, pending: Arc<Mutex<HashMap<u64, Sender<Value>>>>) {
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if let Ok(message) = serde_json::from_str::<Value>(line.trim())
+                    && let Some(id) = message.get("id").and_then(Value::as_u64)
+                    && let Some(sender) = pending.lock().unwrap().remove(&id)
+                {
+                    let _ = sender.send(message);
+                }
+            }
+        }
+    }
+    pending.lock().unwrap().clear();
+}
+
+fn read_stderr(stderr: ChildStderr, logs: Arc<Mutex<Vec<(Instant, String)>>>) {
+    let mut reader = BufReader::new(stderr);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => logs
+                .lock()
+                .unwrap()
+                .push((Instant::now(), line.trim_end().to_owned())),
+        }
+    }
+}
+
+fn parse_enabled_interval(line: &str) -> Duration {
+    let secs = line
+        .split("interval_secs=")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(30);
+    if secs == 0 {
+        Duration::from_millis(TEST_INTERVAL_MS)
+    } else {
+        Duration::from_secs(secs)
+    }
+}
+
+fn snapshot_contains_marker(fixture: &Fixture) -> bool {
+    std::fs::read(fixture.snapshot_path())
+        .map(|bytes| {
+            bytes
+                .windows(RECONCILE_MARKER.len())
+                .any(|window| window == RECONCILE_MARKER.as_bytes())
+        })
+        .unwrap_or(false)
+}
+
+fn assert_probe_reply(
+    reply: &ScriptReply,
+    baseline: &ProjectIdentity,
+    label: &str,
+) -> Result<(), String> {
+    if reply.envelope["status"] != json!("ok") {
+        return Err(format!("{label}: status not ok: {}", reply.text));
+    }
+    if !reply.text.contains("checkpoint_probe") {
+        return Err(format!(
+            "{label}: answer missing checkpoint_probe: {}",
+            reply.text
+        ));
+    }
+    let identity = project_identity(&reply.envelope, label)?;
+    if &identity != baseline {
+        return Err(format!(
+            "{label}: project identity changed: got {identity:?}, baseline {baseline:?}"
+        ));
+    }
+    if identity.canonical_root.is_empty() || identity.project_id.is_empty() {
+        return Err(format!("{label}: invalid project identity: {identity:?}"));
+    }
+    Ok(())
+}
+
+fn sleep_until(deadline: Instant) {
+    if let Some(remaining) = deadline.checked_duration_since(Instant::now())
+        && !remaining.is_zero()
+    {
+        std::thread::sleep(remaining);
+    }
+}
+
+#[test]
+fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
+    let _serial = serial_guard();
+    let fixture = Fixture::new();
+    let client = Client::start(
+        &fixture,
+        &[(
+            "SYMFORGE_TOOLS",
+            "code_execute,search_symbols,status,health",
+        )],
+    );
+    let baseline_reply = client.wait_ready();
+    let baseline =
+        project_identity(&baseline_reply.envelope, "baseline").expect("baseline identity");
+    let (enabled_at, interval) = client.wait_enabled_timing(Duration::from_secs(60));
+    let base_schedule = interval >= Duration::from_secs(2);
+    let mut scheduled_tick = None;
+    if base_schedule {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(enabled_at);
+        let intervals_elapsed = (elapsed.as_nanos() / interval.as_nanos()) as u32;
+        let mut next_tick = enabled_at + interval * (intervals_elapsed + 1);
+        if next_tick < now + Duration::from_secs(1) {
+            next_tick += interval;
+        }
+        // Let the periodic task take the activation lane at the tick, then send
+        // the interactive read while its dismissal reconciliation is running.
+        let write_at = next_tick - Duration::from_millis(300);
+        sleep_until(write_at);
+        fixture.write_changed_store_and_payload_through_external_links();
+        scheduled_tick = Some(next_tick);
+        sleep_until(next_tick + Duration::from_millis(80));
+    } else {
+        fixture.write_changed_store_and_payload_through_external_links();
+    }
+
+    let change_mark = client.log_mark();
+    let deadline = if let Some(tick) = scheduled_tick {
+        tick + Duration::from_secs(45)
+    } else {
+        Instant::now() + Duration::from_secs(60)
+    };
+    let mut latencies = Vec::new();
+    let mut read_failures = Vec::new();
+    let mut periodic_progress = false;
+    let mut last_probe_text = String::new();
+    while Instant::now() < deadline {
+        match client.script_json(PROBE_SCRIPT, READ_TIMEOUT) {
+            Ok(reply) => {
+                last_probe_text = reply.text.clone();
+                latencies.push(reply.elapsed);
+                if let Err(error) = assert_probe_reply(&reply, &baseline, "during reconcile") {
+                    read_failures.push(error);
+                }
+            }
+            Err(error) => read_failures.push(format!("interactive read failed: {error}")),
+        }
+        let writes = client.periodic_write_count_since(change_mark);
+        if writes > 0 && snapshot_contains_marker(&fixture) {
+            periodic_progress = true;
+            break;
+        }
+        let failures = client.periodic_failures_since(change_mark);
+        if !failures.is_empty() {
+            read_failures.push(format!("periodic checkpoint failed: {failures:?}"));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let max_latency = latencies.iter().copied().max();
+    let writes = client.periodic_write_count_since(change_mark);
+    let failures = client.periodic_failures_since(change_mark);
+    let logs_tail = client.log_tail(30);
+    assert!(
+        periodic_progress,
+        "periodic checkpoint did not write the reconciled snapshot; writes={writes}, failures={failures:?}, latencies={latencies:?}, last_probe={last_probe_text:?}, stderr tail:\n{logs_tail}"
+    );
+    assert!(
+        read_failures.is_empty(),
+        "interactive reads failed during reconcile: {read_failures:?}; latencies={latencies:?}"
+    );
+    assert!(
+        !latencies.is_empty(),
+        "no interactive read was issued during reconcile; stderr tail:\n{logs_tail}"
+    );
+    let max_latency = max_latency.expect("read latencies non-empty");
+    assert!(
+        max_latency <= READ_LATENCY_BOUND,
+        "Code Mode read was blocked by dismissal reconciliation: max={max_latency:?} (bound {READ_LATENCY_BOUND:?}), latencies={latencies:?}, interval={interval:?}"
+    );
+
+    let expected_digest = fixture
+        .store_digest_after_change
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("store digest recorded");
+    let snapshot = symforge::live_index::persist::load_snapshot_for_root(&fixture.repo).expect(
+        "periodic snapshot must match the reconciled dismissal store and current source identity",
+    );
+    assert_eq!(
+        snapshot.dismissal_store_digest, expected_digest,
+        "periodic snapshot must carry the reconciled dismissal binding"
+    );
+    assert!(
+        snapshot.files.contains_key("src/payload.rs"),
+        "periodic snapshot must carry the original payload binding"
+    );
+
+    let after_marker = client
+        .script_json(
+            &format!(r#"search_symbols(query="{RECONCILE_MARKER}")"#),
+            Duration::from_secs(30),
+        )
+        .expect("post-reconcile marker read");
+    assert_eq!(
+        after_marker.envelope["status"],
+        json!("ok"),
+        "post-reconcile marker read failed: {}",
+        after_marker.text
+    );
+    assert!(
+        after_marker.text.contains(RECONCILE_MARKER),
+        "reconciliation must reindex the changed payload in the original project: {}",
+        after_marker.text
+    );
+    assert_eq!(
+        project_identity(&after_marker.envelope, "post-reconcile marker").unwrap(),
+        baseline,
+        "original project binding must remain intact after reconcile"
+    );
+
+    let after_probe = client
+        .script_json(PROBE_SCRIPT, Duration::from_secs(30))
+        .expect("post-reconcile probe read");
+    assert_probe_reply(&after_probe, &baseline, "post-reconcile probe")
+        .expect("post-reconcile probe remains intact");
+
+    client.shutdown();
+}
+
+#[test]
+fn sustained_guarded_nested_traffic_does_not_starve_periodic_checkpoints() {
+    let _serial = serial_guard();
+    let fixture = Fixture::new();
+    let client = Client::start(
+        &fixture,
+        &[(
+            "SYMFORGE_TOOLS",
+            "code_execute,explore,search_symbols,status,health",
+        )],
+    );
+    let baseline_reply = client.wait_ready();
+    let baseline = project_identity(&baseline_reply.envelope, "traffic baseline")
+        .expect("traffic baseline identity");
+    let (_enabled_at, interval) = client.wait_enabled_timing(Duration::from_secs(60));
+
+    let traffic_script = format!(
+        "{}final_answer = \"traffic_done\"\n{{\"answer\": final_answer}}",
+        "explore(query=\"no_such_symbol_or_text_1021\", limit=1)\n".repeat(4)
+    );
+    // Prove the nested tool script is valid before using it as sustained load.
+    let warmup = client
+        .script_json(&traffic_script, Duration::from_secs(60))
+        .unwrap_or_else(|error| panic!("nested traffic script failed: {error}"));
+    assert_eq!(
+        warmup.envelope["status"],
+        json!("ok"),
+        "nested traffic script not accepted: {}",
+        warmup.text
+    );
+    assert!(
+        warmup.elapsed >= Duration::from_millis(5),
+        "nested traffic script must actually hold the activation lane, took {:?}",
+        warmup.elapsed
+    );
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let active = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let traffic_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mut workers = Vec::new();
+    for _ in 0..3 {
+        let client = Arc::clone(&client);
+        let stop = Arc::clone(&stop);
+        let active = Arc::clone(&active);
+        let completed = Arc::clone(&completed);
+        let traffic_errors = Arc::clone(&traffic_errors);
+        let script = traffic_script.clone();
+        workers.push(std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                active.fetch_add(1, Ordering::SeqCst);
+                let reply = client.script_json(&script, Duration::from_secs(120));
+                active.fetch_sub(1, Ordering::SeqCst);
+                match reply {
+                    Ok(reply) if reply.envelope["status"] == json!("ok") => {
+                        completed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(_reply) if stop.load(Ordering::SeqCst) => break,
+                    Ok(reply) => traffic_errors
+                        .lock()
+                        .unwrap()
+                        .push(format!("traffic script returned error: {}", reply.text)),
+                    Err(_error) if stop.load(Ordering::SeqCst) => break,
+                    Err(error) => traffic_errors.lock().unwrap().push(error),
+                }
+            }
+        }));
+    }
+
+    let active_deadline = Instant::now() + Duration::from_secs(60);
+    while active.load(Ordering::SeqCst) < 3 {
+        assert!(
+            Instant::now() < active_deadline,
+            "sustained nested traffic did not start; errors={:?}; stderr tail:\n{}",
+            traffic_errors.lock().unwrap(),
+            client.log_tail(40)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let traffic_mark = client.log_mark();
+    // The interactive read must make progress while the guarded nested
+    // traffic is active, not wait until traffic drains.
+    let read_reply = client
+        .script_json(PROBE_SCRIPT, Duration::from_secs(15))
+        .expect("interactive read during guarded nested traffic");
+    assert_probe_reply(
+        &read_reply,
+        &baseline,
+        "interactive read during guarded nested traffic",
+    )
+    .expect("interactive read answer/binding intact");
+    assert!(
+        !traffic_errors
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|error| !error.is_empty()),
+        "guarded nested traffic failed during the read: {:?}",
+        traffic_errors.lock().unwrap()
+    );
+
+    let deadline = if interval >= Duration::from_secs(2) {
+        Instant::now() + interval * 2 + Duration::from_secs(10)
+    } else {
+        Instant::now() + Duration::from_secs(20)
+    };
+    let mut writes = 0usize;
+    let mut failures = Vec::new();
+    while Instant::now() < deadline {
+        writes = client.periodic_write_count_since(traffic_mark);
+        failures = client.periodic_failures_since(traffic_mark);
+        if writes >= 2 || !failures.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let traffic_completed = completed.load(Ordering::SeqCst);
+    let still_active = active.load(Ordering::SeqCst);
+    stop.store(true, Ordering::SeqCst);
+    let errors_before_stop = traffic_errors.lock().unwrap().clone();
+    client.shutdown();
+    for worker in workers {
+        let _ = worker.join();
+    }
+
+    assert!(
+        errors_before_stop.is_empty(),
+        "guarded nested traffic produced errors while active: {errors_before_stop:?}; stderr tail:\n{}",
+        client.log_tail(30)
+    );
+    assert_eq!(
+        failures,
+        Vec::<String>::new(),
+        "periodic checkpoint failed under guarded nested traffic: {failures:?}"
+    );
+    assert!(
+        writes >= 2,
+        "sustained guarded nested traffic starved periodic checkpoints: writes={writes} (need >=2 while traffic active), completed_traffic_scripts={traffic_completed}, active_at_stop={still_active}, interval={interval:?}, stderr tail:\n{}",
+        client.log_tail(40)
+    );
+}
