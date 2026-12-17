@@ -2602,19 +2602,19 @@ impl SnapshotRejectionOutcome {
                 snapshot_path.display()
             )),
         }
-        if self.active_may_still_hold_rejected_bytes() {
-            if let Some(marker) = &self.marker {
-                let marker_path = rejected_snapshot_marker_path(snapshot_path);
-                match marker {
-                    Ok(_) => actions.push_str(&format!(
-                        "; rejected snapshot marker at {} refuses future restores of these exact bytes",
-                        marker_path.display()
-                    )),
-                    Err(error) => actions.push_str(&format!(
-                        "; writing rejected snapshot marker at {} failed: {error:#}; rejected snapshot cannot be marked at rest",
-                        marker_path.display()
-                    )),
-                }
+        if self.active_may_still_hold_rejected_bytes()
+            && let Some(marker) = &self.marker
+        {
+            let marker_path = rejected_snapshot_marker_path(snapshot_path);
+            match marker {
+                Ok(_) => actions.push_str(&format!(
+                    "; rejected snapshot marker at {} refuses future restores of these exact bytes",
+                    marker_path.display()
+                )),
+                Err(error) => actions.push_str(&format!(
+                    "; writing rejected snapshot marker at {} failed: {error:#}; rejected snapshot cannot be marked at rest",
+                    marker_path.display()
+                )),
             }
         }
         actions
@@ -2653,7 +2653,7 @@ fn reject_bad_snapshot_locked(
         Ok(current) if crate::hash::digest_hex(&current) == rejected_hash => {
             let marker_result =
                 write_rejected_snapshot_marker_locked(snapshot_path, bytes, reason, &detail);
-            let active = match std::fs::read(snapshot_path) {
+            match std::fs::read(snapshot_path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     if marker_result.is_ok() {
                         clear_rejected_snapshot_marker_locked(snapshot_path);
@@ -2688,8 +2688,7 @@ fn reject_bad_snapshot_locked(
                         RejectedSnapshotActiveState::RemoveFailed(error)
                     }
                 },
-            };
-            active
+            }
         }
         Ok(_) => RejectedSnapshotActiveState::PreservedNewer,
     };
