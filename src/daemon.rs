@@ -6786,24 +6786,30 @@ async fn call_tool_handler(
                 .await
                 .map_err(|join_err| anyhow::anyhow!("index_folder task panicked: {join_err}"))?
             })
-            .await
-            .map_err(|gov_err| {
+            .await;
+        return match result {
+            Ok(Ok(text)) => Ok(text.into_response()),
+            Ok(Err(error)) => {
+                // A post-dispatch handler failure may already have opened/added
+                // the project. Surface it like other tool-handler errors: HTTP
+                // 200 with Error: text, so older proxies pass it through without
+                // treating a non-2xx as a retryable transport failure.
+                Ok(format!(
+                    "Error: index_folder failed after dispatch: {error}; outcome unknown (the operation may have run). Check repository state before trying again."
+                )
+                .into_response())
+            }
+            Err(gov_err) => {
                 tracing::error!(
                     tool = "index_folder",
                     "index_folder execution failed after dispatch: {gov_err}"
                 );
-                (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Index failed after dispatch: {gov_err}"),
+                Ok(format!(
+                    "Error: index_folder failed after dispatch: {gov_err}; outcome unknown (the operation may have run). Check repository state before trying again."
                 )
-            })?
-            .map_err(|error| {
-                (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Index failed: {error}"),
-                )
-            })?;
-        return Ok(result.into_response());
+                .into_response())
+            }
+        };
     }
 
     // Knowledge security ordering: reject a sensitive/invalid knowledge request
