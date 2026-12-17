@@ -31,6 +31,8 @@ use tokio::sync::oneshot;
 const STALL_DELAY: Duration = Duration::from_secs(12);
 const MAX_RECOVERY_WAIT: Duration = Duration::from_secs(8);
 const CONCURRENT_DELAY: Duration = Duration::from_millis(300);
+const RACE_OPEN_DELAY: Duration = Duration::from_millis(1000);
+const RACE_READ_DELAY: Duration = Duration::from_millis(400);
 
 // ---------------------------------------------------------------------------
 // Disposable HTTP relay
@@ -45,6 +47,7 @@ enum PathMatch {
 #[derive(Clone, Copy, Debug)]
 enum RuleAction {
     DropBeforeUpstream,
+    DelayThenDrop(Duration),
     Delay(Duration),
 }
 
@@ -351,6 +354,11 @@ async fn handle_relay_connection(
         drop(stream);
         return;
     }
+    if let Some(RuleAction::DelayThenDrop(delay)) = action {
+        tokio::time::sleep(delay).await;
+        drop(stream);
+        return;
+    }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
         .build()
@@ -490,8 +498,19 @@ impl McpClient {
         second: (&str, Value),
         gap: Duration,
     ) -> (ToolReply, ToolReply) {
+        let (first, _, second, _) = self.call_two_concurrent_timed(first, second, gap).await;
+        (first, second)
+    }
+
+    async fn call_two_concurrent_timed(
+        &mut self,
+        first: (&str, Value),
+        second: (&str, Value),
+        gap: Duration,
+    ) -> (ToolReply, Duration, ToolReply, Duration) {
         let id1 = self.next_id;
         self.next_id += 1;
+        let first_started = Instant::now();
         self.write(json!({
             "jsonrpc": "2.0",
             "id": id1,
@@ -503,6 +522,7 @@ impl McpClient {
         tokio::time::sleep(gap).await;
         let id2 = self.next_id;
         self.next_id += 1;
+        let second_started = Instant::now();
         self.write(json!({
             "jsonrpc": "2.0",
             "id": id2,
@@ -528,12 +548,62 @@ impl McpClient {
                 .unwrap_or_else(|| panic!("concurrent MCP call returned error: {response}"));
             let reply = Self::reply_from_result(result);
             if id == id1 {
-                r1 = Some(reply);
+                r1 = Some((reply, first_started.elapsed()));
             } else if id == id2 {
-                r2 = Some(reply);
+                r2 = Some((reply, second_started.elapsed()));
             }
         }
-        (r1.unwrap(), r2.unwrap())
+        let (r1, e1) = r1.unwrap();
+        let (r2, e2) = r2.unwrap();
+        (r1, e1, r2, e2)
+    }
+
+    async fn call_concurrent_timed(
+        &mut self,
+        calls: Vec<(&str, Value)>,
+    ) -> Vec<(ToolReply, Duration)> {
+        let mut ids = Vec::with_capacity(calls.len());
+        let mut started = Vec::with_capacity(calls.len());
+        for (name, arguments) in calls {
+            let id = self.next_id;
+            self.next_id += 1;
+            ids.push(id);
+            started.push(Instant::now());
+            self.write(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            }))
+            .await
+            .expect("write concurrent MCP request");
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        let mut replies: Vec<Option<(ToolReply, Duration)>> =
+            (0..ids.len()).map(|_| None).collect();
+        let mut remaining = ids.len();
+        while remaining > 0 {
+            let line = tokio::time::timeout_at(deadline, self.lines.next_line())
+                .await
+                .expect("concurrent MCP response timeout")
+                .expect("concurrent MCP response stream")
+                .expect("concurrent MCP response line");
+            let response: Value =
+                serde_json::from_str(&line).expect("decode concurrent MCP response");
+            let id = response["id"].as_u64().expect("concurrent response id");
+            let result = response
+                .get("result")
+                .unwrap_or_else(|| panic!("concurrent MCP call returned error: {response}"));
+            let reply = Self::reply_from_result(result);
+            if let Some(index) = ids.iter().position(|candidate| *candidate == id) {
+                replies[index] = Some((reply, started[index].elapsed()));
+                remaining -= 1;
+            }
+        }
+        replies
+            .into_iter()
+            .map(|reply| reply.expect("all concurrent replies collected"))
+            .collect()
     }
 
     async fn close(mut self) {
@@ -558,6 +628,14 @@ struct Harness {
 
 impl Harness {
     async fn start(activate_b: bool) -> Self {
+        Self::start_mode(activate_b, true).await
+    }
+
+    async fn start_direct(activate_b: bool) -> Self {
+        Self::start_mode(activate_b, false).await
+    }
+
+    async fn start_mode(activate_b: bool, use_relay: bool) -> Self {
         let root = TempDir::new().expect("fixture root");
         let a_dir = root.path().join("home_a");
         let b_dir = root.path().join("b_sibling");
@@ -577,7 +655,8 @@ impl Harness {
             .await
             .expect("spawn private daemon");
         let relay = Relay::start(daemon.port).await;
-        set_recorded_port(daemon_home.path(), relay.port);
+        let session_port = if use_relay { relay.port } else { daemon.port };
+        set_recorded_port(daemon_home.path(), session_port);
         let session = connect_existing_session_at(
             &a_dir,
             "recovery-bounds-test",
@@ -587,7 +666,7 @@ impl Harness {
         .await
         .expect("connect session")
         .expect("session available");
-        assert_eq!(session.port(), Some(relay.port));
+        assert_eq!(session.port(), Some(session_port));
         let server = SymForgeServer::new_daemon_proxy(session.clone()).with_stdio_transport_lane();
         let mut mcp = McpClient::connect(server).await;
         let open_reply = mcp
@@ -708,6 +787,21 @@ fn assert_b_references(reply: &ToolReply, label: &str) {
         "{label}: response substituted HOME for sibling B: {}",
         reply.text
     );
+}
+
+fn is_recovery_timeout_or_refusal(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "daemon_recovery_timeout",
+        "daemon_recovery_failed",
+        "daemon_transport",
+        "project_routing",
+        "daemon is unreachable",
+        "index_folder refused",
+        "did not run",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 fn bounded_retryable_problem(reply: &ToolReply, b_id: &str, elapsed: Duration) -> Option<String> {
@@ -995,4 +1089,222 @@ async fn concurrent_callers_share_one_recovery_and_both_answer_truthfully() {
         );
         let _ = count_session_closes(&entries);
     }
+}
+
+#[tokio::test]
+async fn keyed_index_folder_first_does_not_block_running_read_recovery() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+
+    let mut harness = Harness::start(false).await;
+    let warm = harness.read_direct(Some(harness.b_id.clone())).await;
+    assert_b_references(&warm, "race warm read");
+
+    let c_dir = harness._root.path().join("c_third");
+    write_fixture(
+        &c_dir,
+        "src/lib.rs",
+        "pub fn third_target(x: i32) -> i32 {\n    x + 3\n}\n",
+    );
+
+    // The open request is delayed and then dropped, so it holds the
+    // activation lane for one second without finishing. The sibling read
+    // arrives 0.4 s later, is dropped immediately, and starts shared recovery.
+    // Recovery needs the activation lane while index_folder still holds it.
+    harness.relay.add_rule(
+        "POST",
+        PathMatch::EndsWith("/tools/index_folder".to_string()),
+        RuleAction::DelayThenDrop(RACE_OPEN_DELAY),
+        1,
+    );
+    harness.relay.add_rule(
+        "POST",
+        PathMatch::EndsWith("/tools/find_references".to_string()),
+        RuleAction::DropBeforeUpstream,
+        1,
+    );
+    let mark = harness.relay.mark();
+    let b_id = harness.b_id.clone();
+    let open_args = json!({
+        "path": c_dir.display().to_string(),
+        "add": true,
+        "idempotency_key": "race-keyed-open-first"
+    });
+    let (open, open_elapsed, read, read_elapsed) = harness
+        .mcp
+        .call_two_concurrent_timed(
+            ("index_folder", open_args),
+            (
+                "find_references",
+                json!({"name": "sibling_target", "project": b_id}),
+            ),
+            RACE_READ_DELAY,
+        )
+        .await;
+    let entries = harness.relay.entries_since(mark);
+    let projects = harness
+        .daemon
+        .as_ref()
+        .expect("daemon running")
+        .state
+        .list_projects();
+    let c_listed = projects
+        .iter()
+        .any(|project| project.project_name == "c_third");
+    harness.finish().await;
+
+    let mut failures = Vec::new();
+    if open.is_error || !open.text.contains("Indexed ") {
+        failures.push(format!(
+            "keyed index_folder failed after {open_elapsed:?} (is_error={}, text={})",
+            open.is_error, open.text
+        ));
+    }
+    if !read.text.contains("sibling_target")
+        || !read.text.contains("src/lib.rs")
+        || is_recovery_timeout_or_refusal(&read.text)
+        || read.text.contains("home_target")
+        || read.text.contains("src/home.rs")
+    {
+        failures.push(format!(
+            "sibling read failed after {read_elapsed:?} (is_error={}, text={})",
+            read.is_error, read.text
+        ));
+    }
+    if open_elapsed > MAX_RECOVERY_WAIT {
+        failures.push(format!(
+            "keyed index_folder took {open_elapsed:?}, limit {MAX_RECOVERY_WAIT:?}"
+        ));
+    }
+    if read_elapsed > MAX_RECOVERY_WAIT {
+        failures.push(format!(
+            "sibling read took {read_elapsed:?}, limit {MAX_RECOVERY_WAIT:?}"
+        ));
+    }
+    if !c_listed {
+        failures.push("opened project c_third is not listed by the daemon".to_string());
+    }
+    assert!(
+        failures.is_empty(),
+        "keyed index_folder-first lock inversion ({}):\n{}\nrelay entries: {:?}",
+        failures.len(),
+        failures.join("\n---\n"),
+        entries
+            .iter()
+            .map(|entry| format!(
+                "{} {} -> {:?}",
+                entry.method, entry.path, entry.upstream_status
+            ))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn keyless_index_folder_joining_read_recovery_does_not_block_it() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let _autospawn = stel_surface_env::EnvVarGuard::set("SYMFORGE_DAEMON_AUTOSPAWN", "on");
+
+    let mut harness = Harness::start_direct(false).await;
+    let warm = harness.read_direct(Some(harness.b_id.clone())).await;
+    assert_b_references(&warm, "dead-daemon warm read");
+
+    let c_dir = harness._root.path().join("c_third");
+    write_fixture(
+        &c_dir,
+        "src/lib.rs",
+        "pub fn third_target(x: i32) -> i32 {\n    x + 3\n}\n",
+    );
+
+    // Kill the daemon and make a compatible replacement available, as
+    // autospawn would by the time recovery probes the endpoint. The test
+    // binary cannot spawn an OS daemon itself (Cargo deps/ guard), so the
+    // replacement is hosted in-process and wrote its own port/token files in
+    // the same private control-state directory.
+    let old_port = harness.session.port().expect("session port");
+    harness.stop_daemon();
+    wait_for_port_closed(old_port).await;
+    let control_state = ControlStateDir::new(harness.daemon_home.path().to_path_buf());
+    let replacement = spawn_daemon_at("127.0.0.1", &control_state)
+        .await
+        .expect("spawn replacement daemon");
+    harness.daemon = Some(replacement);
+
+    // Keyless open plus seven sibling reads go on the wire together against
+    // the dead endpoint. A read starts shared recovery; index_folder holds
+    // the activation lane and joins that recovery, so a lock inversion leaves
+    // recovery waiting on the lane until its 5 s timeout.
+    let b_id = harness.b_id.clone();
+    let mut calls = vec![(
+        "index_folder",
+        json!({"path": c_dir.display().to_string(), "add": true}),
+    )];
+    for _ in 0..7 {
+        calls.push((
+            "find_references",
+            json!({"name": "sibling_target", "project": b_id}),
+        ));
+    }
+    let replies = harness.mcp.call_concurrent_timed(calls).await;
+    let projects = harness
+        .daemon
+        .as_ref()
+        .expect("daemon running")
+        .state
+        .list_projects();
+    let c_listed = projects
+        .iter()
+        .any(|project| project.project_name == "c_third");
+    let b_listed = projects
+        .iter()
+        .any(|project| project.project_name == "b_sibling");
+    harness.finish().await;
+
+    let mut failures = Vec::new();
+    let (open, open_elapsed) = &replies[0];
+    if open.is_error || !open.text.contains("Indexed ") {
+        failures.push(format!(
+            "keyless index_folder failed after {open_elapsed:?} (is_error={}, text={})",
+            open.is_error, open.text
+        ));
+    }
+    if *open_elapsed > MAX_RECOVERY_WAIT {
+        failures.push(format!(
+            "keyless index_folder took {open_elapsed:?}, limit {MAX_RECOVERY_WAIT:?}"
+        ));
+    }
+    for (index, (read, elapsed)) in replies.iter().enumerate().skip(1) {
+        if !read.text.contains("sibling_target")
+            || !read.text.contains("src/lib.rs")
+            || is_recovery_timeout_or_refusal(&read.text)
+            || read.text.contains("home_target")
+            || read.text.contains("src/home.rs")
+        {
+            failures.push(format!(
+                "sibling read {index} failed after {elapsed:?} (is_error={}, text={})",
+                read.is_error, read.text
+            ));
+        }
+        if *elapsed > MAX_RECOVERY_WAIT {
+            failures.push(format!(
+                "sibling read {index} took {elapsed:?}, limit {MAX_RECOVERY_WAIT:?}"
+            ));
+        }
+    }
+    if !c_listed {
+        failures.push("opened project c_third is not listed by the daemon".to_string());
+    }
+    if !b_listed {
+        failures.push("recovered sibling b_sibling is not listed by the daemon".to_string());
+    }
+    assert!(
+        failures.is_empty(),
+        "keyless dead-daemon lock inversion ({}):\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
 }
