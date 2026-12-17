@@ -688,3 +688,284 @@ fn shared_runtime_serves_separate_rooms_and_only_owner_can_shutdown() {
         HostRefusalKind::Denied
     );
 }
+
+/// Fixture for the deferred knowledge bridge restore regression: one Rust
+/// source file plus enough Markdown documents (8 sections x 2 links each) that
+/// the bridge takes hundreds of milliseconds and reliably publishes after the
+/// snapshot-restore host phase turns Current.
+fn bridge_fixture() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    git2::Repository::init(root.path()).unwrap();
+    fs::create_dir(root.path().join("src")).unwrap();
+    fs::write(
+        root.path().join("src/lib.rs"),
+        b"pub fn answer() -> u32 { 42 }\r\n",
+    )
+    .unwrap();
+    fs::create_dir(root.path().join("docs")).unwrap();
+    for doc in 0..200 {
+        let mut text = format!("# Doc {doc}\n\n");
+        for section in 0..8 {
+            text.push_str(&format!("## Section {doc}-{section}\n\n"));
+            for link in 0..2 {
+                text.push_str(&format!(
+                    "See [lib](../src/lib.rs) and `answer` and `src/lib.rs` item {link}.\n"
+                ));
+            }
+            text.push('\n');
+        }
+        fs::write(root.path().join(format!("docs/doc_{doc:04}.md")), text).unwrap();
+    }
+    root
+}
+
+/// Compatibility shim for the baseline checkout, which predates the new
+/// `HostRoom` test-only generation helpers. When those inherent helpers exist
+/// on the fixed crate they take precedence over these trait methods; on the
+/// baseline the fallback reads the public Health proof and observes the
+/// failure when the deferred bridge publication makes the source unavailable.
+#[allow(dead_code)]
+trait HostRoomPublicationFallback {
+    fn publication_generations_for_test(&self) -> Option<(u64, u64, u64)>;
+    fn wait_until_knowledge_bridge_published_for_test(
+        &self,
+        timeout: Duration,
+    ) -> Option<(u64, u64, u64)>;
+}
+
+impl HostRoomPublicationFallback for HostRoom {
+    fn publication_generations_for_test(&self) -> Option<(u64, u64, u64)> {
+        let control = self.control().ok()?;
+        let Ok(HostResponse::Health(health)) = self.dispatch(&HostRequest::Health, &control) else {
+            return None;
+        };
+        let proof = health.current?.proof;
+        Some((proof.publication_generation, proof.content_generation, 0))
+    }
+
+    fn wait_until_knowledge_bridge_published_for_test(
+        &self,
+        timeout: Duration,
+    ) -> Option<(u64, u64, u64)> {
+        let started = Instant::now();
+        let initial = self.publication_generations_for_test()?;
+        loop {
+            let control = self.control().ok()?;
+            let Ok(HostResponse::Health(health)) = self.dispatch(&HostRequest::Health, &control)
+            else {
+                return None;
+            };
+            let Some(current) = health.current else {
+                panic!(
+                    "source became unavailable after deferred knowledge bridge publication: Host Health current is None while phase is {:?}",
+                    health.status.phase
+                );
+            };
+            let proof = current.proof;
+            let now = (proof.publication_generation, proof.content_generation, 0u64);
+            if now.0 > initial.0 || now.1 != initial.1 {
+                return Some(now);
+            }
+            if started.elapsed() >= timeout {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+#[test]
+fn reopened_snapshot_stays_current_after_deferred_knowledge_bridge_publishes() {
+    let root = bridge_fixture();
+    let room = open_room(
+        root.path(),
+        "warm-first",
+        HostRights {
+            refresh: true,
+            checkpoint: true,
+            ..HostRights::read_only()
+        },
+        HostLimits::default(),
+    );
+    let control = room.control().unwrap();
+    let HostResponse::Checkpoint(receipt) = room
+        .dispatch(
+            &HostRequest::Checkpoint {
+                verify_after_write: true,
+                export_artifact: false,
+            },
+            &control,
+        )
+        .unwrap()
+    else {
+        panic!("checkpoint response");
+    };
+    assert_eq!(receipt.outcome, HostCheckpointOutcome::WrittenCurrent);
+    room.close(&control).unwrap();
+    room.shutdown(&control).unwrap();
+    drop(room);
+
+    let reopened = open_room(
+        root.path(),
+        "warm-second",
+        HostRights {
+            refresh: true,
+            ..HostRights::read_only()
+        },
+        HostLimits::default(),
+    );
+    let control = reopened.control().unwrap();
+    let HostResponse::Status(status_before) =
+        reopened.dispatch(&HostRequest::Status, &control).unwrap()
+    else {
+        panic!("status response");
+    };
+    assert_eq!(status_before.phase, HostPhase::Current);
+    assert!(
+        status_before.source_capture_publication_identity.is_some(),
+        "reopened snapshot must publish a Current identity before the bridge fills"
+    );
+
+    let before = reopened
+        .publication_generations_for_test()
+        .expect("reopened source must expose publication generations");
+    let after = reopened
+        .wait_until_knowledge_bridge_published_for_test(Duration::from_secs(10))
+        .expect("source must remain queryable after deferred knowledge bridge publication");
+    assert!(
+        after.0 > before.0,
+        "deferred knowledge bridge must advance publication generation: before={before:?} after={after:?}"
+    );
+    assert_eq!(
+        after.1, before.1,
+        "bridge-only publication must keep the content generation: before={before:?} after={after:?}"
+    );
+    assert_eq!(
+        after.2, before.2,
+        "bridge-only publication must keep the project generation: before={before:?} after={after:?}"
+    );
+
+    let HostResponse::Health(health) = reopened.dispatch(&HostRequest::Health, &control).unwrap()
+    else {
+        panic!("health response");
+    };
+    let current = health
+        .current
+        .expect("Host Health must keep a Current source proof after the deferred bridge publishes");
+    assert_eq!(health.status.phase, HostPhase::Current);
+    assert_eq!(
+        current.proof.publication_generation, after.0,
+        "Health proof must report the published bridge generation"
+    );
+    assert_eq!(
+        current.proof.content_generation, after.1,
+        "Health proof must keep the source content generation"
+    );
+    let HostResponse::Status(status_after) =
+        reopened.dispatch(&HostRequest::Status, &control).unwrap()
+    else {
+        panic!("status response");
+    };
+    assert_eq!(
+        status_after.source_capture_publication_identity.as_deref(),
+        Some(current.proof.source_capture_publication_identity.as_str()),
+        "Status identity must match the Health proof after the bridge publishes"
+    );
+
+    let file_request = HostRequest::Query {
+        request: QueryRequest::File {
+            path: "src/lib.rs".into(),
+            start_line: None,
+            end_line: None,
+        },
+        limits: QueryLimits::default(),
+    };
+    let HostResponse::Query(file_reply) = reopened.dispatch(&file_request, &control).unwrap()
+    else {
+        panic!("file query response");
+    };
+    assert_eq!(file_reply.publication_generation, after.0);
+    assert_eq!(file_reply.content_generation, after.1);
+    assert_eq!(
+        file_reply.source_capture_publication_identity,
+        current.proof.source_capture_publication_identity,
+        "File query must be served from the post-bridge Current publication"
+    );
+
+    // Control: a real content edit is not a bridge-only publication. After an
+    // explicit refresh it advances the content generation and serves the new
+    // source bytes through the same Host room.
+    let new_source = b"pub fn after_reopen_edit() -> u32 { 99 }\r\n";
+    fs::write(root.path().join("src/lib.rs"), new_source).unwrap();
+    let HostResponse::Refresh(_) = reopened.dispatch(&HostRequest::Refresh, &control).unwrap()
+    else {
+        panic!("refresh response");
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let refreshed_proof = loop {
+        let HostResponse::Health(refreshed_health) =
+            reopened.dispatch(&HostRequest::Health, &control).unwrap()
+        else {
+            panic!("health response");
+        };
+        if let Some(current) = refreshed_health.current
+            && current.proof.publication_generation > after.0
+            && current.proof.content_generation > after.1
+        {
+            break current.proof;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "real content edit refresh did not publish a new source generation"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_ne!(
+        refreshed_proof.source_capture_publication_identity,
+        current.proof.source_capture_publication_identity,
+        "real content refresh must publish a new source-capture identity"
+    );
+    let HostResponse::Status(refreshed_status) =
+        reopened.dispatch(&HostRequest::Status, &control).unwrap()
+    else {
+        panic!("status response");
+    };
+    assert_eq!(
+        refreshed_status
+            .source_capture_publication_identity
+            .as_deref(),
+        Some(refreshed_proof.source_capture_publication_identity.as_str())
+    );
+    let HostResponse::Query(refreshed_reply) = reopened
+        .dispatch(
+            &HostRequest::Query {
+                request: QueryRequest::FileContent(FileContentRequest {
+                    path: "src/lib.rs".into(),
+                    ..Default::default()
+                }),
+                limits: QueryLimits::default(),
+            },
+            &control,
+        )
+        .unwrap()
+    else {
+        panic!("file content response");
+    };
+    assert_eq!(
+        refreshed_reply.content_generation, refreshed_proof.content_generation,
+        "File content query must serve the refreshed content generation"
+    );
+    let QueryOutput::FileContent(read) = refreshed_reply.output else {
+        panic!("file content output");
+    };
+    assert!(
+        read.rendered.contains("after_reopen_edit"),
+        "refreshed read must serve the new source bytes: {:?}",
+        read.rendered
+    );
+    assert!(
+        !read.rendered.contains("fn answer"),
+        "refreshed read must not serve the old source bytes: {:?}",
+        read.rendered
+    );
+}

@@ -175,7 +175,7 @@ impl HarnessRegistry {
     /// Build the registry for the current host, mirroring the path knowledge in
     /// [`crate::cli::init`] (`InitPaths::from_home_working_dir_*`).
     pub fn known() -> anyhow::Result<Self> {
-        let home = dirs::home_dir().context("cannot determine home directory")?;
+        let home = crate::cli::init::resolve_user_home_dir()?;
         let working_dir =
             std::env::current_dir().context("cannot determine current working directory")?;
         Ok(Self::known_with(&home, &working_dir))
