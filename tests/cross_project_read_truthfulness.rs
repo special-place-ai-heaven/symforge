@@ -39,8 +39,8 @@ pub fn alpha_only_target() -> i32 {
 
 pub fn alpha_caller() -> i32 {
     let _ = shared_anchor();
-    let token = "shared_token_1034";
-    shared_symbol_alpha() + alpha_only_target() + token.len() as i32
+    let label = "shared_label_1034";
+    shared_symbol_alpha() + alpha_only_target() + label.len() as i32
 }
 "#;
 
@@ -59,8 +59,8 @@ pub fn sibling_target() -> i32 {
 pub fn beta_caller() -> i32 {
     let _ = shared_anchor();
     let _ = sibling_target();
-    let token = "shared_token_1034 beta_only_token_1034";
-    shared_symbol_beta() + token.len() as i32
+    let label = "shared_label_1034 beta_only_label_1034";
+    shared_symbol_beta() + label.len() as i32
 }
 "#;
 
@@ -495,9 +495,9 @@ fn cases() -> Vec<ToolCase> {
         },
         ToolCase {
             tool: "search_text",
-            b_result: json!({"query": "beta_only_token_1034"}),
+            b_result: json!({"query": "beta_only_label_1034"}),
             b_no_match: json!({"query": "absent_text_1034_zz"}),
-            multi_result: json!({"query": "shared_token_1034"}),
+            multi_result: json!({"query": "shared_label_1034"}),
             multi_no_match: json!({"query": "absent_text_1034_zz"}),
             active_result: json!({"query": "alpha_only_target"}),
             active_no_match: json!({"query": "absent_text_1034_zz"}),
