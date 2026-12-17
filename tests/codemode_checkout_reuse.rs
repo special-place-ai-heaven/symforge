@@ -8,6 +8,7 @@
 //! from the process's existing INFO tracing on stderr:
 //! - fresh open: `LiveIndex::load starting at` naming the secondary checkout;
 //! - snapshot restore: `warm restore: file map rebuilt`.
+//!
 //! Fixtures are small generated Git repositories; no shared state or live
 //! daemon is touched.
 
@@ -443,16 +444,16 @@ impl Standalone {
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
             let result = self.call_tool("code_execute", json!({"code": script}));
-            if result["isError"] != json!(true) {
-                if let Ok(envelope) = serde_json::from_str::<Value>(mcp_result_text(&result)) {
-                    let value = &envelope["value"]["result"];
-                    if value.as_array().is_some_and(|rows| {
-                        rows.first()
-                            .and_then(|row| row["source"].as_str())
-                            .is_some_and(|source| source == HOME_MARKER_SOURCE)
-                    }) {
-                        return;
-                    }
+            if result["isError"] != json!(true)
+                && let Ok(envelope) = serde_json::from_str::<Value>(mcp_result_text(&result))
+            {
+                let value = &envelope["value"]["result"];
+                if value.as_array().is_some_and(|rows| {
+                    rows.first()
+                        .and_then(|row| row["source"].as_str())
+                        .is_some_and(|source| source == HOME_MARKER_SOURCE)
+                }) {
+                    return;
                 }
             }
             assert!(

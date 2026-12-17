@@ -9,10 +9,10 @@
 //! 3. Closures / mock backends for isolated sandbox containment tests.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::live_index::disambiguation::find_candidates_cascade;
 use crate::live_index::query::{SymbolSelectorMatch, resolve_symbol_selector};
@@ -298,6 +298,8 @@ pub struct LocalCodeBackend {
     read_admission: Option<bool>,
     read_backends: Mutex<HashMap<PathBuf, Arc<LocalCodeBackend>>>,
     shared_read_checkouts: Option<Arc<SharedCheckoutCache>>,
+    checkout_open_wait: Option<Duration>,
+    request_cancelled: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 pub(crate) struct LocalCodeBinding {
@@ -352,9 +354,18 @@ impl CachedCheckout {
     }
 }
 
+const CHECKOUT_OPEN_WAIT_POLL: Duration = Duration::from_millis(10);
+const MAX_CONCURRENT_CHECKOUT_OPENS: usize = 2;
+
 struct CheckoutFlight {
     result: Mutex<Option<Result<Arc<CachedCheckout>, CodeBackendError>>>,
     ready: Condvar,
+}
+
+enum CheckoutWaitOutcome {
+    Completed(Result<Arc<CachedCheckout>, CodeBackendError>),
+    Pending,
+    Cancelled,
 }
 
 impl CheckoutFlight {
@@ -370,16 +381,216 @@ impl CheckoutFlight {
         self.ready.notify_all();
     }
 
-    /// Wait for the single-flight open/refresh leader. #1026 can extend this
-    /// boundary with a deadline-aware wait and pending result without changing
-    /// the cache's ownership or single-flight rules.
-    fn wait(&self) -> Result<Arc<CachedCheckout>, CodeBackendError> {
+    /// Bounded wait for the single-flight open/refresh. The waiter never owns
+    /// the open: expiry or request cancellation returns promptly while the
+    /// pool worker continues and later retries join this same flight.
+    fn wait_bounded(
+        &self,
+        deadline: Option<Instant>,
+        cancelled: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> CheckoutWaitOutcome {
         let mut guard = self.result.lock();
-        while guard.is_none() {
-            self.ready.wait(&mut guard);
+        loop {
+            if let Some(result) = guard.as_ref() {
+                return CheckoutWaitOutcome::Completed(result.clone());
+            }
+            if cancelled.is_some_and(|is_cancelled| is_cancelled()) {
+                return CheckoutWaitOutcome::Cancelled;
+            }
+            let now = Instant::now();
+            let timeout = match deadline {
+                Some(deadline) => {
+                    if now >= deadline {
+                        return CheckoutWaitOutcome::Pending;
+                    }
+                    (deadline - now).min(CHECKOUT_OPEN_WAIT_POLL)
+                }
+                None => CHECKOUT_OPEN_WAIT_POLL,
+            };
+            let _ = self.ready.wait_for(&mut guard, timeout);
         }
-        guard.as_ref().expect("flight result populated").clone()
     }
+}
+
+struct CheckoutOpenJob {
+    root: PathBuf,
+    binding: crate::domain::RootBinding,
+    ephemeral: bool,
+    authority: Arc<ProjectSourceAuthority>,
+    existing: Option<Arc<CachedCheckout>>,
+    key: (PathBuf, bool),
+    flight: Arc<CheckoutFlight>,
+    state: Arc<Mutex<CheckoutCacheState>>,
+    generation: u64,
+}
+
+struct CheckoutOpenQueue {
+    jobs: VecDeque<CheckoutOpenJob>,
+    closed: bool,
+}
+
+/// Bounded background open/refresh workers. Waiting callers can time out or
+/// cancel without abandoning an open that may still publish; queued and
+/// running jobs retain their flight so retries coalesce onto them.
+struct CheckoutOpenPool {
+    queue: Arc<(Mutex<CheckoutOpenQueue>, Condvar)>,
+    spawned: usize,
+}
+
+impl CheckoutOpenPool {
+    fn new() -> Self {
+        let queue = Arc::new((
+            Mutex::new(CheckoutOpenQueue {
+                jobs: VecDeque::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let mut spawned = 0usize;
+        for index in 0..MAX_CONCURRENT_CHECKOUT_OPENS {
+            let worker_queue = Arc::clone(&queue);
+            match std::thread::Builder::new()
+                .name(format!("symforge-checkout-open-{index}"))
+                .spawn(move || checkout_open_worker(worker_queue))
+            {
+                Ok(_) => spawned += 1,
+                Err(error) => {
+                    tracing::warn!(%error, "failed to spawn checkout open worker");
+                }
+            }
+        }
+        Self { queue, spawned }
+    }
+
+    fn submit(&self, job: CheckoutOpenJob) -> bool {
+        let (lock, ready) = &*self.queue;
+        let mut queue = lock.lock();
+        if queue.closed || self.spawned == 0 {
+            return false;
+        }
+        queue.jobs.push_back(job);
+        ready.notify_one();
+        true
+    }
+
+    fn close(&self) {
+        let (lock, ready) = &*self.queue;
+        let jobs = {
+            let mut queue = lock.lock();
+            queue.closed = true;
+            std::mem::take(&mut queue.jobs)
+        };
+        ready.notify_all();
+        for job in jobs {
+            job.flight.complete(Err(checkout_open_refusal()));
+        }
+    }
+}
+
+fn checkout_open_worker(queue: Arc<(Mutex<CheckoutOpenQueue>, Condvar)>) {
+    loop {
+        let job = {
+            let (lock, ready) = &*queue;
+            let mut queue = lock.lock();
+            loop {
+                if let Some(job) = queue.jobs.pop_front() {
+                    break Some(job);
+                }
+                if queue.closed {
+                    break None;
+                }
+                ready.wait(&mut queue);
+            }
+        };
+        let Some(job) = job else {
+            break;
+        };
+        run_checkout_open_job(job);
+    }
+}
+
+fn run_checkout_open_job(job: CheckoutOpenJob) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(existing) = job.existing.as_ref() {
+            if existing.root_identity == job.authority.admission_root()
+                && job.authority.verify_physical_root_anchor().is_ok()
+            {
+                let observed = compute_checkout_fingerprint(&job.root, &existing.exclusions)
+                    .map_err(|_| checkout_open_refusal())?;
+                if observed == existing.fingerprint
+                    && existing.index.published_generation().live.index_state() == IndexState::Ready
+                {
+                    Ok(Arc::clone(existing))
+                } else {
+                    refresh_checkout_state(existing, &job.root, &job.authority, &observed)
+                }
+            } else {
+                open_checkout_state(&job.root, &job.binding, job.ephemeral, &job.authority)
+            }
+        } else {
+            open_checkout_state(&job.root, &job.binding, job.ephemeral, &job.authority)
+        }
+    }))
+    .unwrap_or_else(|_| {
+        tracing::error!("checkout open worker panicked");
+        Err(checkout_open_refusal())
+    });
+
+    let mut evicted = Vec::new();
+    {
+        let mut state = job.state.lock();
+        let current = state
+            .flights
+            .get(&job.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &job.flight));
+        if current {
+            state.flights.remove(&job.key);
+            if state.generation == job.generation && !state.closed {
+                match &result {
+                    Ok(checkout) => {
+                        state.clock = state.clock.wrapping_add(1);
+                        let now = state.clock;
+                        if state
+                            .entries
+                            .get(&job.key)
+                            .is_some_and(|slot| Arc::ptr_eq(&slot.checkout, checkout))
+                        {
+                            if let Some(slot) = state.entries.get_mut(&job.key) {
+                                slot.last_used = now;
+                            }
+                        } else {
+                            state.entries.insert(
+                                job.key.clone(),
+                                CheckoutCacheSlot {
+                                    checkout: Arc::clone(checkout),
+                                    last_used: now,
+                                },
+                            );
+                            while state.entries.len() > MAX_SHARED_READ_CHECKOUTS {
+                                let victim = state
+                                    .entries
+                                    .iter()
+                                    .filter(|(entry_key, _)| **entry_key != job.key)
+                                    .min_by_key(|(_, slot)| slot.last_used)
+                                    .map(|(entry_key, _)| entry_key.clone());
+                                let Some(victim) = victim else {
+                                    break;
+                                };
+                                if let Some(slot) = state.entries.remove(&victim) {
+                                    evicted.push(slot.checkout);
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        state.entries.remove(&job.key);
+                    }
+                }
+            }
+        }
+    }
+    job.flight.complete(result);
+    drop(evicted);
 }
 
 struct CheckoutCacheSlot {
@@ -392,6 +603,7 @@ struct CheckoutCacheState {
     flights: HashMap<(PathBuf, bool), Arc<CheckoutFlight>>,
     clock: u64,
     generation: u64,
+    closed: bool,
 }
 
 /// Session-scoped opened secondary checkout state shared by standalone Code
@@ -400,7 +612,8 @@ struct CheckoutCacheState {
 /// the physical root and disk fingerprint before reuse, and concurrent opens
 /// of one canonical root share a single in-flight leader.
 pub(crate) struct SharedCheckoutCache {
-    state: Mutex<CheckoutCacheState>,
+    state: Arc<Mutex<CheckoutCacheState>>,
+    pool: CheckoutOpenPool,
 }
 
 impl Default for SharedCheckoutCache {
@@ -409,20 +622,41 @@ impl Default for SharedCheckoutCache {
     }
 }
 
+impl Drop for SharedCheckoutCache {
+    fn drop(&mut self) {
+        {
+            let mut state = self.state.lock();
+            state.closed = true;
+            state.generation = state.generation.wrapping_add(1);
+            state.flights.clear();
+            state.entries.clear();
+        }
+        self.pool.close();
+    }
+}
+
 impl SharedCheckoutCache {
     pub(crate) fn new() -> Self {
         Self {
-            state: Mutex::new(CheckoutCacheState {
+            state: Arc::new(Mutex::new(CheckoutCacheState {
                 entries: HashMap::new(),
                 flights: HashMap::new(),
                 clock: 0,
                 generation: 0,
-            }),
+                closed: false,
+            })),
+            pool: CheckoutOpenPool::new(),
         }
     }
 
+    /// True while any background checkout open/refresh is queued or running.
+    /// Mutating nested tools are refused until pending opens finish.
+    pub(crate) fn has_pending_opens(&self) -> bool {
+        !self.state.lock().flights.is_empty()
+    }
+
     /// Release every cached checkout (project switch / session teardown).
-    /// In-flight leaders from the old generation finish for their own callers
+    /// In-flight workers from the old generation finish for their own callers
     /// but cannot repopulate the cache or disturb a newer flight.
     pub(crate) fn clear(&self) {
         let entries = {
@@ -440,12 +674,21 @@ impl SharedCheckoutCache {
         binding: &crate::domain::RootBinding,
         ephemeral: bool,
         authority: Arc<ProjectSourceAuthority>,
+        wait_deadline: Option<Instant>,
+        cancelled: Option<&(dyn Fn() -> bool + Send + Sync)>,
     ) -> Result<Arc<CachedCheckout>, CodeBackendError> {
         let key = (root.to_path_buf(), ephemeral);
+        let already_cancelled = cancelled.is_some_and(|is_cancelled| is_cancelled());
         let (flight, is_leader, existing, generation) = {
             let mut state = self.state.lock();
             if let Some(flight) = state.flights.get(&key) {
                 (Arc::clone(flight), false, None, state.generation)
+            } else if already_cancelled {
+                return Err(checkout_wait_refusal(
+                    root,
+                    binding,
+                    CheckoutWaitDisposition::CancelledBeforeOpen,
+                ));
             } else {
                 let flight = Arc::new(CheckoutFlight::new());
                 state.flights.insert(key.clone(), Arc::clone(&flight));
@@ -458,94 +701,68 @@ impl SharedCheckoutCache {
             }
         };
 
-        if !is_leader {
-            let checkout = flight.wait()?;
-            if checkout.root_identity != authority.admission_root()
-                || authority.verify_physical_root_anchor().is_err()
-            {
-                return Err(checkout_root_changed_refusal());
-            }
-            return Ok(checkout);
-        }
-
-        let result = if let Some(existing) = existing {
-            if existing.root_identity == authority.admission_root()
-                && authority.verify_physical_root_anchor().is_ok()
-            {
-                let observed = compute_checkout_fingerprint(root, &existing.exclusions)
-                    .map_err(|_| checkout_open_refusal())?;
-                if observed == existing.fingerprint
-                    && existing.index.published_generation().live.index_state() == IndexState::Ready
+        if is_leader {
+            let job = CheckoutOpenJob {
+                root: root.to_path_buf(),
+                binding: binding.clone(),
+                ephemeral,
+                authority: Arc::clone(&authority),
+                existing,
+                key: key.clone(),
+                flight: Arc::clone(&flight),
+                state: Arc::clone(&self.state),
+                generation,
+            };
+            if !self.pool.submit(job) {
                 {
-                    Ok(Arc::clone(&existing))
-                } else {
-                    refresh_checkout_state(&existing, root, &authority, &observed)
-                }
-            } else {
-                open_checkout_state(root, binding, ephemeral, &authority)
-            }
-        } else {
-            open_checkout_state(root, binding, ephemeral, &authority)
-        };
-
-        let mut evicted = Vec::new();
-        let current_flight = {
-            let mut state = self.state.lock();
-            let current = state
-                .flights
-                .get(&key)
-                .is_some_and(|current| Arc::ptr_eq(current, &flight));
-            if current {
-                state.flights.remove(&key);
-                if state.generation == generation {
-                    match &result {
-                        Ok(checkout) => {
-                            state.clock = state.clock.wrapping_add(1);
-                            let now = state.clock;
-                            if state
-                                .entries
-                                .get(&key)
-                                .is_some_and(|slot| Arc::ptr_eq(&slot.checkout, checkout))
-                            {
-                                if let Some(slot) = state.entries.get_mut(&key) {
-                                    slot.last_used = now;
-                                }
-                            } else {
-                                state.entries.insert(
-                                    key.clone(),
-                                    CheckoutCacheSlot {
-                                        checkout: Arc::clone(checkout),
-                                        last_used: now,
-                                    },
-                                );
-                                while state.entries.len() > MAX_SHARED_READ_CHECKOUTS {
-                                    let victim = state
-                                        .entries
-                                        .iter()
-                                        .filter(|(entry_key, _)| **entry_key != key)
-                                        .min_by_key(|(_, slot)| slot.last_used)
-                                        .map(|(entry_key, _)| entry_key.clone());
-                                    let Some(victim) = victim else {
-                                        break;
-                                    };
-                                    if let Some(slot) = state.entries.remove(&victim) {
-                                        evicted.push(slot.checkout);
-                                    }
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            state.entries.remove(&key);
-                        }
+                    let mut state = self.state.lock();
+                    if state
+                        .flights
+                        .get(&key)
+                        .is_some_and(|current| Arc::ptr_eq(current, &flight))
+                    {
+                        state.flights.remove(&key);
                     }
                 }
+                flight.complete(Err(checkout_open_refusal()));
             }
-            current
-        };
-        flight.complete(result.clone());
-        drop(evicted);
-        let _ = current_flight;
-        result
+        }
+
+        match flight.wait_bounded(wait_deadline, cancelled) {
+            CheckoutWaitOutcome::Completed(result) => {
+                let checkout = result?;
+                if checkout.root_identity != authority.admission_root()
+                    || authority.verify_physical_root_anchor().is_err()
+                {
+                    return Err(checkout_root_changed_refusal());
+                }
+                Ok(checkout)
+            }
+            CheckoutWaitOutcome::Pending => {
+                let error = checkout_wait_refusal(root, binding, CheckoutWaitDisposition::Pending);
+                tracing::info!(
+                    project_id = %crate::daemon::project_key(root),
+                    project_name = %checkout_project_name(root),
+                    root = %crate::paths::normalized_path_string(root),
+                    "checkout open wait bound reached; returning pending result while opening continues; retry joins existing open"
+                );
+                Err(error)
+            }
+            CheckoutWaitOutcome::Cancelled => {
+                let error = checkout_wait_refusal(
+                    root,
+                    binding,
+                    CheckoutWaitDisposition::CancelledWhileWaiting,
+                );
+                tracing::info!(
+                    project_id = %crate::daemon::project_key(root),
+                    project_name = %checkout_project_name(root),
+                    root = %crate::paths::normalized_path_string(root),
+                    "checkout open wait cancelled; returning cancelled disposition while opening continues; retry joins existing open"
+                );
+                Err(error)
+            }
+        }
     }
 }
 
@@ -562,6 +779,114 @@ fn checkout_root_changed_refusal() -> CodeBackendError {
         "The checkout root changed during read admission",
     )
 }
+
+#[derive(Clone, Copy)]
+enum CheckoutWaitDisposition {
+    Pending,
+    CancelledWhileWaiting,
+    CancelledBeforeOpen,
+}
+
+fn checkout_project_name(root: &Path) -> String {
+    root.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("project")
+        .to_owned()
+}
+
+fn checkout_pending_evidence(
+    root: &Path,
+    project_name: &str,
+    kind: &str,
+    opening_continues: bool,
+) -> ProjectEvidence {
+    let project_id = crate::daemon::project_key(root);
+    ProjectEvidence {
+        project_id: project_id.clone(),
+        project_name: project_name.to_owned(),
+        canonical_root: Some(crate::paths::normalized_path_string(root)),
+        generation: 0,
+        index_state: "Loading".to_owned(),
+        trust: "Loading".to_owned(),
+        load_source: "pending".to_owned(),
+        index_files: 0,
+        index_symbols: 0,
+        stale_because: None,
+        secrets_warning: None,
+        freshness: Some(AnswerFreshness {
+            state: AnswerFreshnessState::Unconfirmed,
+            scope: "publication".to_owned(),
+            reason: Some(format!(
+                "{kind} project_name={project_name} project_id={project_id} opening_continues={opening_continues} retry_joins_existing=true"
+            )),
+        }),
+    }
+}
+
+fn checkout_wait_refusal(
+    root: &Path,
+    _binding: &crate::domain::RootBinding,
+    disposition: CheckoutWaitDisposition,
+) -> CodeBackendError {
+    let project_name = checkout_project_name(root);
+    let project_id = crate::daemon::project_key(root);
+    let root_text = crate::paths::normalized_path_string(root);
+    let (kind, opening_continues, message) = match disposition {
+        CheckoutWaitDisposition::Pending => (
+            "checkout_open_pending",
+            true,
+            format!(
+                "Pending checkout open for project '{project_name}' ({project_id}) at {root_text}. Opening continues in the background; retry the same read to join the existing in-flight open without starting a duplicate load. Mutations are refused until the open finishes."
+            ),
+        ),
+        CheckoutWaitDisposition::CancelledWhileWaiting => (
+            "checkout_open_cancelled",
+            true,
+            format!(
+                "Request cancelled while waiting for checkout open of project '{project_name}' ({project_id}) at {root_text}. Opening continues in the background; retry the same read to join the existing in-flight open without starting a duplicate load. Mutations are refused until the open finishes."
+            ),
+        ),
+        CheckoutWaitDisposition::CancelledBeforeOpen => (
+            "checkout_open_cancelled",
+            false,
+            format!(
+                "Request cancelled before checkout open of project '{project_name}' ({project_id}) at {root_text} started; retry in a new code_execute call. No mutations ran."
+            ),
+        ),
+    };
+    let mut error = CodeBackendError::refusal(kind, message);
+    error.receipt = Some(SourceReceipt::Project {
+        project: Box::new(checkout_pending_evidence(
+            root,
+            &project_name,
+            kind,
+            opening_continues,
+        )),
+    });
+    error
+}
+
+#[cfg(debug_assertions)]
+fn checkout_open_test_delay() {
+    let Ok(raw) = std::env::var("SYMFORGE_TEST_CHECKOUT_OPEN_DELAY_MS") else {
+        return;
+    };
+    let Ok(ms) = raw.trim().parse::<u64>() else {
+        return;
+    };
+    let ms = ms.min(60_000);
+    if ms == 0 {
+        return;
+    }
+    tracing::info!(
+        delay_ms = ms,
+        "checkout open deterministic test delay active (SYMFORGE_TEST_CHECKOUT_OPEN_DELAY_MS)"
+    );
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+#[cfg(not(debug_assertions))]
+fn checkout_open_test_delay() {}
 
 fn checkout_git_identity(root: &Path) -> Option<CheckoutGitIdentity> {
     let repository = git2::Repository::open(root).ok()?;
@@ -601,6 +926,7 @@ fn open_checkout_state(
     ephemeral: bool,
     authority: &Arc<ProjectSourceAuthority>,
 ) -> Result<Arc<CachedCheckout>, CodeBackendError> {
+    checkout_open_test_delay();
     let state_placement = crate::discovery::resolve_state_placement(binding);
     let exclusions =
         crate::discovery::SourceExclusions::for_state_placement(root, &state_placement);
@@ -645,6 +971,7 @@ fn refresh_checkout_state(
     authority: &Arc<ProjectSourceAuthority>,
     observed: &CheckoutFingerprint,
 ) -> Result<Arc<CachedCheckout>, CodeBackendError> {
+    checkout_open_test_delay();
     let mut expected = observed.clone();
     for attempt in 0..2 {
         existing
@@ -698,11 +1025,26 @@ impl LocalCodeBackend {
             read_admission: None,
             read_backends: Mutex::new(HashMap::new()),
             shared_read_checkouts: None,
+            checkout_open_wait: None,
+            request_cancelled: None,
         }
     }
 
     pub(crate) fn with_shared_checkout_cache(mut self, cache: Arc<SharedCheckoutCache>) -> Self {
         self.shared_read_checkouts = Some(cache);
+        self
+    }
+
+    pub(crate) fn with_checkout_open_wait(mut self, wait: Duration) -> Self {
+        self.checkout_open_wait = Some(wait);
+        self
+    }
+
+    pub(crate) fn with_request_cancelled(
+        mut self,
+        cancelled: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Self {
+        self.request_cancelled = cancelled;
         self
     }
 
@@ -986,11 +1328,20 @@ impl LocalCodeBackend {
                 backend
             } else {
                 let backend = if let Some(cache) = &self.shared_read_checkouts {
+                    let wait_budget = self
+                        .checkout_open_wait
+                        .unwrap_or(super::DEFAULT_MAX_FEED_DURATION);
+                    let budget_deadline = Instant::now() + wait_budget;
+                    let wait_deadline = Some(deadline.map_or(budget_deadline, |script_deadline| {
+                        script_deadline.min(budget_deadline)
+                    }));
                     let checkout = cache.acquire(
                         &root,
                         &binding,
                         ephemeral,
                         Arc::clone(&request_authority),
+                        wait_deadline,
+                        self.request_cancelled.as_deref(),
                     )?;
                     if checkout.root_identity != request_authority.admission_root()
                         || request_authority.verify_physical_root_anchor().is_err()

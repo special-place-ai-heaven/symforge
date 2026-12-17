@@ -410,6 +410,14 @@ async fn drive_nested_tool_calls(
                 "request_cancelled",
                 "the parent MCP request was cancelled before this nested tool call began",
             ))
+        } else if op.is_mutating()
+            && !is_preview(op, &call.kwargs)
+            && server.shared_read_checkout_cache.has_pending_opens()
+        {
+            Err(CodeBackendError::refusal(
+                "checkout_open_pending",
+                "A secondary checkout open is still pending; mutations are refused until it finishes. Retry the read to join the open, then run mutations after it completes.",
+            ))
         } else if let Some(message) = super::surface_probe::allow_list_refusal(op.as_str(), None) {
             Err(CodeBackendError::refusal("not_available", message))
         } else if secret_wrong_scope {
@@ -781,7 +789,7 @@ pub struct CodeExecuteInput {
     /// Project ID/alias (not a path); omit for the active or only project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
-    /// Optional interpreter feed budget in milliseconds (default 10000, max 30000).
+    /// Optional interpreter feed budget in milliseconds (default 10000, max 30000). On standalone stdio, an on-demand secondary-checkout open waits at most this budget (capped by the script wall deadline); if it expires, the read returns promptly with error kind `checkout_open_pending` and a pending project receipt while the open continues in the background and retry joins the same open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
 }
@@ -843,7 +851,7 @@ impl SymForgeServer {
 
     #[tool(
         name = "code_execute",
-        description = "Run a zero-egress Python script chaining repository queries and guarded tool actions; returns the final value as lean text, followed by coverage notices.",
+        description = "Run a zero-egress Python script chaining repository queries and guarded tool actions; returns the final value as lean text, followed by coverage notices. On standalone stdio, an on-demand secondary-checkout open waits at most timeout_ms (capped by the script wall deadline); if still opening, the read returns promptly with kind checkout_open_pending and project identity while the open continues and retry joins it. Mutations are refused while an open is pending.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1091,6 +1099,11 @@ impl SymForgeServer {
         }
 
         let context = request_context.clone();
+        let request_cancelled: Option<Arc<dyn Fn() -> bool + Send + Sync>> =
+            request_context.as_ref().map(|context| {
+                let ct = context.ct.clone();
+                Arc::new(move || ct.is_cancelled()) as Arc<dyn Fn() -> bool + Send + Sync>
+            });
         let capabilities = context
             .as_ref()
             .and_then(|context| context.extensions.get::<RequestToolCapabilities>().copied());
@@ -1122,7 +1135,9 @@ impl SymForgeServer {
                 LocalCodeBackend::new(shared, repo_root, self.project_name.clone(), None)
                     .with_source_authority(authority)
                     .for_project_binding(Arc::clone(&project_binding))
-                    .with_shared_checkout_cache(Arc::clone(&self.shared_read_checkout_cache));
+                    .with_shared_checkout_cache(Arc::clone(&self.shared_read_checkout_cache))
+                    .with_checkout_open_wait(exec_req.limits.max_feed_duration)
+                    .with_request_cancelled(request_cancelled);
             if !fixed_project && selector.is_none() && standalone_stdio(self) {
                 backend = backend.with_read_admission(false);
             }
