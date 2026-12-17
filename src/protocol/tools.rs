@@ -5857,6 +5857,14 @@ impl SymForgeServer {
     )]
     pub async fn index_folder(&self, params: Parameters<IndexFolderInput>) -> String {
         let nested = super::code_mode_tools::nested_dispatch_active();
+        let refuse_invalid = |message: String| -> String {
+            record_read_outcome(ReadOutcome::InvalidRequest);
+            message
+        };
+        let refuse_unavailable = |message: String| -> String {
+            record_read_outcome(ReadOutcome::Unavailable { retryable: false });
+            message
+        };
         let _local_activation_guard = if self.daemon_client.is_none() && !nested {
             Some(
                 Arc::clone(&self.code_mode_activation_lane)
@@ -5875,10 +5883,12 @@ impl SymForgeServer {
             // this adapter records another project as ACTIVE.
             let binding = match resolve_index_folder_binding(&input) {
                 Ok(binding) => binding,
-                Err(error) => return error,
+                Err(error) => return refuse_invalid(error),
             };
             let Some(resolved) = binding.canonical_root.to_str() else {
-                return "Cannot resolve path: canonical path is not valid UTF-8".to_string();
+                return refuse_invalid(
+                    "Cannot resolve path: canonical path is not valid UTF-8".to_string(),
+                );
             };
             input.path = resolved.to_string();
             daemon_root = Some(binding.canonical_root);
@@ -5920,15 +5930,22 @@ impl SymForgeServer {
             // root as the active one so reconnect restores it AFTER the
             // sibling reopens (which use `add:true` precisely so they cannot
             // steal activation).
-            if result.starts_with("Indexed ")
-                && let Some(daemon_lock) = self.daemon_client.as_ref()
-                && let Some(root) = daemon_root
-            {
-                let client = daemon_lock.read().await;
-                client.record_opened_root(root.clone());
-                if input.add != Some(true) {
-                    client.record_active_root(root);
+            if result.starts_with("Indexed ") {
+                if let Some(daemon_lock) = self.daemon_client.as_ref()
+                    && let Some(root) = daemon_root
+                {
+                    let client = daemon_lock.read().await;
+                    client.record_opened_root(root.clone());
+                    if input.add != Some(true) {
+                        client.record_active_root(root);
+                    }
                 }
+            } else if result.starts_with("Error: daemon_transport:")
+                || result.starts_with("Error in ")
+            {
+                record_read_outcome(ReadOutcome::Unavailable { retryable: false });
+            } else {
+                record_read_outcome(ReadOutcome::InvalidRequest);
             }
             return result;
         }
@@ -5939,6 +5956,7 @@ impl SymForgeServer {
             // project. Refuse instead of degrading a non-destructive open into
             // a destructive local reset (recovered finding: proxy-failure
             // fallback hijacked home).
+            record_read_outcome(ReadOutcome::Unavailable { retryable: true });
             return format!(
                 "index_folder refused: the daemon is unreachable, and a local fallback would \
                  destructively replace this connection's home index with '{}'. Unqualified \
@@ -5962,11 +5980,13 @@ impl SymForgeServer {
                 super::code_mode_tools::served_index_hint()
                     .unwrap_or("Omit add to index the folder and make it active.")
             };
-            return format!("index_folder(add:true) requires the daemon. {hint}");
+            return refuse_invalid(format!(
+                "index_folder(add:true) requires the daemon. {hint}"
+            ));
         }
         let binding = match resolve_index_folder_binding(&input) {
             Ok(binding) => binding,
-            Err(error) => return error,
+            Err(error) => return refuse_invalid(error),
         };
         let explicit_protected = matches!(
             binding.access_mode,
@@ -5987,8 +6007,10 @@ impl SymForgeServer {
         let (idempotency, replay_response) = match input.idempotency_key.as_deref() {
             Some(raw_key) => {
                 let Some(control_state) = self.capture_control_state_dir() else {
-                    return "Idempotency unavailable: durable process control state is unavailable."
-                        .to_string();
+                    return refuse_unavailable(
+                        "Idempotency unavailable: durable process control state is unavailable."
+                            .to_string(),
+                    );
                 };
                 match crate::idempotency::begin_index_folder_replay(
                     &control_state,
@@ -6008,9 +6030,11 @@ impl SymForgeServer {
                         (None, Some(response))
                     }
                     Ok(crate::idempotency::IndexFolderReplayStart::Unavailable(error)) => {
-                        return error;
+                        return refuse_unavailable(error);
                     }
-                    Err(error) => return crate::idempotency::format_tool_error(&error),
+                    Err(error) => {
+                        return refuse_invalid(crate::idempotency::format_tool_error(&error));
+                    }
                 }
             }
             None => (None, None),
@@ -6023,7 +6047,7 @@ impl SymForgeServer {
                     if let Some(idempotency) = &idempotency {
                         let _ = idempotency.fail(output.clone());
                     }
-                    return output;
+                    return refuse_unavailable(output);
                 }
             }
         } else {
@@ -6156,27 +6180,29 @@ impl SymForgeServer {
             }
             Ok(Err(e)) => {
                 if let Some(response) = replay_response {
-                    return crate::idempotency::format_live_postcondition_unavailable(
-                        &response, &e,
+                    return refuse_unavailable(
+                        crate::idempotency::format_live_postcondition_unavailable(&response, &e),
                     );
                 }
                 let output = format!("Index failed: {e}");
                 if let Some(idempotency) = &idempotency {
                     let _ = idempotency.fail(output.clone());
                 }
-                output
+                refuse_unavailable(output)
             }
             Err(join_err) => {
                 if let Some(response) = replay_response {
-                    return crate::idempotency::format_live_postcondition_unavailable(
-                        &response, &join_err,
+                    return refuse_unavailable(
+                        crate::idempotency::format_live_postcondition_unavailable(
+                            &response, &join_err,
+                        ),
                     );
                 }
                 let output = format!("Index failed: reload task panicked: {join_err}");
                 if let Some(idempotency) = &idempotency {
                     let _ = idempotency.fail(output.clone());
                 }
-                output
+                refuse_unavailable(output)
             }
         }
     }
@@ -9773,9 +9799,9 @@ impl SymForgeServer {
         }
         // Past routing, the answer is served; guards and refusals below
         // record their own outcome.
-        record_read_outcome(ReadOutcome::Found);
         let hash = params.0.hash.trim().to_lowercase();
         if hash.len() != 12 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            record_read_outcome(ReadOutcome::InvalidRequest);
             return "CCR retrieve: invalid hash (expected 12 hex chars)".to_string();
         }
         let current = self.ccr_publication_identity();
@@ -9785,6 +9811,7 @@ impl SymForgeServer {
             current.as_ref(),
         ) {
             Ok(Some(retrieved)) => {
+                record_read_outcome(ReadOutcome::Found);
                 // A rendering bound to a superseded publication is still
                 // redeemable — it is exactly the output the footer promised —
                 // but it must say so instead of passing as current (frozen:
@@ -9800,18 +9827,22 @@ impl SymForgeServer {
                 }
             }
             Ok(None) => {
+                record_read_outcome(ReadOutcome::InvalidRequest);
                 "CCR retrieve: stale or expired handle; retry the originating search.".to_string()
             }
             Err(crate::protocol::ccr::CcrRetrieveError::SecretPolicyMismatch) => {
+                record_read_outcome(ReadOutcome::InvalidRequest);
                 "CCR retrieve: secret-policy version mismatch; retry the originating search."
                     .to_string()
             }
             Err(crate::protocol::ccr::CcrRetrieveError::ForeignPublication) => {
+                record_read_outcome(ReadOutcome::InvalidRequest);
                 "CCR retrieve: handle was rendered from a different source publication; retry \
                  the originating search in this project."
                     .to_string()
             }
             Err(crate::protocol::ccr::CcrRetrieveError::PublicationUnverifiable) => {
+                record_read_outcome(ReadOutcome::InvalidRequest);
                 "CCR retrieve: the current publication identity is unavailable (project still \
                  binding or mid-retarget), so the handle's currency cannot be verified; retry \
                  after the project finishes binding, or rerun the originating search."
