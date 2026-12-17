@@ -3359,25 +3359,73 @@ impl DaemonSessionClient {
             "attempting daemon reconnection for project {}",
             self.project_name
         );
-        let new_client = connect_or_spawn_session_at(
+        let deadline = tokio::time::Instant::now() + DAEMON_RECOVERY_TOTAL_TIMEOUT;
+        let open_timeout = DAEMON_RECOVERY_SESSION_OPEN_TIMEOUT
+            .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        if open_timeout.is_zero() {
+            anyhow::bail!(
+                "daemon recovery exceeded its {} ms budget",
+                DAEMON_RECOVERY_TOTAL_TIMEOUT.as_millis()
+            );
+        }
+        let connect = connect_or_spawn_session_with_open_timeout_at(
             project_root,
             "mcp-stdio",
             Some(std::process::id()),
             &self.control_state_dir,
-        )
-        .await?;
+            open_timeout,
+        );
+        let new_client = match tokio::time::timeout_at(deadline, connect).await {
+            Ok(Ok(client)) => client,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => anyhow::bail!("daemon recovery timed out opening a fresh session"),
+        };
         let mut new_client = new_client.with_project_root(project_root.to_path_buf());
         new_client.activation_lane = std::sync::Arc::clone(&self.activation_lane);
-        if let Err(error) = self
-            .verify_reconnected_session(project_root, &new_client)
-            .await
+        let verify_deadline =
+            deadline.min(tokio::time::Instant::now() + DAEMON_RECOVERY_RESTORE_TIMEOUT);
+        match tokio::time::timeout_at(
+            verify_deadline,
+            self.verify_reconnected_session(project_root, &new_client),
+        )
+        .await
         {
-            // The daemon already opened this session; do not leave it to the
-            // reaper just because verification refused it.
-            close_current_session(new_client, None, SESSION_CLOSE_TIMEOUT).await;
-            return Err(error);
+            Ok(Ok(())) => Ok(new_client),
+            Ok(Err(error)) => {
+                // The daemon already opened this session; do not leave it to the
+                // reaper just because verification refused it.
+                spawn_close_session(new_client);
+                Err(error)
+            }
+            Err(_) => {
+                spawn_close_session(new_client);
+                anyhow::bail!("daemon recovery timed out restoring open projects")
+            }
         }
-        Ok(new_client)
+    }
+
+    /// Human-readable project name for a known project id on this connection.
+    pub(crate) fn project_name_for_id(&self, project_id: &str) -> String {
+        if self.project_id == project_id {
+            return self.project_name.clone();
+        }
+        let mut candidates = self.opened_roots.lock().clone();
+        if let Some(home) = self.project_root.clone() {
+            candidates.push(home);
+        }
+        if let Some(active) = self.active_root.lock().clone() {
+            candidates.push(active);
+        }
+        for root in candidates {
+            if project_key(&root) == project_id {
+                return root
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(project_id)
+                    .to_string();
+            }
+        }
+        project_id.to_string()
     }
 
     /// The post-open half of [`Self::reconnect`]: identity checks and the
@@ -3757,6 +3805,18 @@ impl Drop for DaemonStartLock {
 /// early would leave every such harness on its own private local index.
 const DAEMON_SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
+/// Recovery ceilings. A reader waits at most `DAEMON_RECOVERY_WAIT_BUDGET`
+/// for shared recovery before receiving a retryable not-run result, while the
+/// single-flight recovery task continues in the background. Session open and
+/// working-set restore each have their own bound, and old-session close is
+/// detached behind `SESSION_CLOSE_TIMEOUT` so it can never delay the retry.
+pub(crate) const DAEMON_RECOVERY_WAIT_BUDGET: Duration = Duration::from_millis(2500);
+pub(crate) const DAEMON_RECOVERY_WRITE_WAIT_BUDGET: Duration = Duration::from_secs(30);
+pub(crate) const DAEMON_RECOVERY_LOCK_WAIT: Duration = Duration::from_secs(5);
+const DAEMON_RECOVERY_SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+const DAEMON_RECOVERY_RESTORE_TIMEOUT: Duration = Duration::from_secs(10);
+const DAEMON_RECOVERY_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The shared slot a daemon-proxy server keeps its CURRENT session in (a
 /// reconnect swaps the client inside it).
 pub(crate) type SessionSlot = Arc<tokio::sync::RwLock<DaemonSessionClient>>;
@@ -3764,6 +3824,21 @@ pub(crate) type SessionSlot = Arc<tokio::sync::RwLock<DaemonSessionClient>>;
 /// Upper bound on the closing request: a daemon that is already gone must not
 /// hold the adapter's exit open.
 const SESSION_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Close an old/superseded session without blocking recovery or the caller's
+/// retry. The detached task is itself bounded by `SESSION_CLOSE_TIMEOUT`.
+pub(crate) fn spawn_close_session(session: DaemonSessionClient) {
+    tokio::spawn(async move {
+        close_current_session(session, None, SESSION_CLOSE_TIMEOUT).await;
+    });
+}
+
+/// Close a superseded session within the existing bound. Callers on the
+/// recovery path await this only after swapping the live client, so a slow
+/// stale-session close can never delay or block the retry itself.
+pub(crate) async fn close_session_bounded(session: DaemonSessionClient) {
+    close_current_session(session, None, SESSION_CLOSE_TIMEOUT).await;
+}
 
 /// Run `run`, then close the daemon session on EVERY way out of it: success,
 /// an early `?` return, or the client leaving. `run` publishes the slot the
@@ -3920,6 +3995,23 @@ async fn connect_or_spawn_session_at(
     pid: Option<u32>,
     control_state_dir: &ControlStateDir,
 ) -> anyhow::Result<DaemonSessionClient> {
+    connect_or_spawn_session_with_open_timeout_at(
+        project_root,
+        client_name,
+        pid,
+        control_state_dir,
+        DAEMON_SESSION_OPEN_TIMEOUT,
+    )
+    .await
+}
+
+async fn connect_or_spawn_session_with_open_timeout_at(
+    project_root: &Path,
+    client_name: &str,
+    pid: Option<u32>,
+    control_state_dir: &ControlStateDir,
+    open_timeout: Duration,
+) -> anyhow::Result<DaemonSessionClient> {
     // JSON carries project roots as UTF-8 strings. A lossy display string is
     // not an identity: on Unix two real roots can differ only by invalid bytes
     // that both render as U+FFFD. Refuse before daemon discovery/spawn rather
@@ -3949,7 +4041,7 @@ async fn connect_or_spawn_session_at(
     let auth_token = resolve_daemon_auth_token_at(control_state_dir);
     let open_request = http_client
         .post(format!("{base_url}/v1/sessions/open"))
-        .timeout(DAEMON_SESSION_OPEN_TIMEOUT)
+        .timeout(open_timeout)
         .json(&OpenProjectRequest {
             project_root: project_root_text.to_string(),
             client_name: client_name.to_string(),

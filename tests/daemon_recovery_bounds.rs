@@ -1,0 +1,998 @@
+//! #1015: bounded daemon recovery must not block reads indefinitely or serve
+//! the wrong project. A private daemon sits behind a disposable loopback relay
+//! so recovery phases (session open, sibling restore, stale-session close) can
+//! be delayed or dropped deterministically.
+#![cfg(feature = "server")]
+
+#[path = "support/stel_surface_env.rs"]
+mod stel_surface_env;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use symforge::daemon::{
+    DaemonHandle, DaemonSessionClient, connect_existing_session_at, spawn_daemon_at,
+};
+use symforge::domain::ControlStateDir;
+use symforge::protocol::SymForgeServer;
+use tempfile::TempDir;
+use tokio::io::{
+    AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf,
+    WriteHalf,
+};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+
+// The recovery budget is expected to be well below the old ~16-19s block.
+// Injected stalls are deliberately longer than the maximum acceptable wait so
+// a baseline that waits for the stall fails the bound.
+const STALL_DELAY: Duration = Duration::from_secs(12);
+const MAX_RECOVERY_WAIT: Duration = Duration::from_secs(8);
+const CONCURRENT_DELAY: Duration = Duration::from_millis(300);
+
+// ---------------------------------------------------------------------------
+// Disposable HTTP relay
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum PathMatch {
+    EndsWith(String),
+    StartsWith(String),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RuleAction {
+    DropBeforeUpstream,
+    Delay(Duration),
+}
+
+#[derive(Clone, Debug)]
+struct RelayRule {
+    method: &'static str,
+    path_match: PathMatch,
+    action: RuleAction,
+    remaining: usize,
+}
+
+#[derive(Clone, Debug)]
+struct RelayEntry {
+    method: String,
+    path: String,
+    upstream_status: Option<u16>,
+}
+
+struct RelayInner {
+    rules: Vec<RelayRule>,
+    log: Vec<RelayEntry>,
+}
+
+#[derive(Clone)]
+struct Relay {
+    port: u16,
+    inner: Arc<Mutex<RelayInner>>,
+    stop: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+}
+
+impl Relay {
+    async fn start(upstream_port: u16) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind relay listener");
+        let port = listener.local_addr().expect("relay addr").port();
+        let inner = Arc::new(Mutex::new(RelayInner {
+            rules: Vec::new(),
+            log: Vec::new(),
+        }));
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        let accept_inner = Arc::clone(&inner);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((stream, _)) => {
+                                let state = Arc::clone(&accept_inner);
+                                tokio::spawn(async move {
+                                    handle_relay_connection(stream, upstream_port, state).await;
+                                });
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            port,
+            inner,
+            stop: Arc::new(Mutex::new(Some(stop_tx))),
+            task: Arc::new(Mutex::new(Some(task))),
+        }
+    }
+
+    fn add_rule(
+        &self,
+        method: &'static str,
+        path_match: PathMatch,
+        action: RuleAction,
+        count: usize,
+    ) {
+        self.inner.lock().unwrap().rules.push(RelayRule {
+            method,
+            path_match,
+            action,
+            remaining: count,
+        });
+    }
+
+    fn clear_rules(&self) {
+        self.inner.lock().unwrap().rules.clear();
+    }
+
+    fn entries(&self) -> Vec<RelayEntry> {
+        self.inner.lock().unwrap().log.clone()
+    }
+
+    fn mark(&self) -> usize {
+        self.inner.lock().unwrap().log.len()
+    }
+
+    fn entries_since(&self, mark: usize) -> Vec<RelayEntry> {
+        self.inner.lock().unwrap().log[mark..].to_vec()
+    }
+
+    async fn shutdown(self) {
+        if let Some(tx) = self.stop.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let task = self.task.lock().unwrap().take();
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+    }
+}
+
+fn take_rule(inner: &Arc<Mutex<RelayInner>>, method: &str, path: &str) -> Option<RuleAction> {
+    let mut guard = inner.lock().unwrap();
+    for rule in guard.rules.iter_mut() {
+        if rule.remaining == 0 || rule.method != method {
+            continue;
+        }
+        let matched = match &rule.path_match {
+            PathMatch::EndsWith(suffix) => path.ends_with(suffix),
+            PathMatch::StartsWith(prefix) => path.starts_with(prefix),
+        };
+        if matched {
+            rule.remaining -= 1;
+            return Some(rule.action);
+        }
+    }
+    None
+}
+
+fn push_entry(inner: &Arc<Mutex<RelayInner>>, entry: RelayEntry) -> usize {
+    let mut guard = inner.lock().unwrap();
+    guard.log.push(entry);
+    guard.log.len() - 1
+}
+
+fn update_entry(inner: &Arc<Mutex<RelayInner>>, idx: usize, update: impl FnOnce(&mut RelayEntry)) {
+    let mut guard = inner.lock().unwrap();
+    if let Some(entry) = guard.log.get_mut(idx) {
+        update(entry);
+    }
+}
+
+async fn read_http_request(
+    stream: &mut TcpStream,
+) -> Option<(String, String, Vec<(String, String)>, Vec<u8>)> {
+    let mut buf = Vec::new();
+    let header_end = loop {
+        let mut chunk = [0u8; 8192];
+        let read = stream.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..read]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 10 * 1024 * 1024 {
+            return None;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+    let mut headers = Vec::new();
+    let mut content_length = 0usize;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim().to_string();
+            let value = value.trim().to_string();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.parse().unwrap_or(0);
+            }
+            headers.push((name, value));
+        }
+    }
+    while buf.len() < header_end + content_length {
+        let mut chunk = [0u8; 8192];
+        let read = stream.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..read]);
+    }
+    let body = if content_length > 0 {
+        buf[header_end..(header_end + content_length).min(buf.len())].to_vec()
+    } else {
+        Vec::new()
+    };
+    Some((method, path, headers, body))
+}
+
+struct UpstreamReply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+async fn forward_upstream(
+    client: &reqwest::Client,
+    upstream_port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<UpstreamReply, String> {
+    let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
+    let url = format!("http://127.0.0.1:{upstream_port}{path}");
+    let mut request = client.request(method, url);
+    for (name, value) in headers {
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host" | "connection" | "content-length" | "transfer-encoding" | "accept-encoding"
+        ) {
+            continue;
+        }
+        request = request.header(name, value);
+    }
+    if !body.is_empty() {
+        request = request.body(body.to_vec());
+    }
+    let response = request.send().await.map_err(|e| e.to_string())?;
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                value.to_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    let body = response.bytes().await.map_err(|e| e.to_string())?.to_vec();
+    Ok(UpstreamReply {
+        status,
+        headers,
+        body,
+    })
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+) {
+    let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        409 => "Conflict",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "OK",
+    };
+    let mut out = format!("HTTP/1.1 {status} {reason}\r\n");
+    for (name, value) in headers {
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "content-length" | "transfer-encoding" | "connection"
+        ) {
+            continue;
+        }
+        out.push_str(&format!("{name}: {value}\r\n"));
+    }
+    out.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
+    let _ = stream.write_all(out.as_bytes()).await;
+    let _ = stream.write_all(body).await;
+    let _ = stream.flush().await;
+}
+
+async fn handle_relay_connection(
+    mut stream: TcpStream,
+    upstream_port: u16,
+    inner: Arc<Mutex<RelayInner>>,
+) {
+    let Some((method, path, headers, body)) = read_http_request(&mut stream).await else {
+        return;
+    };
+    let action = take_rule(&inner, &method, &path);
+    let idx = push_entry(
+        &inner,
+        RelayEntry {
+            method: method.clone(),
+            path: path.clone(),
+            upstream_status: None,
+        },
+    );
+    if matches!(action, Some(RuleAction::DropBeforeUpstream)) {
+        drop(stream);
+        return;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .expect("relay reqwest client");
+    match forward_upstream(&client, upstream_port, &method, &path, &headers, &body).await {
+        Ok(reply) => {
+            let status = reply.status;
+            update_entry(&inner, idx, |entry| {
+                entry.upstream_status = Some(status);
+            });
+            if let Some(RuleAction::Delay(delay)) = action {
+                tokio::time::sleep(delay).await;
+            }
+            write_http_response(&mut stream, status, &reply.headers, &reply.body).await;
+        }
+        Err(error) => {
+            if let Some(RuleAction::Delay(delay)) = action {
+                tokio::time::sleep(delay).await;
+            }
+            write_http_response(
+                &mut stream,
+                502,
+                &[("Content-Type".to_string(), "text/plain".to_string())],
+                error.as_bytes(),
+            )
+            .await;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MCP client and daemon fixture
+// ---------------------------------------------------------------------------
+
+struct ToolReply {
+    text: String,
+    is_error: bool,
+}
+
+struct McpClient {
+    lines: Lines<BufReader<ReadHalf<DuplexStream>>>,
+    writer: WriteHalf<DuplexStream>,
+    server: tokio::task::JoinHandle<()>,
+    next_id: u64,
+}
+
+impl McpClient {
+    async fn connect(server: SymForgeServer) -> Self {
+        let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+        let server_task = tokio::spawn(async move {
+            let service = rmcp::serve_server(server, server_io)
+                .await
+                .expect("serve MCP");
+            let _ = service.waiting().await;
+        });
+        let (reader, writer) = tokio::io::split(client_io);
+        let mut client = Self {
+            lines: BufReader::new(reader).lines(),
+            writer,
+            server: server_task,
+            next_id: 1,
+        };
+        let init = client
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "recovery-bounds-test", "version": "0.1.0"},
+                }),
+            )
+            .await;
+        assert!(init.get("result").is_some(), "initialize failed: {init}");
+        let _ = client
+            .write(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .await;
+        client
+    }
+
+    async fn write(&mut self, request: Value) -> std::io::Result<()> {
+        self.writer
+            .write_all(format!("{request}\n").as_bytes())
+            .await?;
+        self.writer.flush().await
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await
+            .expect("write MCP request");
+        let line = tokio::time::timeout(Duration::from_secs(40), self.lines.next_line())
+            .await
+            .expect("MCP response timeout")
+            .expect("MCP response stream")
+            .expect("MCP response line");
+        let response: Value = serde_json::from_str(&line).expect("decode MCP response");
+        assert_eq!(response["id"], id, "MCP response id mismatch: {response}");
+        response
+    }
+
+    fn reply_from_result(result: &Value) -> ToolReply {
+        let mut text = String::new();
+        if let Some(blocks) = result.get("content").and_then(Value::as_array) {
+            for block in blocks {
+                if let Some(chunk) = block.get("text").and_then(Value::as_str) {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(chunk);
+                }
+            }
+        }
+        ToolReply {
+            text,
+            is_error: result
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }
+    }
+
+    async fn call(&mut self, name: &str, arguments: Value) -> ToolReply {
+        let response = self
+            .request("tools/call", json!({"name": name, "arguments": arguments}))
+            .await;
+        let result = response
+            .get("result")
+            .unwrap_or_else(|| panic!("MCP tools/call {name} returned error: {response}"));
+        Self::reply_from_result(result)
+    }
+
+    async fn call_two_concurrent(
+        &mut self,
+        first: (&str, Value),
+        second: (&str, Value),
+        gap: Duration,
+    ) -> (ToolReply, ToolReply) {
+        let id1 = self.next_id;
+        self.next_id += 1;
+        self.write(json!({
+            "jsonrpc": "2.0",
+            "id": id1,
+            "method": "tools/call",
+            "params": {"name": first.0, "arguments": first.1}
+        }))
+        .await
+        .expect("write first concurrent MCP request");
+        tokio::time::sleep(gap).await;
+        let id2 = self.next_id;
+        self.next_id += 1;
+        self.write(json!({
+            "jsonrpc": "2.0",
+            "id": id2,
+            "method": "tools/call",
+            "params": {"name": second.0, "arguments": second.1}
+        }))
+        .await
+        .expect("write second concurrent MCP request");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        let mut r1 = None;
+        let mut r2 = None;
+        while r1.is_none() || r2.is_none() {
+            let line = tokio::time::timeout_at(deadline, self.lines.next_line())
+                .await
+                .expect("concurrent MCP response timeout")
+                .expect("concurrent MCP response stream")
+                .expect("concurrent MCP response line");
+            let response: Value =
+                serde_json::from_str(&line).expect("decode concurrent MCP response");
+            let id = response["id"].as_u64().expect("concurrent response id");
+            let result = response
+                .get("result")
+                .unwrap_or_else(|| panic!("concurrent MCP call returned error: {response}"));
+            let reply = Self::reply_from_result(result);
+            if id == id1 {
+                r1 = Some(reply);
+            } else if id == id2 {
+                r2 = Some(reply);
+            }
+        }
+        (r1.unwrap(), r2.unwrap())
+    }
+
+    async fn close(mut self) {
+        let _ = self.writer.shutdown().await;
+        drop(self.writer);
+        drop(self.lines);
+        let _ = self.server.await;
+    }
+}
+
+struct Harness {
+    _root: TempDir,
+    daemon_home: TempDir,
+    daemon: Option<DaemonHandle>,
+    relay: Relay,
+    session: DaemonSessionClient,
+    mcp: McpClient,
+    a_dir: PathBuf,
+    b_dir: PathBuf,
+    b_id: String,
+}
+
+impl Harness {
+    async fn start(activate_b: bool) -> Self {
+        let root = TempDir::new().expect("fixture root");
+        let a_dir = root.path().join("home_a");
+        let b_dir = root.path().join("b_sibling");
+        write_fixture(
+            &a_dir,
+            "src/home.rs",
+            "pub fn home_target() -> i32 {\n    1\n}\n\npub fn home_caller() -> i32 {\n    home_target()\n}\n",
+        );
+        write_fixture(
+            &b_dir,
+            "src/lib.rs",
+            "pub fn sibling_target(x: i32) -> i32 {\n    x + 1\n}\n\npub fn sibling_caller() -> i32 {\n    sibling_target(41)\n}\n",
+        );
+        let daemon_home = TempDir::new().expect("daemon home");
+        let control_state = ControlStateDir::new(daemon_home.path().to_path_buf());
+        let daemon = spawn_daemon_at("127.0.0.1", &control_state)
+            .await
+            .expect("spawn private daemon");
+        let relay = Relay::start(daemon.port).await;
+        set_recorded_port(daemon_home.path(), relay.port);
+        let session = connect_existing_session_at(
+            &a_dir,
+            "recovery-bounds-test",
+            Some(std::process::id()),
+            &control_state,
+        )
+        .await
+        .expect("connect session")
+        .expect("session available");
+        assert_eq!(session.port(), Some(relay.port));
+        let server = SymForgeServer::new_daemon_proxy(session.clone()).with_stdio_transport_lane();
+        let mut mcp = McpClient::connect(server).await;
+        let open_reply = mcp
+            .call(
+                "index_folder",
+                if activate_b {
+                    json!({"path": b_dir.display().to_string()})
+                } else {
+                    json!({"path": b_dir.display().to_string(), "add": true})
+                },
+            )
+            .await;
+        assert!(
+            !open_reply.is_error && open_reply.text.contains("Indexed"),
+            "open sibling B failed: is_error={} text={}",
+            open_reply.is_error,
+            open_reply.text
+        );
+        let b_id = daemon
+            .state
+            .list_projects()
+            .into_iter()
+            .find(|project| project.project_name == "b_sibling")
+            .unwrap_or_else(|| panic!("sibling B project missing from daemon inventory"))
+            .project_id;
+        Self {
+            _root: root,
+            daemon_home,
+            daemon: Some(daemon),
+            relay,
+            session,
+            mcp,
+            a_dir,
+            b_dir,
+            b_id,
+        }
+    }
+
+    async fn read_direct(&mut self, project: Option<String>) -> ToolReply {
+        let mut args = json!({"name": "sibling_target"});
+        if let Some(project) = project {
+            args["project"] = json!(project);
+        }
+        self.mcp.call("find_references", args).await
+    }
+
+    async fn read_code(&mut self, project: Option<String>) -> ToolReply {
+        let mut args = json!({"code": "find_references(name='sibling_target')"});
+        if let Some(project) = project {
+            args["project"] = json!(project);
+        }
+        self.mcp.call("code_execute", args).await
+    }
+
+    fn stop_daemon(&mut self) {
+        if let Some(daemon) = self.daemon.take() {
+            let _ = daemon.shutdown_tx.send(());
+        }
+    }
+
+    async fn finish(mut self) {
+        self.mcp.close().await;
+        let _ = self.session.close().await;
+        if let Some(daemon) = self.daemon.take() {
+            let _ = daemon.shutdown_tx.send(());
+        }
+        self.relay.shutdown().await;
+        let _ = (&self.daemon_home, &self.a_dir, &self.b_dir);
+    }
+}
+
+fn write_fixture(root: &Path, relative: &str, text: &str) {
+    let path = root.join(relative);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create fixture parent");
+    }
+    std::fs::write(path, text).expect("write fixture file");
+}
+
+fn set_recorded_port(daemon_home: &Path, port: u16) {
+    let dir = daemon_home.join("daemon");
+    let mut found = false;
+    for entry in std::fs::read_dir(&dir).expect("read daemon state dir") {
+        let entry = entry.expect("state entry");
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with(".port") {
+            std::fs::write(entry.path(), port.to_string()).expect("rewrite daemon port file");
+            found = true;
+        }
+    }
+    assert!(found, "daemon port file under {} not found", dir.display());
+}
+
+async fn wait_for_port_closed(port: u16) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "port {port} did not close within 5s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn assert_b_references(reply: &ToolReply, label: &str) {
+    let text = reply.text.to_ascii_lowercase();
+    assert!(
+        text.contains("sibling_target") && text.contains("src/lib.rs"),
+        "{label}: expected sibling B references, got is_error={} text={}",
+        reply.is_error,
+        reply.text
+    );
+    assert!(
+        !text.contains("home_target") && !text.contains("src/home.rs"),
+        "{label}: response substituted HOME for sibling B: {}",
+        reply.text
+    );
+}
+
+fn bounded_retryable_problem(reply: &ToolReply, b_id: &str, elapsed: Duration) -> Option<String> {
+    let text = &reply.text;
+    let lower = text.to_ascii_lowercase();
+    let mut problems = Vec::new();
+    if elapsed > MAX_RECOVERY_WAIT {
+        problems.push(format!(
+            "read waited {}ms (limit {}ms)",
+            elapsed.as_millis(),
+            MAX_RECOVERY_WAIT.as_millis()
+        ));
+    }
+    let names_project = lower.contains(&b_id.to_ascii_lowercase()) || lower.contains("b_sibling");
+    if !names_project {
+        problems.push(format!("does not name affected project {b_id}/b_sibling"));
+    }
+    let did_not_run = [
+        "did not run",
+        "was not run",
+        "not run",
+        "did not execute",
+        "not executed",
+        "not started",
+        "didn't run",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if !did_not_run {
+        problems.push("does not say the read did not run".to_string());
+    }
+    let retryable = [
+        "retry",
+        "try again",
+        "pending",
+        "recover",
+        "after the daemon",
+        "once the daemon",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if !retryable {
+        problems.push("does not give a retryable recovery hint".to_string());
+    }
+    if lower.contains("src/lib.rs") || lower.contains("sibling_target") {
+        problems.push("reported references despite saying recovery was bounded".to_string());
+    }
+    if lower.contains("home_target") || lower.contains("src/home.rs") {
+        problems.push("response substituted HOME for sibling B".to_string());
+    }
+    if problems.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "{}; is_error={} text={}",
+            problems.join("; "),
+            reply.is_error,
+            text
+        ))
+    }
+}
+
+fn count_requests(entries: &[RelayEntry], method: &str, suffix: &str) -> usize {
+    entries
+        .iter()
+        .filter(|entry| entry.method == method && entry.path.ends_with(suffix))
+        .count()
+}
+
+fn count_session_closes(entries: &[RelayEntry]) -> usize {
+    entries
+        .iter()
+        .filter(|entry| entry.method == "DELETE" && entry.path.starts_with("/v1/sessions/"))
+        .count()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn dead_daemon_endpoint_with_sibling_returns_bounded_retryable_result() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let _autospawn = stel_surface_env::EnvVarGuard::set("SYMFORGE_DAEMON_AUTOSPAWN", "off");
+
+    for code_mode in [false, true] {
+        let mut harness = Harness::start(code_mode).await;
+        let warm = if code_mode {
+            harness.read_code(None).await
+        } else {
+            harness.read_direct(Some(harness.b_id.clone())).await
+        };
+        assert_b_references(&warm, "dead-endpoint warm read");
+
+        let daemon_port = harness.daemon.as_ref().expect("daemon running").port;
+        harness.stop_daemon();
+        wait_for_port_closed(daemon_port).await;
+
+        let started = Instant::now();
+        let reply = if code_mode {
+            harness.read_code(None).await
+        } else {
+            harness.read_direct(Some(harness.b_id.clone())).await
+        };
+        let elapsed = started.elapsed();
+        let b_id = harness.b_id.clone();
+        harness.finish().await;
+        if let Some(problem) = bounded_retryable_problem(&reply, &b_id, elapsed) {
+            panic!(
+                "dead endpoint {} path: {problem}",
+                if code_mode { "Code Mode" } else { "direct" }
+            );
+        }
+    }
+}
+
+async fn run_stall_case(code_mode: bool, stall: &'static str) -> Result<(), String> {
+    let mut harness = Harness::start(code_mode).await;
+    let warm = if code_mode {
+        harness.read_code(None).await
+    } else {
+        harness.read_direct(Some(harness.b_id.clone())).await
+    };
+    assert_b_references(&warm, &format!("{stall}/{code_mode} warm read"));
+
+    let trigger_path = if code_mode {
+        "/code-query"
+    } else {
+        "/tools/find_references"
+    };
+    harness.relay.add_rule(
+        "POST",
+        PathMatch::EndsWith(trigger_path.to_string()),
+        RuleAction::DropBeforeUpstream,
+        1,
+    );
+    match stall {
+        "session_open" => harness.relay.add_rule(
+            "POST",
+            PathMatch::EndsWith("/v1/sessions/open".to_string()),
+            RuleAction::Delay(STALL_DELAY),
+            1,
+        ),
+        "sibling_restore" => harness.relay.add_rule(
+            "POST",
+            PathMatch::EndsWith("/tools/index_folder".to_string()),
+            RuleAction::Delay(STALL_DELAY),
+            1,
+        ),
+        "stale_close" => harness.relay.add_rule(
+            "DELETE",
+            PathMatch::StartsWith("/v1/sessions/".to_string()),
+            RuleAction::Delay(STALL_DELAY),
+            1,
+        ),
+        other => panic!("unknown stall kind {other}"),
+    }
+
+    let started = Instant::now();
+    let reply = if code_mode {
+        harness.read_code(None).await
+    } else {
+        harness.read_direct(Some(harness.b_id.clone())).await
+    };
+    let elapsed = started.elapsed();
+    let b_id = harness.b_id.clone();
+    let entries = harness.relay.entries();
+
+    if let Some(problem) = bounded_retryable_problem(&reply, &b_id, elapsed) {
+        let _ = harness.finish().await;
+        return Err(format!(
+            "{stall} ({}): {problem}; relay paths={:?}",
+            if code_mode { "code" } else { "direct" },
+            entries
+                .iter()
+                .map(|entry| format!("{} {}", entry.method, entry.path))
+                .collect::<Vec<_>>()
+        ));
+    }
+
+    // After the one-shot stall is cleared, the same read must recover with B's
+    // references and still never substitute HOME.
+    harness.relay.clear_rules();
+    let later = if code_mode {
+        harness.read_code(None).await
+    } else {
+        harness.read_direct(Some(harness.b_id.clone())).await
+    };
+    assert_b_references(&later, &format!("{stall}/{code_mode} later read"));
+    harness.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn slow_recovery_phases_return_bounded_retryable_results_and_later_read_recovers() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+
+    let mut failures = Vec::new();
+    for stall in ["session_open", "sibling_restore", "stale_close"] {
+        for code_mode in [false, true] {
+            if let Err(error) = run_stall_case(code_mode, stall).await {
+                failures.push(error);
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "bounded recovery stall failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn concurrent_callers_share_one_recovery_and_both_answer_truthfully() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+
+    for code_mode in [false, true] {
+        let mut harness = Harness::start(false).await;
+        let warm = if code_mode {
+            harness.read_code(Some(harness.b_id.clone())).await
+        } else {
+            harness.read_direct(Some(harness.b_id.clone())).await
+        };
+        assert_b_references(&warm, "concurrent warm read");
+
+        let trigger_path = if code_mode {
+            "/code-query"
+        } else {
+            "/tools/find_references"
+        };
+        harness.relay.add_rule(
+            "POST",
+            PathMatch::EndsWith(trigger_path.to_string()),
+            RuleAction::DropBeforeUpstream,
+            1,
+        );
+        harness.relay.add_rule(
+            "POST",
+            PathMatch::EndsWith("/v1/sessions/open".to_string()),
+            RuleAction::Delay(CONCURRENT_DELAY),
+            1,
+        );
+        let mark = harness.relay.mark();
+        let b_id = harness.b_id.clone();
+        let first = if code_mode {
+            (
+                "code_execute",
+                json!({"project": b_id, "code": "find_references(name='sibling_target')"}),
+            )
+        } else {
+            (
+                "find_references",
+                json!({"name": "sibling_target", "project": b_id}),
+            )
+        };
+        let second = first.clone();
+        let (reply1, reply2) = harness
+            .mcp
+            .call_two_concurrent(first, second, Duration::from_millis(150))
+            .await;
+        let entries = harness.relay.entries_since(mark);
+        harness.finish().await;
+
+        assert_b_references(&reply1, "concurrent first caller");
+        assert_b_references(&reply2, "concurrent second caller");
+        let session_opens = count_requests(&entries, "POST", "/v1/sessions/open");
+        let restores = count_requests(&entries, "POST", "/tools/index_folder");
+        assert_eq!(
+            session_opens, 1,
+            "concurrent callers must share one recovery session open; entries={entries:?}"
+        );
+        assert_eq!(
+            restores, 1,
+            "concurrent callers must share one sibling restore; entries={entries:?}"
+        );
+        let _ = count_session_closes(&entries);
+    }
+}
