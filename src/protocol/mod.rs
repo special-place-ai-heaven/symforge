@@ -227,6 +227,10 @@ pub struct SymForgeServer {
     /// `index_folder` rebinds the server to a new workspace.
     pub(crate) repo_root: Arc<RwLock<Option<PathBuf>>>,
     pub(crate) code_mode_activation_lane: Arc<tokio::sync::Mutex<()>>,
+    /// Session-scoped opened secondary checkout state for standalone Code Mode.
+    /// Shared across server clones in one long-lived stdio session; dropped or
+    /// cleared on project switch/teardown so resources are bounded and released.
+    pub(crate) shared_read_checkout_cache: Arc<crate::codemode::backend::SharedCheckoutCache>,
     /// Persistence placement selected for the currently bound project.
     ///
     /// Kept beside `repo_root` so checkpoint/reset paths consume the same typed
@@ -447,6 +451,9 @@ impl SymForgeServer {
             watcher_handle: Arc::new(Mutex::new(None)),
             repo_root: Arc::new(RwLock::new(repo_root)),
             code_mode_activation_lane: Arc::new(tokio::sync::Mutex::new(())),
+            shared_read_checkout_cache: Arc::new(
+                crate::codemode::backend::SharedCheckoutCache::new(),
+            ),
             state_placement: Arc::new(RwLock::new(state_placement)),
             control_state_dir: crate::paths::process_control_state_placement()
                 .directory()
@@ -528,6 +535,9 @@ impl SymForgeServer {
             watcher_handle: Arc::new(Mutex::new(None)),
             repo_root: Arc::new(RwLock::new(repo_root)),
             code_mode_activation_lane: Arc::new(tokio::sync::Mutex::new(())),
+            shared_read_checkout_cache: Arc::new(
+                crate::codemode::backend::SharedCheckoutCache::new(),
+            ),
             state_placement: Arc::new(RwLock::new(state_placement)),
             control_state_dir: Some(daemon_client.control_state_dir().clone()),
             persistence_health: Arc::new(RwLock::new(persistence_health)),
@@ -821,7 +831,15 @@ impl SymForgeServer {
     }
 
     pub(crate) fn set_repo_root(&self, repo_root: Option<PathBuf>) {
-        *self.repo_root.write() = repo_root.clone();
+        let changed = {
+            let mut bound = self.repo_root.write();
+            let changed = *bound != repo_root;
+            *bound = repo_root.clone();
+            changed
+        };
+        if changed {
+            self.shared_read_checkout_cache.clear();
+        }
         if self.analytics_recorder.read().status().disabled {
             let state_dir = self.capture_project_state_dir();
             *self.analytics_recorder.write() = disabled_analytics_recorder(state_dir.as_ref());
