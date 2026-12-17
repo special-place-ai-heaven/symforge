@@ -54,11 +54,14 @@ pub fn run_main(args: Vec<OsString>) -> anyhow::Result<MainExit> {
             code_skill,
             skill_only,
             surface,
+            user_scope,
         }) => {
             if scan {
                 cli::init::run_scan(apply, serve_url, serve_key)
             } else {
-                cli::init::run_init_with_options(client, code_skill, skill_only, surface)
+                cli::init::run_init_with_options_scoped(
+                    client, code_skill, skill_only, surface, user_scope,
+                )
             }
         }
         Some(cli::Commands::Daemon) => run_daemon(),

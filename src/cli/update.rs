@@ -765,13 +765,18 @@ impl UpdateOps for RealUpdateOps {
             &mut self.journal,
         )
         .with_context(|| format!("swapping the staged files into {}", live_wrapper.display()))?;
-        Ok(match std::fs::remove_dir_all(&self.staging) {
-            Ok(()) => Vec::new(),
-            Err(error) => vec![format!(
+        let mut notes: Vec<String> = self
+            .journal
+            .iter()
+            .map(|(live, _)| format!("wrote {}", live.display()))
+            .collect();
+        if let Err(error) = std::fs::remove_dir_all(&self.staging) {
+            notes.push(format!(
                 "skipped: removing the staging directory {}: {error}",
                 self.staging.display()
-            )],
-        })
+            ));
+        }
+        Ok(notes)
     }
 
     fn roll_back(&mut self) -> anyhow::Result<()> {
@@ -922,20 +927,12 @@ impl UpdateOps for RealUpdateOps {
 
     fn reregister(&mut self, target: Target) -> anyhow::Result<()> {
         // The NEW binary writes the registration (this process is still the old
-        // one). It runs from the home directory with no workspace override, so
-        // no project-local file is written and the caller's cwd is never
-        // captured as a workspace root.
-        let status = crate::process_util::hidden_command(&self.live_binary)
-            .args(["init", "--client", target.slug])
-            .args(
-                self.surface
-                    .map(|s| ["--surface", s.as_str()])
-                    .into_iter()
-                    .flatten(),
-            )
+        // one). User-scope mode makes init write only user-profile harness files:
+        // it never repairs project-scope files at the home folder, and the
+        // caller's cwd is never captured as a workspace root.
+        let mut command = reregister_command(&self.live_binary, target.slug, self.surface);
+        let status = command
             .current_dir(&self.home)
-            .env_remove(crate::discovery::WORKSPACE_ROOT_ENV)
-            .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .status()
@@ -1562,7 +1559,7 @@ pub fn run_update(surface: Option<crate::cli::InitSurface>) -> anyhow::Result<()
         "symforge update: could not resolve the npm global prefix (`npm prefix -g` failed or \
          named no existing directory); is npm on PATH?",
     )?;
-    let home = dirs::home_dir().context("cannot determine home directory")?;
+    let home = crate::cli::init::resolve_user_home_dir()?;
     let _lock = lock_update(&npm_prefix)?;
     let mut ops = RealUpdateOps::new(os, platform_package, npm_prefix, home);
     ops.mismatch = mismatch;
@@ -1904,6 +1901,59 @@ fn roll_back(
             "symforge update failed, and restoring the previous version failed too: {restore:#}"
         )),
     }
+}
+
+/// Build the child command `update` uses to re-register one harness. It runs
+/// the NEW binary's `init` in explicit user-scope mode: user-profile files only,
+/// never project-scope repair or project-local writes. The env flag keeps an
+/// older live binary (which ignores unknown env) runnable instead of failing
+/// its argument parser on a new CLI switch.
+fn reregister_command(
+    live_binary: &Path,
+    slug: &str,
+    surface: Option<crate::cli::InitSurface>,
+) -> std::process::Command {
+    let mut command = crate::process_util::hidden_command(live_binary);
+    command
+        .args(["init", "--client", slug])
+        .args(
+            surface
+                .map(|s| ["--surface", s.as_str()])
+                .into_iter()
+                .flatten(),
+        )
+        .env(crate::cli::init::USER_SCOPE_ENV, "1")
+        .env_remove(crate::discovery::WORKSPACE_ROOT_ENV)
+        .stdin(Stdio::null());
+    command
+}
+
+/// Test seam: run the same re-registration child `update` spawns, with an
+/// explicit working folder (which may stand for an old real profile) and
+/// captured output. The child resolves its own home from HOME / USERPROFILE,
+/// so tests can redirect it to a throwaway folder and assert the working folder
+/// is untouched. Returns stdout followed by stderr on success.
+#[cfg(feature = "__test-internals")]
+pub fn reregister_harness_for_test(
+    live_binary: &Path,
+    current_dir: &Path,
+    slug: &str,
+    surface: Option<crate::cli::InitSurface>,
+) -> anyhow::Result<String> {
+    let output = reregister_command(live_binary, slug, surface)
+        .current_dir(current_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .with_context(|| format!("starting `{} init --client {slug}`", live_binary.display()))?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    anyhow::ensure!(
+        output.status.success(),
+        "`symforge init --client {slug}` exited with {}: {text}",
+        output.status
+    );
+    Ok(text)
 }
 
 fn invocation_text(program: &str, args: &[&str]) -> String {
