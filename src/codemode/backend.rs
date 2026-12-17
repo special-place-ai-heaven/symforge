@@ -1065,6 +1065,8 @@ fn execute_value_on_generation(
                 .map_err(CodeBackendError::invalid_args)?;
 
             completeness.omitted_rows = exec.result.overflow_count;
+            completeness.unparsed_files = exec.result.unparsed_files;
+            completeness.omitted_rows_inexact = exec.result.unparsed_files != 0;
             let withheld_paths = crate::live_index::search::code_mode_withheld_in_scope(
                 &generation.live,
                 &crate::live_index::search::TextSearchOptions {
