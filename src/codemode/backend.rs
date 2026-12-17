@@ -370,13 +370,18 @@ impl CachedCheckout {
 struct CheckoutFlight {
     result: Mutex<Option<Result<Arc<CachedCheckout>, CodeBackendError>>>,
     ready: Condvar,
+    /// Request sequence at which this flight's scan/open work began. A reader
+    /// may consume this result only when this sequence is at or after the
+    /// reader's own arrival sequence.
+    scan_started_seq: u64,
 }
 
 impl CheckoutFlight {
-    fn new() -> Self {
+    fn new(scan_started_seq: u64) -> Self {
         Self {
             result: Mutex::new(None),
             ready: Condvar::new(),
+            scan_started_seq,
         }
     }
 
@@ -400,12 +405,17 @@ impl CheckoutFlight {
 struct CheckoutCacheSlot {
     checkout: Arc<CachedCheckout>,
     last_used: u64,
+    /// Arrival sequence at which the scan validating this cached checkout
+    /// started. Late wakers whose request predates that scan can reuse it
+    /// without starting a redundant scan.
+    scan_started_seq: u64,
 }
 
 struct CheckoutCacheState {
     entries: HashMap<(PathBuf, bool), CheckoutCacheSlot>,
     flights: HashMap<(PathBuf, bool), Arc<CheckoutFlight>>,
     clock: u64,
+    request_seq: u64,
     generation: u64,
 }
 
@@ -414,9 +424,19 @@ struct CheckoutCacheState {
 /// authority wrappers are created per script/request. Every lookup revalidates
 /// the physical root and disk fingerprint before reuse, and concurrent opens
 /// of one canonical root share a single in-flight leader.
-pub(crate) struct SharedCheckoutCache {
-    state: Mutex<CheckoutCacheState>,
+mod shared_checkout_cache_type {
+    use super::CheckoutCacheState;
+    use parking_lot::Mutex;
+
+    pub struct SharedCheckoutCache {
+        pub(super) state: Mutex<CheckoutCacheState>,
+    }
 }
+
+#[cfg(not(feature = "__test-internals"))]
+pub(crate) use shared_checkout_cache_type::SharedCheckoutCache;
+#[cfg(feature = "__test-internals")]
+pub use shared_checkout_cache_type::SharedCheckoutCache;
 
 impl Default for SharedCheckoutCache {
     fn default() -> Self {
@@ -425,12 +445,23 @@ impl Default for SharedCheckoutCache {
 }
 
 impl SharedCheckoutCache {
+    #[cfg(not(feature = "__test-internals"))]
     pub(crate) fn new() -> Self {
+        Self::new_inner()
+    }
+
+    #[cfg(feature = "__test-internals")]
+    pub fn new() -> Self {
+        Self::new_inner()
+    }
+
+    fn new_inner() -> Self {
         Self {
             state: Mutex::new(CheckoutCacheState {
                 entries: HashMap::new(),
                 flights: HashMap::new(),
                 clock: 0,
+                request_seq: 0,
                 generation: 0,
             }),
         }
@@ -481,88 +512,177 @@ impl SharedCheckoutCache {
         force_refresh: bool,
     ) -> Result<Arc<CachedCheckout>, CodeBackendError> {
         let key = (root.to_path_buf(), ephemeral);
-        let (flight, is_leader, existing, generation) = {
+        // Each reader captures its own arrival sequence once. A scan/flight
+        // may satisfy this reader only when the scan started at or after this
+        // sequence; an older flight is waited out and the reader checks again
+        // (or starts the next scan). Retries keep the original arrival
+        // sequence so readers waiting on one scan can all share the next one.
+        let request_seq = {
             let mut state = self.state.lock();
-            if let Some(flight) = state.flights.get(&key) {
-                (Arc::clone(flight), false, None, state.generation)
-            } else {
-                let flight = Arc::new(CheckoutFlight::new());
-                state.flights.insert(key.clone(), Arc::clone(&flight));
-                let existing = state
-                    .entries
-                    .get(&key)
-                    .map(|slot| Arc::clone(&slot.checkout));
-                let generation = state.generation;
-                (flight, true, existing, generation)
-            }
+            state.request_seq = state.request_seq.wrapping_add(1);
+            state.request_seq
         };
-
-        if !is_leader {
-            let checkout = flight.wait()?;
-            if checkout.root_identity != authority.admission_root()
-                || authority.verify_physical_root_anchor().is_err()
-            {
-                return Err(checkout_root_changed_refusal());
-            }
-            return Ok(checkout);
-        }
-
-        let result = if let Some(existing) = existing {
-            if existing.root_identity == authority.admission_root()
-                && authority.verify_physical_root_anchor().is_ok()
-            {
-                let observed = compute_checkout_fingerprint(root, &existing.exclusions)
-                    .map_err(|_| checkout_open_refusal())?;
-                if !force_refresh
-                    && observed == existing.fingerprint
-                    && existing.index.published_generation().live.index_state() == IndexState::Ready
+        loop {
+            let mut reusable_existing: Option<Arc<CachedCheckout>> = None;
+            let (flight, is_leader, existing, generation) = {
+                let mut state = self.state.lock();
+                if let Some(flight) = state.flights.get(&key) {
+                    (Some(Arc::clone(flight)), false, None, state.generation)
+                } else if !force_refresh
+                    && let Some(slot) = state.entries.get(&key)
+                    && slot.scan_started_seq >= request_seq
+                    && checkout_index_reusable(&slot.checkout.index)
                 {
-                    Ok(Arc::clone(&existing))
+                    reusable_existing = Some(Arc::clone(&slot.checkout));
+                    (None, false, None, state.generation)
                 } else {
-                    refresh_checkout_state(&existing, root, &authority, &observed)
+                    state.request_seq = state.request_seq.wrapping_add(1);
+                    let scan_started_seq = state.request_seq;
+                    let flight = Arc::new(CheckoutFlight::new(scan_started_seq));
+                    state.flights.insert(key.clone(), Arc::clone(&flight));
+                    let existing = state
+                        .entries
+                        .get(&key)
+                        .map(|slot| Arc::clone(&slot.checkout));
+                    let generation = state.generation;
+                    (Some(flight), true, existing, generation)
+                }
+            };
+            if let Some(checkout) = reusable_existing {
+                if checkout.root_identity != authority.admission_root()
+                    || authority.verify_physical_root_anchor().is_err()
+                {
+                    return Err(checkout_root_changed_refusal());
+                }
+                return Ok(checkout);
+            }
+            let flight = flight.expect("acquire action selected a flight");
+            if !is_leader {
+                let result = flight.wait();
+                if flight.scan_started_seq < request_seq {
+                    // This scan started before our request; do not serve its
+                    // result. Loop to reuse a newer completed scan or lead one.
+                    continue;
+                }
+                let checkout = result?;
+                if checkout.root_identity != authority.admission_root()
+                    || authority.verify_physical_root_anchor().is_err()
+                {
+                    return Err(checkout_root_changed_refusal());
+                }
+                return Ok(checkout);
+            }
+
+            let mut leader = CheckoutFlightLeaderGuard::new(
+                self,
+                key.clone(),
+                Arc::clone(&flight),
+                generation,
+                flight.scan_started_seq,
+            );
+            #[cfg(feature = "__test-internals")]
+            maybe_panic_checkout_flight_leader_for_test(root);
+
+            let result = if let Some(existing) = existing {
+                if existing.root_identity == authority.admission_root()
+                    && authority.verify_physical_root_anchor().is_ok()
+                {
+                    let observed = compute_checkout_fingerprint(root, &existing.exclusions)
+                        .map_err(|_| checkout_open_refusal())?;
+                    if !force_refresh
+                        && observed == existing.fingerprint
+                        && checkout_index_reusable(&existing.index)
+                    {
+                        Ok(Arc::clone(&existing))
+                    } else {
+                        refresh_checkout_state(&existing, root, &authority, &observed)
+                    }
+                } else {
+                    open_checkout_state(root, binding, ephemeral, &authority)
                 }
             } else {
                 open_checkout_state(root, binding, ephemeral, &authority)
-            }
-        } else {
-            open_checkout_state(root, binding, ephemeral, &authority)
-        };
+            };
 
+            leader.finish(&result);
+            return result;
+        }
+    }
+}
+
+/// Leader cleanup guard: normal completion publishes the result and removes
+/// the flight; early `?` returns and panics still remove this flight (if it is
+/// still the registered one) and wake every waiter with a refusal so later
+/// readers can retry instead of waiting forever on a poisoned flight.
+struct CheckoutFlightLeaderGuard<'a> {
+    cache: &'a SharedCheckoutCache,
+    key: (PathBuf, bool),
+    flight: Arc<CheckoutFlight>,
+    generation: u64,
+    scan_started_seq: u64,
+    completed: bool,
+}
+
+impl<'a> CheckoutFlightLeaderGuard<'a> {
+    fn new(
+        cache: &'a SharedCheckoutCache,
+        key: (PathBuf, bool),
+        flight: Arc<CheckoutFlight>,
+        generation: u64,
+        scan_started_seq: u64,
+    ) -> Self {
+        Self {
+            cache,
+            key,
+            flight,
+            generation,
+            scan_started_seq,
+            completed: false,
+        }
+    }
+
+    fn finish(&mut self, result: &Result<Arc<CachedCheckout>, CodeBackendError>) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
         let mut evicted = Vec::new();
-        let current_flight = {
-            let mut state = self.state.lock();
+        {
+            let mut state = self.cache.state.lock();
             let current = state
                 .flights
-                .get(&key)
-                .is_some_and(|current| Arc::ptr_eq(current, &flight));
+                .get(&self.key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.flight));
             if current {
-                state.flights.remove(&key);
-                if state.generation == generation {
-                    match &result {
+                state.flights.remove(&self.key);
+                if state.generation == self.generation {
+                    match result {
                         Ok(checkout) => {
                             state.clock = state.clock.wrapping_add(1);
                             let now = state.clock;
                             if state
                                 .entries
-                                .get(&key)
+                                .get(&self.key)
                                 .is_some_and(|slot| Arc::ptr_eq(&slot.checkout, checkout))
                             {
-                                if let Some(slot) = state.entries.get_mut(&key) {
+                                if let Some(slot) = state.entries.get_mut(&self.key) {
                                     slot.last_used = now;
+                                    slot.scan_started_seq = self.scan_started_seq;
                                 }
                             } else {
                                 state.entries.insert(
-                                    key.clone(),
+                                    self.key.clone(),
                                     CheckoutCacheSlot {
                                         checkout: Arc::clone(checkout),
                                         last_used: now,
+                                        scan_started_seq: self.scan_started_seq,
                                     },
                                 );
                                 while state.entries.len() > MAX_SHARED_READ_CHECKOUTS {
                                     let victim = state
                                         .entries
                                         .iter()
-                                        .filter(|(entry_key, _)| **entry_key != key)
+                                        .filter(|(entry_key, _)| **entry_key != self.key)
                                         .min_by_key(|(_, slot)| slot.last_used)
                                         .map(|(entry_key, _)| entry_key.clone());
                                     let Some(victim) = victim else {
@@ -575,17 +695,193 @@ impl SharedCheckoutCache {
                             }
                         }
                         Err(_) => {
-                            state.entries.remove(&key);
+                            state.entries.remove(&self.key);
                         }
                     }
                 }
             }
-            current
-        };
-        flight.complete(result.clone());
+        }
+        self.flight.complete(result.clone());
         drop(evicted);
-        let _ = current_flight;
-        result
+    }
+}
+
+impl Drop for CheckoutFlightLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let error = Err(checkout_open_refusal());
+            self.finish(&error);
+        }
+    }
+}
+
+#[cfg(feature = "__test-internals")]
+fn checkout_test_roots_match(left: &Path, right: &Path) -> bool {
+    let canonical = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical(left) == canonical(right)
+}
+
+#[cfg(feature = "__test-internals")]
+static PANIC_NEXT_CHECKOUT_FLIGHT_LEADER: std::sync::LazyLock<Mutex<Vec<PathBuf>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Arm a one-shot panic in the next checkout-cache flight leader for `root`.
+/// Test-only (`__test-internals`); the root match is canonicalized so fixture
+/// paths and canonical checkout roots compare equal.
+#[cfg(feature = "__test-internals")]
+pub fn panic_next_checkout_flight_leader_for_test(root: &Path) {
+    PANIC_NEXT_CHECKOUT_FLIGHT_LEADER
+        .lock()
+        .push(root.to_path_buf());
+}
+
+#[cfg(feature = "__test-internals")]
+fn maybe_panic_checkout_flight_leader_for_test(root: &Path) {
+    let armed = {
+        let mut roots = PANIC_NEXT_CHECKOUT_FLIGHT_LEADER.lock();
+        roots
+            .iter()
+            .position(|armed| checkout_test_roots_match(armed, root))
+            .map(|index| roots.remove(index))
+    };
+    if let Some(armed) = armed {
+        panic!(
+            "panic_next_checkout_flight_leader_for_test: injected panic for leader on {}",
+            armed.display()
+        );
+    }
+}
+
+#[cfg(feature = "__test-internals")]
+#[derive(Default)]
+struct CheckoutScanHoldProgress {
+    reached: bool,
+    released: bool,
+}
+
+#[cfg(feature = "__test-internals")]
+struct CheckoutScanHoldState {
+    progress: Mutex<CheckoutScanHoldProgress>,
+    changed: Condvar,
+}
+
+#[cfg(feature = "__test-internals")]
+impl CheckoutScanHoldState {
+    fn new() -> Self {
+        Self {
+            progress: Mutex::new(CheckoutScanHoldProgress::default()),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn reach_and_wait(&self) {
+        let mut progress = self.progress.lock();
+        progress.reached = true;
+        self.changed.notify_all();
+        while !progress.released {
+            self.changed.wait(&mut progress);
+        }
+    }
+
+    fn wait_until_scan_finished(&self, timeout: std::time::Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut progress = self.progress.lock();
+        while !progress.reached {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let _ = self.changed.wait_for(&mut progress, remaining);
+        }
+        true
+    }
+
+    fn release(&self) {
+        let mut progress = self.progress.lock();
+        progress.released = true;
+        self.changed.notify_all();
+    }
+}
+
+#[cfg(feature = "__test-internals")]
+type ArmedCheckoutScanHolds = Mutex<Vec<(PathBuf, Arc<CheckoutScanHoldState>)>>;
+
+#[cfg(feature = "__test-internals")]
+static HOLD_NEXT_CHECKOUT_SCAN: std::sync::LazyLock<ArmedCheckoutScanHolds> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Handle returned by [`arm_hold_next_checkout_scan_for_test`]. Dropping the
+/// handle releases a paused leader and removes an armed-but-not-yet-reached
+/// hold, so a failed test cannot strand the next scan.
+#[cfg(feature = "__test-internals")]
+pub struct CheckoutScanHoldHandle {
+    state: Arc<CheckoutScanHoldState>,
+}
+
+#[cfg(feature = "__test-internals")]
+impl CheckoutScanHoldHandle {
+    /// Wait until the armed scan reaches the post-scan pause point. Returns
+    /// `true` when reached, `false` on timeout (deterministic bound).
+    pub fn wait_until_scan_finished(&self, timeout: std::time::Duration) -> bool {
+        self.state.wait_until_scan_finished(timeout)
+    }
+
+    /// Release a paused scan leader so it can publish/compare its result.
+    pub fn release(&self) {
+        self.state.release();
+    }
+}
+
+#[cfg(feature = "__test-internals")]
+impl Drop for CheckoutScanHoldHandle {
+    fn drop(&mut self) {
+        self.state.release();
+        let mut holds = HOLD_NEXT_CHECKOUT_SCAN.lock();
+        holds.retain(|(_, state)| !Arc::ptr_eq(state, &self.state));
+    }
+}
+
+/// Arm a one-shot pause in the next checkout-cache scan leader for `root`,
+/// immediately after its fingerprint scan completes and before cache publish.
+/// Test-only (`__test-internals`); the root match is canonicalized.
+#[cfg(feature = "__test-internals")]
+pub fn arm_hold_next_checkout_scan_for_test(root: &Path) -> CheckoutScanHoldHandle {
+    let root = root.to_path_buf();
+    let state = Arc::new(CheckoutScanHoldState::new());
+    HOLD_NEXT_CHECKOUT_SCAN
+        .lock()
+        .push((root.clone(), Arc::clone(&state)));
+    CheckoutScanHoldHandle { state }
+}
+
+#[cfg(feature = "__test-internals")]
+fn maybe_hold_checkout_scan_for_test(root: &Path) {
+    let state = {
+        let mut holds = HOLD_NEXT_CHECKOUT_SCAN.lock();
+        holds
+            .iter()
+            .position(|(armed, _)| checkout_test_roots_match(armed, root))
+            .map(|index| holds.remove(index).1)
+    };
+    if let Some(state) = state {
+        state.reach_and_wait();
+    }
+}
+
+fn checkout_index_reusable(index: &SharedIndex) -> bool {
+    let generation = index.published_generation();
+    let live = &generation.live;
+    match live.index_state() {
+        IndexState::Ready => true,
+        // Snapshot restore serves restored rows while background verification
+        // is still in flight; returning the just-opened checkout keeps the
+        // single warm restore instead of triggering a fresh reload.
+        IndexState::Loading => matches!(
+            live.snapshot_verify_state(),
+            crate::live_index::store::SnapshotVerifyState::Pending
+                | crate::live_index::store::SnapshotVerifyState::Running(_)
+        ),
+        _ => false,
     }
 }
 
@@ -675,13 +971,16 @@ fn compute_checkout_fingerprint(
             .as_deref()
             .and_then(checkout_file_change_time)
     });
-    Ok(CheckoutFingerprint {
+    let fingerprint = CheckoutFingerprint {
         coverage: plan.coverage,
         entries: plan.entries,
         issues: plan.issues,
         change_times,
         git: checkout_git_identity(root),
-    })
+    };
+    #[cfg(feature = "__test-internals")]
+    maybe_hold_checkout_scan_for_test(root);
+    Ok(fingerprint)
 }
 
 fn open_checkout_state(
@@ -791,7 +1090,19 @@ impl LocalCodeBackend {
         }
     }
 
-    pub(crate) fn with_shared_checkout_cache(mut self, cache: Arc<SharedCheckoutCache>) -> Self {
+    #[cfg(not(feature = "__test-internals"))]
+    pub(crate) fn with_shared_checkout_cache(self, cache: Arc<SharedCheckoutCache>) -> Self {
+        self.with_shared_checkout_cache_inner(cache)
+    }
+
+    /// Test door (`__test-internals`) for integration tests that share one
+    /// checkout cache across script-local backend wrappers.
+    #[cfg(feature = "__test-internals")]
+    pub fn with_shared_checkout_cache(self, cache: Arc<SharedCheckoutCache>) -> Self {
+        self.with_shared_checkout_cache_inner(cache)
+    }
+
+    fn with_shared_checkout_cache_inner(mut self, cache: Arc<SharedCheckoutCache>) -> Self {
         self.shared_read_checkouts = Some(cache);
         self
     }
@@ -809,7 +1120,19 @@ impl LocalCodeBackend {
         self
     }
 
-    pub(crate) fn with_read_admission(mut self, ephemeral: bool) -> Self {
+    #[cfg(not(feature = "__test-internals"))]
+    pub(crate) fn with_read_admission(self, ephemeral: bool) -> Self {
+        self.with_read_admission_inner(ephemeral)
+    }
+
+    /// Test door (`__test-internals`) to configure standalone-style absolute
+    /// secondary checkout admission on an in-process backend wrapper.
+    #[cfg(feature = "__test-internals")]
+    pub fn with_read_admission(self, ephemeral: bool) -> Self {
+        self.with_read_admission_inner(ephemeral)
+    }
+
+    fn with_read_admission_inner(mut self, ephemeral: bool) -> Self {
         self.read_admission = Some(ephemeral);
         self
     }
