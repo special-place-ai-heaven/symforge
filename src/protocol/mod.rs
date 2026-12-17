@@ -205,12 +205,20 @@ pub(crate) enum DaemonRecoveryOutcome {
     Failed(String),
 }
 
+struct ActiveDaemonRecoveryFlight {
+    outcome: tokio::sync::watch::Receiver<Option<DaemonRecoveryOutcome>>,
+    /// Set when `index_folder` (which already holds the activation lane across
+    /// its proxy call) joins this flight. Recovery must stop waiting for that
+    /// lane or the two wait on each other forever.
+    skip_activation_lane_wait: Arc<tokio::sync::Notify>,
+}
+
 /// Single-flight daemon recovery. A timed-out reader stops waiting at its
 /// recovery budget; the shared task keeps running and the next caller joins
 /// the same flight instead of spawning duplicate session opens/restores.
 #[derive(Default)]
 pub(crate) struct DaemonRecoveryCoordinator {
-    current: Mutex<Option<tokio::sync::watch::Receiver<Option<DaemonRecoveryOutcome>>>>,
+    current: Mutex<Option<ActiveDaemonRecoveryFlight>>,
 }
 
 /// The MCP server struct.
@@ -1372,7 +1380,11 @@ impl SymForgeServer {
         Some(local)
     }
 
-    async fn perform_daemon_recovery(&self, skip_activation_lane: bool) -> DaemonRecoveryOutcome {
+    async fn perform_daemon_recovery(
+        &self,
+        skip_activation_lane: bool,
+        skip_activation_lane_wait: Arc<tokio::sync::Notify>,
+    ) -> DaemonRecoveryOutcome {
         let Some(daemon_lock) = self.daemon_client.as_ref() else {
             return DaemonRecoveryOutcome::Failed("no daemon client configured".to_string());
         };
@@ -1391,15 +1403,21 @@ impl SymForgeServer {
                     return DaemonRecoveryOutcome::Failed(message);
                 }
             };
-            match tokio::time::timeout(crate::daemon::DAEMON_RECOVERY_LOCK_WAIT, lane.lock_owned())
-                .await
-            {
-                Ok(guard) => Some(guard),
-                Err(_) => {
-                    let message = "timed out waiting for daemon activation lane".to_string();
-                    self.note_daemon_failure("(unknown)", message.clone());
-                    return DaemonRecoveryOutcome::Failed(message);
-                }
+            let lock = lane.lock_owned();
+            tokio::pin!(lock);
+            tokio::select! {
+                result = tokio::time::timeout(
+                    crate::daemon::DAEMON_RECOVERY_LOCK_WAIT,
+                    &mut lock,
+                ) => match result {
+                    Ok(guard) => Some(guard),
+                    Err(_) => {
+                        let message = "timed out waiting for daemon activation lane".to_string();
+                        self.note_daemon_failure("(unknown)", message.clone());
+                        return DaemonRecoveryOutcome::Failed(message);
+                    }
+                },
+                _ = skip_activation_lane_wait.notified() => None,
             }
         };
         let old_client = match tokio::time::timeout(
@@ -1467,17 +1485,26 @@ impl SymForgeServer {
         skip_activation_lane: bool,
     ) -> tokio::sync::watch::Receiver<Option<DaemonRecoveryOutcome>> {
         let mut slot = self.daemon_recovery.current.lock();
-        if let Some(rx) = slot.as_ref()
-            && rx.borrow().is_none()
+        if let Some(flight) = slot.as_ref()
+            && flight.outcome.borrow().is_none()
         {
-            return rx.clone();
+            if skip_activation_lane {
+                flight.skip_activation_lane_wait.notify_one();
+            }
+            return flight.outcome.clone();
         }
         let (tx, rx) = tokio::sync::watch::channel(None);
-        *slot = Some(rx.clone());
+        let skip_activation_lane_wait = Arc::new(tokio::sync::Notify::new());
+        *slot = Some(ActiveDaemonRecoveryFlight {
+            outcome: rx.clone(),
+            skip_activation_lane_wait: Arc::clone(&skip_activation_lane_wait),
+        });
         drop(slot);
         let server = self.clone();
         tokio::spawn(async move {
-            let outcome = server.perform_daemon_recovery(skip_activation_lane).await;
+            let outcome = server
+                .perform_daemon_recovery(skip_activation_lane, skip_activation_lane_wait)
+                .await;
             let _ = tx.send(Some(outcome));
         });
         rx
@@ -1488,7 +1515,7 @@ impl SymForgeServer {
             .current
             .lock()
             .as_ref()
-            .is_some_and(|rx| rx.borrow().is_none())
+            .is_some_and(|flight| flight.outcome.borrow().is_none())
     }
 
     async fn wait_for_daemon_recovery(
