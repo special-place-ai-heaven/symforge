@@ -3,12 +3,16 @@
 # runner allows package installation; otherwise build the pinned musl 1.2.6
 # compiler from official source.
 #
-# Official sources for the same upstream release tarball (both must match the
-# pinned SHA-256 below; verification is never loosened):
-#   1. musl.libc.org primary release archive:
+# Default source order for the same upstream release tarball (all must match
+# the pinned SHA-256 below; verification is never loosened):
+#   1. Debian official source pool archive:
+#      https://deb.debian.org/debian/pool/main/m/musl/musl_1.2.6.orig.tar.gz
+#   2. Alpine Linux distfiles archive:
+#      https://distfiles.alpinelinux.org/distfiles/edge/musl-1.2.6.tar.gz
+#   3. Buildroot source archive:
+#      https://sources.buildroot.net/musl/musl-1.2.6.tar.gz
+#   4. musl.libc.org release archive (kept as last fallback while unreliable):
 #      https://musl.libc.org/releases/musl-1.2.6.tar.gz
-#   2. Debian official source pool archive of the same upstream release:
-#      https://deb.debian.org/debian/pool/main/m/musl/musl-1.2.6.orig.tar.gz
 #
 # Verified tarballs are cached by version+hash in MUSL_CACHE_DIR (default
 # ${XDG_CACHE_HOME:-$HOME/.cache}/symforge/musl). A valid cache hit uses zero
@@ -90,11 +94,11 @@ if [ ! -x "${prefix}/bin/musl-gcc" ]; then
   fi
 
   if [ -z "${tarball}" ]; then
-    # Source order/trust: default primary musl.libc.org, fallback Debian source
-    # pool archive of the same upstream release (same pinned SHA-256). Test
-    # overrides: MUSL_TARBALL_URLS is an explicit source list; or
-    # MUSL_TARBALL_URL (single offline fixture URL) with optional
-    # MUSL_TARBALL_FALLBACK_URL.
+    # Source order/trust: default Debian official source pool, Alpine distfiles,
+    # Buildroot sources, then musl.libc.org as last fallback; all are the same
+    # upstream release with the same pinned SHA-256. Test overrides:
+    # MUSL_TARBALL_URLS is an explicit source list; or MUSL_TARBALL_URL (single
+    # offline fixture URL) with optional MUSL_TARBALL_FALLBACK_URL.
     urls=()
     if [ -n "${MUSL_TARBALL_URLS:-}" ]; then
       normalized_urls="${MUSL_TARBALL_URLS//,/ }"
@@ -108,12 +112,10 @@ if [ ! -x "${prefix}/bin/musl-gcc" ]; then
         urls+=("${MUSL_TARBALL_FALLBACK_URL}")
       fi
     else
+      urls+=("https://deb.debian.org/debian/pool/main/m/musl/musl_${version}.orig.tar.gz")
+      urls+=("https://distfiles.alpinelinux.org/distfiles/edge/musl-${version}.tar.gz")
+      urls+=("https://sources.buildroot.net/musl/musl-${version}.tar.gz")
       urls+=("https://musl.libc.org/releases/musl-${version}.tar.gz")
-      if [ -n "${MUSL_TARBALL_FALLBACK_URL:-}" ]; then
-        urls+=("${MUSL_TARBALL_FALLBACK_URL}")
-      else
-        urls+=("https://deb.debian.org/debian/pool/main/m/musl/musl-${version}.orig.tar.gz")
-      fi
     fi
     source_count=${#urls[@]}
     if (( source_count == 0 )); then
