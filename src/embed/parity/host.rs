@@ -1966,6 +1966,24 @@ impl HostRoom {
         })
     }
 
+    /// Test-only: current `(publication_generation, content_generation,
+    /// project_generation)` of this room's source.
+    #[cfg(feature = "__test-internals")]
+    pub fn publication_generations_for_test(&self) -> Option<(u64, u64, u64)> {
+        self.source.publication_generations_for_test()
+    }
+
+    /// Test-only: wait for the deferred knowledge bridge to leave `Loading`,
+    /// then return the current generations.
+    #[cfg(feature = "__test-internals")]
+    pub fn wait_until_knowledge_bridge_published_for_test(
+        &self,
+        timeout: Duration,
+    ) -> Option<(u64, u64, u64)> {
+        self.source
+            .wait_until_knowledge_bridge_published_for_test(timeout)
+    }
+
     /// Trusted host teardown for the runtime owned by this room.
     pub fn shutdown(&self, control: &OperationControl) -> Result<HostShutdownReport, HostRefusal> {
         if !self.owns_runtime {
