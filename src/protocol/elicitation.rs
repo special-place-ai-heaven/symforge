@@ -1,8 +1,6 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -35,6 +33,8 @@ const EDIT_BYTES: usize = 64 * 1024;
 const EDIT_TARGETS: usize = 20;
 const INDEX_FILES: usize = 1_000;
 const INDEX_ENTRIES: usize = 4_000;
+const MAX_PROMPT_CHARS: usize = 2_048;
+const MAX_PROMPT_PATH_CHARS: usize = 512;
 const LARGE_EDIT: &str = "Apply this structural edit? Its requested or indexed scope exceeds the confirmation threshold.";
 const UNMEASURED_EDIT: &str =
     "Apply this structural edit? The existing source scope could not be measured in this session.";
@@ -178,13 +178,15 @@ pub(super) async fn confirm(
         let message = if tool == "index_folder" {
             let path = root.to_path_buf();
             let probe = tokio::task::spawn_blocking(move || probe_index_root(&path));
-            match tokio::time::timeout(Duration::from_secs(5), probe).await {
-                Ok(Ok(message)) => message?,
+            let reason = match tokio::time::timeout(Duration::from_secs(5), probe).await {
+                Ok(Ok(Some(reason))) => reason,
+                Ok(Ok(None)) => return None,
                 Ok(Err(_)) => "Index this directory? The size check could not complete.",
                 Err(_) => {
                     "Index this directory? The size check did not finish within its time limit."
                 }
-            }
+            };
+            index_confirmation_message(reason, root)
         } else {
             let index = server.index.data_plane().read();
             let local = (index.indexed_root.as_deref() == Some(root)).then_some(index.as_ref());
@@ -300,16 +302,49 @@ async fn confirmation_target(
     server.capture_repo_root()
 }
 
+fn index_confirmation_message(reason: &str, root: &Path) -> String {
+    let folder = bounded_prompt_path(
+        &dunce::simplified(root).to_string_lossy(),
+        MAX_PROMPT_PATH_CHARS,
+    );
+    finalize_prompt(format!("{reason} Folder: {folder}."))
+}
+
+fn sanitize_prompt_text(raw: &str) -> String {
+    raw.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
+fn bounded_prompt_path(raw: &str, max_chars: usize) -> String {
+    let clean = sanitize_prompt_text(raw);
+    let count = clean.chars().count();
+    let max_chars = max_chars.max(8);
+    if count <= max_chars {
+        return clean;
+    }
+    let keep = max_chars - 3;
+    let head_chars = keep / 2;
+    let tail_chars = keep - head_chars;
+    let head: String = clean.chars().take(head_chars).collect();
+    let tail: String = clean.chars().skip(count - tail_chars).collect();
+    format!("{head}...{tail}")
+}
+
+fn finalize_prompt(message: String) -> String {
+    let clean = sanitize_prompt_text(&message);
+    if clean.chars().count() <= MAX_PROMPT_CHARS {
+        clean
+    } else {
+        clean.chars().take(MAX_PROMPT_CHARS).collect()
+    }
+}
+
 fn probe_index_root(root: &Path) -> Option<&'static str> {
-    let visits = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&visits);
     let candidate_root = root.to_path_buf();
     let matcher = crate::discovery::load_ignore_matcher(root);
     let mut walk = ignore::WalkBuilder::new(root);
     walk.standard_filters(false).filter_entry(move |entry| {
-        if count.fetch_add(1, Ordering::Relaxed) >= INDEX_ENTRIES {
-            return true;
-        }
         let Ok(relative) = entry.path().strip_prefix(&candidate_root) else {
             return false;
         };
@@ -320,12 +355,23 @@ fn probe_index_root(root: &Path) -> Option<&'static str> {
                 matcher.admission.lock().is_ignored(relative, directory)
             })
     });
-    let mut files = 0;
-    for entry in walk.build().take(INDEX_ENTRIES + 1) {
-        if visits.load(Ordering::Relaxed) > INDEX_ENTRIES {
+    let mut inspected = 0usize;
+    let mut files = 0usize;
+    for entry in walk.build() {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(relative) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
+        inspected += 1;
+        if inspected >= INDEX_ENTRIES {
             return Some("Index this directory? The size check reached its inspection limit.");
         }
-        if entry.is_ok_and(|entry| entry.file_type().is_some_and(|kind| kind.is_file())) {
+        if entry.file_type().is_some_and(|kind| kind.is_file()) {
             files += 1;
             if files > INDEX_FILES {
                 return Some("Index this directory with more than 1,000 candidate files?");
@@ -398,11 +444,95 @@ fn working_index<'a>(
     })
 }
 
+fn edit_prompt_operation_and_paths(tool: &str, args: &Map<String, Value>) -> (String, Vec<String>) {
+    let single_path = |path: String| (tool.to_owned(), vec![path]);
+    match tool {
+        "symforge_edit" => decode::<StelEditRequest>(args)
+            .map(|input| {
+                let op = match input.op.unwrap_or_default() {
+                    StelEditOp::Replace => "replace",
+                    StelEditOp::InsertBefore => "insert_before",
+                    StelEditOp::InsertAfter => "insert_after",
+                    StelEditOp::EditWithin => "edit_within",
+                };
+                (format!("symforge_edit {op}"), vec![input.path])
+            })
+            .unwrap_or_else(|| (tool.to_owned(), Vec::new())),
+        "replace_symbol_body" => decode::<ReplaceSymbolBodyInput>(args)
+            .map(|input| single_path(input.path))
+            .unwrap_or_else(|| (tool.to_owned(), Vec::new())),
+        "insert_symbol" => decode::<InsertSymbolInput>(args)
+            .map(|input| single_path(input.path))
+            .unwrap_or_else(|| (tool.to_owned(), Vec::new())),
+        "delete_symbol" => decode::<DeleteSymbolInput>(args)
+            .map(|input| single_path(input.path))
+            .unwrap_or_else(|| (tool.to_owned(), Vec::new())),
+        "edit_within_symbol" => decode::<EditWithinSymbolInput>(args)
+            .map(|input| single_path(input.path))
+            .unwrap_or_else(|| (tool.to_owned(), Vec::new())),
+        "batch_insert" => decode::<BatchInsertInput>(args)
+            .map(|input| {
+                let paths: Vec<String> = input
+                    .targets
+                    .iter()
+                    .take(2)
+                    .map(|target| target.path.clone())
+                    .collect();
+                (
+                    format!("batch_insert ({} targets)", input.targets.len()),
+                    paths,
+                )
+            })
+            .unwrap_or_else(|| (tool.to_owned(), Vec::new())),
+        "batch_rename" => decode::<BatchRenameInput>(args)
+            .map(|input| single_path(input.path))
+            .unwrap_or_else(|| (tool.to_owned(), Vec::new())),
+        "batch_edit" => decode::<BatchEditInput>(args)
+            .map(|input| {
+                if let Some(rewrite) = input.rewrite {
+                    let limit = rewrite.limit.map_or(
+                        crate::edit_safety::structural_rewrite::DEFAULT_REWRITE_LIMIT,
+                        |limit| limit as usize,
+                    );
+                    let paths: Vec<String> = rewrite.path_prefix.into_iter().collect();
+                    (format!("batch_edit rewrite (up to {limit} targets)"), paths)
+                } else {
+                    let count = input.edits.len();
+                    let paths: Vec<String> = input
+                        .edits
+                        .iter()
+                        .take(2)
+                        .map(|edit| edit.path.clone())
+                        .collect();
+                    (format!("batch_edit ({count} edits)"), paths)
+                }
+            })
+            .unwrap_or_else(|| (tool.to_owned(), Vec::new())),
+        _ => (tool.to_owned(), Vec::new()),
+    }
+}
+
+fn edit_confirmation_message(reason: &str, tool: &str, args: &Map<String, Value>) -> String {
+    let (operation, paths) = edit_prompt_operation_and_paths(tool, args);
+    let mut message = format!("{reason} Operation: {operation}.");
+    if !paths.is_empty() {
+        let targets: Vec<String> = paths
+            .iter()
+            .take(3)
+            .map(|path| bounded_prompt_path(path, MAX_PROMPT_PATH_CHARS))
+            .collect();
+        message.push_str(" Target file(s): ");
+        message.push_str(&targets.join(", "));
+        message.push('.');
+    }
+    finalize_prompt(message)
+}
+
 fn edit_confirmation(
     tool: &str,
     args: &Map<String, Value>,
     index: Option<&LiveIndex>,
-) -> Option<&'static str> {
+) -> Option<String> {
     let working_directory = args.get("working_directory").and_then(Value::as_str);
     let batch_index = index;
     let index = working_index(index, working_directory);
@@ -571,11 +701,14 @@ fn edit_confirmation(
         }),
         _ => false,
     };
-    if large {
-        Some(LARGE_EDIT)
+    let reason = if large {
+        LARGE_EDIT
+    } else if unmeasured.get() {
+        UNMEASURED_EDIT
     } else {
-        unmeasured.get().then_some(UNMEASURED_EDIT)
-    }
+        return None;
+    };
+    Some(edit_confirmation_message(reason, tool, args))
 }
 
 #[cfg(test)]
@@ -602,7 +735,10 @@ mod tests {
         ];
         for (tool, args) in cases {
             let args = args.as_object().unwrap();
-            assert_eq!(edit_confirmation(tool, args, None), Some(UNMEASURED_EDIT));
+            let message = edit_confirmation(tool, args, None).expect("unmeasured edit questions");
+            assert!(message.contains(UNMEASURED_EDIT), "{message}");
+            assert!(message.contains(tool), "{message}");
+            assert!(message.contains("lib.rs"), "{message}");
             let mut preview = args.clone();
             preview.insert("dry_run".to_string(), json!(true));
             assert_eq!(edit_confirmation(tool, &preview, None), None);
@@ -618,13 +754,13 @@ mod tests {
             "path": "lib.rs", "symbol": "target", "body": "fn target() {}", "apply": true,
             "working_directory": "linked-worktree", "if_match": "fn target() {}",
         });
-        assert_eq!(
-            edit_confirmation(
-                "symforge_edit",
-                replace.as_object().unwrap(),
-                Some(local.as_ref())
-            ),
-            Some(UNMEASURED_EDIT)
-        );
+        let message = edit_confirmation(
+            "symforge_edit",
+            replace.as_object().unwrap(),
+            Some(local.as_ref()),
+        )
+        .expect("unmeasured scoped edit questions");
+        assert!(message.contains(UNMEASURED_EDIT), "{message}");
+        assert!(message.contains("lib.rs"), "{message}");
     }
 }
