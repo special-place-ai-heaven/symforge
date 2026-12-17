@@ -7305,10 +7305,20 @@ async fn call_tool_handler(
             }
             Ok(response)
         }
-        Ok((Err(tool_err), _)) => {
+        Ok((Err(tool_err), (_evidence, _projects, read_outcome))) => {
             // Tool returned an error — surface it as HTTP 200 so the MCP client
             // gets the message immediately instead of entering reconnect/timeout.
-            Ok(format!("Error in {}: {}", tool_name_for_panic, tool_err).into_response())
+            let mut response =
+                format!("Error in {}: {}", tool_name_for_panic, tool_err).into_response();
+            if let Some(outcome) = read_outcome
+                && let Ok(json) = serde_json::to_string(&outcome)
+                && let Ok(value) = axum::http::HeaderValue::try_from(json)
+            {
+                response
+                    .headers_mut()
+                    .insert(crate::protocol::result_status::READ_OUTCOME_HEADER, value);
+            }
+            Ok(response)
         }
         Err(gov_err) => {
             // Governor error (timeout, queue full, panic) — return as HTTP 200
@@ -8330,14 +8340,41 @@ fn execute_cross_project_knowledge(
     record_knowledge_source_evidence(&captured, is_set, input.source_scope);
     let multi = captured.len() > 1;
     let mut sections = Vec::with_capacity(captured.len());
+    let mut any_found = false;
+    let mut any_empty = false;
+    let mut any_error = false;
     for (project_id, source_set) in captured {
-        let result = crate::protocol::knowledge_search::search_scoped(&source_set, &input);
+        let projected =
+            crate::protocol::knowledge_search::search_scoped_projection(&source_set, &input);
+        let result = match &projected {
+            Ok(projection) => {
+                match &projection.retrieval {
+                    None => {}
+                    Some(retrieval) if retrieval.absence.is_some() => any_empty = true,
+                    Some(_) => any_found = true,
+                }
+                crate::protocol::knowledge_search::budget_summary(&projection.rendered, max_tokens)
+            }
+            Err(error) => {
+                any_error = true;
+                crate::protocol::knowledge_search::budget_summary(error, max_tokens)
+            }
+        };
         if multi {
             sections.push(format!("── project: {project_id} ──\n{result}"));
         } else {
             sections.push(result);
         }
     }
+    crate::protocol::result_status::record_read_outcome(if any_found {
+        crate::protocol::result_status::ReadOutcome::Found
+    } else if any_error {
+        crate::protocol::result_status::ReadOutcome::InvalidRequest
+    } else if any_empty {
+        crate::protocol::result_status::ReadOutcome::Empty
+    } else {
+        crate::protocol::result_status::ReadOutcome::Unavailable { retryable: false }
+    });
     let body = sections.join("\n\n");
     Ok(ccr_server.apply_ccr_budget("search_knowledge", body, max_tokens))
 }
@@ -8406,11 +8443,20 @@ fn execute_cross_project_review(
 
     record_knowledge_source_evidence(&captured, is_set, input.source_scope);
     let mut plans = Vec::with_capacity(captured.len());
+    let mut any_dossiers = false;
     for (project_id, source_set) in captured {
         let output = crate::protocol::knowledge_review::review_scoped(&source_set, &input)
             .map_err(anyhow::Error::msg)?;
+        if review_output_has_dossiers(&output.source_section) {
+            any_dossiers = true;
+        }
         plans.push((project_id, output));
     }
+    crate::protocol::result_status::record_read_outcome(if any_dossiers {
+        crate::protocol::result_status::ReadOutcome::Found
+    } else {
+        crate::protocol::result_status::ReadOutcome::Empty
+    });
     let top_result_hash = if plans.len() == 1 {
         plans[0].1.result_hash.clone()
     } else {
@@ -8450,6 +8496,24 @@ fn execute_cross_project_review(
     let body = format!("top_result_hash={top_result_hash}\n{sections}");
     let budget_body = format!("top_result_hash={top_result_hash}\n{budget_sections}");
     Ok(ccr_server.apply_ccr_budget_with_summary("review_knowledge", body, budget_body, max_tokens))
+}
+
+fn review_output_has_dossiers(output: &str) -> bool {
+    const MARKER: &str = "summary.total=";
+    let mut saw_total = false;
+    for line in output.lines() {
+        if let Some(position) = line.find(MARKER) {
+            let tail = &line[position + MARKER.len()..];
+            let digits: String = tail.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+            if let Ok(total) = digits.parse::<u64>() {
+                saw_total = true;
+                if total > 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    !saw_total
 }
 
 fn record_knowledge_source_evidence(
@@ -8797,33 +8861,49 @@ async fn execute_tool_call_decoded(
         )
         .map_err(|message| anyhow::anyhow!("{message}"))?;
         if !targets_is_single_active(&targets, &runtime.project_id) {
-            if tool_name == "search_knowledge" {
-                let input = decode_params::<SearchKnowledgeInput>(params)?;
-                return execute_cross_project_knowledge(
-                    input,
-                    targets,
-                    &runtime.project_indexes,
-                    &runtime.server,
-                );
+            let cross_result = if tool_name == "search_knowledge" {
+                decode_params::<SearchKnowledgeInput>(params).and_then(|input| {
+                    execute_cross_project_knowledge(
+                        input,
+                        targets,
+                        &runtime.project_indexes,
+                        &runtime.server,
+                    )
+                })
+            } else if tool_name == "review_knowledge" {
+                decode_params::<ReviewKnowledgeInput>(params).and_then(|input| {
+                    execute_cross_project_review(
+                        input,
+                        targets,
+                        &runtime.project_indexes,
+                        &runtime.server,
+                    )
+                })
+            } else {
+                let working_set = runtime.working_set.read();
+                let evidence = cross_project_evidence(&targets, &working_set);
+                let is_set = !matches!(targets, Targets::One(_));
+                execute_cross_project_read(tool_name, params, targets, &working_set).map(
+                    |(text, found)| {
+                        record_cross_project_evidence(evidence, is_set);
+                        crate::protocol::result_status::record_read_outcome(if found {
+                            crate::protocol::result_status::ReadOutcome::Found
+                        } else {
+                            crate::protocol::result_status::ReadOutcome::Empty
+                        });
+                        text
+                    },
+                )
+            };
+            match cross_result {
+                Ok(text) => return Ok(text),
+                Err(error) => {
+                    crate::protocol::result_status::record_read_outcome(
+                        crate::protocol::result_status::ReadOutcome::InvalidRequest,
+                    );
+                    return Err(error);
+                }
             }
-            if tool_name == "review_knowledge" {
-                let input = decode_params::<ReviewKnowledgeInput>(params)?;
-                return execute_cross_project_review(
-                    input,
-                    targets,
-                    &runtime.project_indexes,
-                    &runtime.server,
-                );
-            }
-            let working_set = runtime.working_set.read();
-            let evidence = cross_project_evidence(&targets, &working_set);
-            let is_set = !matches!(targets, Targets::One(_));
-            return execute_cross_project_read(tool_name, params, targets, &working_set).map(
-                |(text, _found)| {
-                    record_cross_project_evidence(evidence, is_set);
-                    text
-                },
-            );
         }
         // else: single active project -> fall through to the unchanged path. The
         // worker is intentionally local-only and refuses any `project`/`projects`
