@@ -779,6 +779,13 @@ jobs:
       - name: Install and start zccache 1.15.6
         run: bash execution/zccache_start.sh
 
+      - name: Restore musl source tarball cache
+        id: musl_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/musl-cache
+          key: musl-1.2.6-sha256-d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a
+
       # Cross-compile the engine-only embed build to musl. AAP compiles the
       # SymForge engine inside musl guest-agent VMs, so a musl regression must
       # fail SymForge's own CI here, not downstream in AAP.
@@ -794,7 +801,17 @@ jobs:
       # CXX_x86_64_unknown_linux_musl (e.g. to a musl g++), since CC_<target>
       # does not redirect the C++ compiler.
       - name: Install musl C toolchain
+        id: install_musl
+        env:
+          MUSL_CACHE_DIR: ${{ runner.temp }}/musl-cache
         run: bash execution/ensure_musl_tools.sh
+
+      - name: Save musl source tarball cache
+        if: ${{ !cancelled() && steps.install_musl.outcome == 'success' && steps.musl_cache.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/musl-cache
+          key: musl-1.2.6-sha256-d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a
 
       - name: Build engine-only embed feature for musl
         env:
