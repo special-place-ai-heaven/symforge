@@ -20,7 +20,7 @@ da4d01381f145c4a7f4f1275ce53edbf3c0b9e5eb857a907324165f15bb07325  cli/browser.rs
 
 c2e2b5e4d31ba8dd72e8d3141a80927d9b2401342f380fe46f0b709c14e4ee3b  cli/code.rs
 
-474abfe3435946a19fa6cba83fd9e0e6a0c239d197988f16737f6ffda5a01eba  cli/entry.rs
+46545e9da255cccb8d822347003f0a1f53cb06c9b247bfc6ff600a0a63783b91  cli/entry.rs
 
 4fd319f2ea318980e10803877763358b0e822180f6eb18a782598bbb41ec55a3  cli/harness.rs
 
@@ -154,7 +154,7 @@ b6e296c11df47815d59366e9c67993f2563eaa3d46877b2f9b1dfc3f0fcf6e8b  git.rs
 
 e4bf282b015abd7fc84af1c52990f3a2a675ae1c111f4d76d65584a8b48fd458  idempotency.rs
 
-4564a539a770ec849ad3bb9f7bbc0c3013e411ef2d9a557b37f034259281e004  index_lifecycle/activation.rs
+00f9099afe2c3962a3f5f378ca169341cae42b829d2404eb1e97abd84c43b97e  index_lifecycle/activation.rs
 
 82eb55733611bb508946c364628d909454c7f53cc92efac21e482a01ad7bb037  index_lifecycle/adapters.rs
 
@@ -424,7 +424,7 @@ fe062e58c7da2ce6def721e0ca804be49181b396bfa32d88cbd04d5720ffce60  live_index/kno
 
 31c8bdec782769fd3ac350aff34a56a62f015c05abcdda9da4ba40eca26622b1  live_index/mod.rs
 
-254bf175777d182fe0671c0af0b604b8004b0231f18697c293e6a4a3dbbd3dae  live_index/persist.rs
+7e1cc2d534def12cfc8bd6fb262ac013f0b532f2ccecf81bc1af29ddec80407a  live_index/persist.rs
 
 e9bded0e817f58d773b483af7d58856c956096eb8f4ff71130bd3e47d7b3208f  live_index/qualified_usages.rs
 
@@ -434,9 +434,9 @@ e9bded0e817f58d773b483af7d58856c956096eb8f4ff71130bd3e47d7b3208f  live_index/qua
 
 04bf72cd99e38af25960d992c7486e8beda3ec422bfde0ca004542fbc9789c74  live_index/search.rs
 
-2f7464b9c0e2361fffa0402e315e2dd5315e55789bdc7354a35ec11c40ac733e  live_index/single_file.rs
+2eae975f3afcbd427642a24ceb9ea6de39ed81c1de3c638751910ca3673209a2  live_index/single_file.rs
 
-3831a47a1b1af8f4e45c7bf3cb5125431bc2ef69ad2931162cf57a6c44339f1b  live_index/store.rs
+e52be62679d7169b8825826d995203d008c62f372692e46108a9170a4eb5d89d  live_index/store.rs
 
 3fd6cdd0e722f7b740cbd32e04367b21f5506533235297208b1780a76f40a8e5  live_index/trigram.rs
 
@@ -538,7 +538,7 @@ b3a33c9e3fe095810aaa6ffb6ba477dbe68811593ae687c28219078d1e2de0ff  protocol/ccr.r
 
 0f188f34cfe1bd81085893403ba646b994c1e29e5c3c514b737a33bd7c8aa3b2  protocol/claim_provenance.rs
 
-09791b07bba27f398fbf29f5cda57f075c9dcf3643e89eac27190f0515dc081b  protocol/code_mode_tools.rs
+16806a97c1f0c8aa9c35fcfc13c8651b46110d098469767b7f276ee10b420de5  protocol/code_mode_tools.rs
 
 c0e9d9801b08df63b39366eb24fb8d0c69ee329f796c7a8c2c468b088b8785cd  protocol/conventions.rs
 
