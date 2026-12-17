@@ -930,6 +930,18 @@ impl FileReplayStore {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum IndexFolderReplayStart {
+    FirstExecution(ActiveReplay),
+    /// A recorded successful execution. The caller may re-establish its live
+    /// binding before serving this immutable receipt.
+    Completed(String),
+    /// The recorded operation cannot be served as a success (in flight,
+    /// uncertain, failed, or invalid). Callers must return this error text
+    /// without running any indexing side effects.
+    Unavailable(String),
+}
+
 pub fn begin_index_folder_replay(
     control_state: &ControlStateDir,
     canonical_request_root: &Path,
@@ -937,7 +949,7 @@ pub fn begin_index_folder_replay(
     reset_requested: bool,
     allow_protected_root: bool,
     activate: bool,
-) -> Result<ReplayStart, IdempotencyError> {
+) -> Result<IndexFolderReplayStart, IdempotencyError> {
     let key = IdempotencyKey::new(raw_key)?;
     let request_hash = index_folder_request_hash(
         canonical_request_root,
@@ -949,12 +961,23 @@ pub fn begin_index_folder_replay(
     let store = FileReplayStore::open_control(control_state)?;
 
     match store.check_or_reserve(&key, &request_hash)? {
-        ReplayDecision::FirstExecution(_) => Ok(ReplayStart::FirstExecution(ActiveReplay {
-            store,
-            key,
-            request_hash,
-        })),
-        ReplayDecision::Replay(record) => Ok(ReplayStart::Replay(replay_response(&record))),
+        ReplayDecision::FirstExecution(_) => {
+            Ok(IndexFolderReplayStart::FirstExecution(ActiveReplay {
+                store,
+                key,
+                request_hash,
+            }))
+        }
+        ReplayDecision::Replay(record) => match (&record.status, record.response_text.as_deref()) {
+            (ReplayStatus::Completed, Some(response_text))
+                if validate_replay_response(response_text).is_ok() =>
+            {
+                Ok(IndexFolderReplayStart::Completed(response_text.to_owned()))
+            }
+            _ => Ok(IndexFolderReplayStart::Unavailable(replay_response(
+                &record,
+            ))),
+        },
     }
 }
 
@@ -1058,10 +1081,9 @@ fn begin_tool_replay_verified_with(
             if record.status == ReplayStatus::Completed && verified {
                 Ok(ReplayStart::Replay(replay_response(&record)))
             } else {
-                Ok(ReplayStart::Replay(
-                    "Error: Idempotency replay unavailable: stored operation requires reconciliation."
-                        .to_owned(),
-                ))
+                Ok(ReplayStart::Replay(replay_unavailable(
+                    "stored operation requires reconciliation",
+                )))
             }
         }
     }
@@ -1108,10 +1130,9 @@ fn probe_tool_replay_verified_with(
         {
             Ok(Some(replay_response(&record)))
         }
-        Some(_) => Ok(Some(
-            "Error: Idempotency replay unavailable: stored operation requires reconciliation."
-                .to_owned(),
-        )),
+        Some(_) => Ok(Some(replay_unavailable(
+            "stored operation requires reconciliation",
+        ))),
         None => Ok(None),
     }
 }
@@ -1144,28 +1165,48 @@ fn canonical_project_key(canonical_root: &Path) -> String {
     crate::discovery::project_id_for_canonical_root(canonical_root).0
 }
 
+const REPLAY_OUTCOME_UNKNOWN_CHECK: &str =
+    "outcome unknown (the operation may have run). Check repository state before trying again.";
+
+fn replay_unavailable(reason: &str) -> String {
+    format!("Error: Idempotency replay unavailable: {reason}; {REPLAY_OUTCOME_UNKNOWN_CHECK}")
+}
+
 pub fn replay_response(record: &ReplayRecord) -> String {
-    match (record.status, record.response_text.as_ref()) {
-        (ReplayStatus::Completed | ReplayStatus::Failed, Some(response_text)) => {
+    match (record.status, record.response_text.as_deref()) {
+        (ReplayStatus::Completed, Some(response_text)) => {
             if validate_replay_response(response_text).is_ok() {
-                response_text.clone()
+                response_text.to_owned()
             } else {
-                "Error: Idempotency replay unavailable: persisted response requires reconciliation."
-                    .to_owned()
+                replay_unavailable("persisted response requires reconciliation")
             }
         }
-        (ReplayStatus::Reserved, _) => format!(
-            "Error: Idempotency replay unavailable: request for key hash {} is still reserved.",
+        (ReplayStatus::Failed, Some(response_text)) => {
+            if validate_replay_response(response_text).is_ok() {
+                format!(
+                    "Error: Idempotency replay unavailable: stored operation failed before completion; {REPLAY_OUTCOME_UNKNOWN_CHECK} Stored failure: {response_text}"
+                )
+            } else {
+                replay_unavailable(
+                    "stored operation failed before completion and its persisted response requires reconciliation",
+                )
+            }
+        }
+        (ReplayStatus::Failed, None) => {
+            replay_unavailable("stored operation failed before completion")
+        }
+        (ReplayStatus::Reserved, _) => replay_unavailable(&format!(
+            "request for key hash {} is still reserved",
             record.key_hash
-        ),
-        (ReplayStatus::Started | ReplayStatus::Uncertain, _) => format!(
-            "Error: Idempotency replay unavailable: request for key hash {} requires reconciliation.",
+        )),
+        (ReplayStatus::Started | ReplayStatus::Uncertain, _) => replay_unavailable(&format!(
+            "request for key hash {} requires reconciliation",
             record.key_hash
-        ),
-        (status, None) => format!(
-            "Error: Idempotency replay unavailable: record for key hash {} has status {:?} but no stored response.",
-            record.key_hash, status
-        ),
+        )),
+        (ReplayStatus::Completed, None) => replay_unavailable(&format!(
+            "record for key hash {} has status Completed but no stored response",
+            record.key_hash
+        )),
     }
 }
 

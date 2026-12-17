@@ -4151,8 +4151,10 @@ impl SymForgeServer {
             return statused_tool_result(output, outcome_class);
         }
         let started = Instant::now();
-        let output = self.review_knowledge(params).await;
-        let outcome_class = classify_search_knowledge_output(&output);
+        let (output, outcome) = read_with_outcome(self.review_knowledge(params)).await;
+        let outcome_class = outcome
+            .map(ReadOutcome::class)
+            .unwrap_or_else(|| classify_search_knowledge_output(&output));
         self.record_tool_completion(
             "review_knowledge",
             &output,
@@ -6001,10 +6003,15 @@ impl SymForgeServer {
                     // the activation (it rebinds this process's one index).
                     true,
                 ) {
-                    Ok(crate::idempotency::ReplayStart::FirstExecution(active)) => {
+                    Ok(crate::idempotency::IndexFolderReplayStart::FirstExecution(active)) => {
                         (Some(active), None)
                     }
-                    Ok(crate::idempotency::ReplayStart::Replay(response)) => (None, Some(response)),
+                    Ok(crate::idempotency::IndexFolderReplayStart::Completed(response)) => {
+                        (None, Some(response))
+                    }
+                    Ok(crate::idempotency::IndexFolderReplayStart::Unavailable(error)) => {
+                        return error;
+                    }
                     Err(error) => return crate::idempotency::format_tool_error(&error),
                 }
             }

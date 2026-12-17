@@ -46,6 +46,19 @@ Embedders keep their own response bytes and check them with `ReplayOutcome::resp
 
 AAP S14-S16 add opt-in refresh-safe snapshot reads for Graph, File, SymbolSearch, and References via `EmbeddedSourceHandle::query_allowing_refresh`; the claim keeps the prior publication identity and reports `Refreshing`. Strict `query` remains Current-only, and mutating/mixed-disk variants are refused before freshening. `change_version` plus blocking `wait_for_change` provide lossless phase/publication event waits. `begin_graph_publication_lease` pins one Graph snapshot across pages for at most 30 seconds; no more than eight leases are live per source, and expired leases return `GraphPublicationLeaseExpired`.
 
+## [13.1.7](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.6...v13.1.7) (2026-12-17)
+
+
+### Bug Fixes
+
+* **edit:** say outcome unknown in embedded replay refusal ([5da9fa8](https://github.com/special-place-ai-heaven/symforge/commit/5da9fa8e14edb814c1b99c6fe29a2937c30c1e81))
+* **persist:** never restore a rejected snapshot when cleanup fails ([6441593](https://github.com/special-place-ai-heaven/symforge/commit/64415938b9d9b4452c5d7e7ce7552456af00c93b))
+* **persist:** quarantine rejected checkpoint snapshots immediately ([81697df](https://github.com/special-place-ai-heaven/symforge/commit/81697dfdb23fd8054be55bec8a198394e6ef1dda))
+* **persist:** satisfy clippy in snapshot rejection path ([642d719](https://github.com/special-place-ai-heaven/symforge/commit/642d719d069012a8ac718848acff76f8339f1a26))
+* **proxy:** clarify refused local fallback and stabilize retry test fixture ([153c160](https://github.com/special-place-ai-heaven/symforge/commit/153c160f7566d437fd448bacde9524f91c63688e))
+* **proxy:** make mixed-version index recovery truthful and keep nested writes safe ([40cb6a4](https://github.com/special-place-ai-heaven/symforge/commit/40cb6a4afc84a4b9f5ff21b76384864d4a9ceeae))
+* **proxy:** treat post-send errors as ambiguous and keep safe recovery ([7d1139d](https://github.com/special-place-ai-heaven/symforge/commit/7d1139d6fda3bf77048d843050b5189a8dacc027))
+
 ## [13.1.6](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.5...v13.1.6) (2026-12-17)
 
 

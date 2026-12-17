@@ -14,15 +14,21 @@
 
 #![cfg(feature = "server")]
 
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use symforge::codemode::CodeReadOp;
+use symforge::codemode::backend::{
+    CodeReadBackend, LocalCodeBackend, SharedCheckoutCache, arm_hold_next_checkout_scan_for_test,
+    panic_next_checkout_flight_leader_for_test,
+};
 use symforge::domain::{RootResolution, StatePlacement};
-use symforge::live_index::{LiveIndex, persist};
+use symforge::live_index::{LiveIndex, SharedIndex, persist};
 use tempfile::TempDir;
 
 const HOME_MARKER_FN: &str = "home_marker_1025";
@@ -33,6 +39,9 @@ const SECONDARY_ANCHOR_SOURCE: &str =
     "pub fn secondary_anchor_1025(value: u32) -> u32 {\n    value + 1025\n}";
 const SECONDARY_CALLER_TEXT: &str = "    secondary_anchor_1025(7) + 1";
 const SECONDARY_NAME: &str = "secondary_checkout_1025";
+const LATE_ADDED_FN: &str = "late_added_after_scan_1025";
+const LATE_ADDED_REL: &str = "src/late_added_after_scan_1025.rs";
+const LATE_ADDED_SOURCE: &str = "pub fn late_added_after_scan_1025() -> u32 {\n    2025\n}";
 const BULK_FILES: usize = 240;
 const BULK_FUNCTIONS_PER_FILE: usize = 20;
 
@@ -212,6 +221,67 @@ fn set_future_mtime(path: &Path) {
         .expect("set future mtime");
 }
 
+/// Overwrite a file in place with exact same byte length and restored mtime.
+/// Used to prove cached-checkout revalidation does not rely on size/mtime alone.
+fn rewrite_same_size_same_mtime(path: &Path, new_contents: &str) -> Result<(), String> {
+    let before = std::fs::metadata(path)
+        .map_err(|error| format!("metadata before same-size edit {}: {error}", path.display()))?;
+    let original_mtime = before
+        .modified()
+        .map_err(|error| format!("mtime before same-size edit {}: {error}", path.display()))?;
+    let original_len = before.len();
+    if new_contents.len() as u64 != original_len {
+        return Err(format!(
+            "same-size edit precondition failed for {}: old={} new={}",
+            path.display(),
+            original_len,
+            new_contents.len()
+        ));
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|error| format!("open {} for same-size edit: {error}", path.display()))?;
+    file.write_all(new_contents.as_bytes())
+        .map_err(|error| format!("write {} for same-size edit: {error}", path.display()))?;
+    file.flush()
+        .map_err(|error| format!("flush {} for same-size edit: {error}", path.display()))?;
+    file.sync_all()
+        .map_err(|error| format!("sync {} for same-size edit: {error}", path.display()))?;
+    file.set_modified(original_mtime)
+        .map_err(|error| format!("restore mtime on {}: {error}", path.display()))?;
+    drop(file);
+
+    let after = std::fs::metadata(path)
+        .map_err(|error| format!("metadata after same-size edit {}: {error}", path.display()))?;
+    let after_mtime = after
+        .modified()
+        .map_err(|error| format!("mtime after same-size edit {}: {error}", path.display()))?;
+    if after.len() != original_len {
+        return Err(format!(
+            "same-size edit changed length on {}: {} -> {}",
+            path.display(),
+            original_len,
+            after.len()
+        ));
+    }
+    if after_mtime != original_mtime {
+        return Err(format!(
+            "same-size edit failed to restore exact mtime on {}: {original_mtime:?} -> {after_mtime:?}",
+            path.display()
+        ));
+    }
+    let disk = std::fs::read(path)
+        .map_err(|error| format!("read back same-size edit {}: {error}", path.display()))?;
+    if disk != new_contents.as_bytes() {
+        return Err(format!(
+            "same-size edit did not land the requested bytes on disk at {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn symbol_result(envelope: &Value) -> Result<Option<String>, String> {
     if envelope["status"] != json!("ok") {
         return Err(format!("envelope not ok: {envelope}"));
@@ -260,8 +330,13 @@ struct Standalone {
 
 impl Standalone {
     fn start(fx: &Fixture) -> Self {
+        Self::start_with_env(fx, &[])
+    }
+
+    fn start_with_env(fx: &Fixture, extra_env: &[(&str, &str)]) -> Self {
         let control_home = TempDir::new().expect("private SYMFORGE_HOME");
-        let mut child = symforge::process_util::hidden_command(env!("CARGO_BIN_EXE_symforge"))
+        let mut command = symforge::process_util::hidden_command(env!("CARGO_BIN_EXE_symforge"));
+        command
             .current_dir(&fx.home)
             .env("RUST_LOG", "info")
             .env("NO_COLOR", "1")
@@ -272,7 +347,11 @@ impl Standalone {
             .env("SYMFORGE_HOME", control_home.path())
             .env("SYMFORGE_SURFACE", "code")
             .env("SYMFORGE_CODE_OUTPUT", "json")
-            .env("SYMFORGE_WORKSPACE_ROOT", &fx.home)
+            .env("SYMFORGE_WORKSPACE_ROOT", &fx.home);
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -437,6 +516,56 @@ impl Standalone {
     fn call_script_any(&mut self, code: &str) -> Value {
         let result = self.call_tool("code_execute", json!({"code": code}));
         parse_code_json(&result)
+    }
+
+    fn call_tool_within(
+        &mut self,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let id = self.send_request("tools/call", json!({"name": name, "arguments": arguments}));
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "timed out after {timeout:?} waiting for {name} response id {id}; stderr tail:\n{}",
+                    self.log_tail(20)
+                ));
+            }
+            let line = match self.stdout_rx.recv_timeout(remaining) {
+                Ok(line) => line,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(format!(
+                        "timed out after {timeout:?} waiting for {name} response id {id}; stderr tail:\n{}",
+                        self.log_tail(20)
+                    ));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(format!(
+                        "server closed stdout before {name} response id {id}; stderr tail:\n{}",
+                        self.log_tail(20)
+                    ));
+                }
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let message: Value = serde_json::from_str(line.trim())
+                .unwrap_or_else(|error| panic!("invalid JSON-RPC line {line:?}: {error}"));
+            if message.get("id").and_then(Value::as_u64) == Some(id) {
+                if let Some(error) = message.get("error") {
+                    return Err(format!("MCP tool {name} returned JSON-RPC error: {error}"));
+                }
+                return Ok(message.get("result").expect("tool result").clone());
+            }
+        }
+    }
+
+    fn call_script_within(&mut self, code: &str, timeout: Duration) -> Result<Value, String> {
+        let result = self.call_tool_within("code_execute", json!({"code": code}), timeout)?;
+        Ok(parse_code_json(&result))
     }
 
     fn wait_home_ready(&mut self) {
@@ -1194,6 +1323,177 @@ fn cached_checkout_never_serves_stale_results_for_edit_delete_or_ignore_change()
 }
 
 #[test]
+fn cached_checkout_revalidates_same_size_same_mtime_edit_on_next_script() {
+    let _serial = serial_guard();
+    let mut failures = Vec::new();
+
+    for snapshot in [false, true] {
+        let label = if snapshot {
+            "snapshot-restored"
+        } else {
+            "fresh"
+        };
+        let fx = Fixture::new();
+        let ignored_relative = "src/ignored_later.rs";
+        let ignored_path = fx.secondary_rel(ignored_relative);
+        let ignored_source = "pub fn ignored_later_1025() -> u32 {\n    1025\n}";
+        write_file(
+            &fx.secondary,
+            ignored_relative,
+            "pub fn ignored_later_1025() -> u32 {\n    1025\n}\n",
+        );
+        if snapshot {
+            let _ = fx.create_verified_snapshot();
+        } else {
+            fx.clean_secondary_state();
+        }
+
+        let mut server = Standalone::start(&fx);
+        let mark = server.log_mark();
+
+        // Prime the shared cached checkout from the chosen path: fresh load or
+        // verified snapshot restore.
+        let initial_anchor = server.call_script(&anchor_script(&fx));
+        if let Err(error) =
+            assert_anchor_source(&initial_anchor, &format!("{label} initial anchor"))
+        {
+            failures.push(error);
+        }
+        server.settle_logs();
+        if snapshot {
+            let restores = server.warm_restores_since(mark);
+            let loads = server.secondary_loads_since(mark);
+            if restores != 1 || loads != 0 {
+                failures.push(format!(
+                    "{label}: precondition expected one warm restore and zero fresh loads, got restores={restores} loads={loads}; logs:\n{}",
+                    server.secondary_logs_since(mark)
+                ));
+            }
+        } else {
+            let loads = server.secondary_loads_since(mark);
+            if loads != 1 {
+                failures.push(format!(
+                    "{label}: precondition expected one fresh secondary load, got {loads}; logs:\n{}",
+                    server.secondary_logs_since(mark)
+                ));
+            }
+        }
+
+        let initial_ignored =
+            server.call_script(&symbol_script_at(&ignored_path, "ignored_later_1025"));
+        match symbol_result(&initial_ignored) {
+            Ok(Some(source)) if source == ignored_source => {}
+            other => failures.push(format!(
+                "{label}: initial read should see untracked non-ignored ignored_later file, got {other:?}"
+            )),
+        }
+        let bulk_path = fx.secondary_rel("src/bulk_000.rs");
+        let initial_bulk = server.call_script(&symbol_script_at(&bulk_path, "bulk_fn_00000"));
+        match symbol_result(&initial_bulk) {
+            Ok(Some(source)) if source.contains("pub fn bulk_fn_00000()") => {}
+            other => failures.push(format!(
+                "{label}: initial read should see bulk_000.rs symbol, got {other:?}"
+            )),
+        }
+
+        // Core regression: in-place edit with identical byte size and exact
+        // original mtime. The very next script must answer from disk, not the
+        // cached checkout. This is the same check regardless of whether the
+        // implementation guards via ctime, content hash, or another identity.
+        let anchor_path = fx.secondary_rel("src/anchor.rs");
+        let anchor_text = std::fs::read_to_string(&anchor_path)
+            .unwrap_or_else(|error| panic!("{label}: read anchor before edit: {error}"));
+        let edited_anchor_text = anchor_text.replace("value + 1025", "value + 2025");
+        let expected_anchor_source =
+            SECONDARY_ANCHOR_SOURCE.replace("value + 1025", "value + 2025");
+        if edited_anchor_text == anchor_text {
+            failures.push(format!("{label}: anchor edit did not change text"));
+        } else if let Err(error) = rewrite_same_size_same_mtime(&anchor_path, &edited_anchor_text) {
+            failures.push(format!("{label}: {error}"));
+        } else {
+            let disk_anchor = std::fs::read_to_string(&anchor_path)
+                .unwrap_or_else(|error| panic!("{label}: read anchor after edit: {error}"));
+            if !disk_anchor.contains(&expected_anchor_source) {
+                failures.push(format!(
+                    "{label}: disk anchor does not contain expected new source after edit: {disk_anchor:?}"
+                ));
+            }
+            let next_script = server.call_script(&anchor_script(&fx));
+            match symbol_result(&next_script) {
+                Ok(Some(source)) if source == expected_anchor_source => {}
+                Ok(Some(source)) => failures.push(format!(
+                    "{label}: next script after same-size/same-mtime edit served stale source {source:?}; disk has {expected_anchor_source:?}"
+                )),
+                other => failures.push(format!(
+                    "{label}: next script after same-size/same-mtime edit failed: {other:?}; disk has {expected_anchor_source:?}"
+                )),
+            }
+        }
+
+        // New file still appears on the next script.
+        let new_relative = "src/new_after_edit_1025.rs";
+        let new_path = fx.secondary_rel(new_relative);
+        let new_source = "pub fn new_after_edit_1025() -> u32 {\n    1025\n}";
+        write_file(
+            &fx.secondary,
+            new_relative,
+            "pub fn new_after_edit_1025() -> u32 {\n    1025\n}\n",
+        );
+        let new_read = server.call_script(&symbol_script_at(&new_path, "new_after_edit_1025"));
+        match symbol_result(&new_read) {
+            Ok(Some(source)) if source == new_source => {}
+            other => failures.push(format!(
+                "{label}: newly added file read after cached reuse returned {other:?}, expected {new_source:?}"
+            )),
+        }
+
+        // Deleted file still disappears on the next script.
+        std::fs::remove_file(&bulk_path)
+            .unwrap_or_else(|error| panic!("{label}: delete bulk_000.rs: {error}"));
+        let deleted_read = server.call_script(&symbol_script_at(&bulk_path, "bulk_fn_00000"));
+        if let Ok(Some(source)) = symbol_result(&deleted_read) {
+            failures.push(format!(
+                "{label}: deleted file still served cached source: {source:?}"
+            ));
+        }
+
+        // Newly ignored file still disappears on the next script.
+        let gitignore = fx.secondary_rel(".gitignore");
+        let mut ignore_text = std::fs::read_to_string(&gitignore)
+            .unwrap_or_else(|error| panic!("{label}: read .gitignore: {error}"));
+        ignore_text.push_str("src/ignored_later.rs\n");
+        std::fs::write(&gitignore, ignore_text)
+            .unwrap_or_else(|error| panic!("{label}: write .gitignore: {error}"));
+        let ignored_read =
+            server.call_script(&symbol_script_at(&ignored_path, "ignored_later_1025"));
+        if let Ok(Some(source)) = symbol_result(&ignored_read) {
+            failures.push(format!(
+                "{label}: newly ignored file still served cached source: {source:?}"
+            ));
+        }
+
+        let home = server.call_script(&home_script());
+        if let Err(error) =
+            assert_home_source(&home, &format!("{label} HOME after stale-edit checks"))
+        {
+            failures.push(error);
+        }
+        let status = server.shutdown();
+        if !status.success() {
+            failures.push(format!(
+                "{label}: standalone server did not exit cleanly: {status}"
+            ));
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#1042 same-size/same-mtime cached-checkout failures:\n{}",
+        failures.join("\n---\n")
+    );
+}
+
+#[test]
 fn failed_open_does_not_poison_retry_or_override_project_isolation() {
     let _serial = serial_guard();
     let fx = Fixture::new();
@@ -1266,4 +1566,719 @@ fn failed_open_does_not_poison_retry_or_override_project_isolation() {
         .unwrap_or_else(|error| panic!("{error}"));
     let status = server.shutdown();
     assert_fresh_process_status(status, "failed open and isolation");
+}
+
+fn fixture_with_secondary_source_files(secondary_source_files: usize) -> Fixture {
+    assert!(
+        secondary_source_files >= 1,
+        "secondary fixture needs at least the anchor file"
+    );
+    let base = TempDir::new().expect("fixture base");
+    let base_root = dunce::canonicalize(base.path()).expect("canonical fixture base");
+    let home = base_root.join("home_repo");
+    let secondary = base_root.join(SECONDARY_NAME);
+
+    write_file(
+        &home,
+        "src/home_marker.rs",
+        &format!("{HOME_MARKER_SOURCE}\n"),
+    );
+    write_file(&home, ".gitignore", "target/\n");
+    init_git_commit(&home);
+
+    write_file(
+        &secondary,
+        "src/anchor.rs",
+        "pub fn secondary_anchor_1025(value: u32) -> u32 {\n    value + 1025\n}\n\npub fn secondary_caller_1025() -> u32 {\n    secondary_anchor_1025(7) + 1\n}\n",
+    );
+    for index in 0..secondary_source_files.saturating_sub(1) {
+        write_file(
+            &secondary,
+            &format!("src/bulk_{index:03}.rs"),
+            &format!(
+                "pub fn bulk_fn_{index:05}() -> u32 {{\n    {}\n}}\n",
+                index % 97
+            ),
+        );
+    }
+    init_git_commit(&secondary);
+
+    Fixture {
+        _base: base,
+        home,
+        secondary,
+    }
+}
+
+fn script_is_refusal(envelope: &Value) -> bool {
+    envelope["status"] != json!("ok")
+        || envelope["value"].get("error").is_some()
+        || envelope["value"]["result"].get("error").is_some()
+}
+
+#[test]
+fn failed_checkout_revalidation_releases_flight_for_later_readers() {
+    let _serial = serial_guard();
+    let fx = fixture_with_secondary_source_files(62);
+    fx.clean_secondary_state();
+    let mut failures = Vec::new();
+    let mut server = Standalone::start_with_env(&fx, &[("SYMFORGE_MAX_INDEX_FILES", "80")]);
+
+    // 1. 62 files fit under the 80-file cap: the initial read succeeds and
+    // populates the shared cached checkout.
+    match server.call_script_within(&anchor_script(&fx), Duration::from_secs(20)) {
+        Ok(envelope) => {
+            if let Err(error) = assert_anchor_source(&envelope, "initial 62-file read") {
+                failures.push(error);
+            }
+        }
+        Err(error) => failures.push(format!("initial 62-file read failed: {error}")),
+    }
+
+    // 2. Add 40 files, pushing discovery to 102 > 80: the next read must be
+    // refused as an error (the cached checkout is no longer valid).
+    for index in 0..40 {
+        write_file(
+            &fx.secondary,
+            &format!("src/added_limit_{index:02}.rs"),
+            &format!("pub fn added_limit_{index:02}() -> u32 {{\n    {index}\n}}\n"),
+        );
+    }
+    let mut leader_poisoned = false;
+    match server.call_script_within(&anchor_script(&fx), Duration::from_secs(10)) {
+        Ok(envelope) => {
+            if !script_is_refusal(&envelope) {
+                failures.push(format!(
+                    "over-cap read must be refused as an error, got {envelope}"
+                ));
+            }
+        }
+        Err(error) => {
+            failures.push(format!("over-cap read did not return a refusal: {error}"));
+            leader_poisoned = true;
+        }
+    }
+
+    // 3. The very next read must answer promptly, not wait forever on a flight
+    // whose leader returned early. The tree is still over cap, so it is refused
+    // again, promptly.
+    if !leader_poisoned {
+        match server.call_script_within(&anchor_script(&fx), Duration::from_secs(5)) {
+            Ok(envelope) => {
+                if !script_is_refusal(&envelope) {
+                    failures.push(format!(
+                        "second over-cap read must answer with a refusal, got {envelope}"
+                    ));
+                }
+            }
+            Err(error) => {
+                failures.push(format!(
+                    "read after failed leader hung instead of answering promptly: {error}"
+                ));
+                leader_poisoned = true;
+            }
+        }
+    }
+
+    // 4. Remove the 40 added files: the tree fits again and a later read must
+    // succeed from the same server session.
+    for index in 0..40 {
+        std::fs::remove_file(fx.secondary_rel(&format!("src/added_limit_{index:02}.rs")))
+            .unwrap_or_else(|error| panic!("remove added file {index}: {error}"));
+    }
+    match server.call_script_within(&anchor_script(&fx), Duration::from_secs(10)) {
+        Ok(envelope) => {
+            if let Err(error) = assert_anchor_source(&envelope, "read after removing excess files")
+            {
+                failures.push(error);
+            }
+        }
+        Err(error) => failures.push(format!(
+            "read after removing excess files did not succeed: {error}"
+        )),
+    }
+
+    if leader_poisoned {
+        drop(server);
+    } else {
+        let status = server.shutdown();
+        if !status.success() {
+            failures.push(format!(
+                "standalone server did not exit cleanly after revalidation failure: {status}"
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "#1042 failed checkout revalidation failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #1042 round-2 deterministic in-process seam coverage.
+// Each reader gets its own LocalCodeBackend wrapper sharing one cache.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct InfoCapture(Arc<Mutex<Vec<u8>>>);
+
+impl Write for InfoCapture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .expect("info capture lock")
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn with_info_capture<T>(buffer: &Arc<Mutex<Vec<u8>>>, work: impl FnOnce() -> T) -> T {
+    let writer = InfoCapture(Arc::clone(buffer));
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new("symforge=info"))
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, work)
+}
+
+fn test_reader_backend(
+    home_index: &SharedIndex,
+    home: &Path,
+    cache: Arc<SharedCheckoutCache>,
+) -> LocalCodeBackend {
+    LocalCodeBackend::new(
+        Arc::clone(home_index),
+        Some(home.to_path_buf()),
+        "home_repo",
+        None,
+    )
+    .with_shared_checkout_cache(cache)
+    .with_read_admission(false)
+}
+
+fn read_secondary_symbol(
+    backend: &LocalCodeBackend,
+    path: &Path,
+    name: &str,
+) -> Result<Value, String> {
+    let kwargs = json!({
+        "path": path.to_string_lossy(),
+        "name": name,
+    })
+    .as_object()
+    .cloned()
+    .expect("get_symbol kwargs object");
+    backend
+        .execute_op_with_completeness(CodeReadOp::GetSymbol, kwargs, &BTreeSet::new())
+        .map(|result| result.value)
+        .map_err(|error| format!("{}: {}", error.kind, error.message))
+}
+
+fn assert_symbol_source(value: &Value, expected: &str, label: &str) -> Result<(), String> {
+    let rows = value
+        .as_array()
+        .ok_or_else(|| format!("{label}: expected get_symbol row array, got {value}"))?;
+    let row = rows
+        .first()
+        .ok_or_else(|| format!("{label}: get_symbol returned no rows (stale ok-empty): {value}"))?;
+    if !row["refusal"].is_null() {
+        return Err(format!(
+            "{label}: get_symbol refused instead of returning a source: {row}"
+        ));
+    }
+    match row["source"].as_str() {
+        Some(source) if source == expected => Ok(()),
+        Some(source) => Err(format!(
+            "{label}: wrong source {source:?}, expected {expected:?}"
+        )),
+        None => Err(format!("{label}: get_symbol row has no source: {row}")),
+    }
+}
+
+type CollectedReaderResults = Result<Vec<(usize, Result<Value, String>)>, String>;
+
+fn collect_reader_results(
+    rx: &mpsc::Receiver<(usize, Result<Value, String>)>,
+    count: usize,
+    timeout: Duration,
+) -> CollectedReaderResults {
+    let deadline = Instant::now() + timeout;
+    let mut results = Vec::with_capacity(count);
+    while results.len() < count {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "timed out after {timeout:?} collecting reader results; got {} of {count}",
+                results.len()
+            ));
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(item) => results.push(item),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(format!(
+                    "timed out after {timeout:?} collecting reader results; got {} of {count}",
+                    results.len()
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(format!(
+                    "reader result channel closed after {} of {count} results",
+                    results.len()
+                ));
+            }
+        }
+    }
+    results.sort_by_key(|(index, _)| *index);
+    Ok(results)
+}
+
+fn run_reader_bounded(
+    home_index: SharedIndex,
+    home: PathBuf,
+    cache: Arc<SharedCheckoutCache>,
+    path: PathBuf,
+    name: &'static str,
+    timeout: Duration,
+) -> Result<Result<Value, String>, String> {
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let backend = test_reader_backend(&home_index, &home, cache);
+        let _ = tx.send(read_secondary_symbol(&backend, &path, name));
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(result) => {
+            let _ = handle.join();
+            Ok(result)
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "reader did not answer within {timeout:?}; it hung on the checkout flight"
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = handle.join();
+            Err("reader result channel closed without an answer".to_string())
+        }
+    }
+}
+
+fn log_tail(text: &str) -> String {
+    text.lines()
+        .rev()
+        .take(20)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn panic_in_checkout_flight_leader_releases_later_readers() {
+    let _serial = serial_guard();
+    let fx = fixture_with_secondary_source_files(4);
+    fx.clean_secondary_state();
+    let home_index = LiveIndex::load(&fx.home).expect("load home index");
+    let cache = Arc::new(SharedCheckoutCache::new());
+    let canonical_secondary =
+        dunce::canonicalize(&fx.secondary).expect("canonical secondary checkout");
+    let mut failures = Vec::new();
+
+    // Arm the one-shot panic on the first flight leader for this root.
+    panic_next_checkout_flight_leader_for_test(&canonical_secondary);
+    let leader_home = fx.home.clone();
+    let leader_secondary = fx.secondary.clone();
+    let leader_index = Arc::clone(&home_index);
+    let leader_cache = Arc::clone(&cache);
+    let leader = std::thread::spawn(move || {
+        let backend = test_reader_backend(&leader_index, &leader_home, leader_cache);
+        read_secondary_symbol(
+            &backend,
+            &leader_secondary.join("src/anchor.rs"),
+            SECONDARY_ANCHOR_FN,
+        )
+    });
+    match leader.join() {
+        Err(_panic) => {}
+        Ok(Ok(value)) => failures.push(format!(
+            "armed checkout flight leader did not panic; returned {value}"
+        )),
+        Ok(Err(error)) => failures.push(format!(
+            "armed checkout flight leader returned an ordinary error without panicking: {error}"
+        )),
+    }
+
+    // A later reader on a fresh wrapper sharing the same cache must not hang on
+    // a flight left behind by the panicked leader; it should recover and read.
+    match run_reader_bounded(
+        Arc::clone(&home_index),
+        fx.home.clone(),
+        Arc::clone(&cache),
+        fx.secondary.join("src/anchor.rs"),
+        SECONDARY_ANCHOR_FN,
+        Duration::from_secs(10),
+    ) {
+        Ok(Ok(value)) => {
+            if let Err(error) =
+                assert_symbol_source(&value, SECONDARY_ANCHOR_SOURCE, "read after leader panic")
+            {
+                failures.push(error);
+            }
+        }
+        Ok(Err(error)) => failures.push(format!(
+            "later reader returned an error after leader panic: {error}"
+        )),
+        Err(error) => failures.push(format!("later reader hung after leader panic: {error}")),
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#1042 panic-leader flight cleanup failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+}
+
+#[test]
+fn late_edit_after_leader_scan_is_seen_and_concurrent_readers_bound_scans() {
+    let _serial = serial_guard();
+    let fx = fixture_with_secondary_source_files(4);
+    fx.clean_secondary_state();
+    let home_index = LiveIndex::load(&fx.home).expect("load home index");
+    let cache = Arc::new(SharedCheckoutCache::new());
+    let canonical_secondary =
+        dunce::canonicalize(&fx.secondary).expect("canonical secondary checkout");
+    let mut failures = Vec::new();
+
+    // Prime the shared cache with one cached secondary checkout.
+    let prime_backend = test_reader_backend(&home_index, &fx.home, Arc::clone(&cache));
+    match read_secondary_symbol(
+        &prime_backend,
+        &fx.secondary.join("src/anchor.rs"),
+        SECONDARY_ANCHOR_FN,
+    ) {
+        Ok(value) => {
+            if let Err(error) =
+                assert_symbol_source(&value, SECONDARY_ANCHOR_SOURCE, "prime cached checkout")
+            {
+                failures.push(error);
+            }
+        }
+        Err(error) => failures.push(format!("prime cached checkout failed: {error}")),
+    }
+
+    // Hold the next scan on the cached checkout after its fingerprint scan has
+    // finished but before it can publish/compare the result.
+    let hold = arm_hold_next_checkout_scan_for_test(&canonical_secondary);
+    let (leader_tx, leader_rx) = mpsc::channel();
+    let leader_home = fx.home.clone();
+    let leader_index = Arc::clone(&home_index);
+    let leader_cache = Arc::clone(&cache);
+    let leader_anchor = fx.secondary.join("src/anchor.rs");
+    let leader_handle = std::thread::spawn(move || {
+        let backend = test_reader_backend(&leader_index, &leader_home, leader_cache);
+        let _ = leader_tx.send(read_secondary_symbol(
+            &backend,
+            &leader_anchor,
+            SECONDARY_ANCHOR_FN,
+        ));
+    });
+
+    let scan_finished = hold.wait_until_scan_finished(Duration::from_secs(10));
+    if !scan_finished {
+        failures.push("leader scan did not reach the test hold within 10s".to_string());
+    }
+
+    // Add the new file/function after the leader's scan captured its fingerprint.
+    write_file(
+        &fx.secondary,
+        LATE_ADDED_REL,
+        &format!("{LATE_ADDED_SOURCE}\n"),
+    );
+
+    // Start the second reader while the leader is still held. Its request
+    // sequence is newer than the leader's scan, so it must not consume the
+    // stale cached result.
+    let (second_tx, second_rx) = mpsc::channel();
+    let (second_started_tx, second_started_rx) = mpsc::channel();
+    let second_home = fx.home.clone();
+    let second_index = Arc::clone(&home_index);
+    let second_cache = Arc::clone(&cache);
+    let second_late_path = fx.secondary.join(LATE_ADDED_REL);
+    let second_handle = std::thread::spawn(move || {
+        let backend = test_reader_backend(&second_index, &second_home, second_cache);
+        let _ = second_started_tx.send(());
+        let _ = second_tx.send(read_secondary_symbol(
+            &backend,
+            &second_late_path,
+            LATE_ADDED_FN,
+        ));
+    });
+    if second_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .is_err()
+    {
+        failures.push("second reader thread did not start while leader was held".to_string());
+    }
+    // Give the second reader time to join the held leader's flight before release.
+    std::thread::sleep(Duration::from_millis(150));
+    hold.release();
+
+    match leader_rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(Ok(value)) => {
+            if let Err(error) =
+                assert_symbol_source(&value, SECONDARY_ANCHOR_SOURCE, "held leader read")
+            {
+                failures.push(error);
+            }
+            let _ = leader_handle.join();
+        }
+        Ok(Err(error)) => {
+            failures.push(format!("held leader read failed after release: {error}"));
+            let _ = leader_handle.join();
+        }
+        Err(error) => failures.push(format!(
+            "held leader read did not answer within 10s after release: {error}"
+        )),
+    }
+
+    match second_rx.recv_timeout(Duration::from_secs(15)) {
+        Ok(Ok(value)) => {
+            if let Err(error) =
+                assert_symbol_source(&value, LATE_ADDED_SOURCE, "second reader after late edit")
+            {
+                failures.push(error);
+            }
+            let _ = second_handle.join();
+        }
+        Ok(Err(error)) => {
+            failures.push(format!(
+                "second reader after late edit failed instead of seeing the new symbol: {error}"
+            ));
+            let _ = second_handle.join();
+        }
+        Err(error) => failures.push(format!(
+            "second reader after late edit did not answer within 15s: {error}"
+        )),
+    }
+
+    // Four concurrent readers on a warm cached checkout must need at most two
+    // scans (first scan plus one shared validation scan), not one per reader.
+    let fx_scan = fixture_with_secondary_source_files(4);
+    fx_scan.clean_secondary_state();
+    let scan_home_index = LiveIndex::load(&fx_scan.home).expect("load scan home index");
+    let scan_cache = Arc::new(SharedCheckoutCache::new());
+    let canonical_scan = dunce::canonicalize(&fx_scan.secondary).expect("canonical scan secondary");
+    let scan_prime = test_reader_backend(&scan_home_index, &fx_scan.home, Arc::clone(&scan_cache));
+    match read_secondary_symbol(
+        &scan_prime,
+        &fx_scan.secondary.join("src/anchor.rs"),
+        SECONDARY_ANCHOR_FN,
+    ) {
+        Ok(value) => {
+            if let Err(error) =
+                assert_symbol_source(&value, SECONDARY_ANCHOR_SOURCE, "scan prime read")
+            {
+                failures.push(error);
+            }
+        }
+        Err(error) => failures.push(format!("scan prime read failed: {error}")),
+    }
+
+    let holds: Vec<_> = (0..3)
+        .map(|_| arm_hold_next_checkout_scan_for_test(&canonical_scan))
+        .collect();
+    let (scan_tx, scan_rx) = mpsc::channel();
+    let barrier = Arc::new(Barrier::new(4));
+    let mut scan_handles = Vec::new();
+    for index in 0..4usize {
+        let tx = scan_tx.clone();
+        let barrier = Arc::clone(&barrier);
+        let home_index = Arc::clone(&scan_home_index);
+        let home = fx_scan.home.clone();
+        let secondary = fx_scan.secondary.clone();
+        let cache = Arc::clone(&scan_cache);
+        scan_handles.push(std::thread::spawn(move || {
+            let backend = test_reader_backend(&home_index, &home, cache);
+            barrier.wait();
+            let result = read_secondary_symbol(
+                &backend,
+                &secondary.join("src/anchor.rs"),
+                SECONDARY_ANCHOR_FN,
+            );
+            let _ = tx.send((index, result));
+        }));
+    }
+    drop(scan_tx);
+
+    let mut reached = [false; 3];
+    reached[0] = holds[0].wait_until_scan_finished(Duration::from_secs(10));
+    if !reached[0] {
+        failures
+            .push("four concurrent cached readers did not reach the first scan hold".to_string());
+    }
+    // Ensure the other three readers reach the held flight before it finishes.
+    std::thread::sleep(Duration::from_millis(200));
+    if reached[0] {
+        holds[0].release();
+    }
+    let scan_deadline = Instant::now() + Duration::from_secs(15);
+    let mut scan_results = Vec::new();
+    while scan_results.len() < 4 && Instant::now() < scan_deadline {
+        for (index, hold) in holds.iter().enumerate().skip(1) {
+            if !reached[index] && hold.wait_until_scan_finished(Duration::from_millis(1)) {
+                reached[index] = true;
+                hold.release();
+            }
+        }
+        match scan_rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(item) => scan_results.push(item),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    for hold in &holds {
+        hold.release();
+    }
+    if scan_results.len() == 4 {
+        for handle in scan_handles {
+            let _ = handle.join();
+        }
+    } else {
+        failures.push(format!(
+            "four concurrent cached readers returned only {} of 4 results within 15s",
+            scan_results.len()
+        ));
+    }
+    for (index, result) in scan_results {
+        match result {
+            Ok(value) => {
+                if let Err(error) = assert_symbol_source(
+                    &value,
+                    SECONDARY_ANCHOR_SOURCE,
+                    &format!("concurrent cached reader {index}"),
+                ) {
+                    failures.push(error);
+                }
+            }
+            Err(error) => {
+                failures.push(format!("concurrent cached reader {index} failed: {error}"))
+            }
+        }
+    }
+    let scans = reached.iter().filter(|reached| **reached).count();
+    if scans > 2 {
+        failures.push(format!(
+            "four concurrent cached readers used {scans} scans, expected at most 2"
+        ));
+    }
+
+    // Concurrent first opens must keep one fresh load (or one snapshot restore).
+    for snapshot in [false, true] {
+        let fx_open = fixture_with_secondary_source_files(4);
+        if snapshot {
+            let bytes = fx_open.create_verified_snapshot();
+            if bytes.is_empty() {
+                failures.push("snapshot fixture was empty".to_string());
+            }
+        } else {
+            fx_open.clean_secondary_state();
+        }
+        let open_home = LiveIndex::load(&fx_open.home).expect("load open home index");
+        let open_cache = Arc::new(SharedCheckoutCache::new());
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let (open_tx, open_rx) = mpsc::channel();
+        let open_barrier = Arc::new(Barrier::new(4));
+        let mut open_handles = Vec::new();
+        for index in 0..4usize {
+            let tx = open_tx.clone();
+            let barrier = Arc::clone(&open_barrier);
+            let home_index = Arc::clone(&open_home);
+            let home = fx_open.home.clone();
+            let secondary = fx_open.secondary.clone();
+            let cache = Arc::clone(&open_cache);
+            let logs = Arc::clone(&logs);
+            open_handles.push(std::thread::spawn(move || {
+                let backend = test_reader_backend(&home_index, &home, cache);
+                barrier.wait();
+                let result = with_info_capture(&logs, || {
+                    read_secondary_symbol(
+                        &backend,
+                        &secondary.join("src/anchor.rs"),
+                        SECONDARY_ANCHOR_FN,
+                    )
+                });
+                let _ = tx.send((index, result));
+            }));
+        }
+        drop(open_tx);
+        let label = if snapshot {
+            "concurrent snapshot restore"
+        } else {
+            "concurrent fresh open"
+        };
+        match collect_reader_results(&open_rx, 4, Duration::from_secs(20)) {
+            Ok(results) => {
+                for handle in open_handles {
+                    let _ = handle.join();
+                }
+                for (index, result) in results {
+                    match result {
+                        Ok(value) => {
+                            if let Err(error) = assert_symbol_source(
+                                &value,
+                                SECONDARY_ANCHOR_SOURCE,
+                                &format!("{label} reader {index}"),
+                            ) {
+                                failures.push(error);
+                            }
+                        }
+                        Err(error) => {
+                            failures.push(format!("{label} reader {index} failed: {error}"))
+                        }
+                    }
+                }
+            }
+            Err(error) => failures.push(format!("{label}: {error}")),
+        }
+        let captured = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+        let loads = captured
+            .lines()
+            .filter(|line| {
+                line.contains("LiveIndex::load starting at") && line.contains(SECONDARY_NAME)
+            })
+            .count();
+        let restores = captured
+            .lines()
+            .filter(|line| line.contains("warm restore: file map rebuilt"))
+            .count();
+        let expected = if snapshot {
+            restores == 1 && loads == 0
+        } else {
+            loads == 1 && restores == 0
+        };
+        if !expected {
+            failures.push(format!(
+                "{label}: expected {} but saw loads={loads} restores={restores}; logs:\n{}",
+                if snapshot {
+                    "1 snapshot restore and 0 fresh loads"
+                } else {
+                    "1 fresh load and 0 snapshot restores"
+                },
+                log_tail(&captured)
+            ));
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#1042 late-edit/window failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
 }
