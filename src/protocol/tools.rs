@@ -6001,10 +6001,15 @@ impl SymForgeServer {
                     // the activation (it rebinds this process's one index).
                     true,
                 ) {
-                    Ok(crate::idempotency::ReplayStart::FirstExecution(active)) => {
+                    Ok(crate::idempotency::IndexFolderReplayStart::FirstExecution(active)) => {
                         (Some(active), None)
                     }
-                    Ok(crate::idempotency::ReplayStart::Replay(response)) => (None, Some(response)),
+                    Ok(crate::idempotency::IndexFolderReplayStart::Completed(response)) => {
+                        (None, Some(response))
+                    }
+                    Ok(crate::idempotency::IndexFolderReplayStart::Unavailable(error)) => {
+                        return error;
+                    }
                     Err(error) => return crate::idempotency::format_tool_error(&error),
                 }
             }

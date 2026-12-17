@@ -62,7 +62,7 @@ cc79c99d32aae0b565f0e3afe276405f86711fa4369f27886ad5b9b82e26c1be  codemode/runne
 
 371981b6ba6e25774abae058deec8ea039b3b01f067d08a83bea8c3879c06489  codemode/value.rs
 
-ae9cdb699b8903960d793dfbedf490513a00557795bcb50b74963f1734fd89b3  daemon.rs
+89127d89b29398a17e3c9321fbcf4d8056bafb152c3a0a468a8a7ea56c3ff40b  daemon.rs
 
 d5d62175ea8884e24ed6cf45031071bb03e77ee72d4c55a8f38e391a130aa03a  discovery/mod.rs
 
@@ -112,7 +112,7 @@ aec191c3ffa30398a52a6dcc8893cb0e96ec77509be798566464962dc8313290  embed/parity/f
 
 0b9fca4d011d5952469ca24096e5c421ca2a83f0041186d353fa8edfcfc44f97  embed/parity/guidance.rs
 
-90615acc6ec9d2ab027481943f8a79285da07bbfa84dd8f28f03bdd5bede5a62  embed/parity/host.rs
+eb587473220f844994399e0abadc8f94b78d20b0dfff0cfd6e53a12844b019f1  embed/parity/host.rs
 
 1df1f981de0625c51ee3b520b6f8e2ead085de4e55b1ce4a81dc179904752c0d  embed/parity/host/request_check.rs
 
@@ -152,7 +152,7 @@ b6e296c11df47815d59366e9c67993f2563eaa3d46877b2f9b1dfc3f0fcf6e8b  git.rs
 
 2ffb6cf388d399cec3216a5b42b67a3292a3e3aeef50eb811cec0d5f093f4334  hash.rs
 
-c86c2d019c21beb22c949b20dd8509fcdb34cc1c2ef6b650493fa89992e728cc  idempotency.rs
+e4bf282b015abd7fc84af1c52990f3a2a675ae1c111f4d76d65584a8b48fd458  idempotency.rs
 
 4564a539a770ec849ad3bb9f7bbc0c3013e411ef2d9a557b37f034259281e004  index_lifecycle/activation.rs
 
@@ -186,7 +186,7 @@ faa7b14dde6de69141afd69f5e78d0f6499833310dceabd32808ba55e2fec172  index_lifecycl
 
 6776822a05f5c9474b6d4b8267d5d1f0f4ed93318777a006ef55a981ca0bda0c  index_lifecycle/embed_guidance.rs
 
-b3375f902b032fd0e7238dbc119deca9021f46b2630f817be73f5cdeffadcfc1  index_lifecycle/embed_host.rs
+ef17a2b1877546b9d5e47edbcf9f3d8846b0091b36e1df29051b4a120e845f75  index_lifecycle/embed_host.rs
 
 9a1793c24ee10ec089145b938679f8864666b521ee365dc0ecbd2625db7442ec  index_lifecycle/embed_knowledge.rs
 
@@ -220,7 +220,7 @@ f205fdc0cb89cc5c2ceeb733f627888f2ac5199ad4d3a7d7d16964b97f47274a  index_lifecycl
 
 a6880a6b2aa0bd03b79f0164bfa6f8a81e9fca2cff01cf8c864a3ba150d9ce7d  index_lifecycle/embed_symforge.rs
 
-d177fc3147fa357058fb4a8cbc92136e1c42d56d97ba03ed7ca25b0f14165acc  index_lifecycle/embed_symforge_edit.rs
+b7398f866dc369ea78701e072cf7f3a6aa809e7bb542e7201015eb9356c6355c  index_lifecycle/embed_symforge_edit.rs
 
 394a2d5155be1ef3e343590e60618ac5560f759af5ab855c51b619addbe05826  index_lifecycle/embed_temporal.rs
 
@@ -424,7 +424,7 @@ fe062e58c7da2ce6def721e0ca804be49181b396bfa32d88cbd04d5720ffce60  live_index/kno
 
 31c8bdec782769fd3ac350aff34a56a62f015c05abcdda9da4ba40eca26622b1  live_index/mod.rs
 
-3c6a66e31f1a07d95c18365060b64a500a45bf05eaf593956fac0f2b9cac1ed2  live_index/persist.rs
+254bf175777d182fe0671c0af0b604b8004b0231f18697c293e6a4a3dbbd3dae  live_index/persist.rs
 
 e9bded0e817f58d773b483af7d58856c956096eb8f4ff71130bd3e47d7b3208f  live_index/qualified_usages.rs
 
@@ -572,7 +572,7 @@ d0d7c6f216f3019eb748be589506fe132e876774e1a36499e92c54c68e436bb2  protocol/knowl
 
 073fe44cb542d6c44701a185eb3858711475e95fb85581c3ae6efd6b7cd6cb6a  protocol/knowledge_search.rs
 
-1c3ebdc4c390f7690350d8e8b5ef9009a9109e91604266fc5591d61063dba1e2  protocol/mod.rs
+30b7e7d9bd4d040488c0ef829e0c2cd5272b9d89800ad666b4e334c72a957b99  protocol/mod.rs
 
 82d82bb30549478ff48a6efd671cf6e2a6abdf9f5bfb7a490fc38f232bf9654e  protocol/prompts.rs
 
@@ -604,7 +604,7 @@ f2a81ae06d5917fc2efc8545d3bffc289370092ea77cc4f93cbdf685c866d274  protocol/sessi
 
 ea8af001eb43ac3050dac1b976cfe2046206f862f17c70decb3ce600e77c0ba1  protocol/tool_contract.rs
 
-51f6ebe29f56e00ec0940a2eeb29caee21090ef56d0d22469fcec2e69127a458  protocol/tools.rs
+53d84ca7fb8aefff6005080afbc70bc659829df44ccc107a748faf25a331a27f  protocol/tools.rs
 
 0eb7dcca3abac8755b17029b1c5330405770e49b5535c7e5bba1947cd277b853  protocol/tools/tests/find_references.rs
 
