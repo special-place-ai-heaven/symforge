@@ -46,6 +46,25 @@ Embedders keep their own response bytes and check them with `ReplayOutcome::resp
 
 AAP S14-S16 add opt-in refresh-safe snapshot reads for Graph, File, SymbolSearch, and References via `EmbeddedSourceHandle::query_allowing_refresh`; the claim keeps the prior publication identity and reports `Refreshing`. Strict `query` remains Current-only, and mutating/mixed-disk variants are refused before freshening. `change_version` plus blocking `wait_for_change` provide lossless phase/publication event waits. `begin_graph_publication_lease` pins one Graph snapshot across pages for at most 30 seconds; no more than eight leases are live per source, and expired leases return `GraphPublicationLeaseExpired`.
 
+## [13.1.9](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.8...v13.1.9) (2026-12-17)
+
+
+### Bug Fixes
+
+* **embed:** keep restored source current across bridge publication ([3de7d62](https://github.com/special-place-ai-heaven/symforge/commit/3de7d62088da87e6f8f43aa6b75f2891f770a592))
+* **embed:** keep restored source current across bridge publication ([cf5e10f](https://github.com/special-place-ai-heaven/symforge/commit/cf5e10f35faf44694cad7f0b004289846a30f6c5))
+* **init:** unify profile home and isolate update re-registration to user scope ([5b57bab](https://github.com/special-place-ai-heaven/symforge/commit/5b57bab495f560d4ab4ba85b0500ab539ac941f1))
+* **protocol:** return typed error status for direct index_folder and retrieve refusals ([2e38fbb](https://github.com/special-place-ai-heaven/symforge/commit/2e38fbbbfad136705674823a934cf1c05e6c141b))
+
+## [13.1.8](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.7...v13.1.8) (2026-12-17)
+
+
+### Bug Fixes
+
+* **daemon:** bound read recovery and keep project selection ([25591c7](https://github.com/special-place-ai-heaven/symforge/commit/25591c78c45df22e353ae37fc40a0bca454386ad))
+* **daemon:** report truthful outcomes for cross-project reads ([a1d738a](https://github.com/special-place-ai-heaven/symforge/commit/a1d738a60d49684f59370c566d971ac14f67ca7d))
+* **daemon:** wake recovery past activation lane when index_folder joins a recovery ([35d5877](https://github.com/special-place-ai-heaven/symforge/commit/35d5877df1dfbdc23fc8757ba3d6a5bc03d31096))
+
 ## [13.1.7](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.6...v13.1.7) (2026-12-17)
 
 
