@@ -546,3 +546,401 @@ async fn confirmations_name_targets_and_keep_approval_bound() {
         failures.join("\n---\n")
     );
 }
+
+fn contains_any_format_character(message: &str) -> bool {
+    message
+        .chars()
+        .any(|ch| matches!(ch, '\u{202e}' | '\u{2066}' | '\u{200b}'))
+}
+
+fn batch_prompt_failures(
+    label: &str,
+    message: &str,
+    tool_word: &str,
+    expected_more: &[&str],
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    let lower = message.to_ascii_lowercase();
+    if !(lower.contains(tool_word)
+        || (lower.contains("batch") && lower.contains(tool_word.trim_start_matches("batch_"))))
+    {
+        failures.push(format!(
+            "{label}: prompt must name {tool_word} operation: {message:?}"
+        ));
+    }
+    let says_distinct_count = lower.contains("25 files")
+        || lower.contains("25 target files")
+        || lower.contains("25 different")
+        || lower.contains("25 distinct")
+        || lower.contains("25 unique")
+        || (lower.contains("25")
+            && ["different", "distinct", "unique"]
+                .iter()
+                .any(|word| lower.contains(word))
+            && lower.contains("file"))
+        || lower.contains("files: 25")
+        || lower.contains("files (25)");
+    if !says_distinct_count {
+        failures.push(format!(
+            "{label}: prompt must report 25 different files: {message:?}"
+        ));
+    }
+    let target_markers = [
+        "src/a.rs",
+        "hidden_00.rs",
+        "hidden_01.rs",
+        "hidden_02.rs",
+        "hidden_03.rs",
+        "hidden_04.rs",
+        "hidden_05.rs",
+        "hidden_06.rs",
+        "hidden_07.rs",
+        "hidden_08.rs",
+        "hidden_09.rs",
+        "hidden_10.rs",
+        "hidden_11.rs",
+        "hidden_12.rs",
+        "hidden_13.rs",
+        "hidden_14.rs",
+        "hidden_15.rs",
+        "hidden_16.rs",
+        "hidden_17.rs",
+        "hidden_18.rs",
+        "hidden_19.rs",
+        "hidden_20.rs",
+        "hidden_21.rs",
+        "hidden_22.rs",
+        "hidden_23.rs",
+    ];
+    let shown: Vec<&str> = target_markers
+        .iter()
+        .copied()
+        .filter(|marker| message.contains(marker))
+        .collect();
+    if shown.len() < 2 {
+        failures.push(format!(
+            "{label}: prompt must list at least two distinct target names, got {shown:?}: {message:?}"
+        ));
+    }
+    if !shown.iter().any(|marker| marker.starts_with("hidden_")) {
+        failures.push(format!(
+            "{label}: prompt must name hidden distinct files, not only src/a.rs: {message:?}"
+        ));
+    }
+    if message.matches("src/a.rs").count() > 1 {
+        failures.push(format!(
+            "{label}: prompt repeats src/a.rs instead of distinct names: {message:?}"
+        ));
+    }
+    if !expected_more
+        .iter()
+        .any(|snippet| lower.contains(&snippet.to_ascii_lowercase()))
+    {
+        failures.push(format!(
+            "{label}: prompt must give the remaining distinct file count (e.g. and 23 more): {message:?}"
+        ));
+    }
+    failures
+}
+
+async fn run_batch_prompt_distinct_file_names() -> Vec<String> {
+    let tmp = TempDir::new().expect("temp batch workspace");
+    let workspace = tmp.path().join("Batch Distinct Files Workspace");
+    std::fs::create_dir_all(workspace.join("src")).expect("create src");
+    std::fs::write(
+        workspace.join("src/a.rs"),
+        "pub fn alpha() {} pub fn beta() {}\n",
+    )
+    .expect("write src/a.rs");
+    for index in 0..24 {
+        std::fs::write(
+            workspace.join(format!("src/hidden_{index:02}.rs")),
+            "pub fn hidden() {}\n",
+        )
+        .expect("write hidden file");
+    }
+    let root = Some(dunce::canonicalize(&workspace).expect("canonical batch workspace"));
+
+    let mut edit_edits: Vec<String> = vec![
+        "src/a.rs::alpha => delete".to_owned(),
+        "src/a.rs::beta => delete".to_owned(),
+    ];
+    for index in 0..24 {
+        edit_edits.push(format!("src/hidden_{index:02}.rs::hidden => delete"));
+    }
+    let batch_edit_args = json!({"edits": edit_edits});
+
+    let mut insert_targets = vec![
+        json!({"path": "src/a.rs", "name": "alpha"}),
+        json!({"path": "src/a.rs", "name": "beta"}),
+    ];
+    for index in 0..24 {
+        insert_targets.push(json!({
+            "path": format!("src/hidden_{index:02}.rs"),
+            "name": "hidden"
+        }));
+    }
+    let batch_insert_args = json!({
+        "content": "fn inserted_batch_item() {}",
+        "position": "after",
+        "targets": insert_targets
+    });
+
+    let mut failures = Vec::new();
+    for mode in [Mode::Legacy, Mode::Modern] {
+        for (tool, args, tool_word) in [
+            ("batch_edit", batch_edit_args.clone(), "batch_edit"),
+            ("batch_insert", batch_insert_args.clone(), "batch_insert"),
+        ] {
+            let server = standalone_server(root.clone());
+            let mut client =
+                StdioClient::connect(server, mode, form_capabilities(), "decline", None).await;
+            let result = client.call_tool(tool, args, None).await;
+            let label = format!("{} direct {tool}", mode.label());
+            match prompt_message(mode, &client, &result) {
+                Some(message) => {
+                    failures.extend(batch_prompt_failures(
+                        &label,
+                        &message,
+                        tool_word,
+                        &["23 more", "22 more", "+23", "+22"],
+                    ));
+                    if message.chars().any(char::is_control) {
+                        failures.push(format!(
+                            "{label}: prompt contains control characters: {message:?}"
+                        ));
+                    }
+                }
+                None => failures.push(format!(
+                    "{label}: did not issue a prompt: {}",
+                    result_text(&result)
+                )),
+            }
+            client.close().await;
+        }
+    }
+    failures
+}
+
+async fn run_edit_prompt_resolved_working_directory_checkout() -> Vec<String> {
+    let parent = TempDir::new().expect("temp checkout parent");
+    let a_root = parent.path().join("Project A Checkout");
+    let b_root = parent.path().join("Project B Checkout With Space");
+    init_git_repo(&a_root, 1, "a_checkout_marker");
+    init_git_repo(&b_root, 1, "b_checkout_marker");
+    for (root, marker) in [(&a_root, "a_home"), (&b_root, "b_home")] {
+        std::fs::write(
+            root.join("src/home.rs"),
+            format!("pub fn {marker}() {{}}\n"),
+        )
+        .expect("write src/home.rs");
+    }
+    git(&a_root, &["add", "-A"]);
+    git(&a_root, &["commit", "-q", "-m", "home fixture"]);
+    git(&b_root, &["add", "-A"]);
+    git(&b_root, &["commit", "-q", "-m", "home fixture"]);
+
+    let canonical_a = dunce::canonicalize(&a_root).expect("canonical A");
+    let canonical_b = dunce::canonicalize(&b_root).expect("canonical B");
+    let expected_b = normalize_path(&b_root);
+    let large_insert = format!(
+        "pub fn inserted() {{\n{}}}\n",
+        "    let _ = 1;\n".repeat(201)
+    );
+    let mut failures = Vec::new();
+    for mode in [Mode::Legacy, Mode::Modern] {
+        let server = standalone_server(Some(canonical_a.clone()));
+        let mut client =
+            StdioClient::connect(server, mode, form_capabilities(), "decline", None).await;
+        client.server_requests.clear();
+        let result_a = client
+            .call_tool(
+                "insert_symbol",
+                json!({
+                    "path": "src/home.rs",
+                    "name": "target",
+                    "content": large_insert.clone(),
+                }),
+                None,
+            )
+            .await;
+        let message_a = prompt_message(mode, &client, &result_a);
+        client.server_requests.clear();
+        let result_b = client
+            .call_tool(
+                "insert_symbol",
+                json!({
+                    "path": "src/home.rs",
+                    "name": "target",
+                    "content": large_insert.clone(),
+                    "working_directory": canonical_b.display().to_string(),
+                }),
+                None,
+            )
+            .await;
+        let message_b = prompt_message(mode, &client, &result_b);
+        let label = mode.label();
+        match (message_a, message_b) {
+            (Some(a), Some(b)) => {
+                if a == b {
+                    failures.push(format!(
+                        "{label} insert_symbol working_directory prompt did not change from project A prompt: {b:?}"
+                    ));
+                }
+                if !normalize_text(&b).contains(&expected_b) {
+                    failures.push(format!(
+                        "{label} insert_symbol working_directory prompt must name resolved checkout B {expected_b:?}: {b:?}"
+                    ));
+                }
+                if !b.to_ascii_lowercase().contains("home.rs") {
+                    failures.push(format!(
+                        "{label} insert_symbol working_directory prompt must still name target src/home.rs: {b:?}"
+                    ));
+                }
+            }
+            (a, b) => failures.push(format!(
+                "{label} insert_symbol working_directory prompts missing: A={a:?} B={b:?}"
+            )),
+        }
+        client.close().await;
+    }
+    failures
+}
+
+async fn run_unicode_format_character_prompts() -> Vec<String> {
+    let tmp = TempDir::new().expect("temp unicode format fixture");
+    let workspace = tmp.path().join("Unicode Format Workspace");
+    std::fs::create_dir_all(workspace.join("src")).expect("create src");
+    let root = Some(dunce::canonicalize(&workspace).expect("canonical workspace"));
+    let large_insert = format!(
+        "pub fn inserted() {{\n{}}}\n",
+        "    let _ = 1;\n".repeat(201)
+    );
+    let format_file_path = "src/file\u{202e}name\u{2066}x\u{200b}.rs";
+    let mut failures = Vec::new();
+
+    for mode in [Mode::Legacy, Mode::Modern] {
+        let server = standalone_server(root.clone());
+        let mut client =
+            StdioClient::connect(server, mode, form_capabilities(), "decline", None).await;
+        client.server_requests.clear();
+        let result = client
+            .call_tool(
+                "insert_symbol",
+                json!({
+                    "path": format_file_path,
+                    "name": "target",
+                    "content": large_insert.clone(),
+                }),
+                None,
+            )
+            .await;
+        let label = format!("{} direct edit unicode-format path", mode.label());
+        match prompt_message(mode, &client, &result) {
+            Some(message) => {
+                if contains_any_format_character(&message) {
+                    failures.push(format!(
+                        "{label}: prompt retains direction/zero-width format character: {message:?}"
+                    ));
+                }
+                let lower = message.to_ascii_lowercase();
+                for fragment in ["src/", "file", "name", ".rs"] {
+                    if !lower.contains(fragment) {
+                        failures.push(format!(
+                            "{label}: prompt no longer names target ({fragment:?}): {message:?}"
+                        ));
+                    }
+                }
+            }
+            None => failures.push(format!(
+                "{label}: did not issue a prompt: {}",
+                result_text(&result)
+            )),
+        }
+        client.close().await;
+    }
+
+    let (_folder_parent, folder) = large_file_folder("target\u{202e}folder\u{2066}x\u{200b}");
+    for mode in [Mode::Legacy, Mode::Modern] {
+        let server = standalone_server(None);
+        let mut client =
+            StdioClient::connect(server, mode, form_capabilities(), "decline", None).await;
+        client.server_requests.clear();
+        let result = client
+            .call_tool(
+                "index_folder",
+                json!({"path": folder.display().to_string()}),
+                None,
+            )
+            .await;
+        let label = format!("{} direct index unicode-format folder", mode.label());
+        match prompt_message(mode, &client, &result) {
+            Some(message) => {
+                if contains_any_format_character(&message) {
+                    failures.push(format!(
+                        "{label}: prompt retains direction/zero-width format character: {message:?}"
+                    ));
+                }
+                let lower = message.to_ascii_lowercase();
+                for fragment in ["target", "folder"] {
+                    if !lower.contains(fragment) {
+                        failures.push(format!(
+                            "{label}: prompt no longer names target folder ({fragment:?}): {message:?}"
+                        ));
+                    }
+                }
+            }
+            None => failures.push(format!(
+                "{label}: did not issue a prompt: {}",
+                result_text(&result)
+            )),
+        }
+        if folder.join(".symforge").exists() {
+            failures.push(format!("{label}: declined prompt wrote folder .symforge"));
+        }
+        client.close().await;
+    }
+    failures
+}
+
+#[tokio::test]
+async fn batch_insert_and_edit_prompts_report_distinct_target_files() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let failures = run_batch_prompt_distinct_file_names().await;
+    assert!(
+        failures.is_empty(),
+        "batch prompt distinct file failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+}
+
+#[tokio::test]
+async fn edit_prompts_name_the_resolved_working_directory_checkout() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let failures = run_edit_prompt_resolved_working_directory_checkout().await;
+    assert!(
+        failures.is_empty(),
+        "working_directory prompt target failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+}
+
+#[tokio::test]
+async fn prompts_strip_unicode_direction_and_zero_width_format_characters() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let failures = run_unicode_format_character_prompts().await;
+    assert!(
+        failures.is_empty(),
+        "unicode format prompt sanitization failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+}
