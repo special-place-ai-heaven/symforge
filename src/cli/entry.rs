@@ -182,6 +182,19 @@ async fn acquire_activation_within(
         .ok()
 }
 
+#[cfg(debug_assertions)]
+async fn checkpoint_test_barrier(stage: &str) {
+    let Ok(dir) = std::env::var("SYMFORGE_TEST_CHECKPOINT_BARRIER_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let _ = std::fs::write(dir.join(format!("{stage}.ready")), b"");
+    let release = dir.join(format!("{stage}.release"));
+    while !release.exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
 async fn run_periodic_checkpoint(server: &protocol::SymForgeServer, interval: std::time::Duration) {
     use crate::domain::{CapabilityStatus, CapabilityUnavailableReason};
 
@@ -225,6 +238,8 @@ async fn run_periodic_checkpoint(server: &protocol::SymForgeServer, interval: st
     };
     let result = match prepared {
         Ok(capture) => {
+            #[cfg(debug_assertions)]
+            checkpoint_test_barrier("recheck").await;
             let Some(second_activation) = acquire_activation_within(&lane, deadline).await else {
                 return;
             };
@@ -236,6 +251,8 @@ async fn run_periodic_checkpoint(server: &protocol::SymForgeServer, interval: st
             }
             let input = persist::capture_periodic_checkpoint(&index, &root, capture);
             drop(second_activation);
+            #[cfg(debug_assertions)]
+            checkpoint_test_barrier("before_write").await;
             let write_root = root.clone();
             let write_placement = placement.clone();
             let written = tokio::task::spawn_blocking(move || {
