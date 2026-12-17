@@ -5940,8 +5940,19 @@ impl SymForgeServer {
                         client.record_active_root(root);
                     }
                 }
+            } else if result.starts_with("Index is loading") {
+                record_read_outcome(ReadOutcome::Unavailable { retryable: true });
             } else if result.starts_with("Error: daemon_transport:")
                 || result.starts_with("Error in ")
+                || result.starts_with("Error: index_folder failed after dispatch:")
+                || result.starts_with("Error: tool 'index_folder' failed")
+                || result.starts_with("Idempotency unavailable:")
+                || result.contains("Idempotency replay unavailable")
+                || result.contains("requires reconciliation")
+                || result.starts_with("Index failed:")
+                || result.starts_with("Reset failed:")
+                || (result.starts_with("Idempotency error:")
+                    && !result.starts_with("Idempotency error: idempotency key cannot be empty"))
             {
                 record_read_outcome(ReadOutcome::Unavailable { retryable: false });
             } else {
