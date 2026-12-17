@@ -572,7 +572,7 @@ d0d7c6f216f3019eb748be589506fe132e876774e1a36499e92c54c68e436bb2  protocol/knowl
 
 073fe44cb542d6c44701a185eb3858711475e95fb85581c3ae6efd6b7cd6cb6a  protocol/knowledge_search.rs
 
-30b7e7d9bd4d040488c0ef829e0c2cd5272b9d89800ad666b4e334c72a957b99  protocol/mod.rs
+ce3dcb5bd7df559a1f2f25dfbdc009fa57217a35a097bbbe2f57e6e66de8d545  protocol/mod.rs
 
 82d82bb30549478ff48a6efd671cf6e2a6abdf9f5bfb7a490fc38f232bf9654e  protocol/prompts.rs
 
