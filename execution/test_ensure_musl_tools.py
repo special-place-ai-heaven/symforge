@@ -1,8 +1,10 @@
 """Exercise execution/ensure_musl_tools.sh against a local HTTP fixture server.
 
-The script's download fallback must retry transient failures (connection closes
-or checksum mismatches), reject bad tarballs, and stay bounded on permanent
-failures. A synthetic musl tarball with runnable configure/make stubs keeps the
+The script's download fallback must try the configured source list, retry
+transient failures (connection closes or checksum mismatches), reject bad
+tarballs, stay bounded on permanent failures, use verified cache entries with
+zero network, and repair a damaged cache only after a checksum-verified
+download. A synthetic musl tarball with runnable configure/make stubs keeps the
 test offline and fast.
 """
 
@@ -19,6 +21,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -91,6 +94,9 @@ class FixtureHandler(http.server.BaseHTTPRequestHandler):
         server = self.server
         server.requests.append(self.path)
         action, body = server.responses.pop(0) if server.responses else server.default_response
+        if action == "sleep":
+            time.sleep(float(body.decode("ascii") or "1"))
+            action, body = 503, b"delayed failure"
         if action == "close":
             try:
                 self.connection.shutdown(socket.SHUT_RDWR)
@@ -141,6 +147,18 @@ class EnsureMuslTools(unittest.TestCase):
     def url(self) -> str:
         return f"http://127.0.0.1:{self.server.server_port}/musl-1.2.6.tar.gz"
 
+    @property
+    def fallback_url(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_port}/fallback/musl-1.2.6.orig.tar.gz"
+
+    @property
+    def cache_dir(self) -> Path:
+        return self.root / "musl-cache"
+
+    @property
+    def cached_tarball(self) -> Path:
+        return self.cache_dir / "musl-1.2.6.tar.gz"
+
     def _build_path(self, *, with_musl_gcc: bool = False) -> str:
         if with_musl_gcc:
             write_executable(self.bin_dir / "musl-gcc", b"#!/bin/bash\nexit 0\n")
@@ -171,13 +189,45 @@ class EnsureMuslTools(unittest.TestCase):
                     prefix.append(str(tool_dir))
         return os.pathsep.join([*prefix, *kept])
 
-    def run_script(self, *, attempts: int = 3, retry_delay: int = 0, with_musl_gcc: bool = False):
+    def run_script(
+        self,
+        *,
+        attempts: int = 3,
+        retry_delay: int = 0,
+        with_musl_gcc: bool = False,
+        fallback_url: str | None = None,
+        urls: str | None = None,
+        cache_dir: Path | None = None,
+        attempt_timeout: int = 10,
+        total_timeout: int = 60,
+    ):
         env = dict(os.environ)
         env.pop("GITHUB_PATH", None)
+        for key in (
+            "MUSL_TARBALL_URLS",
+            "MUSL_TARBALL_FALLBACK_URL",
+            "MUSL_CACHE_DIR",
+            "MUSL_ATTEMPT_TIMEOUT_SECS",
+            "MUSL_DOWNLOAD_TOTAL_TIMEOUT_SECS",
+        ):
+            env.pop(key, None)
         env["HOME"] = self.home.as_posix()
         env["TMPDIR"] = self.root.as_posix()
         env["PATH"] = self._build_path(with_musl_gcc=with_musl_gcc)
         env["MUSL_TARBALL_URL"] = self.url
+        if urls is not None:
+            env["MUSL_TARBALL_URLS"] = urls
+        if fallback_url is not None:
+            env["MUSL_TARBALL_FALLBACK_URL"] = fallback_url
+        cache_path = cache_dir or self.cache_dir
+        cache_env = cache_path.as_posix()
+        if os.name == "nt":
+            # Git-for-Windows tar treats a drive-letter archive path (C:/...)
+            # as a remote host; pass a relative path to the script under test.
+            cache_env = Path(os.path.relpath(cache_path, WORKTREE)).as_posix()
+        env["MUSL_CACHE_DIR"] = cache_env
+        env["MUSL_ATTEMPT_TIMEOUT_SECS"] = str(attempt_timeout)
+        env["MUSL_DOWNLOAD_TOTAL_TIMEOUT_SECS"] = str(total_timeout)
         env["MUSL_TARBALL_SHA256"] = self.sha256
         env["MUSL_DOWNLOAD_ATTEMPTS"] = str(attempts)
         env["MUSL_RETRY_DELAY"] = str(retry_delay)
@@ -234,10 +284,147 @@ class EnsureMuslTools(unittest.TestCase):
         self.assertFalse(self.installed.exists())
         self.assertFalse((self.home / ".local" / "musl-native").exists())
 
+    def test_first_source_down_falls_back_to_second_source(self):
+        self.server.responses = [("close", b""), (200, self.tarball)]
+        self.server.default_response = ("close", b"")
+        result = self.run_script(attempts=3, fallback_url=self.fallback_url)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.server.requests,
+            ["/musl-1.2.6.tar.gz", "/fallback/musl-1.2.6.orig.tar.gz"],
+        )
+        self.assertIn("trying source 1/2", result.stderr)
+        self.assertIn("falling back to next source", result.stderr)
+        self.assertIn("trying source 2/2", result.stderr)
+        self.assertTrue(self.installed.is_file(), result.stderr)
+        self.assertEqual(self.cached_tarball.read_bytes(), self.tarball)
+
+    def test_both_sources_down_is_bounded_and_names_all_sources(self):
+        self.server.default_response = ("close", b"")
+        started = time.monotonic()
+        result = self.run_script(attempts=2, fallback_url=self.fallback_url)
+        elapsed = time.monotonic() - started
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(
+            self.server.requests,
+            [
+                "/musl-1.2.6.tar.gz",
+                "/fallback/musl-1.2.6.orig.tar.gz",
+                "/musl-1.2.6.tar.gz",
+                "/fallback/musl-1.2.6.orig.tar.gz",
+            ],
+        )
+        self.assertIn("failed to download musl 1.2.6 after 2 attempts", result.stderr)
+        self.assertIn("tried 2 source(s)", result.stderr)
+        self.assertIn(self.url, result.stderr)
+        self.assertIn(self.fallback_url, result.stderr)
+        self.assertFalse(self.installed.exists())
+        self.assertFalse(self.cached_tarball.exists())
+        self.assertLess(elapsed, 15.0, "permanent failure was not bounded")
+
+    def test_total_download_budget_bounds_slow_sources(self):
+        self.server.default_response = ("sleep", b"5")
+        started = time.monotonic()
+        result = self.run_script(
+            attempts=3,
+            fallback_url=self.fallback_url,
+            total_timeout=1,
+            attempt_timeout=5,
+        )
+        elapsed = time.monotonic() - started
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("total download budget of 1s exceeded", result.stderr)
+        self.assertIn("failed to download musl 1.2.6", result.stderr)
+        self.assertIn("tried 2 source(s)", result.stderr)
+        self.assertGreaterEqual(len(self.server.requests), 1)
+        self.assertFalse(self.installed.exists())
+        self.assertFalse(self.cached_tarball.exists())
+        self.assertLess(elapsed, 5.0, "total download budget did not bound the wait")
+
+    def test_valid_cache_hit_uses_zero_network_requests(self):
+        self.cache_dir.mkdir(parents=True)
+        self.cached_tarball.write_bytes(self.tarball)
+        result = self.run_script(fallback_url=self.fallback_url)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.server.requests, [])
+        self.assertIn("cache hit", result.stderr)
+        self.assertTrue(self.installed.is_file(), result.stderr)
+        self.assertEqual(self.cached_tarball.read_bytes(), self.tarball)
+
+    def test_damaged_cache_entry_is_rejected_and_repaired(self):
+        self.cache_dir.mkdir(parents=True)
+        self.cached_tarball.write_bytes(b"damaged cached tarball")
+        self.server.default_response = (200, self.tarball)
+        result = self.run_script(fallback_url=self.fallback_url)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.server.requests, ["/musl-1.2.6.tar.gz"])
+        self.assertIn("cached tarball", result.stderr)
+        self.assertIn("failed SHA-256 verification", result.stderr)
+        self.assertIn("rejecting and removing", result.stderr)
+        self.assertEqual(self.cached_tarball.read_bytes(), self.tarball)
+        self.assertEqual(
+            hashlib.sha256(self.cached_tarball.read_bytes()).hexdigest(), self.sha256
+        )
+        self.assertTrue(self.installed.is_file(), result.stderr)
+
+    def test_cache_temp_is_not_cached_until_checksum_passes(self):
+        self.server.default_response = (200, b"corrupt download")
+        failed = self.run_script(attempts=2, fallback_url=self.fallback_url)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(len(self.server.requests), 4)
+        self.assertIn("checksum mismatch for musl-1.2.6.tar.gz", failed.stderr)
+        self.assertFalse(self.cached_tarball.exists())
+        leftovers = (
+            [path for path in self.cache_dir.rglob("*") if path.is_file()]
+            if self.cache_dir.exists()
+            else []
+        )
+        self.assertEqual(leftovers, [], "failed checksum left cache artefacts")
+        self.assertFalse(self.installed.exists())
+
+        self.server.default_response = (200, self.tarball)
+        repaired = self.run_script(attempts=2, fallback_url=self.fallback_url)
+        self.assertEqual(repaired.returncode, 0, repaired.stderr)
+        self.assertEqual(self.cached_tarball.read_bytes(), self.tarball)
+        self.assertTrue(self.installed.is_file(), repaired.stderr)
+
+    def test_cache_is_repaired_only_from_verified_fallback_source(self):
+        self.cache_dir.mkdir(parents=True)
+        self.cached_tarball.write_bytes(b"damaged cached tarball")
+        self.server.responses = [(200, b"corrupt primary"), (200, self.tarball)]
+        self.server.default_response = ("close", b"")
+        result = self.run_script(attempts=3, fallback_url=self.fallback_url)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.server.requests,
+            ["/musl-1.2.6.tar.gz", "/fallback/musl-1.2.6.orig.tar.gz"],
+        )
+        self.assertIn("checksum mismatch", result.stderr)
+        self.assertIn("falling back to next source", result.stderr)
+        self.assertEqual(self.cached_tarball.read_bytes(), self.tarball)
+        self.assertTrue(self.installed.is_file(), result.stderr)
+
     def test_existing_musl_gcc_short_circuits_without_network(self):
         result = self.run_script(with_musl_gcc=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.server.requests, [])
+
+    def test_default_source_urls_order_debian_alpine_buildroot_then_libc_org(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        expected = [
+            'urls+=("https://deb.debian.org/debian/pool/main/m/musl/musl_${version}.orig.tar.gz")',
+            'urls+=("https://distfiles.alpinelinux.org/distfiles/edge/musl-${version}.tar.gz")',
+            'urls+=("https://sources.buildroot.net/musl/musl-${version}.tar.gz")',
+            'urls+=("https://musl.libc.org/releases/musl-${version}.tar.gz")',
+        ]
+        lines = [line.strip() for line in source.splitlines()]
+        positions = [lines.index(line) for line in expected]
+        self.assertEqual(positions, sorted(positions), "default source list order changed")
+        self.assertNotIn(
+            'urls+=("https://deb.debian.org/debian/pool/main/m/musl/musl-${version}.orig.tar.gz")',
+            source,
+            "Debian fallback must use the verified underscore filename",
+        )
 
 
 if __name__ == "__main__":
