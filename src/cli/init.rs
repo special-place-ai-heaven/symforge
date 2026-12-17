@@ -11,8 +11,9 @@
 //! 6. For Kilo Code, register the MCP server in `.kilo/kilo.jsonc` (`mcp` + command array).
 //! 7. Ensure runtime `.symforge/` state exists (global home when cwd is unsafe).
 //!
-//! Identification: any hook entry whose `hooks[].command` contains the substring
-//! `"symforge hook"` is considered a symforge-owned entry and will be replaced.
+//! Identification: a hook entry is symforge-owned when its hook command is a legacy shell
+//! string containing `"symforge"` and `" hook"`, or a direct `{command, args}` entry whose
+//! command contains `"symforge"` and whose args begin with `"hook"`. Owned entries are replaced.
 
 use std::path::PathBuf;
 
@@ -2039,40 +2040,77 @@ pub fn merge_symforge_hooks_for(settings: &mut Value, binary_path: &str, _surfac
 // Entry builders
 // ---------------------------------------------------------------------------
 
-/// Quote a binary path for Claude Code hook shell commands. Plain paths stay
-/// bare; paths with whitespace or shell-significant characters are double-quoted
-/// with POSIX double-quote escapes so both `sh -c` and `cmd.exe` keep them whole.
-fn quote_hook_binary_path(binary_path: &str) -> String {
-    let plain = binary_path
+/// Unicode alphanumeric paths (plus `/ . _ - :`) keep the legacy shell
+/// command string. Paths containing whitespace, shell metacharacters, or other
+/// punctuation use Claude's direct hook `command` + `args` form instead of
+/// shell quoting.
+fn hook_binary_path_is_plain(binary_path: &str) -> bool {
+    binary_path
         .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-' | ':'));
-    if plain {
-        binary_path.to_string()
-    } else {
-        format!("\"{}\"", sanitize_double_quoted_shell_cmd(binary_path))
-    }
+        .all(|ch| ch.is_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-' | ':'))
 }
 
 fn build_post_tool_use_entries(binary_path: &str) -> Vec<Value> {
-    let binary_path = quote_hook_binary_path(binary_path);
+    let hook = if hook_binary_path_is_plain(binary_path) {
+        json!({
+            "type": "command",
+            "command": format!("{binary_path} hook --background"),
+            "timeout": 10,
+            "async": true
+        })
+    } else {
+        json!({
+            "type": "command",
+            "command": binary_path,
+            "args": ["hook", "--background"],
+            "timeout": 10,
+            "async": true
+        })
+    };
     vec![json!({
         "matcher": "Read|Edit|Write|Grep",
-        "hooks": [{"type": "command", "command": format!("{binary_path} hook --background"), "timeout": 10, "async": true}]
+        "hooks": [hook]
     })]
 }
 
 fn build_session_start_entries(binary_path: &str) -> Vec<Value> {
-    let binary_path = quote_hook_binary_path(binary_path);
+    let hook = if hook_binary_path_is_plain(binary_path) {
+        json!({
+            "type": "command",
+            "command": format!("{binary_path} hook session-start"),
+            "timeout": 5
+        })
+    } else {
+        json!({
+            "type": "command",
+            "command": binary_path,
+            "args": ["hook", "session-start"],
+            "timeout": 5
+        })
+    };
     vec![json!({
         "matcher": "startup|resume",
-        "hooks": [{"type": "command", "command": format!("{binary_path} hook session-start"), "timeout": 5}]
+        "hooks": [hook]
     })]
 }
 
 fn build_user_prompt_submit_entries(binary_path: &str) -> Vec<Value> {
-    let binary_path = quote_hook_binary_path(binary_path);
+    let hook = if hook_binary_path_is_plain(binary_path) {
+        json!({
+            "type": "command",
+            "command": format!("{binary_path} hook prompt-submit"),
+            "timeout": 5
+        })
+    } else {
+        json!({
+            "type": "command",
+            "command": binary_path,
+            "args": ["hook", "prompt-submit"],
+            "timeout": 5
+        })
+    };
     vec![json!({
-        "hooks": [{"type": "command", "command": format!("{binary_path} hook prompt-submit"), "timeout": 5}]
+        "hooks": [hook]
     })]
 }
 
@@ -2081,9 +2119,16 @@ fn build_user_prompt_submit_entries(binary_path: &str) -> Vec<Value> {
 // ---------------------------------------------------------------------------
 
 fn is_symforge_hook(hook: &Value) -> bool {
-    hook["command"]
-        .as_str()
-        .is_some_and(|cmd| cmd.contains("symforge") && cmd.contains(" hook"))
+    let Some(command) = hook["command"].as_str() else {
+        return false;
+    };
+    if !command.contains("symforge") {
+        return false;
+    }
+    command.contains(" hook")
+        || hook["args"]
+            .as_array()
+            .is_some_and(|args| args.first().and_then(Value::as_str) == Some("hook"))
 }
 
 /// Returns `true` if a hook entry array contains a symforge hook command.
