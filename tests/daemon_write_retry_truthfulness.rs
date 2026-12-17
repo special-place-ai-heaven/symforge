@@ -822,6 +822,27 @@ impl Harness {
     }
 }
 
+fn read_daemon_token(daemon_home: &Path) -> String {
+    let dir = daemon_home.join("daemon");
+    for entry in std::fs::read_dir(&dir).expect("read daemon state dir") {
+        let entry = entry.expect("state entry");
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("token")
+        {
+            let token = std::fs::read_to_string(entry.path())
+                .expect("read daemon token file")
+                .trim()
+                .to_string();
+            assert!(!token.is_empty(), "daemon token file was empty");
+            return token;
+        }
+    }
+    panic!("daemon token file under {} was not found", dir.display());
+}
+
 fn set_recorded_port(daemon_home: &Path, port: u16) {
     let dir = daemon_home.join("daemon");
     let mut found = false;
@@ -2345,15 +2366,13 @@ async fn daemon_index_folder_post_dispatch_error_is_http_200_truthful_for_old_pr
     let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
 
     let mut harness = Harness::start(&[("src/lib.rs", BASIC_SOURCE)]).await;
-    let sibling = TempDir::new().expect("large sibling tempdir");
+    let sibling = TempDir::new().expect("sibling tempdir");
     std::fs::create_dir_all(sibling.path().join("src")).expect("sibling src dir");
-    for i in 0..600 {
-        std::fs::write(
-            sibling.path().join(format!("src/mod_{i:03}.rs")),
-            format!("pub fn fix3_big_{i:03}() -> i32 {{ {i} }}\n"),
-        )
-        .expect("write sibling file");
-    }
+    std::fs::write(
+        sibling.path().join("src/other.rs"),
+        "pub fn fix3_post_dispatch_probe() -> i32 { 73 }\n",
+    )
+    .expect("write sibling file");
     let sibling_path = sibling.path().display().to_string();
     let sibling_name = sibling
         .path()
@@ -2361,9 +2380,29 @@ async fn daemon_index_folder_post_dispatch_error_is_http_200_truthful_for_old_pr
         .expect("sibling basename")
         .to_string_lossy()
         .to_string();
-    harness
-        .relay()
-        .add_rule("/tools/index_folder", FaultAction::DropWhileWorking, None);
+
+    // Deterministic cross-platform post-dispatch failure: close the daemon
+    // session first, then call index_folder through the proxy/relay. The daemon
+    // still opens and checkpoints B, then fails attaching it to the now-closed
+    // session -> the post-dispatch handler error path under test. This avoids
+    // relying on a large checkout indexing slowly enough to race a drop.
+    let daemon_port = harness.daemon_port();
+    let session_id = harness.session.session_id().to_string();
+    let token = read_daemon_token(harness.daemon_home.path());
+    let closed = reqwest::Client::new()
+        .delete(format!(
+            "http://127.0.0.1:{daemon_port}/v1/sessions/{session_id}"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("DELETE daemon session");
+    assert!(
+        closed.status().is_success(),
+        "closing the daemon session failed: {}",
+        closed.status()
+    );
+
     let reply = harness
         .mcp
         .call(
@@ -2371,21 +2410,19 @@ async fn daemon_index_folder_post_dispatch_error_is_http_200_truthful_for_old_pr
             json!({
                 "path": sibling_path,
                 "add": true,
-                "idempotency_key": "fix3-big-keyed-index"
+                "idempotency_key": "fix3-deterministic-post-dispatch"
             }),
         )
         .await;
     harness
         .relay()
-        .wait_upstream_idle(Duration::from_secs(30))
+        .wait_upstream_idle(Duration::from_secs(15))
         .await;
     let entries = harness.relay().entries();
     let target = target_entries(&entries, "/tools/index_folder");
-    let first_dropped = target
-        .iter()
-        .find(|entry| entry.action == Some(FaultAction::DropWhileWorking));
-    let upstream_status = first_dropped.and_then(|entry| entry.upstream_status);
-    let upstream_response = first_dropped
+    let upstream_status = target.first().and_then(|entry| entry.upstream_status);
+    let upstream_response = target
+        .first()
         .and_then(|entry| entry.upstream_response.clone())
         .unwrap_or_default();
     let b_projects = harness
