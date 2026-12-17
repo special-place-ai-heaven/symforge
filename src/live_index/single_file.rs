@@ -969,6 +969,19 @@ pub(crate) fn reconcile_secret_dismissals(
     shared: &SharedIndex,
     repo_root: &Path,
 ) -> std::collections::BTreeMap<String, ReindexOutcome> {
+    let expected_gen = shared.current_project_generation();
+    reconcile_secret_dismissals_at_generation(shared, repo_root, expected_gen)
+}
+
+/// Reconcile a dismissal-store change captured for one project generation.
+/// A periodic checkpoint runs this outside the activation lane; keeping the
+/// captured generation lets every publication fence reject a concurrent
+/// project switch instead of applying an old root's paths to the new index.
+pub(crate) fn reconcile_secret_dismissals_at_generation(
+    shared: &SharedIndex,
+    repo_root: &Path,
+    expected_gen: u64,
+) -> std::collections::BTreeMap<String, ReindexOutcome> {
     use crate::knowledge::secret_dismissals as dismissals;
     let current = dismissals::observe_dismissals(repo_root);
     let held = dismissals::held_dismissals(repo_root);
@@ -984,7 +997,6 @@ pub(crate) fn reconcile_secret_dismissals(
         Some(held) => paths.extend(held.paths),
         None => paths.extend(shared.read().files.keys().cloned()),
     }
-    let expected_gen = shared.current_project_generation();
     for relative in paths.iter().cloned() {
         // Record paths are store text: only a path that is its own canonical
         // spelling beneath the root is re-admitted.

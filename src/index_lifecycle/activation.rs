@@ -1390,6 +1390,44 @@ impl ProjectRuntimeHandle {
         }
     }
 
+    /// Read-only source binding for handlers that never mutate the index
+    /// binding. Unlike [`Self::with_admitted_replay_source`], this does not
+    /// take the shared index writer mutex, so a single-file publication clone
+    /// cannot delay a Code Mode read's authority capture.
+    #[cfg(feature = "server")]
+    pub(crate) fn with_admitted_read_source<R>(
+        &self,
+        operation: impl FnOnce(
+            &Path,
+            Option<&crate::domain::ProjectStateDir>,
+            &Arc<ProjectSourceAuthority>,
+        ) -> R,
+    ) -> Result<Option<R>, RegistryRefusal> {
+        let index = self.acquire()?;
+        match index.with_bound_read_binding(|root, state_dir, _| {
+            let run = || {
+                let authority = project_source_authority(root);
+                if let Some(slot) = &self.admission {
+                    let joined = slot.binding()?.physical_root();
+                    let presented = authority.admission_binding().physical_root();
+                    if joined != presented {
+                        return Err(RegistryRefusal::RootMismatch { joined, presented });
+                    }
+                }
+                Ok(operation(root, state_dir, &authority))
+            };
+            if let Some(slot) = &self.admission {
+                slot.with_live_write_scope(run)
+                    .and_then(std::convert::identity)
+            } else {
+                run()
+            }
+        }) {
+            Some(result) => result.map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// The owned V10 data plane, borrowed.
     pub fn data_plane(&self) -> &crate::live_index::store::SharedIndex {
         &self.data_plane

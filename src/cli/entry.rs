@@ -164,28 +164,54 @@ fn spawn_periodic_checkpoint(
     })
 }
 
+async fn acquire_activation_within(
+    lane: &Arc<tokio::sync::Mutex<()>>,
+    deadline: tokio::time::Instant,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    if let Ok(guard) = Arc::clone(lane).try_lock_owned() {
+        return Some(guard);
+    }
+    if tokio::time::Instant::now() >= deadline {
+        return None;
+    }
+    tokio::time::timeout_at(deadline, Arc::clone(lane).lock_owned())
+        .await
+        .ok()
+}
+
 async fn run_periodic_checkpoint(server: &protocol::SymForgeServer, interval: std::time::Duration) {
     use crate::domain::{CapabilityStatus, CapabilityUnavailableReason};
 
-    let worker_server = server.clone();
-    let checkpoint = tokio::task::spawn_blocking(move || {
-        let (root, placement, generation, input) = {
-            let _activation = worker_server.code_mode_activation_lane.try_lock().ok()?;
-            let root = worker_server.capture_repo_root()?;
-            let placement = worker_server.capture_state_placement()?;
-            let index = worker_server.index.shared();
-            let generation = index.current_project_generation();
-            let input = persist::capture_periodic_checkpoint(&index, &root, &placement);
-            (root, placement, generation, input)
-        };
-        let result =
-            input.and_then(|input| persist::write_periodic_checkpoint(input, &root, &placement));
-        Some((root, placement, generation, result))
+    let lane = Arc::clone(&server.code_mode_activation_lane);
+    let deadline = tokio::time::Instant::now() + interval;
+    let Some(first_activation) = acquire_activation_within(&lane, deadline).await else {
+        return;
+    };
+    let Some(root) = server.capture_repo_root() else {
+        return;
+    };
+    let Some(placement) = server.capture_state_placement() else {
+        return;
+    };
+    let index = server.index.shared();
+    let generation = index.current_project_generation();
+    drop(first_activation);
+
+    let reconcile_root = root.clone();
+    let reconcile_placement = placement.clone();
+    let reconcile_index = Arc::clone(&index);
+    let prepared = tokio::task::spawn_blocking(move || {
+        let capture = persist::begin_periodic_checkpoint(&reconcile_root, &reconcile_placement)?;
+        persist::reconcile_periodic_checkpoint_dismissals(
+            &reconcile_index,
+            &reconcile_root,
+            generation,
+        );
+        anyhow::Ok(capture)
     })
     .await;
-    let (root, placement, generation, result) = match checkpoint {
-        Ok(Some(checkpoint)) => checkpoint,
-        Ok(None) => return,
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
         Err(join_error) => {
             tracing::warn!(
                 interval_secs = interval.as_secs(),
@@ -193,6 +219,40 @@ async fn run_periodic_checkpoint(server: &protocol::SymForgeServer, interval: st
             );
             return;
         }
+    };
+    let result = match prepared {
+        Ok(capture) => {
+            let Some(second_activation) = acquire_activation_within(&lane, deadline).await else {
+                return;
+            };
+            if server.capture_repo_root().as_ref() != Some(&root)
+                || server.capture_state_placement().as_ref() != Some(&placement)
+                || server.index.shared().current_project_generation() != generation
+            {
+                return;
+            }
+            let input = persist::capture_periodic_checkpoint(&index, &root, capture);
+            drop(second_activation);
+            let write_root = root.clone();
+            let write_placement = placement.clone();
+            let written = tokio::task::spawn_blocking(move || {
+                input.and_then(|input| {
+                    persist::write_periodic_checkpoint(input, &write_root, &write_placement)
+                })
+            })
+            .await;
+            match written {
+                Ok(result) => result,
+                Err(join_error) => {
+                    tracing::warn!(
+                        interval_secs = interval.as_secs(),
+                        "periodic checkpoint task panicked: {join_error}"
+                    );
+                    return;
+                }
+            }
+        }
+        Err(error) => Err(error),
     };
     let Some(result) = result.transpose() else {
         return;
