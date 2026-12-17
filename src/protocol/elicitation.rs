@@ -1,6 +1,8 @@
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -119,6 +121,14 @@ pub(super) fn supports_form(context: &RequestContext<RoleServer>) -> bool {
             .is_some_and(|capability| capability.form.is_some() || capability.url.is_none())
 }
 
+struct ProbeStopGuard(Arc<AtomicBool>);
+
+impl Drop for ProbeStopGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 pub(super) async fn confirm(
     server: &SymForgeServer,
     request: &CallToolRequestParams,
@@ -145,6 +155,11 @@ pub(super) async fn confirm(
     if !supports_form && !retry {
         return None;
     }
+
+    let probe_stop = (tool == "index_folder").then(|| Arc::new(AtomicBool::new(false)));
+    let _probe_stop_guard = probe_stop
+        .as_ref()
+        .map(|stop| ProbeStopGuard(Arc::clone(stop)));
 
     let target = confirmation_target(server, request).await;
     let nested = crate::protocol::code_mode_tools::nested_confirmation_binding();
@@ -177,12 +192,18 @@ pub(super) async fn confirm(
         let root = target.as_deref()?;
         let message = if tool == "index_folder" {
             let path = root.to_path_buf();
-            let probe = tokio::task::spawn_blocking(move || probe_index_root(&path));
+            let stop = Arc::clone(probe_stop.as_ref().expect("index_folder probe stop flag"));
+            let probe_stop = Arc::clone(&stop);
+            let probe = tokio::task::spawn_blocking(move || probe_index_root(&path, &probe_stop));
             let reason = match tokio::time::timeout(Duration::from_secs(5), probe).await {
                 Ok(Ok(Some(reason))) => reason,
                 Ok(Ok(None)) => return None,
-                Ok(Err(_)) => "Index this directory? The size check could not complete.",
+                Ok(Err(_)) => {
+                    stop.store(true, Ordering::Release);
+                    "Index this directory? The size check could not complete."
+                }
                 Err(_) => {
+                    stop.store(true, Ordering::Release);
                     "Index this directory? The size check did not finish within its time limit."
                 }
             };
@@ -310,9 +331,35 @@ fn index_confirmation_message(reason: &str, root: &Path) -> String {
     finalize_prompt(format!("{reason} Folder: {folder}."))
 }
 
+fn is_unicode_format(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x00AD | 0x061C | 0x06DD | 0x070F | 0x08E2 | 0x180E | 0xFEFF | 0x110BD | 0x110CD | 0xE0001
+    ) || matches!(
+        ch as u32,
+        0x0600..=0x0605
+            | 0x0890..=0x0891
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFFF9..=0xFFFB
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0020..=0xE007F
+    )
+}
+
 fn sanitize_prompt_text(raw: &str) -> String {
     raw.chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .map(|ch| {
+            if ch.is_control() || is_unicode_format(ch) {
+                ' '
+            } else {
+                ch
+            }
+        })
         .collect()
 }
 
@@ -340,11 +387,15 @@ fn finalize_prompt(message: String) -> String {
     }
 }
 
-fn probe_index_root(root: &Path) -> Option<&'static str> {
+fn probe_index_root(root: &Path, stop: &Arc<AtomicBool>) -> Option<&'static str> {
     let candidate_root = root.to_path_buf();
     let matcher = crate::discovery::load_ignore_matcher(root);
+    let filter_stop = Arc::clone(stop);
     let mut walk = ignore::WalkBuilder::new(root);
     walk.standard_filters(false).filter_entry(move |entry| {
+        if filter_stop.load(Ordering::Acquire) {
+            return true;
+        }
         let Ok(relative) = entry.path().strip_prefix(&candidate_root) else {
             return false;
         };
@@ -358,6 +409,9 @@ fn probe_index_root(root: &Path) -> Option<&'static str> {
     let mut inspected = 0usize;
     let mut files = 0usize;
     for entry in walk.build() {
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
         let Ok(entry) = entry else {
             continue;
         };
@@ -444,6 +498,21 @@ fn working_index<'a>(
     })
 }
 
+fn distinct_prompt_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut distinct = Vec::new();
+    for path in paths {
+        if seen.insert(path) {
+            distinct.push(path.to_owned());
+        }
+    }
+    distinct
+}
+
+fn prompt_file_count(count: usize) -> String {
+    format!("{count} file{}", if count == 1 { "" } else { "s" })
+}
+
 fn edit_prompt_operation_and_paths(tool: &str, args: &Map<String, Value>) -> (String, Vec<String>) {
     let single_path = |path: String| (tool.to_owned(), vec![path]);
     match tool {
@@ -472,14 +541,10 @@ fn edit_prompt_operation_and_paths(tool: &str, args: &Map<String, Value>) -> (St
             .unwrap_or_else(|| (tool.to_owned(), Vec::new())),
         "batch_insert" => decode::<BatchInsertInput>(args)
             .map(|input| {
-                let paths: Vec<String> = input
-                    .targets
-                    .iter()
-                    .take(2)
-                    .map(|target| target.path.clone())
-                    .collect();
+                let paths =
+                    distinct_prompt_paths(input.targets.iter().map(|target| target.path.as_str()));
                 (
-                    format!("batch_insert ({} targets)", input.targets.len()),
+                    format!("batch_insert ({})", prompt_file_count(paths.len())),
                     paths,
                 )
             })
@@ -497,14 +562,12 @@ fn edit_prompt_operation_and_paths(tool: &str, args: &Map<String, Value>) -> (St
                     let paths: Vec<String> = rewrite.path_prefix.into_iter().collect();
                     (format!("batch_edit rewrite (up to {limit} targets)"), paths)
                 } else {
-                    let count = input.edits.len();
-                    let paths: Vec<String> = input
-                        .edits
-                        .iter()
-                        .take(2)
-                        .map(|edit| edit.path.clone())
-                        .collect();
-                    (format!("batch_edit ({count} edits)"), paths)
+                    let paths =
+                        distinct_prompt_paths(input.edits.iter().map(|edit| edit.path.as_str()));
+                    (
+                        format!("batch_edit ({})", prompt_file_count(paths.len())),
+                        paths,
+                    )
                 }
             })
             .unwrap_or_else(|| (tool.to_owned(), Vec::new())),
@@ -512,17 +575,115 @@ fn edit_prompt_operation_and_paths(tool: &str, args: &Map<String, Value>) -> (St
     }
 }
 
+fn resolved_checkout_folder(raw: &str) -> String {
+    let path = Path::new(raw);
+    let resolved = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    dunce::simplified(&resolved).to_string_lossy().into_owned()
+}
+
+fn edit_prompt_checkout_folders(tool: &str, args: &Map<String, Value>) -> Vec<String> {
+    let mut raw_directories = Vec::new();
+    let mut push = |directory: Option<String>| {
+        if let Some(directory) = directory.filter(|value| !value.trim().is_empty()) {
+            raw_directories.push(directory);
+        }
+    };
+    match tool {
+        "symforge_edit" => {
+            if let Some(input) = decode::<StelEditRequest>(args) {
+                push(input.working_directory);
+            }
+        }
+        "replace_symbol_body" => {
+            if let Some(input) = decode::<ReplaceSymbolBodyInput>(args) {
+                push(input.working_directory);
+            }
+        }
+        "insert_symbol" => {
+            if let Some(input) = decode::<InsertSymbolInput>(args) {
+                push(input.working_directory);
+            }
+        }
+        "delete_symbol" => {
+            if let Some(input) = decode::<DeleteSymbolInput>(args) {
+                push(input.working_directory);
+            }
+        }
+        "edit_within_symbol" => {
+            if let Some(input) = decode::<EditWithinSymbolInput>(args) {
+                push(input.working_directory);
+            }
+        }
+        "batch_rename" => {
+            if let Some(input) = decode::<BatchRenameInput>(args) {
+                push(input.working_directory);
+            }
+        }
+        "batch_insert" => {
+            if let Some(input) = decode::<BatchInsertInput>(args) {
+                push(input.working_directory);
+                for target in input.targets {
+                    push(target.working_directory);
+                }
+            }
+        }
+        "batch_edit" => {
+            if let Some(input) = decode::<BatchEditInput>(args) {
+                push(input.working_directory);
+                for edit in input.edits {
+                    push(edit.working_directory);
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut seen = HashSet::new();
+    let mut folders = Vec::new();
+    for raw in raw_directories {
+        let folder = resolved_checkout_folder(&raw);
+        if seen.insert(folder.clone()) {
+            folders.push(folder);
+        }
+    }
+    folders
+}
+
 fn edit_confirmation_message(reason: &str, tool: &str, args: &Map<String, Value>) -> String {
     let (operation, paths) = edit_prompt_operation_and_paths(tool, args);
     let mut message = format!("{reason} Operation: {operation}.");
     if !paths.is_empty() {
-        let targets: Vec<String> = paths
+        let total = paths.len();
+        let shown: Vec<String> = paths
             .iter()
-            .take(3)
+            .take(2)
             .map(|path| bounded_prompt_path(path, MAX_PROMPT_PATH_CHARS))
             .collect();
+        let mut targets = shown.join(", ");
+        if total > shown.len() {
+            targets.push_str(&format!(" and {} more", total - shown.len()));
+        }
         message.push_str(" Target file(s): ");
-        message.push_str(&targets.join(", "));
+        message.push_str(&targets);
+        message.push('.');
+    }
+    let folders = edit_prompt_checkout_folders(tool, args);
+    if !folders.is_empty() {
+        let total = folders.len();
+        let shown: Vec<String> = folders
+            .iter()
+            .take(2)
+            .map(|folder| bounded_prompt_path(folder, MAX_PROMPT_PATH_CHARS))
+            .collect();
+        let mut text = shown.join(", ");
+        if total > shown.len() {
+            text.push_str(&format!(" and {} more", total - shown.len()));
+        }
+        message.push_str(if total == 1 {
+            " Checkout folder: "
+        } else {
+            " Checkout folders: "
+        });
+        message.push_str(&text);
         message.push('.');
     }
     finalize_prompt(message)
