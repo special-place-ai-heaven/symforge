@@ -43,6 +43,7 @@ enum FaultAction {
     DropWhileWorking,
     StatusAfterCommit(u16),
     StatusWhileWorking(u16),
+    RespondBody(u16, &'static str),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -410,6 +411,24 @@ async fn handle_relay_connection(
                     .await;
                 }
             }
+        }
+        Some(FaultAction::RespondBody(status, body)) => {
+            // Simulate an old daemon/proxy peer answering with a plain HTTP
+            // body without consulting the real daemon.
+            update_entry(&inner, idx, |entry| {
+                entry.delivered = false;
+                entry.upstream_status = Some(status);
+                entry.upstream_response = Some(body.to_string());
+                entry.upstream_done = true;
+                entry.upstream_done_at = Some(SystemTime::now());
+            });
+            write_http_response(
+                &mut stream,
+                status,
+                &[("Content-Type".to_string(), "text/plain".to_string())],
+                body.as_bytes(),
+            )
+            .await;
         }
         Some(FaultAction::DropAfterCommit) => {
             match forward_upstream(&client, upstream_port, &method, &path, &headers, &body).await {
@@ -801,6 +820,27 @@ impl Harness {
         }
         let _ = &self.daemon_home;
     }
+}
+
+fn read_daemon_token(daemon_home: &Path) -> String {
+    let dir = daemon_home.join("daemon");
+    for entry in std::fs::read_dir(&dir).expect("read daemon state dir") {
+        let entry = entry.expect("state entry");
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("token")
+        {
+            let token = std::fs::read_to_string(entry.path())
+                .expect("read daemon token file")
+                .trim()
+                .to_string();
+            assert!(!token.is_empty(), "daemon token file was empty");
+            return token;
+        }
+    }
+    panic!("daemon token file under {} was not found", dir.display());
 }
 
 fn set_recorded_port(daemon_home: &Path, port: u16) {
@@ -2173,6 +2213,260 @@ async fn keyed_replay_unavailable_message_says_outcome_unknown_or_check_state() 
     assert!(
         warning,
         "keyed replay-unavailable message must say outcome unknown/check state; got is_error={} text={}",
+        reply.is_error, reply.text
+    );
+}
+
+#[tokio::test]
+async fn old_daemon_index_failed_replay_body_is_not_plain_success() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+
+    let mut harness = Harness::start(&[("src/lib.rs", BASIC_SOURCE)]).await;
+    let sibling = TempDir::new().expect("old-daemon sibling tempdir");
+    std::fs::create_dir_all(sibling.path().join("src")).expect("sibling src");
+    std::fs::write(
+        sibling.path().join("src/other.rs"),
+        "pub fn old_daemon_replay_probe() -> i32 { 71 }\n",
+    )
+    .expect("sibling file");
+    let sibling_path = sibling.path().display().to_string();
+    let sibling_name = sibling
+        .path()
+        .file_name()
+        .expect("sibling basename")
+        .to_string_lossy()
+        .to_string();
+    let old_body =
+        "Index failed: session 'session-1' closed before the opened project could be attached";
+    harness
+        .relay()
+        .add_rule("/tools/index_folder", FaultAction::DropAfterCommit, None);
+    harness.relay().add_rule(
+        "/tools/index_folder",
+        FaultAction::RespondBody(200, old_body),
+        None,
+    );
+    let reply = harness
+        .mcp
+        .call(
+            "index_folder",
+            json!({
+                "path": sibling_path,
+                "add": true,
+                "idempotency_key": "round3-old-daemon-replay"
+            }),
+        )
+        .await;
+    harness
+        .relay()
+        .wait_upstream_idle(Duration::from_secs(15))
+        .await;
+    let entries = harness.relay().entries();
+    let target = target_entries(&entries, "/tools/index_folder");
+    let synthetic_replays = target
+        .iter()
+        .filter(|entry| matches!(entry.action, Some(FaultAction::RespondBody(_, _))))
+        .count();
+    let b_projects = harness
+        .daemon
+        .as_ref()
+        .expect("daemon running")
+        .state
+        .list_projects()
+        .into_iter()
+        .filter(|project| project.project_name == sibling_name)
+        .count();
+    let warning = has_uncertain_warning(&reply.text);
+    let failure_text = looks_like_failure(&reply);
+    harness.finish().await;
+    assert_eq!(
+        b_projects, 1,
+        "old-daemon replay scenario must add B once; target entries={target:?} text={}",
+        reply.text
+    );
+    assert!(
+        failure_text,
+        "new proxy must report an old-daemon HTTP 200 `Index failed:` replay body as an error, not plain success (synthetic_replays={synthetic_replays}); is_error={} warning={warning} text={}",
+        reply.is_error, reply.text
+    );
+    assert!(
+        warning,
+        "old-daemon `Index failed:` replay must carry outcome-unknown/check-repository wording (synthetic_replays={synthetic_replays}); is_error={} text={}",
+        reply.is_error, reply.text
+    );
+}
+
+#[tokio::test]
+async fn degraded_cooldown_nested_code_execute_write_must_not_fall_back_locally() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _autospawn = stel_surface_env::EnvVarGuard::set("SYMFORGE_DAEMON_AUTOSPAWN", "off");
+
+    let mut harness = Harness::start(&[("src/lib.rs", BASIC_SOURCE)]).await;
+    let daemon_port = harness.daemon_port();
+    let relay_port = harness.relay_port;
+    harness.stop_daemon();
+    harness.shutdown_relay().await;
+    wait_for_port_closed(daemon_port).await;
+    wait_for_port_closed(relay_port).await;
+
+    let read = harness
+        .mcp
+        .call("search_symbols", json!({"query": "alpha"}))
+        .await;
+    assert!(
+        !looks_like_failure(&read) && read.text.contains("alpha"),
+        "degraded read must still succeed from local HOME: {}",
+        read.text
+    );
+
+    // Switch to Code Mode so the nested edit is dispatched inside
+    // code_execute while the daemon is gone and autospawn is off.
+    let _surface_code = stel_surface_env::set_symforge_surface("code");
+    let _tools_code =
+        stel_surface_env::EnvVarGuard::set("SYMFORGE_TOOLS", "code_execute,batch_edit");
+    let code = r#"out = batch_edit(edits=["src/lib.rs::anchor => insert_after pub fn nested_cooling_once() -> i32 { 53 }"])
+{"result": out}"#;
+    let reply = harness
+        .mcp
+        .call("code_execute", json!({"code": code}))
+        .await;
+    let count = harness
+        .source()
+        .matches("pub fn nested_cooling_once")
+        .count();
+    let lower = reply.text.to_ascii_lowercase();
+    let refusal_like = reply.is_error
+        || looks_like_failure(&reply)
+        || lower.contains("\"status\":\"error\"")
+        || lower.contains("\"status\": \"error\"")
+        || lower.contains("refus")
+        || lower.contains("daemon_transport")
+        || lower.contains("not sent");
+    harness.finish().await;
+    assert_eq!(
+        count, 0,
+        "nested code_execute write during degraded cooldown must not fall back to local execution inside code_execute; is_error={} text={}",
+        reply.is_error, reply.text
+    );
+    assert!(
+        refusal_like,
+        "nested code_execute write during degraded cooldown must return an error/refusal; is_error={} text={}",
+        reply.is_error, reply.text
+    );
+}
+
+#[tokio::test]
+async fn daemon_index_folder_post_dispatch_error_is_http_200_truthful_for_old_proxies() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+
+    let mut harness = Harness::start(&[("src/lib.rs", BASIC_SOURCE)]).await;
+    let sibling = TempDir::new().expect("sibling tempdir");
+    std::fs::create_dir_all(sibling.path().join("src")).expect("sibling src dir");
+    std::fs::write(
+        sibling.path().join("src/other.rs"),
+        "pub fn fix3_post_dispatch_probe() -> i32 { 73 }\n",
+    )
+    .expect("write sibling file");
+    let sibling_path = sibling.path().display().to_string();
+    let sibling_name = sibling
+        .path()
+        .file_name()
+        .expect("sibling basename")
+        .to_string_lossy()
+        .to_string();
+
+    // Deterministic cross-platform post-dispatch failure: close the daemon
+    // session first, then call index_folder through the proxy/relay. The daemon
+    // still opens and checkpoints B, then fails attaching it to the now-closed
+    // session -> the post-dispatch handler error path under test. This avoids
+    // relying on a large checkout indexing slowly enough to race a drop.
+    let daemon_port = harness.daemon_port();
+    let session_id = harness.session.session_id().to_string();
+    let token = read_daemon_token(harness.daemon_home.path());
+    let closed = reqwest::Client::new()
+        .delete(format!(
+            "http://127.0.0.1:{daemon_port}/v1/sessions/{session_id}"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("DELETE daemon session");
+    assert!(
+        closed.status().is_success(),
+        "closing the daemon session failed: {}",
+        closed.status()
+    );
+
+    let reply = harness
+        .mcp
+        .call(
+            "index_folder",
+            json!({
+                "path": sibling_path,
+                "add": true,
+                "idempotency_key": "fix3-deterministic-post-dispatch"
+            }),
+        )
+        .await;
+    harness
+        .relay()
+        .wait_upstream_idle(Duration::from_secs(15))
+        .await;
+    let entries = harness.relay().entries();
+    let target = target_entries(&entries, "/tools/index_folder");
+    let upstream_status = target.first().and_then(|entry| entry.upstream_status);
+    let upstream_response = target
+        .first()
+        .and_then(|entry| entry.upstream_response.clone())
+        .unwrap_or_default();
+    let b_projects = harness
+        .daemon
+        .as_ref()
+        .expect("daemon running")
+        .state
+        .list_projects()
+        .into_iter()
+        .filter(|project| project.project_name == sibling_name)
+        .count();
+    let warning = has_uncertain_warning(&reply.text);
+    harness.finish().await;
+
+    assert_eq!(
+        b_projects, 1,
+        "post-dispatch index_folder error scenario must still add B once; target entries={target:?} text={}",
+        reply.text
+    );
+    assert_eq!(
+        upstream_status,
+        Some(200),
+        "daemon index_folder post-dispatch error must be HTTP 200 so old proxies do not retry; target entries={target:?} response={upstream_response:?} client_text={}",
+        reply.text
+    );
+    let body_lower = upstream_response.to_ascii_lowercase();
+    assert!(
+        body_lower.contains("error"),
+        "daemon post-dispatch index_folder response must be an Error; got: {upstream_response:?}"
+    );
+    assert!(
+        body_lower.contains("outcome unknown") || body_lower.contains("may have"),
+        "daemon post-dispatch index_folder response must say outcome unknown; got: {upstream_response:?}"
+    );
+    assert!(
+        body_lower.contains("check repository")
+            || body_lower.contains("check the repository")
+            || body_lower.contains("check state")
+            || body_lower.contains("check the state"),
+        "daemon post-dispatch index_folder response must tell caller to check repository state; got: {upstream_response:?}"
+    );
+    assert!(
+        warning,
+        "client-visible result for daemon post-dispatch error must keep outcome-unknown/check-state wording; got is_error={} text={}",
         reply.is_error, reply.text
     );
 }

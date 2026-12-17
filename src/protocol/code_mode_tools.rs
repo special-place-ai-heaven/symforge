@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use std::time::Instant;
 
@@ -18,8 +18,9 @@ use super::result_status::{OutcomeClass, ResultStatus};
 use crate::codemode::backend::LocalCodeBinding;
 use crate::codemode::runner::{CodeToolBackend, CodeToolResult, execute_script_with_tools};
 use crate::codemode::{
-    CodeBackendError, CodeModeLimits, CodeToolOp, DaemonCodeBackend, ExecuteRequest, ExecuteStatus,
-    LocalCodeBackend, render_stubs_filtered, render_tool_stubs,
+    CodeBackendError, CodeModeLimits, CodeReadBackend, CodeReadOp, CodeReadResult, CodeToolOp,
+    DaemonCodeBackend, ExecuteRequest, ExecuteStatus, LocalCodeBackend, render_stubs_filtered,
+    render_tool_stubs,
 };
 
 pub const CODE_OUTPUT_ENV: &str = "SYMFORGE_CODE_OUTPUT";
@@ -29,6 +30,110 @@ tokio::task_local! {
     static CURRENT_REQUEST_CONTEXT: RequestContext<RoleServer>;
     static NESTED_CODE_TOOL_DISPATCH: bool;
     static NESTED_CHECKOUT_ONLY_OPEN: bool;
+    static NESTED_CONFIRMATION_BINDING: NestedConfirmationBinding;
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NestedConfirmationBinding {
+    pub allow_input_required: bool,
+    pub outer_fingerprint: Option<[u8; 32]>,
+}
+
+pub(crate) fn nested_confirmation_binding() -> Option<NestedConfirmationBinding> {
+    NESTED_CONFIRMATION_BINDING
+        .try_with(|binding| *binding)
+        .ok()
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct RequestRetryState {
+    pub request_state: Option<String>,
+    pub input_responses: Option<rmcp::model::InputResponses>,
+}
+
+impl RequestRetryState {
+    fn is_retry(&self) -> bool {
+        self.request_state.is_some() || self.input_responses.is_some()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct OuterRequestFingerprint(pub [u8; 32]);
+
+#[derive(Clone, Default)]
+pub(crate) struct NestedInputRequiredSlot(Arc<Mutex<Option<rmcp::model::InputRequiredResult>>>);
+
+impl NestedInputRequiredSlot {
+    pub(crate) fn set(&self, result: rmcp::model::InputRequiredResult) {
+        *self.0.lock() = Some(result);
+    }
+
+    pub(crate) fn take(&self) -> Option<rmcp::model::InputRequiredResult> {
+        self.0.lock().take()
+    }
+
+    fn is_set(&self) -> bool {
+        self.0.lock().is_some()
+    }
+}
+
+fn code_execute_fingerprint(input: &CodeExecuteInput) -> [u8; 32] {
+    crate::hash::digest(&serde_json::to_vec(input).unwrap_or_default())
+}
+
+fn input_required_pending(context: &Option<RequestContext<RoleServer>>) -> bool {
+    context
+        .as_ref()
+        .and_then(|context| context.extensions.get::<NestedInputRequiredSlot>())
+        .is_some_and(NestedInputRequiredSlot::is_set)
+}
+
+fn confirmation_pending_result() -> rmcp::model::CallToolResult {
+    ResultStatus::new(OutcomeClass::InternalFailure)
+        .into_call_tool_result("Interactive confirmation is pending.")
+}
+
+struct CountingReadBackend<B> {
+    inner: B,
+    read_calls: Arc<AtomicUsize>,
+}
+
+impl<B: CodeReadBackend> CodeReadBackend for CountingReadBackend<B> {
+    fn execute_op(
+        &self,
+        op: CodeReadOp,
+        kwargs: Map<String, Value>,
+    ) -> Result<Value, CodeBackendError> {
+        self.read_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.execute_op(op, kwargs)
+    }
+
+    fn execute_op_with_completeness(
+        &self,
+        op: CodeReadOp,
+        kwargs: Map<String, Value>,
+        already_listed: &std::collections::BTreeSet<String>,
+    ) -> Result<CodeReadResult, CodeBackendError> {
+        self.read_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .execute_op_with_completeness(op, kwargs, already_listed)
+    }
+
+    fn execute_op_with_deadline(
+        &self,
+        op: CodeReadOp,
+        kwargs: Map<String, Value>,
+        already_listed: &std::collections::BTreeSet<String>,
+        deadline: Instant,
+    ) -> Result<CodeReadResult, CodeBackendError> {
+        self.read_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .execute_op_with_deadline(op, kwargs, already_listed, deadline)
+    }
+
+    fn invalidate_cached_generation(&self) {
+        self.inner.invalidate_cached_generation();
+    }
 }
 
 pub(crate) async fn with_request_context<F, T>(context: RequestContext<RoleServer>, future: F) -> T
@@ -230,9 +335,13 @@ async fn drive_nested_tool_calls(
     server: &SymForgeServer,
     mut receiver: mpsc::Receiver<NestedCodeToolCall>,
     context: RequestContext<RoleServer>,
+    read_calls: Arc<AtomicUsize>,
 ) {
+    let mut nested_index = 0usize;
     while let Some(call) = receiver.recv().await {
         let op = call.op;
+        let is_first = nested_index == 0 && read_calls.load(Ordering::Relaxed) == 0;
+        nested_index += 1;
         let needs_daemon_scope_guard = (op == CodeToolOp::IndexFolder
             || !op.descriptor().params.contains(&"project"))
             && server.daemon_client.is_some();
@@ -324,15 +433,29 @@ async fn drive_nested_tool_calls(
             } else {
                 None
             };
-            let request =
+            let mut request =
                 rmcp::model::CallToolRequestParams::new(op.as_str()).with_arguments(call.kwargs);
+            if is_first && let Some(retry) = context.extensions.get::<RequestRetryState>() {
+                request.request_state = retry.request_state.clone();
+                request.input_responses = retry.input_responses.clone();
+            }
+            let nested_binding = NestedConfirmationBinding {
+                allow_input_required: is_first,
+                outer_fingerprint: context
+                    .extensions
+                    .get::<OuterRequestFingerprint>()
+                    .map(|fingerprint| fingerprint.0),
+            };
             let dispatched = NESTED_CODE_TOOL_DISPATCH
                 .scope(
                     true,
                     NESTED_CHECKOUT_ONLY_OPEN.scope(
                         call.checkout_only_open,
-                        super::with_code_execute_no_proxy_retry(
-                            Box::pin(server.dispatch_gated_tool_call(request, context.clone())),
+                        NESTED_CONFIRMATION_BINDING.scope(
+                            nested_binding,
+                            super::with_code_execute_no_proxy_retry(Box::pin(
+                                server.dispatch_gated_tool_call(request, context.clone()),
+                            )),
                         ),
                     ),
                 )
@@ -346,7 +469,29 @@ async fn drive_nested_tool_calls(
             let rebinds_project = op.rebinds_project()
                 && (project_before != active_project().await
                     || (call.local_project_binding.is_some() && server.daemon_client.is_some()));
-            dispatched.and_then(|mut response| {
+            let mut captured_input_required = false;
+            let result = match dispatched {
+                Ok(rmcp::model::CallToolResponse::InputRequired(input_required)) => {
+                    if is_first
+                        && let Some(slot) = context.extensions.get::<NestedInputRequiredSlot>()
+                    {
+                        slot.set(input_required);
+                        captured_input_required = true;
+                        Err(CodeBackendError::refusal(
+                            "confirmation_pending",
+                            "interactive confirmation is pending; the script did not continue",
+                        ))
+                    } else {
+                        Err(CodeBackendError::refusal(
+                            "confirmation_required",
+                            format!(
+                                "{} requires interactive confirmation, which cannot be completed inside this code_execute call",
+                                op.as_str()
+                            ),
+                        ))
+                    }
+                }
+                Ok(mut response) => {
                     super::mask_strict_secret_values(&mut response);
                     match response {
                         rmcp::model::CallToolResponse::Complete(result) => {
@@ -357,8 +502,9 @@ async fn drive_nested_tool_calls(
                                 .collect::<Vec<_>>()
                                 .join("\n");
                             if op == CodeToolOp::EditPlan
-                                && super::result_status::observed_outcome_class(result.meta.as_ref())
-                                    == Some(OutcomeClass::NotFound)
+                                && super::result_status::observed_outcome_class(
+                                    result.meta.as_ref(),
+                                ) == Some(OutcomeClass::NotFound)
                             {
                                 Err(CodeBackendError::refusal("not_found", text))
                             } else if result.is_error == Some(true)
@@ -366,30 +512,26 @@ async fn drive_nested_tool_calls(
                             {
                                 Err(CodeBackendError::refusal("tool_error", text))
                             } else {
-                                if op.rebinds_project() && !rebinds_project
+                                if op.rebinds_project()
+                                    && !rebinds_project
                                     && let Some(binding) = &call.local_project_binding
                                 {
                                     *binding.lock() = LocalCodeBinding {
-                                        generation: server.index.data_plane().current_project_generation(),
+                                        generation: server
+                                            .index
+                                            .data_plane()
+                                            .current_project_generation(),
                                         state_dir: server.capture_project_state_dir(),
                                     };
                                 }
                                 Ok(CodeToolResult {
                                     value: Value::String(text),
-                                    invalidate_generation: op.invalidates_generation() || op.rebinds_project(),
+                                    invalidate_generation: op.invalidates_generation()
+                                        || op.rebinds_project(),
                                     rebinds_project,
                                 })
                             }
                         }
-                        rmcp::model::CallToolResponse::InputRequired(_) => Err(
-                            CodeBackendError::refusal(
-                                "confirmation_required",
-                                format!(
-                                    "{} requires confirmation; use the explicitly allow-listed direct {} tool call",
-                                    op.as_str(), op.as_str()
-                                ),
-                            ),
-                        ),
                         rmcp::model::CallToolResponse::Task(_) => Err(CodeBackendError::refusal(
                             "tool_task_unavailable",
                             "background tool tasks cannot be completed inside code_execute",
@@ -399,7 +541,17 @@ async fn drive_nested_tool_calls(
                             "this MCP tool response type cannot be represented inside code_execute",
                         )),
                     }
-                })
+                }
+                Err(_) => Err(CodeBackendError::refusal(
+                    "tool_dispatch",
+                    "nested MCP tool dispatch failed; sensitive transport details were withheld",
+                )),
+            };
+            if captured_input_required {
+                let _ = call.response.send(result);
+                break;
+            }
+            result
         };
         let _ = call.response.send(result);
     }
@@ -430,16 +582,22 @@ async fn run_against_daemon(
         None,
         operator_tools,
     );
+    let read_calls = Arc::new(AtomicUsize::new(0));
+    let worker_read_calls = Arc::clone(&read_calls);
     let worker = tokio::task::spawn_blocking(move || {
         let backend = if bind_read_project {
             DaemonCodeBackend::new_borrowed(handle, session, project)
         } else {
             DaemonCodeBackend::new_borrowed(handle, session, None).with_default_project(project)
         };
+        let backend = CountingReadBackend {
+            inner: backend,
+            read_calls: worker_read_calls,
+        };
         execute_script_with_tools(&request, &backend, &tool_backend)
     });
     if let Some(context) = context {
-        drive_nested_tool_calls(server, receiver, context).await;
+        drive_nested_tool_calls(server, receiver, context, read_calls).await;
     } else {
         drop(receiver);
     }
@@ -703,6 +861,35 @@ impl SymForgeServer {
                 .into_call_tool_result("Error: `code` must be a non-empty Python script."));
         }
 
+        let mut request_context = current_request_context();
+        let outer_fingerprint = code_execute_fingerprint(&input);
+        if let Some(context) = request_context.as_mut() {
+            context
+                .extensions
+                .insert(OuterRequestFingerprint(outer_fingerprint));
+        }
+        let retry_state = request_context
+            .as_ref()
+            .and_then(|context| context.extensions.get::<RequestRetryState>())
+            .cloned()
+            .unwrap_or_default();
+        if retry_state.is_retry() {
+            let valid = request_context.as_ref().is_some_and(|context| {
+                super::elicitation::is_modern_protocol(context)
+                    && super::elicitation::supports_form(context)
+                    && retry_state.input_responses.is_some()
+                    && retry_state.request_state.as_deref().is_some_and(|token| {
+                        self.confirmations.outer_matches(token, outer_fingerprint)
+                    })
+            });
+            if !valid {
+                return Ok(ResultStatus::new(OutcomeClass::InvalidRequest)
+                    .into_call_tool_result(
+                        "Confirmation expired or did not match this request. Start a new call. The requested operation did not run.",
+                    ));
+            }
+        }
+
         let selector = input
             .project
             .as_deref()
@@ -791,7 +978,7 @@ impl SymForgeServer {
                 };
 
             let first_session = daemon_lock.read().await.clone();
-            let context = current_request_context();
+            let context = request_context.clone();
             let operator_tools = current_operator_tools();
             let (first_outcome, first_mutation_started) = run_against_daemon(
                 self,
@@ -803,6 +990,9 @@ impl SymForgeServer {
                 operator_tools.clone(),
             )
             .await?;
+            if input_required_pending(&request_context) {
+                return Ok(confirmation_pending_result());
+            }
 
             let Some(transport_err) = is_transport_failure(&first_outcome) else {
                 self.note_daemon_recovered();
@@ -860,6 +1050,9 @@ impl SymForgeServer {
                             operator_tools,
                         )
                         .await?;
+                        if input_required_pending(&request_context) {
+                            return Ok(confirmation_pending_result());
+                        }
                         if let Some(retry_err) = is_transport_failure(&retry_outcome) {
                             self.note_daemon_failure(retry_session.base_url(), retry_err);
                             if retry_mutation_started {
@@ -914,7 +1107,7 @@ impl SymForgeServer {
             }
         }
 
-        let context = current_request_context();
+        let context = request_context.clone();
         let capabilities = context
             .as_ref()
             .and_then(|context| context.extensions.get::<RequestToolCapabilities>().copied());
@@ -969,17 +1162,26 @@ impl SymForgeServer {
         );
 
         tool_backend.daemon_fallback = self.daemon_client.is_some();
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let worker_read_calls = Arc::clone(&read_calls);
         let worker = tokio::task::spawn_blocking(move || {
+            let backend = CountingReadBackend {
+                inner: backend,
+                read_calls: worker_read_calls,
+            };
             execute_script_with_tools(&exec_req, &backend, &tool_backend)
         });
         if let Some(context) = context {
-            drive_nested_tool_calls(self, receiver, context).await;
+            drive_nested_tool_calls(self, receiver, context, read_calls).await;
         } else {
             drop(receiver);
         }
         let outcome = worker.await.map_err(|join| {
             rmcp::ErrorData::internal_error(format!("code_execute worker panicked: {join}"), None)
         })?;
+        if input_required_pending(&request_context) {
+            return Ok(confirmation_pending_result());
+        }
 
         render_execute_call_result(outcome)
     }

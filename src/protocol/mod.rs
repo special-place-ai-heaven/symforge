@@ -473,6 +473,20 @@ pub(crate) fn daemon_recovery_failed_read_error(
     )
 }
 
+/// Older daemons replayed a failed keyed `index_folder` record as HTTP 200
+/// plain text (`Index failed: ...`). Never accept that body as a successful
+/// retry result: convert it to an explicit unknown-outcome error.
+fn replay_failure_result(tool_name: &str, result: &str) -> Option<String> {
+    let trimmed = result.trim_start();
+    if !trimmed.starts_with("Index failed:") {
+        return None;
+    }
+    let detail = trimmed.lines().next().unwrap_or(trimmed);
+    Some(format!(
+        "Error: daemon_transport: {tool_name} may have run before the connection was lost; outcome unknown (the operation may have run). The daemon replay returned a failed result ({detail}). Check repository state before trying again."
+    ))
+}
+
 impl SymForgeServer {
     pub(crate) fn tool_router() -> ToolRouter<Self> {
         Self::core_tool_router()
@@ -1691,6 +1705,12 @@ impl SymForgeServer {
             .await
             {
                 Ok(Ok(result)) => {
+                    if replay_guarded_write
+                        && let Some(error) = replay_failure_result(tool_name, &result)
+                    {
+                        self.note_daemon_recovered();
+                        return Some(error);
+                    }
                     self.validate_daemon_project_evidence(
                         tool_name,
                         &value,
@@ -1768,6 +1788,13 @@ impl SymForgeServer {
                     return Some(write_outcome_unknown_error(tool_name, false));
                 }
                 if write_call {
+                    if in_code_execute_attempt {
+                        tracing::warn!(
+                            tool = tool_name,
+                            "nested write certainly not sent during reconnect cooldown; refusing local fallback"
+                        );
+                        return Some(write_not_sent_error(tool_name));
+                    }
                     tracing::warn!(
                         tool = tool_name,
                         "write certainly not sent during reconnect cooldown; allowing safe local fallback"
@@ -1885,6 +1912,12 @@ impl SymForgeServer {
             .await
             {
                 Ok(Ok(result)) => {
+                    if replay_guarded_write
+                        && let Some(error) = replay_failure_result(tool_name, &result)
+                    {
+                        self.note_daemon_recovered();
+                        return Some(error);
+                    }
                     self.validate_daemon_project_evidence(
                         tool_name,
                         &value,
@@ -3119,7 +3152,17 @@ impl SymForgeServer {
             .initial_project_evidence_for_call(request.arguments.as_ref())
             .await;
         let tool_name = request.name.clone();
-        let code_request_context = context.clone();
+        let nested_input_required = code_mode_tools::NestedInputRequiredSlot::default();
+        let mut code_request_context = context.clone();
+        code_request_context
+            .extensions
+            .insert(code_mode_tools::RequestRetryState {
+                request_state: request.request_state.clone(),
+                input_responses: request.input_responses.clone(),
+            });
+        code_request_context
+            .extensions
+            .insert(nested_input_required.clone());
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         // Task 7: bind the selected-project evidence slot for this dispatch,
         // seeded with the LOCAL bound project; the daemon proxy layer
@@ -3134,6 +3177,9 @@ impl SymForgeServer {
                         self.tool_router.call(tcc),
                     ))
                     .await;
+                if let Some(input_required) = nested_input_required.take() {
+                    return Ok(rmcp::model::CallToolResponse::InputRequired(input_required));
+                }
                 // FR-319 central evidence attachment (plan D1): statused results
                 // already attached evidence inside `into_call_tool_result`
                 // (single-writer wins — this seam never overwrites); plain-String
