@@ -440,6 +440,26 @@ impl Client {
             .collect()
     }
 
+    fn wait_for_periodic_write_after(&self, mark: usize, wait: Duration) -> (Instant, String) {
+        let deadline = Instant::now() + wait;
+        loop {
+            {
+                let logs = self.logs.lock().unwrap();
+                if let Some((at, line)) = logs.iter().skip(mark).find(|(_, line)| {
+                    line.contains("periodic checkpoint wrote .symforge/index.bin")
+                }) {
+                    return (*at, line.clone());
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "periodic checkpoint write log never appeared; stderr tail:\n{}",
+                self.log_tail(60)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn wait_enabled_timing(&self, wait: Duration) -> (Instant, Duration) {
         let deadline = Instant::now() + wait;
         loop {
@@ -636,34 +656,18 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
     let baseline_reply = client.wait_ready();
     let baseline =
         project_identity(&baseline_reply.envelope, "baseline").expect("baseline identity");
-    let (enabled_at, interval) = client.wait_enabled_timing(Duration::from_secs(60));
-    let base_schedule = interval >= Duration::from_secs(2);
-    let mut scheduled_tick = None;
-    if base_schedule {
-        let now = Instant::now();
-        let elapsed = now.saturating_duration_since(enabled_at);
-        let intervals_elapsed = (elapsed.as_nanos() / interval.as_nanos()) as u32;
-        let mut next_tick = enabled_at + interval * (intervals_elapsed + 1);
-        if next_tick < now + Duration::from_secs(1) {
-            next_tick += interval;
-        }
-        // Let the periodic task take the activation lane at the tick, then send
-        // the interactive read while its dismissal reconciliation is running.
-        let write_at = next_tick - Duration::from_millis(300);
-        sleep_until(write_at);
-        fixture.write_changed_store_and_payload_through_external_links();
-        scheduled_tick = Some(next_tick);
-        sleep_until(next_tick + Duration::from_millis(80));
-    } else {
-        fixture.write_changed_store_and_payload_through_external_links();
-    }
-
+    let (_enabled_at, interval) = client.wait_enabled_timing(Duration::from_secs(60));
+    // Settle after a completed periodic write so the store+payload change cannot
+    // race an earlier checkpoint that captured the old dismissal digest.
+    let settle_mark = client.log_mark();
+    let (write_at, _) =
+        client.wait_for_periodic_write_after(settle_mark, interval * 2 + Duration::from_secs(60));
+    let next_tick = write_at + interval;
+    let lead = Duration::from_millis(300).min(interval / 2);
+    sleep_until(next_tick - lead);
     let change_mark = client.log_mark();
-    let deadline = if let Some(tick) = scheduled_tick {
-        tick + Duration::from_secs(45)
-    } else {
-        Instant::now() + Duration::from_secs(60)
-    };
+    fixture.write_changed_store_and_payload_through_external_links();
+    let deadline = next_tick + Duration::from_secs(45);
     let mut latencies = Vec::new();
     let mut read_failures = Vec::new();
     let mut periodic_progress = false;
