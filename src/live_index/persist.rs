@@ -2080,7 +2080,7 @@ fn try_quarantine_bad_artifact(
         Err(error) => warn!(
             path = %artifact_path.display(),
             reason = reason,
-            "failed to quarantine bad team artifact: {error}"
+            "failed to quarantine bad team artifact: {error:#}"
         ),
     }
 }
@@ -2955,14 +2955,14 @@ fn try_quarantine_bad_snapshot(
                 Err(error) => warn!(
                     path = %snapshot_path.display(),
                     reason = reason,
-                    "failed to quarantine bad index snapshot: {error}{actions}"
+                    "failed to quarantine bad index snapshot: {error:#}{actions}"
                 ),
             }
         }
         Err(error) => warn!(
             path = %snapshot_path.display(),
             reason = reason,
-            "failed to quarantine bad index snapshot: {error}"
+            "failed to quarantine bad index snapshot: {error:#}"
         ),
     }
 }

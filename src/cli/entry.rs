@@ -284,7 +284,7 @@ async fn run_periodic_checkpoint(server: &protocol::SymForgeServer, interval: st
         ),
         Err(error) => tracing::warn!(
             interval_secs = interval.as_secs(),
-            "periodic checkpoint failed: {error}"
+            "periodic checkpoint failed: {error:#}"
         ),
     }
 }
