@@ -1068,14 +1068,21 @@ pub(crate) fn capture_periodic_checkpoint(
     shared: &super::store::SharedIndex,
     project_root: &Path,
     capture: PeriodicCheckpointCapture,
-) -> anyhow::Result<CapturedPeriodicCheckpoint> {
+) -> anyhow::Result<Option<CapturedPeriodicCheckpoint>> {
+    let published = shared.published_generation();
+    refuse_unverified_seed(&published.live)?;
+    if published.manifest.is_none() {
+        // Cold-start bootstrap placeholders have no vouched generation yet;
+        // skip quietly until the rooted load publishes its manifest.
+        return Ok(None);
+    }
     let dismissals = crate::knowledge::secret_dismissals::held_dismissals(project_root)
         .unwrap_or_else(|| crate::knowledge::secret_dismissals::observe_dismissals(project_root));
-    Ok(CapturedPeriodicCheckpoint {
-        generation: checkpoint_generation(shared)?,
+    Ok(Some(CapturedPeriodicCheckpoint {
+        generation: published,
         dismissals,
         fence: capture.fence,
-    })
+    }))
 }
 
 #[cfg(feature = "server")]

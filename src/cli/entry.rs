@@ -167,19 +167,20 @@ fn spawn_periodic_checkpoint(
     })
 }
 
-async fn acquire_activation_within(
+async fn acquire_activation(
     lane: &Arc<tokio::sync::Mutex<()>>,
-    deadline: tokio::time::Instant,
+    interval: std::time::Duration,
 ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
     if let Ok(guard) = Arc::clone(lane).try_lock_owned() {
         return Some(guard);
     }
-    if tokio::time::Instant::now() >= deadline {
+    if interval.is_zero() {
         return None;
     }
-    tokio::time::timeout_at(deadline, Arc::clone(lane).lock_owned())
-        .await
-        .ok()
+    // Tokio's mutex is fair: queueing lets a periodic capture take its turn
+    // after the current guarded nested call instead of timing out behind a
+    // holder that outlasts one shortened checkpoint interval.
+    Some(Arc::clone(lane).lock_owned().await)
 }
 
 #[cfg(debug_assertions)]
@@ -199,8 +200,7 @@ async fn run_periodic_checkpoint(server: &protocol::SymForgeServer, interval: st
     use crate::domain::{CapabilityStatus, CapabilityUnavailableReason};
 
     let lane = Arc::clone(&server.code_mode_activation_lane);
-    let deadline = tokio::time::Instant::now() + interval;
-    let Some(first_activation) = acquire_activation_within(&lane, deadline).await else {
+    let Some(first_activation) = acquire_activation(&lane, interval).await else {
         return;
     };
     let Some(root) = server.capture_repo_root() else {
@@ -240,7 +240,7 @@ async fn run_periodic_checkpoint(server: &protocol::SymForgeServer, interval: st
         Ok(capture) => {
             #[cfg(debug_assertions)]
             checkpoint_test_barrier("recheck").await;
-            let Some(second_activation) = acquire_activation_within(&lane, deadline).await else {
+            let Some(second_activation) = acquire_activation(&lane, interval).await else {
                 return;
             };
             if server.capture_repo_root().as_ref() != Some(&root)
@@ -257,6 +257,9 @@ async fn run_periodic_checkpoint(server: &protocol::SymForgeServer, interval: st
             let write_placement = placement.clone();
             let written = tokio::task::spawn_blocking(move || {
                 input.and_then(|input| {
+                    let Some(input) = input else {
+                        return Ok(None);
+                    };
                     persist::write_periodic_checkpoint(input, &write_root, &write_placement)
                 })
             })
