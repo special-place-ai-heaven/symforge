@@ -851,7 +851,7 @@ impl SymForgeServer {
 
     #[tool(
         name = "code_execute",
-        description = "Run a zero-egress Python script chaining repository queries and guarded tool actions; returns the final value as lean text, followed by coverage notices. On standalone stdio, an on-demand secondary-checkout open waits at most timeout_ms (capped by the script wall deadline); if still opening, the read returns promptly with kind checkout_open_pending and project identity while the open continues and retry joins it. Mutations are refused while an open is pending.",
+        description = "Run a zero-egress Python script chaining repository queries and guarded tool actions; returns the final value as lean text, followed by coverage notices. timeout_ms bounds pending opens.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
