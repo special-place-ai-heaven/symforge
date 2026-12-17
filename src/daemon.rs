@@ -19173,6 +19173,8 @@ mod tests {
             opened_b.contains("active_project="),
             "default open must report activation: {opened_b}"
         );
+        let project_b_id =
+            project_key(&canonical_project_root(project_b.path()).expect("canonical b"));
 
         // Kill the daemon and bring up a replacement on the same home.
         let _ = first.shutdown_tx.send(());
@@ -19187,10 +19189,58 @@ mod tests {
 
         // Unqualified read through the stale proxy: first attempt fails, the
         // reconnect discovers the replacement, restores the working set AND
-        // re-activates B, and the retry must serve B — not home A.
-        let map_input =
-            serde_json::from_value(serde_json::json!({"detail": "full"})).expect("map input");
-        let map = server.get_repo_map(Parameters(map_input)).await;
+        // re-activates B, and the retry must serve B — not home A. Recovery is
+        // bounded (2.5s reader wait): on a slow start the first read may answer
+        // with a retryable daemon_recovery_timeout naming B while the shared
+        // recovery finishes in the background. A later bounded retry must then
+        // serve B's map, and no response may ever serve home A.
+        let map_json = serde_json::json!({"detail": "full"});
+        let first_map = server
+            .get_repo_map(Parameters(
+                serde_json::from_value(map_json.clone()).expect("map input"),
+            ))
+            .await;
+        let first_served_b = first_map.contains("new.rs") && !first_map.contains("old.rs");
+        let first_was_bounded_timeout = first_map.starts_with("Error: daemon_recovery_timeout:")
+            && first_map.contains("read 'get_repo_map'")
+            && first_map.contains(&project_b_id)
+            && first_map.contains("symforge-reconnect-active-open-b")
+            && first_map.contains("no HOME fallback was used")
+            && !first_map.contains("old.rs");
+        assert!(
+            first_served_b || first_was_bounded_timeout,
+            "first unqualified read after reconnect must serve activated B or return a bounded retryable daemon_recovery_timeout naming B (never home A): {first_map}"
+        );
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut map = first_map;
+        while !(map.contains("new.rs") && !map.contains("old.rs")) {
+            assert!(
+                !map.contains("old.rs"),
+                "recovery must never serve home A's old.rs (unqualified read): {map}"
+            );
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "activated project B did not become readable within the bounded retry window: {map}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            map = server
+                .get_repo_map(Parameters(
+                    serde_json::from_value(map_json.clone()).expect("map input"),
+                ))
+                .await;
+            let retryable_timeout = map.starts_with("Error: daemon_recovery_timeout:")
+                && map.contains("read 'get_repo_map'")
+                && map.contains(&project_b_id)
+                && map.contains("symforge-reconnect-active-open-b")
+                && map.contains("no HOME fallback was used")
+                && !map.contains("old.rs");
+            let served_b = map.contains("new.rs") && !map.contains("old.rs");
+            assert!(
+                retryable_timeout || served_b,
+                "retry after bounded reconnect timeout must serve B or return the same retryable timeout naming B: {map}"
+            );
+        }
         assert!(
             map.contains("new.rs") && !map.contains("old.rs"),
             "activated project B must survive reconnect (unqualified read): {map}"

@@ -729,13 +729,13 @@ impl SymForgeServer {
         //    reconnect-once, and safe HOME fallback refusal when ACTIVE moved off HOME.
         if let Some(daemon_lock) = self.daemon_client.as_ref() {
             let was_degraded = self.daemon_degraded.lock().degraded;
-            let (local_fallback_refusal, pinned_project_id) = {
+            let (local_fallback_refusal, pinned_project_id, known_daemon_project) = {
                 let client = daemon_lock.read().await;
                 let has_topology =
                     client.project_root().is_some() || client.activated_root().is_some();
                 match selector.as_deref() {
                     Some(sel) => match client.opened_project_for_selector(Some(sel)) {
-                        Some((project_id, _, true)) => (None, Some(project_id)),
+                        Some((project_id, _, true)) => (None, Some(project_id), true),
                         Some((project_id, _, false)) => (
                             Some(format!(
                                 "Error: project_routing: daemon project '{project_id}' cannot \
@@ -744,6 +744,7 @@ impl SymForgeServer {
                                 client.project_id()
                             )),
                             Some(project_id),
+                            true,
                         ),
                         None => (
                             Some(format!(
@@ -755,6 +756,7 @@ impl SymForgeServer {
                             } else {
                                 sel.to_string()
                             }),
+                            false,
                         ),
                     },
                     None => {
@@ -770,6 +772,7 @@ impl SymForgeServer {
                                 )
                             }),
                             Some(active_id),
+                            true,
                         )
                     }
                 }
@@ -875,8 +878,12 @@ impl SymForgeServer {
                         }
                     }
                     Ok(super::DaemonRecoveryOutcome::Failed(reconnect_error)) => {
-                        if local_fallback_refusal.is_some() {
+                        if let Some(refusal) = local_fallback_refusal.clone() {
                             super::result_status::clear_project_evidence();
+                            if !known_daemon_project {
+                                return Ok(ResultStatus::new(OutcomeClass::InvalidRequest)
+                                    .into_call_tool_result(refusal));
+                            }
                             let message = super::daemon_recovery_failed_read_error(
                                 &recovery_project.1,
                                 &recovery_project.0,
@@ -890,6 +897,12 @@ impl SymForgeServer {
                     }
                     Err(()) => {
                         super::result_status::clear_project_evidence();
+                        if let Some(refusal) = local_fallback_refusal.clone()
+                            && !known_daemon_project
+                        {
+                            return Ok(ResultStatus::new(OutcomeClass::InvalidRequest)
+                                .into_call_tool_result(refusal));
+                        }
                         let message = super::daemon_recovery_timeout_read_error(
                             &recovery_project.1,
                             &recovery_project.0,
