@@ -211,7 +211,7 @@ pub(super) async fn confirm(
         } else {
             let index = server.index.data_plane().read();
             let local = (index.indexed_root.as_deref() == Some(root)).then_some(index.as_ref());
-            edit_confirmation(tool, request.arguments.as_ref()?, local)?
+            edit_confirmation(tool, request.arguments.as_ref()?, local, Some(root))?
         };
         let params = ElicitRequestParams::FormElicitationParams {
             meta: None,
@@ -581,7 +581,11 @@ fn resolved_checkout_folder(raw: &str) -> String {
     dunce::simplified(&resolved).to_string_lossy().into_owned()
 }
 
-fn edit_prompt_checkout_folders(tool: &str, args: &Map<String, Value>) -> Vec<String> {
+fn edit_prompt_checkout_folders(
+    tool: &str,
+    args: &Map<String, Value>,
+    resolved_project_root: Option<&Path>,
+) -> Vec<String> {
     let mut raw_directories = Vec::new();
     let mut push = |directory: Option<String>| {
         if let Some(directory) = directory.filter(|value| !value.trim().is_empty()) {
@@ -637,6 +641,14 @@ fn edit_prompt_checkout_folders(tool: &str, args: &Map<String, Value>) -> Vec<St
         }
         _ => {}
     }
+    if args
+        .get("project")
+        .and_then(Value::as_str)
+        .is_some_and(|selector| !selector.trim().is_empty())
+        && let Some(root) = resolved_project_root
+    {
+        push(Some(dunce::simplified(root).to_string_lossy().into_owned()));
+    }
     let mut seen = HashSet::new();
     let mut folders = Vec::new();
     for raw in raw_directories {
@@ -648,7 +660,12 @@ fn edit_prompt_checkout_folders(tool: &str, args: &Map<String, Value>) -> Vec<St
     folders
 }
 
-fn edit_confirmation_message(reason: &str, tool: &str, args: &Map<String, Value>) -> String {
+fn edit_confirmation_message(
+    reason: &str,
+    tool: &str,
+    args: &Map<String, Value>,
+    resolved_project_root: Option<&Path>,
+) -> String {
     let (operation, paths) = edit_prompt_operation_and_paths(tool, args);
     let mut message = format!("{reason} Operation: {operation}.");
     if !paths.is_empty() {
@@ -666,7 +683,7 @@ fn edit_confirmation_message(reason: &str, tool: &str, args: &Map<String, Value>
         message.push_str(&targets);
         message.push('.');
     }
-    let folders = edit_prompt_checkout_folders(tool, args);
+    let folders = edit_prompt_checkout_folders(tool, args, resolved_project_root);
     if !folders.is_empty() {
         let total = folders.len();
         let shown: Vec<String> = folders
@@ -693,6 +710,7 @@ fn edit_confirmation(
     tool: &str,
     args: &Map<String, Value>,
     index: Option<&LiveIndex>,
+    resolved_project_root: Option<&Path>,
 ) -> Option<String> {
     let working_directory = args.get("working_directory").and_then(Value::as_str);
     let batch_index = index;
@@ -869,7 +887,12 @@ fn edit_confirmation(
     } else {
         return None;
     };
-    Some(edit_confirmation_message(reason, tool, args))
+    Some(edit_confirmation_message(
+        reason,
+        tool,
+        args,
+        resolved_project_root,
+    ))
 }
 
 #[cfg(test)]
@@ -896,18 +919,19 @@ mod tests {
         ];
         for (tool, args) in cases {
             let args = args.as_object().unwrap();
-            let message = edit_confirmation(tool, args, None).expect("unmeasured edit questions");
+            let message =
+                edit_confirmation(tool, args, None, None).expect("unmeasured edit questions");
             assert!(message.contains(UNMEASURED_EDIT), "{message}");
             assert!(message.contains(tool), "{message}");
             assert!(message.contains("lib.rs"), "{message}");
             let mut preview = args.clone();
             preview.insert("dry_run".to_string(), json!(true));
-            assert_eq!(edit_confirmation(tool, &preview, None), None);
+            assert_eq!(edit_confirmation(tool, &preview, None, None), None);
         }
 
         let insert = json!({"path": "lib.rs", "name": "target", "content": "fn inserted() {}"});
         assert_eq!(
-            edit_confirmation("insert_symbol", insert.as_object().unwrap(), None),
+            edit_confirmation("insert_symbol", insert.as_object().unwrap(), None, None),
             None
         );
         let local = LiveIndex::empty().read();
@@ -919,6 +943,7 @@ mod tests {
             "symforge_edit",
             replace.as_object().unwrap(),
             Some(local.as_ref()),
+            None,
         )
         .expect("unmeasured scoped edit questions");
         assert!(message.contains(UNMEASURED_EDIT), "{message}");

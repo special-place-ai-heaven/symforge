@@ -85,6 +85,17 @@ fn normalize_text(text: &str) -> String {
     text.replace('\\', "/").to_ascii_lowercase()
 }
 
+fn token_after<'a>(text: &'a str, prefix: &str) -> &'a str {
+    let start = text
+        .find(prefix)
+        .unwrap_or_else(|| panic!("expected `{prefix}` in {text}"))
+        + prefix.len();
+    text[start..]
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ')' | '('))
+        .next()
+        .expect("token")
+}
+
 fn standalone_server(root: Option<PathBuf>) -> SymForgeServer {
     SymForgeServer::new(
         LiveIndex::empty(),
@@ -807,6 +818,251 @@ async fn run_edit_prompt_resolved_working_directory_checkout() -> Vec<String> {
     failures
 }
 
+async fn run_edit_prompt_project_selector_checkout() -> Vec<String> {
+    let parent = TempDir::new().expect("temp project selector checkout parent");
+    let a_root = parent.path().join("Active Project A Checkout");
+    let b_root = parent.path().join("Selected Project B Checkout With Space");
+    init_git_repo(&a_root, 1, "a_selector_marker");
+    init_git_repo(&b_root, 1, "b_selector_marker");
+    let home_source = "pub fn target() {}\n";
+    for root in [&a_root, &b_root] {
+        std::fs::write(root.join("src/home.rs"), home_source).expect("write src/home.rs");
+    }
+    git(&a_root, &["add", "-A"]);
+    git(&a_root, &["commit", "-q", "-m", "home fixture"]);
+    git(&b_root, &["add", "-A"]);
+    git(&b_root, &["commit", "-q", "-m", "home fixture"]);
+
+    let canonical_a = dunce::canonicalize(&a_root).expect("canonical A");
+    let canonical_b = dunce::canonicalize(&b_root).expect("canonical B");
+    let expected_a = normalize_path(&a_root);
+    let expected_b = normalize_path(&b_root);
+    let working_a = canonical_a.display().to_string();
+    let large_insert = format!(
+        "pub fn inserted() {{\n{}}}\n",
+        "    let _ = 1;\n".repeat(201)
+    );
+
+    let daemon_home = TempDir::new().expect("private daemon home");
+    let control = ControlStateDir::new(daemon_home.path().to_path_buf());
+    let daemon = spawn_daemon_at("127.0.0.1", &control)
+        .await
+        .expect("spawn private daemon");
+    let session = connect_existing_session_at(
+        &canonical_a,
+        "confirmation-target-project-selector-test",
+        Some(std::process::id()),
+        &control,
+    )
+    .await
+    .expect("connect daemon session")
+    .expect("daemon session available");
+
+    let setup_server =
+        SymForgeServer::new_daemon_proxy(session.clone()).with_stdio_transport_lane();
+    let mut setup = StdioClient::connect(
+        setup_server,
+        Mode::Legacy,
+        form_capabilities(),
+        "accept",
+        None,
+    )
+    .await;
+    let index_a = setup
+        .call_tool(
+            "index_folder",
+            json!({"path": canonical_a.display().to_string()}),
+            None,
+        )
+        .await;
+    let index_b = setup
+        .call_tool(
+            "index_folder",
+            json!({"path": canonical_b.display().to_string(), "add": true}),
+            None,
+        )
+        .await;
+    let index_a_text = result_text(&index_a).to_string();
+    let index_b_text = result_text(&index_b).to_string();
+    setup.close().await;
+
+    let mut failures = Vec::new();
+    let project_a = if !is_error(&index_a) && index_a_text.contains("project_id=") {
+        token_after(&index_a_text, "project_id=").to_string()
+    } else {
+        failures.push(format!(
+            "setup: indexing active project A failed: error={} result={index_a_text}",
+            is_error(&index_a)
+        ));
+        String::new()
+    };
+    let project_b = if !is_error(&index_b) && index_b_text.contains("project_id=") {
+        token_after(&index_b_text, "project_id=").to_string()
+    } else {
+        failures.push(format!(
+            "setup: adding project B failed: error={} result={index_b_text}",
+            is_error(&index_b)
+        ));
+        String::new()
+    };
+    if !project_a.is_empty() && project_a == project_b {
+        failures.push(format!("setup: project A and B share selector {project_b}"));
+    }
+    if !failures.is_empty() {
+        let _ = session.close().await;
+        let _ = daemon.shutdown_tx.send(());
+        return failures;
+    }
+
+    for mode in [Mode::Legacy, Mode::Modern] {
+        let label = mode.label();
+        let server = SymForgeServer::new_daemon_proxy(session.clone()).with_stdio_transport_lane();
+        let mut client =
+            StdioClient::connect(server, mode, form_capabilities(), "decline", None).await;
+        client.server_requests.clear();
+        let result_a = client
+            .call_tool(
+                "insert_symbol",
+                json!({
+                    "path": "src/home.rs",
+                    "name": "target",
+                    "content": large_insert.clone(),
+                    "working_directory": working_a.clone(),
+                }),
+                None,
+            )
+            .await;
+        let message_a = prompt_message(mode, &client, &result_a);
+        client.server_requests.clear();
+        let result_b = client
+            .call_tool(
+                "insert_symbol",
+                json!({
+                    "path": "src/home.rs",
+                    "name": "target",
+                    "content": large_insert.clone(),
+                    "project": project_b.clone(),
+                }),
+                None,
+            )
+            .await;
+        let message_b = prompt_message(mode, &client, &result_b);
+        client.close().await;
+        match (message_a, message_b) {
+            (Some(a), Some(b)) => {
+                if !normalize_text(&a).contains(&expected_a) {
+                    failures.push(format!(
+                        "{label} active project A insert prompt must name resolved checkout A {expected_a:?}: {a:?}"
+                    ));
+                }
+                if !normalize_text(&a).contains("src/home.rs")
+                    || !names_operation(&a, "insert_symbol", "insert")
+                {
+                    failures.push(format!(
+                        "{label} active project A insert prompt must name src/home.rs and the insert operation: {a:?}"
+                    ));
+                }
+                if a == b {
+                    failures.push(format!(
+                        "{label} insert_symbol project selector prompt did not change from active A prompt: {b:?}"
+                    ));
+                }
+                if !normalize_text(&b).contains(&expected_b) {
+                    failures.push(format!(
+                        "{label} insert_symbol project selector prompt must name resolved checkout B {expected_b:?}: {b:?}"
+                    ));
+                }
+                if !normalize_text(&b).contains("src/home.rs") {
+                    failures.push(format!(
+                        "{label} insert_symbol project selector prompt must name target src/home.rs: {b:?}"
+                    ));
+                }
+                if !names_operation(&b, "insert_symbol", "insert") {
+                    failures.push(format!(
+                        "{label} insert_symbol project selector prompt must name the insert operation: {b:?}"
+                    ));
+                }
+                if b.chars().any(char::is_control) {
+                    failures.push(format!(
+                        "{label} insert_symbol project selector prompt contains controls: {b:?}"
+                    ));
+                }
+            }
+            (a, b) => failures.push(format!(
+                "{label} insert_symbol project selector prompts missing: A={a:?} B={b:?}"
+            )),
+        }
+    }
+
+    let server = SymForgeServer::new_daemon_proxy(session.clone()).with_stdio_transport_lane();
+    let mut client =
+        StdioClient::connect(server, Mode::Modern, form_capabilities(), "accept", None).await;
+    let first = client
+        .call_tool(
+            "insert_symbol",
+            json!({
+                "path": "src/home.rs",
+                "name": "target",
+                "content": large_insert.clone(),
+                "project": project_b.clone(),
+            }),
+            None,
+        )
+        .await;
+    match input_required_parts(&first) {
+        Some((state, message)) => {
+            if !normalize_text(&message).contains(&expected_b) {
+                failures.push(format!(
+                    "modern project selector binding prompt must name resolved checkout B {expected_b:?}: {message:?}"
+                ));
+            }
+            let changed = client
+                .call_tool(
+                    "insert_symbol",
+                    json!({
+                        "path": "src/home.rs",
+                        "name": "target",
+                        "content": large_insert,
+                        "project": project_a.clone(),
+                    }),
+                    Some((&state, json!({"confirm": {"action": "accept"}}))),
+                )
+                .await;
+            if !is_error(&changed) {
+                failures.push(format!(
+                    "modern project selector changed-target approval must be refused: {}",
+                    result_text(&changed)
+                ));
+            } else {
+                let text = result_text(&changed).to_ascii_lowercase();
+                if !text.contains("expired or did not match") || !text.contains("did not run") {
+                    failures.push(format!(
+                        "modern project selector changed-target refusal must be the binding refusal: {text:?}"
+                    ));
+                }
+            }
+        }
+        None => failures.push(format!(
+            "modern project selector binding did not issue input_required: {first}"
+        )),
+    }
+    client.close().await;
+    if std::fs::read_to_string(a_root.join("src/home.rs")).expect("read A src/home.rs")
+        != home_source
+    {
+        failures.push("changed project selector approval modified active project A".to_owned());
+    }
+    if std::fs::read_to_string(b_root.join("src/home.rs")).expect("read B src/home.rs")
+        != home_source
+    {
+        failures.push("changed project selector approval modified selected project B".to_owned());
+    }
+
+    let _ = session.close().await;
+    let _ = daemon.shutdown_tx.send(());
+    failures
+}
+
 async fn run_unicode_format_character_prompts() -> Vec<String> {
     let tmp = TempDir::new().expect("temp unicode format fixture");
     let workspace = tmp.path().join("Unicode Format Workspace");
@@ -926,6 +1182,21 @@ async fn edit_prompts_name_the_resolved_working_directory_checkout() {
     assert!(
         failures.is_empty(),
         "working_directory prompt target failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+}
+
+#[tokio::test]
+async fn project_selector_edit_prompts_name_the_selected_checkout_folder() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let failures = run_edit_prompt_project_selector_checkout().await;
+    assert!(
+        failures.is_empty(),
+        "project selector prompt target failures ({}):\n{}",
         failures.len(),
         failures.join("\n---\n")
     );
