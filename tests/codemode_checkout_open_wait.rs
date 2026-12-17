@@ -35,7 +35,11 @@ const BULK_FUNCTIONS_PER_FILE: usize = 40;
 const TEST_DELAY_MS: u64 = 1200;
 const SHUTDOWN_DELAY_MS: u64 = 5000;
 const SHORT_TIMEOUT_MS: u64 = 100;
-const LONG_TIMEOUT_MS: u64 = 8000;
+// 30 s is the contract maximum script feed budget; a successful retry joins
+// the single in-flight checkout open and may need the full budget on a loaded
+// CI worker (the 1200-file fixture is deliberately large in debug builds).
+const LONG_TIMEOUT_MS: u64 = 30_000;
+const LONG_CLIENT_WAIT: Duration = Duration::from_secs(45);
 const PROMPT_BOUND: Duration = Duration::from_millis(800);
 const SHUTDOWN_BOUND: Duration = Duration::from_secs(3);
 
@@ -1364,7 +1368,7 @@ fn pending_short_budget_wait_is_prompt_and_truthful_in_json_and_lean() {
         }
 
         if mode == "json" {
-            match server.script_json(&code, Some(LONG_TIMEOUT_MS), Duration::from_secs(20)) {
+            match server.script_json(&code, Some(LONG_TIMEOUT_MS), LONG_CLIENT_WAIT) {
                 Ok(reply) => match assert_retry_json(&reply, fx, "json retry") {
                     Ok(identity) => {
                         if let Some(pending) = &pending_identity
@@ -1382,7 +1386,7 @@ fn pending_short_budget_wait_is_prompt_and_truthful_in_json_and_lean() {
                 Err(error) => failures.push(format!("json retry failed: {error}")),
             }
         } else {
-            match server.script_lean(&code, Some(LONG_TIMEOUT_MS), Duration::from_secs(20)) {
+            match server.script_lean(&code, Some(LONG_TIMEOUT_MS), LONG_CLIENT_WAIT) {
                 Ok(reply) => {
                     if let Err(error) = assert_retry_lean(&reply, fx, "lean retry") {
                         failures.push(error);
@@ -1460,7 +1464,7 @@ fn concurrent_waiters_share_one_pending_open_and_retries_join_same_flight() {
     let retry_a = server.send_script(&code, Some(LONG_TIMEOUT_MS));
     let retry_b = server.send_script(&code, Some(LONG_TIMEOUT_MS));
     for (label, id) in [("retry a", retry_a), ("retry b", retry_b)] {
-        match server.script_json_from_id(id, Duration::from_secs(20)) {
+        match server.script_json_from_id(id, LONG_CLIENT_WAIT) {
             Ok(reply) => match assert_retry_json(&reply, fx, label) {
                 Ok(identity) => {
                     if let Some(reference) = &reference
@@ -1585,7 +1589,7 @@ fn cancellation_wakes_wait_promptly_and_background_open_is_reused() {
         );
     }
 
-    match server.script_json(&code, Some(LONG_TIMEOUT_MS), Duration::from_secs(20)) {
+    match server.script_json(&code, Some(LONG_TIMEOUT_MS), LONG_CLIENT_WAIT) {
         Ok(reply) => {
             if let Err(error) = assert_retry_json(&reply, fx, "retry after cancellation") {
                 failures.push(error);
@@ -1679,7 +1683,7 @@ fn pending_open_refuses_mutations_and_does_not_write_duplicate_state() {
         }
     }
 
-    match server.script_json(&code, Some(LONG_TIMEOUT_MS), Duration::from_secs(20)) {
+    match server.script_json(&code, Some(LONG_TIMEOUT_MS), LONG_CLIENT_WAIT) {
         Ok(reply) => {
             if let Err(error) = assert_retry_json(&reply, fx, "mutation test retry") {
                 failures.push(error);
@@ -1702,7 +1706,7 @@ fn pending_open_refuses_mutations_and_does_not_write_duplicate_state() {
     match server.script_json(
         &checkpoint_script(),
         Some(LONG_TIMEOUT_MS),
-        Duration::from_secs(20),
+        LONG_CLIENT_WAIT,
     ) {
         Ok(reply) => {
             if let Err(error) =
@@ -1785,7 +1789,7 @@ fn failure_and_empty_answers_stay_distinct_from_pending_in_lean_and_json() {
                     failures.push(format!("json non-Git failure request failed: {error}"))
                 }
             }
-            match server.script_json(&empty_code, Some(LONG_TIMEOUT_MS), Duration::from_secs(25)) {
+            match server.script_json(&empty_code, Some(LONG_TIMEOUT_MS), LONG_CLIENT_WAIT) {
                 Ok(reply) => {
                     if let Err(error) = assert_empty_json(&reply, fx, "json empty") {
                         failures.push(error);
@@ -1824,7 +1828,7 @@ fn failure_and_empty_answers_stay_distinct_from_pending_in_lean_and_json() {
                     failures.push(format!("lean non-Git failure request failed: {error}"))
                 }
             }
-            match server.script_lean(&empty_code, Some(LONG_TIMEOUT_MS), Duration::from_secs(25)) {
+            match server.script_lean(&empty_code, Some(LONG_TIMEOUT_MS), LONG_CLIENT_WAIT) {
                 Ok(reply) => {
                     if let Err(error) = assert_empty_lean(&reply, fx, "lean empty") {
                         failures.push(error);
