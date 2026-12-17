@@ -7055,8 +7055,9 @@ mod tests {
     #[cfg(feature = "server")]
     fn ix25_read_marker(active: &Path) -> serde_json::Value {
         let marker_path = ix25_rejected_marker_path(active);
-        let bytes = std::fs::read(&marker_path)
-            .unwrap_or_else(|error| panic!("reading rejected marker {}: {error}", marker_path.display()));
+        let bytes = std::fs::read(&marker_path).unwrap_or_else(|error| {
+            panic!("reading rejected marker {}: {error}", marker_path.display())
+        });
         serde_json::from_slice(&bytes).expect("rejected marker must be JSON")
     }
 
@@ -7166,7 +7167,10 @@ mod tests {
             !ix25_rejected_marker_path(&active).exists(),
             "no rejection marker is needed after active removal succeeds"
         );
-        assert!(quarantine.is_file(), "fixture quarantine obstruction must remain");
+        assert!(
+            quarantine.is_file(),
+            "fixture quarantine obstruction must remain"
+        );
         std::fs::remove_file(&store).unwrap();
         assert!(
             super::load_snapshot(root, &placement).is_none(),
@@ -7211,8 +7215,16 @@ mod tests {
 
         let quarantine_bins = ix25_quarantine_paths(&active, "bin");
         let quarantine_meta = ix25_quarantine_paths(&active, "json");
-        assert_eq!(quarantine_bins.len(), 1, "one quarantine copy expected: {quarantine_bins:?}");
-        assert_eq!(quarantine_meta.len(), 1, "one quarantine metadata expected: {quarantine_meta:?}");
+        assert_eq!(
+            quarantine_bins.len(),
+            1,
+            "one quarantine copy expected: {quarantine_bins:?}"
+        );
+        assert_eq!(
+            quarantine_meta.len(),
+            1,
+            "one quarantine metadata expected: {quarantine_meta:?}"
+        );
         let quarantined_bytes = std::fs::read(&quarantine_bins[0]).unwrap();
         let metadata: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&quarantine_meta[0]).unwrap()).unwrap();
@@ -7239,11 +7251,15 @@ mod tests {
             "marker byte count must match the rejected bytes: {marker}"
         );
         assert!(
-            marker["reason"].as_str().is_some_and(|reason| !reason.is_empty()),
+            marker["reason"]
+                .as_str()
+                .is_some_and(|reason| !reason.is_empty()),
             "marker must record a reason: {marker}"
         );
         assert!(
-            marker["detail"].as_str().is_some_and(|detail| !detail.is_empty()),
+            marker["detail"]
+                .as_str()
+                .is_some_and(|detail| !detail.is_empty()),
             "marker must record a detail: {marker}"
         );
         assert!(
@@ -7417,8 +7433,16 @@ mod tests {
 
         let quarantine_bins = ix25_quarantine_paths(&active, "bin");
         let quarantine_meta = ix25_quarantine_paths(&active, "json");
-        assert_eq!(quarantine_bins.len(), 1, "quarantine copy should still be written: {quarantine_bins:?}");
-        assert_eq!(quarantine_meta.len(), 1, "quarantine metadata should still be written: {quarantine_meta:?}");
+        assert_eq!(
+            quarantine_bins.len(),
+            1,
+            "quarantine copy should still be written: {quarantine_bins:?}"
+        );
+        assert_eq!(
+            quarantine_meta.len(),
+            1,
+            "quarantine metadata should still be written: {quarantine_meta:?}"
+        );
         let quarantined_bytes = std::fs::read(&quarantine_bins[0]).unwrap();
         let metadata: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&quarantine_meta[0]).unwrap()).unwrap();
@@ -7427,14 +7451,18 @@ mod tests {
             Some(crate::hash::digest_hex(&quarantined_bytes).as_str()),
             "quarantine metadata must bind the preserved rejected bytes"
         );
-        assert!(marker_path.is_dir(), "blocked marker path must remain a directory");
+        assert!(
+            marker_path.is_dir(),
+            "blocked marker path must remain a directory"
+        );
         let marker_tmp_leftovers: Vec<PathBuf> = std::fs::read_dir(active.parent().unwrap())
             .unwrap()
             .flatten()
             .map(|entry| entry.path())
             .filter(|path| {
-                path.file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with("index.bin.rejected.tmp"))
+                path.file_name().is_some_and(|name| {
+                    name.to_string_lossy().starts_with("index.bin.rejected.tmp")
+                })
             })
             .collect();
         assert!(
@@ -7501,8 +7529,9 @@ mod tests {
         let newer_bytes = super::encode_snapshot(&newer).unwrap();
         assert_ne!(newer_bytes, rejected, "newer snapshot bytes must differ");
         std::fs::write(&active, &newer_bytes).unwrap();
-        let restored = super::load_snapshot(root, &placement)
-            .expect("different newer snapshot bytes must be accepted while marker names older bytes");
+        let restored = super::load_snapshot(root, &placement).expect(
+            "different newer snapshot bytes must be accepted while marker names older bytes",
+        );
         assert_eq!(
             restored.code_signals.computed_for_content_generation,
             newer.code_signals.computed_for_content_generation
