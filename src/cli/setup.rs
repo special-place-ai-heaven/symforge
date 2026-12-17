@@ -192,7 +192,7 @@ pub struct SetupContext {
 impl SetupContext {
     /// Build from the live process environment.
     pub fn from_env() -> anyhow::Result<Self> {
-        let home = dirs::home_dir().context("cannot determine home directory")?;
+        let home = crate::cli::init::resolve_user_home_dir()?;
         let working_dir =
             std::env::current_dir().context("cannot determine current working directory")?;
         Ok(Self { home, working_dir })
