@@ -2765,7 +2765,17 @@ impl SymForgeServer {
             .initial_project_evidence_for_call(request.arguments.as_ref())
             .await;
         let tool_name = request.name.clone();
-        let code_request_context = context.clone();
+        let nested_input_required = code_mode_tools::NestedInputRequiredSlot::default();
+        let mut code_request_context = context.clone();
+        code_request_context
+            .extensions
+            .insert(code_mode_tools::RequestRetryState {
+                request_state: request.request_state.clone(),
+                input_responses: request.input_responses.clone(),
+            });
+        code_request_context
+            .extensions
+            .insert(nested_input_required.clone());
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         // Task 7: bind the selected-project evidence slot for this dispatch,
         // seeded with the LOCAL bound project; the daemon proxy layer
@@ -2780,6 +2790,9 @@ impl SymForgeServer {
                         self.tool_router.call(tcc),
                     ))
                     .await;
+                if let Some(input_required) = nested_input_required.take() {
+                    return Ok(rmcp::model::CallToolResponse::InputRequired(input_required));
+                }
                 // FR-319 central evidence attachment (plan D1): statused results
                 // already attached evidence inside `into_call_tool_result`
                 // (single-writer wins — this seam never overwrites); plain-String
