@@ -409,6 +409,23 @@ class EnsureMuslTools(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.server.requests, [])
 
+    def test_default_source_urls_order_debian_alpine_buildroot_then_libc_org(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        expected = [
+            'urls+=("https://deb.debian.org/debian/pool/main/m/musl/musl_${version}.orig.tar.gz")',
+            'urls+=("https://distfiles.alpinelinux.org/distfiles/edge/musl-${version}.tar.gz")',
+            'urls+=("https://sources.buildroot.net/musl/musl-${version}.tar.gz")',
+            'urls+=("https://musl.libc.org/releases/musl-${version}.tar.gz")',
+        ]
+        lines = [line.strip() for line in source.splitlines()]
+        positions = [lines.index(line) for line in expected]
+        self.assertEqual(positions, sorted(positions), "default source list order changed")
+        self.assertNotIn(
+            'urls+=("https://deb.debian.org/debian/pool/main/m/musl/musl-${version}.orig.tar.gz")',
+            source,
+            "Debian fallback must use the verified underscore filename",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
