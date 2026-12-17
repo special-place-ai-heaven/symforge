@@ -2039,7 +2039,22 @@ pub fn merge_symforge_hooks_for(settings: &mut Value, binary_path: &str, _surfac
 // Entry builders
 // ---------------------------------------------------------------------------
 
+/// Quote a binary path for Claude Code hook shell commands. Plain paths stay
+/// bare; paths with whitespace or shell-significant characters are double-quoted
+/// with POSIX double-quote escapes so both `sh -c` and `cmd.exe` keep them whole.
+fn quote_hook_binary_path(binary_path: &str) -> String {
+    let plain = binary_path
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-' | ':'));
+    if plain {
+        binary_path.to_string()
+    } else {
+        format!("\"{}\"", sanitize_double_quoted_shell_cmd(binary_path))
+    }
+}
+
 fn build_post_tool_use_entries(binary_path: &str) -> Vec<Value> {
+    let binary_path = quote_hook_binary_path(binary_path);
     vec![json!({
         "matcher": "Read|Edit|Write|Grep",
         "hooks": [{"type": "command", "command": format!("{binary_path} hook --background"), "timeout": 10, "async": true}]
@@ -2047,6 +2062,7 @@ fn build_post_tool_use_entries(binary_path: &str) -> Vec<Value> {
 }
 
 fn build_session_start_entries(binary_path: &str) -> Vec<Value> {
+    let binary_path = quote_hook_binary_path(binary_path);
     vec![json!({
         "matcher": "startup|resume",
         "hooks": [{"type": "command", "command": format!("{binary_path} hook session-start"), "timeout": 5}]
@@ -2054,6 +2070,7 @@ fn build_session_start_entries(binary_path: &str) -> Vec<Value> {
 }
 
 fn build_user_prompt_submit_entries(binary_path: &str) -> Vec<Value> {
+    let binary_path = quote_hook_binary_path(binary_path);
     vec![json!({
         "hooks": [{"type": "command", "command": format!("{binary_path} hook prompt-submit"), "timeout": 5}]
     })]
