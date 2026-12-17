@@ -6,6 +6,7 @@ mod stel_surface_env;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::extract::State;
@@ -26,9 +27,10 @@ use symforge::protocol::result_status::{ReadOutcome, with_read_outcome_scope};
 use symforge::watcher::WatcherInfo;
 use tempfile::TempDir;
 use tokio::io::{
-    AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
+    AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf,
+    WriteHalf,
 };
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 
 struct McpClient {
     lines: Lines<BufReader<ReadHalf<DuplexStream>>>,
@@ -283,13 +285,25 @@ fn code_mode_refusal_problem(
     (!problems.is_empty()).then(|| format!("{label}: {}", problems.join("; ")))
 }
 
-async fn wait_for_port_closed(port: u16) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+fn daemon_port_file(control: &ControlStateDir) -> std::path::PathBuf {
+    symforge::paths::control_state_path(control, "daemon").join(
+        symforge::paths::os_tagged_runtime_file_name("daemon", "port"),
+    )
+}
+
+async fn wait_for_daemon_shutdown(port: u16, port_file: &Path) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
-        if TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+        let port_file_exists = port_file.exists();
+        if !port_file_exists && TcpStream::connect(("127.0.0.1", port)).await.is_err() {
             return;
         }
-        assert!(tokio::time::Instant::now() < deadline, "port did not close");
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "daemon shutdown did not finish within 15s: port={port}, port_file={} exists={port_file_exists}, port_refused=false",
+                port_file.display()
+            );
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -549,8 +563,9 @@ async fn daemon_backed_index_folder_successes_refusal_and_code_mode_stay_truthfu
 
     let handle = daemon.take().expect("daemon handle");
     let port = handle.port;
+    let port_file = daemon_port_file(&control);
     let _ = handle.shutdown_tx.send(());
-    wait_for_port_closed(port).await;
+    wait_for_daemon_shutdown(port, &port_file).await;
 
     let dead_refusal = client
         .call("index_folder", json!({"path": third.display().to_string()}))
@@ -603,6 +618,68 @@ async fn daemon_backed_index_folder_successes_refusal_and_code_mode_stay_truthfu
         "daemon-backed refusal-status failures ({}):\n{}",
         failures.len(),
         failures.join("\n---\n")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_index_folder_post_dispatch_connection_loss_is_outcome_unknown_without_retry() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let _autospawn = stel_surface_env::EnvVarGuard::set("SYMFORGE_DAEMON_AUTOSPAWN", "off");
+    let full_surface = stel_surface_env::set_symforge_surface("full");
+
+    let root = TempDir::new().expect("root");
+    let home = root.path().join("home");
+    let target = root.path().join("target");
+    write_repo(&home, "src/home.rs", "pub fn home_marker() {}\n");
+    write_repo(&target, "src/target.rs", "pub fn target_marker() {}\n");
+
+    let daemon = spawn_connection_closing_daemon().await;
+    let session = connect_existing_session_at(
+        &home,
+        "direct-refusal-test",
+        Some(std::process::id()),
+        &daemon.control_state(),
+    )
+    .await
+    .expect("connect to closing fake daemon")
+    .expect("fake daemon session");
+    assert_eq!(session.port(), Some(daemon.port));
+    let server = SymForgeServer::new_daemon_proxy(session).with_stdio_transport_lane();
+    let mut client = McpClient::connect(server).await;
+
+    let result = client
+        .call(
+            "index_folder",
+            json!({"path": target.display().to_string()}),
+        )
+        .await;
+    let expected_text = "Error: daemon_transport: index_folder may have reached the daemon before the connection was lost; outcome unknown (the operation may have run). The write was not retried automatically. Check repository state before trying again.";
+    let failures = refusal_problem(
+        &result,
+        "daemon index_folder dropped connection after dispatch",
+        &["internal_failure"],
+        Some(expected_text),
+        &[],
+    )
+    .into_iter()
+    .collect::<Vec<_>>();
+    let index_folder_requests = daemon.index_folder_requests.load(Ordering::SeqCst);
+
+    client.close().await;
+    daemon.shutdown().await;
+    drop(full_surface);
+
+    assert!(
+        failures.is_empty(),
+        "daemon connection-loss outcome failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+    assert_eq!(
+        index_folder_requests, 1,
+        "after an ambiguous index_folder connection loss the proxy must send exactly one request and never retry automatically"
     );
 }
 
@@ -752,6 +829,245 @@ async fn spawn_fake_daemon(body: &str) -> FakeDaemon {
     FakeDaemon {
         home,
         port,
+        shutdown: Some(tx),
+        join,
+    }
+}
+
+struct ConnectionClosingDaemon {
+    home: TempDir,
+    port: u16,
+    index_folder_requests: Arc<AtomicUsize>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+impl ConnectionClosingDaemon {
+    fn control_state(&self) -> ControlStateDir {
+        ControlStateDir::new(self.home.path().to_path_buf())
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        let _ = self.join.await;
+    }
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+    const HEADER_LIMIT: usize = 1024 * 1024;
+    let mut buffer = Vec::new();
+    let header_end = loop {
+        if buffer.len() > HEADER_LIMIT {
+            return None;
+        }
+        let mut chunk = [0u8; 4096];
+        let read = stream.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(index) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break index + 4;
+        }
+    };
+    let headers = std::str::from_utf8(&buffer[..header_end]).ok()?;
+    let mut lines = headers.split("\r\n");
+    let request_line = lines.next()?;
+    let mut request_parts = request_line.split_whitespace();
+    let method = request_parts.next()?.to_string();
+    let path = request_parts.next()?.to_string();
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            content_length = value.trim().parse().ok()?;
+        }
+    }
+    let mut body = buffer[header_end..].to_vec();
+    while body.len() < content_length {
+        let mut chunk = [0u8; 4096];
+        let read = stream.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(content_length);
+    Some((method, path, body))
+}
+
+async fn write_fake_daemon_json(stream: &mut TcpStream, status: &str, payload: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{FAKE_DAEMON_REVISION_HEADER}: {FAKE_DAEMON_REVISION}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+async fn handle_connection_closing_daemon_request(
+    stream: &mut TcpStream,
+    index_folder_requests: &Arc<AtomicUsize>,
+) {
+    let Some((method, path, body)) = read_http_request(stream).await else {
+        return;
+    };
+    let path_only = path.split('?').next().unwrap_or(&path);
+    match (method.as_str(), path_only) {
+        ("GET", "/health") => {
+            let executable_path = std::env::current_exe()
+                .expect("current test executable path")
+                .to_string_lossy()
+                .into_owned();
+            let health = DaemonHealth {
+                project_count: 1,
+                session_count: 1,
+                stale_sessions: 0,
+                daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+                executable_path,
+                auth_required: true,
+                pid: Some(std::process::id()),
+                started_at_unix_secs: None,
+            };
+            write_fake_daemon_json(
+                stream,
+                "200 OK",
+                &serde_json::to_string(&health).expect("serialize fake daemon health"),
+            )
+            .await;
+        }
+        ("POST", "/v1/sessions/open") => {
+            let request: OpenProjectRequest = match serde_json::from_slice(&body) {
+                Ok(request) => request,
+                Err(error) => {
+                    write_fake_daemon_json(
+                        stream,
+                        "400 Bad Request",
+                        &json!({"error": format!("bad open request: {error}")}).to_string(),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let canonical = match std::fs::canonicalize(&request.project_root) {
+                Ok(path) => path,
+                Err(error) => {
+                    write_fake_daemon_json(
+                        stream,
+                        "400 Bad Request",
+                        &json!({"error": format!("bad project root: {error}")}).to_string(),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let binding = match symforge::discovery::resolve_root_candidate(
+                &canonical,
+                RootCandidateSource::McpClientRoot,
+                RootRequestMode::Automatic,
+            ) {
+                RootResolution::Bound(binding) => binding,
+                _ => {
+                    write_fake_daemon_json(
+                        stream,
+                        "400 Bad Request",
+                        "{\"error\":\"fake daemon root did not bind\"}",
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let project_name = canonical
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("fixture")
+                .to_string();
+            let opened = OpenProjectResponse {
+                project_id: binding.root_id.0,
+                session_id: FAKE_DAEMON_SESSION_ID.to_string(),
+                project_name,
+                canonical_root: canonical.to_string_lossy().into_owned(),
+                session_count: 1,
+            };
+            write_fake_daemon_json(
+                stream,
+                "200 OK",
+                &serde_json::to_string(&opened).expect("serialize fake daemon open"),
+            )
+            .await;
+        }
+        ("POST", path) if path.ends_with("/tools/index_folder") => {
+            index_folder_requests.fetch_add(1, Ordering::SeqCst);
+            // Deliberately send no response. Dropping the stream closes the
+            // connection after the request bytes were received, so the proxy
+            // must treat the write as possibly delivered.
+        }
+        ("DELETE", path) if path.starts_with("/v1/sessions/") => {
+            let closed = CloseSessionResponse {
+                session_id: FAKE_DAEMON_SESSION_ID.to_string(),
+                project_id: String::new(),
+                remaining_sessions: 0,
+                project_removed: true,
+            };
+            write_fake_daemon_json(
+                stream,
+                "200 OK",
+                &serde_json::to_string(&closed).expect("serialize fake daemon close"),
+            )
+            .await;
+        }
+        _ => {
+            write_fake_daemon_json(
+                stream,
+                "404 Not Found",
+                "{\"error\":\"unexpected fake daemon request\"}",
+            )
+            .await;
+        }
+    }
+}
+
+async fn spawn_connection_closing_daemon() -> ConnectionClosingDaemon {
+    let home = TempDir::new().expect("fake daemon home");
+    let control = ControlStateDir::new(home.path().to_path_buf());
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind closing fake daemon");
+    let port = listener.local_addr().expect("fake daemon addr").port();
+    let daemon_dir = symforge::paths::control_state_path(&control, "daemon");
+    std::fs::create_dir_all(&daemon_dir).expect("create fake daemon control directory");
+    std::fs::write(daemon_port_file(&control), port.to_string())
+        .expect("write fake daemon port file");
+    let index_folder_requests = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::clone(&index_folder_requests);
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let join = tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = &mut rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _addr)) = accepted else {
+                        break;
+                    };
+                    let requests = Arc::clone(&requests);
+                    tasks.spawn(async move {
+                        handle_connection_closing_daemon_request(&mut stream, &requests).await;
+                    });
+                }
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            }
+        }
+        drop(listener);
+        while tasks.join_next().await.is_some() {}
+    });
+    ConnectionClosingDaemon {
+        home,
+        port,
+        index_folder_requests,
         shutdown: Some(tx),
         join,
     }
