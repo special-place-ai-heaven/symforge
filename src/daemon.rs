@@ -2287,10 +2287,15 @@ impl DaemonState {
                     matches!(binding.access_mode, SourceAccessMode::ExplicitProtected),
                     activate,
                 ) {
-                    Ok(crate::idempotency::ReplayStart::FirstExecution(active)) => {
+                    Ok(crate::idempotency::IndexFolderReplayStart::FirstExecution(active)) => {
                         (Some(active), None)
                     }
-                    Ok(crate::idempotency::ReplayStart::Replay(response)) => (None, Some(response)),
+                    Ok(crate::idempotency::IndexFolderReplayStart::Completed(response)) => {
+                        (None, Some(response))
+                    }
+                    Ok(crate::idempotency::IndexFolderReplayStart::Unavailable(error)) => {
+                        return Ok(error);
+                    }
                     Err(error) => return Ok(crate::idempotency::format_tool_error(&error)),
                 }
             }
@@ -6676,7 +6681,7 @@ async fn call_tool_handler(
             .map_err(|e| bad_request(name_unknown_arguments(&tool_name, e)))?;
         let state_for_index = state.clone();
         let session_id_owned = session_id.clone();
-        return state
+        let result = state
             .governor
             .execute_non_abortable("index_folder", async move {
                 tokio::task::spawn_blocking(move || {
@@ -6689,10 +6694,30 @@ async fn call_tool_handler(
                 .await
                 .map_err(|join_err| anyhow::anyhow!("index_folder task panicked: {join_err}"))?
             })
-            .await
-            .map_err(|gov_err| bad_request(gov_err.into()))?
-            .map_err(bad_request)
-            .map(|text| text.into_response());
+            .await;
+        return match result {
+            Ok(Ok(text)) => Ok(text.into_response()),
+            Ok(Err(error)) => {
+                // A post-dispatch handler failure may already have opened/added
+                // the project. Surface it like other tool-handler errors: HTTP
+                // 200 with Error: text, so older proxies pass it through without
+                // treating a non-2xx as a retryable transport failure.
+                Ok(format!(
+                    "Error: index_folder failed after dispatch: {error}; outcome unknown (the operation may have run). Check repository state before trying again."
+                )
+                .into_response())
+            }
+            Err(gov_err) => {
+                tracing::error!(
+                    tool = "index_folder",
+                    "index_folder execution failed after dispatch: {gov_err}"
+                );
+                Ok(format!(
+                    "Error: index_folder failed after dispatch: {gov_err}; outcome unknown (the operation may have run). Check repository state before trying again."
+                )
+                .into_response())
+            }
+        };
     }
 
     // Knowledge security ordering: reject a sensitive/invalid knowledge request

@@ -1373,7 +1373,7 @@ impl HostRoom {
         &self,
         request: &HostRefreshRequest,
     ) -> Result<HostRefreshReceipt, HostRefusal> {
-        use crate::idempotency::{IdempotencyError, ReplayStart};
+        use crate::idempotency::{IdempotencyError, IndexFolderReplayStart};
         let (active, stored) = match request.idempotency_key.as_deref() {
             None => (None, None),
             Some(raw_key) => {
@@ -1392,8 +1392,11 @@ impl HostRoom {
                     // One bound source per room: the refresh IS the activation.
                     true,
                 ) {
-                    Ok(ReplayStart::FirstExecution(active)) => (Some(active), None),
-                    Ok(ReplayStart::Replay(response)) => (None, Some(response)),
+                    Ok(IndexFolderReplayStart::FirstExecution(active)) => (Some(active), None),
+                    Ok(IndexFolderReplayStart::Completed(response)) => (None, Some(response)),
+                    Ok(IndexFolderReplayStart::Unavailable(_)) => {
+                        return Err(HostRefusal::new(HostRefusalKind::PersistenceUnavailable));
+                    }
                     Err(IdempotencyError::Conflict { .. } | IdempotencyError::EmptyKey) => {
                         return Err(HostRefusal::new(HostRefusalKind::InvalidRequest));
                     }
