@@ -66,6 +66,7 @@ const CURRENT_VERSION: u32 = 14;
 /// cold index, never a panic).
 pub const SNAPSHOT_FORMAT_VERSION: u32 = CURRENT_VERSION;
 const INDEX_FILENAME: &str = "index.bin";
+const INDEX_REJECTED_MARKER_FILENAME: &str = "index.bin.rejected";
 const INDEX_TMP_FILENAME: &str = "index.bin.tmp";
 const INDEX_TMP_PREFIX: &str = "index.bin.tmp.";
 pub const SNAPSHOT_RESET_SCOPE_LABEL: &str = ".symforge/index.bin,.symforge/index.bin.tmp";
@@ -1195,7 +1196,7 @@ pub fn reset_snapshot_state(
         .parent()
         .expect("snapshot path must have a parent directory")
         .to_path_buf();
-    let mut targets = vec![snapshot_path, dir.join(INDEX_TMP_FILENAME)];
+    let mut targets = vec![snapshot_path.clone(), dir.join(INDEX_TMP_FILENAME)];
     let entries = std::fs::read_dir(&dir).map_err(|error| {
         anyhow::anyhow!(
             "listing snapshot reset directory {}: {}",
@@ -1233,7 +1234,7 @@ pub fn reset_snapshot_state(
             }
         }
     }
-
+    clear_rejected_snapshot_marker_locked(&snapshot_path);
     Ok(SnapshotResetReport { removed, missing })
 }
 
@@ -2229,45 +2230,18 @@ fn write_snapshot(
         match verification {
             Ok(()) => Some(source_identity),
             Err((reason, detail)) => {
-                let quarantine_result = quarantine_bad_snapshot_locked(
+                let rejection = reject_bad_snapshot_locked(
                     state_dir,
                     &final_path,
                     &bytes,
                     reason,
                     detail.clone(),
                 );
-                record_quarantine_result(state_dir.as_path(), &quarantine_result);
-                let message = match &quarantine_result {
-                    Ok(quarantine_path) => {
-                        let rejected_hash = crate::hash::digest_hex(&bytes);
-                        let active_note = match std::fs::read(&final_path) {
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                                String::new()
-                            }
-                            Ok(current) if crate::hash::digest_hex(&current) == rejected_hash => {
-                                format!(
-                                    "; active rejected snapshot could not be removed from {}",
-                                    final_path.display()
-                                )
-                            }
-                            Ok(_) => format!(
-                                "; active snapshot changed during quarantine and was preserved at {}",
-                                final_path.display()
-                            ),
-                            Err(error) => format!(
-                                "; could not confirm active snapshot removal at {}: {error}",
-                                final_path.display()
-                            ),
-                        };
-                        format!(
-                            "checkpoint verification failed: {reason}: {detail}; rejected snapshot quarantined at {}{active_note}",
-                            quarantine_path.display()
-                        )
-                    }
-                    Err(error) => format!(
-                        "checkpoint verification failed: {reason}: {detail}; quarantining rejected snapshot failed: {error:#}"
-                    ),
-                };
+                record_quarantine_result(state_dir.as_path(), &rejection.quarantine);
+                let message = format!(
+                    "checkpoint verification failed: {reason}: {detail}{}",
+                    rejection.describe_actions(&final_path)
+                );
                 warn!(
                     reason,
                     detail = %detail,
@@ -2285,6 +2259,7 @@ fn write_snapshot(
     } else {
         None
     };
+    clear_rejected_snapshot_marker_locked(&final_path);
     info!(
         bytes = bytes.len(),
         files = file_count,
@@ -2360,6 +2335,7 @@ fn verify_written_snapshot_bytes(path: &Path, expected: &[u8]) -> Result<(), Str
     Ok(())
 }
 
+#[cfg(test)]
 fn quarantine_bad_snapshot(
     state_dir: &ProjectStateDir,
     snapshot_path: &Path,
@@ -2453,7 +2429,278 @@ fn prune_quarantined_snapshots(dir: &Path, just_preserved: Option<&str>) {
     }
 }
 
-fn quarantine_bad_snapshot_locked(
+fn rejected_snapshot_marker_path(snapshot_path: &Path) -> PathBuf {
+    snapshot_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(INDEX_REJECTED_MARKER_FILENAME)
+}
+
+fn rejected_snapshot_marker_matches(snapshot_path: &Path, bytes: &[u8]) -> bool {
+    let marker_path = rejected_snapshot_marker_path(snapshot_path);
+    let marker_bytes = match std::fs::read(&marker_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(error) => {
+            warn!(
+                path = %marker_path.display(),
+                "reading rejected snapshot marker failed, refusing snapshot restore: {error}"
+            );
+            return true;
+        }
+    };
+    let marker: serde_json::Value = match serde_json::from_slice(&marker_bytes) {
+        Ok(marker) => marker,
+        Err(error) => {
+            warn!(
+                path = %marker_path.display(),
+                "parsing rejected snapshot marker failed, refusing snapshot restore: {error}"
+            );
+            return true;
+        }
+    };
+    let Some(rejected_hash) = marker.get("sha256").and_then(|value| value.as_str()) else {
+        warn!(
+            path = %marker_path.display(),
+            "rejected snapshot marker has no sha256 binding, refusing snapshot restore"
+        );
+        return true;
+    };
+    let active_hash = crate::hash::digest_hex(bytes);
+    let matches = rejected_hash == active_hash;
+    if matches {
+        warn!(
+            path = %snapshot_path.display(),
+            marker = %marker_path.display(),
+            reason = marker
+                .get("reason")
+                .and_then(|value| value.as_str())
+                .unwrap_or("unknown"),
+            "refusing to restore rejected index snapshot bytes"
+        );
+    }
+    matches
+}
+
+fn write_rejected_snapshot_marker_locked(
+    snapshot_path: &Path,
+    bytes: &[u8],
+    reason: &str,
+    detail: &str,
+) -> anyhow::Result<PathBuf> {
+    let marker_path = rejected_snapshot_marker_path(snapshot_path);
+    let parent = marker_path.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "rejected snapshot marker path has no parent: {}",
+            marker_path.display()
+        )
+    })?;
+    let tmp_path = parent.join(format!(
+        "{}.tmp.{}.{}",
+        INDEX_REJECTED_MARKER_FILENAME,
+        std::process::id(),
+        SNAPSHOT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    crate::gitignore_hygiene::refuse_git_visible_raw_write(&marker_path).map_err(|error| {
+        anyhow::anyhow!(
+            "refusing git-visible rejected snapshot marker at {}: {error}",
+            marker_path.display()
+        )
+    })?;
+    crate::gitignore_hygiene::refuse_git_visible_raw_write(&tmp_path).map_err(|error| {
+        anyhow::anyhow!(
+            "refusing git-visible rejected snapshot marker tmp at {}: {error}",
+            tmp_path.display()
+        )
+    })?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let marker = serde_json::json!({
+        "source_path": snapshot_path.to_string_lossy(),
+        "reason": reason,
+        "detail": detail,
+        "sha256": crate::hash::digest_hex(bytes),
+        "bytes": bytes.len(),
+        "rejected_at_unix_seconds": now.as_secs(),
+        "rejected_at_unix_nanos": now.subsec_nanos(),
+    });
+    let marker_bytes = serde_json::to_vec_pretty(&marker)?;
+    persist_named_tmp(&tmp_path, &marker_path, &marker_bytes, true, || Ok(())).map_err(
+        |error| {
+            error.context(format!(
+                "writing rejected snapshot marker at {}",
+                marker_path.display()
+            ))
+        },
+    )?;
+    Ok(marker_path)
+}
+
+fn clear_rejected_snapshot_marker_locked(snapshot_path: &Path) {
+    let marker_path = rejected_snapshot_marker_path(snapshot_path);
+    match std::fs::remove_file(&marker_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => warn!(
+            path = %marker_path.display(),
+            "failed to clear stale rejected snapshot marker: {error}"
+        ),
+    }
+}
+
+enum RejectedSnapshotActiveState {
+    Removed,
+    Missing,
+    PreservedNewer,
+    RemoveFailed(std::io::Error),
+    Unconfirmed(std::io::Error),
+}
+
+struct SnapshotRejectionOutcome {
+    quarantine: anyhow::Result<PathBuf>,
+    marker: Option<anyhow::Result<PathBuf>>,
+    active: RejectedSnapshotActiveState,
+}
+
+impl SnapshotRejectionOutcome {
+    fn active_may_still_hold_rejected_bytes(&self) -> bool {
+        matches!(
+            &self.active,
+            RejectedSnapshotActiveState::RemoveFailed(_)
+                | RejectedSnapshotActiveState::Unconfirmed(_)
+        )
+    }
+
+    fn describe_actions(&self, snapshot_path: &Path) -> String {
+        let mut actions = String::new();
+        match &self.quarantine {
+            Ok(quarantine_path) => actions.push_str(&format!(
+                "; rejected snapshot quarantined at {}",
+                quarantine_path.display()
+            )),
+            Err(error) => actions.push_str(&format!(
+                "; quarantining rejected snapshot failed: {error:#}"
+            )),
+        }
+        match &self.active {
+            RejectedSnapshotActiveState::Removed => actions.push_str(&format!(
+                "; active rejected snapshot removed from {}",
+                snapshot_path.display()
+            )),
+            RejectedSnapshotActiveState::Missing => {}
+            RejectedSnapshotActiveState::PreservedNewer => actions.push_str(&format!(
+                "; active snapshot changed during quarantine and was preserved at {}",
+                snapshot_path.display()
+            )),
+            RejectedSnapshotActiveState::RemoveFailed(error) => actions.push_str(&format!(
+                "; active rejected snapshot could not be removed from {}: {error}",
+                snapshot_path.display()
+            )),
+            RejectedSnapshotActiveState::Unconfirmed(error) => actions.push_str(&format!(
+                "; could not confirm active snapshot removal at {}: {error}",
+                snapshot_path.display()
+            )),
+        }
+        if self.active_may_still_hold_rejected_bytes() {
+            if let Some(marker) = &self.marker {
+                let marker_path = rejected_snapshot_marker_path(snapshot_path);
+                match marker {
+                    Ok(_) => actions.push_str(&format!(
+                        "; rejected snapshot marker at {} refuses future restores of these exact bytes",
+                        marker_path.display()
+                    )),
+                    Err(error) => actions.push_str(&format!(
+                        "; writing rejected snapshot marker at {} failed: {error:#}; rejected snapshot cannot be marked at rest",
+                        marker_path.display()
+                    )),
+                }
+            }
+        }
+        actions
+    }
+}
+
+fn reject_bad_snapshot_locked(
+    state_dir: &ProjectStateDir,
+    snapshot_path: &Path,
+    bytes: &[u8],
+    reason: &str,
+    detail: String,
+) -> SnapshotRejectionOutcome {
+    let rejected_hash = crate::hash::digest_hex(bytes);
+    let quarantine = quarantine_bad_snapshot_copy_locked(
+        state_dir,
+        snapshot_path,
+        bytes,
+        reason,
+        detail.clone(),
+    );
+    let mut marker = None;
+    let active = match std::fs::read(snapshot_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            RejectedSnapshotActiveState::Missing
+        }
+        Err(error) => {
+            marker = Some(write_rejected_snapshot_marker_locked(
+                snapshot_path,
+                bytes,
+                reason,
+                &detail,
+            ));
+            RejectedSnapshotActiveState::Unconfirmed(error)
+        }
+        Ok(current) if crate::hash::digest_hex(&current) == rejected_hash => {
+            let marker_result =
+                write_rejected_snapshot_marker_locked(snapshot_path, bytes, reason, &detail);
+            let active = match std::fs::read(snapshot_path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if marker_result.is_ok() {
+                        clear_rejected_snapshot_marker_locked(snapshot_path);
+                    }
+                    RejectedSnapshotActiveState::Missing
+                }
+                Err(error) => {
+                    marker = Some(marker_result);
+                    RejectedSnapshotActiveState::Unconfirmed(error)
+                }
+                Ok(current) if crate::hash::digest_hex(&current) != rejected_hash => {
+                    if marker_result.is_ok() {
+                        clear_rejected_snapshot_marker_locked(snapshot_path);
+                    }
+                    RejectedSnapshotActiveState::PreservedNewer
+                }
+                Ok(_) => match std::fs::remove_file(snapshot_path) {
+                    Ok(()) => {
+                        if marker_result.is_ok() {
+                            clear_rejected_snapshot_marker_locked(snapshot_path);
+                        }
+                        RejectedSnapshotActiveState::Removed
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        if marker_result.is_ok() {
+                            clear_rejected_snapshot_marker_locked(snapshot_path);
+                        }
+                        RejectedSnapshotActiveState::Missing
+                    }
+                    Err(error) => {
+                        marker = Some(marker_result);
+                        RejectedSnapshotActiveState::RemoveFailed(error)
+                    }
+                },
+            };
+            active
+        }
+        Ok(_) => RejectedSnapshotActiveState::PreservedNewer,
+    };
+    SnapshotRejectionOutcome {
+        quarantine,
+        marker,
+        active,
+    }
+}
+
+fn quarantine_bad_snapshot_copy_locked(
     state_dir: &ProjectStateDir,
     snapshot_path: &Path,
     bytes: &[u8],
@@ -2506,34 +2753,18 @@ fn quarantine_bad_snapshot_locked(
             e
         )
     })?;
-
-    match std::fs::read(snapshot_path) {
-        Ok(current) if crate::hash::digest_hex(&current) == hash => {
-            if let Err(error) = std::fs::remove_file(snapshot_path)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                warn!(
-                    path = %snapshot_path.display(),
-                    quarantine_path = %quarantine_path.display(),
-                    "failed to remove active bad index snapshot after quarantine: {error}"
-                );
-            }
-        }
-        Ok(_) => warn!(
-            path = %snapshot_path.display(),
-            quarantine_path = %quarantine_path.display(),
-            "active snapshot changed during quarantine; preserved the newer active bytes"
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => warn!(
-            path = %snapshot_path.display(),
-            quarantine_path = %quarantine_path.display(),
-            "failed to re-read active bad snapshot after quarantine: {error}"
-        ),
-    }
-
     prune_quarantined_snapshots(&dir, Some(&name));
     Ok(quarantine_path)
+}
+
+fn quarantine_bad_snapshot_locked(
+    state_dir: &ProjectStateDir,
+    snapshot_path: &Path,
+    bytes: &[u8],
+    reason: &str,
+    detail: String,
+) -> anyhow::Result<PathBuf> {
+    reject_bad_snapshot_locked(state_dir, snapshot_path, bytes, reason, detail).quarantine
 }
 
 /// Frozen 020:T065 (the live wiring): quarantine a PRIOR-format (V10) seed
@@ -2654,15 +2885,38 @@ fn try_quarantine_bad_snapshot(
     reason: &str,
     detail: String,
 ) {
-    let result = quarantine_bad_snapshot(state_dir, snapshot_path, bytes, reason, detail);
-    record_quarantine_result(state_dir.as_path(), &result);
+    let result = (|| -> anyhow::Result<SnapshotRejectionOutcome> {
+        let (_, write_lock) = snapshot_path_and_lock(state_dir)?;
+        let _write_guard = write_lock
+            .write
+            .lock()
+            .map_err(|_| anyhow::anyhow!("snapshot path lock poisoned"))?;
+        Ok(reject_bad_snapshot_locked(
+            state_dir,
+            snapshot_path,
+            bytes,
+            reason,
+            detail,
+        ))
+    })();
     match result {
-        Ok(quarantine_path) => warn!(
-            path = %snapshot_path.display(),
-            quarantine_path = %quarantine_path.display(),
-            reason = reason,
-            "bad index snapshot quarantined"
-        ),
+        Ok(outcome) => {
+            record_quarantine_result(state_dir.as_path(), &outcome.quarantine);
+            let actions = outcome.describe_actions(snapshot_path);
+            match &outcome.quarantine {
+                Ok(quarantine_path) => warn!(
+                    path = %snapshot_path.display(),
+                    quarantine_path = %quarantine_path.display(),
+                    reason = reason,
+                    "bad index snapshot quarantined{actions}"
+                ),
+                Err(error) => warn!(
+                    path = %snapshot_path.display(),
+                    reason = reason,
+                    "failed to quarantine bad index snapshot: {error}{actions}"
+                ),
+            }
+        }
         Err(error) => warn!(
             path = %snapshot_path.display(),
             reason = reason,
@@ -2817,6 +3071,9 @@ fn load_snapshot_with_dismissal_digest(
             return None;
         }
     };
+    if rejected_snapshot_marker_matches(&path, &bytes) {
+        return None;
+    }
 
     let snapshot = match validate_snapshot_restore_compatibility(
         &bytes,
@@ -6744,6 +7001,522 @@ mod tests {
             );
             assert!(live.get_file("lib.rs").is_some());
         }
+    }
+
+    #[cfg(feature = "server")]
+    fn ix25_server_fixture(
+        source: &str,
+    ) -> (
+        TempDir,
+        StatePlacement,
+        PathBuf,
+        PathBuf,
+        crate::protocol::SymForgeServer,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("lib.rs"), source).unwrap();
+        let placement = project_local_placement(root);
+        let index = LiveIndex::load_for_state_placement(root, &placement).unwrap();
+        let server = crate::protocol::SymForgeServer::new_with_state_placement(
+            index,
+            "fixture".to_string(),
+            Arc::new(parking_lot::Mutex::new(
+                crate::watcher::WatcherInfo::default(),
+            )),
+            Some(root.to_path_buf()),
+            Some(placement.clone()),
+            None,
+        );
+        let state = placement.directory().unwrap().as_path();
+        std::fs::create_dir_all(state).unwrap();
+        let active = std::fs::canonicalize(state).unwrap().join(INDEX_FILENAME);
+        let store = active.parent().unwrap().join("secret-dismissals.json");
+        (tmp, placement, active, store, server)
+    }
+
+    #[cfg(feature = "server")]
+    async fn ix25_checkpoint(server: &crate::protocol::SymForgeServer) -> String {
+        use crate::protocol::tools::CheckpointNowInput;
+        use rmcp::handler::server::wrapper::Parameters;
+        server
+            .checkpoint_now(Parameters(CheckpointNowInput {
+                verify_after_write: Some(true),
+                export_artifact: None,
+            }))
+            .await
+    }
+
+    #[cfg(feature = "server")]
+    fn ix25_rejected_marker_path(active: &Path) -> PathBuf {
+        active.parent().unwrap().join("index.bin.rejected")
+    }
+
+    #[cfg(feature = "server")]
+    fn ix25_read_marker(active: &Path) -> serde_json::Value {
+        let marker_path = ix25_rejected_marker_path(active);
+        let bytes = std::fs::read(&marker_path)
+            .unwrap_or_else(|error| panic!("reading rejected marker {}: {error}", marker_path.display()));
+        serde_json::from_slice(&bytes).expect("rejected marker must be JSON")
+    }
+
+    #[cfg(feature = "server")]
+    fn ix25_quarantine_paths(active: &Path, extension: &str) -> Vec<PathBuf> {
+        let dir = active
+            .parent()
+            .unwrap()
+            .join("quarantine")
+            .join("index-snapshots");
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some(extension))
+                    .collect()
+            })
+            .unwrap_or_default();
+        paths.sort();
+        paths
+    }
+
+    #[cfg(feature = "server")]
+    fn ix25_drift_store_hook(path: &Path) {
+        std::fs::write(
+            path.parent().unwrap().join("secret-dismissals.json"),
+            b"{\"records\":[]}",
+        )
+        .unwrap();
+    }
+
+    #[cfg(feature = "server")]
+    fn ix25_block_active_hook(path: &Path) {
+        let holding = path.parent().unwrap().join("rejected-active.bin");
+        std::fs::write(&holding, std::fs::read(path).unwrap()).unwrap();
+        ix25_drift_store_hook(path);
+        std::fs::remove_file(path).unwrap();
+        std::fs::create_dir(path).unwrap();
+    }
+
+    #[cfg(feature = "server")]
+    fn ix25_restore_rejected_active(active: &Path) -> Vec<u8> {
+        let holding = active.parent().unwrap().join("rejected-active.bin");
+        let rejected = std::fs::read(&holding).expect("hook must preserve rejected active bytes");
+        if active.is_dir() {
+            std::fs::remove_dir(active).unwrap();
+        } else if active.exists() {
+            std::fs::remove_file(active).unwrap();
+        }
+        std::fs::rename(&holding, active).unwrap();
+        rejected
+    }
+
+    #[cfg(feature = "server")]
+    fn ix25_assert_cold_load(root: &Path, placement: &StatePlacement) {
+        let fresh = LiveIndex::load_for_state_placement(root, placement)
+            .expect("cold load after rejected snapshot");
+        let live = fresh.read();
+        assert_ne!(
+            live.load_source(),
+            IndexLoadSource::SnapshotRestore,
+            "fresh cold load must not restore the rejected snapshot"
+        );
+        assert!(
+            live.get_file("lib.rs").is_some(),
+            "fresh cold load must index the source file"
+        );
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn checkpoint_rejection_removes_active_when_quarantine_copy_fails() {
+        let (tmp, placement, active, store, server) =
+            ix25_server_fixture("pub fn ix25_quarantine_dir_failure() -> i32 { 1 }\n");
+        let root = tmp.path();
+        let quarantine = active.parent().unwrap().join("quarantine");
+        std::fs::write(&quarantine, b"blocked quarantine directory").unwrap();
+        super::TEST_MUTATE_WRITTEN_SNAPSHOT
+            .lock()
+            .insert(active.clone(), ix25_drift_store_hook);
+
+        let receipt = ix25_checkpoint(&server).await;
+
+        assert!(
+            !super::TEST_MUTATE_WRITTEN_SNAPSHOT
+                .lock()
+                .contains_key(&active)
+        );
+        assert!(
+            receipt.contains("checkpoint verification failed"),
+            "quarantine failure must still report verification rejection: {receipt}"
+        );
+        assert!(
+            receipt.contains("quarantining rejected snapshot failed"),
+            "receipt must report the failed quarantine copy: {receipt}"
+        );
+        assert!(
+            receipt.contains("active rejected snapshot removed"),
+            "receipt must report that active removal still succeeded: {receipt}"
+        );
+        assert!(
+            !active.exists(),
+            "active rejected snapshot must still be removed when quarantine copy fails: {receipt}"
+        );
+        assert!(
+            !ix25_rejected_marker_path(&active).exists(),
+            "no rejection marker is needed after active removal succeeds"
+        );
+        assert!(quarantine.is_file(), "fixture quarantine obstruction must remain");
+        std::fs::remove_file(&store).unwrap();
+        assert!(
+            super::load_snapshot(root, &placement).is_none(),
+            "removed rejected snapshot must not become restorable after compatibility returns"
+        );
+        ix25_assert_cold_load(root, &placement);
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn checkpoint_rejection_keeps_marker_when_active_cannot_be_removed() {
+        let (tmp, placement, active, store, server) =
+            ix25_server_fixture("pub fn ix25_active_removal_failure() -> i32 { 2 }\n");
+        let root = tmp.path();
+        super::TEST_MUTATE_WRITTEN_SNAPSHOT
+            .lock()
+            .insert(active.clone(), ix25_block_active_hook);
+
+        let receipt = ix25_checkpoint(&server).await;
+
+        assert!(
+            !super::TEST_MUTATE_WRITTEN_SNAPSHOT
+                .lock()
+                .contains_key(&active)
+        );
+        assert!(
+            receipt.contains("checkpoint verification failed"),
+            "active removal failure must still report verification rejection: {receipt}"
+        );
+        assert!(
+            receipt.contains("rejected snapshot quarantined at"),
+            "receipt must report the successful quarantine copy: {receipt}"
+        );
+        assert!(
+            receipt.contains("could not confirm active snapshot removal"),
+            "receipt must report the active snapshot could not be removed: {receipt}"
+        );
+        assert!(
+            receipt.contains("refuses future restores of these exact bytes"),
+            "receipt must report the durable rejection marker protects future restores: {receipt}"
+        );
+
+        let quarantine_bins = ix25_quarantine_paths(&active, "bin");
+        let quarantine_meta = ix25_quarantine_paths(&active, "json");
+        assert_eq!(quarantine_bins.len(), 1, "one quarantine copy expected: {quarantine_bins:?}");
+        assert_eq!(quarantine_meta.len(), 1, "one quarantine metadata expected: {quarantine_meta:?}");
+        let quarantined_bytes = std::fs::read(&quarantine_bins[0]).unwrap();
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&quarantine_meta[0]).unwrap()).unwrap();
+        assert_eq!(
+            metadata["sha256"].as_str(),
+            Some(crate::hash::digest_hex(&quarantined_bytes).as_str()),
+            "quarantine metadata must bind the quarantined bytes"
+        );
+
+        assert!(
+            ix25_rejected_marker_path(&active).is_file(),
+            "active removal failure must persist a rejection marker at {}",
+            ix25_rejected_marker_path(&active).display()
+        );
+        let marker = ix25_read_marker(&active);
+        assert_eq!(
+            marker["sha256"].as_str(),
+            Some(crate::hash::digest_hex(&quarantined_bytes).as_str()),
+            "marker must bind the exact rejected SHA-256: {marker}"
+        );
+        assert_eq!(
+            marker["bytes"].as_u64(),
+            Some(quarantined_bytes.len() as u64),
+            "marker byte count must match the rejected bytes: {marker}"
+        );
+        assert!(
+            marker["reason"].as_str().is_some_and(|reason| !reason.is_empty()),
+            "marker must record a reason: {marker}"
+        );
+        assert!(
+            marker["detail"].as_str().is_some_and(|detail| !detail.is_empty()),
+            "marker must record a detail: {marker}"
+        );
+        assert!(
+            marker["source_path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("index.bin")),
+            "marker must name its active snapshot source: {marker}"
+        );
+
+        std::fs::remove_file(&store).unwrap();
+        let rejected = ix25_restore_rejected_active(&active);
+        assert_eq!(rejected, quarantined_bytes);
+        assert!(
+            super::load_snapshot(root, &placement).is_none(),
+            "marker must reject the exact rejected bytes after compatibility is restored"
+        );
+        ix25_assert_cold_load(root, &placement);
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn checkpoint_rejection_marker_forces_cold_load_until_good_snapshot_replaces_it() {
+        let (tmp, placement, active, store, server) =
+            ix25_server_fixture("pub fn ix25_both_fail_snapshot_probe() -> i32 { 3 }\n");
+        let root = tmp.path();
+        let quarantine = active.parent().unwrap().join("quarantine");
+        std::fs::write(&quarantine, b"blocked quarantine directory").unwrap();
+        super::TEST_MUTATE_WRITTEN_SNAPSHOT
+            .lock()
+            .insert(active.clone(), ix25_block_active_hook);
+
+        let receipt = ix25_checkpoint(&server).await;
+
+        assert!(
+            !super::TEST_MUTATE_WRITTEN_SNAPSHOT
+                .lock()
+                .contains_key(&active)
+        );
+        assert!(
+            receipt.contains("checkpoint verification failed"),
+            "both-fail rejection must report verification failure: {receipt}"
+        );
+        assert!(
+            receipt.contains("quarantining rejected snapshot failed"),
+            "both-fail receipt must report the failed quarantine copy: {receipt}"
+        );
+        assert!(
+            receipt.contains("could not confirm active snapshot removal"),
+            "both-fail receipt must report the unconfirmed active snapshot: {receipt}"
+        );
+        assert!(
+            receipt.contains("refuses future restores of these exact bytes"),
+            "both-fail receipt must report the durable marker: {receipt}"
+        );
+        assert!(quarantine.is_file(), "quarantine obstruction must remain");
+        assert!(
+            ix25_quarantine_paths(&active, "bin").is_empty(),
+            "no quarantine copy can exist under the blocked directory"
+        );
+
+        std::fs::remove_file(&store).unwrap();
+        let rejected = ix25_restore_rejected_active(&active);
+        let rejected_hash = crate::hash::digest_hex(&rejected);
+        let marker = ix25_read_marker(&active);
+        assert_eq!(
+            marker["sha256"].as_str(),
+            Some(rejected_hash.as_str()),
+            "marker must bind the exact rejected bytes even when both cleanup paths failed: {marker}"
+        );
+        assert!(
+            super::load_snapshot(root, &placement).is_none(),
+            "marker must enforce a cold load when both quarantine and active removal failed"
+        );
+        ix25_assert_cold_load(root, &placement);
+
+        // A newer good snapshot must clear the marker and restore normally.
+        std::fs::remove_file(&quarantine).unwrap();
+        std::fs::write(
+            root.join("lib.rs"),
+            "pub fn ix25_newer_good_snapshot() -> i32 { 260 }\n",
+        )
+        .unwrap();
+        let newer_index = LiveIndex::load_for_state_placement(root, &placement)
+            .expect("cold load of newer source");
+        let newer_server = crate::protocol::SymForgeServer::new_with_state_placement(
+            newer_index,
+            "fixture".to_string(),
+            Arc::new(parking_lot::Mutex::new(
+                crate::watcher::WatcherInfo::default(),
+            )),
+            Some(root.to_path_buf()),
+            Some(placement.clone()),
+            None,
+        );
+        let good_receipt = ix25_checkpoint(&newer_server).await;
+        assert!(
+            good_receipt.contains("Checkpoint complete"),
+            "newer good snapshot checkpoint must succeed: {good_receipt}"
+        );
+        assert!(
+            !ix25_rejected_marker_path(&active).exists(),
+            "saving a good snapshot must clear the rejected marker"
+        );
+        let newer_bytes = std::fs::read(&active).unwrap();
+        assert_ne!(
+            crate::hash::digest_hex(&newer_bytes),
+            rejected_hash,
+            "replacement snapshot bytes must differ from the rejected snapshot"
+        );
+        let restored = super::load_snapshot(root, &placement)
+            .expect("newer good snapshot must load after marker is cleared");
+        assert!(
+            restored.files.get("lib.rs").is_some(),
+            "restored snapshot must contain the indexed source"
+        );
+        let restored_index = super::snapshot_to_live_index(restored, root);
+        assert_eq!(
+            restored_index.load_source(),
+            IndexLoadSource::SnapshotRestore,
+            "subsequent load must restore the newer good snapshot"
+        );
+        assert!(
+            restored_index.files.contains_key("lib.rs"),
+            "restored snapshot must contain the indexed source file"
+        );
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn checkpoint_rejection_reports_marker_write_failure_and_keeps_quarantine() {
+        let (tmp, placement, active, store, server) =
+            ix25_server_fixture("pub fn ix25_marker_blocked_probe() -> i32 { 4 }\n");
+        let root = tmp.path();
+        let marker_path = ix25_rejected_marker_path(&active);
+        std::fs::create_dir(&marker_path).unwrap();
+        super::TEST_MUTATE_WRITTEN_SNAPSHOT
+            .lock()
+            .insert(active.clone(), ix25_block_active_hook);
+
+        let receipt = ix25_checkpoint(&server).await;
+
+        assert!(
+            !super::TEST_MUTATE_WRITTEN_SNAPSHOT
+                .lock()
+                .contains_key(&active)
+        );
+        assert!(
+            receipt.contains("checkpoint verification failed"),
+            "marker-blocked rejection must report verification failure: {receipt}"
+        );
+        assert!(
+            receipt.contains("rejected snapshot quarantined at"),
+            "marker-blocked rejection must still report the quarantine copy: {receipt}"
+        );
+        assert!(
+            receipt.contains("could not confirm active snapshot removal"),
+            "marker-blocked rejection must report the active snapshot remains: {receipt}"
+        );
+        assert!(
+            receipt.contains("writing rejected snapshot marker at"),
+            "receipt must report the marker write path failure: {receipt}"
+        );
+        assert!(
+            receipt.contains("rejected snapshot cannot be marked at rest"),
+            "receipt must state the snapshot cannot be marked at rest: {receipt}"
+        );
+        assert!(
+            !receipt.contains("refuses future restores"),
+            "receipt must not claim a marker protects restores when marker write failed: {receipt}"
+        );
+
+        let quarantine_bins = ix25_quarantine_paths(&active, "bin");
+        let quarantine_meta = ix25_quarantine_paths(&active, "json");
+        assert_eq!(quarantine_bins.len(), 1, "quarantine copy should still be written: {quarantine_bins:?}");
+        assert_eq!(quarantine_meta.len(), 1, "quarantine metadata should still be written: {quarantine_meta:?}");
+        let quarantined_bytes = std::fs::read(&quarantine_bins[0]).unwrap();
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&quarantine_meta[0]).unwrap()).unwrap();
+        assert_eq!(
+            metadata["sha256"].as_str(),
+            Some(crate::hash::digest_hex(&quarantined_bytes).as_str()),
+            "quarantine metadata must bind the preserved rejected bytes"
+        );
+        assert!(marker_path.is_dir(), "blocked marker path must remain a directory");
+        let marker_tmp_leftovers: Vec<PathBuf> = std::fs::read_dir(active.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("index.bin.rejected.tmp"))
+            })
+            .collect();
+        assert!(
+            marker_tmp_leftovers.is_empty(),
+            "failed marker write must not leave marker temp files: {marker_tmp_leftovers:?}"
+        );
+
+        // Honest gap: the marker was never written, so no at-rest marker can
+        // reject these bytes if the blocking directory is later removed. Leave
+        // the blocker in place; the unreadable marker path fails closed here.
+        std::fs::remove_file(&store).unwrap();
+        assert!(
+            super::load_snapshot(root, &placement).is_none(),
+            "unreadable marker path must not allow a snapshot restore"
+        );
+        ix25_assert_cold_load(root, &placement);
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn rejected_snapshot_marker_rejects_matching_bytes_and_accepts_different_newer_bytes() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("lib.rs"),
+            "pub fn ix25_marker_load_probe() -> i32 { 5 }\n",
+        )
+        .unwrap();
+        let placement = project_local_placement(root);
+        let shared = LiveIndex::load_for_state_placement(root, &placement).unwrap();
+        let report = super::checkpoint_shared_index(&shared, root, &placement)
+            .expect("seed snapshot for marker load test");
+        assert!(report.path.is_file());
+        let active = std::fs::canonicalize(placement.directory().unwrap().as_path())
+            .unwrap()
+            .join(INDEX_FILENAME);
+        let rejected = std::fs::read(&active).unwrap();
+        let marker_path = ix25_rejected_marker_path(&active);
+        let marker = serde_json::json!({
+            "source_path": active.to_string_lossy(),
+            "reason": "test-rejected",
+            "detail": "fixture",
+            "sha256": crate::hash::digest_hex(&rejected),
+            "bytes": rejected.len(),
+        });
+        std::fs::write(&marker_path, serde_json::to_vec_pretty(&marker).unwrap()).unwrap();
+
+        assert!(
+            super::load_snapshot(root, &placement).is_none(),
+            "load_snapshot must reject active bytes matching the marker sha256"
+        );
+        assert!(
+            marker_path.is_file(),
+            "rejected load must leave the marker in place"
+        );
+        assert_eq!(
+            std::fs::read(&active).unwrap(),
+            rejected,
+            "rejected load must leave active bytes unchanged"
+        );
+
+        let mut newer = super::decode_snapshot(&rejected).unwrap();
+        newer.code_signals.computed_for_content_generation += 1;
+        let newer_bytes = super::encode_snapshot(&newer).unwrap();
+        assert_ne!(newer_bytes, rejected, "newer snapshot bytes must differ");
+        std::fs::write(&active, &newer_bytes).unwrap();
+        let restored = super::load_snapshot(root, &placement)
+            .expect("different newer snapshot bytes must be accepted while marker names older bytes");
+        assert_eq!(
+            restored.code_signals.computed_for_content_generation,
+            newer.code_signals.computed_for_content_generation
+        );
+        let restored_index = super::snapshot_to_live_index(restored, root);
+        assert_eq!(
+            restored_index.load_source(),
+            IndexLoadSource::SnapshotRestore,
+            "different newer bytes must load as a snapshot restore"
+        );
+        assert!(
+            restored_index.files.contains_key("lib.rs"),
+            "restored snapshot must contain the indexed source file"
+        );
     }
 
     #[test]
