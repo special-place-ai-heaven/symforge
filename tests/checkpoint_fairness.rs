@@ -435,6 +435,26 @@ impl Client {
             .collect()
     }
 
+    fn wait_for_periodic_write_after(&self, mark: usize, wait: Duration) -> (Instant, String) {
+        let deadline = Instant::now() + wait;
+        loop {
+            {
+                let logs = self.logs.lock().unwrap();
+                if let Some((at, line)) = logs.iter().skip(mark).find(|(_, line)| {
+                    line.contains("periodic checkpoint wrote .symforge/index.bin")
+                }) {
+                    return (*at, line.clone());
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "periodic checkpoint write log never appeared; stderr tail:\n{}",
+                self.log_tail(60)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn wait_enabled_timing(&self, wait: Duration) -> (Instant, Duration) {
         let deadline = Instant::now() + wait;
         loop {
@@ -731,6 +751,234 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
     assert_probe_reply(&after_probe, &baseline, "post-reconcile probe")
         .expect("post-reconcile probe remains intact");
 
+    client.shutdown();
+}
+
+#[test]
+fn periodic_reconcile_does_not_write_old_project_after_project_switch() {
+    let _serial = serial_guard();
+    let fixture = Fixture::new();
+    let second = TempDir::new().expect("second project");
+    let second_root = std::fs::canonicalize(second.path()).expect("canonical second project");
+    write_file(
+        &second_root,
+        "src/lib.rs",
+        "pub fn project_b_probe() -> &'static str {\n    \"project_b_probe\"\n}\n",
+    );
+    write_file(&second_root, ".gitignore", "target/\n");
+    git(&second_root, &["init", "-q", "-b", "main"]);
+    git(
+        &second_root,
+        &["config", "user.email", "fixture@example.invalid"],
+    );
+    git(&second_root, &["config", "user.name", "SymForge Fixture"]);
+    git(&second_root, &["config", "commit.gpgsign", "false"]);
+    git(&second_root, &["config", "core.autocrlf", "false"]);
+    git(&second_root, &["add", "-A"]);
+    git(&second_root, &["commit", "-q", "-m", "fixture baseline"]);
+
+    let client = Client::start(
+        &fixture,
+        &[(
+            "SYMFORGE_TOOLS",
+            "code_execute,index_folder,search_symbols,status,health",
+        )],
+    );
+    let baseline_reply = client.wait_ready();
+    let baseline = project_identity(&baseline_reply.envelope, "project A baseline")
+        .expect("baseline identity");
+    let (_enabled_at, interval) = client.wait_enabled_timing(Duration::from_secs(60));
+
+    // Anchor the next tick to a completed periodic write: the loop sleeps one
+    // interval after a run returns, so the next tick begins about `interval`
+    // after the write log timestamp.
+    let write_mark = client.log_mark();
+    let (write_at, _) =
+        client.wait_for_periodic_write_after(write_mark, interval * 2 + Duration::from_secs(60));
+    fixture.write_changed_store_and_payload_through_external_links();
+    sleep_until(write_at + interval + Duration::from_millis(80));
+
+    let second_literal = serde_json::to_string(&second_root).expect("second path literal");
+    let switch_mark = client.log_mark();
+    let switch_reply = client
+        .script_json(
+            &format!(
+                "opened = index_folder(path={second_literal}, add=False)\n{{\"opened\": opened}}"
+            ),
+            Duration::from_secs(60),
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "project switch failed: {error}; stderr tail:\n{}",
+                client.log_tail(60)
+            )
+        });
+    assert_eq!(
+        switch_reply.envelope["status"],
+        json!("ok"),
+        "project switch was rejected: {}; stderr tail:\n{}",
+        switch_reply.text,
+        client.log_tail(60)
+    );
+
+    // Wait for a periodic snapshot write after the switch so the old project's
+    // reconcile has either been skipped or had its chance to write stale bytes.
+    let b_snapshot = second_root.join(".symforge/index.bin");
+    let deadline = Instant::now() + interval * 2 + Duration::from_secs(45);
+    let mut b_snapshot_ready = false;
+    while Instant::now() < deadline {
+        if std::fs::read(&b_snapshot).is_ok_and(|bytes| {
+            bytes
+                .windows(b"project_b_probe".len())
+                .any(|window| window == b"project_b_probe")
+        }) && client.periodic_write_count_since(switch_mark) > 0
+        {
+            b_snapshot_ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let b_probe = client
+        .script_json(
+            r#"search_symbols(query="project_b_probe")"#,
+            Duration::from_secs(30),
+        )
+        .expect("probe after project switch");
+    assert_eq!(
+        b_probe.envelope["status"],
+        json!("ok"),
+        "switched project probe failed: {}; stderr tail:\n{}",
+        b_probe.text,
+        client.log_tail(60)
+    );
+    assert!(
+        b_probe.text.contains("project_b_probe"),
+        "switched project probe missing symbol: {}",
+        b_probe.text
+    );
+    let switched =
+        project_identity(&b_probe.envelope, "switched project").expect("switched identity");
+    let expected_root = second_root.to_string_lossy().replace('\\', "/");
+    let expected_root = expected_root
+        .strip_prefix("//?/")
+        .unwrap_or(&expected_root)
+        .to_owned();
+    assert_eq!(
+        switched.canonical_root, expected_root,
+        "active project did not stay on the switched checkout"
+    );
+    assert_ne!(
+        switched.project_id, baseline.project_id,
+        "project switch must bind a new project identity"
+    );
+
+    let stale_marker = client
+        .script_json(
+            &format!(r#"search_symbols(query="{RECONCILE_MARKER}")"#),
+            Duration::from_secs(30),
+        )
+        .expect("old-project marker query on switched project");
+    assert_eq!(
+        stale_marker.envelope["status"],
+        json!("ok"),
+        "old-project marker query failed: {}",
+        stale_marker.text
+    );
+    assert!(
+        !stale_marker.text.contains(RECONCILE_MARKER),
+        "old project's reconciled paths leaked into the new project: {}",
+        stale_marker.text
+    );
+    assert!(
+        !snapshot_contains_marker(&fixture),
+        "periodic checkpoint from project A wrote its stale reconciled snapshot after the switch to project B; stderr tail:\n{}",
+        client.log_tail(60)
+    );
+    assert!(
+        b_snapshot_ready,
+        "switched project did not write its own periodic snapshot; stderr tail:\n{}",
+        client.log_tail(60)
+    );
+
+    client.shutdown();
+}
+
+#[test]
+fn failed_periodic_checkpoint_log_names_dismissal_store_change() {
+    let _serial = serial_guard();
+    let fixture = Fixture::new();
+    let client = Client::start(&fixture, &[("SYMFORGE_TEST_CHECKPOINT_INTERVAL_MS", "200")]);
+    let _ = client.wait_ready();
+    let _ = client.wait_enabled_timing(Duration::from_secs(60));
+    // Establish the dirty source state and its reconciled snapshot first so a
+    // later store-only edit cannot race the repository working-tree state.
+    fixture.write_changed_store_and_payload_through_external_links();
+    let settle_mark = client.log_mark();
+    let _ = client.wait_for_periodic_write_after(settle_mark, Duration::from_secs(120));
+
+    let store_path = fixture.repo.join(".symforge/secret-dismissals.json");
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer_stop = Arc::clone(&stop);
+    let writer = std::thread::spawn(move || {
+        let variants = [
+            b"{\"records\":[]}\n".as_slice(),
+            b"{\"records\":[]}\n\n".as_slice(),
+        ];
+        let mut index = 0usize;
+        while !writer_stop.load(Ordering::SeqCst) {
+            let _ = std::fs::write(&store_path, variants[index % variants.len()]);
+            index += 1;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+
+    let failure_mark = client.log_mark();
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let failures = loop {
+        let failures = client.periodic_failures_since(failure_mark);
+        if failures
+            .iter()
+            .any(|line| line.contains("writing index snapshot tmp at"))
+            || Instant::now() >= deadline
+        {
+            break failures;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    stop.store(true, Ordering::SeqCst);
+    writer.join().expect("dismissal store writer thread");
+
+    let failure = failures
+        .iter()
+        .find(|line| line.contains("writing index snapshot tmp at"))
+        .unwrap_or_else(|| {
+            panic!(
+                "periodic checkpoint never reached a failed snapshot write while the dismissal store changed; failures={failures:?}; stderr tail:\n{}",
+                client.log_tail(80)
+            )
+        });
+    assert!(
+        failure.contains("secret dismissal store changed during checkpoint"),
+        "failed-save log must name the suppressed checkpoint reason; got {failure:?}; stderr tail:\n{}",
+        client.log_tail(80)
+    );
+
+    let recovery_mark = client.log_mark();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut recovered = false;
+    while Instant::now() < deadline {
+        if client.periodic_write_count_since(recovery_mark) > 0 {
+            recovered = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        recovered,
+        "periodic checkpoint did not recover after the dismissal store stopped changing; stderr tail:\n{}",
+        client.log_tail(80)
+    );
     client.shutdown();
 }
 
