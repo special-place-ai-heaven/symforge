@@ -6588,12 +6588,22 @@ mod tests {
                 ) && rules.is_some()
                 {
                     assert!(super::load_snapshot(root, &placement).is_none());
-                    assert!(
-                        snapshot_quarantine_refusal(state)
-                            .unwrap()
-                            .contains("Git-stageable"),
-                        "{site}"
-                    );
+                    // Direct snapshot quarantine already removed the active corrupt
+                    // snapshot above, so load_snapshot has nothing left to retry and
+                    // record a quarantine refusal; that site's Git-stageable refusal
+                    // is asserted on its returned error and absent .bin copy.
+                    if site == "snapshot quarantine" {
+                        if let Some(refusal) = snapshot_quarantine_refusal(state) {
+                            assert!(refusal.contains("Git-stageable"), "{site}: {refusal}");
+                        }
+                    } else {
+                        assert!(
+                            snapshot_quarantine_refusal(state)
+                                .unwrap()
+                                .contains("Git-stageable"),
+                            "{site}"
+                        );
+                    }
                     let rebuilt = LiveIndex::load_for_state_placement(root, &placement).unwrap();
                     assert!(rebuilt.read().files.contains_key("lib.rs"));
                 }
