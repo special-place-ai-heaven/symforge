@@ -8,12 +8,21 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderValue};
+use axum::response::IntoResponse;
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use symforge::daemon::{connect_existing_session_at, spawn_daemon_at};
-use symforge::domain::ControlStateDir;
+use symforge::daemon::{
+    CloseSessionResponse, DaemonHealth, OpenProjectRequest, OpenProjectResponse,
+    connect_existing_session_at, spawn_daemon_at,
+};
+use symforge::domain::{ControlStateDir, RootCandidateSource, RootRequestMode, RootResolution};
 use symforge::live_index::LiveIndex;
 use symforge::protocol::SymForgeServer;
+use symforge::protocol::result_status::{ReadOutcome, with_read_outcome_scope};
 use symforge::watcher::WatcherInfo;
 use tempfile::TempDir;
 use tokio::io::{
@@ -592,6 +601,266 @@ async fn daemon_backed_index_folder_successes_refusal_and_code_mode_stay_truthfu
     assert!(
         failures.is_empty(),
         "daemon-backed refusal-status failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #1051 daemon-path refusal typing: daemon answers that are transient/retryable
+// must be Unavailable, not InvalidRequest; exact stub text is preserved.
+// ---------------------------------------------------------------------------
+
+const FAKE_DAEMON_REVISION_HEADER: &str = "x-symforge-code-query-revision";
+const FAKE_DAEMON_REVISION: &str = "8";
+const FAKE_DAEMON_SESSION_ID: &str = "fake-session-1051";
+
+#[derive(Clone)]
+struct FakeDaemonState {
+    body: String,
+}
+
+fn fake_daemon_revision_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        FAKE_DAEMON_REVISION_HEADER,
+        HeaderValue::from_static(FAKE_DAEMON_REVISION),
+    );
+    headers
+}
+
+async fn fake_daemon_health() -> impl IntoResponse {
+    let executable_path = std::env::current_exe()
+        .expect("current test executable path")
+        .to_string_lossy()
+        .into_owned();
+    (
+        fake_daemon_revision_headers(),
+        Json(DaemonHealth {
+            project_count: 1,
+            session_count: 1,
+            stale_sessions: 0,
+            daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+            executable_path,
+            auth_required: true,
+            pid: Some(std::process::id()),
+            started_at_unix_secs: None,
+        }),
+    )
+}
+
+async fn fake_daemon_open(Json(request): Json<OpenProjectRequest>) -> impl IntoResponse {
+    let canonical = std::fs::canonicalize(&request.project_root).expect("canonical fake root");
+    let binding = match symforge::discovery::resolve_root_candidate(
+        &canonical,
+        RootCandidateSource::McpClientRoot,
+        RootRequestMode::Automatic,
+    ) {
+        RootResolution::Bound(binding) => binding,
+        other => panic!("fake daemon fixture root did not bind: {other:?}"),
+    };
+    let project_name = canonical
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("fixture")
+        .to_string();
+    (
+        fake_daemon_revision_headers(),
+        Json(OpenProjectResponse {
+            project_id: binding.root_id.0,
+            session_id: FAKE_DAEMON_SESSION_ID.to_string(),
+            project_name,
+            canonical_root: canonical.to_string_lossy().into_owned(),
+            session_count: 1,
+        }),
+    )
+}
+
+async fn fake_daemon_tool(State(state): State<FakeDaemonState>) -> impl IntoResponse {
+    state.body
+}
+
+async fn fake_daemon_close() -> impl IntoResponse {
+    (
+        fake_daemon_revision_headers(),
+        Json(CloseSessionResponse {
+            session_id: FAKE_DAEMON_SESSION_ID.to_string(),
+            project_id: String::new(),
+            remaining_sessions: 0,
+            project_removed: true,
+        }),
+    )
+}
+
+struct FakeDaemon {
+    home: TempDir,
+    port: u16,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+impl FakeDaemon {
+    fn control_state(&self) -> ControlStateDir {
+        ControlStateDir::new(self.home.path().to_path_buf())
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        let _ = self.join.await;
+    }
+}
+
+async fn spawn_fake_daemon(body: &str) -> FakeDaemon {
+    let home = TempDir::new().expect("fake daemon home");
+    let control = ControlStateDir::new(home.path().to_path_buf());
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind fake daemon");
+    let port = listener.local_addr().expect("fake daemon addr").port();
+    let daemon_dir = symforge::paths::control_state_path(&control, "daemon");
+    std::fs::create_dir_all(&daemon_dir).expect("create fake daemon control directory");
+    std::fs::write(
+        daemon_dir.join(symforge::paths::os_tagged_runtime_file_name(
+            "daemon", "port",
+        )),
+        port.to_string(),
+    )
+    .expect("write fake daemon port file");
+    let app = Router::new()
+        .route("/health", get(fake_daemon_health))
+        .route("/v1/sessions/open", post(fake_daemon_open))
+        .route(
+            "/v1/sessions/{session_id}/tools/{tool_name}",
+            post(fake_daemon_tool),
+        )
+        .route("/v1/sessions/{session_id}", delete(fake_daemon_close))
+        .with_state(FakeDaemonState {
+            body: body.to_string(),
+        });
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let join = tokio::spawn(async move {
+        let shutdown = async {
+            let _ = rx.await;
+        };
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await
+            .expect("fake daemon serve");
+    });
+    FakeDaemon {
+        home,
+        port,
+        shutdown: Some(tx),
+        join,
+    }
+}
+
+async fn run_daemon_refusal_case(
+    label: &str,
+    stub_body: &str,
+    expected_retryable: bool,
+) -> Vec<String> {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let _autospawn = stel_surface_env::EnvVarGuard::set("SYMFORGE_DAEMON_AUTOSPAWN", "off");
+    let full_surface = stel_surface_env::set_symforge_surface("full");
+
+    let root = TempDir::new().expect("root");
+    let home = root.path().join("home");
+    let target = root.path().join("target");
+    write_repo(&home, "src/home.rs", "pub fn home_marker() {}\n");
+    write_repo(&target, "src/target.rs", "pub fn target_marker() {}\n");
+
+    let fake = spawn_fake_daemon(stub_body).await;
+    let mut failures = Vec::new();
+    let session = connect_existing_session_at(
+        &home,
+        "direct-refusal-test",
+        Some(std::process::id()),
+        &fake.control_state(),
+    )
+    .await
+    .expect("connect to fake daemon");
+    let Some(session) = session else {
+        failures.push(format!("{label}: fake daemon session was not available"));
+        fake.shutdown().await;
+        return failures;
+    };
+    if session.port() != Some(fake.port) {
+        failures.push(format!(
+            "{label}: session connected to port {:?}, expected {}",
+            session.port(),
+            fake.port
+        ));
+    }
+
+    let direct_server = SymForgeServer::new_daemon_proxy(session).with_stdio_transport_lane();
+    let direct_probe = direct_server.clone();
+    let mut client = McpClient::connect(direct_server).await;
+    let result = client
+        .call(
+            "index_folder",
+            json!({"path": target.display().to_string(), "add": true}),
+        )
+        .await;
+    if let Some(problem) =
+        refusal_problem(&result, label, &["internal_failure"], Some(stub_body), &[])
+    {
+        failures.push(problem);
+    }
+
+    let (direct_body, recorded) = with_read_outcome_scope(async {
+        direct_probe
+            .dispatch_tool_for_tests(
+                "index_folder",
+                json!({"path": target.display().to_string(), "add": true}),
+            )
+            .await
+    })
+    .await;
+    if direct_body != stub_body {
+        failures.push(format!(
+            "{label}: direct handler text changed: got {direct_body:?}, expected {stub_body:?}"
+        ));
+    }
+    let expected = ReadOutcome::Unavailable {
+        retryable: expected_retryable,
+    };
+    if recorded != Some(expected) {
+        failures.push(format!(
+            "{label}: recorded ReadOutcome={recorded:?}, expected Some({expected:?})"
+        ));
+    }
+
+    client.close().await;
+    fake.shutdown().await;
+    drop(full_surface);
+    failures
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_loading_refusal_is_retryable_unavailable_not_invalid_request() {
+    let loading_body = "Index is loading... Check status and retry the same call shortly.";
+    let failures = run_daemon_refusal_case("daemon loading refusal", loading_body, true).await;
+    assert!(
+        failures.is_empty(),
+        "daemon loading refusal status failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_idempotency_refusal_is_unavailable_not_invalid_request() {
+    let idempotency_body = "Idempotency unavailable: durable process control state is unavailable.";
+    let failures =
+        run_daemon_refusal_case("daemon idempotency refusal", idempotency_body, false).await;
+    assert!(
+        failures.is_empty(),
+        "daemon idempotency refusal status failures ({}):\n{}",
         failures.len(),
         failures.join("\n---\n")
     );
