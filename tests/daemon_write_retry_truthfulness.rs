@@ -604,10 +604,33 @@ struct Harness {
     mcp: McpClient,
 }
 
+fn run_git(project: &Path, args: &[&str]) {
+    let output = symforge::process_util::hidden_command("git")
+        .args([
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+        ])
+        .args(args)
+        .current_dir(project)
+        .output()
+        .expect("run git for fixture repository");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 impl Harness {
     async fn start(files: &[(&str, &str)]) -> Self {
         let project = TempDir::new().expect("project tempdir");
-        std::fs::create_dir_all(project.path().join(".git")).expect("create .git");
         for (relative, text) in files {
             let path = project.path().join(relative);
             if let Some(parent) = path.parent() {
@@ -615,6 +638,13 @@ impl Harness {
             }
             std::fs::write(&path, text).expect("write fixture file");
         }
+        // A valid Git repository gives curation replay a stable HEAD anchor on
+        // every platform. A placeholder `.git` directory is only a non-Git
+        // source and makes keyed replay depend on non-Git catalog lineage
+        // generation edges, which can advance differently between platforms.
+        run_git(project.path(), &["init", "-q"]);
+        run_git(project.path(), &["add", "-A"]);
+        run_git(project.path(), &["commit", "-q", "-m", "fixture baseline"]);
         let daemon_home = TempDir::new().expect("daemon tempdir");
         let control_state = ControlStateDir::new(daemon_home.path().to_path_buf());
         let daemon = spawn_daemon_at("127.0.0.1", &control_state)

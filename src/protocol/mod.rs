@@ -433,7 +433,7 @@ fn write_outcome_unknown_error(tool_name: &str, retried: bool) -> String {
 
 fn write_not_sent_error(tool_name: &str) -> String {
     format!(
-        "Error: daemon_transport: {tool_name} was not sent to the daemon and the connection could not be restored; it is safe to retry after the daemon reconnects."
+        "Error: daemon_transport: {tool_name} was not sent to the daemon and the connection could not be restored; the proxy refused local fallback. It is safe to retry after the daemon reconnects."
     )
 }
 
