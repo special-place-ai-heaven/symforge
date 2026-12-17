@@ -916,13 +916,13 @@ impl SymForgeServer {
         //    reconnect-once, and safe HOME fallback refusal when ACTIVE moved off HOME.
         if let Some(daemon_lock) = self.daemon_client.as_ref() {
             let was_degraded = self.daemon_degraded.lock().degraded;
-            let (local_fallback_refusal, pinned_project_id) = {
+            let (local_fallback_refusal, pinned_project_id, known_daemon_project) = {
                 let client = daemon_lock.read().await;
                 let has_topology =
                     client.project_root().is_some() || client.activated_root().is_some();
                 match selector.as_deref() {
                     Some(sel) => match client.opened_project_for_selector(Some(sel)) {
-                        Some((project_id, _, true)) => (None, Some(project_id)),
+                        Some((project_id, _, true)) => (None, Some(project_id), true),
                         Some((project_id, _, false)) => (
                             Some(format!(
                                 "Error: project_routing: daemon project '{project_id}' cannot \
@@ -931,6 +931,7 @@ impl SymForgeServer {
                                 client.project_id()
                             )),
                             Some(project_id),
+                            true,
                         ),
                         None => (
                             Some(format!(
@@ -942,6 +943,7 @@ impl SymForgeServer {
                             } else {
                                 sel.to_string()
                             }),
+                            false,
                         ),
                     },
                     None => {
@@ -957,6 +959,7 @@ impl SymForgeServer {
                                 )
                             }),
                             Some(active_id),
+                            true,
                         )
                     }
                 }
@@ -1003,6 +1006,17 @@ impl SymForgeServer {
 
             self.note_daemon_failure(first_session.base_url(), transport_err);
 
+            let recovery_project = {
+                let client = daemon_lock.read().await;
+                let project_id = pinned_project_id
+                    .as_deref()
+                    .filter(|id| !id.starts_with('\0'))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| client.active_project_id());
+                let project_name = client.project_name_for_id(&project_id);
+                (project_id, project_name)
+            };
+            let recovery_flight_active = self.daemon_recovery_in_flight();
             let cooling = was_degraded
                 && self
                     .daemon_degraded
@@ -1010,7 +1024,7 @@ impl SymForgeServer {
                     .last_reconnect_attempt
                     .map(|attempt| attempt.elapsed() < super::DAEMON_RECONNECT_COOLDOWN)
                     .unwrap_or(false);
-            if cooling {
+            if cooling && !recovery_flight_active {
                 if let Some(refusal) = local_fallback_refusal {
                     super::result_status::clear_project_evidence();
                     return Ok(ResultStatus::new(OutcomeClass::InvalidRequest)
@@ -1019,73 +1033,76 @@ impl SymForgeServer {
                 self.ensure_local_index().await;
                 self.restore_local_project_evidence();
             } else {
-                let lane = daemon_lock.read().await.activation_lane();
-                let _activation_guard = lane.lock_owned().await;
-                let reconnected = {
-                    let mut client = daemon_lock.write().await;
-                    self.daemon_degraded.lock().last_reconnect_attempt =
-                        Some(std::time::Instant::now());
-                    match client.reconnect().await {
-                        Ok(new_client) => {
-                            let old_client = std::mem::replace(&mut *client, new_client);
-                            self.repeat_tracker.lock().clear();
-                            self.republish_session_descriptor(&client);
-                            let _ = old_client.close().await;
-                            self.note_daemon_recovered();
-                            true
+                let recovery = self
+                    .wait_for_daemon_recovery(false, crate::daemon::DAEMON_RECOVERY_WAIT_BUDGET)
+                    .await;
+                match recovery {
+                    Ok(super::DaemonRecoveryOutcome::Reconnected) => {
+                        self.note_daemon_recovered();
+                        let retry_session = daemon_lock.read().await.clone();
+                        let (retry_outcome, retry_mutation_started) = run_against_daemon(
+                            self,
+                            retry_session.clone(),
+                            exec_req.clone(),
+                            pinned_project_id,
+                            selector.clone(),
+                            context,
+                            operator_tools,
+                        )
+                        .await?;
+                        if input_required_pending(&request_context) {
+                            return Ok(confirmation_pending_result());
                         }
-                        Err(reconnect_err) => {
-                            self.note_daemon_failure(
-                                client.base_url(),
-                                format!("reconnect failed: {reconnect_err}"),
-                            );
-                            if local_fallback_refusal.is_none() {
-                                self.ensure_local_index().await;
+                        if let Some(retry_err) = is_transport_failure(&retry_outcome) {
+                            self.note_daemon_failure(retry_session.base_url(), retry_err);
+                            if retry_mutation_started {
+                                return render_execute_call_result(retry_outcome);
                             }
-                            false
-                        }
-                    }
-                };
-
-                if reconnected {
-                    drop(_activation_guard);
-                    let retry_session = daemon_lock.read().await.clone();
-                    let (retry_outcome, retry_mutation_started) = run_against_daemon(
-                        self,
-                        retry_session.clone(),
-                        exec_req.clone(),
-                        pinned_project_id,
-                        selector.clone(),
-                        context,
-                        operator_tools,
-                    )
-                    .await?;
-                    if input_required_pending(&request_context) {
-                        return Ok(confirmation_pending_result());
-                    }
-                    if let Some(retry_err) = is_transport_failure(&retry_outcome) {
-                        self.note_daemon_failure(retry_session.base_url(), retry_err);
-                        if retry_mutation_started {
+                            if let Some(refusal) = local_fallback_refusal {
+                                super::result_status::clear_project_evidence();
+                                return Ok(ResultStatus::new(OutcomeClass::InvalidRequest)
+                                    .into_call_tool_result(refusal));
+                            }
+                            self.ensure_local_index().await;
+                            self.restore_local_project_evidence();
+                        } else {
+                            self.note_daemon_recovered();
                             return render_execute_call_result(retry_outcome);
                         }
-                        if let Some(refusal) = local_fallback_refusal {
+                    }
+                    Ok(super::DaemonRecoveryOutcome::Failed(reconnect_error)) => {
+                        if let Some(refusal) = local_fallback_refusal.clone() {
                             super::result_status::clear_project_evidence();
-                            return Ok(ResultStatus::new(OutcomeClass::InvalidRequest)
-                                .into_call_tool_result(refusal));
+                            if !known_daemon_project {
+                                return Ok(ResultStatus::new(OutcomeClass::InvalidRequest)
+                                    .into_call_tool_result(refusal));
+                            }
+                            let message = super::daemon_recovery_failed_read_error(
+                                &recovery_project.1,
+                                &recovery_project.0,
+                                "code_execute read",
+                                &reconnect_error,
+                            );
+                            return render_daemon_recovery_error("daemon_recovery_failed", message);
                         }
                         self.ensure_local_index().await;
                         self.restore_local_project_evidence();
-                    } else {
-                        self.note_daemon_recovered();
-                        return render_execute_call_result(retry_outcome);
                     }
-                } else {
-                    if let Some(refusal) = local_fallback_refusal {
+                    Err(()) => {
                         super::result_status::clear_project_evidence();
-                        return Ok(ResultStatus::new(OutcomeClass::InvalidRequest)
-                            .into_call_tool_result(refusal));
+                        if let Some(refusal) = local_fallback_refusal.clone()
+                            && !known_daemon_project
+                        {
+                            return Ok(ResultStatus::new(OutcomeClass::InvalidRequest)
+                                .into_call_tool_result(refusal));
+                        }
+                        let message = super::daemon_recovery_timeout_read_error(
+                            &recovery_project.1,
+                            &recovery_project.0,
+                            "code_execute read",
+                        );
+                        return render_daemon_recovery_error("daemon_recovery_timeout", message);
                     }
-                    self.restore_local_project_evidence();
                 }
             }
         }
@@ -1172,6 +1189,38 @@ impl SymForgeServer {
 }
 
 const WITHHELD_FILES_MEANING: &str = "withheld_files counts files in this call's search scope that had no searchable text, such as oversized files or files awaiting verification after restore. They may or may not contain matches. withheld_listed reports up to 10 distinct paths and their reasons across the entire execution. Files with detected secret values are searchable with the values masked; secret_findings lists the detections.";
+
+fn render_daemon_recovery_error(
+    kind: &str,
+    message: String,
+) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+    let outcome = crate::codemode::ExecuteOutcome {
+        status: ExecuteStatus::Error,
+        value: None,
+        stdout: String::new(),
+        calls: 0,
+        notices: Vec::new(),
+        receipts: Vec::new(),
+        duration_ms: 0,
+        output_bytes: 0,
+        truncated: None,
+        spill_path: None,
+        total_bytes: None,
+        error: Some(crate::codemode::ExecuteErrorInfo {
+            kind: kind.to_string(),
+            exception_type: "DaemonRecoveryTimeout".to_string(),
+            message: message.clone(),
+            traceback: None,
+        }),
+        notes: vec![message],
+        partial: None,
+        failed_calls: 0,
+        missed_calls: 0,
+        failure_kinds: vec![kind.to_string()],
+        lean_text: None,
+    };
+    render_execute_call_result(outcome)
+}
 
 fn render_execute_call_result(
     mut outcome: crate::codemode::ExecuteOutcome,
