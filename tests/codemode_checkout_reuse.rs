@@ -212,6 +212,67 @@ fn set_future_mtime(path: &Path) {
         .expect("set future mtime");
 }
 
+/// Overwrite a file in place with exact same byte length and restored mtime.
+/// Used to prove cached-checkout revalidation does not rely on size/mtime alone.
+fn rewrite_same_size_same_mtime(path: &Path, new_contents: &str) -> Result<(), String> {
+    let before = std::fs::metadata(path)
+        .map_err(|error| format!("metadata before same-size edit {}: {error}", path.display()))?;
+    let original_mtime = before
+        .modified()
+        .map_err(|error| format!("mtime before same-size edit {}: {error}", path.display()))?;
+    let original_len = before.len();
+    if new_contents.len() as u64 != original_len {
+        return Err(format!(
+            "same-size edit precondition failed for {}: old={} new={}",
+            path.display(),
+            original_len,
+            new_contents.len()
+        ));
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|error| format!("open {} for same-size edit: {error}", path.display()))?;
+    file.write_all(new_contents.as_bytes())
+        .map_err(|error| format!("write {} for same-size edit: {error}", path.display()))?;
+    file.flush()
+        .map_err(|error| format!("flush {} for same-size edit: {error}", path.display()))?;
+    file.sync_all()
+        .map_err(|error| format!("sync {} for same-size edit: {error}", path.display()))?;
+    file.set_modified(original_mtime)
+        .map_err(|error| format!("restore mtime on {}: {error}", path.display()))?;
+    drop(file);
+
+    let after = std::fs::metadata(path)
+        .map_err(|error| format!("metadata after same-size edit {}: {error}", path.display()))?;
+    let after_mtime = after
+        .modified()
+        .map_err(|error| format!("mtime after same-size edit {}: {error}", path.display()))?;
+    if after.len() != original_len {
+        return Err(format!(
+            "same-size edit changed length on {}: {} -> {}",
+            path.display(),
+            original_len,
+            after.len()
+        ));
+    }
+    if after_mtime != original_mtime {
+        return Err(format!(
+            "same-size edit failed to restore exact mtime on {}: {original_mtime:?} -> {after_mtime:?}",
+            path.display()
+        ));
+    }
+    let disk = std::fs::read(path)
+        .map_err(|error| format!("read back same-size edit {}: {error}", path.display()))?;
+    if disk != new_contents.as_bytes() {
+        return Err(format!(
+            "same-size edit did not land the requested bytes on disk at {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn symbol_result(envelope: &Value) -> Result<Option<String>, String> {
     if envelope["status"] != json!("ok") {
         return Err(format!("envelope not ok: {envelope}"));
@@ -1191,6 +1252,177 @@ fn cached_checkout_never_serves_stale_results_for_edit_delete_or_ignore_change()
     let status = server.shutdown();
     assert_fresh_process_status(status, "mutation safety");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn cached_checkout_revalidates_same_size_same_mtime_edit_on_next_script() {
+    let _serial = serial_guard();
+    let mut failures = Vec::new();
+
+    for snapshot in [false, true] {
+        let label = if snapshot {
+            "snapshot-restored"
+        } else {
+            "fresh"
+        };
+        let fx = Fixture::new();
+        let ignored_relative = "src/ignored_later.rs";
+        let ignored_path = fx.secondary_rel(ignored_relative);
+        let ignored_source = "pub fn ignored_later_1025() -> u32 {\n    1025\n}";
+        write_file(
+            &fx.secondary,
+            ignored_relative,
+            "pub fn ignored_later_1025() -> u32 {\n    1025\n}\n",
+        );
+        if snapshot {
+            let _ = fx.create_verified_snapshot();
+        } else {
+            fx.clean_secondary_state();
+        }
+
+        let mut server = Standalone::start(&fx);
+        let mark = server.log_mark();
+
+        // Prime the shared cached checkout from the chosen path: fresh load or
+        // verified snapshot restore.
+        let initial_anchor = server.call_script(&anchor_script(&fx));
+        if let Err(error) =
+            assert_anchor_source(&initial_anchor, &format!("{label} initial anchor"))
+        {
+            failures.push(error);
+        }
+        server.settle_logs();
+        if snapshot {
+            let restores = server.warm_restores_since(mark);
+            let loads = server.secondary_loads_since(mark);
+            if restores != 1 || loads != 0 {
+                failures.push(format!(
+                    "{label}: precondition expected one warm restore and zero fresh loads, got restores={restores} loads={loads}; logs:\n{}",
+                    server.secondary_logs_since(mark)
+                ));
+            }
+        } else {
+            let loads = server.secondary_loads_since(mark);
+            if loads != 1 {
+                failures.push(format!(
+                    "{label}: precondition expected one fresh secondary load, got {loads}; logs:\n{}",
+                    server.secondary_logs_since(mark)
+                ));
+            }
+        }
+
+        let initial_ignored =
+            server.call_script(&symbol_script_at(&ignored_path, "ignored_later_1025"));
+        match symbol_result(&initial_ignored) {
+            Ok(Some(source)) if source == ignored_source => {}
+            other => failures.push(format!(
+                "{label}: initial read should see untracked non-ignored ignored_later file, got {other:?}"
+            )),
+        }
+        let bulk_path = fx.secondary_rel("src/bulk_000.rs");
+        let initial_bulk = server.call_script(&symbol_script_at(&bulk_path, "bulk_fn_00000"));
+        match symbol_result(&initial_bulk) {
+            Ok(Some(source)) if source.contains("pub fn bulk_fn_00000()") => {}
+            other => failures.push(format!(
+                "{label}: initial read should see bulk_000.rs symbol, got {other:?}"
+            )),
+        }
+
+        // Core regression: in-place edit with identical byte size and exact
+        // original mtime. The very next script must answer from disk, not the
+        // cached checkout. This is the same check regardless of whether the
+        // implementation guards via ctime, content hash, or another identity.
+        let anchor_path = fx.secondary_rel("src/anchor.rs");
+        let anchor_text = std::fs::read_to_string(&anchor_path)
+            .unwrap_or_else(|error| panic!("{label}: read anchor before edit: {error}"));
+        let edited_anchor_text = anchor_text.replace("value + 1025", "value + 2025");
+        let expected_anchor_source =
+            SECONDARY_ANCHOR_SOURCE.replace("value + 1025", "value + 2025");
+        if edited_anchor_text == anchor_text {
+            failures.push(format!("{label}: anchor edit did not change text"));
+        } else if let Err(error) = rewrite_same_size_same_mtime(&anchor_path, &edited_anchor_text) {
+            failures.push(format!("{label}: {error}"));
+        } else {
+            let disk_anchor = std::fs::read_to_string(&anchor_path)
+                .unwrap_or_else(|error| panic!("{label}: read anchor after edit: {error}"));
+            if !disk_anchor.contains(&expected_anchor_source) {
+                failures.push(format!(
+                    "{label}: disk anchor does not contain expected new source after edit: {disk_anchor:?}"
+                ));
+            }
+            let next_script = server.call_script(&anchor_script(&fx));
+            match symbol_result(&next_script) {
+                Ok(Some(source)) if source == expected_anchor_source => {}
+                Ok(Some(source)) => failures.push(format!(
+                    "{label}: next script after same-size/same-mtime edit served stale source {source:?}; disk has {expected_anchor_source:?}"
+                )),
+                other => failures.push(format!(
+                    "{label}: next script after same-size/same-mtime edit failed: {other:?}; disk has {expected_anchor_source:?}"
+                )),
+            }
+        }
+
+        // New file still appears on the next script.
+        let new_relative = "src/new_after_edit_1025.rs";
+        let new_path = fx.secondary_rel(new_relative);
+        let new_source = "pub fn new_after_edit_1025() -> u32 {\n    1025\n}";
+        write_file(
+            &fx.secondary,
+            new_relative,
+            "pub fn new_after_edit_1025() -> u32 {\n    1025\n}\n",
+        );
+        let new_read = server.call_script(&symbol_script_at(&new_path, "new_after_edit_1025"));
+        match symbol_result(&new_read) {
+            Ok(Some(source)) if source == new_source => {}
+            other => failures.push(format!(
+                "{label}: newly added file read after cached reuse returned {other:?}, expected {new_source:?}"
+            )),
+        }
+
+        // Deleted file still disappears on the next script.
+        std::fs::remove_file(&bulk_path)
+            .unwrap_or_else(|error| panic!("{label}: delete bulk_000.rs: {error}"));
+        let deleted_read = server.call_script(&symbol_script_at(&bulk_path, "bulk_fn_00000"));
+        if let Ok(Some(source)) = symbol_result(&deleted_read) {
+            failures.push(format!(
+                "{label}: deleted file still served cached source: {source:?}"
+            ));
+        }
+
+        // Newly ignored file still disappears on the next script.
+        let gitignore = fx.secondary_rel(".gitignore");
+        let mut ignore_text = std::fs::read_to_string(&gitignore)
+            .unwrap_or_else(|error| panic!("{label}: read .gitignore: {error}"));
+        ignore_text.push_str("src/ignored_later.rs\n");
+        std::fs::write(&gitignore, ignore_text)
+            .unwrap_or_else(|error| panic!("{label}: write .gitignore: {error}"));
+        let ignored_read =
+            server.call_script(&symbol_script_at(&ignored_path, "ignored_later_1025"));
+        if let Ok(Some(source)) = symbol_result(&ignored_read) {
+            failures.push(format!(
+                "{label}: newly ignored file still served cached source: {source:?}"
+            ));
+        }
+
+        let home = server.call_script(&home_script());
+        if let Err(error) =
+            assert_home_source(&home, &format!("{label} HOME after stale-edit checks"))
+        {
+            failures.push(error);
+        }
+        let status = server.shutdown();
+        if !status.success() {
+            failures.push(format!(
+                "{label}: standalone server did not exit cleanly: {status}"
+            ));
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#1042 same-size/same-mtime cached-checkout failures:\n{}",
+        failures.join("\n---\n")
+    );
 }
 
 #[test]
