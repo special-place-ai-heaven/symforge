@@ -604,7 +604,7 @@ f2a81ae06d5917fc2efc8545d3bffc289370092ea77cc4f93cbdf685c866d274  protocol/sessi
 
 ea8af001eb43ac3050dac1b976cfe2046206f862f17c70decb3ce600e77c0ba1  protocol/tool_contract.rs
 
-54befc4992e67d7dda160a32fc7b7a9105d3b40bb94ee568450da4f553ecfbf2  protocol/tools.rs
+3ab83b0234e77c8c9f3d2c1becddc26957b5db6bfecee67d6c979e85a33c9f5c  protocol/tools.rs
 
 0eb7dcca3abac8755b17029b1c5330405770e49b5535c7e5bba1947cd277b853  protocol/tools/tests/find_references.rs
 
