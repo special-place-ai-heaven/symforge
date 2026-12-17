@@ -7371,7 +7371,7 @@ mod tests {
         let restored = super::load_snapshot(root, &placement)
             .expect("newer good snapshot must load after marker is cleared");
         assert!(
-            restored.files.get("lib.rs").is_some(),
+            restored.files.contains_key("lib.rs"),
             "restored snapshot must contain the indexed source"
         );
         let restored_index = super::snapshot_to_live_index(restored, root);
