@@ -1010,6 +1010,14 @@ struct SnapshotWriteFence {
 #[error("snapshot changed after periodic checkpoint capture")]
 struct SnapshotWriteSuperseded;
 
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub(crate) struct SnapshotVerificationFailure {
+    message: String,
+    pub(crate) written_files: u64,
+    pub(crate) written_bytes: u64,
+}
+
 #[cfg(feature = "server")]
 pub(crate) struct CapturedPeriodicCheckpoint {
     generation: Arc<super::store::PublishedGeneration>,
@@ -2187,32 +2195,96 @@ fn write_snapshot(
     }
 
     let trigram_postings = snapshot.trigrams.posting_count();
-    let verified_identity =
-        if verify_after_write && written_snapshot_matches_digest(&final_path, &bytes) {
-            let source_identity = snapshot.source_identity.clone();
-            drop(snapshot);
-            dunce::canonicalize(project_root)
-                .ok()
-                .map(|canonical_root| {
-                    let expected_project_id =
-                        crate::discovery::project_id_for_canonical_root(&canonical_root);
-                    let current_dismissal_digest = || {
-                        Some(crate::knowledge::secret_dismissals::dismissal_store_digest(
-                            project_root,
-                        ))
-                    };
-                    validate_snapshot_restore_compatibility(
-                        &bytes,
-                        &expected_project_id,
-                        project_root,
-                        current_dismissal_digest,
-                    )
-                })
-                .and_then(Result::ok)
-                .map(|_| source_identity)
-        } else {
-            None
-        };
+    let verified_identity = if verify_after_write {
+        let source_identity = snapshot.source_identity.clone();
+        drop(snapshot);
+        let verification = (|| -> Result<(), (&'static str, String)> {
+            verify_written_snapshot_bytes(&final_path, &bytes)
+                .map_err(|detail| ("written-bytes-mismatch", detail))?;
+            let canonical_root = dunce::canonicalize(project_root).map_err(|error| {
+                (
+                    "source-identity-mismatch",
+                    format!(
+                        "canonicalizing project root {}: {error}",
+                        project_root.display()
+                    ),
+                )
+            })?;
+            let expected_project_id =
+                crate::discovery::project_id_for_canonical_root(&canonical_root);
+            let current_dismissal_digest = || {
+                Some(crate::knowledge::secret_dismissals::dismissal_store_digest(
+                    project_root,
+                ))
+            };
+            validate_snapshot_restore_compatibility(
+                &bytes,
+                &expected_project_id,
+                project_root,
+                current_dismissal_digest,
+            )
+            .map_err(|failure| failure.into_reason_detail(&expected_project_id))?;
+            Ok(())
+        })();
+        match verification {
+            Ok(()) => Some(source_identity),
+            Err((reason, detail)) => {
+                let quarantine_result = quarantine_bad_snapshot_locked(
+                    state_dir,
+                    &final_path,
+                    &bytes,
+                    reason,
+                    detail.clone(),
+                );
+                record_quarantine_result(state_dir.as_path(), &quarantine_result);
+                let message = match &quarantine_result {
+                    Ok(quarantine_path) => {
+                        let rejected_hash = crate::hash::digest_hex(&bytes);
+                        let active_note = match std::fs::read(&final_path) {
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                String::new()
+                            }
+                            Ok(current) if crate::hash::digest_hex(&current) == rejected_hash => {
+                                format!(
+                                    "; active rejected snapshot could not be removed from {}",
+                                    final_path.display()
+                                )
+                            }
+                            Ok(_) => format!(
+                                "; active snapshot changed during quarantine and was preserved at {}",
+                                final_path.display()
+                            ),
+                            Err(error) => format!(
+                                "; could not confirm active snapshot removal at {}: {error}",
+                                final_path.display()
+                            ),
+                        };
+                        format!(
+                            "checkpoint verification failed: {reason}: {detail}; rejected snapshot quarantined at {}{active_note}",
+                            quarantine_path.display()
+                        )
+                    }
+                    Err(error) => format!(
+                        "checkpoint verification failed: {reason}: {detail}; quarantining rejected snapshot failed: {error:#}"
+                    ),
+                };
+                warn!(
+                    reason,
+                    detail = %detail,
+                    path = %final_path.display(),
+                    "checkpoint verification rejected the written snapshot: {message}"
+                );
+                return Err(SnapshotVerificationFailure {
+                    message,
+                    written_files: file_count as u64,
+                    written_bytes: bytes.len() as u64,
+                }
+                .into());
+            }
+        }
+    } else {
+        None
+    };
     info!(
         bytes = bytes.len(),
         files = file_count,
@@ -2232,33 +2304,60 @@ fn write_snapshot(
     ))
 }
 
-fn written_snapshot_matches_digest(path: &Path, expected: &[u8]) -> bool {
+fn verify_written_snapshot_bytes(path: &Path, expected: &[u8]) -> Result<(), String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
 
     let expected_len = expected.len() as u64;
-    if !std::fs::symlink_metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == expected_len)
-    {
-        return false;
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            format!("written snapshot is missing at {}", path.display())
+        } else {
+            format!(
+                "reading written snapshot metadata at {}: {error}",
+                path.display()
+            )
+        }
+    })?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "written snapshot path is not a regular file: {}",
+            path.display()
+        ));
     }
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
+    if metadata.len() != expected_len {
+        return Err(format!(
+            "written snapshot size {} does not match expected {} bytes at {}",
+            metadata.len(),
+            expected_len,
+            path.display()
+        ));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("opening written snapshot at {}: {error}", path.display()))?;
     let mut file = file.take(expected_len.saturating_add(1));
     let mut buffer = [0; 8192];
     let mut hasher = Sha256::new();
     loop {
-        let Ok(count) = file.read(&mut buffer) else {
-            return false;
-        };
+        let count = file
+            .read(&mut buffer)
+            .map_err(|error| format!("reading written snapshot at {}: {error}", path.display()))?;
         if count == 0 {
             break;
         }
         hasher.update(&buffer[..count]);
     }
     let observed: [u8; 32] = hasher.finalize().into();
-    observed == crate::hash::digest(expected)
+    let expected_hash = crate::hash::digest(expected);
+    if observed != expected_hash {
+        return Err(format!(
+            "written snapshot digest {} does not match expected {} at {}",
+            crate::hash::digest_hex(&observed),
+            crate::hash::digest_hex(expected),
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn quarantine_bad_snapshot(
@@ -2835,6 +2934,37 @@ enum SnapshotCompatibilityFailure {
     ProjectIdMismatch(ProjectId),
     SourceIdentityMismatch(anyhow::Error),
     DismissalMismatch,
+}
+
+impl SnapshotCompatibilityFailure {
+    fn into_reason_detail(self, expected_project_id: &ProjectId) -> (&'static str, String) {
+        match self {
+            Self::PriorFormat(version) | Self::VersionMismatch(version) => (
+                "version-mismatch",
+                format!("snapshot version {version}, expected {CURRENT_VERSION}"),
+            ),
+            Self::Deserialize(error) => ("deserialize-error", error.to_string()),
+            Self::SecretPolicyMismatch(version) => (
+                "secret-policy-mismatch",
+                format!(
+                    "snapshot secret policy {version}, expected {}",
+                    crate::knowledge::SECRET_POLICY_VERSION
+                ),
+            ),
+            Self::ProjectIdMismatch(actual) => (
+                "project-id-mismatch",
+                format!(
+                    "snapshot project {}, expected {}",
+                    actual.0, expected_project_id.0
+                ),
+            ),
+            Self::SourceIdentityMismatch(error) => ("source-identity-mismatch", error.to_string()),
+            Self::DismissalMismatch => (
+                "secret-dismissals-mismatch",
+                "snapshot secret dismissals differ from the repository's".to_string(),
+            ),
+        }
+    }
 }
 
 fn validate_snapshot_restore_compatibility(
@@ -6467,6 +6597,153 @@ mod tests {
             super::load_snapshot(root, &placement).is_none(),
             "the same written bytes must fail the real restore compatibility path"
         );
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn checkpoint_verification_quarantines_rejected_snapshot_immediately() {
+        use crate::live_index::store::IndexLoadSource;
+        use crate::protocol::SymForgeServer;
+        use crate::protocol::tools::CheckpointNowInput;
+        use rmcp::handler::server::wrapper::Parameters;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let source = "pub fn ix25_rejected_snapshot_probe() -> i32 { 25 }\n";
+        std::fs::write(root.join("lib.rs"), source).unwrap();
+        let placement = project_local_placement(root);
+        let index = LiveIndex::load_for_state_placement(root, &placement).unwrap();
+        let server = SymForgeServer::new_with_state_placement(
+            index,
+            "fixture".to_string(),
+            Arc::new(parking_lot::Mutex::new(
+                crate::watcher::WatcherInfo::default(),
+            )),
+            Some(root.to_path_buf()),
+            Some(placement.clone()),
+            None,
+        );
+        let state = placement.directory().unwrap().as_path();
+        std::fs::create_dir_all(state).unwrap();
+        let active = std::fs::canonicalize(state).unwrap().join(INDEX_FILENAME);
+        let store = active.parent().unwrap().join("secret-dismissals.json");
+        super::TEST_MUTATE_WRITTEN_SNAPSHOT
+            .lock()
+            .insert(active.clone(), |path| {
+                std::fs::write(
+                    path.parent().unwrap().join("secret-dismissals.json"),
+                    b"{\"records\":[]}",
+                )
+                .unwrap();
+            });
+
+        let receipt = server
+            .checkpoint_now(Parameters(CheckpointNowInput {
+                verify_after_write: Some(true),
+                export_artifact: None,
+            }))
+            .await;
+
+        assert!(
+            !super::TEST_MUTATE_WRITTEN_SNAPSHOT
+                .lock()
+                .contains_key(&active)
+        );
+        assert!(
+            receipt.contains("checkpoint verification failed"),
+            "snapshot verification must fail for the changed dismissal store: {receipt}"
+        );
+
+        // The rejected snapshot must be quarantined at once, not left at the
+        // active restore path for a later process to restore.
+        let quarantine_dir = active
+            .parent()
+            .unwrap()
+            .join("quarantine")
+            .join("index-snapshots");
+        let entries: Vec<PathBuf> = std::fs::read_dir(&quarantine_dir)
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default();
+        let quarantine_bins: Vec<PathBuf> = entries
+            .iter()
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("bin"))
+            .cloned()
+            .collect();
+        let quarantine_meta: Vec<PathBuf> = entries
+            .iter()
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+            .cloned()
+            .collect();
+        assert!(
+            !active.exists(),
+            "a snapshot rejected by checkpoint verification must not remain at the active restore path {}; quarantine entries={entries:?}",
+            active.display()
+        );
+        assert_eq!(
+            quarantine_bins.len(),
+            1,
+            "failed verification must quarantine exactly one rejected snapshot: {entries:?}"
+        );
+        assert_eq!(
+            quarantine_meta.len(),
+            1,
+            "failed verification must write matching quarantine metadata: {entries:?}"
+        );
+        let quarantined_bytes = std::fs::read(&quarantine_bins[0]).unwrap();
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&quarantine_meta[0]).unwrap()).unwrap();
+        assert_eq!(
+            metadata["sha256"].as_str(),
+            Some(crate::hash::digest_hex(&quarantined_bytes).as_str()),
+            "quarantine metadata sha256 must bind the quarantined bytes"
+        );
+        assert_eq!(
+            metadata["bytes"].as_u64(),
+            Some(quarantined_bytes.len() as u64),
+            "quarantine metadata bytes must match the quarantined copy"
+        );
+        assert!(
+            metadata["source_path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("index.bin")),
+            "quarantine metadata must name the active snapshot source: {metadata}"
+        );
+        assert!(
+            metadata["reason"]
+                .as_str()
+                .is_some_and(|reason| !reason.is_empty()),
+            "quarantine metadata must record a reason: {metadata}"
+        );
+        assert!(
+            metadata["detail"]
+                .as_str()
+                .is_some_and(|detail| !detail.is_empty()),
+            "quarantine metadata must record a detail: {metadata}"
+        );
+
+        // Restore the original compatible dismissal state (the store did not
+        // exist before the write). A fresh load must cold-load from source and
+        // must not restore the rejected snapshot.
+        std::fs::remove_file(&store).unwrap();
+        assert!(
+            super::load_snapshot(root, &placement).is_none(),
+            "a rejected snapshot must not become a valid restore source once compatibility returns"
+        );
+        assert!(
+            !active.exists(),
+            "fresh restore must not find an active rejected snapshot"
+        );
+        let fresh = LiveIndex::load_for_state_placement(root, &placement)
+            .expect("cold load after rejected snapshot");
+        {
+            let live = fresh.read();
+            assert_ne!(
+                live.load_source(),
+                IndexLoadSource::SnapshotRestore,
+                "fresh cold load must not restore the rejected snapshot"
+            );
+            assert!(live.get_file("lib.rs").is_some());
+        }
     }
 
     #[test]
