@@ -26,6 +26,7 @@ use tempfile::TempDir;
 
 const TEST_INTERVAL_MS: u64 = 400;
 const PAYLOAD_FUNCTIONS: usize = 50_000;
+const BARRIER_INTERVAL_MS: u64 = 12_000;
 const PROBE_SCRIPT: &str = r#"search_symbols(query="checkpoint_probe")"#;
 const RECONCILE_MARKER: &str = "reconcile_probe_marker_1021";
 const READ_LATENCY_BOUND: Duration = Duration::from_millis(900);
@@ -63,9 +64,9 @@ fn write_file(root: &Path, relative: &str, contents: &str) {
     std::fs::write(path, contents).expect("write fixture file");
 }
 
-fn payload_source() -> String {
-    let mut source = String::with_capacity(PAYLOAD_FUNCTIONS * 72);
-    for index in 0..PAYLOAD_FUNCTIONS {
+fn payload_source(functions: usize) -> String {
+    let mut source = String::with_capacity(functions * 72);
+    for index in 0..functions {
         source.push_str(&format!(
             "pub fn payload_{index:05}(value: usize) -> usize {{\n    value + {}\n}}\n\n",
             index % 997
@@ -85,6 +86,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_payload_functions(PAYLOAD_FUNCTIONS)
+    }
+
+    fn with_payload_functions(functions: usize) -> Self {
         let base = TempDir::new().expect("fixture base");
         let base_root = std::fs::canonicalize(base.path()).expect("canonical fixture base");
         let repo = base_root.join("repo");
@@ -96,7 +101,7 @@ impl Fixture {
             "src/lib.rs",
             "pub fn checkpoint_probe() -> &'static str {\n    \"checkpoint_probe\"\n}\n",
         );
-        write_file(&repo, "src/payload.rs", &payload_source());
+        write_file(&repo, "src/payload.rs", &payload_source(functions));
         write_file(
             &repo,
             ".symforge/secret-dismissals.json",
@@ -435,26 +440,6 @@ impl Client {
             .collect()
     }
 
-    fn wait_for_periodic_write_after(&self, mark: usize, wait: Duration) -> (Instant, String) {
-        let deadline = Instant::now() + wait;
-        loop {
-            {
-                let logs = self.logs.lock().unwrap();
-                if let Some((at, line)) = logs.iter().skip(mark).find(|(_, line)| {
-                    line.contains("periodic checkpoint wrote .symforge/index.bin")
-                }) {
-                    return (*at, line.clone());
-                }
-            }
-            assert!(
-                Instant::now() < deadline,
-                "periodic checkpoint write log never appeared; stderr tail:\n{}",
-                self.log_tail(60)
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
     fn wait_enabled_timing(&self, wait: Duration) -> (Instant, Duration) {
         let deadline = Instant::now() + wait;
         loop {
@@ -610,6 +595,31 @@ fn sleep_until(deadline: Instant) {
     {
         std::thread::sleep(remaining);
     }
+}
+
+fn wait_for_barrier(directory: &Path, stage: &str, wait: Duration) {
+    let ready = directory.join(format!("{stage}.ready"));
+    let deadline = Instant::now() + wait;
+    while !ready.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "checkpoint barrier stage {stage:?} never became ready; files: {:?}",
+            std::fs::read_dir(directory)
+                .map(|entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .map(|entry| entry.file_name())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn release_barrier(directory: &Path, stage: &str) {
+    std::fs::write(directory.join(format!("{stage}.release")), b"")
+        .unwrap_or_else(|error| panic!("release checkpoint barrier stage {stage:?}: {error}"));
 }
 
 #[test]
@@ -777,29 +787,33 @@ fn periodic_reconcile_does_not_write_old_project_after_project_switch() {
     git(&second_root, &["add", "-A"]);
     git(&second_root, &["commit", "-q", "-m", "fixture baseline"]);
 
-    let client = Client::start(
-        &fixture,
-        &[(
+    let barrier = TempDir::new().expect("checkpoint barrier directory");
+    let barrier_dir = barrier.path().to_path_buf();
+    // Only the re-check is held; later writes must pass the before-write stage.
+    release_barrier(&barrier_dir, "before_write");
+    let interval_ms = BARRIER_INTERVAL_MS.to_string();
+    let barrier_literal = barrier_dir.to_string_lossy().into_owned();
+    let extra_env = [
+        (
             "SYMFORGE_TOOLS",
             "code_execute,index_folder,search_symbols,status,health",
-        )],
-    );
+        ),
+        ("SYMFORGE_TEST_CHECKPOINT_INTERVAL_MS", interval_ms.as_str()),
+        (
+            "SYMFORGE_TEST_CHECKPOINT_BARRIER_DIR",
+            barrier_literal.as_str(),
+        ),
+    ];
+    let client = Client::start(&fixture, &extra_env);
     let baseline_reply = client.wait_ready();
     let baseline = project_identity(&baseline_reply.envelope, "project A baseline")
         .expect("baseline identity");
-    let (_enabled_at, interval) = client.wait_enabled_timing(Duration::from_secs(60));
 
-    // Anchor the next tick to a completed periodic write: the loop sleeps one
-    // interval after a run returns, so the next tick begins about `interval`
-    // after the write log timestamp.
-    let write_mark = client.log_mark();
-    let (write_at, _) =
-        client.wait_for_periodic_write_after(write_mark, interval * 2 + Duration::from_secs(60));
-    fixture.write_changed_store_and_payload_through_external_links();
-    sleep_until(write_at + interval + Duration::from_millis(80));
+    // Hold the periodic task after dismissal reconcile but before its second
+    // activation acquisition/project re-check, while the activation lane is free.
+    wait_for_barrier(&barrier_dir, "recheck", Duration::from_secs(60));
 
     let second_literal = serde_json::to_string(&second_root).expect("second path literal");
-    let switch_mark = client.log_mark();
     let switch_reply = client
         .script_json(
             &format!(
@@ -809,22 +823,22 @@ fn periodic_reconcile_does_not_write_old_project_after_project_switch() {
         )
         .unwrap_or_else(|error| {
             panic!(
-                "project switch failed: {error}; stderr tail:\n{}",
+                "project switch failed while periodic re-check was held: {error}; stderr tail:\n{}",
                 client.log_tail(60)
             )
         });
     assert_eq!(
         switch_reply.envelope["status"],
         json!("ok"),
-        "project switch was rejected: {}; stderr tail:\n{}",
+        "project switch was rejected while periodic re-check was held: {}; stderr tail:\n{}",
         switch_reply.text,
         client.log_tail(60)
     );
+    let switch_mark = client.log_mark();
+    release_barrier(&barrier_dir, "recheck");
 
-    // Wait for a periodic snapshot write after the switch so the old project's
-    // reconcile has either been skipped or had its chance to write stale bytes.
     let b_snapshot = second_root.join(".symforge/index.bin");
-    let deadline = Instant::now() + interval * 2 + Duration::from_secs(45);
+    let deadline = Instant::now() + Duration::from_millis(BARRIER_INTERVAL_MS * 2 + 30_000);
     let mut b_snapshot_ready = false;
     while Instant::now() < deadline {
         if std::fs::read(&b_snapshot).is_ok_and(|bytes| {
@@ -838,6 +852,13 @@ fn periodic_reconcile_does_not_write_old_project_after_project_switch() {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+
+    let failures = client.periodic_failures_since(switch_mark);
+    assert!(
+        failures.is_empty(),
+        "project switch during the held periodic re-check allowed a stale save attempt: {failures:?}; stderr tail:\n{}",
+        client.log_tail(80)
+    );
 
     let b_probe = client
         .script_json(
@@ -872,28 +893,40 @@ fn periodic_reconcile_does_not_write_old_project_after_project_switch() {
         switched.project_id, baseline.project_id,
         "project switch must bind a new project identity"
     );
+    for query in [RECONCILE_MARKER, "checkpoint_probe"] {
+        let stale = client
+            .script_json(
+                &format!(r#"search_symbols(query="{query}")"#),
+                Duration::from_secs(30),
+            )
+            .expect("old-project query on switched project");
+        assert_eq!(
+            stale.envelope["status"],
+            json!("ok"),
+            "old-project query failed: {}",
+            stale.text
+        );
+        assert!(
+            !stale.text.contains(query),
+            "old project's symbols leaked into the new project for query {query:?}: {}",
+            stale.text
+        );
+    }
 
-    let stale_marker = client
-        .script_json(
-            &format!(r#"search_symbols(query="{RECONCILE_MARKER}")"#),
-            Duration::from_secs(30),
-        )
-        .expect("old-project marker query on switched project");
-    assert_eq!(
-        stale_marker.envelope["status"],
-        json!("ok"),
-        "old-project marker query failed: {}",
-        stale_marker.text
-    );
+    let a_snapshot = std::fs::read(fixture.snapshot_path()).unwrap_or_default();
     assert!(
-        !stale_marker.text.contains(RECONCILE_MARKER),
-        "old project's reconciled paths leaked into the new project: {}",
-        stale_marker.text
-    );
-    assert!(
-        !snapshot_contains_marker(&fixture),
-        "periodic checkpoint from project A wrote its stale reconciled snapshot after the switch to project B; stderr tail:\n{}",
+        !a_snapshot
+            .windows(b"project_b_probe".len())
+            .any(|window| window == b"project_b_probe"),
+        "project B symbols were written into project A's snapshot; stderr tail:\n{}",
         client.log_tail(60)
+    );
+    let b_snapshot_bytes = std::fs::read(&b_snapshot).unwrap_or_default();
+    assert!(
+        !b_snapshot_bytes
+            .windows(b"checkpoint_probe".len())
+            .any(|window| window == b"checkpoint_probe"),
+        "project A symbols were written into project B's snapshot"
     );
     assert!(
         b_snapshot_ready,
@@ -907,34 +940,35 @@ fn periodic_reconcile_does_not_write_old_project_after_project_switch() {
 #[test]
 fn failed_periodic_checkpoint_log_names_dismissal_store_change() {
     let _serial = serial_guard();
-    let fixture = Fixture::new();
-    let client = Client::start(&fixture, &[("SYMFORGE_TEST_CHECKPOINT_INTERVAL_MS", "200")]);
-    let _ = client.wait_ready();
-    let _ = client.wait_enabled_timing(Duration::from_secs(60));
-    // Establish the dirty source state and its reconciled snapshot first so a
-    // later store-only edit cannot race the repository working-tree state.
+    let fixture = Fixture::with_payload_functions(50);
     fixture.write_changed_store_and_payload_through_external_links();
-    let settle_mark = client.log_mark();
-    let _ = client.wait_for_periodic_write_after(settle_mark, Duration::from_secs(120));
-
-    let store_path = fixture.repo.join(".symforge/secret-dismissals.json");
-    let stop = Arc::new(AtomicBool::new(false));
-    let writer_stop = Arc::clone(&stop);
-    let writer = std::thread::spawn(move || {
-        let variants = [
-            b"{\"records\":[]}\n".as_slice(),
-            b"{\"records\":[]}\n\n".as_slice(),
-        ];
-        let mut index = 0usize;
-        while !writer_stop.load(Ordering::SeqCst) {
-            let _ = std::fs::write(&store_path, variants[index % variants.len()]);
-            index += 1;
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    });
+    let barrier = TempDir::new().expect("checkpoint barrier directory");
+    let barrier_dir = barrier.path().to_path_buf();
+    // The re-check is not held for this test; only the write is delayed so the
+    // store changes deterministically after periodic capture and before write.
+    release_barrier(&barrier_dir, "recheck");
+    let interval_ms = "5000";
+    let barrier_literal = barrier_dir.to_string_lossy().into_owned();
+    let extra_env = [
+        ("SYMFORGE_TEST_CHECKPOINT_INTERVAL_MS", interval_ms),
+        (
+            "SYMFORGE_TEST_CHECKPOINT_BARRIER_DIR",
+            barrier_literal.as_str(),
+        ),
+    ];
+    let client = Client::start(&fixture, &extra_env);
+    let _ = client.wait_ready();
+    wait_for_barrier(&barrier_dir, "before_write", Duration::from_secs(30));
 
     let failure_mark = client.log_mark();
-    let deadline = Instant::now() + Duration::from_secs(45);
+    std::fs::write(
+        fixture.repo.join(".symforge/secret-dismissals.json"),
+        b"{\"records\":[]}\n",
+    )
+    .expect("change dismissal store while periodic write is held");
+    release_barrier(&barrier_dir, "before_write");
+
+    let deadline = Instant::now() + Duration::from_secs(20);
     let failures = loop {
         let failures = client.periodic_failures_since(failure_mark);
         if failures
@@ -946,15 +980,12 @@ fn failed_periodic_checkpoint_log_names_dismissal_store_change() {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    stop.store(true, Ordering::SeqCst);
-    writer.join().expect("dismissal store writer thread");
-
     let failure = failures
         .iter()
         .find(|line| line.contains("writing index snapshot tmp at"))
         .unwrap_or_else(|| {
             panic!(
-                "periodic checkpoint never reached a failed snapshot write while the dismissal store changed; failures={failures:?}; stderr tail:\n{}",
+                "periodic checkpoint did not fail after the dismissal store changed; failures={failures:?}; stderr tail:\n{}",
                 client.log_tail(80)
             )
         });
@@ -965,7 +996,7 @@ fn failed_periodic_checkpoint_log_names_dismissal_store_change() {
     );
 
     let recovery_mark = client.log_mark();
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(20);
     let mut recovered = false;
     while Instant::now() < deadline {
         if client.periodic_write_count_since(recovery_mark) > 0 {
