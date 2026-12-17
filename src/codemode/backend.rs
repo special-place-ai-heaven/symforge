@@ -286,6 +286,16 @@ where
     }
 }
 
+/// Revalidation handle for a cached secondary checkout wrapper. Only the
+/// wrapper handed out for a cached checkout carries this, so a byte mismatch
+/// detected while rendering an answer can refresh the authoritative cache.
+struct SharedCheckoutRefresh {
+    cache: Arc<SharedCheckoutCache>,
+    root: PathBuf,
+    binding: crate::domain::RootBinding,
+    ephemeral: bool,
+}
+
 /// In-process read-only backend backed by a `SharedIndex` and repository root.
 pub struct LocalCodeBackend {
     index: SharedIndex,
@@ -298,6 +308,7 @@ pub struct LocalCodeBackend {
     read_admission: Option<bool>,
     read_backends: Mutex<HashMap<PathBuf, Arc<LocalCodeBackend>>>,
     shared_read_checkouts: Option<Arc<SharedCheckoutCache>>,
+    shared_checkout_refresh: Option<SharedCheckoutRefresh>,
 }
 
 pub(crate) struct LocalCodeBinding {
@@ -317,11 +328,15 @@ struct CheckoutGitIdentity {
     tip: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CheckoutChangeTime(i128);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CheckoutFingerprint {
     coverage: crate::domain::CoverageStatus,
     entries: Vec<crate::domain::ScoutedEntry>,
     issues: Vec<crate::domain::ScoutIssue>,
+    change_times: Vec<Option<CheckoutChangeTime>>,
     git: Option<CheckoutGitIdentity>,
 }
 
@@ -441,6 +456,30 @@ impl SharedCheckoutCache {
         ephemeral: bool,
         authority: Arc<ProjectSourceAuthority>,
     ) -> Result<Arc<CachedCheckout>, CodeBackendError> {
+        self.acquire_with_mode(root, binding, ephemeral, authority, false)
+    }
+
+    /// Reload a cached checkout after answer-byte verification proved the
+    /// published bytes stale. Unlike ordinary reuse this forces the reload
+    /// even if the metadata/change-time fingerprint still compares equal.
+    fn refresh_after_answer_mismatch(
+        &self,
+        root: &Path,
+        binding: &crate::domain::RootBinding,
+        ephemeral: bool,
+        authority: Arc<ProjectSourceAuthority>,
+    ) -> Result<Arc<CachedCheckout>, CodeBackendError> {
+        self.acquire_with_mode(root, binding, ephemeral, authority, true)
+    }
+
+    fn acquire_with_mode(
+        &self,
+        root: &Path,
+        binding: &crate::domain::RootBinding,
+        ephemeral: bool,
+        authority: Arc<ProjectSourceAuthority>,
+        force_refresh: bool,
+    ) -> Result<Arc<CachedCheckout>, CodeBackendError> {
         let key = (root.to_path_buf(), ephemeral);
         let (flight, is_leader, existing, generation) = {
             let mut state = self.state.lock();
@@ -474,7 +513,8 @@ impl SharedCheckoutCache {
             {
                 let observed = compute_checkout_fingerprint(root, &existing.exclusions)
                     .map_err(|_| checkout_open_refusal())?;
-                if observed == existing.fingerprint
+                if !force_refresh
+                    && observed == existing.fingerprint
                     && existing.index.published_generation().live.index_state() == IndexState::Ready
                 {
                     Ok(Arc::clone(&existing))
@@ -582,15 +622,64 @@ fn checkout_git_identity(root: &Path) -> Option<CheckoutGitIdentity> {
     })
 }
 
+/// OS change time (Windows ChangeTime, Unix ctime). Unlike mtime this changes
+/// on content/metadata mutation even when a writer restores the original
+/// timestamp and keeps the byte length unchanged.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn checkout_file_change_time(path: &Path) -> Option<CheckoutChangeTime> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+    };
+
+    let file = std::fs::File::open(path).ok()?;
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: `file` owns a live handle for the duration of the call, and
+    // `info` is the correctly sized output buffer for `FileBasicInfo`.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileBasicInfo,
+            (&raw mut info).cast::<std::ffi::c_void>(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+        .ok()?;
+    }
+    Some(CheckoutChangeTime(i128::from(info.ChangeTime)))
+}
+
+#[cfg(unix)]
+fn checkout_file_change_time(path: &Path) -> Option<CheckoutChangeTime> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(CheckoutChangeTime(
+        i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec()),
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn checkout_file_change_time(_path: &Path) -> Option<CheckoutChangeTime> {
+    None
+}
+
 fn compute_checkout_fingerprint(
     root: &Path,
     exclusions: &crate::discovery::SourceExclusions,
 ) -> anyhow::Result<CheckoutFingerprint> {
     let plan = crate::discovery::scout_repository_with_exclusions(root, exclusions)?;
+    let change_times = crate::live_index::store::ordered_parallel_map(&plan.entries, |entry| {
+        entry
+            .absolute_path
+            .as_deref()
+            .and_then(checkout_file_change_time)
+    });
     Ok(CheckoutFingerprint {
         coverage: plan.coverage,
         entries: plan.entries,
         issues: plan.issues,
+        change_times,
         git: checkout_git_identity(root),
     })
 }
@@ -698,6 +787,7 @@ impl LocalCodeBackend {
             read_admission: None,
             read_backends: Mutex::new(HashMap::new()),
             shared_read_checkouts: None,
+            shared_checkout_refresh: None,
         }
     }
 
@@ -998,7 +1088,15 @@ impl LocalCodeBackend {
                         return Err(checkout_root_changed_refusal());
                     }
                     *raw = admit_relative_read(&root, &request_authority, &relative)?;
-                    Arc::new(checkout.to_local_backend(Arc::clone(&request_authority), ephemeral))
+                    let mut cached =
+                        checkout.to_local_backend(Arc::clone(&request_authority), ephemeral);
+                    cached.shared_checkout_refresh = Some(SharedCheckoutRefresh {
+                        cache: Arc::clone(cache),
+                        root: root.clone(),
+                        binding: binding.clone(),
+                        ephemeral,
+                    });
+                    Arc::new(cached)
                 } else {
                     let backend =
                         Self::open(&root, ephemeral).map_err(|_| checkout_open_refusal())?;
@@ -1038,8 +1136,10 @@ impl LocalCodeBackend {
             ));
         }
         let backend = routed.as_deref().unwrap_or(self);
+        let retry_kwargs = kwargs.clone();
+        let stale = Cell::new(false);
         let (generation, source_set) = backend.snapshot_pair()?;
-        execute_op_on_generation_until(
+        let result = execute_op_on_generation_until(
             op,
             kwargs,
             already_listed,
@@ -1051,7 +1151,55 @@ impl LocalCodeBackend {
             deadline,
             backend.source_authority.as_deref(),
             Some(&backend.index),
-        )
+            Some(&stale),
+        );
+        if !stale.get() {
+            return result;
+        }
+        let Some(refresh) = backend.shared_checkout_refresh.as_ref() else {
+            return result;
+        };
+        let authority = backend.source_authority.clone().ok_or_else(|| {
+            CodeBackendError::refusal(
+                "source_unconfirmed",
+                "The local repository root is unverified",
+            )
+        })?;
+        let checkout = refresh.cache.refresh_after_answer_mismatch(
+            &refresh.root,
+            &refresh.binding,
+            refresh.ephemeral,
+            Arc::clone(&authority),
+        )?;
+        if checkout.root_identity != authority.admission_root()
+            || authority.verify_physical_root_anchor().is_err()
+        {
+            return Err(checkout_root_changed_refusal());
+        }
+        backend.invalidate_cached_generation();
+        let (generation, source_set) = backend.snapshot_pair()?;
+        let retry_stale = Cell::new(false);
+        let retried = execute_op_on_generation_until(
+            op,
+            retry_kwargs,
+            already_listed,
+            &generation,
+            &source_set,
+            backend.repo_root.as_deref(),
+            &backend.project_name,
+            &|path| backend.bump_commitment_frecency(path),
+            deadline,
+            backend.source_authority.as_deref(),
+            Some(&backend.index),
+            Some(&retry_stale),
+        )?;
+        if retry_stale.get() {
+            return Err(CodeBackendError::refusal(
+                "source_unconfirmed",
+                "The checkout changed while the answer was being verified; retry the read.",
+            ));
+        }
+        Ok(retried)
     }
 
     fn bump_commitment_frecency(&self, path: &str) {
@@ -1129,6 +1277,7 @@ pub fn execute_op_on_generation(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -1145,6 +1294,7 @@ pub(crate) fn execute_op_on_generation_until(
     deadline: Option<Instant>,
     authority: Option<&ProjectSourceAuthority>,
     index: Option<&SharedIndex>,
+    answer_stale: Option<&Cell<bool>>,
 ) -> Result<CodeReadResult, CodeBackendError> {
     let mut completeness = CodeReadCompleteness::default();
     let mut withheld = Vec::new();
@@ -1213,13 +1363,22 @@ pub(crate) fn execute_op_on_generation_until(
         } else {
             "target_files"
         };
-        let current = disk_read.get()
-            || confirm_pinned_paths(
+        let current = if disk_read.get() {
+            true
+        } else {
+            let status = confirm_pinned_paths_status(
                 generation,
                 authority,
                 paths.iter().map(String::as_str),
                 deadline,
             );
+            if status == PinnedBytesStatus::Mismatch
+                && let Some(stale) = answer_stale
+            {
+                stale.set(true);
+            }
+            status == PinnedBytesStatus::Confirmed
+        };
         project.freshness = Some(AnswerFreshness {
             state: if current {
                 AnswerFreshnessState::Current
@@ -1271,7 +1430,14 @@ pub(crate) fn execute_op_on_generation_until(
                 let paths: Option<BTreeSet<&str>> =
                     rows.iter().map(|row| row.get("path")?.as_str()).collect();
                 let confirmed = paths.is_some_and(|paths| {
-                    confirm_pinned_paths(generation, authority, paths, deadline)
+                    let status =
+                        confirm_pinned_paths_status(generation, authority, paths, deadline);
+                    if status == PinnedBytesStatus::Mismatch
+                        && let Some(stale) = answer_stale
+                    {
+                        stale.set(true);
+                    }
+                    status == PinnedBytesStatus::Confirmed
                 });
                 AnswerFreshness {
                     state: if confirmed {
@@ -1322,35 +1488,58 @@ pub(crate) fn is_exact_read(op: CodeReadOp) -> bool {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PinnedBytesStatus {
+    Confirmed,
+    Mismatch,
+    Unavailable,
+}
+
 pub(crate) fn confirm_pinned_paths<'a>(
     generation: &PublishedGeneration,
     authority: Option<&ProjectSourceAuthority>,
     paths: impl IntoIterator<Item = &'a str>,
     deadline: Option<Instant>,
 ) -> bool {
+    matches!(
+        confirm_pinned_paths_status(generation, authority, paths, deadline),
+        PinnedBytesStatus::Confirmed
+    )
+}
+
+fn confirm_pinned_paths_status<'a>(
+    generation: &PublishedGeneration,
+    authority: Option<&ProjectSourceAuthority>,
+    paths: impl IntoIterator<Item = &'a str>,
+    deadline: Option<Instant>,
+) -> PinnedBytesStatus {
     use crate::index_lifecycle::guidance::freshen::ANSWER_CHECK_FILE_BOUND;
     let Some(authority) = authority else {
-        return false;
+        return PinnedBytesStatus::Unavailable;
     };
     let mut total_bytes_left = crate::domain::index::HARD_SKIP_BYTES as usize;
     let mut compared = 0;
     for path in paths {
         let Some(file) = generation.live.get_file(path) else {
-            return false;
+            return PinnedBytesStatus::Unavailable;
         };
         let len = file.content.len();
         if compared == ANSWER_CHECK_FILE_BOUND || len > total_bytes_left {
-            return false;
+            return PinnedBytesStatus::Unavailable;
         }
-        if !observe_exact_bytes(authority, path, len, deadline).is_ok_and(|bytes| {
-            bytes.is_some_and(|bytes| crate::hash::digest_hex(&bytes) == file.content_hash)
-        }) {
-            return false;
+        match observe_exact_bytes(authority, path, len, deadline) {
+            Ok(Some(bytes)) if crate::hash::digest_hex(&bytes) == file.content_hash => {}
+            Ok(Some(_)) | Ok(None) => return PinnedBytesStatus::Mismatch,
+            Err(_) => return PinnedBytesStatus::Unavailable,
         }
         total_bytes_left -= len;
         compared += 1;
     }
-    compared > 0 && authority.verify_physical_root_anchor().is_ok()
+    if compared > 0 && authority.verify_physical_root_anchor().is_ok() {
+        PinnedBytesStatus::Confirmed
+    } else {
+        PinnedBytesStatus::Unavailable
+    }
 }
 
 fn observe_exact_bytes(

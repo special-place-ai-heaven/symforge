@@ -7314,6 +7314,7 @@ async fn code_query_handler(
                         deadline,
                         authority.as_deref(),
                         Some(runtime.index.data_plane()),
+                        None,
                     )
                 })
                 .await
