@@ -2282,3 +2282,1456 @@ fn late_edit_after_leader_scan_is_seen_and_concurrent_readers_bound_scans() {
         failures.join("\n---\n")
     );
 }
+
+// ---------------------------------------------------------------------------
+// #1042 round-3: a source file saved during both load tries must still get an
+// answer (the load started after the request), but that state must not be
+// kept as checked: the next read looks again and sees the last edit.
+// ---------------------------------------------------------------------------
+
+fn anchor_version_source(addend: &str) -> String {
+    format!("pub fn secondary_anchor_1025(value: u32) -> u32 {{\n    value + {addend}\n}}")
+}
+
+fn write_anchor_version(fx: &Fixture, addend: &str) {
+    write_file(
+        &fx.secondary,
+        "src/anchor.rs",
+        &format!(
+            "{}\n\npub fn secondary_caller_1025() -> u32 {{\n    secondary_anchor_1025(7) + 1\n}}\n",
+            anchor_version_source(addend)
+        ),
+    );
+}
+
+type ReadWhileSavingEveryScanResult = (
+    Option<Result<Value, String>>,
+    Option<Result<Value, String>>,
+    String,
+);
+
+/// Run one read while every one of its three scans is held; at each hold the
+/// anchor file is saved again (`edits[i]` at hold `i`). Returns the held read
+/// result, the result of the next, unheld read, and the last save written.
+fn read_while_saving_during_every_scan(
+    fx: &Fixture,
+    home_index: &SharedIndex,
+    cache: &Arc<SharedCheckoutCache>,
+    edits: [&str; 3],
+    label: &str,
+    failures: &mut Vec<String>,
+) -> ReadWhileSavingEveryScanResult {
+    let canonical_secondary =
+        dunce::canonicalize(&fx.secondary).expect("canonical secondary checkout");
+    let holds: Vec<_> = (0..3)
+        .map(|_| arm_hold_next_checkout_scan_for_test(&canonical_secondary))
+        .collect();
+    let (tx, rx) = mpsc::channel();
+    let reader_home = fx.home.clone();
+    let reader_index = Arc::clone(home_index);
+    let reader_cache = Arc::clone(cache);
+    let reader_anchor = fx.secondary.join("src/anchor.rs");
+    let handle = std::thread::spawn(move || {
+        let backend = test_reader_backend(&reader_index, &reader_home, reader_cache);
+        let _ = tx.send(read_secondary_symbol(
+            &backend,
+            &reader_anchor,
+            SECONDARY_ANCHOR_FN,
+        ));
+    });
+
+    // Deterministic: each save happens while scan `i` is paused. A fixed
+    // reader may answer before reaching a later scan; stop then instead of
+    // waiting for a scan that never comes.
+    let mut held = None;
+    let mut last_edit = None;
+    'holds: for (index, (hold, addend)) in holds.iter().zip(edits).enumerate() {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if hold.wait_until_scan_finished(Duration::from_millis(50)) {
+                break;
+            }
+            match rx.try_recv() {
+                Ok(result) => {
+                    held = Some(result);
+                    break 'holds;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    failures.push(format!("{label}: reader thread ended without an answer"));
+                    break 'holds;
+                }
+            }
+            if Instant::now() >= deadline {
+                failures.push(format!(
+                    "{label}: scan {index} did not reach the test hold within 20s"
+                ));
+                break 'holds;
+            }
+        }
+        write_anchor_version(fx, addend);
+        last_edit = Some(addend.to_string());
+        hold.release();
+    }
+    for hold in &holds {
+        hold.release();
+    }
+
+    if held.is_none() {
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(result) => held = Some(result),
+            Err(error) => failures.push(format!(
+                "{label}: read during saves did not answer within 30s: {error}"
+            )),
+        }
+    }
+    if held.is_some() {
+        let _ = handle.join();
+    }
+    drop(holds);
+
+    let next = run_reader_bounded(
+        Arc::clone(home_index),
+        fx.home.clone(),
+        Arc::clone(cache),
+        fx.secondary.join("src/anchor.rs"),
+        SECONDARY_ANCHOR_FN,
+        Duration::from_secs(30),
+    );
+    let next = match next {
+        Ok(result) => Some(result),
+        Err(error) => {
+            failures.push(format!("{label}: next read hung: {error}"));
+            None
+        }
+    };
+    (
+        held,
+        next,
+        last_edit.unwrap_or_else(|| edits[2].to_string()),
+    )
+}
+
+fn check_answer_then_last_edit(
+    label: &str,
+    held: Option<Result<Value, String>>,
+    next: Option<Result<Value, String>>,
+    acceptable: &[String],
+    last_edit: &str,
+    failures: &mut Vec<String>,
+) {
+    match held {
+        Some(Ok(value)) => {
+            let source = value
+                .as_array()
+                .and_then(|rows| rows.first())
+                .filter(|row| row["refusal"].is_null())
+                .and_then(|row| row["source"].as_str());
+            match source {
+                Some(source) if acceptable.iter().any(|candidate| candidate == source) => {}
+                _ => failures.push(format!(
+                    "{label}: read during saves did not answer with a current anchor source \
+                     (acceptable: {acceptable:?}): {value}"
+                )),
+            }
+        }
+        Some(Err(error)) => failures.push(format!(
+            "{label}: read during saves was refused instead of answered: {error}"
+        )),
+        None => {}
+    }
+    match next {
+        Some(Ok(value)) => {
+            if let Err(error) = assert_symbol_source(
+                &value,
+                &anchor_version_source(last_edit),
+                &format!("{label}: next read after saves"),
+            ) {
+                failures.push(error);
+            }
+        }
+        Some(Err(error)) => failures.push(format!(
+            "{label}: next read after saves failed instead of showing the last edit: {error}"
+        )),
+        None => {}
+    }
+}
+
+#[test]
+fn read_answers_while_file_saved_during_both_load_tries_and_next_read_sees_last_edit() {
+    let _serial = serial_guard();
+    let mut failures = Vec::new();
+
+    // Case A: first open of the checkout (`open_checkout_state`). Scans are:
+    // before, after try 1, after try 2. A save lands after each one, so the
+    // project changes during both tries.
+    {
+        let fx = fixture_with_secondary_source_files(4);
+        fx.clean_secondary_state();
+        let home_index = LiveIndex::load(&fx.home).expect("load home index");
+        let cache = Arc::new(SharedCheckoutCache::new());
+        let (held, next, last) = read_while_saving_during_every_scan(
+            &fx,
+            &home_index,
+            &cache,
+            ["11", "222", "3333"],
+            "first open",
+            &mut failures,
+        );
+        let acceptable: Vec<String> = ["1025", "11", "222", "3333"]
+            .iter()
+            .map(|addend| anchor_version_source(addend))
+            .collect();
+        check_answer_then_last_edit("first open", held, next, &acceptable, &last, &mut failures);
+    }
+
+    // Case B: cached checkout refresh (`refresh_checkout_state`), the reviewer's
+    // "file saved every few seconds" shape. Prime the cache, save once so the
+    // next read must refresh, then save again after the observed scan and
+    // after each of the two reload scans.
+    {
+        let fx = fixture_with_secondary_source_files(4);
+        fx.clean_secondary_state();
+        let home_index = LiveIndex::load(&fx.home).expect("load home index");
+        let cache = Arc::new(SharedCheckoutCache::new());
+        let prime = test_reader_backend(&home_index, &fx.home, Arc::clone(&cache));
+        match read_secondary_symbol(
+            &prime,
+            &fx.secondary.join("src/anchor.rs"),
+            SECONDARY_ANCHOR_FN,
+        ) {
+            Ok(value) => {
+                if let Err(error) =
+                    assert_symbol_source(&value, SECONDARY_ANCHOR_SOURCE, "refresh prime read")
+                {
+                    failures.push(error);
+                }
+            }
+            Err(error) => failures.push(format!("refresh prime read failed: {error}")),
+        }
+        drop(prime);
+        write_anchor_version(&fx, "1");
+        let (held, next, last) = read_while_saving_during_every_scan(
+            &fx,
+            &home_index,
+            &cache,
+            ["22", "333", "4444"],
+            "cached refresh",
+            &mut failures,
+        );
+        // The load started after the request, so the answer is at least the
+        // pre-request save ("1"); the original primed source would be stale.
+        let acceptable: Vec<String> = ["1", "22", "333", "4444"]
+            .iter()
+            .map(|addend| anchor_version_source(addend))
+            .collect();
+        check_answer_then_last_edit(
+            "cached refresh",
+            held,
+            next,
+            &acceptable,
+            &last,
+            &mut failures,
+        );
+    }
+
+    // Case C: a temporary file appears in the flight before the load and is
+    // removed before the next read. The flight must not publish a verified
+    // slot that keeps the loaded index listing the vanished temp file.
+    {
+        let fx = fixture_with_secondary_source_files(4);
+        fx.clean_secondary_state();
+        let home_index = LiveIndex::load(&fx.home).expect("load home index");
+        let cache = Arc::new(SharedCheckoutCache::new());
+        let canonical_secondary =
+            dunce::canonicalize(&fx.secondary).expect("canonical secondary checkout");
+        let holds: Vec<_> = (0..3)
+            .map(|_| arm_hold_next_checkout_scan_for_test(&canonical_secondary))
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        let reader_home = fx.home.clone();
+        let reader_index = Arc::clone(&home_index);
+        let reader_cache = Arc::clone(&cache);
+        let reader_anchor = fx.secondary.join("src/anchor.rs");
+        let handle = std::thread::spawn(move || {
+            let backend = test_reader_backend(&reader_index, &reader_home, reader_cache);
+            let _ = tx.send(read_secondary_symbol(
+                &backend,
+                &reader_anchor,
+                SECONDARY_ANCHOR_FN,
+            ));
+        });
+
+        if holds[0].wait_until_scan_finished(Duration::from_secs(20)) {
+            write_file(
+                &fx.secondary,
+                TEMP_GHOST_REL,
+                &format!("{TEMP_GHOST_SOURCE}\n"),
+            );
+            holds[0].release();
+        } else {
+            failures.push("temp-ghost flight did not reach its pre-load scan hold".to_string());
+            holds[0].release();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut reader_result = None;
+        let mut next_hold = 1usize;
+        while reader_result.is_none() && Instant::now() < deadline {
+            let mut released_any = false;
+            while next_hold < holds.len()
+                && holds[next_hold].wait_until_scan_finished(Duration::from_millis(20))
+            {
+                holds[next_hold].release();
+                next_hold += 1;
+                released_any = true;
+            }
+            match rx.try_recv() {
+                Ok(result) => {
+                    reader_result = Some(result);
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    failures.push("temp-ghost reader thread ended without an answer".to_string());
+                    break;
+                }
+            }
+            if !released_any {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        for hold in &holds {
+            hold.release();
+        }
+        if reader_result.is_none() {
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(result) => reader_result = Some(result),
+                Err(_) => failures.push(
+                    "temp-ghost reader did not answer after its scans were released".to_string(),
+                ),
+            }
+        }
+        let _ = handle.join();
+        match reader_result {
+            Some(Ok(value)) => {
+                if let Err(error) = assert_symbol_source(
+                    &value,
+                    SECONDARY_ANCHOR_SOURCE,
+                    "reader while temp ghost file appeared during the load",
+                ) {
+                    failures.push(error);
+                }
+            }
+            Some(Err(error)) => failures.push(format!(
+                "reader while temp ghost file appeared during the load failed: {error}"
+            )),
+            None => {}
+        }
+
+        std::fs::remove_file(fx.secondary.join(TEMP_GHOST_REL))
+            .expect("remove temp ghost file before next read");
+        let next_backend = test_reader_backend(&home_index, &fx.home, Arc::clone(&cache));
+        match read_secondary_search_symbols(
+            &next_backend,
+            &fx.secondary.join("src"),
+            TEMP_GHOST_FN,
+        ) {
+            Ok(Value::Array(rows)) => {
+                let listed = rows.iter().any(|row| {
+                    row["name"] == json!(TEMP_GHOST_FN)
+                        || row["path"] == json!(TEMP_GHOST_REL)
+                });
+                if listed {
+                    failures.push(format!(
+                        "next read after the temp ghost file vanished still listed it: {rows:?}"
+                    ));
+                }
+            }
+            Ok(other) => failures.push(format!(
+                "next search_symbols after the temp ghost file vanished returned unexpected value: {other}"
+            )),
+            Err(error) => failures.push(format!(
+                "next search_symbols after the temp ghost file vanished failed: {error}"
+            )),
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#1042 round-3 read-during-saves failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #1042 round-3 design rules T1, T3-T8.
+// ---------------------------------------------------------------------------
+
+const TEMP_GHOST_FN: &str = "temp_ghost_1025";
+const TEMP_GHOST_REL: &str = "src/temp_ghost_1025.rs";
+const TEMP_GHOST_SOURCE: &str = "pub fn temp_ghost_1025() -> u32 {\n    1025\n}";
+
+fn checkout_load_log_count(logs: &Arc<Mutex<Vec<u8>>>) -> usize {
+    let guard = logs.lock().expect("checkout load log lock");
+    let text = String::from_utf8_lossy(&guard);
+    text.lines()
+        .filter(|line| {
+            line.contains(SECONDARY_NAME)
+                && (line.contains("LiveIndex::load starting at")
+                    || line.contains("LiveIndex::build_reload_data starting at"))
+        })
+        .count()
+}
+
+fn recv_bounded_result<T>(
+    rx: &mpsc::Receiver<T>,
+    timeout: Duration,
+    label: &str,
+) -> Result<T, String> {
+    match rx.recv_timeout(timeout) {
+        Ok(value) => Ok(value),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err(format!("{label}: no result within {timeout:?}"))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(format!("{label}: result channel closed without a result"))
+        }
+    }
+}
+
+fn assert_symbol_source_in(
+    value: &Value,
+    acceptable: &[String],
+    label: &str,
+) -> Result<(), String> {
+    let rows = value
+        .as_array()
+        .ok_or_else(|| format!("{label}: expected get_symbol row array, got {value}"))?;
+    let row = rows
+        .first()
+        .ok_or_else(|| format!("{label}: get_symbol returned no rows: {value}"))?;
+    if !row["refusal"].is_null() {
+        return Err(format!("{label}: get_symbol refused: {row}"));
+    }
+    match row["source"].as_str() {
+        Some(source) if acceptable.iter().any(|candidate| candidate == source) => Ok(()),
+        Some(source) => Err(format!(
+            "{label}: wrong source {source:?}, acceptable {acceptable:?}"
+        )),
+        None => Err(format!("{label}: get_symbol row has no source: {row}")),
+    }
+}
+
+fn read_secondary_search_symbols(
+    backend: &LocalCodeBackend,
+    secondary_src: &Path,
+    query: &str,
+) -> Result<Value, String> {
+    let kwargs = json!({
+        "query": query,
+        "path_prefix": secondary_src.to_string_lossy(),
+    })
+    .as_object()
+    .cloned()
+    .expect("search_symbols kwargs object");
+    backend
+        .execute_op_with_completeness(CodeReadOp::SearchSymbols, kwargs, &BTreeSet::new())
+        .map(|result| result.value)
+        .map_err(|error| format!("{}: {}", error.kind, error.message))
+}
+
+fn spawn_captured_symbol_reader(
+    home_index: SharedIndex,
+    home: PathBuf,
+    cache: Arc<SharedCheckoutCache>,
+    path: PathBuf,
+    name: &'static str,
+    logs: Arc<Mutex<Vec<u8>>>,
+) -> (
+    std::thread::JoinHandle<()>,
+    mpsc::Receiver<Result<Value, String>>,
+) {
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let backend = test_reader_backend(&home_index, &home, cache);
+        let result = with_info_capture(&logs, || read_secondary_symbol(&backend, &path, name));
+        let _ = tx.send(result);
+    });
+    (handle, rx)
+}
+
+#[test]
+fn reader_arriving_while_older_scan_is_held_never_uses_that_flight_result() {
+    let _serial = serial_guard();
+    let fx = fixture_with_secondary_source_files(4);
+    fx.clean_secondary_state();
+    let home_index = LiveIndex::load(&fx.home).expect("load home index");
+    let cache = Arc::new(SharedCheckoutCache::new());
+    let canonical_secondary =
+        dunce::canonicalize(&fx.secondary).expect("canonical secondary checkout");
+    let mut failures = Vec::new();
+
+    let holds: Vec<_> = (0..2)
+        .map(|_| arm_hold_next_checkout_scan_for_test(&canonical_secondary))
+        .collect();
+    let leader_home = fx.home.clone();
+    let leader_index = Arc::clone(&home_index);
+    let leader_cache = Arc::clone(&cache);
+    let leader_anchor = fx.secondary.join("src/anchor.rs");
+    let (leader_tx, leader_rx) = mpsc::channel();
+    let leader_handle = std::thread::spawn(move || {
+        let backend = test_reader_backend(&leader_index, &leader_home, leader_cache);
+        let _ = leader_tx.send(read_secondary_symbol(
+            &backend,
+            &leader_anchor,
+            SECONDARY_ANCHOR_FN,
+        ));
+    });
+
+    if holds[0].wait_until_scan_finished(Duration::from_secs(20)) {
+        holds[0].release();
+    } else {
+        failures.push("older flight did not reach its pre-load scan hold".to_string());
+        holds[0].release();
+    }
+
+    let (second_tx, second_rx) = mpsc::channel();
+    let (second_started_tx, second_started_rx) = mpsc::channel();
+    let mut second_handle = None;
+    if holds[1].wait_until_scan_finished(Duration::from_secs(20)) {
+        write_anchor_version(&fx, "2025");
+        let second_home = fx.home.clone();
+        let second_index = Arc::clone(&home_index);
+        let second_cache = Arc::clone(&cache);
+        let second_anchor = fx.secondary.join("src/anchor.rs");
+        let handle = std::thread::spawn(move || {
+            let backend = test_reader_backend(&second_index, &second_home, second_cache);
+            let _ = second_started_tx.send(());
+            let _ = second_tx.send(read_secondary_symbol(
+                &backend,
+                &second_anchor,
+                SECONDARY_ANCHOR_FN,
+            ));
+        });
+        second_handle = Some(handle);
+        if second_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .is_err()
+        {
+            failures.push("newer reader did not start while older scan was held".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        holds[1].release();
+    } else {
+        failures.push("older flight did not reach its post-load scan hold".to_string());
+        holds[1].release();
+    }
+    for hold in &holds {
+        hold.release();
+    }
+
+    match recv_bounded_result(
+        &leader_rx,
+        Duration::from_secs(30),
+        "older held flight leader",
+    ) {
+        Ok(Ok(value)) => {
+            if let Err(error) =
+                assert_symbol_source(&value, SECONDARY_ANCHOR_SOURCE, "older held leader read")
+            {
+                failures.push(error);
+            }
+        }
+        Ok(Err(error)) => failures.push(format!("older held leader failed: {error}")),
+        Err(error) => failures.push(error),
+    }
+    let _ = leader_handle.join();
+
+    if let Some(handle) = second_handle {
+        match recv_bounded_result(
+            &second_rx,
+            Duration::from_secs(30),
+            "reader arriving while older scan held",
+        ) {
+            Ok(Ok(value)) => {
+                if let Err(error) = assert_symbol_source(
+                    &value,
+                    &anchor_version_source("2025"),
+                    "newer reader after held older scan",
+                ) {
+                    failures.push(error);
+                }
+            }
+            Ok(Err(error)) => failures.push(format!("newer reader failed: {error}")),
+            Err(error) => failures.push(error),
+        }
+        let _ = handle.join();
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#1042 T1 older-flight result isolation failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+}
+
+#[test]
+fn injected_panic_and_load_error_release_all_waiters_bounded() {
+    let _serial = serial_guard();
+    let mut failures = Vec::new();
+
+    // Part 1: an injected panic in the leader. Every concurrent reader must
+    // finish within a bound (no hang), and a later read must recover.
+    {
+        let fx = fixture_with_secondary_source_files(4);
+        fx.clean_secondary_state();
+        let home_index = LiveIndex::load(&fx.home).expect("load home index");
+        let cache = Arc::new(SharedCheckoutCache::new());
+        let canonical_secondary =
+            dunce::canonicalize(&fx.secondary).expect("canonical secondary checkout");
+        panic_next_checkout_flight_leader_for_test(&canonical_secondary);
+        let barrier = Arc::new(Barrier::new(3));
+        let (tx, rx) = mpsc::channel();
+        let mut handles = Vec::new();
+        for index in 0..3usize {
+            let tx = tx.clone();
+            let barrier = Arc::clone(&barrier);
+            let reader_index = Arc::clone(&home_index);
+            let reader_home = fx.home.clone();
+            let reader_cache = Arc::clone(&cache);
+            let reader_anchor = fx.secondary.join("src/anchor.rs");
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let backend = test_reader_backend(&reader_index, &reader_home, reader_cache);
+                    read_secondary_symbol(&backend, &reader_anchor, SECONDARY_ANCHOR_FN)
+                }))
+                .unwrap_or_else(|_| Err("injected checkout flight leader panic".to_owned()));
+                let _ = tx.send((index, result));
+            }));
+        }
+        drop(tx);
+        match collect_reader_results(&rx, 3, Duration::from_secs(30)) {
+            Ok(results) => {
+                for handle in handles {
+                    let _ = handle.join();
+                }
+                for (index, result) in results {
+                    match result {
+                        Ok(value) => {
+                            if let Err(error) = assert_symbol_source(
+                                &value,
+                                SECONDARY_ANCHOR_SOURCE,
+                                &format!("panic-flight reader {index}"),
+                            ) {
+                                failures.push(error);
+                            }
+                        }
+                        Err(_refusal_or_panic) => {}
+                    }
+                }
+            }
+            Err(error) => failures.push(format!(
+                "concurrent readers after injected leader panic did not all finish bounded: {error}"
+            )),
+        }
+        match run_reader_bounded(
+            Arc::clone(&home_index),
+            fx.home.clone(),
+            Arc::clone(&cache),
+            fx.secondary.join("src/anchor.rs"),
+            SECONDARY_ANCHOR_FN,
+            Duration::from_secs(20),
+        ) {
+            Ok(Ok(value)) => {
+                if let Err(error) = assert_symbol_source(
+                    &value,
+                    SECONDARY_ANCHOR_SOURCE,
+                    "read after injected leader panic",
+                ) {
+                    failures.push(error);
+                }
+            }
+            Ok(Err(error)) => failures.push(format!(
+                "read after injected leader panic failed instead of recovering: {error}"
+            )),
+            Err(error) => failures.push(format!(
+                "read after injected leader panic hung instead of recovering: {error}"
+            )),
+        }
+    }
+
+    // Part 2: an injected load error while the leader is held and waiters have
+    // joined its flight. Moving the root away makes LocalCodeBackend::open fail
+    // deterministically; every waiter must be released with a refusal.
+    {
+        let fx = fixture_with_secondary_source_files(4);
+        fx.clean_secondary_state();
+        let home_index = LiveIndex::load(&fx.home).expect("load home index");
+        let cache = Arc::new(SharedCheckoutCache::new());
+        let canonical_secondary =
+            dunce::canonicalize(&fx.secondary).expect("canonical secondary checkout");
+        let hold = arm_hold_next_checkout_scan_for_test(&canonical_secondary);
+        let (tx, rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let mut handles = Vec::new();
+
+        {
+            let tx = tx.clone();
+            let reader_index = Arc::clone(&home_index);
+            let reader_home = fx.home.clone();
+            let reader_cache = Arc::clone(&cache);
+            let reader_anchor = fx.secondary.join("src/anchor.rs");
+            handles.push(std::thread::spawn(move || {
+                let backend = test_reader_backend(&reader_index, &reader_home, reader_cache);
+                let result = read_secondary_symbol(&backend, &reader_anchor, SECONDARY_ANCHOR_FN);
+                let _ = tx.send((0usize, result));
+            }));
+        }
+
+        if !hold.wait_until_scan_finished(Duration::from_secs(20)) {
+            failures.push("load-error leader did not reach its scan hold".to_string());
+            hold.release();
+            drop(tx);
+            let _ = rx.recv_timeout(Duration::from_secs(10));
+            for handle in handles {
+                let _ = handle.join();
+            }
+        } else {
+            for index in 1..3usize {
+                let tx = tx.clone();
+                let started_tx = started_tx.clone();
+                let reader_index = Arc::clone(&home_index);
+                let reader_home = fx.home.clone();
+                let reader_cache = Arc::clone(&cache);
+                let reader_anchor = fx.secondary.join("src/anchor.rs");
+                handles.push(std::thread::spawn(move || {
+                    let _ = started_tx.send(index);
+                    let backend = test_reader_backend(&reader_index, &reader_home, reader_cache);
+                    let result =
+                        read_secondary_symbol(&backend, &reader_anchor, SECONDARY_ANCHOR_FN);
+                    let _ = tx.send((index, result));
+                }));
+            }
+            for _ in 0..2 {
+                if started_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                    failures.push("load-error waiter did not start".to_string());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(250));
+            let moved = fx
+                .secondary
+                .with_file_name("secondary_moved_for_load_error_1025");
+            let renamed = match std::fs::rename(&fx.secondary, &moved) {
+                Ok(()) => true,
+                Err(error) => {
+                    failures.push(format!(
+                        "could not move secondary root to inject load failure: {error}"
+                    ));
+                    false
+                }
+            };
+            hold.release();
+            drop(tx);
+            match collect_reader_results(&rx, 3, Duration::from_secs(30)) {
+                Ok(results) => {
+                    for handle in handles {
+                        let _ = handle.join();
+                    }
+                    for (index, result) in results {
+                        if let Ok(value) = result {
+                            failures.push(format!(
+                                "load-error reader {index} answered instead of refusing: {value}"
+                            ));
+                        }
+                    }
+                }
+                Err(error) => failures.push(format!(
+                    "readers after injected load error did not all finish bounded: {error}"
+                )),
+            }
+            if renamed {
+                match std::fs::rename(&moved, &fx.secondary) {
+                    Ok(()) => {
+                        match run_reader_bounded(
+                            Arc::clone(&home_index),
+                            fx.home.clone(),
+                            Arc::clone(&cache),
+                            fx.secondary.join("src/anchor.rs"),
+                            SECONDARY_ANCHOR_FN,
+                            Duration::from_secs(20),
+                        ) {
+                            Ok(Ok(value)) => {
+                                if let Err(error) = assert_symbol_source(
+                                    &value,
+                                    SECONDARY_ANCHOR_SOURCE,
+                                    "read after injected load error",
+                                ) {
+                                    failures.push(error);
+                                }
+                            }
+                            Ok(Err(error)) => failures.push(format!(
+                                "read after injected load error failed instead of recovering: {error}"
+                            )),
+                            Err(error) => failures.push(format!(
+                                "read after injected load error hung instead of recovering: {error}"
+                            )),
+                        }
+                    }
+                    Err(error) => failures.push(format!(
+                        "could not restore secondary root after load-error injection: {error}"
+                    )),
+                }
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#1042 T3 leader failure waiter-release failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+}
+
+#[test]
+fn edits_during_every_scan_answer_with_at_most_one_own_load_per_reader() {
+    let _serial = serial_guard();
+    let fx = fixture_with_secondary_source_files(4);
+    fx.clean_secondary_state();
+    let home_index = LiveIndex::load(&fx.home).expect("load home index");
+    let cache = Arc::new(SharedCheckoutCache::new());
+    let canonical_secondary =
+        dunce::canonicalize(&fx.secondary).expect("canonical secondary checkout");
+    let mut failures = Vec::new();
+    let holds: Vec<_> = (0..3)
+        .map(|_| arm_hold_next_checkout_scan_for_test(&canonical_secondary))
+        .collect();
+
+    let leader_logs = Arc::new(Mutex::new(Vec::new()));
+    let (leader_tx, leader_rx) = mpsc::channel();
+    let leader_home = fx.home.clone();
+    let leader_index = Arc::clone(&home_index);
+    let leader_cache = Arc::clone(&cache);
+    let leader_anchor = fx.secondary.join("src/anchor.rs");
+    let leader_logs_thread = Arc::clone(&leader_logs);
+    let leader_handle = std::thread::spawn(move || {
+        let backend = test_reader_backend(&leader_index, &leader_home, leader_cache);
+        let result = with_info_capture(&leader_logs_thread, || {
+            read_secondary_symbol(&backend, &leader_anchor, SECONDARY_ANCHOR_FN)
+        });
+        let _ = leader_tx.send(result);
+    });
+
+    let reader2_logs = Arc::new(Mutex::new(Vec::new()));
+    let (reader2_tx, reader2_rx) = mpsc::channel();
+    let (reader2_started_tx, reader2_started_rx) = mpsc::channel();
+    let mut reader2_handle = None;
+    if holds[0].wait_until_scan_finished(Duration::from_secs(20)) {
+        let reader2_home = fx.home.clone();
+        let reader2_index = Arc::clone(&home_index);
+        let reader2_cache = Arc::clone(&cache);
+        let reader2_anchor = fx.secondary.join("src/anchor.rs");
+        let reader2_logs_thread = Arc::clone(&reader2_logs);
+        let handle = std::thread::spawn(move || {
+            let backend = test_reader_backend(&reader2_index, &reader2_home, reader2_cache);
+            let _ = reader2_started_tx.send(());
+            let result = with_info_capture(&reader2_logs_thread, || {
+                read_secondary_symbol(&backend, &reader2_anchor, SECONDARY_ANCHOR_FN)
+            });
+            let _ = reader2_tx.send(result);
+        });
+        reader2_handle = Some(handle);
+        if reader2_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .is_err()
+        {
+            failures.push("second reader did not start while leader was held".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        write_anchor_version(&fx, "11");
+        holds[0].release();
+    } else {
+        failures.push("leader did not reach its first scan hold".to_string());
+        holds[0].release();
+    }
+
+    if holds[1].wait_until_scan_finished(Duration::from_secs(20)) {
+        write_anchor_version(&fx, "222");
+        holds[1].release();
+    } else {
+        failures.push("leader or second reader did not reach scan hold 2".to_string());
+        holds[1].release();
+    }
+    if holds[2].wait_until_scan_finished(Duration::from_secs(20)) {
+        write_anchor_version(&fx, "3333");
+        holds[2].release();
+    } else {
+        failures.push("reader did not reach scan hold 3".to_string());
+        holds[2].release();
+    }
+    for hold in &holds {
+        hold.release();
+    }
+
+    let acceptable_leader: Vec<String> = ["1025", "11", "222", "3333"]
+        .iter()
+        .map(|addend| anchor_version_source(addend))
+        .collect();
+    match recv_bounded_result(
+        &leader_rx,
+        Duration::from_secs(30),
+        "leader edited during every scan",
+    ) {
+        Ok(Ok(value)) => {
+            if let Err(error) = assert_symbol_source_in(
+                &value,
+                &acceptable_leader,
+                "leader edited during every scan",
+            ) {
+                failures.push(error);
+            }
+        }
+        Ok(Err(error)) => failures.push(format!(
+            "leader refused after edits during every scan: {error}"
+        )),
+        Err(error) => failures.push(error),
+    }
+    let _ = leader_handle.join();
+
+    if let Some(handle) = reader2_handle {
+        match recv_bounded_result(
+            &reader2_rx,
+            Duration::from_secs(30),
+            "second reader edited during every scan",
+        ) {
+            Ok(Ok(value)) => {
+                if let Err(error) = assert_symbol_source(
+                    &value,
+                    &anchor_version_source("3333"),
+                    "second reader after edits during every scan",
+                ) {
+                    failures.push(error);
+                }
+            }
+            Ok(Err(error)) => failures.push(format!(
+                "second reader refused after edits during every scan: {error}"
+            )),
+            Err(error) => failures.push(error),
+        }
+        let _ = handle.join();
+    }
+
+    let leader_loads = checkout_load_log_count(&leader_logs);
+    if leader_loads > 1 {
+        failures.push(format!(
+            "leader needed {leader_loads} own loads while every scan was edited, expected at most 1"
+        ));
+    }
+    let reader2_loads = checkout_load_log_count(&reader2_logs);
+    if reader2_loads > 1 {
+        failures.push(format!(
+            "second reader needed {reader2_loads} own loads while every scan was edited, expected at most 1"
+        ));
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#1042 T4 edit-during-every-scan load-bound failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+}
+
+#[test]
+fn concurrent_readers_on_unchanged_tree_one_load_then_later_read_zero() {
+    let _serial = serial_guard();
+    let fx = fixture_with_secondary_source_files(4);
+    fx.clean_secondary_state();
+    let home_index = LiveIndex::load(&fx.home).expect("load home index");
+    let cache = Arc::new(SharedCheckoutCache::new());
+    let mut failures = Vec::new();
+    let barrier = Arc::new(Barrier::new(4));
+    let (tx, rx) = mpsc::channel();
+    let mut captures = Vec::new();
+    let mut handles = Vec::new();
+    for index in 0..4usize {
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        captures.push(Arc::clone(&logs));
+        let tx = tx.clone();
+        let barrier = Arc::clone(&barrier);
+        let reader_index = Arc::clone(&home_index);
+        let reader_home = fx.home.clone();
+        let reader_cache = Arc::clone(&cache);
+        let reader_anchor = fx.secondary.join("src/anchor.rs");
+        handles.push(std::thread::spawn(move || {
+            let backend = test_reader_backend(&reader_index, &reader_home, reader_cache);
+            barrier.wait();
+            let result = with_info_capture(&logs, || {
+                read_secondary_symbol(&backend, &reader_anchor, SECONDARY_ANCHOR_FN)
+            });
+            let _ = tx.send((index, result));
+        }));
+    }
+    drop(tx);
+    match collect_reader_results(&rx, 4, Duration::from_secs(30)) {
+        Ok(results) => {
+            for handle in handles {
+                let _ = handle.join();
+            }
+            for (index, result) in results {
+                match result {
+                    Ok(value) => {
+                        if let Err(error) = assert_symbol_source(
+                            &value,
+                            SECONDARY_ANCHOR_SOURCE,
+                            &format!("unchanged-tree concurrent reader {index}"),
+                        ) {
+                            failures.push(error);
+                        }
+                    }
+                    Err(error) => failures.push(format!(
+                        "unchanged-tree concurrent reader {index} failed: {error}"
+                    )),
+                }
+            }
+        }
+        Err(error) => failures.push(format!(
+            "unchanged-tree concurrent readers did not all finish bounded: {error}"
+        )),
+    }
+    let total_loads: usize = captures.iter().map(checkout_load_log_count).sum::<usize>();
+    if total_loads != 1 {
+        failures.push(format!(
+            "four concurrent readers on an unchanged tree used {total_loads} loads, expected 1"
+        ));
+    }
+
+    let later_logs = Arc::new(Mutex::new(Vec::new()));
+    let later_backend = test_reader_backend(&home_index, &fx.home, Arc::clone(&cache));
+    let later_result = with_info_capture(&later_logs, || {
+        read_secondary_symbol(
+            &later_backend,
+            &fx.secondary.join("src/anchor.rs"),
+            SECONDARY_ANCHOR_FN,
+        )
+    });
+    match later_result {
+        Ok(value) => {
+            if let Err(error) = assert_symbol_source(
+                &value,
+                SECONDARY_ANCHOR_SOURCE,
+                "later read on unchanged tree",
+            ) {
+                failures.push(error);
+            }
+        }
+        Err(error) => failures.push(format!("later read on unchanged tree failed: {error}")),
+    }
+    let later_loads = checkout_load_log_count(&later_logs);
+    if later_loads != 0 {
+        failures.push(format!(
+            "later read on an unchanged tree used {later_loads} loads, expected 0"
+        ));
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#1042 T5 unchanged-tree load-count failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+}
+
+#[test]
+fn named_file_bytes_changed_after_publish_force_one_load_and_changes_during_load_still_answer() {
+    let _serial = serial_guard();
+    let mut failures = Vec::new();
+
+    // Part A: named file's bytes change while a cached slot is being reused.
+    // The answer-byte check forces exactly one reload, and the answer matches disk.
+    {
+        let fx = fixture_with_secondary_source_files(4);
+        fx.clean_secondary_state();
+        let home_index = LiveIndex::load(&fx.home).expect("load home index");
+        let cache = Arc::new(SharedCheckoutCache::new());
+        let canonical_secondary =
+            dunce::canonicalize(&fx.secondary).expect("canonical secondary checkout");
+        let anchor_path = fx.secondary.join("src/anchor.rs");
+        let prime = test_reader_backend(&home_index, &fx.home, Arc::clone(&cache));
+        match read_secondary_symbol(&prime, &anchor_path, SECONDARY_ANCHOR_FN) {
+            Ok(value) => {
+                if let Err(error) = assert_symbol_source(
+                    &value,
+                    SECONDARY_ANCHOR_SOURCE,
+                    "prime for mismatched reuse",
+                ) {
+                    failures.push(error);
+                }
+            }
+            Err(error) => failures.push(format!("prime for mismatched reuse failed: {error}")),
+        }
+
+        let hold = arm_hold_next_checkout_scan_for_test(&canonical_secondary);
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let (handle, rx) = spawn_captured_symbol_reader(
+            Arc::clone(&home_index),
+            fx.home.clone(),
+            Arc::clone(&cache),
+            anchor_path,
+            SECONDARY_ANCHOR_FN,
+            Arc::clone(&logs),
+        );
+        if hold.wait_until_scan_finished(Duration::from_secs(20)) {
+            write_anchor_version(&fx, "2025");
+            hold.release();
+        } else {
+            failures.push("reused-checkout scan did not reach its hold".to_string());
+            hold.release();
+        }
+        match recv_bounded_result(
+            &rx,
+            Duration::from_secs(30),
+            "reused checkout with changed named file bytes",
+        ) {
+            Ok(Ok(value)) => {
+                if let Err(error) = assert_symbol_source(
+                    &value,
+                    &anchor_version_source("2025"),
+                    "reused checkout with changed named file bytes",
+                ) {
+                    failures.push(error);
+                }
+            }
+            Ok(Err(error)) => failures.push(format!(
+                "reused checkout with changed named file bytes failed: {error}"
+            )),
+            Err(error) => failures.push(error),
+        }
+        let _ = handle.join();
+        let loads = checkout_load_log_count(&logs);
+        if loads != 1 {
+            failures.push(format!(
+                "reused checkout with changed named file bytes used {loads} forced loads, expected exactly 1"
+            ));
+        }
+    }
+
+    // Part B: named file changes during the load and again before the answer
+    // check. The read must still answer (no refusal) and leave the slot
+    // unverified so the next read sees the last edit.
+    {
+        let fx = fixture_with_secondary_source_files(4);
+        fx.clean_secondary_state();
+        let home_index = LiveIndex::load(&fx.home).expect("load home index");
+        let cache = Arc::new(SharedCheckoutCache::new());
+        let canonical_secondary =
+            dunce::canonicalize(&fx.secondary).expect("canonical secondary checkout");
+        let anchor_path = fx.secondary.join("src/anchor.rs");
+        let holds: Vec<_> = (0..2)
+            .map(|_| arm_hold_next_checkout_scan_for_test(&canonical_secondary))
+            .collect();
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let (handle, rx) = spawn_captured_symbol_reader(
+            Arc::clone(&home_index),
+            fx.home.clone(),
+            Arc::clone(&cache),
+            anchor_path.clone(),
+            SECONDARY_ANCHOR_FN,
+            Arc::clone(&logs),
+        );
+        if holds[0].wait_until_scan_finished(Duration::from_secs(20)) {
+            write_anchor_version(&fx, "11");
+            holds[0].release();
+        } else {
+            failures
+                .push("changed-during-load reader did not reach pre-load scan hold".to_string());
+            holds[0].release();
+        }
+        if holds[1].wait_until_scan_finished(Duration::from_secs(20)) {
+            write_anchor_version(&fx, "222");
+            holds[1].release();
+        } else {
+            failures
+                .push("changed-during-load reader did not reach post-load scan hold".to_string());
+            holds[1].release();
+        }
+        for hold in &holds {
+            hold.release();
+        }
+        match recv_bounded_result(
+            &rx,
+            Duration::from_secs(30),
+            "named file changed during load and again before check",
+        ) {
+            Ok(Ok(value)) => {
+                let acceptable = vec![
+                    anchor_version_source("11"),
+                    anchor_version_source("222"),
+                ];
+                if let Err(error) = assert_symbol_source_in(
+                    &value,
+                    &acceptable,
+                    "named file changed during load and again before check",
+                ) {
+                    failures.push(error);
+                }
+            }
+            Ok(Err(error)) => failures.push(format!(
+                "read was refused when named file changed during load and again before check: {error}"
+            )),
+            Err(error) => failures.push(error),
+        }
+        let _ = handle.join();
+        let loads = checkout_load_log_count(&logs);
+        if loads != 1 {
+            failures.push(format!(
+                "fresh-load read with changed named file bytes used {loads} loads, expected exactly 1"
+            ));
+        }
+        match run_reader_bounded(
+            Arc::clone(&home_index),
+            fx.home.clone(),
+            Arc::clone(&cache),
+            anchor_path,
+            SECONDARY_ANCHOR_FN,
+            Duration::from_secs(20),
+        ) {
+            Ok(Ok(value)) => {
+                if let Err(error) = assert_symbol_source(
+                    &value,
+                    &anchor_version_source("222"),
+                    "next read after named file changed during load",
+                ) {
+                    failures.push(error);
+                }
+            }
+            Ok(Err(error)) => failures.push(format!(
+                "next read after named file changed during load failed: {error}"
+            )),
+            Err(error) => failures.push(error),
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#1042 T6 named-file byte-check failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+}
+
+#[test]
+fn forced_reader_does_not_consume_fingerprint_only_flight() {
+    let _serial = serial_guard();
+    let fx = fixture_with_secondary_source_files(4);
+    fx.clean_secondary_state();
+    let home_index = LiveIndex::load(&fx.home).expect("load home index");
+    let cache = Arc::new(SharedCheckoutCache::new());
+    let canonical_secondary =
+        dunce::canonicalize(&fx.secondary).expect("canonical secondary checkout");
+    let mut failures = Vec::new();
+    let anchor_path = fx.secondary.join("src/anchor.rs");
+    let bulk_path = fx.secondary.join("src/bulk_000.rs");
+
+    // Backend A keeps a cached secondary backend across two reads so the second
+    // read skips acquire and hits the answer-byte check directly.
+    let backend_a = test_reader_backend(&home_index, &fx.home, Arc::clone(&cache));
+    match read_secondary_symbol(&backend_a, &anchor_path, SECONDARY_ANCHOR_FN) {
+        Ok(value) => {
+            if let Err(error) = assert_symbol_source(
+                &value,
+                SECONDARY_ANCHOR_SOURCE,
+                "prime read for fingerprint-only flight",
+            ) {
+                failures.push(error);
+            }
+        }
+        Err(error) => failures.push(format!("prime read failed: {error}")),
+    }
+
+    let hold = arm_hold_next_checkout_scan_for_test(&canonical_secondary);
+    let b_logs = Arc::new(Mutex::new(Vec::new()));
+    let (b_handle, b_rx) = spawn_captured_symbol_reader(
+        Arc::clone(&home_index),
+        fx.home.clone(),
+        Arc::clone(&cache),
+        bulk_path,
+        "bulk_fn_00000",
+        Arc::clone(&b_logs),
+    );
+
+    let a_logs = Arc::new(Mutex::new(Vec::new()));
+    let (a_tx, a_rx) = mpsc::channel();
+    let mut a_handle = None;
+    if hold.wait_until_scan_finished(Duration::from_secs(20)) {
+        write_anchor_version(&fx, "2025");
+        let a_logs_thread = Arc::clone(&a_logs);
+        let a_anchor = anchor_path.clone();
+        let handle = std::thread::spawn(move || {
+            let result = with_info_capture(&a_logs_thread, || {
+                read_secondary_symbol(&backend_a, &a_anchor, SECONDARY_ANCHOR_FN)
+            });
+            let _ = a_tx.send(result);
+        });
+        a_handle = Some(handle);
+        std::thread::sleep(Duration::from_millis(150));
+        hold.release();
+    } else {
+        failures.push("fingerprint-only flight did not reach its scan hold".to_string());
+        hold.release();
+    }
+    hold.release();
+
+    match recv_bounded_result(&b_rx, Duration::from_secs(30), "fingerprint-only B reader") {
+        Ok(Ok(value)) => {
+            let source = value
+                .as_array()
+                .and_then(|rows| rows.first())
+                .and_then(|row| row["source"].as_str())
+                .unwrap_or_default();
+            if !source.contains("pub fn bulk_fn_00000()") {
+                failures.push(format!(
+                    "fingerprint-only B reader returned unexpected bulk source: {value}"
+                ));
+            }
+        }
+        Ok(Err(error)) => failures.push(format!("fingerprint-only B reader failed: {error}")),
+        Err(error) => failures.push(error),
+    }
+    let _ = b_handle.join();
+
+    if let Some(handle) = a_handle {
+        match recv_bounded_result(&a_rx, Duration::from_secs(30), "forced A reader") {
+            Ok(Ok(value)) => {
+                if let Err(error) = assert_symbol_source(
+                    &value,
+                    &anchor_version_source("2025"),
+                    "forced reader after fingerprint-only flight",
+                ) {
+                    failures.push(error);
+                }
+            }
+            Ok(Err(error)) => failures.push(format!("forced reader failed: {error}")),
+            Err(error) => failures.push(error),
+        }
+        let _ = handle.join();
+        let a_loads = checkout_load_log_count(&a_logs);
+        if a_loads != 1 {
+            failures.push(format!(
+                "forced reader used {a_loads} loads, expected exactly 1"
+            ));
+        }
+    }
+    let b_loads = checkout_load_log_count(&b_logs);
+    if b_loads != 0 {
+        failures.push(format!(
+            "fingerprint-only flight leader used {b_loads} loads, expected 0"
+        ));
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#1042 T7 forced-reader flight-consumption failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+}
+
+#[test]
+fn root_replaced_during_load_is_still_refused() {
+    let _serial = serial_guard();
+    let fx = fixture_with_secondary_source_files(4);
+    fx.clean_secondary_state();
+    let home_index = LiveIndex::load(&fx.home).expect("load home index");
+    let cache = Arc::new(SharedCheckoutCache::new());
+    let canonical_secondary =
+        dunce::canonicalize(&fx.secondary).expect("canonical secondary checkout");
+    let mut failures = Vec::new();
+    let holds: Vec<_> = (0..2)
+        .map(|_| arm_hold_next_checkout_scan_for_test(&canonical_secondary))
+        .collect();
+    let (tx, rx) = mpsc::channel();
+    let reader_home = fx.home.clone();
+    let reader_index = Arc::clone(&home_index);
+    let reader_cache = Arc::clone(&cache);
+    let reader_anchor = fx.secondary.join("src/anchor.rs");
+    let handle = std::thread::spawn(move || {
+        let backend = test_reader_backend(&reader_index, &reader_home, reader_cache);
+        let _ = tx.send(read_secondary_symbol(
+            &backend,
+            &reader_anchor,
+            SECONDARY_ANCHOR_FN,
+        ));
+    });
+
+    let mut root_replaced = false;
+    if holds[0].wait_until_scan_finished(Duration::from_secs(20)) {
+        holds[0].release();
+        if holds[1].wait_until_scan_finished(Duration::from_secs(20)) {
+            let moved = fx
+                .secondary
+                .with_file_name("secondary_moved_root_replace_1025");
+            match std::fs::rename(&fx.secondary, &moved) {
+                Ok(()) => {
+                    let created = std::fs::create_dir_all(fx.secondary.join("src"));
+                    if let Err(error) = created {
+                        failures.push(format!(
+                            "could not create replacement root during load: {error}"
+                        ));
+                    } else {
+                        write_file(
+                            &fx.secondary,
+                            "src/anchor.rs",
+                            &format!("{}\n", anchor_version_source("9999")),
+                        );
+                        root_replaced = true;
+                    }
+                }
+                Err(error) => failures.push(format!(
+                    "could not replace secondary root during load: {error}"
+                )),
+            }
+            holds[1].release();
+        } else {
+            failures.push("root-replacement flight did not reach post-load scan hold".to_string());
+            holds[1].release();
+        }
+    } else {
+        failures.push("root-replacement flight did not reach pre-load scan hold".to_string());
+        holds[0].release();
+        holds[1].release();
+    }
+    for hold in &holds {
+        hold.release();
+    }
+
+    match recv_bounded_result(&rx, Duration::from_secs(30), "root replaced during load") {
+        Ok(Ok(value)) => {
+            if root_replaced {
+                failures.push(format!(
+                    "root replaced during load returned a source instead of a refusal: {value}"
+                ));
+            }
+        }
+        Ok(Err(error)) => {
+            if root_replaced && !error.contains("The checkout root changed during read admission") {
+                failures.push(format!(
+                    "root replaced during load refused with unexpected error: {error}"
+                ));
+            }
+        }
+        Err(error) => failures.push(error),
+    }
+    let _ = handle.join();
+
+    assert!(
+        failures.is_empty(),
+        "#1042 T8 root-replacement failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+}
