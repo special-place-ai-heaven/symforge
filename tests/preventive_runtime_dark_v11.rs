@@ -1883,7 +1883,7 @@ const WORKFLOW_FINGERPRINTS: &[(&str, &str)] = &[
     ("ci.yml", "9e65ab3f652bd796:53424"),
     // Refreshed 2026-11-30 for release.yml runner-plan, ci_prepare, zccache 1.15.6,
     // nextest, and verified release-please version-bump skip; census 100/50/2, no doctests.
-    ("release.yml", "7d98ca23d21e3265:125966"),
+    ("release.yml", "2da9ba39961353e8:126888"),
 ];
 
 /// The repo's cargo config, verbatim. Pinned rather than parsed: an
