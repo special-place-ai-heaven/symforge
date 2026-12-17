@@ -441,7 +441,9 @@ impl StelLedgerStore {
         if let Self::Sqlite(store) = self
             && let Err(err) = store.record(event)
         {
-            tracing::warn!("stel ledger record dropped (D5: lossy only under sustained write contention; calibration is median-robust): {err:#}");
+            tracing::warn!(
+                "stel ledger record dropped (D5: lossy only under sustained write contention; calibration is median-robust): {err:#}"
+            );
         }
     }
 
