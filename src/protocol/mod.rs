@@ -400,23 +400,19 @@ fn proxy_call_has_replay_key(tool_name: &str, value: &serde_json::Value) -> bool
         )
 }
 
-/// True only when the transport failure proves the request never reached the
-/// daemon's tool handler: the TCP connection was never established, or the
-/// daemon answered a pre-dispatch 4xx (unknown session, bad request, auth, or
-/// code-query revision mismatch). A reset, EOF, timeout, or 5xx leaves the
-/// write outcome ambiguous and must never license a blind resend.
+/// True only when the transport failure proves the request never left this
+/// process: the connection attempt itself failed before any request bytes
+/// could be sent. An HTTP status is never proof of pre-dispatch: a relay or
+/// gateway can return 4xx/409 after forwarding, and the daemon can return a
+/// post-dispatch error status after the write started (including an
+/// `index_folder` handler failure after opening/checkpointing a project).
+/// Resets, EOF, timeouts, and every HTTP status remain ambiguous and must
+/// never license a blind resend.
 fn daemon_error_definitely_not_sent(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
-        let Some(reqwest_error) = cause.downcast_ref::<reqwest::Error>() else {
-            return false;
-        };
-        if reqwest_error.is_connect() {
-            return true;
-        }
-        reqwest_error.is_status()
-            && reqwest_error
-                .status()
-                .is_some_and(|status| matches!(status.as_u16(), 400 | 401 | 404 | 409))
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_connect)
     })
 }
 
@@ -1566,20 +1562,24 @@ impl SymForgeServer {
                 .map(|attempt| attempt.elapsed() < DAEMON_RECONNECT_COOLDOWN)
                 .unwrap_or(false);
             if cooling {
+                if write_call && write_may_have_run {
+                    tracing::warn!(
+                        tool = tool_name,
+                        "ambiguous write failed during reconnect cooldown; refusing local fallback"
+                    );
+                    return Some(write_outcome_unknown_error(tool_name, false));
+                }
                 if write_call {
                     tracing::warn!(
                         tool = tool_name,
-                        "write failed during reconnect cooldown; refusing local fallback"
+                        "write certainly not sent during reconnect cooldown; allowing safe local fallback"
                     );
-                    if write_may_have_run {
-                        return Some(write_outcome_unknown_error(tool_name, false));
-                    }
-                    return Some(write_not_sent_error(tool_name));
+                } else {
+                    tracing::warn!(
+                        tool = tool_name,
+                        "daemon proxy probe failed while degraded (reconnect cooldown active), falling back to local execution"
+                    );
                 }
-                tracing::warn!(
-                    tool = tool_name,
-                    "daemon proxy probe failed while degraded (reconnect cooldown active), falling back to local execution"
-                );
                 if let Some(refusal) = local_fallback_refusal.clone() {
                     result_status::clear_project_evidence();
                     // A routing refusal: the request named a project this lane

@@ -41,6 +41,8 @@ const BASIC_SOURCE: &str = "pub fn alpha() -> i32 {\n    let marker = \"alpha_ma
 enum FaultAction {
     DropAfterCommit,
     DropWhileWorking,
+    StatusAfterCommit(u16),
+    StatusWhileWorking(u16),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -435,6 +437,91 @@ async fn handle_relay_connection(
             // Close the client connection without returning the committed response.
             drop(stream);
         }
+        Some(FaultAction::StatusAfterCommit(status)) => {
+            match forward_upstream(&client, upstream_port, &method, &path, &headers, &body).await {
+                Ok(reply) => {
+                    let probe = probe_path.as_deref().and_then(probe_state);
+                    let response_text = String::from_utf8_lossy(&reply.body).to_string();
+                    update_entry(&inner, idx, |entry| {
+                        entry.upstream_status = Some(reply.status);
+                        entry.upstream_response = Some(response_text);
+                        entry.probe_state = probe;
+                        entry.upstream_done = true;
+                        entry.upstream_done_at = Some(SystemTime::now());
+                        entry.client_closed_at = Some(SystemTime::now());
+                    });
+                }
+                Err(error) => {
+                    update_entry(&inner, idx, |entry| {
+                        entry.upstream_response = Some(format!("relay upstream error: {error}"));
+                        entry.upstream_done = true;
+                        entry.upstream_done_at = Some(SystemTime::now());
+                        entry.client_closed_at = Some(SystemTime::now());
+                    });
+                }
+            }
+            // Replace the committed upstream response with a bare 4xx so the
+            // proxy cannot tell that the daemon already ran the write.
+            write_http_response(
+                &mut stream,
+                status,
+                &[("Content-Type".to_string(), "text/plain".to_string())],
+                b"simulated relay 4xx after upstream completed",
+            )
+            .await;
+        }
+        Some(FaultAction::StatusWhileWorking(status)) => {
+            let task_inner = Arc::clone(&inner);
+            let task_probe = probe_path.clone();
+            let task_headers = headers.clone();
+            let task_body = body.clone();
+            let task_method = method.clone();
+            let task_path = path.clone();
+            let task_client = client.clone();
+            tokio::spawn(async move {
+                let result = forward_upstream(
+                    &task_client,
+                    upstream_port,
+                    &task_method,
+                    &task_path,
+                    &task_headers,
+                    &task_body,
+                )
+                .await;
+                match result {
+                    Ok(reply) => {
+                        let probe = task_probe.as_deref().and_then(probe_state);
+                        let response_text = String::from_utf8_lossy(&reply.body).to_string();
+                        update_entry(&task_inner, idx, |entry| {
+                            entry.upstream_status = Some(reply.status);
+                            entry.upstream_response = Some(response_text);
+                            entry.probe_state = probe;
+                            entry.upstream_done = true;
+                            entry.upstream_done_at = Some(SystemTime::now());
+                        });
+                    }
+                    Err(error) => {
+                        update_entry(&task_inner, idx, |entry| {
+                            entry.upstream_response =
+                                Some(format!("relay upstream error: {error}"));
+                            entry.upstream_done = true;
+                            entry.upstream_done_at = Some(SystemTime::now());
+                        });
+                    }
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            update_entry(&inner, idx, |entry| {
+                entry.client_closed_at = Some(SystemTime::now());
+            });
+            write_http_response(
+                &mut stream,
+                status,
+                &[("Content-Type".to_string(), "text/plain".to_string())],
+                b"simulated relay 4xx while upstream was working",
+            )
+            .await;
+        }
         Some(FaultAction::DropWhileWorking) => {
             let task_inner = Arc::clone(&inner);
             let task_probe = probe_path.clone();
@@ -597,7 +684,7 @@ impl McpClient {
 struct Harness {
     project: TempDir,
     daemon_home: TempDir,
-    daemon: DaemonHandle,
+    daemon: Option<DaemonHandle>,
     relay: Option<Relay>,
     relay_port: u16,
     session: DaemonSessionClient,
@@ -671,7 +758,7 @@ impl Harness {
         Self {
             project,
             daemon_home,
-            daemon,
+            daemon: Some(daemon),
             relay: Some(relay),
             relay_port: session.port().expect("relay port"),
             session,
@@ -683,6 +770,22 @@ impl Harness {
         self.relay.as_ref().expect("relay present")
     }
 
+    fn daemon_port(&self) -> u16 {
+        self.daemon.as_ref().expect("daemon running").port
+    }
+
+    fn stop_daemon(&mut self) {
+        if let Some(daemon) = self.daemon.take() {
+            let _ = daemon.shutdown_tx.send(());
+        }
+    }
+
+    async fn shutdown_relay(&mut self) {
+        if let Some(relay) = self.relay.take() {
+            relay.shutdown().await;
+        }
+    }
+
     fn source(&self) -> String {
         std::fs::read_to_string(self.project.path().join("src/lib.rs")).expect("read source")
     }
@@ -690,7 +793,9 @@ impl Harness {
     async fn finish(mut self) {
         self.mcp.close().await;
         let _ = self.session.close().await;
-        let _ = self.daemon.shutdown_tx.send(());
+        if let Some(daemon) = self.daemon.take() {
+            let _ = daemon.shutdown_tx.send(());
+        }
         if let Some(relay) = self.relay.take() {
             relay.shutdown().await;
         }
@@ -716,6 +821,23 @@ fn set_recorded_port(daemon_home: &Path, port: u16) {
     );
 }
 
+async fn wait_for_port_closed(port: u16) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "port {port} did not close within 5s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Response classification helpers
 // ---------------------------------------------------------------------------
@@ -736,6 +858,10 @@ fn has_uncertain_warning(text: &str) -> bool {
         "check repository",
         "check the repository",
         "check your file",
+        "check state",
+        "check the state",
+        "check project state",
+        "check the project state",
         "before retry",
         "before you retry",
         "before attempting",
@@ -1519,7 +1645,7 @@ async fn connection_refused_before_request_is_sent_retries_safely() {
     let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
 
     let mut harness = Harness::start(&[("src/lib.rs", BASIC_SOURCE)]).await;
-    let upstream_port = harness.daemon.port;
+    let upstream_port = harness.daemon_port();
     // Put a fresh relay on a new port and point daemon discovery at it; the old
     // relay listener is closed, so the first write attempt is connect-refused
     // before any request bytes can reach the daemon.
@@ -1626,4 +1752,427 @@ async fn reads_still_recover_automatically_after_a_lost_response() {
         "code-query read should be retried once on the fresh session: {entries:?}"
     );
     code.finish().await;
+}
+
+#[tokio::test]
+async fn relay_4xx_after_committed_write_is_not_proof_of_pre_dispatch() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+
+    let mut failures = Vec::new();
+    for status in [400_u16, 401, 404, 409] {
+        let mut harness = Harness::start(&[("src/lib.rs", BASIC_SOURCE)]).await;
+        harness.relay().add_rule(
+            "/tools/insert_symbol",
+            FaultAction::StatusAfterCommit(status),
+            None,
+        );
+        let reply = harness
+            .mcp
+            .call(
+                "insert_symbol",
+                json!({
+                    "path": "src/lib.rs",
+                    "name": "anchor",
+                    "content": format!("pub fn inserted_once_{status}() -> i32 {{ 3 }}"),
+                    "position": "after"
+                }),
+            )
+            .await;
+        harness
+            .relay()
+            .wait_upstream_idle(Duration::from_secs(10))
+            .await;
+        let entries = harness.relay().entries();
+        let target = target_entries(&entries, "/tools/insert_symbol");
+        let delivered = target.iter().filter(|entry| entry.delivered).count();
+        let marker = format!("pub fn inserted_once_{status}");
+        let count = harness.source().matches(&marker).count();
+        let warning = has_uncertain_warning(&reply.text);
+        let failure_text = looks_like_failure(&reply);
+        harness.finish().await;
+        if count != 1 || (!warning && !failure_text) {
+            failures.push(format!(
+                "4xx={status}: marker_count={count} expected=1 delivered={delivered} is_error={} warning={warning} text={}",
+                reply.is_error, reply.text
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "relay 4xx after a committed write must not be treated as proof of pre-dispatch:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn relay_4xx_while_daemon_is_working_does_not_duplicate_batch_insert() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+
+    let mut failures = Vec::new();
+    for status in [400_u16, 401, 404, 409] {
+        let mut source = String::new();
+        let mut targets = Vec::new();
+        for i in 0..300 {
+            source.push_str(&format!("pub fn sym_{i:03}() -> i32 {{ {i} }}\n"));
+            targets.push(json!({"path": "src/lib.rs", "name": format!("sym_{i:03}")}));
+        }
+        let mut harness = Harness::start(&[("src/lib.rs", source.as_str())]).await;
+        harness.relay().add_rule(
+            "/tools/batch_insert",
+            FaultAction::StatusWhileWorking(status),
+            None,
+        );
+        let marker = format!("working_marker_{status}");
+        let reply = harness
+            .mcp
+            .call(
+                "batch_insert",
+                json!({
+                    "content": format!("pub fn {marker}() -> i32 {{ 21 }}"),
+                    "position": "after",
+                    "targets": targets
+                }),
+            )
+            .await;
+        harness
+            .relay()
+            .wait_upstream_idle(Duration::from_secs(20))
+            .await;
+        let entries = harness.relay().entries();
+        let target = target_entries(&entries, "/tools/batch_insert");
+        let delivered = target.iter().filter(|entry| entry.delivered).count();
+        let closed_before_done = entries
+            .iter()
+            .find(|entry| entry.action == Some(FaultAction::StatusWhileWorking(status)))
+            .map(|entry| {
+                entry
+                    .client_closed_at
+                    .zip(entry.upstream_done_at)
+                    .map(|(closed, done)| closed <= done)
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        let count = harness
+            .source()
+            .matches(&format!("pub fn {marker}"))
+            .count();
+        let warning = has_uncertain_warning(&reply.text);
+        let failure_text = looks_like_failure(&reply);
+        harness.finish().await;
+        if count != 300 || (!warning && !failure_text) || !closed_before_done {
+            failures.push(format!(
+                "4xx={status}: marker_count={count} expected=300 delivered={delivered} closed_before_done={closed_before_done} is_error={} warning={warning} text={}",
+                reply.is_error, reply.text
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "relay 4xx while the daemon was still working must not duplicate batch_insert:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn nested_code_execute_batch_edit_with_409_after_commit_does_not_duplicate() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("code");
+    let _tools = stel_surface_env::EnvVarGuard::set("SYMFORGE_TOOLS", "code_execute,batch_edit");
+
+    let mut harness = Harness::start(&[("src/lib.rs", BASIC_SOURCE)]).await;
+    harness.relay().add_rule(
+        "/tools/batch_edit",
+        FaultAction::StatusAfterCommit(409),
+        None,
+    );
+    let code = r#"out = batch_edit(edits=["src/lib.rs::anchor => insert_after pub fn nested_batch_once() -> i32 { 15 }"])
+{"result": out}"#;
+    let reply = harness
+        .mcp
+        .call("code_execute", json!({"code": code}))
+        .await;
+    harness
+        .relay()
+        .wait_upstream_idle(Duration::from_secs(10))
+        .await;
+    let entries = harness.relay().entries();
+    let target = target_entries(&entries, "/tools/batch_edit");
+    let delivered = target.iter().filter(|entry| entry.delivered).count();
+    let count = harness.source().matches("pub fn nested_batch_once").count();
+    let warning = has_uncertain_warning(&reply.text);
+    let failure_text = looks_like_failure(&reply);
+    harness.finish().await;
+    assert_eq!(
+        count, 1,
+        "nested batch_edit with 409 after commit must apply once, not duplicate; delivered={delivered} is_error={} warning={warning} text={}",
+        reply.is_error, reply.text
+    );
+    assert!(
+        warning || failure_text,
+        "nested batch_edit with 409 after commit must not be a plain success; is_error={} text={}",
+        reply.is_error,
+        reply.text
+    );
+}
+
+#[tokio::test]
+async fn keyed_large_index_folder_in_flight_replay_is_truthful_and_applies_once() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+
+    let mut harness = Harness::start(&[("src/lib.rs", BASIC_SOURCE)]).await;
+    let sibling = TempDir::new().expect("large sibling tempdir");
+    std::fs::create_dir_all(sibling.path().join("src")).expect("sibling src dir");
+    for i in 0..600 {
+        std::fs::write(
+            sibling.path().join(format!("src/mod_{i:03}.rs")),
+            format!("pub fn big_{i:03}() -> i32 {{ {i} }}\n"),
+        )
+        .expect("write sibling file");
+    }
+    let sibling_path = sibling.path().display().to_string();
+    let sibling_name = sibling
+        .path()
+        .file_name()
+        .expect("sibling basename")
+        .to_string_lossy()
+        .to_string();
+    harness
+        .relay()
+        .add_rule("/tools/index_folder", FaultAction::DropWhileWorking, None);
+    let reply = harness
+        .mcp
+        .call(
+            "index_folder",
+            json!({
+                "path": sibling_path,
+                "add": true,
+                "idempotency_key": "fix2-big-keyed-index"
+            }),
+        )
+        .await;
+    harness
+        .relay()
+        .wait_upstream_idle(Duration::from_secs(30))
+        .await;
+    let entries = harness.relay().entries();
+    let target = target_entries(&entries, "/tools/index_folder");
+    let delivered = target.iter().filter(|entry| entry.delivered).count();
+    let upstream_statuses: Vec<Option<u16>> =
+        target.iter().map(|entry| entry.upstream_status).collect();
+    let b_projects = harness
+        .daemon
+        .as_ref()
+        .expect("daemon running")
+        .state
+        .list_projects()
+        .into_iter()
+        .filter(|project| project.project_name == sibling_name)
+        .count();
+    let warning = has_uncertain_warning(&reply.text);
+    let failure_text = looks_like_failure(&reply);
+    let plain_success = !reply.is_error && !warning && !failure_text;
+    let truthful = if plain_success {
+        reply.text.contains("Indexed ")
+    } else {
+        warning || failure_text
+    };
+    harness.finish().await;
+    assert_eq!(
+        b_projects, 1,
+        "large keyed index_folder must add the sibling once; delivered={delivered} upstream_statuses={upstream_statuses:?} text={}",
+        reply.text
+    );
+    assert!(
+        truthful,
+        "large keyed index_folder in-flight replay must not be a plain success wrapping Index failed; is_error={} warning={warning} failure={failure_text} delivered={delivered} upstream_statuses={upstream_statuses:?} text={}",
+        reply.is_error, reply.text
+    );
+}
+
+#[tokio::test]
+async fn degraded_cooldown_applies_definitely_unsent_home_write_once_locally() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _autospawn = stel_surface_env::EnvVarGuard::set("SYMFORGE_DAEMON_AUTOSPAWN", "off");
+
+    let mut harness = Harness::start(&[("src/lib.rs", BASIC_SOURCE)]).await;
+    let daemon_port = harness.daemon_port();
+    let relay_port = harness.relay_port;
+    harness.stop_daemon();
+    harness.shutdown_relay().await;
+    wait_for_port_closed(daemon_port).await;
+    wait_for_port_closed(relay_port).await;
+
+    // The read enters degraded + reconnect cooldown and succeeds from the
+    // adapter's local HOME index.
+    let read = harness
+        .mcp
+        .call("search_symbols", json!({"query": "alpha"}))
+        .await;
+    assert!(
+        !looks_like_failure(&read) && read.text.contains("alpha"),
+        "degraded read must still succeed from local HOME: {}",
+        read.text
+    );
+
+    // With the daemon gone, the write connection is refused before any bytes
+    // are sent: it is safe to apply once against local HOME.
+    let reply = harness
+        .mcp
+        .call(
+            "insert_symbol",
+            json!({
+                "path": "src/lib.rs",
+                "name": "anchor",
+                "content": "pub fn degraded_local_once() -> i32 { 51 }",
+                "position": "after"
+            }),
+        )
+        .await;
+    let count = harness
+        .source()
+        .matches("pub fn degraded_local_once")
+        .count();
+    let warning = has_uncertain_warning(&reply.text);
+    let failure_text = looks_like_failure(&reply);
+    harness.finish().await;
+    assert!(
+        !warning && !failure_text,
+        "a write refused before sending must apply locally once on degraded cooldown; got: {}",
+        reply.text
+    );
+    assert_eq!(
+        count, 1,
+        "degraded cooldown home write must be applied exactly once"
+    );
+}
+
+#[tokio::test]
+async fn degraded_cooldown_keeps_ambiguous_write_unknown() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _autospawn = stel_surface_env::EnvVarGuard::set("SYMFORGE_DAEMON_AUTOSPAWN", "off");
+
+    let mut harness = Harness::start(&[("src/lib.rs", BASIC_SOURCE)]).await;
+    let daemon_port = harness.daemon_port();
+    harness.stop_daemon();
+    wait_for_port_closed(daemon_port).await;
+    // Keep the relay alive so a write reaches the wire and receives an
+    // upstream transport failure (502) rather than a connect refusal.
+    let read = harness
+        .mcp
+        .call("search_symbols", json!({"query": "alpha"}))
+        .await;
+    assert!(
+        !looks_like_failure(&read) && read.text.contains("alpha"),
+        "degraded read must still succeed from local HOME: {}",
+        read.text
+    );
+    let reply = harness
+        .mcp
+        .call(
+            "insert_symbol",
+            json!({
+                "path": "src/lib.rs",
+                "name": "anchor",
+                "content": "pub fn degraded_ambiguous_once() -> i32 { 52 }",
+                "position": "after"
+            }),
+        )
+        .await;
+    let count = harness
+        .source()
+        .matches("pub fn degraded_ambiguous_once")
+        .count();
+    let warning = has_uncertain_warning(&reply.text);
+    harness.finish().await;
+    assert_eq!(
+        count, 0,
+        "an ambiguous degraded write must not be applied locally; got: {}",
+        reply.text
+    );
+    assert!(
+        warning,
+        "an ambiguous degraded write must keep outcome unknown/check state; got is_error={} text={}",
+        reply.is_error, reply.text
+    );
+}
+
+#[tokio::test]
+async fn keyed_replay_unavailable_message_says_outcome_unknown_or_check_state() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+
+    let mut harness = Harness::start(&[("src/lib.rs", BASIC_SOURCE)]).await;
+    let placement =
+        symforge::live_index::persist::project_local_state_placement(harness.project.path())
+            .expect("project placement");
+    let project_state = match placement {
+        symforge::domain::StatePlacement::ProjectLocal { directory } => directory,
+        other => panic!("fixture placement must be project-local: {other:?}"),
+    };
+    let key = "fix2-reserved-replay-key";
+    let content = "pub fn reserved_replay_once() -> i32 { 61 }";
+    let request_without_key = json!({
+        "project": null,
+        "path": "src/lib.rs",
+        "name": "anchor",
+        "kind": null,
+        "symbol_line": null,
+        "content": content,
+        "position": "after",
+        "dry_run": null,
+        "working_directory": null
+    });
+    let start = symforge::idempotency::begin_tool_replay_verified(
+        &project_state,
+        "insert_symbol",
+        key,
+        &request_without_key,
+    )
+    .expect("pre-reserve keyed insert_symbol record");
+    assert!(
+        matches!(start, symforge::idempotency::ReplayStart::FirstExecution(_)),
+        "fixture must create a fresh reserved replay record"
+    );
+    // Leave the record Reserved (no complete/fail) so the daemon answers with
+    // its replay-unavailable refusal rather than replaying a stored result.
+    let reply = harness
+        .mcp
+        .call(
+            "insert_symbol",
+            json!({
+                "path": "src/lib.rs",
+                "name": "anchor",
+                "content": content,
+                "position": "after",
+                "idempotency_key": key
+            }),
+        )
+        .await;
+    let count = harness
+        .source()
+        .matches("pub fn reserved_replay_once")
+        .count();
+    let warning = has_uncertain_warning(&reply.text);
+    harness.finish().await;
+    assert_eq!(
+        count, 0,
+        "a replay-unavailable refusal must not apply the write; got: {}",
+        reply.text
+    );
+    assert!(
+        warning,
+        "keyed replay-unavailable message must say outcome unknown/check state; got is_error={} text={}",
+        reply.is_error, reply.text
+    );
 }
