@@ -127,7 +127,7 @@
       "is_error": true,
       "name": "refused replay",
       "outcome": "invalid_request",
-      "plain_text": "Error: Idempotency replay unavailable: stored operation requires reconciliation.",
+      "plain_text": "Error: Idempotency replay unavailable: stored operation requires reconciliation; outcome unknown (the operation may have run). Check repository state before trying again.",
       "replay": false,
       "request": {
         "apply": true,

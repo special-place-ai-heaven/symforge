@@ -339,6 +339,114 @@ fn disabled_analytics_recorder(
     crate::analytics::AnalyticsRecorder::disabled(default_analytics_db_path(project_state_dir))
 }
 
+/// Lenient bool used only to classify a proxy request as a preview/read vs a
+/// committed write. Unknown/malformed values conservatively keep the caller's
+/// default; the tool's own strict argument decoder makes the real decision.
+fn proxy_arg_bool(value: &serde_json::Value, key: &str, default: bool) -> bool {
+    match value.get(key) {
+        None | Some(serde_json::Value::Null) => default,
+        Some(serde_json::Value::Bool(flag)) => *flag,
+        Some(serde_json::Value::String(text)) => match text.as_str() {
+            "true" | "1" => true,
+            "false" | "0" | "" => false,
+            _ => default,
+        },
+        _ => default,
+    }
+}
+
+/// Every tool routed through `proxy_tool_call` that can write source or
+/// persistent index/workflow state. Kept next to the proxy seam so a new write
+/// tool cannot silently inherit the read path's blind reconnect-and-retry.
+fn proxy_call_is_write(tool_name: &str, value: &serde_json::Value) -> bool {
+    match tool_name {
+        "replace_symbol_body"
+        | "insert_symbol"
+        | "delete_symbol"
+        | "edit_within_symbol"
+        | "batch_edit"
+        | "batch_rename"
+        | "batch_insert" => !proxy_arg_bool(value, "dry_run", false),
+        "symforge_edit" => proxy_arg_bool(value, "apply", false),
+        "index_folder" | "checkpoint_now" | "analyze_file_impact" | "code_execute" => true,
+        "curate_knowledge" => proxy_arg_bool(value, "apply", false),
+        "secret_remediate" => !proxy_arg_bool(value, "preview", true),
+        _ => false,
+    }
+}
+
+/// Whether the daemon's existing idempotency-key replay guard covers this
+/// write as sent. Keyless writes have no replay guard and must not be resent
+/// after an ambiguous transport failure.
+fn proxy_call_has_replay_key(tool_name: &str, value: &serde_json::Value) -> bool {
+    let has_key = value
+        .get("idempotency_key")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|key| !key.is_empty());
+    has_key
+        && matches!(
+            tool_name,
+            "replace_symbol_body"
+                | "insert_symbol"
+                | "delete_symbol"
+                | "edit_within_symbol"
+                | "batch_edit"
+                | "batch_rename"
+                | "batch_insert"
+                | "symforge_edit"
+                | "index_folder"
+                | "curate_knowledge"
+                | "secret_remediate"
+        )
+}
+
+/// True only when the transport failure proves the request never left this
+/// process: the connection attempt itself failed before any request bytes
+/// could be sent. An HTTP status is never proof of pre-dispatch: a relay or
+/// gateway can return 4xx/409 after forwarding, and the daemon can return a
+/// post-dispatch error status after the write started (including an
+/// `index_folder` handler failure after opening/checkpointing a project).
+/// Resets, EOF, timeouts, and every HTTP status remain ambiguous and must
+/// never license a blind resend.
+fn daemon_error_definitely_not_sent(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_connect)
+    })
+}
+
+fn write_outcome_unknown_error(tool_name: &str, retried: bool) -> String {
+    let resolution = if retried {
+        "The replay retry also failed; the write may still have run once."
+    } else {
+        "The write was not retried automatically."
+    };
+    format!(
+        "Error: daemon_transport: {tool_name} may have reached the daemon before the connection was lost; outcome unknown (the operation may have run). {resolution} Check repository state before trying again."
+    )
+}
+
+fn write_not_sent_error(tool_name: &str) -> String {
+    format!(
+        "Error: daemon_transport: {tool_name} was not sent to the daemon and the connection could not be restored; the proxy refused local fallback. It is safe to retry after the daemon reconnects."
+    )
+}
+
+/// Older daemons replayed a failed keyed `index_folder` record as HTTP 200
+/// plain text (`Index failed: ...`). Never accept that body as a successful
+/// retry result: convert it to an explicit unknown-outcome error.
+fn replay_failure_result(tool_name: &str, result: &str) -> Option<String> {
+    let trimmed = result.trim_start();
+    if !trimmed.starts_with("Index failed:") {
+        return None;
+    }
+    let detail = trimmed.lines().next().unwrap_or(trimmed);
+    Some(format!(
+        "Error: daemon_transport: {tool_name} may have run before the connection was lost; outcome unknown (the operation may have run). The daemon replay returned a failed result ({detail}). Check repository state before trying again."
+    ))
+}
+
 impl SymForgeServer {
     pub(crate) fn tool_router() -> ToolRouter<Self> {
         Self::core_tool_router()
@@ -1233,6 +1341,14 @@ impl SymForgeServer {
     /// NEW endpoint must be found without an MCP client restart (the
     /// sticky-degraded incident class), while a permanently dead daemon must
     /// not turn every call into a reconnect storm.
+    ///
+    /// Write safety (#1033): a write that may have reached the daemon is never
+    /// retried blindly after transport loss. A caller-supplied idempotency key
+    /// lets the daemon's existing replay guard make the retry safe; keyless
+    /// writes (and writes without a replay guard) return a clear unknown-outcome
+    /// error instead, and never fall through to a local write after an ambiguous
+    /// send. A write whose connection failed before any request bytes were sent
+    /// still reconnects and retries once, preserving recovery.
     pub(crate) async fn proxy_tool_call<T>(&self, tool_name: &str, params: &T) -> Option<String>
     where
         T: serde::Serialize,
@@ -1368,12 +1484,18 @@ impl SymForgeServer {
                 );
             }
         }
+        let write_call = proxy_call_is_write(tool_name, &value);
+        let replay_guarded_write = write_call && proxy_call_has_replay_key(tool_name, &value);
+        let in_code_execute_attempt = CODE_EXECUTE_NO_PROXY_RETRY
+            .try_with(|enabled| *enabled)
+            .unwrap_or(false);
         // The call seam seeds this slot with adapter-local evidence. Once a
         // daemon hop begins, only a fully observed daemon receipt may describe
         // a successful proxy result. Clear HOME up front; explicit local
         // fallback paths restore a fresh local capture below.
         result_status::clear_project_evidence();
 
+        let first_definitely_not_sent;
         // First attempt.
         // IMPORTANT: The read lock on daemon_lock is held for the duration of
         // the HTTP call. If this hangs, it blocks reconnect (which needs a
@@ -1395,6 +1517,12 @@ impl SymForgeServer {
             .await
             {
                 Ok(Ok(result)) => {
+                    if replay_guarded_write
+                        && let Some(error) = replay_failure_result(tool_name, &result)
+                    {
+                        self.note_daemon_recovered();
+                        return Some(error);
+                    }
                     self.validate_daemon_project_evidence(
                         tool_name,
                         &value,
@@ -1404,6 +1532,7 @@ impl SymForgeServer {
                     return Some(result);
                 }
                 Ok(Err(error)) => {
+                    first_definitely_not_sent = daemon_error_definitely_not_sent(&error);
                     self.note_daemon_failure(client.base_url(), error.to_string());
                     tracing::warn!(
                         tool = tool_name,
@@ -1411,6 +1540,7 @@ impl SymForgeServer {
                     );
                 }
                 Err(_elapsed) => {
+                    first_definitely_not_sent = false;
                     self.note_daemon_failure(
                         client.base_url(),
                         "probe timed out after 30s".to_string(),
@@ -1423,13 +1553,21 @@ impl SymForgeServer {
             }
         }
 
-        if CODE_EXECUTE_NO_PROXY_RETRY
-            .try_with(|enabled| *enabled)
-            .unwrap_or(false)
-        {
+        let write_may_have_run = write_call && !first_definitely_not_sent;
+        if in_code_execute_attempt && (!write_call || !first_definitely_not_sent) {
             return Some(format!(
-                "Error: daemon_transport: {tool_name} failed during its single code_execute attempt; the operation may have run. Check repository state before attempting it again."
+                "Error: daemon_transport: {tool_name} failed during its single code_execute attempt; outcome unknown (the operation may have run). Check repository state before attempting it again."
             ));
+        }
+        // A nested write whose connect failed never left this process; it may
+        // still reconnect and retry below, but must never fall back to local
+        // execution inside code_execute.
+        if write_call && write_may_have_run && !replay_guarded_write {
+            tracing::warn!(
+                tool = tool_name,
+                "ambiguous write failure; not retrying and not falling back to local"
+            );
+            return Some(write_outcome_unknown_error(tool_name, false));
         }
 
         if was_degraded {
@@ -1444,10 +1582,31 @@ impl SymForgeServer {
                 .map(|attempt| attempt.elapsed() < DAEMON_RECONNECT_COOLDOWN)
                 .unwrap_or(false);
             if cooling {
-                tracing::warn!(
-                    tool = tool_name,
-                    "daemon proxy probe failed while degraded (reconnect cooldown active), falling back to local execution"
-                );
+                if write_call && write_may_have_run {
+                    tracing::warn!(
+                        tool = tool_name,
+                        "ambiguous write failed during reconnect cooldown; refusing local fallback"
+                    );
+                    return Some(write_outcome_unknown_error(tool_name, false));
+                }
+                if write_call {
+                    if in_code_execute_attempt {
+                        tracing::warn!(
+                            tool = tool_name,
+                            "nested write certainly not sent during reconnect cooldown; refusing local fallback"
+                        );
+                        return Some(write_not_sent_error(tool_name));
+                    }
+                    tracing::warn!(
+                        tool = tool_name,
+                        "write certainly not sent during reconnect cooldown; allowing safe local fallback"
+                    );
+                } else {
+                    tracing::warn!(
+                        tool = tool_name,
+                        "daemon proxy probe failed while degraded (reconnect cooldown active), falling back to local execution"
+                    );
+                }
                 if let Some(refusal) = local_fallback_refusal.clone() {
                     result_status::clear_project_evidence();
                     // A routing refusal: the request named a project this lane
@@ -1470,7 +1629,11 @@ impl SymForgeServer {
         // mirror. The index-folder handler already owns this lane; every other
         // tool takes it before the daemon-client write lock. Lock order is
         // therefore always activation lane -> daemon client.
-        let _reconnect_activation_guard = if tool_name == "index_folder" {
+        let _reconnect_activation_guard = if tool_name == "index_folder"
+            || (in_code_execute_attempt && tool_name == "checkpoint_now")
+        {
+            // index_folder owns this lane around its own mirror update; a
+            // nested checkpoint_now already holds it in drive_nested_tool_calls.
             None
         } else {
             let lane = daemon_lock.read().await.activation_lane();
@@ -1522,6 +1685,14 @@ impl SymForgeServer {
         };
 
         if !reconnected {
+            if write_call {
+                if write_may_have_run {
+                    return Some(write_outcome_unknown_error(tool_name, false));
+                }
+                if in_code_execute_attempt {
+                    return Some(write_not_sent_error(tool_name));
+                }
+            }
             if let Some(refusal) = local_fallback_refusal.clone() {
                 result_status::clear_project_evidence();
                 // A routing refusal: the request named a project this lane
@@ -1543,6 +1714,12 @@ impl SymForgeServer {
             .await
             {
                 Ok(Ok(result)) => {
+                    if replay_guarded_write
+                        && let Some(error) = replay_failure_result(tool_name, &result)
+                    {
+                        self.note_daemon_recovered();
+                        return Some(error);
+                    }
                     self.validate_daemon_project_evidence(
                         tool_name,
                         &value,
@@ -1552,11 +1729,20 @@ impl SymForgeServer {
                     Some(result)
                 }
                 Ok(Err(error)) => {
+                    let retry_definitely_not_sent = daemon_error_definitely_not_sent(&error);
                     tracing::warn!(
                         tool = tool_name,
                         "daemon proxy call failed after reconnect, falling back to local: {error}"
                     );
                     self.note_daemon_failure(client.base_url(), error.to_string());
+                    if write_call {
+                        if write_may_have_run || !retry_definitely_not_sent {
+                            return Some(write_outcome_unknown_error(tool_name, true));
+                        }
+                        if in_code_execute_attempt {
+                            return Some(write_not_sent_error(tool_name));
+                        }
+                    }
                     if let Some(refusal) = local_fallback_refusal.clone() {
                         result_status::clear_project_evidence();
                         // A routing refusal: the request named a project this lane
@@ -1579,6 +1765,9 @@ impl SymForgeServer {
                         client.base_url(),
                         "post-reconnect call timed out after 30s".to_string(),
                     );
+                    if write_call {
+                        return Some(write_outcome_unknown_error(tool_name, true));
+                    }
                     if let Some(refusal) = local_fallback_refusal {
                         result_status::clear_project_evidence();
                         // A routing refusal: the request named a project this lane
@@ -2765,7 +2954,17 @@ impl SymForgeServer {
             .initial_project_evidence_for_call(request.arguments.as_ref())
             .await;
         let tool_name = request.name.clone();
-        let code_request_context = context.clone();
+        let nested_input_required = code_mode_tools::NestedInputRequiredSlot::default();
+        let mut code_request_context = context.clone();
+        code_request_context
+            .extensions
+            .insert(code_mode_tools::RequestRetryState {
+                request_state: request.request_state.clone(),
+                input_responses: request.input_responses.clone(),
+            });
+        code_request_context
+            .extensions
+            .insert(nested_input_required.clone());
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         // Task 7: bind the selected-project evidence slot for this dispatch,
         // seeded with the LOCAL bound project; the daemon proxy layer
@@ -2780,6 +2979,9 @@ impl SymForgeServer {
                         self.tool_router.call(tcc),
                     ))
                     .await;
+                if let Some(input_required) = nested_input_required.take() {
+                    return Ok(rmcp::model::CallToolResponse::InputRequired(input_required));
+                }
                 // FR-319 central evidence attachment (plan D1): statused results
                 // already attached evidence inside `into_call_tool_result`
                 // (single-writer wins — this seam never overwrites); plain-String

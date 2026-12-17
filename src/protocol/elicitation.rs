@@ -39,13 +39,19 @@ const LARGE_EDIT: &str = "Apply this structural edit? Its requested or indexed s
 const UNMEASURED_EDIT: &str =
     "Apply this structural edit? The existing source scope could not be measured in this session.";
 
+struct PendingConfirmation {
+    fingerprint: [u8; 32],
+    outer: Option<[u8; 32]>,
+    expiry: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct Confirmations {
-    pending: Mutex<HashMap<String, ([u8; 32], Instant)>>,
+    pending: Mutex<HashMap<String, PendingConfirmation>>,
 }
 
 impl Confirmations {
-    fn issue(&self, fingerprint: [u8; 32]) -> Option<String> {
+    fn issue(&self, fingerprint: [u8; 32], outer: Option<[u8; 32]>) -> Option<String> {
         let db = rusqlite::Connection::open_in_memory().ok()?;
         let token = db
             .query_row("SELECT lower(hex(randomblob(32)))", [], |row| {
@@ -54,24 +60,63 @@ impl Confirmations {
             .ok()?;
         let now = Instant::now();
         let mut pending = self.pending.lock();
-        pending.retain(|_, (_, expiry)| *expiry > now);
+        pending.retain(|_, entry| entry.expiry > now);
         if pending.len() >= MAX_PENDING {
             return None;
         }
-        pending.insert(token.clone(), (fingerprint, now + CONFIRMATION_TTL));
+        pending.insert(
+            token.clone(),
+            PendingConfirmation {
+                fingerprint,
+                outer,
+                expiry: now + CONFIRMATION_TTL,
+            },
+        );
         Some(token)
     }
 
     fn consume(&self, token: &str, fingerprint: [u8; 32]) -> bool {
         let mut pending = self.pending.lock();
-        if pending.get(token).is_some_and(|(issued_for, expiry)| {
-            *issued_for == fingerprint && *expiry > Instant::now()
-        }) {
+        if pending
+            .get(token)
+            .is_some_and(|entry| entry.fingerprint == fingerprint && entry.expiry > Instant::now())
+        {
             pending.remove(token);
             return true;
         }
         false
     }
+
+    pub(super) fn outer_matches(&self, token: &str, outer: [u8; 32]) -> bool {
+        self.pending
+            .lock()
+            .get(token)
+            .is_some_and(|entry| entry.outer == Some(outer) && entry.expiry > Instant::now())
+    }
+}
+
+pub(super) fn is_modern_protocol(context: &RequestContext<RoleServer>) -> bool {
+    context
+        .protocol_version()
+        .as_ref()
+        .is_some_and(|version| version >= &ProtocolVersion::V_2026_07_28)
+}
+
+pub(super) fn supports_form(context: &RequestContext<RoleServer>) -> bool {
+    let modern = is_modern_protocol(context);
+    let legacy_stdio = context
+        .protocol_version()
+        .as_ref()
+        .is_some_and(|version| version >= &ProtocolVersion::V_2025_06_18)
+        && context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .is_none();
+    (modern || legacy_stdio)
+        && context
+            .client_capabilities()
+            .and_then(|capabilities| capabilities.elicitation)
+            .is_some_and(|capability| capability.form.is_some() || capability.url.is_none())
 }
 
 pub(super) async fn confirm(
@@ -94,33 +139,22 @@ pub(super) async fn confirm(
     ) {
         return None;
     }
-    let version = context.protocol_version();
-    let modern = version
-        .as_ref()
-        .is_some_and(|version| version >= &ProtocolVersion::V_2026_07_28);
-    let legacy_stdio = version
-        .as_ref()
-        .is_some_and(|version| version >= &ProtocolVersion::V_2025_06_18)
-        && context
-            .extensions
-            .get::<axum::http::request::Parts>()
-            .is_none();
-    let supports_form = (modern || legacy_stdio)
-        && context
-            .client_capabilities()
-            .and_then(|capabilities| capabilities.elicitation)
-            .is_some_and(|capability| capability.form.is_some() || capability.url.is_none());
+    let modern = is_modern_protocol(context);
+    let supports_form = supports_form(context);
     let retry = request.request_state.is_some() || request.input_responses.is_some();
     if !supports_form && !retry {
         return None;
     }
 
     let target = confirmation_target(server, request).await;
+    let nested = crate::protocol::code_mode_tools::nested_confirmation_binding();
+    let outer = nested.and_then(|binding| binding.outer_fingerprint);
     let fingerprint = || {
-        let bytes = serde_json::to_vec(&(tool, &request.arguments, target.as_deref()?)).ok()?;
+        let bytes =
+            serde_json::to_vec(&(tool, &request.arguments, target.as_deref()?, outer)).ok()?;
         Some(crate::hash::digest(&bytes))
     };
-    let reply = if retry {
+    let reply: Result<(), String> = if retry {
         let matched = modern
             && supports_form
             && fingerprint().is_some_and(|digest| {
@@ -130,14 +164,14 @@ pub(super) async fn confirm(
                     .is_some_and(|token| server.confirmations.consume(token, digest))
             });
         if !matched {
-            Err("Confirmation expired or did not match this request. Start a new call.")
+            Err("Confirmation expired or did not match this request. Start a new call.".to_owned())
         } else {
             let result = request
                 .input_responses
                 .as_ref()
                 .and_then(|responses| responses.get(CONFIRMATION))
                 .and_then(|response| ElicitResult::deserialize(response).ok());
-            answer(result)
+            answer(result).map_err(str::to_owned)
         }
     } else {
         let root = target.as_deref()?;
@@ -163,19 +197,23 @@ pub(super) async fn confirm(
         };
         let form = ElicitRequest::new(params);
         if context.ct.is_cancelled() {
-            Err("Confirmation was canceled.")
-        } else if crate::protocol::code_mode_tools::nested_dispatch_active() {
-            Err(
-                "This operation needs interactive confirmation; call the explicitly allow-listed tool directly.",
-            )
+            Err("Confirmation was canceled.".to_owned())
         } else if modern {
-            match fingerprint().and_then(|digest| server.confirmations.issue(digest)) {
-                Some(token) => {
-                    let input =
-                        [(CONFIRMATION.to_string(), InputRequest::Elicitation(form))].into();
-                    return Some(InputRequiredResult::new(Some(input), Some(token)).into());
+            if nested.is_some_and(|binding| !binding.allow_input_required) {
+                Err(format!(
+                    "{message} Code Mode cannot request interactive confirmation after earlier host operations; run {tool} by itself in a fresh code_execute call."
+                ))
+            } else {
+                let issued =
+                    fingerprint().and_then(|digest| server.confirmations.issue(digest, outer));
+                match issued {
+                    Some(token) => {
+                        let input =
+                            [(CONFIRMATION.to_string(), InputRequest::Elicitation(form))].into();
+                        return Some(InputRequiredResult::new(Some(input), Some(token)).into());
+                    }
+                    None => Err("Confirmation could not be issued. Start a new call.".to_owned()),
                 }
-                None => Err("Confirmation could not be issued. Start a new call."),
             }
         } else {
             let result = tokio::select! {
@@ -197,17 +235,20 @@ pub(super) async fn confirm(
             match result {
                 Some(ClientResult::ElicitResult(result)) => {
                     if confirmation_target(server, request).await != target {
-                        Err("The target changed while awaiting confirmation. Start a new call.")
+                        Err(
+                            "The target changed while awaiting confirmation. Start a new call."
+                                .to_owned(),
+                        )
                     } else {
-                        answer(Some(result))
+                        answer(Some(result)).map_err(str::to_owned)
                     }
                 }
-                _ => answer(None),
+                _ => answer(None).map_err(str::to_owned),
             }
         }
     };
     let error = if context.ct.is_cancelled() {
-        "Confirmation was canceled."
+        "Confirmation was canceled.".to_owned()
     } else {
         reply.err()?
     };
