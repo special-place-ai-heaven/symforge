@@ -538,7 +538,7 @@ b3a33c9e3fe095810aaa6ffb6ba477dbe68811593ae687c28219078d1e2de0ff  protocol/ccr.r
 
 0f188f34cfe1bd81085893403ba646b994c1e29e5c3c514b737a33bd7c8aa3b2  protocol/claim_provenance.rs
 
-e263be5e50f77392c8a92240cd4c96051bd352e371e9493a7f4b22d07f16c71c  protocol/code_mode_tools.rs
+6ac1f8228681dea68a1c5e6a90d061bbe10f683ef5de8b320b39af953c6211b4  protocol/code_mode_tools.rs
 
 c0e9d9801b08df63b39366eb24fb8d0c69ee329f796c7a8c2c468b088b8785cd  protocol/conventions.rs
 
@@ -572,7 +572,7 @@ d0d7c6f216f3019eb748be589506fe132e876774e1a36499e92c54c68e436bb2  protocol/knowl
 
 073fe44cb542d6c44701a185eb3858711475e95fb85581c3ae6efd6b7cd6cb6a  protocol/knowledge_search.rs
 
-4dfd103c9c858734535f8621ef460173bf9b569a0647ebd2487d3e42f3b956ed  protocol/mod.rs
+8047d3211a5cccb5adc9dfa04458dc23a517249ae2fd53e96257a8ff027283c0  protocol/mod.rs
 
 82d82bb30549478ff48a6efd671cf6e2a6abdf9f5bfb7a490fc38f232bf9654e  protocol/prompts.rs
 
