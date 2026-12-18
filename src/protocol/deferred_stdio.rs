@@ -355,14 +355,21 @@ async fn index_loading(server: &SymForgeServer, context: &RequestContext<RoleSer
 }
 
 /// Whether the project evidence the server attached observed a loading index.
+/// A bounded checkout-open wait returns a real pending disposition that names
+/// the project with a synthetic `load_source: "pending"` receipt; it is a
+/// completed tool answer, not the index-loading guard this front retries.
 fn reports_loading(result: &CallToolResult) -> bool {
-    result
+    let Some(evidence) = result
         .meta
         .as_ref()
         .and_then(|meta| meta.0.get(PROJECT_EVIDENCE_META_KEY))
-        .and_then(|evidence| evidence.get("index_state"))
-        .and_then(|state| state.as_str())
-        == Some("Loading")
+    else {
+        return false;
+    };
+    if evidence.get("load_source").and_then(|value| value.as_str()) == Some("pending") {
+        return false;
+    }
+    evidence.get("index_state").and_then(|state| state.as_str()) == Some("Loading")
 }
 
 impl ServerHandler for DeferredStdioServer {
