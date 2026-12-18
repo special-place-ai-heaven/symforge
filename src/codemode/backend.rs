@@ -3417,7 +3417,7 @@ fn execute_value_on_generation(
             let clean_prefix = input
                 .path
                 .as_deref()
-                .map(|p| p.replace('\\', "/"))
+                .map(|p| crate::paths::normalized_path_text(p, cfg!(windows)))
                 .map(|p| {
                     let mut s = p.as_str();
                     while let Some(rest) = s.strip_prefix("./") {

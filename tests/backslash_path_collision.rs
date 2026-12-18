@@ -11,7 +11,7 @@ use tempfile::TempDir;
 const BACKSLASH_PATH: &str = "src/weird\\name.rs";
 const SLASH_PATH: &str = "src/weird/name.rs";
 const BACKSLASH_BODY: &str = "BACKSLASH_ONLY_BODY_1056";
-const SLASH_BODY: &str = "SLASH_ONLY_BODY_1056";
+const SLASH_BODY: &str = "SLASH_SIBLING_ONLY_BODY_1056";
 
 fn render_outcome(result: &Result<Value, CodeBackendError>) -> String {
     match result {

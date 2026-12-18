@@ -47,8 +47,12 @@ pub(crate) fn normalize_path_prefix(input: Option<&str>) -> search::PathScope {
         return search::PathScope::any();
     };
 
-    let normalized = prefix
-        .replace('\\', "/")
+    let normalized = if cfg!(windows) {
+        prefix.replace('\\', "/")
+    } else {
+        prefix.to_string()
+    };
+    let normalized = normalized
         .trim_start_matches("./")
         .trim_start_matches('/')
         .trim_end_matches('/')

@@ -1096,7 +1096,7 @@ fn repo_relative_file(
     let relative_path = canonical_candidate
         .strip_prefix(&canonical_root)
         .ok()
-        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+        .map(crate::paths::normalized_path_string)
         .filter(|relative| !relative.is_empty())
         .unwrap_or_else(|| crate::protocol::read_gate::normalize_requested_path(path));
     Some((canonical_candidate, metadata, relative_path))
@@ -2544,6 +2544,7 @@ impl SymForgeServer {
         let mut params = params;
         // `./src` names `src`: normalise before any level uses the path.
         if let Some(path) = params.0.path.as_mut() {
+            *path = crate::paths::normalized_path_text(path, cfg!(windows));
             while let Some(rest) = path.strip_prefix("./") {
                 *path = rest.to_string();
             }

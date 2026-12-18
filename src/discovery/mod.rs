@@ -715,9 +715,10 @@ pub(crate) fn resolve_repo_path(
         return Ok(Some(canon_path));
     }
 
-    Err(refuse_as_spelling_of(
-        canonical.to_string_lossy().replace('\\', "/"),
-    ))
+    Err(refuse_as_spelling_of(crate::paths::normalized_path_text(
+        &canonical.to_string_lossy(),
+        cfg!(windows),
+    )))
 }
 
 /// The name each component of `relative` is listed under in its parent
@@ -1474,8 +1475,10 @@ pub fn discover_files_with_exclusions(
         let Ok(relative) = path.strip_prefix(&root) else {
             continue;
         };
-        // Normalize backslashes to forward slashes
-        let relative_path = relative.to_string_lossy().replace('\\', "/");
+        // Normalize backslashes to forward slashes only on Windows; on Unix a
+        // backslash is a legal filename byte.
+        let relative_path =
+            crate::paths::normalized_path_text(&relative.to_string_lossy(), cfg!(windows));
         let Some(language) = LanguageId::from_path(&relative_path) else {
             continue;
         };
@@ -1629,7 +1632,8 @@ fn discover_all_files_with_exclusions_and_issues_cancellable(
         let Ok(relative) = path.strip_prefix(&root) else {
             continue;
         };
-        let relative_path = relative.to_string_lossy().replace('\\', "/");
+        let relative_path =
+            crate::paths::normalized_path_text(&relative.to_string_lossy(), cfg!(windows));
 
         // Repo-independent skip for Cargo build dirs at the REPO ROOT level
         // (`target`, `target-wsl`, `CARGO_TARGET_DIR`, …), independent of each
