@@ -30,6 +30,10 @@ pub struct SymbolSearchResult {
     pub file_count: usize,
     pub hits: Vec<SymbolSearchHit>,
     pub overflow_count: usize,
+    /// In-scope files whose stored parse is partial or failed.
+    pub unparsed_files: usize,
+    /// Sorted in-scope paths counted by `unparsed_files`.
+    pub unparsed_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1289,6 +1293,7 @@ pub(crate) fn search_symbols_with_admission(
     let browse = query.trim().is_empty()
         && (kind_filter.is_some() || !matches!(options.path_scope, PathScope::Any));
     let mut matches: Vec<ScoredSymbolMatch> = Vec::new();
+    let mut unparsed_paths: Vec<String> = Vec::new();
     let targets_by_path = indexed_targets_by_path(index);
 
     let mut paths: Vec<&String> = index.all_files().map(|(path, _)| path).collect();
@@ -1313,6 +1318,13 @@ pub(crate) fn search_symbols_with_admission(
                 .is_some_and(|language| &file.language != language)
         {
             continue;
+        }
+        if !matches!(
+            file.parse_status,
+            crate::live_index::store::ParseStatus::Parsed
+        ) || file.parse_diagnostic.is_some()
+        {
+            unparsed_paths.push(path.clone());
         }
         // Precompute test module byte ranges so we can skip symbols inside
         // inline `mod tests` blocks even when the file itself is not a test file.
@@ -1426,10 +1438,13 @@ pub(crate) fn search_symbols_with_admission(
         .collect::<std::collections::HashSet<_>>()
         .len();
 
+    let unparsed_files = unparsed_paths.len();
     SymbolSearchResult {
         file_count,
         hits,
         overflow_count,
+        unparsed_files,
+        unparsed_paths,
     }
 }
 
