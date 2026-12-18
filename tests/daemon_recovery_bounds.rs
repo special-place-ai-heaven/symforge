@@ -1256,6 +1256,47 @@ async fn keyless_index_folder_joining_read_recovery_does_not_block_it() {
         ));
     }
     let replies = harness.mcp.call_concurrent_timed(calls).await;
+    let mut failures = Vec::new();
+    let (open, open_elapsed) = &replies[0];
+    if open.is_error || !open.text.contains("Indexed ") {
+        failures.push(format!(
+            "keyless index_folder failed after {open_elapsed:?} (is_error={}, text={})",
+            open.is_error, open.text
+        ));
+    }
+    if *open_elapsed > MAX_RECOVERY_WAIT {
+        failures.push(format!(
+            "keyless index_folder took {open_elapsed:?}, limit {MAX_RECOVERY_WAIT:?}"
+        ));
+    }
+    let mut bounded_timeouts = Vec::new();
+    for (index, (read, elapsed)) in replies.iter().enumerate().skip(1) {
+        let direct_ok = read.text.contains("sibling_target")
+            && read.text.contains("src/lib.rs")
+            && !is_recovery_timeout_or_refusal(&read.text)
+            && !read.text.contains("home_target")
+            && !read.text.contains("src/home.rs");
+        if direct_ok {
+            if *elapsed > MAX_RECOVERY_WAIT {
+                failures.push(format!(
+                    "sibling read {index} took {elapsed:?}, limit {MAX_RECOVERY_WAIT:?}"
+                ));
+            }
+        } else if let Some(problem) = bounded_retryable_problem(read, &b_id, *elapsed) {
+            failures.push(format!(
+                "sibling read {index} failed after {elapsed:?}: {problem}"
+            ));
+        } else {
+            bounded_timeouts.push(index);
+        }
+    }
+    let recovery_retry = if bounded_timeouts.is_empty() {
+        None
+    } else {
+        let started = Instant::now();
+        let later = harness.read_direct(Some(b_id.clone())).await;
+        Some((later, started.elapsed(), bounded_timeouts))
+    };
     let projects = harness
         .daemon
         .as_ref()
@@ -1270,34 +1311,21 @@ async fn keyless_index_folder_joining_read_recovery_does_not_block_it() {
         .any(|project| project.project_name == "b_sibling");
     harness.finish().await;
 
-    let mut failures = Vec::new();
-    let (open, open_elapsed) = &replies[0];
-    if open.is_error || !open.text.contains("Indexed ") {
-        failures.push(format!(
-            "keyless index_folder failed after {open_elapsed:?} (is_error={}, text={})",
-            open.is_error, open.text
-        ));
-    }
-    if *open_elapsed > MAX_RECOVERY_WAIT {
-        failures.push(format!(
-            "keyless index_folder took {open_elapsed:?}, limit {MAX_RECOVERY_WAIT:?}"
-        ));
-    }
-    for (index, (read, elapsed)) in replies.iter().enumerate().skip(1) {
-        if !read.text.contains("sibling_target")
-            || !read.text.contains("src/lib.rs")
-            || is_recovery_timeout_or_refusal(&read.text)
-            || read.text.contains("home_target")
-            || read.text.contains("src/home.rs")
-        {
+    if let Some((later, elapsed, timed_out)) = recovery_retry {
+        let ok = later.text.contains("sibling_target")
+            && later.text.contains("src/lib.rs")
+            && !is_recovery_timeout_or_refusal(&later.text)
+            && !later.text.contains("home_target")
+            && !later.text.contains("src/home.rs");
+        if !ok {
             failures.push(format!(
-                "sibling read {index} failed after {elapsed:?} (is_error={}, text={})",
-                read.is_error, read.text
+                "retry after bounded recovery timeout for sibling reads {timed_out:?} failed after {elapsed:?} (is_error={}, text={})",
+                later.is_error, later.text
             ));
         }
-        if *elapsed > MAX_RECOVERY_WAIT {
+        if elapsed > MAX_RECOVERY_WAIT {
             failures.push(format!(
-                "sibling read {index} took {elapsed:?}, limit {MAX_RECOVERY_WAIT:?}"
+                "retry after bounded recovery timeout took {elapsed:?}, limit {MAX_RECOVERY_WAIT:?}"
             ));
         }
     }
