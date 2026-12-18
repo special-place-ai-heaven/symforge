@@ -875,7 +875,7 @@ async fn with_impact_follow_ups_off_thread(
     let fence = fence.clone();
     let (ready, wait_for_ready) = tokio::sync::oneshot::channel();
     let (send_text, wait_for_text) = tokio::sync::oneshot::channel::<String>();
-    let worker = tokio::task::spawn_blocking(move || {
+    let mut worker = tokio::task::spawn_blocking(move || {
         ready
             .send(())
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -894,12 +894,17 @@ async fn with_impact_follow_ups_off_thread(
         worker.abort();
         return Ok(text);
     }
+    let fallback = text.clone();
     if let Err(text) = send_text.send(text) {
         return Ok(text);
     }
-    worker
-        .await
-        .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR))
+    match tokio::time::timeout_at(deadline, &mut worker).await {
+        Ok(joined) => joined.unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR)),
+        Err(_) => {
+            worker.abort();
+            Ok(fallback)
+        }
+    }
 }
 
 fn with_impact_follow_ups(
@@ -1091,7 +1096,7 @@ async fn impact_hook_text(
         let worker_path = path.clone();
         let worker_disk = std::sync::Arc::clone(&disk);
         let (worker_started, wait_for_worker) = tokio::sync::oneshot::channel();
-        let render = tokio::task::spawn_blocking(move || {
+        let mut render = tokio::task::spawn_blocking(move || {
             if worker_started.send(()).is_err() {
                 return Ok(file_impact::PublishedImpact::NotYet);
             }
@@ -1113,10 +1118,15 @@ async fn impact_hook_text(
             )
         });
         let answer = match tokio::time::timeout_at(deadline, wait_for_worker).await {
-            Ok(_) => render
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                .map_err(impact_status)?,
+            Ok(_) => match tokio::time::timeout_at(deadline, &mut render).await {
+                Ok(joined) => joined
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                    .map_err(impact_status)?,
+                Err(_) => {
+                    render.abort();
+                    file_impact::PublishedImpact::NotYet
+                }
+            },
             Err(_) => {
                 render.abort();
                 file_impact::PublishedImpact::NotYet

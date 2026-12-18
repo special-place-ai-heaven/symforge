@@ -10419,6 +10419,7 @@ mod tests {
         );
     }
 
+    #[allow(clippy::await_holding_lock)] // intentional: park the renderer on the cache write lock
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn daemon_hook_returns_within_budget_when_file_impact_render_is_delayed() {
         let _env_lock = env_lock().await;
