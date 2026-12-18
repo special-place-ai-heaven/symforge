@@ -5583,7 +5583,7 @@ impl SymForgeServer {
                 *self.persistence_health.write() = crate::domain::CapabilityStatus::Unavailable {
                     reason: crate::domain::CapabilityUnavailableReason::PersistentStateUnavailable,
                 };
-                format!("Checkpoint failed: {error}")
+                format!("Checkpoint failed: {error:#}")
             }
             Err(join_error) => {
                 record_read_outcome(ReadOutcome::Unavailable { retryable: false });
