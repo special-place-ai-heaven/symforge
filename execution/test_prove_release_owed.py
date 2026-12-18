@@ -158,6 +158,71 @@ class ProveReleaseOwedTests(unittest.TestCase):
             self.assertIn("v1.1.0", text)
             self.assertIn("feat(knowledge): answer-first", text)
 
+    def test_owed_error_names_merge_commit_without_conventional_header(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="prove-release-") as temp:
+            root = Path(temp)
+            _init_repo(root)
+            _write_manifest(root, "1.1.0")
+            _commit(root, "chore(main): release 1.1.0", "a.txt", "a\n")
+            _git(root, "tag", "v1.1.0")
+            _git(root, "checkout", "-b", "feature")
+            _commit(root, "fix: owed change", "b.txt", "b\n")
+            _git(root, "checkout", "main")
+            _git(
+                root,
+                "merge",
+                "--no-ff",
+                "-m",
+                "Merge pull request #7 from org/branch\n\n"
+                "Co-authored-by: OpenBot "
+                "<335604065+openbotgit[bot]@users.noreply.github.com>",
+                "feature",
+            )
+            merge_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=root,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+            with self.assertRaises(prove_release_owed.ProveError) as raised:
+                prove_release_owed.prove(root)
+            text = str(raised.exception)
+            self.assertIn(merge_sha[:7], text)
+
+    def test_owed_error_omits_merge_commit_with_conventional_header(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="prove-release-") as temp:
+            root = Path(temp)
+            _init_repo(root)
+            _write_manifest(root, "1.1.0")
+            _commit(root, "chore(main): release 1.1.0", "a.txt", "a\n")
+            _git(root, "tag", "v1.1.0")
+            _git(root, "checkout", "-b", "feature")
+            _commit(root, "fix: owed change", "b.txt", "b\n")
+            _git(root, "checkout", "main")
+            _git(
+                root,
+                "merge",
+                "--no-ff",
+                "-m",
+                "Merge pull request #8 from org/branch\n\n"
+                "fix(codemode): reuse and coalesce standalone checkout opens (#1025)",
+                "feature",
+            )
+            merge_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=root,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+            with self.assertRaises(prove_release_owed.ProveError) as raised:
+                prove_release_owed.prove(root)
+            text = str(raised.exception)
+            self.assertNotIn(merge_sha[:7], text)
+
     def test_docs_since_manifest_tag_is_not_owed(self) -> None:
         with tempfile.TemporaryDirectory(prefix="prove-release-") as temp:
             root = Path(temp)
