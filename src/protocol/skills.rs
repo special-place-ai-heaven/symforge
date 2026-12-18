@@ -82,7 +82,7 @@ Read `references/patterns.md` for ready-to-run `code_execute` scripts.
 
 ## Limits and result notices
 
-- `timeout_ms` sets the interpreter feed budget (10,000 ms by default, up to 30,000). A script can make 64 host calls. Split wider work across scripts.
+- `timeout_ms` sets the interpreter feed budget (10,000 ms by default, up to 30,000). A script can make 64 host calls. Split wider work across scripts. On standalone stdio, an on-demand secondary-checkout open waits at most the same budget (capped by the script wall deadline); if still opening, the read returns promptly with `checkout_open_pending` and a pending project receipt naming project_id/project_name/canonical_root, while the open continues in the background and retry joins the same open without a duplicate load. Mutations are refused while an open is pending. Request cancellation wakes the wait promptly with `checkout_open_cancelled`; the open continues for a retry, though MCP suppresses a response after notifications/cancelled.
 - Keep the final value below 32,000 characters. Larger responses are cut with notes. When using JSON output on local stdio, `spill_path` can point to the full result.
 - For `search_text`, use `max_per_file` to set the rows per file (default 5), and `limit` for total rows (default 50 outside count mode). Narrow the query or raise the caps when you need more rows.
 - Read the host-call completeness notices after the value or in `_meta[\"symforge/code_execute\"].notices`. They report omitted or shortened rows, files that were withheld, and other limits on search coverage. An empty result with a coverage notice is evidence only for the part of the scope searched.
