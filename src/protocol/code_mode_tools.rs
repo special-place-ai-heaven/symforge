@@ -1132,7 +1132,7 @@ impl SymForgeServer {
             };
             let authority = self
                 .index
-                .with_admitted_replay_source(|_, _, authority| Arc::clone(authority))
+                .with_admitted_read_source(|_, _, authority| Arc::clone(authority))
                 .ok()
                 .flatten();
             let mut backend =

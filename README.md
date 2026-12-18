@@ -88,6 +88,8 @@ npm installs a thin launcher plus the OS-native binary inside npm's global prefi
   </picture>
 </p>
 
+On Windows, `symforge update` now uses `HOME` before the Windows profile folder, matching `symforge init`, so users whose `HOME` is on another drive get the tools in that folder updated.
+
 **macOS and source builds.** Prebuilt macOS npm packages are not shipped; on macOS or other architectures, build from a git checkout (`cargo build --release`, requires Rust 1.100.0 and a C toolchain for tree-sitter, libgit2, and bundled SQLite) or run `cargo install symforge`. A git checkout keeps the `[patch.crates-io]` `rmcp 3.10.0` patch (`vendor/rmcp/SYMFORGE-PATCH.md`). Cargo ignores `[patch]` on crates.io installs, so `cargo install symforge` lacks two pre-handshake fixes (ignoring `notifications/cancelled` after a timed-out `server/discover` before `initialize`, and clearing the `OnceLock` inline protocol latch when a `2026-07-28` `_meta` request precedes `initialize`).
 
 > [!CAUTION]

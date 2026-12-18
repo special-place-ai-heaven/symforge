@@ -3304,6 +3304,20 @@ impl SharedIndexHandle {
         Some(operation(root, state_dir.as_deref(), generation))
     }
 
+    /// Read the bound root/state placement/generation without taking the
+    /// writer mutex. Publication clones the live index under that mutex, so a
+    /// read-only caller that only needs the authority must not queue behind it.
+    pub(crate) fn with_bound_read_binding<R>(
+        &self,
+        operation: impl FnOnce(&Path, Option<&ProjectStateDir>, u64) -> R,
+    ) -> Option<R> {
+        let live = self.live.load_full();
+        let root = live.indexed_root.as_deref()?;
+        let state_dir = self.project_state_dir.load_full();
+        let generation = self.project_generation.load(Ordering::Acquire);
+        Some(operation(root, state_dir.as_deref(), generation))
+    }
+
     #[must_use]
     pub fn scout_plan(&self) -> Option<Arc<discovery::ScoutPlan>> {
         self.scout_plan.load_full()

@@ -1020,29 +1020,69 @@ pub(crate) struct SnapshotVerificationFailure {
 }
 
 #[cfg(feature = "server")]
+pub(crate) struct PeriodicCheckpointCapture {
+    fence: SnapshotWriteFence,
+}
+
+#[cfg(feature = "server")]
 pub(crate) struct CapturedPeriodicCheckpoint {
     generation: Arc<super::store::PublishedGeneration>,
     dismissals: crate::knowledge::secret_dismissals::HeldDismissals,
     fence: SnapshotWriteFence,
 }
 
+/// Capture the snapshot revision fence before dismissal reconciliation. A
+/// periodic checkpoint releases the activation lane while that slow work runs;
+/// keeping the pre-reconcile revision makes a concurrent reset supersede the
+/// later write instead of being undone by it.
+#[cfg(feature = "server")]
+pub(crate) fn begin_periodic_checkpoint(
+    project_root: &Path,
+    state_placement: &StatePlacement,
+) -> anyhow::Result<PeriodicCheckpointCapture> {
+    let (state_dir, _) = resolved_snapshot_state(project_root, state_placement)?;
+    let (_, lock) = snapshot_path_and_lock(state_dir)?;
+    let revision = lock.revision.load(Ordering::Acquire);
+    Ok(PeriodicCheckpointCapture {
+        fence: SnapshotWriteFence { lock, revision },
+    })
+}
+
+#[cfg(feature = "server")]
+pub(crate) fn reconcile_periodic_checkpoint_dismissals(
+    shared: &super::store::SharedIndex,
+    project_root: &Path,
+    expected_generation: u64,
+) {
+    if crate::knowledge::secret_dismissals::held_dismissals(project_root).is_some() {
+        super::single_file::reconcile_secret_dismissals_at_generation(
+            shared,
+            project_root,
+            expected_generation,
+        );
+    }
+}
+
 #[cfg(feature = "server")]
 pub(crate) fn capture_periodic_checkpoint(
     shared: &super::store::SharedIndex,
     project_root: &Path,
-    state_placement: &StatePlacement,
-) -> anyhow::Result<CapturedPeriodicCheckpoint> {
-    let (state_dir, _) = resolved_snapshot_state(project_root, state_placement)?;
-    let (_, lock) = snapshot_path_and_lock(state_dir)?;
-    let revision = lock.revision.load(Ordering::Acquire);
-    reconcile_checkpoint_dismissals(shared, project_root);
+    capture: PeriodicCheckpointCapture,
+) -> anyhow::Result<Option<CapturedPeriodicCheckpoint>> {
+    let published = shared.published_generation();
+    refuse_unverified_seed(&published.live)?;
+    if published.manifest.is_none() {
+        // Cold-start bootstrap placeholders have no vouched generation yet;
+        // skip quietly until the rooted load publishes its manifest.
+        return Ok(None);
+    }
     let dismissals = crate::knowledge::secret_dismissals::held_dismissals(project_root)
         .unwrap_or_else(|| crate::knowledge::secret_dismissals::observe_dismissals(project_root));
-    Ok(CapturedPeriodicCheckpoint {
-        generation: checkpoint_generation(shared)?,
+    Ok(Some(CapturedPeriodicCheckpoint {
+        generation: published,
         dismissals,
-        fence: SnapshotWriteFence { lock, revision },
-    })
+        fence: capture.fence,
+    }))
 }
 
 #[cfg(feature = "server")]
@@ -1111,7 +1151,17 @@ pub fn checkpoint_interval_from_value(value: Option<&str>) -> Option<Duration> {
 }
 
 pub fn checkpoint_interval_from_env() -> Option<Duration> {
-    checkpoint_interval_from_value(std::env::var(CHECKPOINT_INTERVAL_ENV).ok().as_deref())
+    let configured =
+        checkpoint_interval_from_value(std::env::var(CHECKPOINT_INTERVAL_ENV).ok().as_deref())?;
+    #[cfg(debug_assertions)]
+    if let Some(milliseconds) = std::env::var("SYMFORGE_TEST_CHECKPOINT_INTERVAL_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|milliseconds| *milliseconds > 0)
+    {
+        return Some(Duration::from_millis(milliseconds.min(60_000)));
+    }
+    Some(configured)
 }
 
 pub fn reset_snapshot_state(
@@ -2037,7 +2087,7 @@ fn try_quarantine_bad_artifact(
         Err(error) => warn!(
             path = %artifact_path.display(),
             reason = reason,
-            "failed to quarantine bad team artifact: {error}"
+            "failed to quarantine bad team artifact: {error:#}"
         ),
     }
 }
@@ -2912,14 +2962,14 @@ fn try_quarantine_bad_snapshot(
                 Err(error) => warn!(
                     path = %snapshot_path.display(),
                     reason = reason,
-                    "failed to quarantine bad index snapshot: {error}{actions}"
+                    "failed to quarantine bad index snapshot: {error:#}{actions}"
                 ),
             }
         }
         Err(error) => warn!(
             path = %snapshot_path.display(),
             reason = reason,
-            "failed to quarantine bad index snapshot: {error}"
+            "failed to quarantine bad index snapshot: {error:#}"
         ),
     }
 }

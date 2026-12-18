@@ -2409,7 +2409,7 @@ impl DaemonState {
                         *persistence_health.write() = CapabilityStatus::Unavailable {
                             reason: crate::domain::CapabilityUnavailableReason::PersistentStateUnavailable,
                         };
-                        format!("checkpoint=degraded: {error}")
+                        format!("checkpoint=degraded: {error:#}")
                     }
                 },
                 if matches!(&state_placement, StatePlacement::ProjectLocal { .. }) {
