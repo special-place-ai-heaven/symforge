@@ -1495,7 +1495,12 @@ pub(crate) fn is_personal_tooling_path(path: &str) -> bool {
 }
 
 pub(crate) fn normalize_path_query(raw: &str) -> String {
-    let mut normalized = raw.trim().replace('\\', "/");
+    let trimmed = raw.trim();
+    let mut normalized = if cfg!(windows) {
+        trimmed.replace('\\', "/")
+    } else {
+        trimmed.to_string()
+    };
     while normalized.starts_with("./") {
         normalized = normalized[2..].to_string();
     }
@@ -5045,17 +5050,27 @@ mod tests {
             ParseStatus::Parsed,
         );
         let index = make_index(vec![("src/main.rs", file)], false);
-
+        let expected = || AdmissionTierLookupView {
+            tier: AdmissionTier::Normal,
+            path: "src/main.rs".to_string(),
+            size: Some(12),
+            extension: None,
+            language: Some(LanguageId::Rust),
+            reason: None,
+        };
+        assert_eq!(
+            index.capture_admission_tier_lookup_view("./src/main.rs"),
+            Some(expected())
+        );
+        #[cfg(windows)]
         assert_eq!(
             index.capture_admission_tier_lookup_view("./src\\main.rs"),
-            Some(AdmissionTierLookupView {
-                tier: AdmissionTier::Normal,
-                path: "src/main.rs".to_string(),
-                size: Some(12),
-                extension: None,
-                language: Some(LanguageId::Rust),
-                reason: None,
-            })
+            Some(expected())
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            index.capture_admission_tier_lookup_view("./src\\main.rs"),
+            None
         );
     }
 
@@ -5068,16 +5083,27 @@ mod tests {
             SkipReason::DenylistedExtension,
         );
 
+        let expected = || AdmissionTierLookupView {
+            tier: AdmissionTier::MetadataOnly,
+            path: "models/v1.safetensors".to_string(),
+            size: Some(4096),
+            extension: Some("safetensors".to_string()),
+            language: None,
+            reason: Some(SkipReason::DenylistedExtension),
+        };
+        assert_eq!(
+            index.capture_admission_tier_lookup_view("models/v1.safetensors"),
+            Some(expected())
+        );
+        #[cfg(windows)]
         assert_eq!(
             index.capture_admission_tier_lookup_view("models\\v1.safetensors"),
-            Some(AdmissionTierLookupView {
-                tier: AdmissionTier::MetadataOnly,
-                path: "models/v1.safetensors".to_string(),
-                size: Some(4096),
-                extension: Some("safetensors".to_string()),
-                language: None,
-                reason: Some(SkipReason::DenylistedExtension),
-            })
+            Some(expected())
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            index.capture_admission_tier_lookup_view("models\\v1.safetensors"),
+            None
         );
     }
 
@@ -5093,16 +5119,27 @@ mod tests {
             },
         );
 
+        let expected = || AdmissionTierLookupView {
+            tier: AdmissionTier::HardSkip,
+            path: "artifacts/huge.bin".to_string(),
+            size: Some(150 * 1024 * 1024),
+            extension: Some("bin".to_string()),
+            language: None,
+            reason: Some(SkipReason::SizeCeiling),
+        };
+        assert_eq!(
+            index.capture_admission_tier_lookup_view("./artifacts/huge.bin"),
+            Some(expected())
+        );
+        #[cfg(windows)]
         assert_eq!(
             index.capture_admission_tier_lookup_view("./artifacts\\huge.bin"),
-            Some(AdmissionTierLookupView {
-                tier: AdmissionTier::HardSkip,
-                path: "artifacts/huge.bin".to_string(),
-                size: Some(150 * 1024 * 1024),
-                extension: Some("bin".to_string()),
-                language: None,
-                reason: Some(SkipReason::SizeCeiling),
-            })
+            Some(expected())
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            index.capture_admission_tier_lookup_view("./artifacts\\huge.bin"),
+            None
         );
     }
 
@@ -5543,15 +5580,24 @@ mod tests {
             SkipReason::DependencyLockfile,
         );
 
-        let view = index.capture_search_files_resolve_view("./backend\\package-lock.json");
-
+        let expected = || SearchFilesResolveView::ResolvedMetadataOnly {
+            path: "backend/package-lock.json".to_string(),
+            reason: "lockfile".to_string(),
+        };
         assert_eq!(
-            view,
-            SearchFilesResolveView::ResolvedMetadataOnly {
-                path: "backend/package-lock.json".to_string(),
-                reason: "lockfile".to_string(),
-            }
+            index.capture_search_files_resolve_view("./backend/package-lock.json"),
+            expected()
         );
+        #[cfg(windows)]
+        assert_eq!(
+            index.capture_search_files_resolve_view("./backend\\package-lock.json"),
+            expected()
+        );
+        #[cfg(not(windows))]
+        assert!(matches!(
+            index.capture_search_files_resolve_view("./backend\\package-lock.json"),
+            SearchFilesResolveView::NotFound { .. }
+        ));
     }
 
     // Coverage honesty (spec 021 / testpilot receipt): resolve=true by BASENAME
@@ -5649,14 +5695,23 @@ mod tests {
             false,
         );
 
-        let view = index.capture_search_files_resolve_view("./src\\protocol\\tools.rs");
-
+        let expected = || SearchFilesResolveView::Resolved {
+            path: "src/protocol/tools.rs".to_string(),
+        };
         assert_eq!(
-            view,
-            SearchFilesResolveView::Resolved {
-                path: "src/protocol/tools.rs".to_string()
-            }
+            index.capture_search_files_resolve_view("./src/protocol/tools.rs"),
+            expected()
         );
+        #[cfg(windows)]
+        assert_eq!(
+            index.capture_search_files_resolve_view("./src\\protocol\\tools.rs"),
+            expected()
+        );
+        #[cfg(not(windows))]
+        assert!(matches!(
+            index.capture_search_files_resolve_view("./src\\protocol\\tools.rs"),
+            SearchFilesResolveView::NotFound { .. }
+        ));
     }
 
     #[test]

@@ -6269,7 +6269,12 @@ mod refusal_predicate_tests {
             "the fixture needs a match outside src: {}",
             unscoped.value
         );
-        for spelling in ["./src", "src\\", "/src/", " src "] {
+        let spellings: &[&str] = if cfg!(windows) {
+            &["./src", "src\\", "/src/", " src "]
+        } else {
+            &["./src", "/src/", " src "]
+        };
+        for &spelling in spellings {
             let spelled = run_named_op(
                 &shared,
                 "search_files",
@@ -6278,6 +6283,23 @@ mod refusal_predicate_tests {
             assert_eq!(
                 spelled.value, plain.value,
                 "path_prefix {spelling:?} must scope like \"src\""
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let literal = run_named_op(
+                &shared,
+                "search_files",
+                json!({"query": "rs", "path_prefix": "src\\", "limit": 50}),
+            );
+            assert_ne!(
+                literal.value, plain.value,
+                "on Unix a backslash path_prefix must stay literal, not scope like \"src\""
+            );
+            assert!(
+                row_paths(&literal.value).is_empty(),
+                "literal backslash prefix has no fixture matches: {}",
+                literal.value
             );
         }
     }
@@ -6748,9 +6770,19 @@ mod secret_findings_report_tests {
     #[test]
     fn a_prefix_is_read_like_a_requested_path_and_one_matching_nothing_says_so() {
         let shared = index_with(&[("src/config/app.py", "secret.context-assignment")]);
-        for prefix in ["src\\config", "./src", "src/config/", " src "] {
+        let separators: &[&str] = if cfg!(windows) {
+            &["src\\config"]
+        } else {
+            &["src/config"]
+        };
+        for prefix in [separators, &["./src", "src/config/", " src "]].concat() {
             let scoped = report_in(&shared, prefix);
             assert_eq!(scoped["total"], 1, "{prefix}: {scoped}");
+        }
+        #[cfg(not(windows))]
+        {
+            let literal = report_in(&shared, "src\\config");
+            assert_eq!(literal["total"], 0, "{literal}");
         }
         let typo = report_in(&shared, "scr");
         assert_eq!(typo["total"], 0, "{typo}");

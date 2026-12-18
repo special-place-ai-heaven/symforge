@@ -362,7 +362,11 @@ fn scope_prefix(prefix: Option<&str>) -> Result<crate::live_index::search::PathS
     let Some(prefix) = prefix.map(str::trim).filter(|prefix| !prefix.is_empty()) else {
         return Ok(crate::live_index::search::PathScope::any());
     };
-    let normalized = prefix.replace('\\', "/");
+    let normalized = if cfg!(windows) {
+        prefix.replace('\\', "/")
+    } else {
+        prefix.to_string()
+    };
     let normalized = normalized.trim_start_matches("./");
     let escapes = std::path::Path::new(prefix).is_absolute()
         || normalized.starts_with('/')
