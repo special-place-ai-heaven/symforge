@@ -246,8 +246,9 @@ def prove(root: Path, head: str = "HEAD") -> str:
         if offenders:
             offender_lines = "\n".join(offenders)
             message += (
-                "\nMerge commit(s) in the release window without a conventional-commit "
-                "header line:\n"
+                "\nMerge commit(s) since the tag whose message has no conventional-commit "
+                "header line (release-please only reads commits newer than the release "
+                "commit, so the newest ones are the ones that block the release):\n"
                 f"{offender_lines}\n"
                 "release-please parses each commit's own message, so a merge commit "
                 "with no conventional-commit header line contributes nothing to the "
