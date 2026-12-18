@@ -2488,7 +2488,20 @@ fn rejected_snapshot_marker_path(snapshot_path: &Path) -> PathBuf {
 
 fn rejected_snapshot_marker_matches(snapshot_path: &Path, bytes: &[u8]) -> bool {
     let marker_path = rejected_snapshot_marker_path(snapshot_path);
-    let marker_bytes = match std::fs::read(&marker_path) {
+    if rejected_snapshot_marker_at_path_matches(snapshot_path, &marker_path, bytes) {
+        return true;
+    }
+    let fallback_path = fallback_rejected_snapshot_marker_path(snapshot_path);
+    fallback_path != marker_path
+        && rejected_snapshot_marker_at_path_matches(snapshot_path, &fallback_path, bytes)
+}
+
+fn rejected_snapshot_marker_at_path_matches(
+    snapshot_path: &Path,
+    marker_path: &Path,
+    bytes: &[u8],
+) -> bool {
+    let marker_bytes = match std::fs::read(marker_path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
         Err(error) => {
@@ -2532,6 +2545,33 @@ fn rejected_snapshot_marker_matches(snapshot_path: &Path, bytes: &[u8]) -> bool 
     matches
 }
 
+fn fallback_rejected_snapshot_marker_path(snapshot_path: &Path) -> PathBuf {
+    let key =
+        crate::hash::digest_hex(crate::paths::normalized_path_string(snapshot_path).as_bytes());
+    std::env::temp_dir().join(format!("symforge-index-rejected-{key}.json"))
+}
+
+fn rejected_snapshot_marker_bytes(
+    snapshot_path: &Path,
+    bytes: &[u8],
+    reason: &str,
+    detail: &str,
+) -> anyhow::Result<Vec<u8>> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let marker = serde_json::json!({
+        "source_path": snapshot_path.to_string_lossy(),
+        "reason": reason,
+        "detail": detail,
+        "sha256": crate::hash::digest_hex(bytes),
+        "bytes": bytes.len(),
+        "rejected_at_unix_seconds": now.as_secs(),
+        "rejected_at_unix_nanos": now.subsec_nanos(),
+    });
+    Ok(serde_json::to_vec_pretty(&marker)?)
+}
+
 fn write_rejected_snapshot_marker_locked(
     snapshot_path: &Path,
     bytes: &[u8],
@@ -2563,23 +2603,35 @@ fn write_rejected_snapshot_marker_locked(
             tmp_path.display()
         )
     })?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let marker = serde_json::json!({
-        "source_path": snapshot_path.to_string_lossy(),
-        "reason": reason,
-        "detail": detail,
-        "sha256": crate::hash::digest_hex(bytes),
-        "bytes": bytes.len(),
-        "rejected_at_unix_seconds": now.as_secs(),
-        "rejected_at_unix_nanos": now.subsec_nanos(),
-    });
-    let marker_bytes = serde_json::to_vec_pretty(&marker)?;
+    let marker_bytes = rejected_snapshot_marker_bytes(snapshot_path, bytes, reason, detail)?;
     persist_named_tmp(&tmp_path, &marker_path, &marker_bytes, true, || Ok(())).map_err(
         |error| {
             error.context(format!(
                 "writing rejected snapshot marker at {}",
+                marker_path.display()
+            ))
+        },
+    )?;
+    Ok(marker_path)
+}
+
+fn write_fallback_rejected_snapshot_marker_locked(
+    snapshot_path: &Path,
+    bytes: &[u8],
+    reason: &str,
+    detail: &str,
+) -> anyhow::Result<PathBuf> {
+    let marker_path = fallback_rejected_snapshot_marker_path(snapshot_path);
+    let tmp_path = marker_path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        SNAPSHOT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let marker_bytes = rejected_snapshot_marker_bytes(snapshot_path, bytes, reason, detail)?;
+    persist_named_tmp(&tmp_path, &marker_path, &marker_bytes, true, || Ok(())).map_err(
+        |error| {
+            error.context(format!(
+                "writing fallback rejected snapshot marker at {}",
                 marker_path.display()
             ))
         },
@@ -2597,6 +2649,15 @@ fn clear_rejected_snapshot_marker_locked(snapshot_path: &Path) {
             "failed to clear stale rejected snapshot marker: {error}"
         ),
     }
+    let fallback_path = fallback_rejected_snapshot_marker_path(snapshot_path);
+    match std::fs::remove_file(&fallback_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => warn!(
+            path = %fallback_path.display(),
+            "failed to clear stale fallback rejected snapshot marker: {error}"
+        ),
+    }
 }
 
 enum RejectedSnapshotActiveState {
@@ -2610,6 +2671,7 @@ enum RejectedSnapshotActiveState {
 struct SnapshotRejectionOutcome {
     quarantine: anyhow::Result<PathBuf>,
     marker: Option<anyhow::Result<PathBuf>>,
+    fallback_marker: Option<anyhow::Result<PathBuf>>,
     active: RejectedSnapshotActiveState,
 }
 
@@ -2666,6 +2728,17 @@ impl SnapshotRejectionOutcome {
                     marker_path.display()
                 )),
             }
+            if let Some(fallback) = &self.fallback_marker {
+                match fallback {
+                    Ok(path) => actions.push_str(&format!(
+                        "; fallback rejection marker at {} refuses future restores of these exact bytes",
+                        path.display()
+                    )),
+                    Err(error) => actions.push_str(&format!(
+                        "; writing fallback rejection marker failed: {error:#}"
+                    )),
+                }
+            }
         }
         actions
     }
@@ -2687,6 +2760,7 @@ fn reject_bad_snapshot_locked(
         detail.clone(),
     );
     let mut marker = None;
+    let mut fallback_marker = None;
     let active = match std::fs::read(snapshot_path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             RejectedSnapshotActiveState::Missing
@@ -2734,6 +2808,14 @@ fn reject_bad_snapshot_locked(
                         RejectedSnapshotActiveState::Missing
                     }
                     Err(error) => {
+                        if marker_result.is_err() {
+                            fallback_marker = Some(write_fallback_rejected_snapshot_marker_locked(
+                                snapshot_path,
+                                bytes,
+                                reason,
+                                &detail,
+                            ));
+                        }
                         marker = Some(marker_result);
                         RejectedSnapshotActiveState::RemoveFailed(error)
                     }
@@ -2745,6 +2827,7 @@ fn reject_bad_snapshot_locked(
     SnapshotRejectionOutcome {
         quarantine,
         marker,
+        fallback_marker,
         active,
     }
 }
