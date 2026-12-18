@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -222,6 +223,107 @@ class ProveReleaseOwedTests(unittest.TestCase):
                 prove_release_owed.prove(root)
             text = str(raised.exception)
             self.assertNotIn(merge_sha[:7], text)
+
+    def test_owed_error_omits_merge_older_than_release_tag(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="prove-release-") as temp:
+            root = Path(temp)
+            _init_repo(root)
+
+            def git_at(when: str, *args: str) -> None:
+                env = {
+                    **os.environ,
+                    "GIT_AUTHOR_DATE": when,
+                    "GIT_COMMITTER_DATE": when,
+                }
+                subprocess.run(
+                    ["git", *args],
+                    cwd=root,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+
+            def commit_at(
+                when: str, message: str, filename: str, content: str
+            ) -> None:
+                (root / filename).write_text(content, encoding="utf-8")
+                git_at(when, "add", filename)
+                git_at(when, "commit", "-m", message)
+
+            def head_sha() -> str:
+                return subprocess.run(
+                    ["git", "rev-parse", "HEAD"],
+                    cwd=root,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+
+            base_time = "2026-01-01T00:00:00+00:00"
+            old_time = "2026-01-03T00:00:00+00:00"
+            tag_time = "2026-01-10T00:00:00+00:00"
+            new_time = "2026-01-12T00:00:00+00:00"
+            land_time = "2026-01-20T00:00:00+00:00"
+
+            _write_manifest(root, "1.0.0")
+            git_at(base_time, "add", ".github")
+            git_at(base_time, "commit", "-m", "chore: base")
+
+            git_at(old_time, "checkout", "-b", "old-topic", "main")
+            commit_at(old_time, "chore: old work", "old-topic.txt", "old topic\n")
+            git_at(old_time, "checkout", "-b", "old-side", "main")
+            commit_at(old_time, "chore: old side", "old-side.txt", "old side\n")
+            git_at(
+                old_time,
+                "merge",
+                "--no-ff",
+                "-m",
+                "Merge branch 'old-topic' into old-side",
+                "old-topic",
+            )
+            old_merge_sha = head_sha()
+
+            git_at(tag_time, "checkout", "main")
+            _write_manifest(root, "1.1.0")
+            git_at(tag_time, "add", ".github")
+            git_at(
+                tag_time,
+                "commit",
+                "-m",
+                "chore(main): release 1.1.0",
+            )
+            git_at(tag_time, "tag", "v1.1.0")
+
+            git_at(new_time, "checkout", "-b", "new-topic", "main")
+            commit_at(new_time, "fix: owed change", "new.txt", "new\n")
+            git_at(new_time, "checkout", "main")
+            git_at(
+                new_time,
+                "merge",
+                "--no-ff",
+                "-m",
+                "Merge pull request #9 from org/new-topic\n\n"
+                "Co-authored-by: OpenBot "
+                "<335604065+openbotgit[bot]@users.noreply.github.com>",
+                "new-topic",
+            )
+            new_merge_sha = head_sha()
+
+            git_at(
+                land_time,
+                "merge",
+                "--no-ff",
+                "-m",
+                "chore: bring old-side history into main",
+                "old-side",
+            )
+
+            with self.assertRaises(prove_release_owed.ProveError) as raised:
+                prove_release_owed.prove(root)
+            text = str(raised.exception)
+            self.assertNotIn(old_merge_sha[:7], text)
+            self.assertIn(new_merge_sha[:7], text)
 
     def test_docs_since_manifest_tag_is_not_owed(self) -> None:
         with tempfile.TemporaryDirectory(prefix="prove-release-") as temp:

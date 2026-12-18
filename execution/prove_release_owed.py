@@ -162,10 +162,21 @@ def owed_lines(root: Path, since: str, head: str = "HEAD") -> list[str]:
 def merge_commits_without_conventional_header(
     root: Path, since: str, head: str = "HEAD"
 ) -> list[str]:
-    log = git_text(root, ["log", "--merges", "--format=%H", f"{since}..{head}"])
+    since_ts = int(git_text(root, ["log", "-1", "--format=%ct", since]).strip())
+    log = git_text(
+        root, ["log", "--merges", "--format=%H %ct", f"{since}..{head}"]
+    )
     offenders = []
-    for sha in (line.strip() for line in log.splitlines()):
-        if not sha:
+    for line in (line.strip() for line in log.splitlines()):
+        sha, separator, committed = line.partition(" ")
+        if not separator:
+            continue
+        committed_ts = int(committed)
+        if committed_ts < since_ts:
+            continue
+        if committed_ts == since_ts and run_git(
+            root, ["merge-base", "--is-ancestor", since, sha]
+        ).returncode != 0:
             continue
         message = git_text(root, ["log", "-1", "--format=%B", sha])
         if any(CONVENTIONAL_HEADER.match(line) for line in message.splitlines()):
@@ -246,9 +257,8 @@ def prove(root: Path, head: str = "HEAD") -> str:
         if offenders:
             offender_lines = "\n".join(offenders)
             message += (
-                "\nMerge commit(s) since the tag whose message has no conventional-commit "
-                "header line (release-please only reads commits newer than the release "
-                "commit, so the newest ones are the ones that block the release):\n"
+                "\nMerge commit(s) in the release window without a conventional-commit "
+                "header line:\n"
                 f"{offender_lines}\n"
                 "release-please parses each commit's own message, so a merge commit "
                 "with no conventional-commit header line contributes nothing to the "
