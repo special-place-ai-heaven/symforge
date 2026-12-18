@@ -10529,6 +10529,149 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_hook_expired_follow_up_render_note_is_not_lost() {
+        let _env_lock = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let _env_guard = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+        let project = project_dir("symforge-daemon-impact-follow-up-loss");
+        let path = "src/request.rs";
+        let follow_up_path = "src/probe.rs";
+        let contents = "pub fn probe() {}\n";
+        std::fs::write(project.path().join(path), contents).expect("write probe");
+        std::fs::write(project.path().join(follow_up_path), contents).expect("write follow-up");
+        let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let client = authed_client(&handle);
+        let base_url = format!("http://127.0.0.1:{}", handle.port);
+        let opened = client
+            .post(format!("{base_url}/v1/sessions/open"))
+            .json(&OpenProjectRequest {
+                project_root: project.path().display().to_string(),
+                client_name: "fixture".to_owned(),
+                pid: None,
+            })
+            .send()
+            .await
+            .expect("open session")
+            .error_for_status()
+            .expect("open status")
+            .json::<OpenProjectResponse>()
+            .await
+            .expect("open response");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !handle
+                .state
+                .project_health(&opened.project_id)
+                .is_some_and(|health| health.index_state == "Ready")
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("index ready");
+        let runtime = handle
+            .state
+            .session_runtime(&opened.session_id)
+            .expect("session runtime");
+        let published = runtime.index.shared().published_generation();
+        let indexed_root = published
+            .live
+            .indexed_root
+            .as_deref()
+            .expect("indexed root")
+            .to_path_buf();
+        runtime.impact_follow_ups.record(
+            "loss-probe",
+            &indexed_root,
+            follow_up_path,
+            &crate::hash::digest_hex(contents.as_bytes()),
+            contents.len() as u64,
+            true,
+        );
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        crate::sidecar::handlers::set_test_impact_follow_up_render_gate(
+            &indexed_root,
+            Box::new(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+            }),
+        );
+        let url = format!(
+            "{base_url}/v1/sessions/{}/sidecar/impact",
+            opened.session_id
+        );
+        let ask = |budget_ms: &'static str| {
+            let request_client = client.clone();
+            let url = url.clone();
+            async move {
+                let response = request_client
+                    .get(url)
+                    .query(&[
+                        ("path", path),
+                        ("new_file", "true"),
+                        ("hook_session", "loss-probe"),
+                        ("budget_ms", budget_ms),
+                    ])
+                    .send()
+                    .await
+                    .expect("impact request");
+                let status = response.status();
+                (status, response.text().await.expect("impact body"))
+            }
+        };
+        let mut first = tokio::spawn(ask("100"));
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .expect("renderer gate must start")
+            .expect("started signal");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let _ = release_tx.send(());
+        let first_response = match tokio::time::timeout(Duration::from_secs(3), &mut first).await {
+            Ok(joined) => joined.ok(),
+            Err(_) => {
+                first.abort();
+                None
+            }
+        };
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let second_response = match tokio::time::timeout(Duration::from_secs(5), ask("3000")).await
+        {
+            Ok(response) => Some(response),
+            Err(_) => None,
+        };
+        let note = "Impact of your edit to src/probe.rs";
+        let first_has = first_response
+            .as_ref()
+            .is_some_and(|(status, body)| status.is_success() && body.contains(note));
+        let second_has = second_response
+            .as_ref()
+            .is_some_and(|(status, body)| status.is_success() && body.contains(note));
+        let still_pending = !runtime
+            .impact_follow_ups
+            .claim("loss-probe", &indexed_root)
+            .entries
+            .is_empty();
+        drop(runtime);
+        let DaemonHandle {
+            shutdown_tx,
+            state,
+            server_task,
+            reaper_task,
+            ..
+        } = handle;
+        let _ = shutdown_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), reaper_task).await;
+        drop(state);
+        assert!(
+            first_has || second_has,
+            "the follow-up note was claimed and never delivered in either response: first={first_response:?}, second={second_response:?}, still_pending={still_pending}"
+        );
+    }
+
     async fn env_lock() -> MutexGuard<'static, ()> {
         ENV_LOCK.lock().await
     }
