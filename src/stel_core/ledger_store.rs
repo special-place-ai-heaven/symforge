@@ -399,8 +399,7 @@ impl StelLedgerStore {
             Err(err) => {
                 tracing::warn!(
                     path = %db_path.display(),
-                    error = %err,
-                    "stel ledger store failed to open; economics will not be persisted"
+                    "stel ledger store failed to open; economics will not be persisted: {err:#}"
                 );
                 Self::Disabled
             }
@@ -442,7 +441,9 @@ impl StelLedgerStore {
         if let Self::Sqlite(store) = self
             && let Err(err) = store.record(event)
         {
-            tracing::warn!(error = %err, "stel ledger record dropped (D5: lossy only under sustained write contention; calibration is median-robust)");
+            tracing::warn!(
+                "stel ledger record dropped (D5: lossy only under sustained write contention; calibration is median-robust): {err:#}"
+            );
         }
     }
 

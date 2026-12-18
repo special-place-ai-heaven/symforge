@@ -1373,7 +1373,7 @@ impl HostRoom {
         &self,
         request: &HostRefreshRequest,
     ) -> Result<HostRefreshReceipt, HostRefusal> {
-        use crate::idempotency::{IdempotencyError, ReplayStart};
+        use crate::idempotency::{IdempotencyError, IndexFolderReplayStart};
         let (active, stored) = match request.idempotency_key.as_deref() {
             None => (None, None),
             Some(raw_key) => {
@@ -1392,8 +1392,11 @@ impl HostRoom {
                     // One bound source per room: the refresh IS the activation.
                     true,
                 ) {
-                    Ok(ReplayStart::FirstExecution(active)) => (Some(active), None),
-                    Ok(ReplayStart::Replay(response)) => (None, Some(response)),
+                    Ok(IndexFolderReplayStart::FirstExecution(active)) => (Some(active), None),
+                    Ok(IndexFolderReplayStart::Completed(response)) => (None, Some(response)),
+                    Ok(IndexFolderReplayStart::Unavailable(_)) => {
+                        return Err(HostRefusal::new(HostRefusalKind::PersistenceUnavailable));
+                    }
                     Err(IdempotencyError::Conflict { .. } | IdempotencyError::EmptyKey) => {
                         return Err(HostRefusal::new(HostRefusalKind::InvalidRequest));
                     }
@@ -1961,6 +1964,24 @@ impl HostRoom {
             already_terminal: report.already_terminal,
             terminal_source_version: report.terminal_source_version,
         })
+    }
+
+    /// Test-only: current `(publication_generation, content_generation,
+    /// project_generation)` of this room's source.
+    #[cfg(feature = "__test-internals")]
+    pub fn publication_generations_for_test(&self) -> Option<(u64, u64, u64)> {
+        self.source.publication_generations_for_test()
+    }
+
+    /// Test-only: wait for the deferred knowledge bridge to leave `Loading`,
+    /// then return the current generations.
+    #[cfg(feature = "__test-internals")]
+    pub fn wait_until_knowledge_bridge_published_for_test(
+        &self,
+        timeout: Duration,
+    ) -> Option<(u64, u64, u64)> {
+        self.source
+            .wait_until_knowledge_bridge_published_for_test(timeout)
     }
 
     /// Trusted host teardown for the runtime owned by this room.

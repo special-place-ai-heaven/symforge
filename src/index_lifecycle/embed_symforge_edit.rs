@@ -31,8 +31,7 @@ use crate::embed::parity::stel::{
 use crate::stel::runtime::{self, FacadeLedgerInput, mutation_refusal_outcome};
 
 /// MCP's refusal for a replay record that cannot be served.
-const RECONCILIATION_REQUIRED: &str =
-    "Error: Idempotency replay unavailable: stored operation requires reconciliation.";
+const RECONCILIATION_REQUIRED: &str = "Error: Idempotency replay unavailable: stored operation requires reconciliation; outcome unknown (the operation may have run). Check repository state before trying again.";
 
 fn answer(outcome: OutcomeClass, rendered: String) -> SymforgeEditAnswer {
     SymforgeEditAnswer {

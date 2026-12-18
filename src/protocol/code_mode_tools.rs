@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use std::time::Instant;
 
@@ -18,8 +18,9 @@ use super::result_status::{OutcomeClass, ResultStatus};
 use crate::codemode::backend::LocalCodeBinding;
 use crate::codemode::runner::{CodeToolBackend, CodeToolResult, execute_script_with_tools};
 use crate::codemode::{
-    CodeBackendError, CodeModeLimits, CodeToolOp, DaemonCodeBackend, ExecuteRequest, ExecuteStatus,
-    LocalCodeBackend, render_stubs_filtered, render_tool_stubs,
+    CodeBackendError, CodeModeLimits, CodeReadBackend, CodeReadOp, CodeReadResult, CodeToolOp,
+    DaemonCodeBackend, ExecuteRequest, ExecuteStatus, LocalCodeBackend, render_stubs_filtered,
+    render_tool_stubs,
 };
 
 pub const CODE_OUTPUT_ENV: &str = "SYMFORGE_CODE_OUTPUT";
@@ -29,6 +30,110 @@ tokio::task_local! {
     static CURRENT_REQUEST_CONTEXT: RequestContext<RoleServer>;
     static NESTED_CODE_TOOL_DISPATCH: bool;
     static NESTED_CHECKOUT_ONLY_OPEN: bool;
+    static NESTED_CONFIRMATION_BINDING: NestedConfirmationBinding;
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NestedConfirmationBinding {
+    pub allow_input_required: bool,
+    pub outer_fingerprint: Option<[u8; 32]>,
+}
+
+pub(crate) fn nested_confirmation_binding() -> Option<NestedConfirmationBinding> {
+    NESTED_CONFIRMATION_BINDING
+        .try_with(|binding| *binding)
+        .ok()
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct RequestRetryState {
+    pub request_state: Option<String>,
+    pub input_responses: Option<rmcp::model::InputResponses>,
+}
+
+impl RequestRetryState {
+    fn is_retry(&self) -> bool {
+        self.request_state.is_some() || self.input_responses.is_some()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct OuterRequestFingerprint(pub [u8; 32]);
+
+#[derive(Clone, Default)]
+pub(crate) struct NestedInputRequiredSlot(Arc<Mutex<Option<rmcp::model::InputRequiredResult>>>);
+
+impl NestedInputRequiredSlot {
+    pub(crate) fn set(&self, result: rmcp::model::InputRequiredResult) {
+        *self.0.lock() = Some(result);
+    }
+
+    pub(crate) fn take(&self) -> Option<rmcp::model::InputRequiredResult> {
+        self.0.lock().take()
+    }
+
+    fn is_set(&self) -> bool {
+        self.0.lock().is_some()
+    }
+}
+
+fn code_execute_fingerprint(input: &CodeExecuteInput) -> [u8; 32] {
+    crate::hash::digest(&serde_json::to_vec(input).unwrap_or_default())
+}
+
+fn input_required_pending(context: &Option<RequestContext<RoleServer>>) -> bool {
+    context
+        .as_ref()
+        .and_then(|context| context.extensions.get::<NestedInputRequiredSlot>())
+        .is_some_and(NestedInputRequiredSlot::is_set)
+}
+
+fn confirmation_pending_result() -> rmcp::model::CallToolResult {
+    ResultStatus::new(OutcomeClass::InternalFailure)
+        .into_call_tool_result("Interactive confirmation is pending.")
+}
+
+struct CountingReadBackend<B> {
+    inner: B,
+    read_calls: Arc<AtomicUsize>,
+}
+
+impl<B: CodeReadBackend> CodeReadBackend for CountingReadBackend<B> {
+    fn execute_op(
+        &self,
+        op: CodeReadOp,
+        kwargs: Map<String, Value>,
+    ) -> Result<Value, CodeBackendError> {
+        self.read_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.execute_op(op, kwargs)
+    }
+
+    fn execute_op_with_completeness(
+        &self,
+        op: CodeReadOp,
+        kwargs: Map<String, Value>,
+        already_listed: &std::collections::BTreeSet<String>,
+    ) -> Result<CodeReadResult, CodeBackendError> {
+        self.read_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .execute_op_with_completeness(op, kwargs, already_listed)
+    }
+
+    fn execute_op_with_deadline(
+        &self,
+        op: CodeReadOp,
+        kwargs: Map<String, Value>,
+        already_listed: &std::collections::BTreeSet<String>,
+        deadline: Instant,
+    ) -> Result<CodeReadResult, CodeBackendError> {
+        self.read_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .execute_op_with_deadline(op, kwargs, already_listed, deadline)
+    }
+
+    fn invalidate_cached_generation(&self) {
+        self.inner.invalidate_cached_generation();
+    }
 }
 
 pub(crate) async fn with_request_context<F, T>(context: RequestContext<RoleServer>, future: F) -> T
@@ -45,6 +150,99 @@ fn current_request_context() -> Option<RequestContext<RoleServer>> {
 fn current_operator_tools() -> Option<std::collections::BTreeSet<String>> {
     super::surface_probe::connection_allow_list()
         .map(|list| list.allowed.into_iter().map(str::to_owned).collect())
+}
+
+pub(super) const STDIO_INDEX_HINT: &str = crate::codemode::runner::protected_note(
+    "On standalone stdio, run repo_map(path=\"<absolute Git root>\") in code_execute without project to open a checkout on demand. Use absolute paths for reads. For a stale bound index, a rebuild requires operator permission for index_folder.",
+);
+const DAEMON_INDEX_HINT: &str = crate::codemode::runner::protected_note(
+    "On the local daemon, run index_folder(path=\"<absolute Git root>\", add=True) in code_execute without project to index or reindex. Use the returned project_id as project for reads or edit previews. Narrow reads with path_prefix.",
+);
+const ALLOWED_INDEX_HINT: &str = crate::codemode::runner::protected_note(
+    "Run index_folder(path=\"<absolute folder>\") in a separate code_execute call without project to index or reindex locally and activate the folder. On the daemon, add=True keeps the current project active.",
+);
+
+const FIXED_INDEX_HINT: &str = crate::codemode::runner::protected_note(
+    "On this fixed-project server, choose a configured project by alias or ask the operator to add the folder.",
+);
+const RESTRICTED_INDEX_HINT: &str = crate::codemode::runner::protected_note(
+    "This connection restricts indexing. Use an open project or ask the operator to allow indexing.",
+);
+
+const DAEMON_FALLBACK_HINT: &str = crate::codemode::runner::protected_note(
+    "Only the local HOME index is available. Restore the daemon connection and retry the original call before opening another checkout.",
+);
+
+pub(super) fn standalone_stdio(server: &SymForgeServer) -> bool {
+    server.daemon_client.is_none()
+        && matches!(server.transport_lane, super::repeat::TransportLane::Stdio)
+}
+
+fn single_project_index_hint() -> &'static str {
+    if super::surface_probe::connection_surface_or_env()
+        == super::surface_probe::SurfaceProfile::Code
+    {
+        const {
+            crate::codemode::runner::protected_note(
+                "This server can switch its single project. To index or reindex in Code Mode, the operator must include code_execute and index_folder in SYMFORGE_TOOLS.",
+            )
+        }
+    } else {
+        const {
+            crate::codemode::runner::protected_note(
+                "Call index_folder directly with an absolute folder path and omit add to index or reindex locally (no API fees). This switches the server's active project.",
+            )
+        }
+    }
+}
+
+pub(super) fn served_index_hint() -> Option<&'static str> {
+    let context = current_request_context()?;
+    let caps = context.extensions.get::<RequestToolCapabilities>()?;
+    if !caps.allow_index_folder {
+        return Some(FIXED_INDEX_HINT);
+    }
+    (caps.fixed_project && super::surface_probe::connection_allow_list().is_none())
+        .then(single_project_index_hint)
+}
+
+fn listed_index_hint(tools: &std::collections::BTreeSet<String>, standalone: bool) -> &'static str {
+    if tools.contains("index_folder") {
+        if tools.contains("code_execute") {
+            return ALLOWED_INDEX_HINT;
+        }
+        return const {
+            crate::codemode::runner::protected_note(
+                "Call index_folder with the absolute folder path to index or reindex locally. It activates the folder. On the daemon, add=true keeps the current project active.",
+            )
+        };
+    }
+    if standalone && tools.contains("code_execute") && tools.contains("get_repo_map") {
+        STDIO_INDEX_HINT
+    } else {
+        RESTRICTED_INDEX_HINT
+    }
+}
+
+pub(super) fn index_access_hint(server: Option<&SymForgeServer>) -> Option<&'static str> {
+    if server.is_some_and(|s| s.daemon_client.is_some() && s.daemon_degraded.lock().degraded) {
+        return Some(DAEMON_FALLBACK_HINT);
+    }
+    served_index_hint().or_else(|| {
+        current_operator_tools()
+            .map(|tools| listed_index_hint(&tools, server.is_some_and(standalone_stdio)))
+    })
+}
+
+pub(super) fn index_recovery_hint(server: Option<&SymForgeServer>) -> String {
+    if let Some(hint) = index_access_hint(server) {
+        return hint.to_owned();
+    }
+    match server {
+        Some(server) if standalone_stdio(server) => STDIO_INDEX_HINT.to_owned(),
+        Some(_) => DAEMON_INDEX_HINT.to_owned(),
+        None => format!("{DAEMON_INDEX_HINT} {STDIO_INDEX_HINT}"),
+    }
 }
 
 pub(crate) fn nested_dispatch_active() -> bool {
@@ -97,6 +295,7 @@ struct McpCodeToolBackend {
     pinned_project_id: Option<String>,
     allow_index_folder: bool,
     fixed_project: bool,
+    daemon_fallback: bool,
     local_project_binding: Option<Arc<Mutex<LocalCodeBinding>>>,
     operator_tools: Option<std::collections::BTreeSet<String>>,
 }
@@ -123,6 +322,7 @@ fn code_tool_bridge(
             pinned_project_id,
             allow_index_folder,
             fixed_project,
+            daemon_fallback: false,
             local_project_binding,
             operator_tools,
         },
@@ -135,9 +335,13 @@ async fn drive_nested_tool_calls(
     server: &SymForgeServer,
     mut receiver: mpsc::Receiver<NestedCodeToolCall>,
     context: RequestContext<RoleServer>,
+    read_calls: Arc<AtomicUsize>,
 ) {
+    let mut nested_index = 0usize;
     while let Some(call) = receiver.recv().await {
         let op = call.op;
+        let is_first = nested_index == 0 && read_calls.load(Ordering::Relaxed) == 0;
+        nested_index += 1;
         let needs_daemon_scope_guard = (op == CodeToolOp::IndexFolder
             || !op.descriptor().params.contains(&"project"))
             && server.daemon_client.is_some();
@@ -229,15 +433,29 @@ async fn drive_nested_tool_calls(
             } else {
                 None
             };
-            let request =
+            let mut request =
                 rmcp::model::CallToolRequestParams::new(op.as_str()).with_arguments(call.kwargs);
+            if is_first && let Some(retry) = context.extensions.get::<RequestRetryState>() {
+                request.request_state = retry.request_state.clone();
+                request.input_responses = retry.input_responses.clone();
+            }
+            let nested_binding = NestedConfirmationBinding {
+                allow_input_required: is_first,
+                outer_fingerprint: context
+                    .extensions
+                    .get::<OuterRequestFingerprint>()
+                    .map(|fingerprint| fingerprint.0),
+            };
             let dispatched = NESTED_CODE_TOOL_DISPATCH
                 .scope(
                     true,
                     NESTED_CHECKOUT_ONLY_OPEN.scope(
                         call.checkout_only_open,
-                        super::with_code_execute_no_proxy_retry(
-                            server.dispatch_gated_tool_call(request, context.clone()),
+                        NESTED_CONFIRMATION_BINDING.scope(
+                            nested_binding,
+                            super::with_code_execute_no_proxy_retry(Box::pin(
+                                server.dispatch_gated_tool_call(request, context.clone()),
+                            )),
                         ),
                     ),
                 )
@@ -251,7 +469,29 @@ async fn drive_nested_tool_calls(
             let rebinds_project = op.rebinds_project()
                 && (project_before != active_project().await
                     || (call.local_project_binding.is_some() && server.daemon_client.is_some()));
-            dispatched.and_then(|mut response| {
+            let mut captured_input_required = false;
+            let result = match dispatched {
+                Ok(rmcp::model::CallToolResponse::InputRequired(input_required)) => {
+                    if is_first
+                        && let Some(slot) = context.extensions.get::<NestedInputRequiredSlot>()
+                    {
+                        slot.set(input_required);
+                        captured_input_required = true;
+                        Err(CodeBackendError::refusal(
+                            "confirmation_pending",
+                            "interactive confirmation is pending; the script did not continue",
+                        ))
+                    } else {
+                        Err(CodeBackendError::refusal(
+                            "confirmation_required",
+                            format!(
+                                "{} requires interactive confirmation, which cannot be completed inside this code_execute call",
+                                op.as_str()
+                            ),
+                        ))
+                    }
+                }
+                Ok(mut response) => {
                     super::mask_strict_secret_values(&mut response);
                     match response {
                         rmcp::model::CallToolResponse::Complete(result) => {
@@ -262,8 +502,9 @@ async fn drive_nested_tool_calls(
                                 .collect::<Vec<_>>()
                                 .join("\n");
                             if op == CodeToolOp::EditPlan
-                                && super::result_status::observed_outcome_class(result.meta.as_ref())
-                                    == Some(OutcomeClass::NotFound)
+                                && super::result_status::observed_outcome_class(
+                                    result.meta.as_ref(),
+                                ) == Some(OutcomeClass::NotFound)
                             {
                                 Err(CodeBackendError::refusal("not_found", text))
                             } else if result.is_error == Some(true)
@@ -271,30 +512,26 @@ async fn drive_nested_tool_calls(
                             {
                                 Err(CodeBackendError::refusal("tool_error", text))
                             } else {
-                                if op.rebinds_project() && !rebinds_project
+                                if op.rebinds_project()
+                                    && !rebinds_project
                                     && let Some(binding) = &call.local_project_binding
                                 {
                                     *binding.lock() = LocalCodeBinding {
-                                        generation: server.index.data_plane().current_project_generation(),
+                                        generation: server
+                                            .index
+                                            .data_plane()
+                                            .current_project_generation(),
                                         state_dir: server.capture_project_state_dir(),
                                     };
                                 }
                                 Ok(CodeToolResult {
                                     value: Value::String(text),
-                                    invalidate_generation: op.invalidates_generation() || op.rebinds_project(),
+                                    invalidate_generation: op.invalidates_generation()
+                                        || op.rebinds_project(),
                                     rebinds_project,
                                 })
                             }
                         }
-                        rmcp::model::CallToolResponse::InputRequired(_) => Err(
-                            CodeBackendError::refusal(
-                                "confirmation_required",
-                                format!(
-                                    "{} requires confirmation; use the explicitly allow-listed direct {} tool call",
-                                    op.as_str(), op.as_str()
-                                ),
-                            ),
-                        ),
                         rmcp::model::CallToolResponse::Task(_) => Err(CodeBackendError::refusal(
                             "tool_task_unavailable",
                             "background tool tasks cannot be completed inside code_execute",
@@ -304,7 +541,17 @@ async fn drive_nested_tool_calls(
                             "this MCP tool response type cannot be represented inside code_execute",
                         )),
                     }
-                })
+                }
+                Err(_) => Err(CodeBackendError::refusal(
+                    "tool_dispatch",
+                    "nested MCP tool dispatch failed; sensitive transport details were withheld",
+                )),
+            };
+            if captured_input_required {
+                let _ = call.response.send(result);
+                break;
+            }
+            result
         };
         let _ = call.response.send(result);
     }
@@ -335,16 +582,22 @@ async fn run_against_daemon(
         None,
         operator_tools,
     );
+    let read_calls = Arc::new(AtomicUsize::new(0));
+    let worker_read_calls = Arc::clone(&read_calls);
     let worker = tokio::task::spawn_blocking(move || {
         let backend = if bind_read_project {
             DaemonCodeBackend::new_borrowed(handle, session, project)
         } else {
             DaemonCodeBackend::new_borrowed(handle, session, None).with_default_project(project)
         };
+        let backend = CountingReadBackend {
+            inner: backend,
+            read_calls: worker_read_calls,
+        };
         execute_script_with_tools(&request, &backend, &tool_backend)
     });
     if let Some(context) = context {
-        drive_nested_tool_calls(server, receiver, context).await;
+        drive_nested_tool_calls(server, receiver, context, read_calls).await;
     } else {
         drop(receiver);
     }
@@ -359,6 +612,29 @@ impl CodeToolBackend for McpCodeToolBackend {
         true
     }
 
+    fn empty_index_note(&self) -> Option<&'static str> {
+        if self.daemon_fallback {
+            return Some(DAEMON_FALLBACK_HINT);
+        }
+        if !self.allow_index_folder {
+            return Some(FIXED_INDEX_HINT);
+        }
+        if let Some(tools) = &self.operator_tools {
+            let standalone = !self.fixed_project
+                && self.project.is_none()
+                && self.local_project_binding.is_some();
+            return Some(listed_index_hint(tools, standalone));
+        }
+        if self.fixed_project {
+            return Some(single_project_index_hint());
+        }
+        Some(if self.local_project_binding.is_some() {
+            STDIO_INDEX_HINT
+        } else {
+            DAEMON_INDEX_HINT
+        })
+    }
+
     fn execute_tool(
         &self,
         op: CodeToolOp,
@@ -368,7 +644,7 @@ impl CodeToolBackend for McpCodeToolBackend {
         if op == CodeToolOp::IndexFolder && !self.allow_index_folder {
             return Err(CodeBackendError::refusal(
                 "operator_policy",
-                "index_folder is disabled for this fixed-project server; ask the operator to enable --allow-index-folder",
+                format!("index_folder is disabled. {FIXED_INDEX_HINT}"),
             ));
         }
         let mut checkout_only_open = false;
@@ -380,26 +656,33 @@ impl CodeToolBackend for McpCodeToolBackend {
             checkout_only_open =
                 !admitted && op == CodeToolOp::IndexFolder && additive_checkout_open(&kwargs);
             if !admitted && !checkout_only_open {
-                let preview_note = if op == CodeToolOp::IndexFolder {
-                    ""
-                } else {
-                    "; preview remains available"
+                let name = op.as_str();
+                let mut message = format!(
+                    "This {name} call requires SYMFORGE_TOOLS to include code_execute and {name}."
+                );
+                let hint = match op {
+                    CodeToolOp::IndexFolder => self.empty_index_note(),
+                    CodeToolOp::CheckpointNow | CodeToolOp::AnalyzeFileImpact => None,
+                    _ if self.operator_tools.is_none() => Some("A preview remains available."),
+                    _ => None,
                 };
-                return Err(CodeBackendError::refusal(
-                    "operator_policy",
-                    format!(
-                        "{} apply is disabled in code_execute unless SYMFORGE_TOOLS explicitly includes both code_execute and {}{preview_note}",
-                        op.as_str(),
-                        op.as_str()
-                    ),
-                ));
+                if let Some(hint) = hint {
+                    message.push(' ');
+                    message.push_str(hint);
+                }
+                return Err(CodeBackendError::refusal("operator_policy", message));
             }
         }
         if !nested_project_scope_allowed(op, self.project.as_deref(), self.fixed_project, &kwargs) {
-            return Err(CodeBackendError::refusal(
-                "project_routing",
-                "nested project selectors cannot change or fan out from the project pinned by code_execute",
-            ));
+            let message = if op == CodeToolOp::IndexFolder
+                && self.project.is_some()
+                && !self.fixed_project
+            {
+                "Run index_folder in a separate code_execute call without project. On the daemon, pass the returned project_id as project on the next read or edit preview."
+            } else {
+                "nested project selectors cannot change or fan out from the project pinned by code_execute"
+            };
+            return Err(CodeBackendError::refusal("project_routing", message));
         }
         if (!self.fixed_project || op == CodeToolOp::CurateKnowledge)
             && op.descriptor().params.contains(&"project")
@@ -517,15 +800,24 @@ impl SymForgeServer {
         let limit = params.0.limit.map(|n| (n as usize).max(1));
         let mut text = super::skills::code_workflow_summary();
         let query = params.0.query.as_deref();
-        let allowed = super::surface_probe::connection_allow_list().map(|list| {
-            list.allowed
-                .into_iter()
-                .map(str::to_owned)
-                .collect::<std::collections::BTreeSet<_>>()
-        });
+        let mut allowed = current_operator_tools();
         let term = query.map(str::trim).unwrap_or_default();
+        let indexing = matches!(
+            term.to_ascii_lowercase().as_str(),
+            "index" | "index_folder" | "reindex" | "refresh"
+        );
+        let unavailable = (self.daemon_client.is_some() && self.daemon_degraded.lock().degraded)
+            || served_index_hint().is_some()
+            || match &allowed {
+                Some(tools) => !tools.contains("index_folder") || !tools.contains("code_execute"),
+                None => standalone_stdio(self),
+            };
+        if indexing && unavailable {
+            return Ok(ResultStatus::new(OutcomeClass::Found)
+                .into_call_tool_result(index_recovery_hint(Some(self))));
+        }
         let mut read_matches = 0;
-        if CodeToolOp::from_name(term).is_none() {
+        if !indexing && CodeToolOp::from_name(term).is_none() {
             let (stubs, matched) = render_stubs_filtered(query, limit, allowed.as_ref());
             text.push_str(&stubs);
             read_matches = matched;
@@ -534,6 +826,16 @@ impl SymForgeServer {
         if term.is_empty()
             || (remaining > 0 && crate::codemode::CodeReadOp::from_name(term).is_none())
         {
+            if unavailable {
+                allowed
+                    .get_or_insert_with(|| {
+                        crate::codemode::CODE_TOOL_OPS
+                            .iter()
+                            .map(|op| op.name.to_owned())
+                            .collect()
+                    })
+                    .remove("index_folder");
+            }
             text.push_str(&render_tool_stubs(query, Some(remaining), allowed.as_ref()));
         }
         Ok(ResultStatus::new(OutcomeClass::Found).into_call_tool_result(text))
@@ -557,6 +859,35 @@ impl SymForgeServer {
         if input.code.trim().is_empty() {
             return Ok(ResultStatus::new(OutcomeClass::InvalidRequest)
                 .into_call_tool_result("Error: `code` must be a non-empty Python script."));
+        }
+
+        let mut request_context = current_request_context();
+        let outer_fingerprint = code_execute_fingerprint(&input);
+        if let Some(context) = request_context.as_mut() {
+            context
+                .extensions
+                .insert(OuterRequestFingerprint(outer_fingerprint));
+        }
+        let retry_state = request_context
+            .as_ref()
+            .and_then(|context| context.extensions.get::<RequestRetryState>())
+            .cloned()
+            .unwrap_or_default();
+        if retry_state.is_retry() {
+            let valid = request_context.as_ref().is_some_and(|context| {
+                super::elicitation::is_modern_protocol(context)
+                    && super::elicitation::supports_form(context)
+                    && retry_state.input_responses.is_some()
+                    && retry_state.request_state.as_deref().is_some_and(|token| {
+                        self.confirmations.outer_matches(token, outer_fingerprint)
+                    })
+            });
+            if !valid {
+                return Ok(ResultStatus::new(OutcomeClass::InvalidRequest)
+                    .into_call_tool_result(
+                        "Confirmation expired or did not match this request. Start a new call. The requested operation did not run.",
+                    ));
+            }
         }
 
         let selector = input
@@ -585,13 +916,13 @@ impl SymForgeServer {
         //    reconnect-once, and safe HOME fallback refusal when ACTIVE moved off HOME.
         if let Some(daemon_lock) = self.daemon_client.as_ref() {
             let was_degraded = self.daemon_degraded.lock().degraded;
-            let (local_fallback_refusal, pinned_project_id) = {
+            let (local_fallback_refusal, pinned_project_id, known_daemon_project) = {
                 let client = daemon_lock.read().await;
                 let has_topology =
                     client.project_root().is_some() || client.activated_root().is_some();
                 match selector.as_deref() {
                     Some(sel) => match client.opened_project_for_selector(Some(sel)) {
-                        Some((project_id, _, true)) => (None, Some(project_id)),
+                        Some((project_id, _, true)) => (None, Some(project_id), true),
                         Some((project_id, _, false)) => (
                             Some(format!(
                                 "Error: project_routing: daemon project '{project_id}' cannot \
@@ -600,6 +931,7 @@ impl SymForgeServer {
                                 client.project_id()
                             )),
                             Some(project_id),
+                            true,
                         ),
                         None => (
                             Some(format!(
@@ -611,6 +943,7 @@ impl SymForgeServer {
                             } else {
                                 sel.to_string()
                             }),
+                            false,
                         ),
                     },
                     None => {
@@ -626,6 +959,7 @@ impl SymForgeServer {
                                 )
                             }),
                             Some(active_id),
+                            true,
                         )
                     }
                 }
@@ -644,7 +978,7 @@ impl SymForgeServer {
                 };
 
             let first_session = daemon_lock.read().await.clone();
-            let context = current_request_context();
+            let context = request_context.clone();
             let operator_tools = current_operator_tools();
             let (first_outcome, first_mutation_started) = run_against_daemon(
                 self,
@@ -656,6 +990,9 @@ impl SymForgeServer {
                 operator_tools.clone(),
             )
             .await?;
+            if input_required_pending(&request_context) {
+                return Ok(confirmation_pending_result());
+            }
 
             let Some(transport_err) = is_transport_failure(&first_outcome) else {
                 self.note_daemon_recovered();
@@ -669,6 +1006,17 @@ impl SymForgeServer {
 
             self.note_daemon_failure(first_session.base_url(), transport_err);
 
+            let recovery_project = {
+                let client = daemon_lock.read().await;
+                let project_id = pinned_project_id
+                    .as_deref()
+                    .filter(|id| !id.starts_with('\0'))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| client.active_project_id());
+                let project_name = client.project_name_for_id(&project_id);
+                (project_id, project_name)
+            };
+            let recovery_flight_active = self.daemon_recovery_in_flight();
             let cooling = was_degraded
                 && self
                     .daemon_degraded
@@ -676,7 +1024,7 @@ impl SymForgeServer {
                     .last_reconnect_attempt
                     .map(|attempt| attempt.elapsed() < super::DAEMON_RECONNECT_COOLDOWN)
                     .unwrap_or(false);
-            if cooling {
+            if cooling && !recovery_flight_active {
                 if let Some(refusal) = local_fallback_refusal {
                     super::result_status::clear_project_evidence();
                     return Ok(ResultStatus::new(OutcomeClass::InvalidRequest)
@@ -685,75 +1033,81 @@ impl SymForgeServer {
                 self.ensure_local_index().await;
                 self.restore_local_project_evidence();
             } else {
-                let lane = daemon_lock.read().await.activation_lane();
-                let _activation_guard = lane.lock_owned().await;
-                let reconnected = {
-                    let mut client = daemon_lock.write().await;
-                    self.daemon_degraded.lock().last_reconnect_attempt =
-                        Some(std::time::Instant::now());
-                    match client.reconnect().await {
-                        Ok(new_client) => {
-                            let old_client = std::mem::replace(&mut *client, new_client);
-                            self.repeat_tracker.lock().clear();
-                            self.republish_session_descriptor(&client);
-                            let _ = old_client.close().await;
-                            self.note_daemon_recovered();
-                            true
+                let recovery = self
+                    .wait_for_daemon_recovery(false, crate::daemon::DAEMON_RECOVERY_WAIT_BUDGET)
+                    .await;
+                match recovery {
+                    Ok(super::DaemonRecoveryOutcome::Reconnected) => {
+                        self.note_daemon_recovered();
+                        let retry_session = daemon_lock.read().await.clone();
+                        let (retry_outcome, retry_mutation_started) = run_against_daemon(
+                            self,
+                            retry_session.clone(),
+                            exec_req.clone(),
+                            pinned_project_id,
+                            selector.clone(),
+                            context,
+                            operator_tools,
+                        )
+                        .await?;
+                        if input_required_pending(&request_context) {
+                            return Ok(confirmation_pending_result());
                         }
-                        Err(reconnect_err) => {
-                            self.note_daemon_failure(
-                                client.base_url(),
-                                format!("reconnect failed: {reconnect_err}"),
-                            );
-                            if local_fallback_refusal.is_none() {
-                                self.ensure_local_index().await;
+                        if let Some(retry_err) = is_transport_failure(&retry_outcome) {
+                            self.note_daemon_failure(retry_session.base_url(), retry_err);
+                            if retry_mutation_started {
+                                return render_execute_call_result(retry_outcome);
                             }
-                            false
-                        }
-                    }
-                };
-
-                if reconnected {
-                    drop(_activation_guard);
-                    let retry_session = daemon_lock.read().await.clone();
-                    let (retry_outcome, retry_mutation_started) = run_against_daemon(
-                        self,
-                        retry_session.clone(),
-                        exec_req.clone(),
-                        pinned_project_id,
-                        selector.clone(),
-                        context,
-                        operator_tools,
-                    )
-                    .await?;
-                    if let Some(retry_err) = is_transport_failure(&retry_outcome) {
-                        self.note_daemon_failure(retry_session.base_url(), retry_err);
-                        if retry_mutation_started {
+                            if let Some(refusal) = local_fallback_refusal {
+                                super::result_status::clear_project_evidence();
+                                return Ok(ResultStatus::new(OutcomeClass::InvalidRequest)
+                                    .into_call_tool_result(refusal));
+                            }
+                            self.ensure_local_index().await;
+                            self.restore_local_project_evidence();
+                        } else {
+                            self.note_daemon_recovered();
                             return render_execute_call_result(retry_outcome);
                         }
-                        if let Some(refusal) = local_fallback_refusal {
+                    }
+                    Ok(super::DaemonRecoveryOutcome::Failed(reconnect_error)) => {
+                        if let Some(refusal) = local_fallback_refusal.clone() {
                             super::result_status::clear_project_evidence();
-                            return Ok(ResultStatus::new(OutcomeClass::InvalidRequest)
-                                .into_call_tool_result(refusal));
+                            if !known_daemon_project {
+                                return Ok(ResultStatus::new(OutcomeClass::InvalidRequest)
+                                    .into_call_tool_result(refusal));
+                            }
+                            let message = super::daemon_recovery_failed_read_error(
+                                &recovery_project.1,
+                                &recovery_project.0,
+                                "code_execute read",
+                                &reconnect_error,
+                            );
+                            return render_daemon_recovery_error("daemon_recovery_failed", message);
                         }
                         self.ensure_local_index().await;
                         self.restore_local_project_evidence();
-                    } else {
-                        self.note_daemon_recovered();
-                        return render_execute_call_result(retry_outcome);
                     }
-                } else {
-                    if let Some(refusal) = local_fallback_refusal {
+                    Err(()) => {
                         super::result_status::clear_project_evidence();
-                        return Ok(ResultStatus::new(OutcomeClass::InvalidRequest)
-                            .into_call_tool_result(refusal));
+                        if let Some(refusal) = local_fallback_refusal.clone()
+                            && !known_daemon_project
+                        {
+                            return Ok(ResultStatus::new(OutcomeClass::InvalidRequest)
+                                .into_call_tool_result(refusal));
+                        }
+                        let message = super::daemon_recovery_timeout_read_error(
+                            &recovery_project.1,
+                            &recovery_project.0,
+                            "code_execute read",
+                        );
+                        return render_daemon_recovery_error("daemon_recovery_timeout", message);
                     }
-                    self.restore_local_project_evidence();
                 }
             }
         }
 
-        let context = current_request_context();
+        let context = request_context.clone();
         let capabilities = context
             .as_ref()
             .and_then(|context| context.extensions.get::<RequestToolCapabilities>().copied());
@@ -778,18 +1132,15 @@ impl SymForgeServer {
             };
             let authority = self
                 .index
-                .with_admitted_replay_source(|_, _, authority| Arc::clone(authority))
+                .with_admitted_read_source(|_, _, authority| Arc::clone(authority))
                 .ok()
                 .flatten();
             let mut backend =
                 LocalCodeBackend::new(shared, repo_root, self.project_name.clone(), None)
                     .with_source_authority(authority)
-                    .for_project_binding(Arc::clone(&project_binding));
-            if !fixed_project
-                && selector.is_none()
-                && self.daemon_client.is_none()
-                && matches!(self.transport_lane, super::repeat::TransportLane::Stdio)
-            {
+                    .for_project_binding(Arc::clone(&project_binding))
+                    .with_shared_checkout_cache(Arc::clone(&self.shared_read_checkout_cache));
+            if !fixed_project && selector.is_none() && standalone_stdio(self) {
                 backend = backend.with_read_admission(false);
             }
             (backend, project_binding, fixed_project_key)
@@ -800,7 +1151,7 @@ impl SymForgeServer {
         } else {
             selector.clone()
         };
-        let (tool_backend, receiver, _) = code_tool_bridge(
+        let (mut tool_backend, receiver, _) = code_tool_bridge(
             selector.clone(),
             pinned_project_id,
             capabilities
@@ -811,23 +1162,65 @@ impl SymForgeServer {
             operator_tools,
         );
 
+        tool_backend.daemon_fallback = self.daemon_client.is_some();
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let worker_read_calls = Arc::clone(&read_calls);
         let worker = tokio::task::spawn_blocking(move || {
+            let backend = CountingReadBackend {
+                inner: backend,
+                read_calls: worker_read_calls,
+            };
             execute_script_with_tools(&exec_req, &backend, &tool_backend)
         });
         if let Some(context) = context {
-            drive_nested_tool_calls(self, receiver, context).await;
+            drive_nested_tool_calls(self, receiver, context, read_calls).await;
         } else {
             drop(receiver);
         }
         let outcome = worker.await.map_err(|join| {
             rmcp::ErrorData::internal_error(format!("code_execute worker panicked: {join}"), None)
         })?;
+        if input_required_pending(&request_context) {
+            return Ok(confirmation_pending_result());
+        }
 
         render_execute_call_result(outcome)
     }
 }
 
 const WITHHELD_FILES_MEANING: &str = "withheld_files counts files in this call's search scope that had no searchable text, such as oversized files or files awaiting verification after restore. They may or may not contain matches. withheld_listed reports up to 10 distinct paths and their reasons across the entire execution. Files with detected secret values are searchable with the values masked; secret_findings lists the detections.";
+
+fn render_daemon_recovery_error(
+    kind: &str,
+    message: String,
+) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+    let outcome = crate::codemode::ExecuteOutcome {
+        status: ExecuteStatus::Error,
+        value: None,
+        stdout: String::new(),
+        calls: 0,
+        notices: Vec::new(),
+        receipts: Vec::new(),
+        duration_ms: 0,
+        output_bytes: 0,
+        truncated: None,
+        spill_path: None,
+        total_bytes: None,
+        error: Some(crate::codemode::ExecuteErrorInfo {
+            kind: kind.to_string(),
+            exception_type: "DaemonRecoveryTimeout".to_string(),
+            message: message.clone(),
+            traceback: None,
+        }),
+        notes: vec![message],
+        partial: None,
+        failed_calls: 0,
+        missed_calls: 0,
+        failure_kinds: vec![kind.to_string()],
+        lean_text: None,
+    };
+    render_execute_call_result(outcome)
+}
 
 fn render_execute_call_result(
     mut outcome: crate::codemode::ExecuteOutcome,
@@ -994,7 +1387,23 @@ mod tests {
             serde_json::json!({"path": "somewhere"}),
         );
         assert_eq!(refusal.kind, "operator_policy");
-        assert!(refusal.message.contains("SYMFORGE_TOOLS"), "{refusal}");
+        for hint in [
+            "SYMFORGE_TOOLS",
+            "index_folder(",
+            "add=True",
+            "Git root",
+            "without project",
+        ] {
+            assert!(
+                refusal.message.contains(hint),
+                "missing {hint} in {refusal}"
+            );
+        }
+        for op in [CodeToolOp::AnalyzeFileImpact, CodeToolOp::CheckpointNow] {
+            let denied = refusal_for(op, serde_json::json!({}));
+            assert_eq!(denied.kind, "operator_policy");
+            assert!(!denied.message.contains("preview"), "{denied}");
+        }
         assert!(
             !refusal.message.contains("preview remains available"),
             "{refusal}"
@@ -1005,6 +1414,75 @@ mod tests {
             refusal.message.contains("preview remains available"),
             "{refusal}"
         );
+    }
+
+    #[test]
+    fn restricted_connections_only_suggest_available_actions() {
+        let (fixed, _, _) = code_tool_bridge(None, None, false, true, None, None);
+        assert!(fixed.empty_index_note().unwrap().contains("alias"));
+        let tools = Some(["code_execute".to_owned()].into_iter().collect());
+        let (restricted, _, _) = code_tool_bridge(None, None, true, false, None, tools);
+        let hint = restricted.empty_index_note().unwrap();
+        assert!(hint.contains("open project") && !hint.contains("index_folder"));
+        let denied = restricted
+            .execute_tool(
+                CodeToolOp::BatchEdit,
+                Map::new(),
+                Instant::now() + std::time::Duration::from_secs(5),
+            )
+            .expect_err("the connection does not allow batch edits");
+        assert_eq!(denied.kind, "operator_policy");
+        assert!(!denied.message.contains("preview"), "{denied}");
+    }
+
+    #[tokio::test]
+    async fn empty_daemon_fallback_requires_restoring_the_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = crate::daemon::DaemonSessionClient::new_for_test_at(
+            "http://127.0.0.1:0".to_owned(),
+            "home".to_owned(),
+            "session".to_owned(),
+            "fixture".to_owned(),
+            crate::domain::ControlStateDir::new(dir.path().to_path_buf()),
+        );
+        let server = SymForgeServer::new_daemon_proxy(client);
+        {
+            let mut state = server.daemon_degraded.lock();
+            state.degraded = true;
+            state.last_reconnect_attempt = Some(Instant::now());
+        }
+        let result = server
+            .code_execute_tool(Parameters(CodeExecuteInput {
+                code: "search_symbols(query='later')".to_owned(),
+                project: None,
+                timeout_ms: None,
+            }))
+            .await
+            .unwrap();
+        let response = serde_json::to_value(result).unwrap();
+        let text = response["content"][0]["text"].as_str().unwrap();
+        for hint in [text, &index_recovery_hint(Some(&server))] {
+            assert!(hint.contains("daemon") && hint.contains("retry"), "{hint}");
+            assert!(
+                !hint.contains("repo_map(") && !hint.contains("add=True"),
+                "{hint}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn single_project_code_mode_requires_nested_index_permission() {
+        use crate::protocol::surface_probe::{SurfaceProfile, with_connection_surface};
+
+        let (server, _, _) = code_tool_bridge(None, None, true, true, None, None);
+        with_connection_surface(Some(SurfaceProfile::Code), async {
+            let hint = server.empty_index_note().unwrap();
+            assert!(
+                hint.contains("SYMFORGE_TOOLS") && !hint.contains("directly"),
+                "{hint}"
+            );
+        })
+        .await;
     }
 
     #[test]

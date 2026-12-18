@@ -10,13 +10,6 @@
 //! surfaces are the same static code the real server runs. Everything that
 //! touches a project goes to the real server once the startup task publishes
 //! it.
-//!
-//! A tool call, resource read or prompt that arrives while the project is
-//! still opening, or a tool call while its index is still loading, waits here
-//! for up to [`TOOL_READINESS_WAIT`] so small and medium repositories never
-//! surface the condition. Past that it is answered with the initial-indexing
-//! notice, typed as not executed, never with an empty answer. `status` and
-//! `health` never wait: they report the loading state at once.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -42,7 +35,7 @@ use super::result_status::{
 
 /// How long a request waits server-side for the project to become ready
 /// before answering not-ready. Kept below common harness tool timeouts.
-pub const TOOL_READINESS_WAIT: Duration = Duration::from_secs(25);
+pub const TOOL_READINESS_WAIT: Duration = Duration::ZERO;
 /// How often a waiting call re-checks readiness when nothing was published.
 const READINESS_POLL: Duration = Duration::from_millis(500);
 /// How often a waiting call that carried a progress token reports progress.
@@ -143,19 +136,22 @@ impl DeferredStdioServer {
     fn indexing_line(&self) -> String {
         format!(
             "symforge: {}: {INDEXING_IN_PROGRESS}. {}s since this symforge process began \
-             opening it; tool calls wait up to {}s for it.",
+             opening it.",
             self.project_name,
-            self.opened_at.elapsed().as_secs(),
-            self.readiness_wait.as_secs()
+            self.opened_at.elapsed().as_secs()
         )
     }
 
     fn not_ready_text(&self, waited: Duration) -> String {
+        let delay = if self.readiness_wait.is_zero() {
+            String::new()
+        } else {
+            format!("waited {}s and ", waited.as_secs())
+        };
         format!(
-            "Index is loading... {} This call waited {}s and was not executed. Nothing is wrong: \
-             retry the same call, and do not read this as an error or an empty result.",
-            self.indexing_line(),
-            waited.as_secs()
+            "Index is loading... {} This call {delay}was not executed. Check status for progress and \
+             retry the same call. This is not an empty result.",
+            self.indexing_line()
         )
     }
 
@@ -227,6 +223,20 @@ impl DeferredStdioServer {
             request.name.as_ref(),
             "status" | "health" | "health_compact"
         );
+        let args = request.arguments.as_ref();
+        let routed = match request.name.as_ref() {
+            "code_execute" => true,
+            "index_folder" => {
+                args.and_then(|a| a.get("add"))
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+            }
+            "symforge_edit" => args
+                .and_then(|a| a.get("project"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|p| !p.trim().is_empty()),
+            _ => false,
+        };
         let started = Instant::now();
         let progress_token = context.meta.get_progress_token();
         let mut next_progress = started;
@@ -242,8 +252,7 @@ impl DeferredStdioServer {
                 }
                 StdioStartup::Starting if diagnostic => {
                     let text = format!(
-                        "{}\nProject root: {}\nIf a tool call still reports loading after its \
-                         wait, retry the same call.",
+                        "{}\nProject root: {}\nIf a tool reports loading, retry the same call shortly.",
                         self.indexing_line(),
                         self.project_root,
                     );
@@ -252,9 +261,14 @@ impl DeferredStdioServer {
                     ])));
                 }
                 StdioStartup::Starting => {}
-                StdioStartup::Ready(server) if diagnostic => {
+                StdioStartup::Ready(server)
+                    if diagnostic
+                        || request.name.as_ref() == "code_search"
+                        || (routed && server.daemon_client.is_some()) =>
+                {
                     let mut response = server.call_tool(request, context).await?;
-                    if let CallToolResponse::Complete(result) = &mut response
+                    if diagnostic
+                        && let CallToolResponse::Complete(result) = &mut response
                         && reports_loading(result)
                     {
                         result
@@ -619,6 +633,41 @@ mod tests {
         server_with(index)
     }
 
+    #[tokio::test]
+    async fn standalone_discovers_indexing_but_waits_before_retargeting_while_loading() {
+        let _surface = crate::protocol::surface_probe::SurfaceEnvVarGuard::set(
+            "SYMFORGE_SURFACE",
+            Some("code"),
+        );
+        let (front, startup) = DeferredStdioServer::new(Path::new("/work/large-repo"));
+        startup.send_replace(StdioStartup::Ready(loading_server()));
+        let mut client = connect(front.with_readiness_wait(Duration::ZERO));
+        client.initialize().await;
+
+        let discovery = client
+            .call_with(2, "code_search", json!({"query": "reindex"}), None)
+            .await;
+        assert!(
+            tool_text(&discovery).contains("index_folder"),
+            "{discovery}"
+        );
+        let other = tempfile::tempdir().unwrap();
+        let path = serde_json::to_string(other.path()).unwrap();
+        let code = format!("index_folder(path={path})");
+        let pending = client
+            .call_with(3, "code_execute", json!({"code": code}), None)
+            .await;
+        assert!(
+            tool_text(&pending).starts_with("Index is loading"),
+            "{pending}"
+        );
+        let status = client.call(4, "status", None).await;
+        assert!(
+            tool_text(&status).contains(INDEXING_IN_PROGRESS),
+            "{status}"
+        );
+    }
+
     #[test]
     fn loading_refusal_requires_typed_failure_and_loading_evidence() {
         fn response(outcome: OutcomeClass, index_state: Option<&str>) -> CallToolResponse {
@@ -791,6 +840,39 @@ mod tests {
             tool_text(&health).contains(INDEXING_IN_PROGRESS),
             "health leads with the notice while the index loads: {health}"
         );
+    }
+
+    #[tokio::test]
+    async fn default_reads_report_loading_without_waiting_for_startup_or_indexing() {
+        let _surface = crate::protocol::surface_probe::SurfaceEnvVarGuard::set(
+            "SYMFORGE_SURFACE",
+            Some("code"),
+        );
+        let (front, startup) = DeferredStdioServer::new(Path::new("/work/large-repo"));
+        let mut client = connect(front);
+        client.initialize().await;
+        for id in [2, 3] {
+            let reply = tokio::time::timeout(
+                Duration::from_secs(1),
+                client.call_with(
+                    id,
+                    "code_execute",
+                    json!({"code": "search_symbols(query='x')"}),
+                    None,
+                ),
+            )
+            .await
+            .expect("a loading read should fail immediately");
+            assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+            let text = tool_text(&reply);
+            assert!(text.starts_with("Index is loading"), "{text}");
+            assert!(
+                text.contains("not executed") && text.contains("retry the same call"),
+                "{text}"
+            );
+            assert!(!text.contains("waited"), "{text}");
+            startup.send_replace(StdioStartup::Ready(loading_server()));
+        }
     }
 
     #[tokio::test]

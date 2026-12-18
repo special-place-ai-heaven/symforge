@@ -11,8 +11,9 @@
 //! 6. For Kilo Code, register the MCP server in `.kilo/kilo.jsonc` (`mcp` + command array).
 //! 7. Ensure runtime `.symforge/` state exists (global home when cwd is unsafe).
 //!
-//! Identification: any hook entry whose `hooks[].command` contains the substring
-//! `"symforge hook"` is considered a symforge-owned entry and will be replaced.
+//! Identification: a hook entry is symforge-owned when its hook command is a legacy shell
+//! string containing `"symforge"` and `" hook"`, or a direct `{command, args}` entry whose
+//! command contains `"symforge"` and whose args begin with `"hook"`. Owned entries are replaced.
 
 use std::path::PathBuf;
 
@@ -67,6 +68,32 @@ impl ConfigSync {
     }
 }
 
+thread_local! {
+    static ANNOUNCE_INIT_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct AnnounceInitWritesGuard(bool);
+
+impl AnnounceInitWritesGuard {
+    fn set(enabled: bool) -> Self {
+        Self(ANNOUNCE_INIT_WRITES.with(|cell| cell.replace(enabled)))
+    }
+}
+
+impl Drop for AnnounceInitWritesGuard {
+    fn drop(&mut self) {
+        ANNOUNCE_INIT_WRITES.with(|cell| cell.set(self.0));
+    }
+}
+
+fn init_atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    crate::cli::harness_apply::atomic_write(path, bytes)?;
+    if ANNOUNCE_INIT_WRITES.with(std::cell::Cell::get) {
+        eprintln!("wrote {}", path.display());
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 struct InitPaths {
     claude_settings: PathBuf,
@@ -101,7 +128,7 @@ struct InitPaths {
 
 impl InitPaths {
     fn from_current_environment(home: &std::path::Path, working_dir: &std::path::Path) -> Self {
-        let windows_appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+        let windows_appdata = desktop_windows_appdata(home);
         let mut paths = Self::from_home_working_dir_and_desktop_config(
             home,
             working_dir,
@@ -267,18 +294,84 @@ const SYMFORGE_GUIDANCE_START: &str = "<!-- SYMFORGE START -->";
 const SYMFORGE_GUIDANCE_END: &str = "<!-- SYMFORGE END -->";
 const SYMFORGE_GUIDANCE_VERSION: &str = "<!-- symforge-version: ";
 
-/// Entry point called by main.rs for `symforge init`.
-fn resolve_init_home_dir() -> anyhow::Result<PathBuf> {
-    if let Some(val) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(val));
+/// The ONE user-profile home rule shared by `init` and `update`: a non-empty
+/// `HOME`, then `USERPROFILE`, then the platform home directory. `SYMFORGE_HOME`
+/// is deliberately not consulted here; it names control state, not the profile.
+pub fn resolve_user_home_dir() -> anyhow::Result<PathBuf> {
+    resolve_user_home_dir_from(
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+        dirs::home_dir(),
+    )
+    .context("cannot determine home directory")
+}
+
+/// Pure core of [`resolve_user_home_dir`] so tests can prove the precedence
+/// without mutating the process environment or touching a real profile.
+pub fn resolve_user_home_dir_from(
+    home_env: Option<std::ffi::OsString>,
+    userprofile_env: Option<std::ffi::OsString>,
+    system_home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    for candidate in [home_env, userprofile_env].into_iter().flatten() {
+        if !candidate.is_empty() {
+            return Some(PathBuf::from(candidate));
+        }
     }
-    if let Some(val) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(val));
+    system_home
+}
+
+/// Under a redirected profile, Claude Desktop's config belongs under that
+/// redirected home too; only an unredirected profile may honor `APPDATA`.
+fn desktop_windows_appdata(home: &std::path::Path) -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
     }
-    dirs::home_dir().context("cannot determine home directory")
+    let appdata = std::env::var_os("APPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)?;
+    match dirs::home_dir() {
+        Some(system_home) if !same_home_path(home, &system_home) => None,
+        _ => Some(appdata),
+    }
+}
+
+fn same_home_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    fn normalized(path: &std::path::Path) -> String {
+        let mut text = path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        let bytes = text.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b'/'
+        {
+            text = format!("{}:/{}", &text[1..2], &text[3..]);
+        }
+        text
+    }
+    if normalized(a) == normalized(b) {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => normalized(&ca) == normalized(&cb),
+        _ => false,
+    }
 }
 
 const SURFACE_ENV: &str = "SYMFORGE_SURFACE";
+/// Internal env switch set by `update` on its `init` child (the new binary's
+/// init also accepts `--user-scope`). User-scope writes only user-profile files
+/// and never treats the working folder as a project.
+pub(crate) const USER_SCOPE_ENV: &str = "SYMFORGE_INIT_USER_SCOPE";
+
+fn user_scope_from_env() -> bool {
+    std::env::var_os(USER_SCOPE_ENV)
+        .is_some_and(|value| !value.is_empty() && value.as_os_str() != std::ffi::OsStr::new("0"))
+}
 
 thread_local! {
     // ponytail: thread-local pick keeps every `register_*` signature stable; pass it
@@ -864,7 +957,7 @@ fn reconcile_agent_symforge_tools(
             if trailing_nl {
                 out.push_str(nl);
             }
-            crate::cli::harness_apply::atomic_write(&file, out.as_bytes())
+            init_atomic_write(&file, out.as_bytes())
                 .with_context(|| format!("writing {}", file.display()))?;
             repaired += 1;
         }
@@ -909,7 +1002,7 @@ fn remove_guidance_markdown(path: &std::path::Path) -> anyhow::Result<bool> {
     if merged == existing {
         return Ok(false);
     }
-    crate::cli::harness_apply::atomic_write(path, merged.as_bytes())
+    init_atomic_write(path, merged.as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
     Ok(true)
 }
@@ -948,7 +1041,21 @@ pub fn run_init_with_options(
     skill_only: bool,
     surface: Option<InitSurface>,
 ) -> anyhow::Result<()> {
-    let home = resolve_init_home_dir()?;
+    run_init_with_options_scoped(client, code_skill, skill_only, surface, false)
+}
+
+/// [`run_init_with_options`] with the internal user-scope switch (`--user-scope`
+/// or [`USER_SCOPE_ENV`]): user-scope writes only user-profile harness files and
+/// never treats the working directory as a project.
+pub(crate) fn run_init_with_options_scoped(
+    client: InitClient,
+    code_skill: bool,
+    skill_only: bool,
+    surface: Option<InitSurface>,
+    user_scope: bool,
+) -> anyhow::Result<()> {
+    let user_scope = user_scope || user_scope_from_env();
+    let home = resolve_user_home_dir()?;
     let binary_path = discover_binary_path();
 
     if skill_only {
@@ -969,7 +1076,7 @@ pub fn run_init_with_options(
     let paths = InitPaths::from_current_environment(&home, &working_dir);
 
     let _pick = SurfacePickGuard::set(resolve_surface_pick(surface));
-    run_init_with_paths(client, paths, &home, &working_dir, &binary_path)?;
+    run_init_with_paths(client, paths, &home, &working_dir, &binary_path, user_scope)?;
     if code_skill {
         let written = install_code_skill_for_client(client, &home, &binary_path)?;
         for skill_path in written {
@@ -1040,7 +1147,7 @@ pub fn install_code_skill_for_client(
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
-        crate::cli::harness_apply::atomic_write(skill_file, body.as_bytes())
+        init_atomic_write(skill_file, body.as_bytes())
             .with_context(|| format!("writing {}", skill_file.display()))?;
     }
     Ok(targets)
@@ -1099,7 +1206,7 @@ fn install_workflow_skills(guidance: &std::path::Path, surface: InitSurface) -> 
             continue;
         }
         std::fs::create_dir_all(&dir)?;
-        crate::cli::harness_apply::atomic_write(&skill, spec.skill_md.as_bytes())
+        init_atomic_write(&skill, spec.skill_md.as_bytes())
             .with_context(|| format!("writing {}", skill.display()))?;
         let references = dir.join("references");
         if !spec.references.is_empty() && usable_skill_directory(&references)? {
@@ -1107,7 +1214,7 @@ fn install_workflow_skills(guidance: &std::path::Path, surface: InitSurface) -> 
             for &(name, body) in spec.references {
                 let path = references.join(name);
                 if managed_skill_file_writable(&path)? {
-                    crate::cli::harness_apply::atomic_write(&path, body.as_bytes())
+                    init_atomic_write(&path, body.as_bytes())
                         .with_context(|| format!("writing {}", path.display()))?;
                 }
             }
@@ -1295,7 +1402,26 @@ pub fn run_init_with_context(
         claude_desktop_config_path(home_dir, None),
     );
 
-    run_init_with_paths(client, paths, home_dir, working_dir, binary_path)
+    run_init_with_paths(client, paths, home_dir, working_dir, binary_path, false)
+}
+
+/// Test seam: run the same user-scope mode `update` re-registration uses,
+/// against explicit home and working directories. The working directory is
+/// never treated as a project, so no project-scope file under it is touched.
+#[cfg(any(test, feature = "__test-internals"))]
+pub fn run_init_user_scope_with_context(
+    client: InitClient,
+    home_dir: &std::path::Path,
+    working_dir: &std::path::Path,
+    binary_path: &std::path::Path,
+) -> anyhow::Result<()> {
+    let paths = InitPaths::from_home_working_dir_and_desktop_config(
+        home_dir,
+        working_dir,
+        claude_desktop_config_path(home_dir, None),
+    );
+
+    run_init_with_paths(client, paths, home_dir, working_dir, binary_path, true)
 }
 
 /// Whether `init` should write the `this` harness for a request of `client`.
@@ -1357,7 +1483,9 @@ fn run_init_with_paths(
     home_dir: &std::path::Path,
     working_dir: &std::path::Path,
     binary_path: &std::path::Path,
+    user_scope: bool,
 ) -> anyhow::Result<()> {
+    let _announce_writes = AnnounceInitWritesGuard::set(user_scope);
     let registration_binary_path = binary_path_for_registration(binary_path, home_dir)?;
     let binary_path_str = registration_binary_path.display().to_string();
     if targeted(
@@ -1512,17 +1640,19 @@ fn run_init_with_paths(
             paths.gemini_memory.display()
         );
 
-        match gemini_workspace_trust_warning(
-            &paths.gemini_settings,
-            &paths.gemini_trusted_folders,
-            working_dir,
-        ) {
-            Ok(Some(warning)) => eprintln!("{warning}"),
-            Ok(None) => {}
-            Err(error) => eprintln!(
-                "warning: could not evaluate Gemini folder trust from {}: {error}",
-                paths.gemini_trusted_folders.display()
-            ),
+        if !user_scope {
+            match gemini_workspace_trust_warning(
+                &paths.gemini_settings,
+                &paths.gemini_trusted_folders,
+                working_dir,
+            ) {
+                Ok(Some(warning)) => eprintln!("{warning}"),
+                Ok(None) => {}
+                Err(error) => eprintln!(
+                    "warning: could not evaluate Gemini folder trust from {}: {error}",
+                    paths.gemini_trusted_folders.display()
+                ),
+            }
         }
     }
 
@@ -1555,7 +1685,7 @@ fn run_init_with_paths(
     if client == InitClient::All {
         eprintln!("{KILO_SKIPPED_LINE}");
     }
-    if client == InitClient::KiloCode {
+    if client == InitClient::KiloCode && !user_scope {
         let proj_sync = sync_kilo_mcp_server(&paths.kilo_project_config, &binary_path_str)?;
         eprintln!(
             "Kilo Code MCP server {} {}",
@@ -1579,9 +1709,13 @@ fn run_init_with_paths(
             paths.kilo_rules_guidance.display()
         );
     } else if client == InitClient::KiloUser
+        || (client == InitClient::KiloCode && user_scope)
         || (client == InitClient::All && kilo_user_installed(home_dir))
     {
-        if kilo_user_installed(home_dir) || client == InitClient::KiloUser {
+        if kilo_user_installed(home_dir)
+            || client == InitClient::KiloUser
+            || (client == InitClient::KiloCode && user_scope)
+        {
             let user_sync = sync_kilo_mcp_server(&paths.kilo_user_config, &binary_path_str)?;
             eprintln!(
                 "Kilo Code MCP server {} {}",
@@ -1650,7 +1784,7 @@ fn run_init_with_paths(
         );
     }
 
-    if client == InitClient::Roo {
+    if client == InitClient::Roo && !user_scope {
         let sync = sync_classic_mcp_servers(&paths.roo_project_config, &binary_path_str)?;
         eprintln!(
             "Roo Code MCP server {} {}",
@@ -1659,7 +1793,7 @@ fn run_init_with_paths(
         );
     }
 
-    if client == InitClient::VsCode {
+    if client == InitClient::VsCode && !user_scope {
         let sync = sync_vscode_mcp_server(&paths.vscode_project_config, &binary_path_str)?;
         eprintln!(
             "VS Code MCP server {} {}",
@@ -1693,7 +1827,7 @@ fn run_init_with_paths(
         );
     }
 
-    if client == InitClient::Continue {
+    if client == InitClient::Continue && !user_scope {
         let sync = sync_classic_mcp_servers(&paths.continue_drop, &binary_path_str)?;
         eprintln!(
             "Continue MCP drop {} {}",
@@ -1775,37 +1909,40 @@ fn run_init_with_paths(
     // Claude Code (`.mcp.json`), and OMP. Repair an entry that is already
     // there. Do not create a project file: that would shadow the user server
     // for a repo that never asked for one. Kilo stays named-only; its project
-    // file is the registration above.
-    repair_project_launch_pairs(client, working_dir, &binary_path_str)?;
+    // file is the registration above. User-scope init (update's re-registration
+    // child) never touches project scope, not even when cwd happens to be home.
+    if !user_scope {
+        repair_project_launch_pairs(client, working_dir, &binary_path_str)?;
 
-    let gitignore_hygiene = match crate::discovery::resolve_root_candidate(
-        working_dir,
-        crate::domain::RootCandidateSource::InitCwd,
-        crate::domain::RootRequestMode::Init,
-    ) {
-        crate::domain::RootResolution::Bound(binding) => {
-            let authority = if binding.access_mode == crate::domain::SourceAccessMode::NormalProject
-            {
-                crate::gitignore_hygiene::GitignoreHygieneAuthority::ProjectAwareInit
-            } else {
-                crate::gitignore_hygiene::GitignoreHygieneAuthority::ExplicitProtected
-            };
-            crate::gitignore_hygiene::reconcile_project_gitignore(
-                &binding.canonical_root,
-                authority,
-            )
-        }
-        crate::domain::RootResolution::Unbound { .. } => {
-            crate::gitignore_hygiene::reconcile_project_gitignore(
-                working_dir,
-                crate::gitignore_hygiene::GitignoreHygieneAuthority::ExplicitProtected,
-            )
-        }
-    };
-    eprintln!("{}", gitignore_hygiene.receipt());
+        let gitignore_hygiene = match crate::discovery::resolve_root_candidate(
+            working_dir,
+            crate::domain::RootCandidateSource::InitCwd,
+            crate::domain::RootRequestMode::Init,
+        ) {
+            crate::domain::RootResolution::Bound(binding) => {
+                let authority =
+                    if binding.access_mode == crate::domain::SourceAccessMode::NormalProject {
+                        crate::gitignore_hygiene::GitignoreHygieneAuthority::ProjectAwareInit
+                    } else {
+                        crate::gitignore_hygiene::GitignoreHygieneAuthority::ExplicitProtected
+                    };
+                crate::gitignore_hygiene::reconcile_project_gitignore(
+                    &binding.canonical_root,
+                    authority,
+                )
+            }
+            crate::domain::RootResolution::Unbound { .. } => {
+                crate::gitignore_hygiene::reconcile_project_gitignore(
+                    working_dir,
+                    crate::gitignore_hygiene::GitignoreHygieneAuthority::ExplicitProtected,
+                )
+            }
+        };
+        eprintln!("{}", gitignore_hygiene.receipt());
 
-    paths::ensure_runtime_symforge_dir(Some(working_dir))
-        .context("ensuring symforge runtime data directory")?;
+        paths::ensure_runtime_symforge_dir(Some(working_dir))
+            .context("ensuring symforge runtime data directory")?;
+    }
 
     // Registration writes ABSOLUTE binary paths, so the MCP clients we just wired
     // always launch this exact binary. But the user's own bare `symforge` CLI
@@ -2039,23 +2176,77 @@ pub fn merge_symforge_hooks_for(settings: &mut Value, binary_path: &str, _surfac
 // Entry builders
 // ---------------------------------------------------------------------------
 
+/// Unicode alphanumeric paths (plus `/ . _ - :`) keep the legacy shell
+/// command string. Paths containing whitespace, shell metacharacters, or other
+/// punctuation use Claude's direct hook `command` + `args` form instead of
+/// shell quoting.
+fn hook_binary_path_is_plain(binary_path: &str) -> bool {
+    binary_path
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-' | ':'))
+}
+
 fn build_post_tool_use_entries(binary_path: &str) -> Vec<Value> {
+    let hook = if hook_binary_path_is_plain(binary_path) {
+        json!({
+            "type": "command",
+            "command": format!("{binary_path} hook --background"),
+            "timeout": 10,
+            "async": true
+        })
+    } else {
+        json!({
+            "type": "command",
+            "command": binary_path,
+            "args": ["hook", "--background"],
+            "timeout": 10,
+            "async": true
+        })
+    };
     vec![json!({
         "matcher": "Read|Edit|Write|Grep",
-        "hooks": [{"type": "command", "command": format!("{binary_path} hook --background"), "timeout": 10, "async": true}]
+        "hooks": [hook]
     })]
 }
 
 fn build_session_start_entries(binary_path: &str) -> Vec<Value> {
+    let hook = if hook_binary_path_is_plain(binary_path) {
+        json!({
+            "type": "command",
+            "command": format!("{binary_path} hook session-start"),
+            "timeout": 5
+        })
+    } else {
+        json!({
+            "type": "command",
+            "command": binary_path,
+            "args": ["hook", "session-start"],
+            "timeout": 5
+        })
+    };
     vec![json!({
         "matcher": "startup|resume",
-        "hooks": [{"type": "command", "command": format!("{binary_path} hook session-start"), "timeout": 5}]
+        "hooks": [hook]
     })]
 }
 
 fn build_user_prompt_submit_entries(binary_path: &str) -> Vec<Value> {
+    let hook = if hook_binary_path_is_plain(binary_path) {
+        json!({
+            "type": "command",
+            "command": format!("{binary_path} hook prompt-submit"),
+            "timeout": 5
+        })
+    } else {
+        json!({
+            "type": "command",
+            "command": binary_path,
+            "args": ["hook", "prompt-submit"],
+            "timeout": 5
+        })
+    };
     vec![json!({
-        "hooks": [{"type": "command", "command": format!("{binary_path} hook prompt-submit"), "timeout": 5}]
+        "hooks": [hook]
     })]
 }
 
@@ -2064,9 +2255,16 @@ fn build_user_prompt_submit_entries(binary_path: &str) -> Vec<Value> {
 // ---------------------------------------------------------------------------
 
 fn is_symforge_hook(hook: &Value) -> bool {
-    hook["command"]
-        .as_str()
-        .is_some_and(|cmd| cmd.contains("symforge") && cmd.contains(" hook"))
+    let Some(command) = hook["command"].as_str() else {
+        return false;
+    };
+    if !command.contains("symforge") {
+        return false;
+    }
+    command.contains(" hook")
+        || hook["args"]
+            .as_array()
+            .is_some_and(|args| args.first().and_then(Value::as_str) == Some("hook"))
 }
 
 /// Returns `true` if a hook entry array contains a symforge hook command.
@@ -2683,7 +2881,7 @@ fn write_json_if_changed(
             .with_context(|| format!("creating {}", parent.display()))?;
     }
     let pretty = serde_json::to_string_pretty(updated)?;
-    crate::cli::harness_apply::atomic_write(path, pretty.as_bytes())
+    init_atomic_write(path, pretty.as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
     Ok(if existed_entry {
         ConfigSync::Corrected
@@ -2795,7 +2993,7 @@ pub fn register_claude_desktop_mcp_server(
     desktop_config_path: &std::path::Path,
     binary_path: &str,
 ) -> anyhow::Result<()> {
-    let home = dirs::home_dir().context("cannot determine home directory")?;
+    let home = resolve_user_home_dir()?;
     register_claude_desktop_mcp_server_with_home(desktop_config_path, binary_path, &home)
 }
 
@@ -2967,7 +3165,7 @@ fn create_desktop_wrapper_windows(
     let cd_target = workspace_root.unwrap_or("%USERPROFILE%");
     let script = format!("@echo off\r\ncd /d \"{cd_target}\"\r\n\"{binary_path}\" %*\r\n");
 
-    crate::cli::harness_apply::atomic_write(&wrapper_path, script.as_bytes())
+    init_atomic_write(&wrapper_path, script.as_bytes())
         .with_context(|| format!("writing {}", wrapper_path.display()))?;
 
     Ok(wrapper_path.display().to_string())
@@ -3020,7 +3218,7 @@ fn sync_codex_mcp_server(
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    crate::cli::harness_apply::atomic_write(codex_config_path, rendered.as_bytes())
+    init_atomic_write(codex_config_path, rendered.as_bytes())
         .with_context(|| format!("writing {}", codex_config_path.display()))?;
     Ok(if existed {
         ConfigSync::Corrected
@@ -3141,7 +3339,7 @@ fn sync_grok_mcp_server(
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    crate::cli::harness_apply::atomic_write(grok_config_path, rendered.as_bytes())
+    init_atomic_write(grok_config_path, rendered.as_bytes())
         .with_context(|| format!("writing {}", grok_config_path.display()))?;
     Ok(if existed {
         ConfigSync::Corrected
@@ -3609,7 +3807,7 @@ fn sync_guidance_markdown(
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    crate::cli::harness_apply::atomic_write(path, merged.as_bytes())
+    init_atomic_write(path, merged.as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
     Ok(if existed_file && had_block {
         ConfigSync::Corrected
@@ -3631,7 +3829,7 @@ fn sync_cursor_rule_mdc(
                 "---\ndescription: SymForge MCP usage rules\nalwaysApply: true\n---\n\n{}",
                 merged.trim_start()
             );
-            crate::cli::harness_apply::atomic_write(path, with_fm.as_bytes())
+            init_atomic_write(path, with_fm.as_bytes())
                 .with_context(|| format!("writing {}", path.display()))?;
             return Ok(ConfigSync::Corrected);
         }
@@ -3644,7 +3842,7 @@ fn sync_cursor_rule_mdc(
     let content = format!(
         "---\ndescription: SymForge MCP usage rules\nalwaysApply: true\n---\n\n{guidance_block}\n"
     );
-    crate::cli::harness_apply::atomic_write(path, content.as_bytes())
+    init_atomic_write(path, content.as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
     Ok(ConfigSync::Created)
 }
@@ -3812,7 +4010,9 @@ SymForge runs in code mode. Discover functions with `code_search` and run them i
 - `code_search` — exact signatures; omit `query` to list all operations.
 - `code_execute` — a Python script with pre-bound read functions. Prefer keyword arguments and end with the value to return. Positional arguments bind in signature order. Look for `Note:` lines for bound positional or ignored unknown arguments.
 - `symforge_edit` — structural edits (`op=replace|insert_before|insert_after|edit_within`).
-- `status` — index health.
+- `status` — index health. If auto-indexing is enabled and SymForge finds an eligible project root, indexing starts at launch. Check progress here and retry pending reads shortly. On the daemon you can add and query another checkout while it loads.
+
+For a missing, stale or wrong index, call `code_search(query="reindex")` and run the suggested action yourself. You can index or reindex locally with no API fees. On the local daemon, run `index_folder(path="<absolute Git root>", add=True)` in a separate `code_execute` call without `project`. The active project stays put. Pass the returned `project_id` as `project` on the next `code_execute` or `symforge_edit` call. For a subfolder, open its Git root and narrow the search with `path_prefix`. On standalone stdio, use `repo_map(path="<absolute Git root>")` in `code_execute` without `project` to open another checkout on demand. Use absolute paths for reads. For a stale bound index, rebuild with an operator-authorized `index_folder(path="<absolute Git root>")`. Other folders and activation require operator permission.
 
 ```python
 ctx = file_context(path="src/lib.rs")
@@ -3850,6 +4050,7 @@ Direct tools:
 
 | Task | Call |
 |---|---|
+| Missing or stale index | Call `code_search(query="reindex")` and follow the instructions for this connection. Index or reindex locally with no API fees. On the local daemon, run `index_folder(path="<absolute Git root>", add=True)` in a separate `code_execute` call without `project`. Use the returned `project_id` as `project` on the next call. Direct `index_folder` activates the folder by default. |
 | Repo overview | `get_repo_map` (low detail first on large repos) |
 | Before reading a file | `get_file_context` — outline/imports/consumers; full read only when exact text is needed |
 | Before grepping | `search_text` (use match rows to locate source, or `group_by="count"` for per-file totals) |
@@ -3870,7 +4071,7 @@ Three tools:
 
 - `symforge` — one entry point with the intents `ask`, `find`, `read`, `trace`, `impact`.
 - `symforge_edit` — structural edits (`op=replace|insert_before|insert_after|edit_within`).
-- `status` — index health.
+- `status` — index health. If loading, retry shortly. To index or reindex an allowed folder locally with no API fees, use Code Mode. Compact mode cannot switch folders.
 
 Raw reads (`symforge` read/Read) remain correct for docs/configs where literal wording matters, unindexed files, and SymForge errors — say so when falling back."#;
 
@@ -3888,7 +4089,7 @@ fn guidance_block(surface: InitSurface) -> String {
 }
 
 pub(crate) fn refresh_session_guidance(verbose: bool) {
-    let Ok(home) = resolve_init_home_dir() else {
+    let Ok(home) = resolve_user_home_dir() else {
         return;
     };
     let claude = claude_config_dir(&home).join("CLAUDE.md");
@@ -3968,8 +4169,7 @@ fn refresh_managed_guidance(
         replacement = replacement.replace('\n', "\r\n");
     }
     text.replace_range(span, &replacement);
-    crate::cli::harness_apply::atomic_write(path, text.as_bytes())
-        .with_context(|| format!("writing {}", path.display()))
+    init_atomic_write(path, text.as_bytes()).with_context(|| format!("writing {}", path.display()))
 }
 
 /// Returns the binary path of the currently running symforge executable.
@@ -6486,6 +6686,19 @@ url = 'http://127.0.0.1:9/mcp'
 
         let full = guidance_block(InitSurface::Full);
         assert!(full.contains("Direct tools:") && !full.contains("both live"));
+        for guidance in [&code, &full] {
+            for hint in [
+                "index_folder",
+                "code_search(query=\"reindex\")",
+                "without `project`",
+                "reindex",
+                "no API fees",
+                "add=True",
+                "project_id",
+            ] {
+                assert!(guidance.contains(hint), "missing {hint} in {guidance}");
+            }
+        }
         // Every tool the full table names must be a registered tool.
         for name in [
             "get_repo_map",
@@ -6515,6 +6728,8 @@ url = 'http://127.0.0.1:9/mcp'
 
         let compact = guidance_block(InitSurface::Compact);
         assert!(compact.contains("`symforge`") && !compact.contains("code_execute"));
+        assert!(compact.contains("reindex") && compact.contains("no API fees"));
+        assert!(!compact.contains("index_folder") && !compact.contains("code_search"));
     }
 
     #[test]

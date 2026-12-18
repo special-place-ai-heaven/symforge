@@ -46,6 +46,108 @@ Embedders keep their own response bytes and check them with `ReplayOutcome::resp
 
 AAP S14-S16 add opt-in refresh-safe snapshot reads for Graph, File, SymbolSearch, and References via `EmbeddedSourceHandle::query_allowing_refresh`; the claim keeps the prior publication identity and reports `Refreshing`. Strict `query` remains Current-only, and mutating/mixed-disk variants are refused before freshening. `change_version` plus blocking `wait_for_change` provide lossless phase/publication event waits. `begin_graph_publication_lease` pins one Graph snapshot across pages for at most 30 seconds; no more than eight leases are live per source, and expired leases return `GraphPublicationLeaseExpired`.
 
+## [13.1.14](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.13...v13.1.14) (2026-12-18)
+
+
+### Bug Fixes
+
+* **search:** report partly parsed files in symbol search ([#1070](https://github.com/special-place-ai-heaven/symforge/issues/1070)) ([1d67a40](https://github.com/special-place-ai-heaven/symforge/commit/1d67a40633b714655ab3755ed6786c802b7c4ae7))
+
+## [13.1.13](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.12...v13.1.13) (2026-12-18)
+
+
+### Bug Fixes
+
+* **codemode:** detect same-size same-mtime checkout edits and refresh before reuse ([50df863](https://github.com/special-place-ai-heaven/symforge/commit/50df863cf4049be8b3eaab1f12ae181215bcdd20))
+* **codemode:** keep checkout reads unverified during concurrent saves ([50df863](https://github.com/special-place-ai-heaven/symforge/commit/50df863cf4049be8b3eaab1f12ae181215bcdd20))
+* **codemode:** recover release notes for parsed-away checkout fixes ([50df863](https://github.com/special-place-ai-heaven/symforge/commit/50df863cf4049be8b3eaab1f12ae181215bcdd20))
+* **codemode:** retry stale reads with refreshed checkout index ([#1025](https://github.com/special-place-ai-heaven/symforge/issues/1025)) ([50df863](https://github.com/special-place-ai-heaven/symforge/commit/50df863cf4049be8b3eaab1f12ae181215bcdd20))
+* **codemode:** reuse and coalesce standalone checkout opens ([50df863](https://github.com/special-place-ai-heaven/symforge/commit/50df863cf4049be8b3eaab1f12ae181215bcdd20))
+* release checkout flight leader failures and order scan starts ([50df863](https://github.com/special-place-ai-heaven/symforge/commit/50df863cf4049be8b3eaab1f12ae181215bcdd20))
+
+## [13.1.12](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.11...v13.1.12) (2026-12-18)
+
+
+### Bug Fixes
+
+* **elicitation:** name confirmation targets and fix size-probe limit ([667b3ca](https://github.com/special-place-ai-heaven/symforge/commit/667b3ca6bf26fcf5d024f564b4efa98734163256))
+
+## [13.1.11](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.10...v13.1.11) (2026-12-18)
+
+
+### Bug Fixes
+
+* **checkpoint:** keep periodic capture fair and bounded ([08b2ede](https://github.com/special-place-ai-heaven/symforge/commit/08b2ede0d0e3fc5b668d7d46687f8337ca84f89c))
+
+## [13.1.10](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.9...v13.1.10) (2026-12-18)
+
+
+### Bug Fixes
+
+* **init:** use direct Claude hook args for non-plain paths ([5e32f3f](https://github.com/special-place-ai-heaven/symforge/commit/5e32f3f0c17298362bdc242cfde3171a6cdcf298))
+* **init:** use direct Claude hook args for non-plain paths ([9701b19](https://github.com/special-place-ai-heaven/symforge/commit/9701b19392d4704cc667f2186607abe5aa3f5611))
+
+## [13.1.9](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.8...v13.1.9) (2026-12-17)
+
+
+### Bug Fixes
+
+* **embed:** keep restored source current across bridge publication ([3de7d62](https://github.com/special-place-ai-heaven/symforge/commit/3de7d62088da87e6f8f43aa6b75f2891f770a592))
+* **embed:** keep restored source current across bridge publication ([cf5e10f](https://github.com/special-place-ai-heaven/symforge/commit/cf5e10f35faf44694cad7f0b004289846a30f6c5))
+* **init:** unify profile home and isolate update re-registration to user scope ([5b57bab](https://github.com/special-place-ai-heaven/symforge/commit/5b57bab495f560d4ab4ba85b0500ab539ac941f1))
+* **protocol:** return typed error status for direct index_folder and retrieve refusals ([2e38fbb](https://github.com/special-place-ai-heaven/symforge/commit/2e38fbbbfad136705674823a934cf1c05e6c141b))
+
+## [13.1.8](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.7...v13.1.8) (2026-12-17)
+
+
+### Bug Fixes
+
+* **daemon:** bound read recovery and keep project selection ([25591c7](https://github.com/special-place-ai-heaven/symforge/commit/25591c78c45df22e353ae37fc40a0bca454386ad))
+* **daemon:** report truthful outcomes for cross-project reads ([a1d738a](https://github.com/special-place-ai-heaven/symforge/commit/a1d738a60d49684f59370c566d971ac14f67ca7d))
+* **daemon:** wake recovery past activation lane when index_folder joins a recovery ([35d5877](https://github.com/special-place-ai-heaven/symforge/commit/35d5877df1dfbdc23fc8757ba3d6a5bc03d31096))
+
+## [13.1.7](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.6...v13.1.7) (2026-12-17)
+
+
+### Bug Fixes
+
+* **edit:** say outcome unknown in embedded replay refusal ([5da9fa8](https://github.com/special-place-ai-heaven/symforge/commit/5da9fa8e14edb814c1b99c6fe29a2937c30c1e81))
+* **persist:** never restore a rejected snapshot when cleanup fails ([6441593](https://github.com/special-place-ai-heaven/symforge/commit/64415938b9d9b4452c5d7e7ce7552456af00c93b))
+* **persist:** quarantine rejected checkpoint snapshots immediately ([81697df](https://github.com/special-place-ai-heaven/symforge/commit/81697dfdb23fd8054be55bec8a198394e6ef1dda))
+* **persist:** satisfy clippy in snapshot rejection path ([642d719](https://github.com/special-place-ai-heaven/symforge/commit/642d719d069012a8ac718848acff76f8339f1a26))
+* **proxy:** clarify refused local fallback and stabilize retry test fixture ([153c160](https://github.com/special-place-ai-heaven/symforge/commit/153c160f7566d437fd448bacde9524f91c63688e))
+* **proxy:** make mixed-version index recovery truthful and keep nested writes safe ([40cb6a4](https://github.com/special-place-ai-heaven/symforge/commit/40cb6a4afc84a4b9f5ff21b76384864d4a9ceeae))
+* **proxy:** treat post-send errors as ambiguous and keep safe recovery ([7d1139d](https://github.com/special-place-ai-heaven/symforge/commit/7d1139d6fda3bf77048d843050b5189a8dacc027))
+
+## [13.1.6](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.5...v13.1.6) (2026-12-17)
+
+
+### Bug Fixes
+
+* **codemode:** report truthful failed host operation results ([#1014](https://github.com/special-place-ai-heaven/symforge/issues/1014)) ([99feedb](https://github.com/special-place-ai-heaven/symforge/commit/99feedbbfc71eae7d915501fd4f7a288d826e564))
+* **codemode:** truthful failed host operation results ([#1014](https://github.com/special-place-ai-heaven/symforge/issues/1014)) ([92c0f2f](https://github.com/special-place-ai-heaven/symforge/commit/92c0f2f0cffc6fa254c9060f3f71d075126e5b73))
+
+## [13.1.5](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.4...v13.1.5) (2026-12-16)
+
+
+### Bug Fixes
+
+* **index:** fail fast on loading reads and skip unchanged snapshot publications ([#1012](https://github.com/special-place-ai-heaven/symforge/issues/1012)) ([286b9a3](https://github.com/special-place-ai-heaven/symforge/commit/286b9a303d02eddc8239d280ab377eb7b26705bd))
+
+## [13.1.4](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.3...v13.1.4) (2026-12-15)
+
+
+### Bug Fixes
+
+* **index:** open other checkouts during cold starts and avoid duplicate parsing ([#1010](https://github.com/special-place-ai-heaven/symforge/issues/1010)) ([b69fe7e](https://github.com/special-place-ai-heaven/symforge/commit/b69fe7e7149010501222f0583e13fb758eee973d))
+
+## [13.1.3](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.2...v13.1.3) (2026-12-15)
+
+
+### Bug Fixes
+
+* **mcp:** separate index receipts and guide local reindexing ([#1008](https://github.com/special-place-ai-heaven/symforge/issues/1008)) ([9d12bfa](https://github.com/special-place-ai-heaven/symforge/commit/9d12bfa44df4f248e071de246b9b9cd23e9aa9a0))
+
 ## [13.1.2](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.1...v13.1.2) (2026-12-10)
 
 

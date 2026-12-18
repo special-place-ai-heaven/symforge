@@ -389,6 +389,7 @@ pub struct DaemonState {
     /// In-flight cold loads keyed by project id. The first opener runs
     /// `ProjectInstance::load`; concurrent first opens wait on the same gate.
     cold_load_flights: Mutex<HashMap<String, Arc<ColdLoadFlight>>>,
+    open_gates: Mutex<HashMap<String, std::sync::Weak<RwLock<()>>>>,
     sessions: RwLock<HashMap<String, SessionRecord>>,
     identity: DaemonIdentity,
     /// Boot epoch minted once per daemon process (unix seconds). Served on
@@ -1306,6 +1307,7 @@ impl DaemonState {
             base_generation_seq: AtomicU64::new(1),
             projects: RwLock::new(HashMap::new()),
             cold_load_flights: Mutex::new(HashMap::new()),
+            open_gates: Mutex::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
             identity: current_daemon_identity(),
             started_at_unix_secs: now_epoch_millis() / 1000,
@@ -1537,6 +1539,8 @@ impl DaemonState {
         project_id: &str,
         canonical_root: &Path,
     ) -> anyhow::Result<Arc<ProjectSlot>> {
+        let gate = self.project_open_gate(project_id);
+        let _opening = gate.read();
         let slot = self.ensure_project_slot_for_session_with(session_id, project_id, || {
             ProjectInstance::load_for_session_open(canonical_root)
         })?;
@@ -1545,15 +1549,34 @@ impl DaemonState {
         Ok(slot)
     }
 
+    fn project_open_gate(&self, project_id: &str) -> Arc<RwLock<()>> {
+        let mut gates = self.open_gates.lock();
+        if let Some(gate) = gates.get(project_id).and_then(std::sync::Weak::upgrade) {
+            return gate;
+        }
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        let gate = Arc::new(RwLock::new(()));
+        gates.insert(project_id.to_owned(), Arc::downgrade(&gate));
+        gate
+    }
+
     fn ensure_project_slot_for_binding(
         &self,
         session_id: &str,
         binding: &RootBinding,
-    ) -> anyhow::Result<Arc<ProjectSlot>> {
-        self.ensure_project_slot_for_session_with(session_id, &binding.root_id.0, || {
-            let state_placement = crate::discovery::resolve_state_placement(binding);
-            ProjectInstance::load_bound(binding, state_placement)
-        })
+    ) -> anyhow::Result<(Arc<ProjectSlot>, bool)> {
+        let loaded = std::cell::Cell::new(None);
+        let slot =
+            self.ensure_project_slot_for_session_with(session_id, &binding.root_id.0, || {
+                let state_placement = crate::discovery::resolve_state_placement(binding);
+                let project = ProjectInstance::load_bound(binding, state_placement)?;
+                loaded.set(Some(project.index.shared()));
+                Ok(project)
+            })?;
+        let created = loaded
+            .into_inner()
+            .is_some_and(|index| Arc::ptr_eq(&index, slot.metadata.read().index.data_plane()));
+        Ok((slot, created))
     }
 
     fn ensure_project_slot_for_session_with<F>(
@@ -2212,6 +2235,23 @@ impl DaemonState {
         {
             return Ok(refusal);
         }
+        let gate = self.project_open_gate(&binding.root_id.0);
+        let Some(_opening) = gate.try_write() else {
+            return Ok(INDEX_FOLDER_LOADING.to_string());
+        };
+        if self
+            .projects
+            .read()
+            .get(&binding.root_id.0)
+            .is_some_and(|slot| {
+                let project = slot.metadata.read();
+                project.index_loading()
+                    || project.background_load.retry_queued.load(Ordering::Acquire)
+                    || project.background_load.reload.is_locked()
+            })
+        {
+            return Ok(INDEX_FOLDER_LOADING.to_string());
+        }
         let target_root = &binding.canonical_root;
 
         // Per-session activation (locked contract): the omitted-`add` default
@@ -2247,10 +2287,15 @@ impl DaemonState {
                     matches!(binding.access_mode, SourceAccessMode::ExplicitProtected),
                     activate,
                 ) {
-                    Ok(crate::idempotency::ReplayStart::FirstExecution(active)) => {
+                    Ok(crate::idempotency::IndexFolderReplayStart::FirstExecution(active)) => {
                         (Some(active), None)
                     }
-                    Ok(crate::idempotency::ReplayStart::Replay(response)) => (None, Some(response)),
+                    Ok(crate::idempotency::IndexFolderReplayStart::Completed(response)) => {
+                        (None, Some(response))
+                    }
+                    Ok(crate::idempotency::IndexFolderReplayStart::Unavailable(error)) => {
+                        return Ok(error);
+                    }
                     Err(error) => return Ok(crate::idempotency::format_tool_error(&error)),
                 }
             }
@@ -2324,12 +2369,12 @@ impl DaemonState {
     ) -> anyhow::Result<String> {
         let target_project_id = &binding.root_id.0;
         let target_root = &binding.canonical_root;
-        let target_slot = self.ensure_project_slot_for_binding(session_id, binding)?;
+        let (target_slot, created) = self.ensure_project_slot_for_binding(session_id, binding)?;
         // Reload while the slot can still be Inactive so the first observer is
         // the post-reload watcher. activate()-then-reload used to start a
         // watcher only to hard-abort it under spawn_blocking, which raced the
         // cooperative WatcherUnavailable latch (see abort_watcher_task).
-        let (file_count, symbol_count) = target_slot.reload_for_binding(binding)?;
+        let (file_count, symbol_count) = target_slot.reload_for_binding(binding, created)?;
         target_slot.activate();
 
         let (index, source_access_mode, state_placement, persistence_health) = {
@@ -2364,7 +2409,7 @@ impl DaemonState {
                         *persistence_health.write() = CapabilityStatus::Unavailable {
                             reason: crate::domain::CapabilityUnavailableReason::PersistentStateUnavailable,
                         };
-                        format!("checkpoint=degraded: {error}")
+                        format!("checkpoint=degraded: {error:#}")
                     }
                 },
                 if matches!(&state_placement, StatePlacement::ProjectLocal { .. }) {
@@ -2392,7 +2437,7 @@ impl DaemonState {
             )
         };
         Ok(format!(
-            "Indexed {file_count} files, {symbol_count} symbols (added to working set).\nproject_id={target_project_id} project_name={project_name} root={root_text} source_access={source_access_mode:?} state={state_location} {checkpoint}\n{}",
+            "Indexed {file_count} files, {symbol_count} symbols (added to working set).\nproject_id={target_project_id} project_name={project_name} root={root_text} source_access={source_access_mode:?} state={state_location} {checkpoint}\n{}\n",
             gitignore_hygiene.receipt()
         ))
     }
@@ -2804,7 +2849,11 @@ impl DaemonState {
         let authority = crate::index_lifecycle::activation::project_source_authority(root);
         let relative = read_routes::admit_relative_read(root, &authority, &relative)?;
         let project_id = &binding.root_id.0;
-        let slot = self
+        let gate = self.project_open_gate(project_id);
+        let opening = gate
+            .try_read()
+            .ok_or_else(|| CodeBackendError::refusal("project_routing", INDEX_FOLDER_LOADING))?;
+        let (slot, _) = self
             .ensure_project_slot_for_binding(session_id, binding)
             .map_err(|_| {
                 CodeBackendError::refusal(
@@ -2812,6 +2861,7 @@ impl DaemonState {
                     "The checkout could not be loaded for reading",
                 )
             })?;
+        drop(opening);
         let index = slot.metadata.read().index.clone();
         let root_matches = index
             .with_admitted_replay_source(|_, _, admitted| {
@@ -3309,25 +3359,73 @@ impl DaemonSessionClient {
             "attempting daemon reconnection for project {}",
             self.project_name
         );
-        let new_client = connect_or_spawn_session_at(
+        let deadline = tokio::time::Instant::now() + DAEMON_RECOVERY_TOTAL_TIMEOUT;
+        let open_timeout = DAEMON_RECOVERY_SESSION_OPEN_TIMEOUT
+            .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        if open_timeout.is_zero() {
+            anyhow::bail!(
+                "daemon recovery exceeded its {} ms budget",
+                DAEMON_RECOVERY_TOTAL_TIMEOUT.as_millis()
+            );
+        }
+        let connect = connect_or_spawn_session_with_open_timeout_at(
             project_root,
             "mcp-stdio",
             Some(std::process::id()),
             &self.control_state_dir,
-        )
-        .await?;
+            open_timeout,
+        );
+        let new_client = match tokio::time::timeout_at(deadline, connect).await {
+            Ok(Ok(client)) => client,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => anyhow::bail!("daemon recovery timed out opening a fresh session"),
+        };
         let mut new_client = new_client.with_project_root(project_root.to_path_buf());
         new_client.activation_lane = std::sync::Arc::clone(&self.activation_lane);
-        if let Err(error) = self
-            .verify_reconnected_session(project_root, &new_client)
-            .await
+        let verify_deadline =
+            deadline.min(tokio::time::Instant::now() + DAEMON_RECOVERY_RESTORE_TIMEOUT);
+        match tokio::time::timeout_at(
+            verify_deadline,
+            self.verify_reconnected_session(project_root, &new_client),
+        )
+        .await
         {
-            // The daemon already opened this session; do not leave it to the
-            // reaper just because verification refused it.
-            close_current_session(new_client, None, SESSION_CLOSE_TIMEOUT).await;
-            return Err(error);
+            Ok(Ok(())) => Ok(new_client),
+            Ok(Err(error)) => {
+                // The daemon already opened this session; do not leave it to the
+                // reaper just because verification refused it.
+                spawn_close_session(new_client);
+                Err(error)
+            }
+            Err(_) => {
+                spawn_close_session(new_client);
+                anyhow::bail!("daemon recovery timed out restoring open projects")
+            }
         }
-        Ok(new_client)
+    }
+
+    /// Human-readable project name for a known project id on this connection.
+    pub(crate) fn project_name_for_id(&self, project_id: &str) -> String {
+        if self.project_id == project_id {
+            return self.project_name.clone();
+        }
+        let mut candidates = self.opened_roots.lock().clone();
+        if let Some(home) = self.project_root.clone() {
+            candidates.push(home);
+        }
+        if let Some(active) = self.active_root.lock().clone() {
+            candidates.push(active);
+        }
+        for root in candidates {
+            if project_key(&root) == project_id {
+                return root
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(project_id)
+                    .to_string();
+            }
+        }
+        project_id.to_string()
     }
 
     /// The post-open half of [`Self::reconnect`]: identity checks and the
@@ -3362,8 +3460,7 @@ impl DaemonSessionClient {
         let siblings: Vec<PathBuf> = self.opened_roots.lock().clone();
         for root in &siblings {
             let response = new_client
-                .call_tool_value(
-                    "index_folder",
+                .reopen_for_reconnect(
                     serde_json::json!({ "path": root.display().to_string(), "add": true }),
                 )
                 .await
@@ -3399,8 +3496,7 @@ impl DaemonSessionClient {
                 .unwrap_or(false);
             if !is_home {
                 let response = new_client
-                    .call_tool_value(
-                        "index_folder",
+                    .reopen_for_reconnect(
                         serde_json::json!({ "path": active.display().to_string() }),
                     )
                     .await
@@ -3423,6 +3519,22 @@ impl DaemonSessionClient {
             }
         }
         Ok(())
+    }
+
+    async fn reopen_for_reconnect(&self, params: serde_json::Value) -> anyhow::Result<String> {
+        let deadline = tokio::time::Instant::now() + SESSION_OPEN_COLD_INDEX_BUDGET;
+        loop {
+            let response = self.call_tool_value("index_folder", params.clone()).await?;
+            if response != INDEX_FOLDER_LOADING {
+                return Ok(response);
+            }
+            let next = tokio::time::Instant::now() + Duration::from_millis(200);
+            anyhow::ensure!(
+                next < deadline,
+                "project is still loading, retry reconnect shortly"
+            );
+            tokio::time::sleep_until(next).await;
+        }
     }
 
     pub async fn call_tool_value(
@@ -3693,6 +3805,18 @@ impl Drop for DaemonStartLock {
 /// early would leave every such harness on its own private local index.
 const DAEMON_SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
+/// Recovery ceilings. A reader waits at most `DAEMON_RECOVERY_WAIT_BUDGET`
+/// for shared recovery before receiving a retryable not-run result, while the
+/// single-flight recovery task continues in the background. Session open and
+/// working-set restore each have their own bound, and old-session close is
+/// detached behind `SESSION_CLOSE_TIMEOUT` so it can never delay the retry.
+pub(crate) const DAEMON_RECOVERY_WAIT_BUDGET: Duration = Duration::from_millis(2500);
+pub(crate) const DAEMON_RECOVERY_WRITE_WAIT_BUDGET: Duration = Duration::from_secs(30);
+pub(crate) const DAEMON_RECOVERY_LOCK_WAIT: Duration = Duration::from_secs(5);
+const DAEMON_RECOVERY_SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+const DAEMON_RECOVERY_RESTORE_TIMEOUT: Duration = Duration::from_secs(10);
+const DAEMON_RECOVERY_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The shared slot a daemon-proxy server keeps its CURRENT session in (a
 /// reconnect swaps the client inside it).
 pub(crate) type SessionSlot = Arc<tokio::sync::RwLock<DaemonSessionClient>>;
@@ -3700,6 +3824,21 @@ pub(crate) type SessionSlot = Arc<tokio::sync::RwLock<DaemonSessionClient>>;
 /// Upper bound on the closing request: a daemon that is already gone must not
 /// hold the adapter's exit open.
 const SESSION_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Close an old/superseded session without blocking recovery or the caller's
+/// retry. The detached task is itself bounded by `SESSION_CLOSE_TIMEOUT`.
+pub(crate) fn spawn_close_session(session: DaemonSessionClient) {
+    tokio::spawn(async move {
+        close_current_session(session, None, SESSION_CLOSE_TIMEOUT).await;
+    });
+}
+
+/// Close a superseded session within the existing bound. Callers on the
+/// recovery path await this only after swapping the live client, so a slow
+/// stale-session close can never delay or block the retry itself.
+pub(crate) async fn close_session_bounded(session: DaemonSessionClient) {
+    close_current_session(session, None, SESSION_CLOSE_TIMEOUT).await;
+}
 
 /// Run `run`, then close the daemon session on EVERY way out of it: success,
 /// an early `?` return, or the client leaving. `run` publishes the slot the
@@ -3856,6 +3995,23 @@ async fn connect_or_spawn_session_at(
     pid: Option<u32>,
     control_state_dir: &ControlStateDir,
 ) -> anyhow::Result<DaemonSessionClient> {
+    connect_or_spawn_session_with_open_timeout_at(
+        project_root,
+        client_name,
+        pid,
+        control_state_dir,
+        DAEMON_SESSION_OPEN_TIMEOUT,
+    )
+    .await
+}
+
+async fn connect_or_spawn_session_with_open_timeout_at(
+    project_root: &Path,
+    client_name: &str,
+    pid: Option<u32>,
+    control_state_dir: &ControlStateDir,
+    open_timeout: Duration,
+) -> anyhow::Result<DaemonSessionClient> {
     // JSON carries project roots as UTF-8 strings. A lossy display string is
     // not an identity: on Unix two real roots can differ only by invalid bytes
     // that both render as U+FFFD. Refuse before daemon discovery/spawn rather
@@ -3885,7 +4041,7 @@ async fn connect_or_spawn_session_at(
     let auth_token = resolve_daemon_auth_token_at(control_state_dir);
     let open_request = http_client
         .post(format!("{base_url}/v1/sessions/open"))
-        .timeout(DAEMON_SESSION_OPEN_TIMEOUT)
+        .timeout(open_timeout)
         .json(&OpenProjectRequest {
             project_root: project_root_text.to_string(),
             client_name: client_name.to_string(),
@@ -4874,6 +5030,12 @@ impl ProjectInstance {
         Self::load_rooted(canonical_root, Some(SESSION_OPEN_COLD_INDEX_BUDGET))
     }
 
+    fn index_loading(&self) -> bool {
+        let published = self.index.data_plane().published_generation();
+        published.live.load_source() == live_index::IndexLoadSource::EmptyBootstrap
+            && published.health.status == live_index::PublishedIndexStatus::Loading
+    }
+
     fn load_rooted(
         canonical_root: &Path,
         cold_index_budget: Option<Duration>,
@@ -5226,7 +5388,24 @@ impl ProjectSlot {
         server
     }
 
-    fn reload_for_binding(&self, binding: &RootBinding) -> anyhow::Result<(usize, usize)> {
+    fn reload_for_binding(
+        &self,
+        binding: &RootBinding,
+        created: bool,
+    ) -> anyhow::Result<(usize, usize)> {
+        if created && !crate::protocol::tools::index_folder_reset_requested() {
+            let _mutation = self.mutation.lock();
+            let project = self.metadata.read();
+            let index = project.index.data_plane();
+            let published = index.published_generation();
+            if project.activation_state == ActivationState::Inactive
+                && published.live.load_source() == live_index::IndexLoadSource::FreshLoad
+                && published.health.status == live_index::PublishedIndexStatus::Ready
+            {
+                spawn_local_ref_reconcile(Arc::clone(index), binding.canonical_root.clone());
+                return Ok((published.health.file_count, published.health.symbol_count));
+            }
+        }
         let (project_state_dir, source_exclusions) = {
             let project = self.metadata.read();
             (
@@ -5250,7 +5429,13 @@ impl ProjectSlot {
     where
         F: FnOnce(&SharedIndex, &Path) -> anyhow::Result<()>,
     {
+        let background = Arc::clone(&self.metadata.read().background_load);
+        let _reload = background.reload.lock();
         let _mutation = self.mutation.lock();
+        anyhow::ensure!(
+            !background.cancel.load(Ordering::Acquire),
+            "project was closed"
+        );
         let (index, watcher_info, mut watcher_task, old_stop_token) = {
             let mut project = self.metadata.write();
             (
@@ -5437,6 +5622,8 @@ fn bootstrap_project_index(
 /// inside it and open exactly as before; a large one opens `Loading`.
 const SESSION_OPEN_COLD_INDEX_BUDGET: Duration = Duration::from_secs(5);
 
+const INDEX_FOLDER_LOADING: &str = "Index is loading... This checkout is already being indexed. No second build was started. Check status and retry the same call shortly.";
+
 /// Whether the index handed back by a bootstrap has been loaded, or is a
 /// placeholder a background task is still filling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5456,6 +5643,8 @@ enum ColdLoadHandoff {
 /// What a project slot shares with its background cold load.
 #[derive(Default)]
 struct BackgroundLoad {
+    reload: Mutex<()>,
+    retry_queued: AtomicBool,
     /// Set when the slot stops. The load abandons its unpublished candidate
     /// and its outcome is dropped: there is no project left to report it to.
     cancel: AtomicBool,
@@ -5570,6 +5759,7 @@ impl ColdLoadJob {
         L: FnOnce(&SharedIndex, &AtomicBool) -> anyhow::Result<()> + Send + 'static,
     {
         self.index.set_local_empty_reason(None);
+        self.background.retry_queued.store(true, Ordering::Release);
         self.index.mark_bootstrap_loading();
         self.index.arm_deferred_cold_knowledge();
         runtime.spawn_blocking(move || {
@@ -5611,6 +5801,8 @@ impl ColdLoadJob {
     where
         L: FnOnce(&SharedIndex, &AtomicBool) -> anyhow::Result<()>,
     {
+        let _reload = self.background.reload.lock();
+        self.background.retry_queued.store(false, Ordering::Release);
         load_catching_panic(|| load(&self.index, &self.background.cancel))
     }
 
@@ -6581,7 +6773,7 @@ async fn call_tool_handler(
             .map_err(|e| bad_request(name_unknown_arguments(&tool_name, e)))?;
         let state_for_index = state.clone();
         let session_id_owned = session_id.clone();
-        return state
+        let result = state
             .governor
             .execute_non_abortable("index_folder", async move {
                 tokio::task::spawn_blocking(move || {
@@ -6594,10 +6786,30 @@ async fn call_tool_handler(
                 .await
                 .map_err(|join_err| anyhow::anyhow!("index_folder task panicked: {join_err}"))?
             })
-            .await
-            .map_err(|gov_err| bad_request(gov_err.into()))?
-            .map_err(bad_request)
-            .map(|text| text.into_response());
+            .await;
+        return match result {
+            Ok(Ok(text)) => Ok(text.into_response()),
+            Ok(Err(error)) => {
+                // A post-dispatch handler failure may already have opened/added
+                // the project. Surface it like other tool-handler errors: HTTP
+                // 200 with Error: text, so older proxies pass it through without
+                // treating a non-2xx as a retryable transport failure.
+                Ok(format!(
+                    "Error: index_folder failed after dispatch: {error}; outcome unknown (the operation may have run). Check repository state before trying again."
+                )
+                .into_response())
+            }
+            Err(gov_err) => {
+                tracing::error!(
+                    tool = "index_folder",
+                    "index_folder execution failed after dispatch: {gov_err}"
+                );
+                Ok(format!(
+                    "Error: index_folder failed after dispatch: {gov_err}; outcome unknown (the operation may have run). Check repository state before trying again."
+                )
+                .into_response())
+            }
+        };
     }
 
     // Knowledge security ordering: reject a sensitive/invalid knowledge request
@@ -7099,10 +7311,20 @@ async fn call_tool_handler(
             }
             Ok(response)
         }
-        Ok((Err(tool_err), _)) => {
+        Ok((Err(tool_err), (_evidence, _projects, read_outcome))) => {
             // Tool returned an error — surface it as HTTP 200 so the MCP client
             // gets the message immediately instead of entering reconnect/timeout.
-            Ok(format!("Error in {}: {}", tool_name_for_panic, tool_err).into_response())
+            let mut response =
+                format!("Error in {}: {}", tool_name_for_panic, tool_err).into_response();
+            if let Some(outcome) = read_outcome
+                && let Ok(json) = serde_json::to_string(&outcome)
+                && let Ok(value) = axum::http::HeaderValue::try_from(json)
+            {
+                response
+                    .headers_mut()
+                    .insert(crate::protocol::result_status::READ_OUTCOME_HEADER, value);
+            }
+            Ok(response)
         }
         Err(gov_err) => {
             // Governor error (timeout, queue full, panic) — return as HTTP 200
@@ -7194,6 +7416,7 @@ async fn code_query_handler(
                         deadline,
                         authority.as_deref(),
                         Some(runtime.index.data_plane()),
+                        None,
                     )
                 })
                 .await
@@ -8124,14 +8347,41 @@ fn execute_cross_project_knowledge(
     record_knowledge_source_evidence(&captured, is_set, input.source_scope);
     let multi = captured.len() > 1;
     let mut sections = Vec::with_capacity(captured.len());
+    let mut any_found = false;
+    let mut any_empty = false;
+    let mut any_error = false;
     for (project_id, source_set) in captured {
-        let result = crate::protocol::knowledge_search::search_scoped(&source_set, &input);
+        let projected =
+            crate::protocol::knowledge_search::search_scoped_projection(&source_set, &input);
+        let result = match &projected {
+            Ok(projection) => {
+                match &projection.retrieval {
+                    None => {}
+                    Some(retrieval) if retrieval.absence.is_some() => any_empty = true,
+                    Some(_) => any_found = true,
+                }
+                crate::protocol::knowledge_search::budget_summary(&projection.rendered, max_tokens)
+            }
+            Err(error) => {
+                any_error = true;
+                crate::protocol::knowledge_search::budget_summary(error, max_tokens)
+            }
+        };
         if multi {
             sections.push(format!("── project: {project_id} ──\n{result}"));
         } else {
             sections.push(result);
         }
     }
+    crate::protocol::result_status::record_read_outcome(if any_found {
+        crate::protocol::result_status::ReadOutcome::Found
+    } else if any_error {
+        crate::protocol::result_status::ReadOutcome::InvalidRequest
+    } else if any_empty {
+        crate::protocol::result_status::ReadOutcome::Empty
+    } else {
+        crate::protocol::result_status::ReadOutcome::Unavailable { retryable: false }
+    });
     let body = sections.join("\n\n");
     Ok(ccr_server.apply_ccr_budget("search_knowledge", body, max_tokens))
 }
@@ -8200,11 +8450,20 @@ fn execute_cross_project_review(
 
     record_knowledge_source_evidence(&captured, is_set, input.source_scope);
     let mut plans = Vec::with_capacity(captured.len());
+    let mut any_dossiers = false;
     for (project_id, source_set) in captured {
         let output = crate::protocol::knowledge_review::review_scoped(&source_set, &input)
             .map_err(anyhow::Error::msg)?;
+        if review_output_has_dossiers(&output.source_section) {
+            any_dossiers = true;
+        }
         plans.push((project_id, output));
     }
+    crate::protocol::result_status::record_read_outcome(if any_dossiers {
+        crate::protocol::result_status::ReadOutcome::Found
+    } else {
+        crate::protocol::result_status::ReadOutcome::Empty
+    });
     let top_result_hash = if plans.len() == 1 {
         plans[0].1.result_hash.clone()
     } else {
@@ -8244,6 +8503,24 @@ fn execute_cross_project_review(
     let body = format!("top_result_hash={top_result_hash}\n{sections}");
     let budget_body = format!("top_result_hash={top_result_hash}\n{budget_sections}");
     Ok(ccr_server.apply_ccr_budget_with_summary("review_knowledge", body, budget_body, max_tokens))
+}
+
+fn review_output_has_dossiers(output: &str) -> bool {
+    const MARKER: &str = "summary.total=";
+    let mut saw_total = false;
+    for line in output.lines() {
+        if let Some(position) = line.find(MARKER) {
+            let tail = &line[position + MARKER.len()..];
+            let digits: String = tail.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+            if let Ok(total) = digits.parse::<u64>() {
+                saw_total = true;
+                if total > 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    !saw_total
 }
 
 fn record_knowledge_source_evidence(
@@ -8591,33 +8868,49 @@ async fn execute_tool_call_decoded(
         )
         .map_err(|message| anyhow::anyhow!("{message}"))?;
         if !targets_is_single_active(&targets, &runtime.project_id) {
-            if tool_name == "search_knowledge" {
-                let input = decode_params::<SearchKnowledgeInput>(params)?;
-                return execute_cross_project_knowledge(
-                    input,
-                    targets,
-                    &runtime.project_indexes,
-                    &runtime.server,
-                );
+            let cross_result = if tool_name == "search_knowledge" {
+                decode_params::<SearchKnowledgeInput>(params).and_then(|input| {
+                    execute_cross_project_knowledge(
+                        input,
+                        targets,
+                        &runtime.project_indexes,
+                        &runtime.server,
+                    )
+                })
+            } else if tool_name == "review_knowledge" {
+                decode_params::<ReviewKnowledgeInput>(params).and_then(|input| {
+                    execute_cross_project_review(
+                        input,
+                        targets,
+                        &runtime.project_indexes,
+                        &runtime.server,
+                    )
+                })
+            } else {
+                let working_set = runtime.working_set.read();
+                let evidence = cross_project_evidence(&targets, &working_set);
+                let is_set = !matches!(targets, Targets::One(_));
+                execute_cross_project_read(tool_name, params, targets, &working_set).map(
+                    |(text, found)| {
+                        record_cross_project_evidence(evidence, is_set);
+                        crate::protocol::result_status::record_read_outcome(if found {
+                            crate::protocol::result_status::ReadOutcome::Found
+                        } else {
+                            crate::protocol::result_status::ReadOutcome::Empty
+                        });
+                        text
+                    },
+                )
+            };
+            match cross_result {
+                Ok(text) => return Ok(text),
+                Err(error) => {
+                    crate::protocol::result_status::record_read_outcome(
+                        crate::protocol::result_status::ReadOutcome::InvalidRequest,
+                    );
+                    return Err(error);
+                }
             }
-            if tool_name == "review_knowledge" {
-                let input = decode_params::<ReviewKnowledgeInput>(params)?;
-                return execute_cross_project_review(
-                    input,
-                    targets,
-                    &runtime.project_indexes,
-                    &runtime.server,
-                );
-            }
-            let working_set = runtime.working_set.read();
-            let evidence = cross_project_evidence(&targets, &working_set);
-            let is_set = !matches!(targets, Targets::One(_));
-            return execute_cross_project_read(tool_name, params, targets, &working_set).map(
-                |(text, _found)| {
-                    record_cross_project_evidence(evidence, is_set);
-                    text
-                },
-            );
         }
         // else: single active project -> fall through to the unchanged path. The
         // worker is intentionally local-only and refuses any `project`/`projects`
@@ -9088,6 +9381,47 @@ mod code_query_revision_tests {
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
         (port, server)
+    }
+
+    #[tokio::test]
+    async fn reconnect_retries_only_the_exact_loading_reply() {
+        let home = TempDir::new().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let (port, server) = listen(Router::new().route(
+            "/v1/sessions/session-test/tools/index_folder",
+            post(move || {
+                let attempt = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                async move {
+                    match attempt {
+                        0 => INDEX_FOLDER_LOADING,
+                        1 => "Indexed 1 files\nproject_id=sibling",
+                        _ => "Index is loading... different response",
+                    }
+                }
+            }),
+        ))
+        .await;
+        let client = DaemonSessionClient::new_with_auth_token(
+            format!("http://127.0.0.1:{port}"),
+            "home".into(),
+            "session-test".into(),
+            "test".into(),
+            None,
+            ControlStateDir::new(home.path().to_path_buf()),
+        );
+        let response = client
+            .reopen_for_reconnect(json!({"path":"sibling","add":true}))
+            .await
+            .unwrap();
+        assert!(response.contains("project_id=sibling"));
+        let other = client
+            .reopen_for_reconnect(json!({"path":"sibling"}))
+            .await
+            .unwrap();
+        assert_eq!(other, "Index is loading... different response");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+        server.abort();
     }
 
     #[tokio::test]
@@ -11425,6 +11759,32 @@ mod tests {
         let project_b_id =
             project_key(&canonical_project_root(project_b.path()).expect("canonical b"));
 
+        let index = state.projects.read()[&project_b_id]
+            .metadata
+            .read()
+            .index
+            .shared();
+        assert_eq!(
+            index.current_project_generation(),
+            0,
+            "fresh checkout was rebuilt twice"
+        );
+        let files = index.published_state().file_count;
+        std::fs::write(project_b.path().join("src/added.rs"), "fn added() {}\n").unwrap();
+        state
+            .index_folder_for_session(
+                &opened.session_id,
+                IndexFolderInput {
+                    path: project_b.path().display().to_string(),
+                    idempotency_key: None,
+                    add: Some(true),
+                    allow_protected_root: None,
+                },
+            )
+            .expect("explicit reindex");
+        assert!(index.current_project_generation() > 0);
+        assert_eq!(index.published_state().file_count, files + 1);
+
         let sessions = state.sessions.read();
         let session = sessions.get(&opened.session_id).expect("session");
         // Active project UNCHANGED (still A) — additive does not retarget.
@@ -11433,6 +11793,82 @@ mod tests {
         assert_eq!(ws.len(), 2, "working set has A and B after additive open");
         assert!(ws.get(&active_a).is_some());
         assert!(ws.get(&project_b_id).is_some());
+    }
+
+    #[test]
+    fn refresh_does_not_race_the_same_projects_cold_load() {
+        let dir = project_dir("symforge-refresh-loading");
+        assert!(
+            crate::process_util::hidden_command("git")
+                .args(["init", "--quiet"])
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let home = TempDir::new().unwrap();
+        let mut state = DaemonState::new();
+        state.control_state_dir = Some(test_control_state(home.path()));
+        state.loopback_read_admission_enabled = true;
+        let opened = state
+            .open_project_session(OpenProjectRequest {
+                project_root: dir.path().display().to_string(),
+                client_name: "loading".into(),
+                pid: None,
+            })
+            .unwrap();
+        let slot = state.projects.read()[&opened.project_id].clone();
+        let mark_loading = || {
+            let loading = LiveIndex::empty();
+            loading.mark_bootstrap_loading();
+            slot.metadata.write().index =
+                crate::live_index::index_lifecycle::activation::ProjectRuntimeHandle::bind(
+                    loading.clone(),
+                );
+            loading
+        };
+        let refresh = |checkout_only, idempotency_key| {
+            state
+                .index_folder_for_session_scoped(
+                    &opened.session_id,
+                    IndexFolderInput {
+                        path: dir.path().display().to_string(),
+                        idempotency_key,
+                        add: Some(true),
+                        allow_protected_root: None,
+                    },
+                    checkout_only,
+                )
+                .unwrap()
+        };
+        let keyed = || refresh(true, Some("loading-replay".into()));
+        let gate = state.project_open_gate(&opened.project_id);
+        let opening = gate.read();
+        assert_eq!(keyed(), INDEX_FOLDER_LOADING);
+        drop(opening);
+        let background = Arc::clone(&slot.metadata.read().background_load);
+        background.retry_queued.store(true, Ordering::Release);
+        assert_eq!(keyed(), INDEX_FOLDER_LOADING);
+        background.retry_queued.store(false, Ordering::Release);
+        let building = background.reload.lock();
+        assert_eq!(keyed(), INDEX_FOLDER_LOADING);
+        drop(building);
+        let loading = mark_loading();
+        assert_eq!(refresh(true, None), INDEX_FOLDER_LOADING);
+        assert_eq!(refresh(false, None), INDEX_FOLDER_LOADING);
+        assert_eq!(keyed(), INDEX_FOLDER_LOADING);
+        assert_eq!(loading.current_project_generation(), 0);
+        let root = canonical_project_root(dir.path()).unwrap();
+        loading.reload(&root).unwrap();
+        let reconnect = refresh(false, None);
+        assert!(reconnect.starts_with("Indexed "), "{reconnect}");
+        assert!(reconnect.contains(&format!("project_id={}", opened.project_id)));
+        let receipt = keyed();
+        assert!(receipt.starts_with("Indexed "), "{receipt}");
+        let loading = mark_loading();
+        assert_eq!(keyed(), INDEX_FOLDER_LOADING);
+        loading.reload(&root).unwrap();
+        assert_eq!(keyed(), receipt);
     }
 
     /// Task 4 resolver: omission -> home; explicit id -> target; unique display
@@ -11937,7 +12373,7 @@ mod tests {
             .expect("open target");
 
         assert!(
-            receipt.contains("gitignore_hygiene=effective changed=true"),
+            receipt.contains("\ngitignore_hygiene=effective changed=true\nactive_project="),
             "daemon indexing must report the hygiene mutation: {receipt}"
         );
         assert_eq!(
@@ -18744,6 +19180,8 @@ mod tests {
             opened_b.contains("active_project="),
             "default open must report activation: {opened_b}"
         );
+        let project_b_id =
+            project_key(&canonical_project_root(project_b.path()).expect("canonical b"));
 
         // Kill the daemon and bring up a replacement on the same home.
         let _ = first.shutdown_tx.send(());
@@ -18758,10 +19196,58 @@ mod tests {
 
         // Unqualified read through the stale proxy: first attempt fails, the
         // reconnect discovers the replacement, restores the working set AND
-        // re-activates B, and the retry must serve B — not home A.
-        let map_input =
-            serde_json::from_value(serde_json::json!({"detail": "full"})).expect("map input");
-        let map = server.get_repo_map(Parameters(map_input)).await;
+        // re-activates B, and the retry must serve B — not home A. Recovery is
+        // bounded (2.5s reader wait): on a slow start the first read may answer
+        // with a retryable daemon_recovery_timeout naming B while the shared
+        // recovery finishes in the background. A later bounded retry must then
+        // serve B's map, and no response may ever serve home A.
+        let map_json = serde_json::json!({"detail": "full"});
+        let first_map = server
+            .get_repo_map(Parameters(
+                serde_json::from_value(map_json.clone()).expect("map input"),
+            ))
+            .await;
+        let first_served_b = first_map.contains("new.rs") && !first_map.contains("old.rs");
+        let first_was_bounded_timeout = first_map.starts_with("Error: daemon_recovery_timeout:")
+            && first_map.contains("read 'get_repo_map'")
+            && first_map.contains(&project_b_id)
+            && first_map.contains("symforge-reconnect-active-open-b")
+            && first_map.contains("no HOME fallback was used")
+            && !first_map.contains("old.rs");
+        assert!(
+            first_served_b || first_was_bounded_timeout,
+            "first unqualified read after reconnect must serve activated B or return a bounded retryable daemon_recovery_timeout naming B (never home A): {first_map}"
+        );
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut map = first_map;
+        while !(map.contains("new.rs") && !map.contains("old.rs")) {
+            assert!(
+                !map.contains("old.rs"),
+                "recovery must never serve home A's old.rs (unqualified read): {map}"
+            );
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "activated project B did not become readable within the bounded retry window: {map}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            map = server
+                .get_repo_map(Parameters(
+                    serde_json::from_value(map_json.clone()).expect("map input"),
+                ))
+                .await;
+            let retryable_timeout = map.starts_with("Error: daemon_recovery_timeout:")
+                && map.contains("read 'get_repo_map'")
+                && map.contains(&project_b_id)
+                && map.contains("symforge-reconnect-active-open-b")
+                && map.contains("no HOME fallback was used")
+                && !map.contains("old.rs");
+            let served_b = map.contains("new.rs") && !map.contains("old.rs");
+            assert!(
+                retryable_timeout || served_b,
+                "retry after bounded reconnect timeout must serve B or return the same retryable timeout naming B: {map}"
+            );
+        }
         assert!(
             map.contains("new.rs") && !map.contains("old.rs"),
             "activated project B must survive reconnect (unqualified read): {map}"
@@ -23070,6 +23556,52 @@ mod tests {
             persistence_status: CapabilityStatus::Available,
             background: Arc::default(),
         }
+    }
+
+    #[test]
+    fn explicit_reload_waits_for_the_same_projects_cold_load() {
+        let dir = project_dir("symforge-serialized-reload");
+        let root = canonical_project_root(dir.path()).unwrap();
+        let state = DaemonState::new();
+        let opened = state
+            .open_project_session(OpenProjectRequest {
+                project_root: root.display().to_string(),
+                client_name: "loading".into(),
+                pid: None,
+            })
+            .unwrap();
+        let slot = state.projects.read()[&opened.project_id].clone();
+        let mut job = cold_load_job(&root);
+        job.background = Arc::clone(&slot.metadata.read().background_load);
+        job.index = slot.metadata.read().index.shared();
+        let (started, ready) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (attempt, attempting) = std::sync::mpsc::channel();
+        let (entered, reload) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                job.run(|_, _| {
+                    started.send(())?;
+                    wait.recv_timeout(Duration::from_secs(5))?;
+                    Ok(())
+                })
+                .unwrap();
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            scope.spawn(|| {
+                attempt.send(()).unwrap();
+                slot.reload_with(&root, |_, _| {
+                    entered.send(())?;
+                    Ok(())
+                })
+                .unwrap();
+            });
+            attempting.recv_timeout(Duration::from_secs(5)).unwrap();
+            let early = reload.recv_timeout(Duration::from_millis(100));
+            release.send(()).unwrap();
+            assert_eq!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+            reload.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
     }
 
     /// `load`, held until the test opens the gate. Opened only after the

@@ -12,6 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::live_index::disambiguation::find_candidates_cascade;
@@ -20,7 +21,7 @@ use crate::live_index::store::{IndexState, LiveIndex, PublishedGeneration, Publi
 use crate::live_index::{
     ContextBundleView, InspectMatchView, SearchFilesResolveView, SearchFilesView, SharedIndex,
 };
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -286,6 +287,17 @@ where
     }
 }
 
+/// Revalidation handle for a cached secondary checkout wrapper. Only the
+/// wrapper handed out for a cached checkout carries this, so a byte mismatch
+/// detected while rendering an answer can refresh the authoritative cache.
+struct SharedCheckoutRefresh {
+    cache: Arc<SharedCheckoutCache>,
+    root: PathBuf,
+    binding: crate::domain::RootBinding,
+    ephemeral: bool,
+    fresh_load: AtomicBool,
+}
+
 /// In-process read-only backend backed by a `SharedIndex` and repository root.
 pub struct LocalCodeBackend {
     index: SharedIndex,
@@ -297,11 +309,867 @@ pub struct LocalCodeBackend {
     pinned_snapshot: Mutex<Option<(Arc<PublishedGeneration>, Arc<PublishedSourceSet>)>>,
     read_admission: Option<bool>,
     read_backends: Mutex<HashMap<PathBuf, Arc<LocalCodeBackend>>>,
+    shared_read_checkouts: Option<Arc<SharedCheckoutCache>>,
+    shared_checkout_refresh: Option<SharedCheckoutRefresh>,
 }
 
 pub(crate) struct LocalCodeBinding {
     pub generation: u64,
     pub state_dir: Option<crate::domain::ProjectStateDir>,
+}
+
+/// Maximum distinct secondary checkouts retained by one long-lived standalone
+/// stdio session. Bounded LRU eviction keeps memory predictable; active scripts
+/// retain their own `Arc<SharedIndex>` until they finish.
+pub(crate) const MAX_SHARED_READ_CHECKOUTS: usize = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CheckoutGitIdentity {
+    common_dir: Option<String>,
+    head_name: Option<String>,
+    tip: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CheckoutChangeTime(i128);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CheckoutFingerprint {
+    coverage: crate::domain::CoverageStatus,
+    entries: Vec<crate::domain::ScoutedEntry>,
+    issues: Vec<crate::domain::ScoutIssue>,
+    change_times: Vec<Option<CheckoutChangeTime>>,
+    git: Option<CheckoutGitIdentity>,
+}
+
+struct CachedCheckout {
+    root: PathBuf,
+    project_name: String,
+    index: SharedIndex,
+    project_state_dir: Option<crate::domain::ProjectStateDir>,
+    exclusions: crate::discovery::SourceExclusions,
+    root_identity: crate::index_lifecycle::physical_root::PhysicalRootIdentity,
+    fingerprint: Option<CheckoutFingerprint>,
+}
+
+impl CachedCheckout {
+    fn to_local_backend(
+        &self,
+        authority: Arc<ProjectSourceAuthority>,
+        ephemeral: bool,
+    ) -> LocalCodeBackend {
+        LocalCodeBackend::new(
+            Arc::clone(&self.index),
+            Some(self.root.clone()),
+            self.project_name.clone(),
+            self.project_state_dir.clone(),
+        )
+        .with_source_authority(Some(authority))
+        .with_read_admission(ephemeral)
+    }
+}
+
+#[derive(Clone)]
+struct CheckoutFlightOutcome {
+    checkout: Arc<CachedCheckout>,
+    loaded: bool,
+}
+
+struct CheckoutAcquisition {
+    checkout: Arc<CachedCheckout>,
+    loaded: bool,
+}
+
+struct CheckoutFlight {
+    result: Mutex<Option<Result<CheckoutFlightOutcome, CodeBackendError>>>,
+    ready: Condvar,
+    /// Request sequence at which this flight's scan/open work began. A reader
+    /// may consume this result only when this sequence is at or after the
+    /// reader's own arrival sequence.
+    scan_started_seq: u64,
+}
+
+impl CheckoutFlight {
+    fn new(scan_started_seq: u64) -> Self {
+        Self {
+            result: Mutex::new(None),
+            ready: Condvar::new(),
+            scan_started_seq,
+        }
+    }
+
+    fn complete(&self, result: Result<CheckoutFlightOutcome, CodeBackendError>) {
+        *self.result.lock() = Some(result);
+        self.ready.notify_all();
+    }
+
+    /// Wait for the single-flight open/refresh leader. #1026 can extend this
+    /// boundary with a deadline-aware wait and pending result without changing
+    /// the cache's ownership or single-flight rules.
+    fn wait(&self) -> Result<CheckoutFlightOutcome, CodeBackendError> {
+        let mut guard = self.result.lock();
+        while guard.is_none() {
+            self.ready.wait(&mut guard);
+        }
+        guard.as_ref().expect("flight result populated").clone()
+    }
+}
+
+struct CheckoutCacheSlot {
+    checkout: Arc<CachedCheckout>,
+    last_used: u64,
+    /// Arrival sequence at which the scan validating this cached checkout
+    /// started. Late wakers whose request predates that scan can reuse it
+    /// without starting a redundant scan.
+    scan_started_seq: u64,
+}
+
+struct CheckoutCacheState {
+    entries: HashMap<(PathBuf, bool), CheckoutCacheSlot>,
+    flights: HashMap<(PathBuf, bool), Arc<CheckoutFlight>>,
+    clock: u64,
+    request_seq: u64,
+    generation: u64,
+}
+
+/// Session-scoped opened secondary checkout state shared by standalone Code
+/// Mode scripts. Indexes and snapshots are shared; pins, receipts and source
+/// authority wrappers are created per script/request. Every lookup revalidates
+/// the physical root and disk fingerprint before reuse, and concurrent opens
+/// of one canonical root share a single in-flight leader.
+mod shared_checkout_cache_type {
+    use super::CheckoutCacheState;
+    use parking_lot::Mutex;
+
+    pub struct SharedCheckoutCache {
+        pub(super) state: Mutex<CheckoutCacheState>,
+    }
+}
+
+#[cfg(not(feature = "__test-internals"))]
+pub(crate) use shared_checkout_cache_type::SharedCheckoutCache;
+#[cfg(feature = "__test-internals")]
+pub use shared_checkout_cache_type::SharedCheckoutCache;
+
+impl Default for SharedCheckoutCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedCheckoutCache {
+    #[cfg(not(feature = "__test-internals"))]
+    pub(crate) fn new() -> Self {
+        Self::new_inner()
+    }
+
+    #[cfg(feature = "__test-internals")]
+    pub fn new() -> Self {
+        Self::new_inner()
+    }
+
+    fn new_inner() -> Self {
+        Self {
+            state: Mutex::new(CheckoutCacheState {
+                entries: HashMap::new(),
+                flights: HashMap::new(),
+                clock: 0,
+                request_seq: 0,
+                generation: 0,
+            }),
+        }
+    }
+
+    /// Release every cached checkout (project switch / session teardown).
+    /// In-flight leaders from the old generation finish for their own callers
+    /// but cannot repopulate the cache or disturb a newer flight.
+    pub(crate) fn clear(&self) {
+        let entries = {
+            let mut state = self.state.lock();
+            state.generation = state.generation.wrapping_add(1);
+            state.flights.clear();
+            std::mem::take(&mut state.entries)
+        };
+        drop(entries);
+    }
+
+    fn acquire(
+        &self,
+        root: &Path,
+        binding: &crate::domain::RootBinding,
+        ephemeral: bool,
+        authority: Arc<ProjectSourceAuthority>,
+    ) -> Result<CheckoutAcquisition, CodeBackendError> {
+        self.acquire_with_mode(root, binding, ephemeral, authority, false)
+    }
+
+    /// Reload a cached checkout after answer-byte verification proved the
+    /// published bytes stale. Unlike ordinary reuse this forces the reload
+    /// even if the metadata/change-time fingerprint still compares equal.
+    fn refresh_after_answer_mismatch(
+        &self,
+        root: &Path,
+        binding: &crate::domain::RootBinding,
+        ephemeral: bool,
+        authority: Arc<ProjectSourceAuthority>,
+    ) -> Result<Arc<CachedCheckout>, CodeBackendError> {
+        self.acquire_with_mode(root, binding, ephemeral, authority, true)
+            .map(|acquisition| acquisition.checkout)
+    }
+
+    fn mark_unverified(&self, root: &Path, ephemeral: bool) {
+        let key = (root.to_path_buf(), ephemeral);
+        let mut state = self.state.lock();
+        if let Some(slot) = state.entries.get_mut(&key)
+            && slot.checkout.fingerprint.is_some()
+        {
+            let old = &slot.checkout;
+            slot.checkout = Arc::new(CachedCheckout {
+                root: old.root.clone(),
+                project_name: old.project_name.clone(),
+                index: Arc::clone(&old.index),
+                project_state_dir: old.project_state_dir.clone(),
+                exclusions: old.exclusions.clone(),
+                root_identity: old.root_identity,
+                fingerprint: None,
+            });
+        }
+    }
+
+    fn acquire_with_mode(
+        &self,
+        root: &Path,
+        binding: &crate::domain::RootBinding,
+        ephemeral: bool,
+        authority: Arc<ProjectSourceAuthority>,
+        force_refresh: bool,
+    ) -> Result<CheckoutAcquisition, CodeBackendError> {
+        let key = (root.to_path_buf(), ephemeral);
+        // Each reader captures its own arrival sequence once. A scan/flight
+        // may satisfy this reader only when the scan started at or after this
+        // sequence; an older flight is waited out and the reader checks again
+        // (or starts the next scan). Retries keep the original arrival
+        // sequence so readers waiting on one scan can all share the next one.
+        let request_seq = {
+            let mut state = self.state.lock();
+            state.request_seq = state.request_seq.wrapping_add(1);
+            state.request_seq
+        };
+        loop {
+            let mut reusable_existing: Option<Arc<CachedCheckout>> = None;
+            let (flight, is_leader, existing, generation) = {
+                let mut state = self.state.lock();
+                if let Some(flight) = state.flights.get(&key) {
+                    (Some(Arc::clone(flight)), false, None, state.generation)
+                } else if !force_refresh
+                    && let Some(slot) = state.entries.get(&key)
+                    && slot.checkout.fingerprint.is_some()
+                    && slot.scan_started_seq >= request_seq
+                    && checkout_index_reusable(&slot.checkout.index)
+                {
+                    reusable_existing = Some(Arc::clone(&slot.checkout));
+                    (None, false, None, state.generation)
+                } else {
+                    state.request_seq = state.request_seq.wrapping_add(1);
+                    let scan_started_seq = state.request_seq;
+                    let flight = Arc::new(CheckoutFlight::new(scan_started_seq));
+                    state.flights.insert(key.clone(), Arc::clone(&flight));
+                    let existing = state
+                        .entries
+                        .get(&key)
+                        .map(|slot| Arc::clone(&slot.checkout));
+                    let generation = state.generation;
+                    (Some(flight), true, existing, generation)
+                }
+            };
+            if let Some(checkout) = reusable_existing {
+                if checkout.root_identity != authority.admission_root()
+                    || authority.verify_physical_root_anchor().is_err()
+                {
+                    return Err(checkout_root_changed_refusal());
+                }
+                return Ok(CheckoutAcquisition {
+                    checkout,
+                    loaded: false,
+                });
+            }
+            let flight = flight.expect("acquire action selected a flight");
+            if !is_leader {
+                let outcome = flight.wait()?;
+                if flight.scan_started_seq < request_seq {
+                    // This scan started before our request; do not serve its
+                    // result. Loop to reuse a newer completed scan or lead one.
+                    continue;
+                }
+                if force_refresh && !outcome.loaded {
+                    // A fingerprint-only reuse cannot satisfy a reader whose
+                    // named-file bytes proved stale; wait for or lead a load.
+                    continue;
+                }
+                let checkout = outcome.checkout;
+                if checkout.root_identity != authority.admission_root()
+                    || authority.verify_physical_root_anchor().is_err()
+                {
+                    return Err(checkout_root_changed_refusal());
+                }
+                return Ok(CheckoutAcquisition {
+                    checkout,
+                    loaded: outcome.loaded,
+                });
+            }
+
+            let mut leader = CheckoutFlightLeaderGuard::new(
+                self,
+                key.clone(),
+                Arc::clone(&flight),
+                generation,
+                flight.scan_started_seq,
+            );
+            #[cfg(feature = "__test-internals")]
+            maybe_panic_checkout_flight_leader_for_test(root);
+
+            let (result, loaded) = if let Some(existing) = existing {
+                if existing.root_identity == authority.admission_root()
+                    && authority.verify_physical_root_anchor().is_ok()
+                {
+                    let observed = compute_checkout_fingerprint(root, &existing.exclusions)
+                        .map_err(|_| checkout_open_refusal())?;
+                    if !force_refresh
+                        && existing.fingerprint.as_ref() == Some(&observed)
+                        && checkout_index_reusable(&existing.index)
+                    {
+                        (Ok(Arc::clone(&existing)), false)
+                    } else {
+                        (
+                            refresh_checkout_state(&existing, root, &authority, observed),
+                            true,
+                        )
+                    }
+                } else {
+                    (
+                        open_checkout_state(root, binding, ephemeral, &authority),
+                        true,
+                    )
+                }
+            } else {
+                (
+                    open_checkout_state(root, binding, ephemeral, &authority),
+                    true,
+                )
+            };
+            let result = result.map(|checkout| CheckoutFlightOutcome { checkout, loaded });
+
+            leader.finish(&result);
+            return result.map(|outcome| CheckoutAcquisition {
+                checkout: outcome.checkout,
+                loaded: outcome.loaded,
+            });
+        }
+    }
+}
+
+/// Leader cleanup guard: normal completion publishes the result and removes
+/// the flight; early `?` returns and panics still remove this flight (if it is
+/// still the registered one) and wake every waiter with a refusal so later
+/// readers can retry instead of waiting forever on a poisoned flight.
+struct CheckoutFlightLeaderGuard<'a> {
+    cache: &'a SharedCheckoutCache,
+    key: (PathBuf, bool),
+    flight: Arc<CheckoutFlight>,
+    generation: u64,
+    scan_started_seq: u64,
+    completed: bool,
+}
+
+impl<'a> CheckoutFlightLeaderGuard<'a> {
+    fn new(
+        cache: &'a SharedCheckoutCache,
+        key: (PathBuf, bool),
+        flight: Arc<CheckoutFlight>,
+        generation: u64,
+        scan_started_seq: u64,
+    ) -> Self {
+        Self {
+            cache,
+            key,
+            flight,
+            generation,
+            scan_started_seq,
+            completed: false,
+        }
+    }
+
+    fn finish(&mut self, result: &Result<CheckoutFlightOutcome, CodeBackendError>) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
+        let mut evicted = Vec::new();
+        {
+            let mut state = self.cache.state.lock();
+            let current = state
+                .flights
+                .get(&self.key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.flight));
+            if current {
+                state.flights.remove(&self.key);
+                if state.generation == self.generation {
+                    match result {
+                        Ok(outcome) => {
+                            let checkout = &outcome.checkout;
+                            state.clock = state.clock.wrapping_add(1);
+                            let now = state.clock;
+                            if state
+                                .entries
+                                .get(&self.key)
+                                .is_some_and(|slot| Arc::ptr_eq(&slot.checkout, checkout))
+                            {
+                                if let Some(slot) = state.entries.get_mut(&self.key) {
+                                    slot.last_used = now;
+                                    slot.scan_started_seq = self.scan_started_seq;
+                                }
+                            } else {
+                                state.entries.insert(
+                                    self.key.clone(),
+                                    CheckoutCacheSlot {
+                                        checkout: Arc::clone(checkout),
+                                        last_used: now,
+                                        scan_started_seq: self.scan_started_seq,
+                                    },
+                                );
+                                while state.entries.len() > MAX_SHARED_READ_CHECKOUTS {
+                                    let victim = state
+                                        .entries
+                                        .iter()
+                                        .filter(|(entry_key, _)| **entry_key != self.key)
+                                        .min_by_key(|(_, slot)| slot.last_used)
+                                        .map(|(entry_key, _)| entry_key.clone());
+                                    let Some(victim) = victim else {
+                                        break;
+                                    };
+                                    if let Some(slot) = state.entries.remove(&victim) {
+                                        evicted.push(slot.checkout);
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            state.entries.remove(&self.key);
+                        }
+                    }
+                }
+            }
+        }
+        self.flight.complete(result.clone());
+        drop(evicted);
+    }
+}
+
+impl Drop for CheckoutFlightLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let error = Err(checkout_open_refusal());
+            self.finish(&error);
+        }
+    }
+}
+
+#[cfg(feature = "__test-internals")]
+fn checkout_test_roots_match(left: &Path, right: &Path) -> bool {
+    let canonical = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical(left) == canonical(right)
+}
+
+#[cfg(feature = "__test-internals")]
+static PANIC_NEXT_CHECKOUT_FLIGHT_LEADER: std::sync::LazyLock<Mutex<Vec<PathBuf>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Arm a one-shot panic in the next checkout-cache flight leader for `root`.
+/// Test-only (`__test-internals`); the root match is canonicalized so fixture
+/// paths and canonical checkout roots compare equal.
+#[cfg(feature = "__test-internals")]
+pub fn panic_next_checkout_flight_leader_for_test(root: &Path) {
+    PANIC_NEXT_CHECKOUT_FLIGHT_LEADER
+        .lock()
+        .push(root.to_path_buf());
+}
+
+#[cfg(feature = "__test-internals")]
+fn maybe_panic_checkout_flight_leader_for_test(root: &Path) {
+    let armed = {
+        let mut roots = PANIC_NEXT_CHECKOUT_FLIGHT_LEADER.lock();
+        roots
+            .iter()
+            .position(|armed| checkout_test_roots_match(armed, root))
+            .map(|index| roots.remove(index))
+    };
+    if let Some(armed) = armed {
+        panic!(
+            "panic_next_checkout_flight_leader_for_test: injected panic for leader on {}",
+            armed.display()
+        );
+    }
+}
+
+#[cfg(feature = "__test-internals")]
+#[derive(Default)]
+struct CheckoutScanHoldProgress {
+    reached: bool,
+    released: bool,
+}
+
+#[cfg(feature = "__test-internals")]
+struct CheckoutScanHoldState {
+    progress: Mutex<CheckoutScanHoldProgress>,
+    changed: Condvar,
+}
+
+#[cfg(feature = "__test-internals")]
+impl CheckoutScanHoldState {
+    fn new() -> Self {
+        Self {
+            progress: Mutex::new(CheckoutScanHoldProgress::default()),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn reach_and_wait(&self) {
+        let mut progress = self.progress.lock();
+        progress.reached = true;
+        self.changed.notify_all();
+        while !progress.released {
+            self.changed.wait(&mut progress);
+        }
+    }
+
+    fn wait_until_scan_finished(&self, timeout: std::time::Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut progress = self.progress.lock();
+        while !progress.reached {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let _ = self.changed.wait_for(&mut progress, remaining);
+        }
+        true
+    }
+
+    fn release(&self) {
+        let mut progress = self.progress.lock();
+        progress.released = true;
+        self.changed.notify_all();
+    }
+}
+
+#[cfg(feature = "__test-internals")]
+type ArmedCheckoutScanHolds = Mutex<Vec<(PathBuf, Arc<CheckoutScanHoldState>)>>;
+
+#[cfg(feature = "__test-internals")]
+static HOLD_NEXT_CHECKOUT_SCAN: std::sync::LazyLock<ArmedCheckoutScanHolds> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Handle returned by [`arm_hold_next_checkout_scan_for_test`]. Dropping the
+/// handle releases a paused leader and removes an armed-but-not-yet-reached
+/// hold, so a failed test cannot strand the next scan.
+#[cfg(feature = "__test-internals")]
+pub struct CheckoutScanHoldHandle {
+    state: Arc<CheckoutScanHoldState>,
+}
+
+#[cfg(feature = "__test-internals")]
+impl CheckoutScanHoldHandle {
+    /// Wait until the armed scan reaches the post-scan pause point. Returns
+    /// `true` when reached, `false` on timeout (deterministic bound).
+    pub fn wait_until_scan_finished(&self, timeout: std::time::Duration) -> bool {
+        self.state.wait_until_scan_finished(timeout)
+    }
+
+    /// Release a paused scan leader so it can publish/compare its result.
+    pub fn release(&self) {
+        self.state.release();
+    }
+}
+
+#[cfg(feature = "__test-internals")]
+impl Drop for CheckoutScanHoldHandle {
+    fn drop(&mut self) {
+        self.state.release();
+        let mut holds = HOLD_NEXT_CHECKOUT_SCAN.lock();
+        holds.retain(|(_, state)| !Arc::ptr_eq(state, &self.state));
+    }
+}
+
+/// Arm a one-shot pause in the next checkout-cache scan leader for `root`,
+/// immediately after its fingerprint scan completes and before cache publish.
+/// Test-only (`__test-internals`); the root match is canonicalized.
+#[cfg(feature = "__test-internals")]
+pub fn arm_hold_next_checkout_scan_for_test(root: &Path) -> CheckoutScanHoldHandle {
+    let root = root.to_path_buf();
+    let state = Arc::new(CheckoutScanHoldState::new());
+    HOLD_NEXT_CHECKOUT_SCAN
+        .lock()
+        .push((root.clone(), Arc::clone(&state)));
+    CheckoutScanHoldHandle { state }
+}
+
+#[cfg(feature = "__test-internals")]
+fn maybe_hold_checkout_scan_for_test(root: &Path) {
+    let state = {
+        let mut holds = HOLD_NEXT_CHECKOUT_SCAN.lock();
+        holds
+            .iter()
+            .position(|(armed, _)| checkout_test_roots_match(armed, root))
+            .map(|index| holds.remove(index).1)
+    };
+    if let Some(state) = state {
+        state.reach_and_wait();
+    }
+}
+
+fn checkout_index_reusable(index: &SharedIndex) -> bool {
+    let generation = index.published_generation();
+    let live = &generation.live;
+    match live.index_state() {
+        IndexState::Ready => true,
+        // Snapshot restore serves restored rows while background verification
+        // is still in flight; returning the just-opened checkout keeps the
+        // single warm restore instead of triggering a fresh reload.
+        IndexState::Loading => matches!(
+            live.snapshot_verify_state(),
+            crate::live_index::store::SnapshotVerifyState::Pending
+                | crate::live_index::store::SnapshotVerifyState::Running(_)
+        ),
+        _ => false,
+    }
+}
+
+fn checkout_open_refusal() -> CodeBackendError {
+    CodeBackendError::refusal(
+        "project_routing",
+        "The checkout could not be opened for reading",
+    )
+}
+
+fn checkout_root_changed_refusal() -> CodeBackendError {
+    CodeBackendError::refusal(
+        "invalid_path",
+        "The checkout root changed during read admission",
+    )
+}
+
+fn checkout_git_identity(root: &Path) -> Option<CheckoutGitIdentity> {
+    let repository = git2::Repository::open(root).ok()?;
+    let common_dir = dunce::canonicalize(repository.commondir())
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned());
+    let (head_name, tip) = match repository.head() {
+        Ok(head) => (
+            head.name().ok().map(str::to_owned),
+            head.target().map(|oid| oid.to_string()),
+        ),
+        Err(_) => (None, None),
+    };
+    Some(CheckoutGitIdentity {
+        common_dir,
+        head_name,
+        tip,
+    })
+}
+
+/// OS change time (Windows ChangeTime, Unix ctime). Unlike mtime this changes
+/// on content/metadata mutation even when a writer restores the original
+/// timestamp and keeps the byte length unchanged.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn checkout_file_change_time(path: &Path) -> Option<CheckoutChangeTime> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+    };
+
+    let file = std::fs::File::open(path).ok()?;
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: `file` owns a live handle for the duration of the call, and
+    // `info` is the correctly sized output buffer for `FileBasicInfo`.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileBasicInfo,
+            (&raw mut info).cast::<std::ffi::c_void>(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+        .ok()?;
+    }
+    Some(CheckoutChangeTime(i128::from(info.ChangeTime)))
+}
+
+#[cfg(unix)]
+fn checkout_file_change_time(path: &Path) -> Option<CheckoutChangeTime> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(CheckoutChangeTime(
+        i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec()),
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn checkout_file_change_time(_path: &Path) -> Option<CheckoutChangeTime> {
+    None
+}
+
+fn compute_checkout_fingerprint(
+    root: &Path,
+    exclusions: &crate::discovery::SourceExclusions,
+) -> anyhow::Result<CheckoutFingerprint> {
+    let plan = crate::discovery::scout_repository_with_exclusions(root, exclusions)?;
+    let change_times = crate::live_index::store::ordered_parallel_map(&plan.entries, |entry| {
+        entry
+            .absolute_path
+            .as_deref()
+            .and_then(checkout_file_change_time)
+    });
+    let fingerprint = CheckoutFingerprint {
+        coverage: plan.coverage,
+        entries: plan.entries,
+        issues: plan.issues,
+        change_times,
+        git: checkout_git_identity(root),
+    };
+    #[cfg(feature = "__test-internals")]
+    maybe_hold_checkout_scan_for_test(root);
+    Ok(fingerprint)
+}
+
+#[cfg(feature = "__test-internals")]
+static CHECKOUT_LOAD_COUNTS: std::sync::LazyLock<Mutex<HashMap<PathBuf, u64>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(feature = "__test-internals")]
+fn record_checkout_load_for_test(root: &Path) {
+    let canonical = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    *CHECKOUT_LOAD_COUNTS.lock().entry(canonical).or_insert(0) += 1;
+}
+
+/// Test-only count of successful checkout loads per canonical root.
+#[cfg(feature = "__test-internals")]
+pub fn checkout_load_count_for_test(root: &Path) -> u64 {
+    let canonical = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    CHECKOUT_LOAD_COUNTS
+        .lock()
+        .get(&canonical)
+        .copied()
+        .unwrap_or(0)
+}
+
+enum CheckoutLoadMode<'a> {
+    Open { ephemeral: bool },
+    Refresh { existing: &'a Arc<CachedCheckout> },
+}
+
+/// Scan before, load once, scan after. A project that changes during the load
+/// still answers its readers, but is published unverified (no fingerprint) so
+/// the next reader scans and loads again instead of trusting stale state.
+fn load_checkout_state(
+    root: &Path,
+    exclusions: &crate::discovery::SourceExclusions,
+    before: &CheckoutFingerprint,
+    authority: &Arc<ProjectSourceAuthority>,
+    mode: CheckoutLoadMode<'_>,
+) -> Result<Arc<CachedCheckout>, CodeBackendError> {
+    match mode {
+        CheckoutLoadMode::Open { ephemeral } => {
+            let opened =
+                LocalCodeBackend::open(root, ephemeral).map_err(|_| checkout_open_refusal())?;
+            #[cfg(feature = "__test-internals")]
+            record_checkout_load_for_test(root);
+            let opened_authority = opened
+                .source_authority
+                .clone()
+                .ok_or_else(checkout_open_refusal)?;
+            if opened_authority.admission_root() != authority.admission_root() {
+                return Err(checkout_root_changed_refusal());
+            }
+            let after = compute_checkout_fingerprint(root, exclusions)
+                .map_err(|_| checkout_open_refusal())?;
+            if opened_authority.verify_physical_root_anchor().is_err()
+                || authority.verify_physical_root_anchor().is_err()
+            {
+                return Err(checkout_root_changed_refusal());
+            }
+            Ok(Arc::new(CachedCheckout {
+                root: root.to_path_buf(),
+                project_name: opened.project_name,
+                index: opened.index,
+                project_state_dir: opened.project_state_dir,
+                exclusions: exclusions.clone(),
+                root_identity: authority.admission_root(),
+                fingerprint: (after == *before).then_some(after),
+            }))
+        }
+        CheckoutLoadMode::Refresh { existing } => {
+            existing
+                .index
+                .reload_for_binding_with_exclusions(
+                    root,
+                    existing.project_state_dir.clone(),
+                    existing.exclusions.clone(),
+                )
+                .map_err(|_| checkout_open_refusal())?;
+            #[cfg(feature = "__test-internals")]
+            record_checkout_load_for_test(root);
+            let after = compute_checkout_fingerprint(root, &existing.exclusions)
+                .map_err(|_| checkout_open_refusal())?;
+            if authority.verify_physical_root_anchor().is_err() {
+                return Err(checkout_root_changed_refusal());
+            }
+            Ok(Arc::new(CachedCheckout {
+                root: existing.root.clone(),
+                project_name: existing.project_name.clone(),
+                index: Arc::clone(&existing.index),
+                project_state_dir: existing.project_state_dir.clone(),
+                exclusions: existing.exclusions.clone(),
+                root_identity: existing.root_identity,
+                fingerprint: (after == *before).then_some(after),
+            }))
+        }
+    }
+}
+
+fn open_checkout_state(
+    root: &Path,
+    binding: &crate::domain::RootBinding,
+    ephemeral: bool,
+    authority: &Arc<ProjectSourceAuthority>,
+) -> Result<Arc<CachedCheckout>, CodeBackendError> {
+    let state_placement = crate::discovery::resolve_state_placement(binding);
+    let exclusions =
+        crate::discovery::SourceExclusions::for_state_placement(root, &state_placement);
+    let before =
+        compute_checkout_fingerprint(root, &exclusions).map_err(|_| checkout_open_refusal())?;
+    load_checkout_state(
+        root,
+        &exclusions,
+        &before,
+        authority,
+        CheckoutLoadMode::Open { ephemeral },
+    )
+}
+
+fn refresh_checkout_state(
+    existing: &Arc<CachedCheckout>,
+    root: &Path,
+    authority: &Arc<ProjectSourceAuthority>,
+    observed: CheckoutFingerprint,
+) -> Result<Arc<CachedCheckout>, CodeBackendError> {
+    load_checkout_state(
+        root,
+        &existing.exclusions,
+        &observed,
+        authority,
+        CheckoutLoadMode::Refresh { existing },
+    )
 }
 
 impl LocalCodeBackend {
@@ -322,7 +1190,26 @@ impl LocalCodeBackend {
             pinned_snapshot: Mutex::new(None),
             read_admission: None,
             read_backends: Mutex::new(HashMap::new()),
+            shared_read_checkouts: None,
+            shared_checkout_refresh: None,
         }
+    }
+
+    #[cfg(not(feature = "__test-internals"))]
+    pub(crate) fn with_shared_checkout_cache(self, cache: Arc<SharedCheckoutCache>) -> Self {
+        self.with_shared_checkout_cache_inner(cache)
+    }
+
+    /// Test door (`__test-internals`) for integration tests that share one
+    /// checkout cache across script-local backend wrappers.
+    #[cfg(feature = "__test-internals")]
+    pub fn with_shared_checkout_cache(self, cache: Arc<SharedCheckoutCache>) -> Self {
+        self.with_shared_checkout_cache_inner(cache)
+    }
+
+    fn with_shared_checkout_cache_inner(mut self, cache: Arc<SharedCheckoutCache>) -> Self {
+        self.shared_read_checkouts = Some(cache);
+        self
     }
 
     pub(crate) fn with_source_authority(
@@ -338,7 +1225,19 @@ impl LocalCodeBackend {
         self
     }
 
-    pub(crate) fn with_read_admission(mut self, ephemeral: bool) -> Self {
+    #[cfg(not(feature = "__test-internals"))]
+    pub(crate) fn with_read_admission(self, ephemeral: bool) -> Self {
+        self.with_read_admission_inner(ephemeral)
+    }
+
+    /// Test door (`__test-internals`) to configure standalone-style absolute
+    /// secondary checkout admission on an in-process backend wrapper.
+    #[cfg(feature = "__test-internals")]
+    pub fn with_read_admission(self, ephemeral: bool) -> Self {
+        self.with_read_admission_inner(ephemeral)
+    }
+
+    fn with_read_admission_inner(mut self, ephemeral: bool) -> Self {
         self.read_admission = Some(ephemeral);
         self
     }
@@ -573,7 +1472,7 @@ impl LocalCodeBackend {
                 ));
             }
             let binding = discover_read_checkout(path)?;
-            let root = binding.canonical_root;
+            let root = binding.canonical_root.clone();
             if selected
                 .as_ref()
                 .is_some_and(|backend| backend.repo_root.as_deref() != Some(&root))
@@ -586,28 +1485,65 @@ impl LocalCodeBackend {
                     "The path does not match the admitted checkout",
                 )
             })?;
-            let mut backends = self.read_backends.lock();
-            let backend = if let Some(backend) = backends.get(&root) {
-                let authority = backend.source_authority.as_deref().expect("admitted root");
-                *raw = admit_relative_read(&root, authority, &relative)?;
-                Arc::clone(backend)
+            let request_authority = project_source_authority(&root);
+            request_authority
+                .verify_physical_root_anchor()
+                .map_err(|_| checkout_root_changed_refusal())?;
+            *raw = admit_relative_read(&root, &request_authority, &relative)?;
+            let existing_script_backend = self.read_backends.lock().get(&root).cloned();
+            let backend = if let Some(backend) = existing_script_backend {
+                let authority = backend
+                    .source_authority
+                    .as_deref()
+                    .ok_or_else(checkout_root_changed_refusal)?;
+                if authority.admission_root() != request_authority.admission_root()
+                    || authority.verify_physical_root_anchor().is_err()
+                {
+                    return Err(checkout_root_changed_refusal());
+                }
+                backend
             } else {
-                let authority = project_source_authority(&root);
-                *raw = admit_relative_read(&root, &authority, &relative)?;
-                let backend = Self::open(&root, ephemeral).map_err(|_| {
-                    CodeBackendError::refusal(
-                        "project_routing",
-                        "The checkout could not be opened for reading",
-                    )
-                })?;
-                authority.verify_physical_root_anchor().map_err(|_| {
-                    CodeBackendError::refusal(
-                        "invalid_path",
-                        "The checkout root changed during read admission",
-                    )
-                })?;
-                let backend = Arc::new(backend.with_source_authority(Some(authority)));
-                backends.insert(root, Arc::clone(&backend));
+                let backend = if let Some(cache) = &self.shared_read_checkouts {
+                    let acquisition = cache.acquire(
+                        &root,
+                        &binding,
+                        ephemeral,
+                        Arc::clone(&request_authority),
+                    )?;
+                    let loaded = acquisition.loaded;
+                    let checkout = acquisition.checkout;
+                    if checkout.root_identity != request_authority.admission_root()
+                        || request_authority.verify_physical_root_anchor().is_err()
+                    {
+                        return Err(checkout_root_changed_refusal());
+                    }
+                    *raw = admit_relative_read(&root, &request_authority, &relative)?;
+                    let mut cached =
+                        checkout.to_local_backend(Arc::clone(&request_authority), ephemeral);
+                    cached.shared_checkout_refresh = Some(SharedCheckoutRefresh {
+                        cache: Arc::clone(cache),
+                        root: root.clone(),
+                        binding: binding.clone(),
+                        ephemeral,
+                        fresh_load: AtomicBool::new(loaded),
+                    });
+                    Arc::new(cached)
+                } else {
+                    let backend =
+                        Self::open(&root, ephemeral).map_err(|_| checkout_open_refusal())?;
+                    let opened_authority = backend
+                        .source_authority
+                        .clone()
+                        .ok_or_else(checkout_open_refusal)?;
+                    if opened_authority.admission_root() != request_authority.admission_root()
+                        || opened_authority.verify_physical_root_anchor().is_err()
+                    {
+                        return Err(checkout_root_changed_refusal());
+                    }
+                    *raw = admit_relative_read(&root, &request_authority, &relative)?;
+                    Arc::new(backend.with_source_authority(Some(request_authority)))
+                };
+                self.read_backends.lock().insert(root, Arc::clone(&backend));
                 backend
             };
             selected = Some(backend);
@@ -631,8 +1567,14 @@ impl LocalCodeBackend {
             ));
         }
         let backend = routed.as_deref().unwrap_or(self);
+        let fresh_load = backend
+            .shared_checkout_refresh
+            .as_ref()
+            .is_some_and(|refresh| refresh.fresh_load.swap(false, Ordering::AcqRel));
+        let retry_kwargs = kwargs.clone();
+        let stale = Cell::new(false);
         let (generation, source_set) = backend.snapshot_pair()?;
-        execute_op_on_generation_until(
+        let result = execute_op_on_generation_until(
             op,
             kwargs,
             already_listed,
@@ -644,7 +1586,61 @@ impl LocalCodeBackend {
             deadline,
             backend.source_authority.as_deref(),
             Some(&backend.index),
-        )
+            Some(&stale),
+        );
+        if !stale.get() {
+            return result;
+        }
+        let Some(refresh) = backend.shared_checkout_refresh.as_ref() else {
+            return result;
+        };
+        if fresh_load {
+            refresh
+                .cache
+                .mark_unverified(&refresh.root, refresh.ephemeral);
+            return result;
+        }
+        let authority = backend.source_authority.clone().ok_or_else(|| {
+            CodeBackendError::refusal(
+                "source_unconfirmed",
+                "The local repository root is unverified",
+            )
+        })?;
+        let checkout = refresh.cache.refresh_after_answer_mismatch(
+            &refresh.root,
+            &refresh.binding,
+            refresh.ephemeral,
+            Arc::clone(&authority),
+        )?;
+        if checkout.root_identity != authority.admission_root()
+            || authority.verify_physical_root_anchor().is_err()
+        {
+            return Err(checkout_root_changed_refusal());
+        }
+        backend.invalidate_cached_generation();
+        let source_set = checkout.index.published_source_set();
+        let generation = source_set.current_generation();
+        let retry_stale = Cell::new(false);
+        let retried = execute_op_on_generation_until(
+            op,
+            retry_kwargs,
+            already_listed,
+            &generation,
+            &source_set,
+            backend.repo_root.as_deref(),
+            &backend.project_name,
+            &|path| backend.bump_commitment_frecency(path),
+            deadline,
+            backend.source_authority.as_deref(),
+            Some(&checkout.index),
+            Some(&retry_stale),
+        )?;
+        if retry_stale.get() {
+            refresh
+                .cache
+                .mark_unverified(&refresh.root, refresh.ephemeral);
+        }
+        Ok(retried)
     }
 
     fn bump_commitment_frecency(&self, path: &str) {
@@ -722,6 +1718,7 @@ pub fn execute_op_on_generation(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -738,6 +1735,7 @@ pub(crate) fn execute_op_on_generation_until(
     deadline: Option<Instant>,
     authority: Option<&ProjectSourceAuthority>,
     index: Option<&SharedIndex>,
+    answer_stale: Option<&Cell<bool>>,
 ) -> Result<CodeReadResult, CodeBackendError> {
     let mut completeness = CodeReadCompleteness::default();
     let mut withheld = Vec::new();
@@ -806,13 +1804,22 @@ pub(crate) fn execute_op_on_generation_until(
         } else {
             "target_files"
         };
-        let current = disk_read.get()
-            || confirm_pinned_paths(
+        let current = if disk_read.get() {
+            true
+        } else {
+            let status = confirm_pinned_paths_status(
                 generation,
                 authority,
                 paths.iter().map(String::as_str),
                 deadline,
             );
+            if status == PinnedBytesStatus::Mismatch
+                && let Some(stale) = answer_stale
+            {
+                stale.set(true);
+            }
+            status == PinnedBytesStatus::Confirmed
+        };
         project.freshness = Some(AnswerFreshness {
             state: if current {
                 AnswerFreshnessState::Current
@@ -864,7 +1871,14 @@ pub(crate) fn execute_op_on_generation_until(
                 let paths: Option<BTreeSet<&str>> =
                     rows.iter().map(|row| row.get("path")?.as_str()).collect();
                 let confirmed = paths.is_some_and(|paths| {
-                    confirm_pinned_paths(generation, authority, paths, deadline)
+                    let status =
+                        confirm_pinned_paths_status(generation, authority, paths, deadline);
+                    if status == PinnedBytesStatus::Mismatch
+                        && let Some(stale) = answer_stale
+                    {
+                        stale.set(true);
+                    }
+                    status == PinnedBytesStatus::Confirmed
                 });
                 AnswerFreshness {
                     state: if confirmed {
@@ -915,35 +1929,58 @@ pub(crate) fn is_exact_read(op: CodeReadOp) -> bool {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PinnedBytesStatus {
+    Confirmed,
+    Mismatch,
+    Unavailable,
+}
+
 pub(crate) fn confirm_pinned_paths<'a>(
     generation: &PublishedGeneration,
     authority: Option<&ProjectSourceAuthority>,
     paths: impl IntoIterator<Item = &'a str>,
     deadline: Option<Instant>,
 ) -> bool {
+    matches!(
+        confirm_pinned_paths_status(generation, authority, paths, deadline),
+        PinnedBytesStatus::Confirmed
+    )
+}
+
+fn confirm_pinned_paths_status<'a>(
+    generation: &PublishedGeneration,
+    authority: Option<&ProjectSourceAuthority>,
+    paths: impl IntoIterator<Item = &'a str>,
+    deadline: Option<Instant>,
+) -> PinnedBytesStatus {
     use crate::index_lifecycle::guidance::freshen::ANSWER_CHECK_FILE_BOUND;
     let Some(authority) = authority else {
-        return false;
+        return PinnedBytesStatus::Unavailable;
     };
     let mut total_bytes_left = crate::domain::index::HARD_SKIP_BYTES as usize;
     let mut compared = 0;
     for path in paths {
         let Some(file) = generation.live.get_file(path) else {
-            return false;
+            return PinnedBytesStatus::Unavailable;
         };
         let len = file.content.len();
         if compared == ANSWER_CHECK_FILE_BOUND || len > total_bytes_left {
-            return false;
+            return PinnedBytesStatus::Unavailable;
         }
-        if !observe_exact_bytes(authority, path, len, deadline).is_ok_and(|bytes| {
-            bytes.is_some_and(|bytes| crate::hash::digest_hex(&bytes) == file.content_hash)
-        }) {
-            return false;
+        match observe_exact_bytes(authority, path, len, deadline) {
+            Ok(Some(bytes)) if crate::hash::digest_hex(&bytes) == file.content_hash => {}
+            Ok(Some(_)) | Ok(None) => return PinnedBytesStatus::Mismatch,
+            Err(_) => return PinnedBytesStatus::Unavailable,
         }
         total_bytes_left -= len;
         compared += 1;
     }
-    compared > 0 && authority.verify_physical_root_anchor().is_ok()
+    if compared > 0 && authority.verify_physical_root_anchor().is_ok() {
+        PinnedBytesStatus::Confirmed
+    } else {
+        PinnedBytesStatus::Unavailable
+    }
 }
 
 fn observe_exact_bytes(
@@ -1019,7 +2056,7 @@ fn execute_value_on_generation(
                 "index_empty",
                 match generation.live.local_empty_reason() {
                     Some(reason) if reason == crate::cli::entry::NO_SAFE_ROOT_REASON => format!(
-                        "the index is empty: {reason}; set SYMFORGE_WORKSPACE_ROOT to the project path in this client's MCP config, then reconnect"
+                        "{reason}. To set a default for future sessions, set SYMFORGE_WORKSPACE_ROOT to the project path in this client's MCP config."
                     ),
                     Some(reason) => format!("the index is empty: {reason}"),
                     None => "the index holds no files".to_owned(),
@@ -1065,6 +2102,8 @@ fn execute_value_on_generation(
                 .map_err(CodeBackendError::invalid_args)?;
 
             completeness.omitted_rows = exec.result.overflow_count;
+            completeness.unparsed_files = exec.result.unparsed_files;
+            completeness.omitted_rows_inexact = exec.result.unparsed_files != 0;
             let withheld_paths = crate::live_index::search::code_mode_withheld_in_scope(
                 &generation.live,
                 &crate::live_index::search::TextSearchOptions {
@@ -5019,7 +6058,8 @@ mod refusal_predicate_tests {
             failure
                 .message
                 .contains(crate::cli::entry::NO_SAFE_ROOT_REASON)
-                && failure.message.contains("SYMFORGE_WORKSPACE_ROOT"),
+                && failure.message.contains("SYMFORGE_WORKSPACE_ROOT")
+                && !failure.message.contains("then reconnect"),
             "{}",
             failure.message
         );

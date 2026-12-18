@@ -417,6 +417,15 @@ class ReleaseVerifySkipsOnlyNonPublishingPushes(unittest.TestCase):
         self.assertIsNotNone(timeout)
         self.assertEqual(int(timeout.group(1)), PREPARE_RELEASE_TIMEOUT_MINUTES)
 
+    def test_verify_release_ref_gets_90_minutes_on_hosted_and_custom_runners(self) -> None:
+        block = job_block(self.text, "verify-release-ref")
+        timeout = re.search(r"^    timeout-minutes:\s*(.+?)\s*$", block, re.M)
+        self.assertIsNotNone(timeout)
+        self.assertEqual(timeout.group(1), "90")
+        self.assertNotIn("&& 90 || 45", block)
+        gate = job_block(self.text, "gate-release-ref")
+        self.assertIn("    permissions:\n      actions: read\n", gate)
+
     def test_the_ci_stand_in_is_gone(self) -> None:
         root = WORKFLOW.parent.parent.parent
         found = subprocess.run(
@@ -455,6 +464,112 @@ class AutoMergeRefusalBehaviour(unittest.TestCase):
                 self.assertIn(b"classification was wrong", result.stdout)
                 self.assertIn(b"The release PR stays open.", result.stdout)
                 self.assertNotIn(b"merged", result.stdout)
+
+
+class GateTimeoutMessageBehaviour(unittest.TestCase):
+    def setUp(self) -> None:
+        bash = find_bash()
+        if bash is None:
+            if os.name == "nt":
+                self.skipTest("Git Bash is not available on this Windows host")
+            self.fail("bash is required to exercise the gate timeout message")
+        self.bash = bash
+        text = WORKFLOW.read_text(encoding="utf-8")
+        step = step_with_id(job_steps(job_block(text, "gate-release-ref")), "gate")
+        self.script = run_script(step)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        stub = bin_dir / "gh"
+        stub.write_bytes(
+            b"#!/usr/bin/env bash\n"
+            b"set -u\n"
+            b'if [[ -f "$STUB_DIR/fail_jobs" ]]; then exit 1; fi\n'
+            b'case "$*" in\n'
+            b'  *"/actions/runs/"*"/jobs?per_page=100")\n'
+            b'    cat "$STUB_DIR/jobs.json"\n'
+            b'    ;;\n'
+            b'  *"/check-runs/"*"/annotations")\n'
+            b'    if [[ -f "$STUB_DIR/fail_annotations" ]]; then exit 1; fi\n'
+            b'    cat "$STUB_DIR/annotations.json"\n'
+            b'    ;;\n'
+            b'  *) exit 1 ;;\n'
+            b'esac\n'
+        )
+        stub.chmod(0o755)
+        self.env = {
+            **{k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")},
+            "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", ""),
+            "STUB_DIR": self.root.as_posix(),
+            "VERIFY_RESULT": "failure",
+            "FEATURE_GATE_RESULT": "skipped",
+            "LIFECYCLE_GATE_ACTIVE": "false",
+            "RELEASE_REF": "a" * 40,
+            "GH_TOKEN": "stub-token",
+            "GITHUB_REPOSITORY": "special-place-ai-heaven/symforge",
+            "GITHUB_RUN_ID": "12345",
+        }
+
+    def run_gate(
+        self,
+        jobs: dict[str, object],
+        annotations: list[dict[str, object]],
+        *,
+        fail_jobs: bool = False,
+        fail_annotations: bool = False,
+    ) -> subprocess.CompletedProcess[bytes]:
+        for marker in ("fail_jobs", "fail_annotations"):
+            path = self.root / marker
+            if path.exists():
+                path.unlink()
+        if fail_jobs:
+            (self.root / "fail_jobs").write_text("", encoding="utf-8")
+        if fail_annotations:
+            (self.root / "fail_annotations").write_text("", encoding="utf-8")
+        (self.root / "jobs.json").write_text(json.dumps(jobs), encoding="utf-8")
+        (self.root / "annotations.json").write_text(json.dumps(annotations), encoding="utf-8")
+        output = self.root / "github_output.txt"
+        output.write_text("", encoding="utf-8")
+        env = {**self.env, "GITHUB_OUTPUT": str(output)}
+        return subprocess.run([self.bash, "-c", self.script], env=env, capture_output=True)
+
+    def test_timeout_annotation_reports_no_check_reported_a_failure(self) -> None:
+        result = self.run_gate(
+            {"jobs": [{"name": "verify-release-ref", "id": 456}]},
+            [{"message": "The job has exceeded the maximum execution time of 90m0s"}],
+        )
+        output = result.stdout.decode("utf-8", "replace")
+        self.assertEqual(result.returncode, 1, output + result.stderr.decode("utf-8", "replace"))
+        self.assertIn("ran out of time", output)
+        self.assertIn("No check reported a failure", output)
+        self.assertNotIn("Release verification did not succeed.", output)
+
+    def test_ordinary_failure_missing_annotation_and_api_errors_keep_existing_message(self) -> None:
+        jobs = {"jobs": [{"name": "verify-release-ref", "id": 456}]}
+        cases = {
+            "ordinary annotation": ([{"message": "Process completed with exit code 1."}], False, False),
+            "missing annotation": ([], False, False),
+            "failed jobs query": ([], True, False),
+            "failed annotations query": (
+                [{"message": "The job has exceeded the maximum execution time of 90m0s"}],
+                False,
+                True,
+            ),
+        }
+        for name, (annotations, fail_jobs, fail_annotations) in cases.items():
+            with self.subTest(case=name):
+                result = self.run_gate(
+                    jobs, annotations, fail_jobs=fail_jobs, fail_annotations=fail_annotations
+                )
+                output = result.stdout.decode("utf-8", "replace")
+                self.assertEqual(
+                    result.returncode, 1, output + result.stderr.decode("utf-8", "replace")
+                )
+                self.assertIn("Release verification did not succeed.", output)
+                self.assertNotIn("ran out of time", output)
+                self.assertNotIn("No check reported a failure", output)
 
 
 def find_bash() -> str | None:

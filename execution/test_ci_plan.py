@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 import ci_plan
 
@@ -35,38 +36,59 @@ class RunnerChoice(unittest.TestCase):
                     self.assertEqual(windows, ("windows-latest", "Windows jobs always use GitHub-hosted runners"))
 
     def test_fork_pull_requests_never_reach_self_hosted(self):
-        for head in ("someone/symforge", ""):
-            chosen = self.choose(event="pull_request", head=head, online={"linux": True, "windows": True})
-            self.assertEqual(chosen["linux"][0], "ubuntu-latest")
-            self.assertEqual(chosen["windows"][0], "windows-latest")
+        for online in ({"linux": True, "windows": True}, {"linux": False}, {}):
+            for head in ("someone/symforge", ""):
+                chosen = self.choose(event="pull_request", head=head, online=online)
+                self.assertEqual(chosen["linux"][0], "ubuntu-latest")
+                self.assertEqual(chosen["windows"][0], "windows-latest")
 
     def test_dependabot_never_reaches_self_hosted(self):
-        for chosen in (
-            self.choose(event="pull_request", actor="dependabot[bot]", online={"linux": True, "windows": True}),
-            self.choose(event="pull_request", head_ref="dependabot/cargo/serde-1.0.300"),
-            self.choose(event="workflow_dispatch", ref_name="dependabot/cargo/serde-1.0.300"),
-            self.choose(event="push", ref_name="dependabot/github_actions/x-2"),
-        ):
-            self.assertEqual(chosen["linux"][0], "ubuntu-latest")
-            self.assertEqual(chosen["windows"][0], "windows-latest")
+        for online in ({"linux": True, "windows": True}, {"linux": False}, {}):
+            for chosen in (
+                self.choose(event="pull_request", actor="dependabot[bot]", online=online),
+                self.choose(event="pull_request", head_ref="dependabot/cargo/serde-1.0.300", online=online),
+                self.choose(event="workflow_dispatch", ref_name="dependabot/cargo/serde-1.0.300", online=online),
+                self.choose(event="push", ref_name="dependabot/github_actions/x-2", online=online),
+            ):
+                self.assertEqual(chosen["linux"][0], "ubuntu-latest")
+                self.assertEqual(chosen["windows"][0], "windows-latest")
 
-    def test_label_variable_and_offline_pool_choose_hosted(self):
-        self.assertEqual(self.choose(event="pull_request", labels=["ci-hosted"])["linux"][0], "ubuntu-latest")
-        self.assertEqual(self.choose(setting="hosted")["linux"][0], "ubuntu-latest")
-        self.assertEqual(self.choose(setting=" HOSTED-LINUX ")["linux"][0], "ubuntu-latest")
-        only_windows = self.choose(setting="hosted-windows", online={"linux": True, "windows": True})
-        self.assertEqual(only_windows["windows"][0], "windows-latest")
-        self.assertEqual(only_windows["linux"][0], ci_plan.SELF_HOSTED["linux"])
-        offline = self.choose(online={"linux": False, "windows": True})
-        self.assertEqual(offline["linux"][0], "ubuntu-latest")
-        self.assertEqual(offline["windows"][0], "windows-latest")
+    def test_label_and_variable_switches_choose_hosted(self):
+        for online in ({"linux": True}, {"linux": False}, {}):
+            with self.subTest(online=online):
+                self.assertEqual(
+                    self.choose(event="pull_request", labels=["ci-hosted"], online=online)["linux"][0],
+                    "ubuntu-latest",
+                )
+                self.assertEqual(self.choose(setting="hosted", online=online)["linux"][0], "ubuntu-latest")
+                self.assertEqual(self.choose(setting=" HOSTED-LINUX ", online=online)["linux"][0], "ubuntu-latest")
+                only_windows = self.choose(setting="hosted-windows", online=online)
+                self.assertEqual(only_windows["windows"][0], "windows-latest")
+                self.assertEqual(only_windows["linux"][0], ci_plan.SELF_HOSTED["linux"])
+
+    def test_trusted_linux_queues_for_busy_or_offline_self_hosted_pool(self):
+        labels = [{"name": label} for label in ("self-hosted", "Linux", "X64", "fresh")]
+        for runner_state in (
+            [{"status": "online", "busy": True, "labels": labels} for _ in range(12)],
+            [{"status": "offline", "busy": False, "labels": labels} for _ in range(12)],
+        ):
+            with self.subTest(state=runner_state[0]["status"]):
+                env = {"RUNNER_STATUS_TOKEN": "token", "REPOSITORY_OWNER": "owner", "REPOSITORY": REPO}
+                with mock.patch.object(ci_plan, "api_get", return_value={"runners": runner_state}):
+                    online, note = ci_plan.runner_status(env)
+                self.assertEqual(online, {"linux": False})
+                self.assertIn("runners API checked", note)
+                for event in ("push", "pull_request", "schedule", "workflow_dispatch"):
+                    chosen = self.choose(event=event, online=online)
+                    self.assertEqual(chosen["linux"][0], ci_plan.SELF_HOSTED["linux"])
+                    self.assertEqual(chosen["windows"][0], "windows-latest")
 
     def test_non_pull_request_events_render_labels_as_null(self):
         for event in ("push", "schedule", "workflow_dispatch"):
             self.assertEqual(ci_plan.pull_request_labels({"EVENT_NAME": event, "PR_LABELS": "null"}), [])
 
     def test_scheduled_runs_use_self_hosted_linux(self):
-        chosen = self.choose(event="schedule")
+        chosen = self.choose(event="schedule", online={"linux": False})
         self.assertEqual(chosen["windows"][0], "windows-latest")
         self.assertEqual(chosen["linux"][0], ci_plan.SELF_HOSTED["linux"])
 

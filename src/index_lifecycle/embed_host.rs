@@ -338,7 +338,23 @@ pub(crate) fn checkpoint(
             verify_after_write,
         ) {
             Ok(report) => report,
-            Err(_) => {
+            Err(error) => {
+                if let Some(failure) =
+                    error.downcast_ref::<crate::live_index::persist::SnapshotVerificationFailure>()
+                {
+                    return Ok(HostCheckpointReceipt {
+                        outcome: if same_publication(source, &shared, &snapshot) {
+                            HostCheckpointOutcome::VerificationFailed
+                        } else {
+                            HostCheckpointOutcome::WrittenButSourceMoved
+                        },
+                        written_files: failure.written_files,
+                        written_bytes: failure.written_bytes,
+                        artifact: HostArtifactOutcome::NotRequested,
+                        proof: None,
+                        completed_after_deadline: control.remaining().is_zero(),
+                    });
+                }
                 return Ok(HostCheckpointReceipt {
                     outcome: HostCheckpointOutcome::Uncertain,
                     written_files: 0,

@@ -657,8 +657,13 @@ fn all_words_symbol_matches(
         refuse,
     );
     let words: Vec<String> = words.iter().map(|word| strip(word)).collect();
-    let mut hits: Vec<_> = candidates
-        .hits
+    let search::SymbolSearchResult {
+        hits: candidate_hits,
+        unparsed_files,
+        unparsed_paths,
+        ..
+    } = candidates;
+    let mut hits: Vec<_> = candidate_hits
         .into_iter()
         .filter(|hit| {
             let name = strip(&hit.name);
@@ -679,6 +684,8 @@ fn all_words_symbol_matches(
         file_count,
         hits,
         overflow_count,
+        unparsed_files,
+        unparsed_paths,
     })
 }
 
@@ -1050,17 +1057,26 @@ pub(crate) fn render_symbol_search(
     // which ranks browse results by importance (reference count -> kind -> path ->
     // line). Do NOT re-sort here: a tool-level re-sort would override that order and
     // reintroduce the symbol_kind_priority display-kind mismatch ("fn" -> 0.1). (018 US2)
-    let envelope = if result.hits.is_empty() {
+    let parse_state = if result.unparsed_files > 0 {
+        "partial"
+    } else {
+        super::reference_read::search_parse_state_for_paths(
+            &generation.live,
+            result.hits.iter().map(|hit| hit.path.as_str()),
+        )
+    };
+    let envelope = if result.hits.is_empty() && result.unparsed_files == 0 {
         None
     } else {
         Some(format_search_envelope(
             search_symbols_match_type_label(result, is_browse),
             SourceAuthority::from_check(check),
-            super::reference_read::search_parse_state_for_paths(
-                &generation.live,
-                result.hits.iter().map(|hit| hit.path.as_str()),
+            parse_state,
+            &search_completeness_label(
+                result.overflow_count,
+                execution.suppressed_by_noise,
+                result.unparsed_files,
             ),
-            &search_completeness_label(result.overflow_count, execution.suppressed_by_noise, 0),
             &search_scope_summary(
                 options.search_scope,
                 &options.path_scope,
@@ -1096,6 +1112,19 @@ pub(crate) fn render_symbol_search(
         format!(
             "{output}\n\nText path fallback (sparse symbol hits):\n{}",
             paths.join("\n")
+        )
+    };
+    let output = if execution.result.unparsed_files == 0 {
+        output
+    } else {
+        let paths = if execution.result.unparsed_paths.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", execution.result.unparsed_paths.join(", "))
+        };
+        format!(
+            "{output}\n\nWarning: {} in-scope file(s) were only partly parsed; symbols in them may be missing{paths}",
+            execution.result.unparsed_files
         )
     };
     // Spec 036: the caller fits `check`'s notes inside its budget.

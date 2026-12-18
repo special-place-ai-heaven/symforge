@@ -22,6 +22,10 @@ from pathlib import Path
 from typing import Sequence
 
 USER_FACING_SUBJECT = re.compile(r"^(feat|fix)(\([^)]*\))?!?: ")
+CONVENTIONAL_HEADER = re.compile(
+    r"^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)"
+    r"(\([^)]*\))?!?: "
+)
 RELEASE_SUBJECT = re.compile(
     r"^chore\([^)]*\): release (\d+\.\d+\.\d+)(?:\s+\(#\d+\))?\s*$"
 )
@@ -155,6 +159,33 @@ def owed_lines(root: Path, since: str, head: str = "HEAD") -> list[str]:
     return lines
 
 
+def merge_commits_without_conventional_header(
+    root: Path, since: str, head: str = "HEAD"
+) -> list[str]:
+    since_ts = int(git_text(root, ["log", "-1", "--format=%ct", since]).strip())
+    log = git_text(
+        root, ["log", "--merges", "--format=%H %ct", f"{since}..{head}"]
+    )
+    offenders = []
+    for line in (line.strip() for line in log.splitlines()):
+        sha, separator, committed = line.partition(" ")
+        if not separator:
+            continue
+        committed_ts = int(committed)
+        if committed_ts < since_ts:
+            continue
+        if committed_ts == since_ts and run_git(
+            root, ["merge-base", "--is-ancestor", since, sha]
+        ).returncode != 0:
+            continue
+        message = git_text(root, ["log", "-1", "--format=%B", sha])
+        if any(CONVENTIONAL_HEADER.match(line) for line in message.splitlines()):
+            continue
+        subject = commit_subject(root, sha)
+        offenders.append(f"  {sha[:7]} {subject}")
+    return offenders
+
+
 def release_merged_ahead(
     root: Path, head: str = "HEAD", remote_ref: str = "origin/main"
 ) -> tuple[str, str] | None:
@@ -212,7 +243,7 @@ def prove(root: Path, head: str = "HEAD") -> str:
                 f"{sha}; its own push run owns tagging. Skipping here is correct."
             )
         listed = "\n".join(f"  {line}" for line in owed_lines(root, expected_tag, head))
-        raise ProveError(
+        message = (
             f"{len(owed)} user-facing commit(s) since {expected_tag} produced no "
             "release PR.\n"
             "release-please parsed them away silently. Inspect the step log above "
@@ -220,6 +251,23 @@ def prove(root: Path, head: str = "HEAD") -> str:
             "to release.\n"
             f"{listed}"
         )
+        offenders = merge_commits_without_conventional_header(
+            root, expected_tag, head
+        )
+        if offenders:
+            offender_lines = "\n".join(offenders)
+            message += (
+                "\nMerge commit(s) in the release window without a conventional-commit "
+                "header line:\n"
+                f"{offender_lines}\n"
+                "release-please parses each commit's own message, so a merge commit "
+                "with no conventional-commit header line contributes nothing to the "
+                "changelog.\n"
+                "Recovery: land a new parseable commit that names the dropped fixes "
+                '(precedent: docs/solutions/release-note-recovery-925.md; rules: '
+                'CLAUDE.md "Merging PRs").'
+            )
+        raise ProveError(message)
     return f"No user-facing commits since {expected_tag}; skipping is correct."
 
 

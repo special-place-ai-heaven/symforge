@@ -1,8 +1,8 @@
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -35,17 +35,25 @@ const EDIT_BYTES: usize = 64 * 1024;
 const EDIT_TARGETS: usize = 20;
 const INDEX_FILES: usize = 1_000;
 const INDEX_ENTRIES: usize = 4_000;
+const MAX_PROMPT_CHARS: usize = 2_048;
+const MAX_PROMPT_PATH_CHARS: usize = 512;
 const LARGE_EDIT: &str = "Apply this structural edit? Its requested or indexed scope exceeds the confirmation threshold.";
 const UNMEASURED_EDIT: &str =
     "Apply this structural edit? The existing source scope could not be measured in this session.";
 
+struct PendingConfirmation {
+    fingerprint: [u8; 32],
+    outer: Option<[u8; 32]>,
+    expiry: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct Confirmations {
-    pending: Mutex<HashMap<String, ([u8; 32], Instant)>>,
+    pending: Mutex<HashMap<String, PendingConfirmation>>,
 }
 
 impl Confirmations {
-    fn issue(&self, fingerprint: [u8; 32]) -> Option<String> {
+    fn issue(&self, fingerprint: [u8; 32], outer: Option<[u8; 32]>) -> Option<String> {
         let db = rusqlite::Connection::open_in_memory().ok()?;
         let token = db
             .query_row("SELECT lower(hex(randomblob(32)))", [], |row| {
@@ -54,23 +62,70 @@ impl Confirmations {
             .ok()?;
         let now = Instant::now();
         let mut pending = self.pending.lock();
-        pending.retain(|_, (_, expiry)| *expiry > now);
+        pending.retain(|_, entry| entry.expiry > now);
         if pending.len() >= MAX_PENDING {
             return None;
         }
-        pending.insert(token.clone(), (fingerprint, now + CONFIRMATION_TTL));
+        pending.insert(
+            token.clone(),
+            PendingConfirmation {
+                fingerprint,
+                outer,
+                expiry: now + CONFIRMATION_TTL,
+            },
+        );
         Some(token)
     }
 
     fn consume(&self, token: &str, fingerprint: [u8; 32]) -> bool {
         let mut pending = self.pending.lock();
-        if pending.get(token).is_some_and(|(issued_for, expiry)| {
-            *issued_for == fingerprint && *expiry > Instant::now()
-        }) {
+        if pending
+            .get(token)
+            .is_some_and(|entry| entry.fingerprint == fingerprint && entry.expiry > Instant::now())
+        {
             pending.remove(token);
             return true;
         }
         false
+    }
+
+    pub(super) fn outer_matches(&self, token: &str, outer: [u8; 32]) -> bool {
+        self.pending
+            .lock()
+            .get(token)
+            .is_some_and(|entry| entry.outer == Some(outer) && entry.expiry > Instant::now())
+    }
+}
+
+pub(super) fn is_modern_protocol(context: &RequestContext<RoleServer>) -> bool {
+    context
+        .protocol_version()
+        .as_ref()
+        .is_some_and(|version| version >= &ProtocolVersion::V_2026_07_28)
+}
+
+pub(super) fn supports_form(context: &RequestContext<RoleServer>) -> bool {
+    let modern = is_modern_protocol(context);
+    let legacy_stdio = context
+        .protocol_version()
+        .as_ref()
+        .is_some_and(|version| version >= &ProtocolVersion::V_2025_06_18)
+        && context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .is_none();
+    (modern || legacy_stdio)
+        && context
+            .client_capabilities()
+            .and_then(|capabilities| capabilities.elicitation)
+            .is_some_and(|capability| capability.form.is_some() || capability.url.is_none())
+}
+
+struct ProbeStopGuard(Arc<AtomicBool>);
+
+impl Drop for ProbeStopGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -94,33 +149,27 @@ pub(super) async fn confirm(
     ) {
         return None;
     }
-    let version = context.protocol_version();
-    let modern = version
-        .as_ref()
-        .is_some_and(|version| version >= &ProtocolVersion::V_2026_07_28);
-    let legacy_stdio = version
-        .as_ref()
-        .is_some_and(|version| version >= &ProtocolVersion::V_2025_06_18)
-        && context
-            .extensions
-            .get::<axum::http::request::Parts>()
-            .is_none();
-    let supports_form = (modern || legacy_stdio)
-        && context
-            .client_capabilities()
-            .and_then(|capabilities| capabilities.elicitation)
-            .is_some_and(|capability| capability.form.is_some() || capability.url.is_none());
+    let modern = is_modern_protocol(context);
+    let supports_form = supports_form(context);
     let retry = request.request_state.is_some() || request.input_responses.is_some();
     if !supports_form && !retry {
         return None;
     }
 
+    let probe_stop = (tool == "index_folder").then(|| Arc::new(AtomicBool::new(false)));
+    let _probe_stop_guard = probe_stop
+        .as_ref()
+        .map(|stop| ProbeStopGuard(Arc::clone(stop)));
+
     let target = confirmation_target(server, request).await;
+    let nested = crate::protocol::code_mode_tools::nested_confirmation_binding();
+    let outer = nested.and_then(|binding| binding.outer_fingerprint);
     let fingerprint = || {
-        let bytes = serde_json::to_vec(&(tool, &request.arguments, target.as_deref()?)).ok()?;
+        let bytes =
+            serde_json::to_vec(&(tool, &request.arguments, target.as_deref()?, outer)).ok()?;
         Some(crate::hash::digest(&bytes))
     };
-    let reply = if retry {
+    let reply: Result<(), String> = if retry {
         let matched = modern
             && supports_form
             && fingerprint().is_some_and(|digest| {
@@ -130,31 +179,39 @@ pub(super) async fn confirm(
                     .is_some_and(|token| server.confirmations.consume(token, digest))
             });
         if !matched {
-            Err("Confirmation expired or did not match this request. Start a new call.")
+            Err("Confirmation expired or did not match this request. Start a new call.".to_owned())
         } else {
             let result = request
                 .input_responses
                 .as_ref()
                 .and_then(|responses| responses.get(CONFIRMATION))
                 .and_then(|response| ElicitResult::deserialize(response).ok());
-            answer(result)
+            answer(result).map_err(str::to_owned)
         }
     } else {
         let root = target.as_deref()?;
         let message = if tool == "index_folder" {
             let path = root.to_path_buf();
-            let probe = tokio::task::spawn_blocking(move || probe_index_root(&path));
-            match tokio::time::timeout(Duration::from_secs(5), probe).await {
-                Ok(Ok(message)) => message?,
-                Ok(Err(_)) => "Index this directory? The size check could not complete.",
+            let stop = Arc::clone(probe_stop.as_ref().expect("index_folder probe stop flag"));
+            let probe_stop = Arc::clone(&stop);
+            let probe = tokio::task::spawn_blocking(move || probe_index_root(&path, &probe_stop));
+            let reason = match tokio::time::timeout(Duration::from_secs(5), probe).await {
+                Ok(Ok(Some(reason))) => reason,
+                Ok(Ok(None)) => return None,
+                Ok(Err(_)) => {
+                    stop.store(true, Ordering::Release);
+                    "Index this directory? The size check could not complete."
+                }
                 Err(_) => {
+                    stop.store(true, Ordering::Release);
                     "Index this directory? The size check did not finish within its time limit."
                 }
-            }
+            };
+            index_confirmation_message(reason, root)
         } else {
             let index = server.index.data_plane().read();
             let local = (index.indexed_root.as_deref() == Some(root)).then_some(index.as_ref());
-            edit_confirmation(tool, request.arguments.as_ref()?, local)?
+            edit_confirmation(tool, request.arguments.as_ref()?, local, Some(root))?
         };
         let params = ElicitRequestParams::FormElicitationParams {
             meta: None,
@@ -163,19 +220,23 @@ pub(super) async fn confirm(
         };
         let form = ElicitRequest::new(params);
         if context.ct.is_cancelled() {
-            Err("Confirmation was canceled.")
-        } else if crate::protocol::code_mode_tools::nested_dispatch_active() {
-            Err(
-                "This operation needs interactive confirmation; call the explicitly allow-listed tool directly.",
-            )
+            Err("Confirmation was canceled.".to_owned())
         } else if modern {
-            match fingerprint().and_then(|digest| server.confirmations.issue(digest)) {
-                Some(token) => {
-                    let input =
-                        [(CONFIRMATION.to_string(), InputRequest::Elicitation(form))].into();
-                    return Some(InputRequiredResult::new(Some(input), Some(token)).into());
+            if nested.is_some_and(|binding| !binding.allow_input_required) {
+                Err(format!(
+                    "{message} Code Mode cannot request interactive confirmation after earlier host operations; run {tool} by itself in a fresh code_execute call."
+                ))
+            } else {
+                let issued =
+                    fingerprint().and_then(|digest| server.confirmations.issue(digest, outer));
+                match issued {
+                    Some(token) => {
+                        let input =
+                            [(CONFIRMATION.to_string(), InputRequest::Elicitation(form))].into();
+                        return Some(InputRequiredResult::new(Some(input), Some(token)).into());
+                    }
+                    None => Err("Confirmation could not be issued. Start a new call.".to_owned()),
                 }
-                None => Err("Confirmation could not be issued. Start a new call."),
             }
         } else {
             let result = tokio::select! {
@@ -197,17 +258,20 @@ pub(super) async fn confirm(
             match result {
                 Some(ClientResult::ElicitResult(result)) => {
                     if confirmation_target(server, request).await != target {
-                        Err("The target changed while awaiting confirmation. Start a new call.")
+                        Err(
+                            "The target changed while awaiting confirmation. Start a new call."
+                                .to_owned(),
+                        )
                     } else {
-                        answer(Some(result))
+                        answer(Some(result)).map_err(str::to_owned)
                     }
                 }
-                _ => answer(None),
+                _ => answer(None).map_err(str::to_owned),
             }
         }
     };
     let error = if context.ct.is_cancelled() {
-        "Confirmation was canceled."
+        "Confirmation was canceled.".to_owned()
     } else {
         reply.err()?
     };
@@ -259,14 +323,77 @@ async fn confirmation_target(
     server.capture_repo_root()
 }
 
-fn probe_index_root(root: &Path) -> Option<&'static str> {
-    let visits = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&visits);
+fn index_confirmation_message(reason: &str, root: &Path) -> String {
+    let folder = bounded_prompt_path(
+        &dunce::simplified(root).to_string_lossy(),
+        MAX_PROMPT_PATH_CHARS,
+    );
+    finalize_prompt(format!("{reason} Folder: {folder}."))
+}
+
+fn is_unicode_format(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x00AD | 0x061C | 0x06DD | 0x070F | 0x08E2 | 0x180E | 0xFEFF | 0x110BD | 0x110CD | 0xE0001
+    ) || matches!(
+        ch as u32,
+        0x0600..=0x0605
+            | 0x0890..=0x0891
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFFF9..=0xFFFB
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0020..=0xE007F
+    )
+}
+
+fn sanitize_prompt_text(raw: &str) -> String {
+    raw.chars()
+        .map(|ch| {
+            if ch.is_control() || is_unicode_format(ch) {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+fn bounded_prompt_path(raw: &str, max_chars: usize) -> String {
+    let clean = sanitize_prompt_text(raw);
+    let count = clean.chars().count();
+    let max_chars = max_chars.max(8);
+    if count <= max_chars {
+        return clean;
+    }
+    let keep = max_chars - 3;
+    let head_chars = keep / 2;
+    let tail_chars = keep - head_chars;
+    let head: String = clean.chars().take(head_chars).collect();
+    let tail: String = clean.chars().skip(count - tail_chars).collect();
+    format!("{head}...{tail}")
+}
+
+fn finalize_prompt(message: String) -> String {
+    let clean = sanitize_prompt_text(&message);
+    if clean.chars().count() <= MAX_PROMPT_CHARS {
+        clean
+    } else {
+        clean.chars().take(MAX_PROMPT_CHARS).collect()
+    }
+}
+
+fn probe_index_root(root: &Path, stop: &Arc<AtomicBool>) -> Option<&'static str> {
     let candidate_root = root.to_path_buf();
     let matcher = crate::discovery::load_ignore_matcher(root);
+    let filter_stop = Arc::clone(stop);
     let mut walk = ignore::WalkBuilder::new(root);
     walk.standard_filters(false).filter_entry(move |entry| {
-        if count.fetch_add(1, Ordering::Relaxed) >= INDEX_ENTRIES {
+        if filter_stop.load(Ordering::Acquire) {
             return true;
         }
         let Ok(relative) = entry.path().strip_prefix(&candidate_root) else {
@@ -279,12 +406,26 @@ fn probe_index_root(root: &Path) -> Option<&'static str> {
                 matcher.admission.lock().is_ignored(relative, directory)
             })
     });
-    let mut files = 0;
-    for entry in walk.build().take(INDEX_ENTRIES + 1) {
-        if visits.load(Ordering::Relaxed) > INDEX_ENTRIES {
+    let mut inspected = 0usize;
+    let mut files = 0usize;
+    for entry in walk.build() {
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(relative) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
+        inspected += 1;
+        if inspected >= INDEX_ENTRIES {
             return Some("Index this directory? The size check reached its inspection limit.");
         }
-        if entry.is_ok_and(|entry| entry.file_type().is_some_and(|kind| kind.is_file())) {
+        if entry.file_type().is_some_and(|kind| kind.is_file()) {
             files += 1;
             if files > INDEX_FILES {
                 return Some("Index this directory with more than 1,000 candidate files?");
@@ -357,11 +498,220 @@ fn working_index<'a>(
     })
 }
 
+fn distinct_prompt_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut distinct = Vec::new();
+    for path in paths {
+        if seen.insert(path) {
+            distinct.push(path.to_owned());
+        }
+    }
+    distinct
+}
+
+fn prompt_file_count(count: usize) -> String {
+    format!("{count} file{}", if count == 1 { "" } else { "s" })
+}
+
+fn edit_prompt_operation_and_paths(tool: &str, args: &Map<String, Value>) -> (String, Vec<String>) {
+    let single_path = |path: String| (tool.to_owned(), vec![path]);
+    match tool {
+        "symforge_edit" => decode::<StelEditRequest>(args)
+            .map(|input| {
+                let op = match input.op.unwrap_or_default() {
+                    StelEditOp::Replace => "replace",
+                    StelEditOp::InsertBefore => "insert_before",
+                    StelEditOp::InsertAfter => "insert_after",
+                    StelEditOp::EditWithin => "edit_within",
+                };
+                (format!("symforge_edit {op}"), vec![input.path])
+            })
+            .unwrap_or_else(|| (tool.to_owned(), Vec::new())),
+        "replace_symbol_body" => decode::<ReplaceSymbolBodyInput>(args)
+            .map(|input| single_path(input.path))
+            .unwrap_or_else(|| (tool.to_owned(), Vec::new())),
+        "insert_symbol" => decode::<InsertSymbolInput>(args)
+            .map(|input| single_path(input.path))
+            .unwrap_or_else(|| (tool.to_owned(), Vec::new())),
+        "delete_symbol" => decode::<DeleteSymbolInput>(args)
+            .map(|input| single_path(input.path))
+            .unwrap_or_else(|| (tool.to_owned(), Vec::new())),
+        "edit_within_symbol" => decode::<EditWithinSymbolInput>(args)
+            .map(|input| single_path(input.path))
+            .unwrap_or_else(|| (tool.to_owned(), Vec::new())),
+        "batch_insert" => decode::<BatchInsertInput>(args)
+            .map(|input| {
+                let paths =
+                    distinct_prompt_paths(input.targets.iter().map(|target| target.path.as_str()));
+                (
+                    format!("batch_insert ({})", prompt_file_count(paths.len())),
+                    paths,
+                )
+            })
+            .unwrap_or_else(|| (tool.to_owned(), Vec::new())),
+        "batch_rename" => decode::<BatchRenameInput>(args)
+            .map(|input| single_path(input.path))
+            .unwrap_or_else(|| (tool.to_owned(), Vec::new())),
+        "batch_edit" => decode::<BatchEditInput>(args)
+            .map(|input| {
+                if let Some(rewrite) = input.rewrite {
+                    let limit = rewrite.limit.map_or(
+                        crate::edit_safety::structural_rewrite::DEFAULT_REWRITE_LIMIT,
+                        |limit| limit as usize,
+                    );
+                    let paths: Vec<String> = rewrite.path_prefix.into_iter().collect();
+                    (format!("batch_edit rewrite (up to {limit} targets)"), paths)
+                } else {
+                    let paths =
+                        distinct_prompt_paths(input.edits.iter().map(|edit| edit.path.as_str()));
+                    (
+                        format!("batch_edit ({})", prompt_file_count(paths.len())),
+                        paths,
+                    )
+                }
+            })
+            .unwrap_or_else(|| (tool.to_owned(), Vec::new())),
+        _ => (tool.to_owned(), Vec::new()),
+    }
+}
+
+fn resolved_checkout_folder(raw: &str) -> String {
+    let path = Path::new(raw);
+    let resolved = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    dunce::simplified(&resolved).to_string_lossy().into_owned()
+}
+
+fn edit_prompt_checkout_folders(
+    tool: &str,
+    args: &Map<String, Value>,
+    resolved_project_root: Option<&Path>,
+) -> Vec<String> {
+    let mut raw_directories = Vec::new();
+    let mut push = |directory: Option<String>| {
+        if let Some(directory) = directory.filter(|value| !value.trim().is_empty()) {
+            raw_directories.push(directory);
+        }
+    };
+    match tool {
+        "symforge_edit" => {
+            if let Some(input) = decode::<StelEditRequest>(args) {
+                push(input.working_directory);
+            }
+        }
+        "replace_symbol_body" => {
+            if let Some(input) = decode::<ReplaceSymbolBodyInput>(args) {
+                push(input.working_directory);
+            }
+        }
+        "insert_symbol" => {
+            if let Some(input) = decode::<InsertSymbolInput>(args) {
+                push(input.working_directory);
+            }
+        }
+        "delete_symbol" => {
+            if let Some(input) = decode::<DeleteSymbolInput>(args) {
+                push(input.working_directory);
+            }
+        }
+        "edit_within_symbol" => {
+            if let Some(input) = decode::<EditWithinSymbolInput>(args) {
+                push(input.working_directory);
+            }
+        }
+        "batch_rename" => {
+            if let Some(input) = decode::<BatchRenameInput>(args) {
+                push(input.working_directory);
+            }
+        }
+        "batch_insert" => {
+            if let Some(input) = decode::<BatchInsertInput>(args) {
+                push(input.working_directory);
+                for target in input.targets {
+                    push(target.working_directory);
+                }
+            }
+        }
+        "batch_edit" => {
+            if let Some(input) = decode::<BatchEditInput>(args) {
+                push(input.working_directory);
+                for edit in input.edits {
+                    push(edit.working_directory);
+                }
+            }
+        }
+        _ => {}
+    }
+    if args
+        .get("project")
+        .and_then(Value::as_str)
+        .is_some_and(|selector| !selector.trim().is_empty())
+        && let Some(root) = resolved_project_root
+    {
+        push(Some(dunce::simplified(root).to_string_lossy().into_owned()));
+    }
+    let mut seen = HashSet::new();
+    let mut folders = Vec::new();
+    for raw in raw_directories {
+        let folder = resolved_checkout_folder(&raw);
+        if seen.insert(folder.clone()) {
+            folders.push(folder);
+        }
+    }
+    folders
+}
+
+fn edit_confirmation_message(
+    reason: &str,
+    tool: &str,
+    args: &Map<String, Value>,
+    resolved_project_root: Option<&Path>,
+) -> String {
+    let (operation, paths) = edit_prompt_operation_and_paths(tool, args);
+    let mut message = format!("{reason} Operation: {operation}.");
+    if !paths.is_empty() {
+        let total = paths.len();
+        let shown: Vec<String> = paths
+            .iter()
+            .take(2)
+            .map(|path| bounded_prompt_path(path, MAX_PROMPT_PATH_CHARS))
+            .collect();
+        let mut targets = shown.join(", ");
+        if total > shown.len() {
+            targets.push_str(&format!(" and {} more", total - shown.len()));
+        }
+        message.push_str(" Target file(s): ");
+        message.push_str(&targets);
+        message.push('.');
+    }
+    let folders = edit_prompt_checkout_folders(tool, args, resolved_project_root);
+    if !folders.is_empty() {
+        let total = folders.len();
+        let shown: Vec<String> = folders
+            .iter()
+            .take(2)
+            .map(|folder| bounded_prompt_path(folder, MAX_PROMPT_PATH_CHARS))
+            .collect();
+        let mut text = shown.join(", ");
+        if total > shown.len() {
+            text.push_str(&format!(" and {} more", total - shown.len()));
+        }
+        message.push_str(if total == 1 {
+            " Checkout folder: "
+        } else {
+            " Checkout folders: "
+        });
+        message.push_str(&text);
+        message.push('.');
+    }
+    finalize_prompt(message)
+}
+
 fn edit_confirmation(
     tool: &str,
     args: &Map<String, Value>,
     index: Option<&LiveIndex>,
-) -> Option<&'static str> {
+    resolved_project_root: Option<&Path>,
+) -> Option<String> {
     let working_directory = args.get("working_directory").and_then(Value::as_str);
     let batch_index = index;
     let index = working_index(index, working_directory);
@@ -530,11 +880,19 @@ fn edit_confirmation(
         }),
         _ => false,
     };
-    if large {
-        Some(LARGE_EDIT)
+    let reason = if large {
+        LARGE_EDIT
+    } else if unmeasured.get() {
+        UNMEASURED_EDIT
     } else {
-        unmeasured.get().then_some(UNMEASURED_EDIT)
-    }
+        return None;
+    };
+    Some(edit_confirmation_message(
+        reason,
+        tool,
+        args,
+        resolved_project_root,
+    ))
 }
 
 #[cfg(test)]
@@ -561,15 +919,19 @@ mod tests {
         ];
         for (tool, args) in cases {
             let args = args.as_object().unwrap();
-            assert_eq!(edit_confirmation(tool, args, None), Some(UNMEASURED_EDIT));
+            let message =
+                edit_confirmation(tool, args, None, None).expect("unmeasured edit questions");
+            assert!(message.contains(UNMEASURED_EDIT), "{message}");
+            assert!(message.contains(tool), "{message}");
+            assert!(message.contains("lib.rs"), "{message}");
             let mut preview = args.clone();
             preview.insert("dry_run".to_string(), json!(true));
-            assert_eq!(edit_confirmation(tool, &preview, None), None);
+            assert_eq!(edit_confirmation(tool, &preview, None, None), None);
         }
 
         let insert = json!({"path": "lib.rs", "name": "target", "content": "fn inserted() {}"});
         assert_eq!(
-            edit_confirmation("insert_symbol", insert.as_object().unwrap(), None),
+            edit_confirmation("insert_symbol", insert.as_object().unwrap(), None, None),
             None
         );
         let local = LiveIndex::empty().read();
@@ -577,13 +939,14 @@ mod tests {
             "path": "lib.rs", "symbol": "target", "body": "fn target() {}", "apply": true,
             "working_directory": "linked-worktree", "if_match": "fn target() {}",
         });
-        assert_eq!(
-            edit_confirmation(
-                "symforge_edit",
-                replace.as_object().unwrap(),
-                Some(local.as_ref())
-            ),
-            Some(UNMEASURED_EDIT)
-        );
+        let message = edit_confirmation(
+            "symforge_edit",
+            replace.as_object().unwrap(),
+            Some(local.as_ref()),
+            None,
+        )
+        .expect("unmeasured scoped edit questions");
+        assert!(message.contains(UNMEASURED_EDIT), "{message}");
+        assert!(message.contains("lib.rs"), "{message}");
     }
 }

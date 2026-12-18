@@ -182,6 +182,7 @@ fn source_label(generation: &PublishedGeneration, is_current: bool) -> String {
 /// computes its own overflow/withheld/filtered counts) and concatenated the
 /// resulting strings, so a two-source scope returned `2 x limit` hits and two
 /// independent count sets.
+#[cfg(test)]
 pub(crate) fn search_scoped(
     source_set: &PublishedSourceSet,
     input: &SearchKnowledgeInput,
@@ -307,6 +308,7 @@ pub(crate) fn search_scoped_projection(
     })
 }
 
+#[cfg(test)]
 fn search_scoped_rendered(source_set: &PublishedSourceSet, input: &SearchKnowledgeInput) -> String {
     match search_scoped_projection(source_set, input) {
         Ok(projection) => projection.rendered,

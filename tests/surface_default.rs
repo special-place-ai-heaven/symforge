@@ -260,6 +260,29 @@ async fn code_mode_entry_points_can_be_allowed_with_only_selected_legacy_tools()
 }
 
 #[tokio::test]
+async fn direct_index_guidance_respects_the_connection_tool_list() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    for (tools, allowed) in [
+        ("status,index_folder", true),
+        ("status,search_symbols", false),
+    ] {
+        let _env = allow_list(tools);
+        let intro = connection_instructions().unwrap();
+        let hint = symforge::protocol::format::empty_guard_message();
+        assert_eq!(intro.contains("reindex"), allowed, "{intro}");
+        assert_eq!(hint.contains("index_folder"), allowed, "{hint}");
+        assert!(!hint.contains("code_execute"), "{hint}");
+        if allowed {
+            let tool = advertised_tools()
+                .into_iter()
+                .find(|t| t.name == "index_folder")
+                .unwrap();
+            assert!(tool.description.unwrap().contains("no API fees"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn allow_list_of_three_lists_registered_schemas() {
     let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
     let _env = allow_list("get_symbol, SEARCH_TEXT,what_changed");

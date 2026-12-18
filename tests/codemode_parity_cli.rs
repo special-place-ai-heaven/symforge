@@ -409,11 +409,33 @@ txt = search_text(query="QueryConfig")
         true,
         "src/batch1_missing.rs",
     );
+    let pinned = runner.execute(
+        "hit = file_content(path='src/engine.rs')\nmiss = file_content(path='src/batch1_missing.rs')\n[hit['content'], miss['error']]",
+        &local_backend,
+    );
+    assert_eq!(pinned.status, ExecuteStatus::Ok);
+    assert_eq!(
+        pinned.value,
+        Some(json!([
+            local_hit["value"]["content"],
+            local_miss["error"]["kind"]
+        ]))
+    );
+    assert_eq!(pinned.receipts.len(), 2);
+    let [first, second] = [0, 1].map(|i| match &pinned.receipts[i].receipt {
+        symforge::codemode::SourceReceipt::Project { project } => project,
+        _ => panic!("missing project receipt for pinned read {i}"),
+    });
+    if first.generation == 0 {
+        assert_eq!(first.load_source, "snapshot_restore");
+    }
+    assert_eq!(first.generation, second.generation);
+    assert_eq!(first.project_id, second.project_id);
+
     let root = repo.path().canonicalize().unwrap();
     for (hit, miss) in [(&daemon_hit, &daemon_miss), (&local_hit, &local_miss)] {
         assert_eq!(hit["status"], "ok");
         assert_eq!(miss["status"], "error");
-        let mut generation = None;
         for outcome in [hit, miss] {
             let source = &outcome["receipt"]["project"];
             let root_text = source["canonical_root"]
@@ -423,7 +445,7 @@ txt = search_text(query="QueryConfig")
             assert_eq!(Path::new(root_text).canonicalize().unwrap(), root);
             let observed = source["generation"].as_u64().unwrap();
             assert!(observed > 0);
-            assert_eq!(*generation.get_or_insert(observed), observed);
+            assert_eq!(source["project_id"], first.project_id);
         }
     }
     assert_eq!(daemon_hit["value"], local_hit["value"]);
@@ -711,7 +733,7 @@ fn cli_q_supports_quote_free_key_value_args_for_windows_and_powershell() {
     assert!(no_data_out.stderr.is_empty());
     let no_data_parsed: Value =
         serde_json::from_slice(&no_data_out.stdout).expect("valid json stdout");
-    assert_eq!(no_data_parsed["status"], "ok");
+    assert_eq!(no_data_parsed["status"], "error");
     assert!(
         no_data_parsed["notes"][0]
             .as_str()

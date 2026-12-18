@@ -302,6 +302,7 @@ fn pause_between_derived_stages(cancel: Option<&AtomicBool>) -> anyhow::Result<(
     Ok(())
 }
 
+#[derive(Default)]
 pub(crate) struct ReloadProgressSink {
     files_discovered: AtomicU64,
     files_parsed: AtomicU64,
@@ -309,14 +310,6 @@ pub(crate) struct ReloadProgressSink {
 }
 
 impl ReloadProgressSink {
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            files_discovered: AtomicU64::new(0),
-            files_parsed: AtomicU64::new(0),
-            symbols_found: AtomicU64::new(0),
-        })
-    }
-
     pub(crate) fn reset(&self) {
         self.files_discovered.store(0, Ordering::Release);
         self.files_parsed.store(0, Ordering::Release);
@@ -329,59 +322,6 @@ impl ReloadProgressSink {
             self.files_parsed.load(Ordering::Acquire),
             self.symbols_found.load(Ordering::Acquire),
         )
-    }
-}
-
-static RELOAD_PROGRESS: OnceLock<std::sync::Mutex<HashMap<PathBuf, Arc<ReloadProgressSink>>>> =
-    OnceLock::new();
-
-pub(crate) struct ReloadProgressGuard {
-    root: PathBuf,
-}
-
-impl Drop for ReloadProgressGuard {
-    fn drop(&mut self) {
-        if let Some(map) = RELOAD_PROGRESS.get() {
-            map.lock().expect("reload progress").remove(&self.root);
-        }
-    }
-}
-
-pub(crate) fn register_reload_progress(
-    root: &Path,
-    sink: Arc<ReloadProgressSink>,
-) -> ReloadProgressGuard {
-    let root = normalize_root(root);
-    RELOAD_PROGRESS
-        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-        .lock()
-        .expect("reload progress")
-        .insert(root.clone(), sink);
-    ReloadProgressGuard { root }
-}
-
-fn reload_progress_for(root: &Path) -> Option<Arc<ReloadProgressSink>> {
-    let root = normalize_root(root);
-    RELOAD_PROGRESS
-        .get()
-        .and_then(|map| map.lock().ok()?.get(&root).cloned())
-}
-
-fn note_reload_discovered(root: &Path, count: u64) {
-    if let Some(sink) = reload_progress_for(root) {
-        sink.files_discovered.store(count, Ordering::Release);
-    }
-}
-
-fn note_reload_parsed(root: &Path) {
-    if let Some(sink) = reload_progress_for(root) {
-        sink.files_parsed.fetch_add(1, Ordering::AcqRel);
-    }
-}
-
-fn note_reload_symbols(root: &Path, count: u64) {
-    if let Some(sink) = reload_progress_for(root) {
-        sink.symbols_found.fetch_add(count, Ordering::AcqRel);
     }
 }
 
@@ -541,6 +481,22 @@ fn indexing_thread_count() -> Option<usize> {
 
 fn indexing_thread_pool() -> &'static rayon::ThreadPool {
     INDEXING_THREAD_POOL.get_or_init(|| build_bounded_pool("symforge-index"))
+}
+
+fn indexing_batches<T: Sync, R: Send>(
+    pool: &rayon::ThreadPool,
+    entries: &[T],
+    process: impl Fn(&[T]) -> Vec<R> + Sync,
+) -> Vec<R> {
+    let batch_size = pool.current_num_threads().saturating_mul(16).max(64);
+    if entries.len() <= batch_size {
+        return pool.install(|| process(entries));
+    }
+    let mut output = Vec::with_capacity(entries.len());
+    for batch in entries.chunks(batch_size) {
+        output.extend(pool.install(|| process(batch)));
+    }
+    output
 }
 
 /// Pool for [`ordered_parallel_map`], kept apart from the indexing pool: a
@@ -2547,6 +2503,7 @@ pub struct PreUpdateSymbol {
 /// `published_state` and `git_temporal` also use `ArcSwap` for contention-free
 /// reads (previously `RwLock<Arc<T>>`).
 pub struct SharedIndexHandle {
+    pub(crate) reload_progress: ReloadProgressSink,
     live: ArcSwap<LiveIndex>,
     published_source_set: ArcSwap<PublishedSourceSet>,
     /// Typed owner for every durable per-project side store associated with
@@ -2930,6 +2887,7 @@ impl SharedIndexHandle {
             );
         }
         Self {
+            reload_progress: ReloadProgressSink::default(),
             live: ArcSwap::new(live),
             published_source_set: ArcSwap::new(published_source_set),
             project_state_dir: ArcSwapOption::empty(),
@@ -3339,6 +3297,20 @@ impl SharedIndexHandle {
         operation: impl FnOnce(&Path, Option<&ProjectStateDir>, u64) -> R,
     ) -> Option<R> {
         let _guard = self.write_mutex.lock();
+        let live = self.live.load_full();
+        let root = live.indexed_root.as_deref()?;
+        let state_dir = self.project_state_dir.load_full();
+        let generation = self.project_generation.load(Ordering::Acquire);
+        Some(operation(root, state_dir.as_deref(), generation))
+    }
+
+    /// Read the bound root/state placement/generation without taking the
+    /// writer mutex. Publication clones the live index under that mutex, so a
+    /// read-only caller that only needs the authority must not queue behind it.
+    pub(crate) fn with_bound_read_binding<R>(
+        &self,
+        operation: impl FnOnce(&Path, Option<&ProjectStateDir>, u64) -> R,
+    ) -> Option<R> {
         let live = self.live.load_full();
         let root = live.indexed_root.as_deref()?;
         let state_dir = self.project_state_dir.load_full();
@@ -4455,6 +4427,9 @@ impl SharedIndexHandle {
             project_state_dir.as_ref(),
             &source_exclusions,
             cancel,
+            (watermark_live.index_state() == IndexState::Loading
+                || retention == PreUpdateRetention::RecordChangedFiles)
+                .then_some(&self.reload_progress),
         )?;
         check_reload_cancelled(cancel)?;
         let admitted_anchor = *self.admitted_physical_anchor.lock();
@@ -5314,11 +5289,16 @@ impl SharedIndexHandle {
             .iter()
             .any(|entry| entry == &manifest_entry)
             && (retains_last_valid_content || !current.files.contains_key(path))
-            && self.scout_plan.load_full().is_some_and(|plan| {
-                plan.entries
+            && match self.scout_plan.load_full() {
+                Some(plan) => plan
+                    .entries
                     .iter()
-                    .any(|entry| same_scouted_file(entry, &scouted))
-            });
+                    .any(|entry| same_scouted_file(entry, &scouted)),
+                None => {
+                    !retains_last_valid_content
+                        && !current.withheld_since_restore().contains_key(path)
+                }
+            };
         if already_published {
             return Some(self.published_generation());
         }
@@ -6190,6 +6170,7 @@ impl SharedIndexHandle {
     /// second full reload racing the first.
     pub(crate) fn mark_bootstrap_loading(&self) {
         let _wg = self.write_mutex.lock();
+        self.reload_progress.reset();
         let mut live = (*self.live.load_full()).clone();
         live.is_empty = false;
         self.swap_and_publish_retaining_content(live);
@@ -7153,6 +7134,7 @@ fn admit_and_parse_entries(
     generated_output_demotions: &std::collections::HashSet<String>,
     source_scope: PathBuf,
     cancel: Option<&AtomicBool>,
+    progress: Option<&ReloadProgressSink>,
 ) -> anyhow::Result<AdmitParseResult> {
     use crate::discovery::classify_admission;
 
@@ -7180,9 +7162,10 @@ fn admit_and_parse_entries(
     let mut largest_first: Vec<&crate::discovery::DiscoveredEntry> = entries.iter().collect();
     largest_first.sort_by_key(|entry| std::cmp::Reverse(entry.file_size));
 
-    let outcomes: Vec<AdmissionOutcome> = indexing_thread_pool().install(|| {
-        largest_first
-            .into_par_iter()
+    let outcomes = indexing_batches(indexing_thread_pool(), &largest_first, |batch| {
+        batch
+            .par_iter()
+            .copied()
             .with_max_len(1)
             .map(|entry| {
                 if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
@@ -7367,7 +7350,9 @@ fn admit_and_parse_entries(
                     },
                 )
                 .with_mtime(mtime_secs);
-                note_reload_parsed(&source_scope);
+                if let Some(progress) = progress {
+                    progress.files_parsed.fetch_add(1, Ordering::Relaxed);
+                }
                 pause_after_parse_for_test(&source_scope, cancel);
                 if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                     cancelled_during_parse.store(true, Ordering::Release);
@@ -7383,7 +7368,11 @@ fn admit_and_parse_entries(
                         },
                     );
                 }
-                note_reload_symbols(&source_scope, indexed.symbols.len() as u64);
+                if let Some(progress) = progress {
+                    progress
+                        .symbols_found
+                        .fetch_add(indexed.symbols.len() as u64, Ordering::Relaxed);
+                }
                 debug_assert_eq!(crate::hash::digest(indexed.real_bytes()), accepted_hash);
                 let resident_bytes = u64::try_from(indexed.content.len()).unwrap_or(u64::MAX);
                 if !staged_accounting.handoff(resident_bytes, permit) {
@@ -7607,6 +7596,7 @@ impl LiveIndex {
             &exclude_untracked_set,
             &generated_output_demotions,
             normalize_root(root),
+            None,
             None,
         )?;
         if matches!(coverage, crate::domain::CoverageStatus::Degraded) {
@@ -7953,6 +7943,7 @@ impl LiveIndex {
             project_state_dir,
             source_exclusions,
             None,
+            None,
         )
     }
 
@@ -7961,6 +7952,7 @@ impl LiveIndex {
         project_state_dir: Option<&ProjectStateDir>,
         source_exclusions: &discovery::SourceExclusions,
         cancel: Option<&AtomicBool>,
+        progress: Option<&ReloadProgressSink>,
     ) -> anyhow::Result<ReloadData> {
         let start = Instant::now();
 
@@ -7987,7 +7979,11 @@ impl LiveIndex {
         };
         check_reload_cancelled(cancel)?;
         let projection = project_scout_for_legacy_execution(&scout_plan);
-        note_reload_discovered(root, projection.entries.len() as u64);
+        if let Some(progress) = progress {
+            progress
+                .files_discovered
+                .store(projection.entries.len() as u64, Ordering::Release);
+        }
         pause_after_discovery_for_test(root, cancel);
         info!(
             "scouted {} catalog entries ({} executable by the legacy index)",
@@ -8033,6 +8029,7 @@ impl LiveIndex {
             &generated_output_demotions,
             normalize_root(root),
             cancel,
+            progress,
         )?;
         check_reload_cancelled(cancel)?;
         if matches!(coverage, crate::domain::CoverageStatus::Degraded) {
@@ -8674,6 +8671,29 @@ mod tests {
             outcome.expect("query map waited on the saturated indexing pool"),
             vec![2, 4, 6]
         );
+    }
+
+    #[test]
+    fn indexing_shares_one_worker_between_projects_without_reordering_files() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let entries: Vec<_> = (0..1024).collect();
+        let small_finished = Arc::new(AtomicBool::new(false));
+        let output = indexing_batches(&pool, &entries, |batch| {
+            if batch[0] == 0 {
+                let finished = Arc::clone(&small_finished);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| pool.spawn(move || finished.store(true, Ordering::Release)));
+                });
+            }
+            if batch.last() == entries.last() {
+                assert!(small_finished.load(Ordering::Acquire));
+            }
+            batch.to_vec()
+        });
+        assert_eq!(output, entries);
     }
 
     #[cfg(feature = "server")]
@@ -10812,6 +10832,21 @@ mod tests {
         let shared = LiveIndex::empty();
         let index = shared.read();
         assert!(!index.is_ready(), "empty index should not be ready");
+    }
+
+    #[test]
+    fn bootstrap_counts_belong_to_one_index_and_reset_on_retry() {
+        let dir = TempDir::new().unwrap();
+        write_file(dir.path(), "lib.rs", "pub fn example() {}\n");
+        let shared = LiveIndex::empty();
+        let other = LiveIndex::empty();
+        shared.mark_bootstrap_loading();
+        other.mark_bootstrap_loading();
+        shared.reload(dir.path()).unwrap();
+        assert_eq!(shared.reload_progress.snapshot(), (1, 1, 1));
+        assert_eq!(other.reload_progress.snapshot(), (0, 0, 0));
+        shared.mark_bootstrap_loading();
+        assert_eq!(shared.reload_progress.snapshot(), (0, 0, 0));
     }
 
     /// Regression: a file admitted into the empty bootstrap placeholder before the
@@ -13698,6 +13733,33 @@ mod tests {
         ));
         assert!(entry.content_hash.is_none());
         assert!(index.get_file("notes.txt").is_none());
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn restored_catalog_only_file_does_not_republish_unchanged_content() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("notes.txt");
+        let mut bytes = vec![b'a'; crate::domain::index::BINARY_SNIFF_BYTES];
+        bytes.push(0xff);
+        std::fs::write(&path, &bytes).unwrap();
+        let seed = LiveIndex::load(tmp.path()).unwrap();
+        let restored = SharedIndexHandle::shared((*seed.read()).clone());
+        assert!(restored.scout_plan().is_none());
+        let before = restored.published_generation();
+        assert!(before.live.get_file("notes.txt").is_none());
+
+        crate::watcher::reconcile_stale_files(tmp.path(), &restored);
+
+        let after = restored.published_generation();
+        assert!(after.scout_plan.is_some());
+        assert_eq!(before.content_generation, after.content_generation);
+        assert!(Arc::ptr_eq(&before.bridge, &after.bridge));
+        assert!(after.live.get_file("notes.txt").is_none());
+
+        std::fs::write(&path, "valid text").unwrap();
+        crate::watcher::reconcile_stale_files(tmp.path(), &restored);
+        assert!(restored.read().get_file("notes.txt").is_some());
     }
 
     #[test]
