@@ -46,6 +46,18 @@ Embedders keep their own response bytes and check them with `ReplayOutcome::resp
 
 AAP S14-S16 add opt-in refresh-safe snapshot reads for Graph, File, SymbolSearch, and References via `EmbeddedSourceHandle::query_allowing_refresh`; the claim keeps the prior publication identity and reports `Refreshing`. Strict `query` remains Current-only, and mutating/mixed-disk variants are refused before freshening. `change_version` plus blocking `wait_for_change` provide lossless phase/publication event waits. `begin_graph_publication_lease` pins one Graph snapshot across pages for at most 30 seconds; no more than eight leases are live per source, and expired leases return `GraphPublicationLeaseExpired`.
 
+## [13.1.13](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.12...v13.1.13) (2026-12-18)
+
+
+### Bug Fixes
+
+* **codemode:** detect same-size same-mtime checkout edits and refresh before reuse ([50df863](https://github.com/special-place-ai-heaven/symforge/commit/50df863cf4049be8b3eaab1f12ae181215bcdd20))
+* **codemode:** keep checkout reads unverified during concurrent saves ([50df863](https://github.com/special-place-ai-heaven/symforge/commit/50df863cf4049be8b3eaab1f12ae181215bcdd20))
+* **codemode:** recover release notes for parsed-away checkout fixes ([50df863](https://github.com/special-place-ai-heaven/symforge/commit/50df863cf4049be8b3eaab1f12ae181215bcdd20))
+* **codemode:** retry stale reads with refreshed checkout index ([#1025](https://github.com/special-place-ai-heaven/symforge/issues/1025)) ([50df863](https://github.com/special-place-ai-heaven/symforge/commit/50df863cf4049be8b3eaab1f12ae181215bcdd20))
+* **codemode:** reuse and coalesce standalone checkout opens ([50df863](https://github.com/special-place-ai-heaven/symforge/commit/50df863cf4049be8b3eaab1f12ae181215bcdd20))
+* release checkout flight leader failures and order scan starts ([50df863](https://github.com/special-place-ai-heaven/symforge/commit/50df863cf4049be8b3eaab1f12ae181215bcdd20))
+
 ## [13.1.12](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.11...v13.1.12) (2026-12-18)
 
 
