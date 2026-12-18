@@ -190,7 +190,7 @@ pub fn maybe_persist_tuning(store: &StelLedgerStore) {
     // residual baseline + corrected), tuned_at. Degrades silently on a store
     // error (never fails a request; never a bad tuning).
     if let Err(error) = store.store_active_tuning(&candidate) {
-        tracing::warn!(error = %error, "stel tuning persist failed; keeping prior constants");
+        tracing::warn!("stel tuning persist failed; keeping prior constants: {error:#}");
     } else {
         tracing::info!(
             response_correction_factor = candidate.response_correction_factor,

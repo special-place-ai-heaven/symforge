@@ -271,6 +271,9 @@ pub(super) fn render_routed(
             let rows = engine::SymbolSearchResult {
                 file_count: value.file_count as usize,
                 overflow_count: value.overflow_count as usize,
+                // The embed DTO does not carry parse completeness.
+                unparsed_files: 0,
+                unparsed_paths: Vec::new(),
                 hits: value
                     .symbols
                     .iter()

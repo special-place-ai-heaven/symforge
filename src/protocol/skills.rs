@@ -61,6 +61,8 @@ description: Chain multi-step symbol discovery, caller tracing, and impact analy
 
 # SymForge Code Mode Playbook
 
+If the index is loading, retry shortly. For a missing, stale or wrong index, call `code_search(query=\"reindex\")` and run the suggested action yourself. Index or reindex locally with no API fees. On the local daemon, run `index_folder(path=\"<absolute Git root>\", add=True)` in a separate `code_execute` call without `project`. Pass the returned `project_id` as `project` on your next read or edit preview. Respect the connection’s tool and path restrictions.
+
 Use SymForge's zero-egress Python sandbox (`code_execute`) to chain multiple read queries in a single model turn so intermediate results never bloat context.
 
 ## Workflow

@@ -298,7 +298,7 @@ jobs:
   verify-release-ref:
     needs: resolve-release-ref
     runs-on: ${{ fromJSON(needs.resolve-release-ref.outputs.linux) }}
-    timeout-minutes: ${{ needs.resolve-release-ref.outputs.linux == '"ubuntu-latest"' && 90 || 45 }}
+    timeout-minutes: 90
     # `gh run list` (last successful Release run) needs actions: read.
     permissions:
       actions: read
@@ -2092,6 +2092,8 @@ jobs:
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      actions: read
     outputs:
       release_ref: ${{ steps.gate.outputs.release_ref }}
     steps:
@@ -2100,13 +2102,27 @@ jobs:
         shell: bash
         env:
           FEATURE_GATE_RESULT: ${{ needs.feature-020-v11-gate.result }}
+          GH_TOKEN: ${{ github.token }}
           LIFECYCLE_GATE_ACTIVE: ${{ needs.resolve-release-ref.outputs.lifecycle_gate_active }}
           RELEASE_REF: ${{ needs.resolve-release-ref.outputs.release_ref }}
           VERIFY_RESULT: ${{ needs.verify-release-ref.result }}
         run: |
           set -euo pipefail
           if [[ "$VERIFY_RESULT" != "success" ]]; then
-            echo "::error::Release verification did not succeed."
+            verification_timed_out=false
+            if jobs="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" 2>/dev/null)"; then
+              if job_id="$(jq -r '.jobs[]? | select(.name == "verify-release-ref") | .id' <<<"$jobs" | head -n 1)" \
+                && [[ "$job_id" =~ ^[0-9]+$ ]] \
+                && annotations="$(gh api "repos/$GITHUB_REPOSITORY/check-runs/$job_id/annotations" 2>/dev/null)" \
+                && jq -e 'any(.[]?; (.message // "") | contains("The job has exceeded the maximum execution time of"))' <<<"$annotations" >/dev/null 2>&1; then
+                verification_timed_out=true
+              fi
+            fi
+            if [[ "$verification_timed_out" == "true" ]]; then
+              echo "::error::Release verification ran out of time: the verify-release-ref job hit its time limit. No check reported a failure."
+            else
+              echo "::error::Release verification did not succeed."
+            fi
             exit 1
           fi
           case "$LIFECYCLE_GATE_ACTIVE" in

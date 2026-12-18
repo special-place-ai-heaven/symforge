@@ -54,11 +54,14 @@ pub fn run_main(args: Vec<OsString>) -> anyhow::Result<MainExit> {
             code_skill,
             skill_only,
             surface,
+            user_scope,
         }) => {
             if scan {
                 cli::init::run_scan(apply, serve_url, serve_key)
             } else {
-                cli::init::run_init_with_options(client, code_skill, skill_only, surface)
+                cli::init::run_init_with_options_scoped(
+                    client, code_skill, skill_only, surface, user_scope,
+                )
             }
         }
         Some(cli::Commands::Daemon) => run_daemon(),
@@ -164,28 +167,67 @@ fn spawn_periodic_checkpoint(
     })
 }
 
+async fn acquire_activation(
+    lane: &Arc<tokio::sync::Mutex<()>>,
+    interval: std::time::Duration,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    if let Ok(guard) = Arc::clone(lane).try_lock_owned() {
+        return Some(guard);
+    }
+    if interval.is_zero() {
+        return None;
+    }
+    // Tokio's mutex is fair: queueing lets a periodic capture take its turn
+    // after the current guarded nested call instead of timing out behind a
+    // holder that outlasts one shortened checkpoint interval.
+    Some(Arc::clone(lane).lock_owned().await)
+}
+
+#[cfg(debug_assertions)]
+async fn checkpoint_test_barrier(stage: &str) {
+    let Ok(dir) = std::env::var("SYMFORGE_TEST_CHECKPOINT_BARRIER_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let _ = std::fs::write(dir.join(format!("{stage}.ready")), b"");
+    let release = dir.join(format!("{stage}.release"));
+    while !release.exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
 async fn run_periodic_checkpoint(server: &protocol::SymForgeServer, interval: std::time::Duration) {
     use crate::domain::{CapabilityStatus, CapabilityUnavailableReason};
 
-    let worker_server = server.clone();
-    let checkpoint = tokio::task::spawn_blocking(move || {
-        let (root, placement, generation, input) = {
-            let _activation = worker_server.code_mode_activation_lane.try_lock().ok()?;
-            let root = worker_server.capture_repo_root()?;
-            let placement = worker_server.capture_state_placement()?;
-            let index = worker_server.index.shared();
-            let generation = index.current_project_generation();
-            let input = persist::capture_periodic_checkpoint(&index, &root, &placement);
-            (root, placement, generation, input)
-        };
-        let result =
-            input.and_then(|input| persist::write_periodic_checkpoint(input, &root, &placement));
-        Some((root, placement, generation, result))
+    let lane = Arc::clone(&server.code_mode_activation_lane);
+    let Some(first_activation) = acquire_activation(&lane, interval).await else {
+        return;
+    };
+    let Some(root) = server.capture_repo_root() else {
+        return;
+    };
+    let Some(placement) = server.capture_state_placement() else {
+        return;
+    };
+    let index = server.index.shared();
+    let generation = index.current_project_generation();
+    drop(first_activation);
+
+    let reconcile_root = root.clone();
+    let reconcile_placement = placement.clone();
+    let reconcile_index = Arc::clone(&index);
+    let prepared = tokio::task::spawn_blocking(move || {
+        let capture = persist::begin_periodic_checkpoint(&reconcile_root, &reconcile_placement)?;
+        persist::reconcile_periodic_checkpoint_dismissals(
+            &reconcile_index,
+            &reconcile_root,
+            generation,
+        );
+        anyhow::Ok(capture)
     })
     .await;
-    let (root, placement, generation, result) = match checkpoint {
-        Ok(Some(checkpoint)) => checkpoint,
-        Ok(None) => return,
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
         Err(join_error) => {
             tracing::warn!(
                 interval_secs = interval.as_secs(),
@@ -193,6 +235,47 @@ async fn run_periodic_checkpoint(server: &protocol::SymForgeServer, interval: st
             );
             return;
         }
+    };
+    let result = match prepared {
+        Ok(capture) => {
+            #[cfg(debug_assertions)]
+            checkpoint_test_barrier("recheck").await;
+            let Some(second_activation) = acquire_activation(&lane, interval).await else {
+                return;
+            };
+            if server.capture_repo_root().as_ref() != Some(&root)
+                || server.capture_state_placement().as_ref() != Some(&placement)
+                || server.index.shared().current_project_generation() != generation
+            {
+                return;
+            }
+            let input = persist::capture_periodic_checkpoint(&index, &root, capture);
+            drop(second_activation);
+            #[cfg(debug_assertions)]
+            checkpoint_test_barrier("before_write").await;
+            let write_root = root.clone();
+            let write_placement = placement.clone();
+            let written = tokio::task::spawn_blocking(move || {
+                input.and_then(|input| {
+                    let Some(input) = input else {
+                        return Ok(None);
+                    };
+                    persist::write_periodic_checkpoint(input, &write_root, &write_placement)
+                })
+            })
+            .await;
+            match written {
+                Ok(result) => result,
+                Err(join_error) => {
+                    tracing::warn!(
+                        interval_secs = interval.as_secs(),
+                        "periodic checkpoint task panicked: {join_error}"
+                    );
+                    return;
+                }
+            }
+        }
+        Err(error) => Err(error),
     };
     let Some(result) = result.transpose() else {
         return;
@@ -221,7 +304,7 @@ async fn run_periodic_checkpoint(server: &protocol::SymForgeServer, interval: st
         ),
         Err(error) => tracing::warn!(
             interval_secs = interval.as_secs(),
-            "periodic checkpoint failed: {error}"
+            "periodic checkpoint failed: {error:#}"
         ),
     }
 }

@@ -102,6 +102,10 @@ pub trait CodeToolBackend: Send + Sync {
         false
     }
 
+    fn empty_index_note(&self) -> Option<&'static str> {
+        None
+    }
+
     fn execute_tool(
         &self,
         op: CodeToolOp,
@@ -137,6 +141,15 @@ pub fn execute_script_with_tools(
     let mut outcome =
         execute_script_inner(request, backend, tool_backend, &mut notices, &mut trail);
     outcome.notices = notices;
+    if (trail.failure_kinds.iter().any(|kind| kind == "index_empty")
+        || trail
+            .notes
+            .iter()
+            .any(|note| note.text.starts_with(super::backend::NO_FILES_INDEXED)))
+        && let Some(hint) = tool_backend.empty_index_note()
+    {
+        trail.note_action(hint);
+    }
     trail.finish(&mut outcome, &limits);
     outcome
 }
@@ -257,6 +270,12 @@ impl Trail {
         }
     }
 
+    fn note_action(&mut self, action: &'static str) {
+        if !self.loose.iter().any(|seen| seen == action) {
+            self.loose.push(action.to_owned());
+        }
+    }
+
     fn fail(
         &mut self,
         call: usize,
@@ -349,7 +368,14 @@ impl Trail {
             for (_, value) in self.kept {
                 drop_json_iteratively(value);
             }
+            let failed = outcome.outcome_class().is_error();
             if let Some(text) = outcome.lean_text.as_mut() {
+                if failed {
+                    text.insert_str(
+                        0,
+                        "Error: host operation failed; the result below is unavailable.\n",
+                    );
+                }
                 push_note_lines(text, &outcome.notes);
             }
         }
@@ -529,6 +555,13 @@ fn skipped_calls_note(max_host_calls: usize, skipped: &[String]) -> String {
     )
 }
 
+pub(crate) const fn protected_note(text: &'static str) -> &'static str {
+    assert!(
+        text.len() <= MAX_NOTE_CHARS,
+        "split the recovery action into complete notes"
+    );
+    text
+}
 fn cap_note(line: String) -> String {
     let chars = line.chars().count();
     if chars <= MAX_NOTE_CHARS {
@@ -909,11 +942,25 @@ fn execute_script_inner(
                                 Err(err) => {
                                     trail.failed_calls += 1;
                                     trail.count_kind(&err.kind);
+                                    let action = if op == CodeToolOp::IndexFolder
+                                        && err.kind == "operator_policy"
+                                    {
+                                        tool_backend.empty_index_note()
+                                    } else {
+                                        None
+                                    };
+                                    let reason = action
+                                        .and_then(|hint| err.message.strip_suffix(hint))
+                                        .unwrap_or(&err.message)
+                                        .trim_end();
                                     trail.note_named(
                                         call_no,
                                         name,
-                                        format!("{}: {}", err.kind, err.message),
+                                        format!("{}: {reason}", err.kind),
                                     );
+                                    if let Some(hint) = action {
+                                        trail.note_action(hint);
+                                    }
                                     json!({"error": err.kind, "message": err.message})
                                 }
                             };

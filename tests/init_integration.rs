@@ -1707,6 +1707,24 @@ fn test_run_init_all_configures_antigravity_opencode_copilot_cursor_omp_and_grok
     assert!(cursor_mdc.starts_with("---\n") && cursor_mdc.contains("alwaysApply: true"));
     assert!(cursor_mdc.contains("code_execute"));
     assert!(read_text(&home.path().join(".grok/AGENTS.md")).contains("code_execute"));
+    for path in [
+        ".omp/agent/AGENTS.md",
+        ".gemini/antigravity/AGENTS.md",
+        ".config/opencode/AGENTS.md",
+        ".copilot/copilot-instructions.md",
+        ".cursor/rules/symforge.mdc",
+        ".grok/AGENTS.md",
+    ] {
+        let guidance = read_text(&home.path().join(path));
+        assert!(
+            guidance.contains("code_search(query=\"reindex\")"),
+            "{path}"
+        );
+        assert!(
+            guidance.contains("add=True") && guidance.contains("project_id"),
+            "{path}"
+        );
+    }
 }
 
 #[test]

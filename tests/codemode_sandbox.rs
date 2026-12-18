@@ -568,6 +568,29 @@ fn index_loading_is_waited_out_within_one_execution_budget() {
 }
 
 #[test]
+fn loading_read_returns_a_retry_notice_on_the_first_attempt_by_default() {
+    let attempts = AtomicUsize::new(0);
+    let backend = |op: CodeReadOp, kw: Map<String, Value>| {
+        if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+            return Err(CodeBackendError::refusal(
+                "index_loading",
+                "index is still loading",
+            ));
+        }
+        mock_backend(op, kw)
+    };
+    let runner = CodeModeRunner::new(CodeModeLimits::default());
+    let out = runner.execute("search_symbols(query='x')", &backend);
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    assert!(
+        out.notes
+            .iter()
+            .any(|note| note.contains("status") && note.contains("again")),
+        "{out:?}"
+    );
+}
+
+#[test]
 fn index_loading_past_the_wait_gives_values_and_one_note() {
     let backend = |_op: CodeReadOp, _kw: Map<String, Value>| -> Result<Value, CodeBackendError> {
         Err(CodeBackendError::refusal(

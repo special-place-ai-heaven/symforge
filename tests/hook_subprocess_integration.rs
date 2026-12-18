@@ -394,11 +394,18 @@ fn ledger_mcp_8_session_start_refreshes_only_outdated_symforge_guidance_and_mana
         std::fs::read_to_string(&local).unwrap(),
         "<!-- SYMFORGE START -->\nlocal notes"
     );
-    assert!(
-        std::fs::read_to_string(&skill)
-            .unwrap()
-            .contains("name: code-mode")
-    );
+    let installed = std::fs::read_to_string(&skill).unwrap();
+    assert!(installed.contains("name: code-mode"));
+    for text in [&installed, &refreshed] {
+        for step in [
+            "code_search(query=\"reindex\")",
+            "add=True",
+            "project_id",
+            "no API fees",
+        ] {
+            assert!(text.contains(step), "missing {step}");
+        }
+    }
     assert!(
         !std::fs::read_to_string(&reference)
             .unwrap()
@@ -418,6 +425,7 @@ fn ledger_mcp_8_session_start_refreshes_only_outdated_symforge_guidance_and_mana
     assert!(refreshed_agents.starts_with("Codex notes\n"));
     assert!(refreshed_agents.contains(&format!("<!-- symforge-version: {current_version} -->")));
     assert!(refreshed_agents.contains("Direct tools:"));
+    assert!(refreshed_agents.contains("code_search(query=\"reindex\")"));
     assert!(!refreshed_agents.contains("legacy workflow"));
     assert!(!codex.join("skills").exists());
 }

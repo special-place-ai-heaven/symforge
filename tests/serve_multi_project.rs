@@ -258,6 +258,22 @@ async fn client_index_folder_is_refused_and_changes_nothing() {
         );
     }
 
+    for query in ["reindex", ""] {
+        let (guide, error) = call(
+            url,
+            "code_search",
+            serde_json::json!({"project": "a", "query": query}),
+        )
+        .await;
+        assert!(!error && !guide.contains("def index_folder("), "{guide}");
+        if !query.is_empty() {
+            assert!(
+                guide.contains("fixed") && guide.contains("alias"),
+                "{guide}"
+            );
+        }
+    }
+
     let (a, _) = call(
         url,
         "search_symbols",
@@ -279,6 +295,32 @@ async fn allow_index_folder_permits_it_on_one_repository() {
     let a = fixture_repo("alpha.rs", "alpha_only_fn");
     let other = fixture_repo("gamma.rs", "gamma_only_fn");
     let served = start(args(vec![spec("a", a.path())], true)).await;
+    let (guide, error) = call(
+        &served.url,
+        "code_search",
+        serde_json::json!({"query": "reindex"}),
+    )
+    .await;
+    assert!(
+        !error
+            && guide.contains("index_folder directly")
+            && !guide.contains("add=True")
+            && !guide.contains("repo_map("),
+        "{guide}"
+    );
+    let (refused, _) = call(
+        &served.url,
+        "code_execute",
+        serde_json::json!({"code": format!(
+            "index_folder(path={}, add=True)",
+            serde_json::to_string(other.path()).unwrap()
+        )}),
+    )
+    .await;
+    assert!(
+        refused.contains("index_folder directly") && !refused.contains("repo_map("),
+        "{refused}"
+    );
     let (text, is_error) = call(
         &served.url,
         "index_folder",

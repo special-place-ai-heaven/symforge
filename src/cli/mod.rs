@@ -90,6 +90,11 @@ pub enum Commands {
         /// surface (new entries get `code`).
         #[arg(long, value_enum, conflicts_with = "scan")]
         surface: Option<InitSurface>,
+
+        /// Internal: write only user-profile harness files; never treat the current
+        /// folder as a project or write project-local files.
+        #[arg(long, hide = true, conflicts_with = "scan")]
+        user_scope: bool,
     },
     /// Run the shared local daemon that tracks project and session state
     Daemon,

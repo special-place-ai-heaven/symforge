@@ -88,6 +88,8 @@ npm installs a thin launcher plus the OS-native binary inside npm's global prefi
   </picture>
 </p>
 
+On Windows, `symforge update` now uses `HOME` before the Windows profile folder, matching `symforge init`, so users whose `HOME` is on another drive get the tools in that folder updated.
+
 **macOS and source builds.** Prebuilt macOS npm packages are not shipped; on macOS or other architectures, build from a git checkout (`cargo build --release`, requires Rust 1.100.0 and a C toolchain for tree-sitter, libgit2, and bundled SQLite) or run `cargo install symforge`. A git checkout keeps the `[patch.crates-io]` `rmcp 3.10.0` patch (`vendor/rmcp/SYMFORGE-PATCH.md`). Cargo ignores `[patch]` on crates.io installs, so `cargo install symforge` lacks two pre-handshake fixes (ignoring `notifications/cancelled` after a timed-out `server/discover` before `initialize`, and clearing the `OnceLock` inline protocol latch when a `2026-07-28` `_meta` request precedes `initialize`).
 
 > [!CAUTION]
@@ -100,6 +102,10 @@ Details: [Install and Client Setup, Install](https://github.com/special-place-ai
 ## Code Mode and CLI
 
 Code Mode chains discovery, references, and symbol reads in one call. The Python-subset scripts run in Monty, a Rust bytecode VM compiled into the SymForge binary.
+
+If a read reports `Index is loading` or `index_loading`, check `status` and retry that read when its project is ready. The default readiness wait is zero. A loading response gives no evidence about matches. If a script also ran a mutation, check its receipt before retrying anything.
+
+Keep the returned value small. Use `get_symbol` for one definition and select the fields you need from reference rows. Check coverage notices before assuming you found every caller. After adding a checkout on the daemon, reuse its `project_id` as `project` for subsequent reads in that session. Repeating `index_folder` requests a refresh.
 
 1. **MCP Code Mode** is the default. Use `code_search` to discover keyword arguments and `code_execute` to run a script. `symforge_edit` and `status` are available as direct calls.
 2. **Shell CLI + `SKILL.md`** (`symforge init --code-skill --skill-only`): zero MCP tools, invoking `symforge q` for single queries and `symforge code run` for multi-step scripts against the warm daemon (`/v1/sessions/{id}/code-query`, preserving `ProjectEvidence`) or read-only `.symforge/index.bin`.
@@ -152,9 +158,13 @@ Details: [Configure a client](https://github.com/special-place-ai-heaven/symforg
 
 Update clients that discover granular tools through `tools/list` to use `code_search` and `code_execute`. For example, replace a direct `get_file_content` call with a `code_execute` script containing `file_content(path="src/lib.rs")`. Use `code_search` to look up the signatures for indexing, checkpointing, knowledge review and curation, and batch edits.
 
-Code Mode can read and preview by default. To authorize a write from a script, the operator allows both the entry point and the operation, for example `SYMFORGE_TOOLS=code_search,code_execute,batch_edit`. The same edit preconditions apply. If an operation needs multi-round confirmation, use its allow-listed direct call.
+Code Mode can read and preview by default. To authorize a write from a script, the operator allows both the entry point and the operation, for example `SYMFORGE_TOOLS=code_search,code_execute,batch_edit`. The same edit preconditions apply. A large checkout (more than 1,000 candidate files, or a size probe that reaches its inspection limit or time limit) asks for confirmation before `index_folder(path=..., add=True)` runs when the client supports form elicitation; run that `index_folder` call in a fresh `code_execute` script with no earlier host calls so approval resumes without replaying earlier operations (modern clients receive `input_required`, legacy stdio clients receive an elicitation prompt). Clients without form elicitation skip the prompt. Other operations that need multi-round confirmation should use an allow-listed direct call when the active surface advertises one.
 
-One write needs no operator setting: a script on the daemon can add a second local Git checkout with `index_folder(path=<checkout root>, add=True)`. The path must be the root folder of the checkout, `add` must be the boolean `True`, and the open never changes the active project. Subfolders, non-Git folders, protected or credential folders and every other `index_folder` form still need `SYMFORGE_TOOLS` to name `code_execute` and `index_folder`. The reply prints the `symforge_edit(project=<project_id>, path=<repository-relative path>, ...)` call that edits the added checkout.
+**Missing or stale index?** Check `status`. If it says loading, retry the same call shortly. Otherwise, index or reindex the folder you need. SymForge builds the index locally without model calls or API fees. Large folders still take time and disk space. When the daemon opens a project, it can write a local snapshot and add `.symforge/` to an existing `.gitignore`.
+
+- On the default local daemon, run `index_folder(path="/work/repo", add=True)` in a separate `code_execute` call without `project`. Use the checkout's absolute Git root and the boolean `True`. Repeat the call to refresh. The active project stays the same. Pass the returned `project_id` as `project` on your next `code_execute` or `symforge_edit` call. For a subfolder, narrow the search with `path_prefix`.
+- On standalone stdio, use `repo_map(path="/work/repo")` in `code_execute` without `project` to open another Git checkout on demand. Use absolute paths for subsequent reads. For an already-bound checkout, `repo_map` reads the existing index. If that index is stale, rebuild it with an operator-authorized `index_folder(path="/work/repo")` call.
+- For a non-Git folder or to activate a project from a script, the operator must allow both `code_execute` and `index_folder` in `SYMFORGE_TOOLS`. If your client lists `index_folder` directly, you can call it with the absolute folder path. Omitting `add` activates the folder. Explicit tool restrictions, fixed-project servers and protected-path checks still apply.
 
 The protocol layer runs on vendored `rmcp 3.10.0`, serving MCP **2026-07-28** alongside `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` from a frozen allow-list.
 
@@ -276,6 +286,8 @@ cd npm && npm test
 ```
 
 Do not combine `--all-targets` with `--test-threads=1` on `cargo test`; the Criterion benchmark target rejects that flag. Pull-request CI runs on Linux custom runners (`lint`, `conventional-commits`, `release-version` including version sync, V11 refreeze, `test_release_please.cjs`, and `research/token-benchmark` tests, `test-build` / `serial-suite`, `bench`, `release-build`, `embed-build`, `embed-musl`, `server-embed-parity`, `performance-smoke`, `advisories`, `npm`) plus sharded `windows-native` jobs on GitHub-hosted Windows runners. Releases on `main` are automated via Release Please.
+
+Manual runner overrides: set repository variable `CI_RUNNERS=hosted` or `CI_RUNNERS=hosted-linux`, or add the `ci-hosted` label to a pull request (trusted Linux jobs otherwise wait for the self-hosted pool).
 
 Details: [Supported Languages, Language table](https://github.com/special-place-ai-heaven/symforge/wiki/Supported-Languages-and-Config-Formats#language-table), [Development, Test](https://github.com/special-place-ai-heaven/symforge/wiki/Development#test), [CI gates on pull requests](https://github.com/special-place-ai-heaven/symforge/wiki/Development#ci-gates-on-pull-requests), and [Releases](https://github.com/special-place-ai-heaven/symforge/wiki/Development#releases).
 

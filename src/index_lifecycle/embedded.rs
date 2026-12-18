@@ -434,6 +434,11 @@ pub(crate) struct EmbeddedShutdownReport {
 struct EmbeddedRuntimeState {
     phase: super::public_api::SourceRuntimePhase,
     current_publication_identity: Option<String>,
+    /// Content and project generations recorded with the identity above. A later
+    /// publication with the same pair is a derived/bridge-only change (or a
+    /// freshness-only retention), not a new source snapshot.
+    current_content_generation: Option<u64>,
+    current_project_generation: Option<u64>,
     observer_epoch: u64,
     source_version: u64,
     change_revision: u64,
@@ -538,7 +543,6 @@ struct EmbeddedBinding {
     wake: Condvar,
     worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     shutdown_started: AtomicBool,
-    progress: Arc<crate::live_index::store::ReloadProgressSink>,
     /// `true` while a test parks the observer's disk poll; an iteration holds
     /// the lock while it observes and republishes. See `hold_observer_for_test`.
     #[cfg(feature = "__test-internals")]
@@ -656,6 +660,8 @@ impl EmbeddedBinding {
             state: std::sync::Mutex::new(EmbeddedRuntimeState {
                 phase: super::public_api::SourceRuntimePhase::Loading,
                 current_publication_identity: None,
+                current_content_generation: None,
+                current_project_generation: None,
                 observer_epoch: 0,
                 source_version: 0,
                 change_revision: 0,
@@ -677,7 +683,6 @@ impl EmbeddedBinding {
             wake: Condvar::new(),
             worker: std::sync::Mutex::new(None),
             shutdown_started: AtomicBool::new(false),
-            progress: crate::live_index::store::ReloadProgressSink::new(),
             #[cfg(feature = "__test-internals")]
             observer_held: std::sync::Mutex::new(false),
             #[cfg(feature = "__test-internals")]
@@ -859,11 +864,7 @@ impl EmbeddedBinding {
             self.set_blocked();
             return None;
         }
-        self.progress.reset();
-        let _progress = crate::live_index::store::register_reload_progress(
-            &self.root,
-            Arc::clone(&self.progress),
-        );
+        self.runtime.data_plane().reload_progress.reset();
         let exclusions = crate::discovery::SourceExclusions::for_state_placement(
             &self.root,
             &self.state_placement,
@@ -1007,6 +1008,63 @@ impl EmbeddedBinding {
         result
     }
 
+    fn publication_identity_for(&self, publication_generation: u64) -> String {
+        format!(
+            "embed-publication-{}-{}",
+            self.identity.raw(),
+            publication_generation
+        )
+    }
+
+    fn record_current_publication(
+        &self,
+        state: &mut EmbeddedRuntimeState,
+        published: &crate::live_index::PublishedGeneration,
+    ) {
+        state.current_publication_identity =
+            Some(self.publication_identity_for(published.publication_generation));
+        state.current_content_generation = Some(published.content_generation);
+        state.current_project_generation = Some(published.project_generation);
+    }
+
+    /// Whether `published` is the recorded source snapshot, or a later
+    /// publication of the same content and project generation (deferred
+    /// knowledge bridge or retention-only publish). Genuine content/project
+    /// movement does not match.
+    fn publication_matches_recorded(
+        &self,
+        state: &EmbeddedRuntimeState,
+        published: &crate::live_index::PublishedGeneration,
+    ) -> bool {
+        let Some(recorded) = state.current_publication_identity.as_deref() else {
+            return false;
+        };
+        let current = self.publication_identity_for(published.publication_generation);
+        recorded == current.as_str()
+            || (state.current_content_generation == Some(published.content_generation)
+                && state.current_project_generation == Some(published.project_generation))
+    }
+
+    /// Host-visible identity of the source snapshot currently served. A bridge-
+    /// only publication advances the data plane's publication generation while
+    /// keeping the recorded content/project fence, so read paths report the
+    /// current generation's identity instead of the stale recorded one.
+    fn effective_current_publication_identity(
+        &self,
+        state: &EmbeddedRuntimeState,
+    ) -> Option<String> {
+        let recorded = state.current_publication_identity.clone()?;
+        if state.phase != super::public_api::SourceRuntimePhase::Current {
+            return Some(recorded);
+        }
+        let published = self.runtime.data_plane().published_generation();
+        if self.publication_matches_recorded(state, &published) {
+            Some(self.publication_identity_for(published.publication_generation))
+        } else {
+            Some(recorded)
+        }
+    }
+
     /// Advance the Current publication to the data plane's after a freshen,
     /// unless the worker has taken the source out of Current meanwhile.
     #[cfg(feature = "embed")]
@@ -1023,11 +1081,7 @@ impl EmbeddedBinding {
             return;
         }
         state.source_version = state.source_version.saturating_add(1).max(1);
-        state.current_publication_identity = Some(format!(
-            "embed-publication-{}-{}",
-            self.identity.raw(),
-            published.publication_generation
-        ));
+        self.record_current_publication(&mut state, &published);
         self.advance_change(&mut state);
     }
 
@@ -1087,11 +1141,7 @@ impl EmbeddedBinding {
             );
         };
         state.source_version = state.source_version.saturating_add(1).max(1);
-        state.current_publication_identity = Some(format!(
-            "embed-publication-{}-{}",
-            self.identity.raw(),
-            published.publication_generation
-        ));
+        self.record_current_publication(&mut state, &published);
         state.phase = super::public_api::SourceRuntimePhase::Current;
         #[cfg(feature = "embed")]
         {
@@ -1191,7 +1241,7 @@ impl EmbeddedBinding {
             self.identity.raw(),
             generation.publication_generation,
         );
-        if state.current_publication_identity.as_deref() != Some(&publication_identity)
+        if !self.publication_matches_recorded(state, &generation)
             || !serves(index, &generation)
             || authority.current_publication() != Some(authority_publication)
         {
@@ -1322,6 +1372,8 @@ impl EmbeddedBinding {
         if state.phase != super::public_api::SourceRuntimePhase::Blocked {
             state.phase = super::public_api::SourceRuntimePhase::Blocked;
             state.current_publication_identity = None;
+            state.current_content_generation = None;
+            state.current_project_generation = None;
             #[cfg(feature = "embed")]
             {
                 state.lifecycle_epoch = state.lifecycle_epoch.wrapping_add(1);
@@ -1340,9 +1392,10 @@ impl EmbeddedBinding {
 
     fn runtime_view(&self) -> super::public_api::SourceRuntimeView {
         let state = self.state.lock().expect("embedded state mutex").clone();
+        let current_publication_identity = self.effective_current_publication_identity(&state);
         super::public_api::SourceRuntimeView {
             binding_identity: format!("source-{}", self.identity.raw()),
-            current_publication_identity: state.current_publication_identity,
+            current_publication_identity,
             observer_epoch: state.observer_epoch,
             phase: state.phase,
             source_version: state.source_version,
@@ -1373,9 +1426,8 @@ impl EmbeddedBinding {
                 normalized_arguments,
             ));
         }
-        let publication_identity = state
-            .current_publication_identity
-            .clone()
+        let publication_identity = self
+            .effective_current_publication_identity(&state)
             .expect("Current embedded source has a publication identity");
         Ok(CurrentEmbedClaim {
             binding_identity: format!("source-{}", self.identity.raw()),
@@ -2537,7 +2589,7 @@ impl EmbeddedSourceHandle {
             self.identity.raw(),
             generation.publication_generation
         );
-        if state.current_publication_identity.as_deref() != Some(&publication_identity)
+        if !binding.publication_matches_recorded(&state, &generation)
             || !serves(index, &generation)
             || authority.current_publication() != Some(authority_publication)
             || self.closed.load(Ordering::Acquire)
@@ -2819,10 +2871,11 @@ impl EmbeddedSourceHandle {
                 .expect("embedded state mutex");
             state = next;
         }
+        let current_publication_identity = binding.effective_current_publication_identity(&state);
         Ok(
             self.phase_after_close(super::public_api::SourceRuntimeView {
                 binding_identity: format!("source-{}", self.identity.raw()),
-                current_publication_identity: state.current_publication_identity.clone(),
+                current_publication_identity,
                 observer_epoch: state.observer_epoch,
                 phase: state.phase,
                 source_version: state.source_version,
@@ -3175,7 +3228,8 @@ impl EmbeddedSourceHandle {
         self.binding
             .as_ref()
             .map_or_else(super::public_api::IndexProgress::default, |binding| {
-                let (files_discovered, files_parsed, symbols_found) = binding.progress.snapshot();
+                let (files_discovered, files_parsed, symbols_found) =
+                    binding.runtime.data_plane().reload_progress.snapshot();
                 super::public_api::IndexProgress {
                     files_discovered,
                     files_parsed,
@@ -3286,6 +3340,52 @@ impl EmbeddedSourceHandle {
     pub fn revoke_admission_for_test(&self) {
         if let Some(binding) = &self.binding {
             binding.runtime.revoke_admission_for_test();
+        }
+    }
+
+    /// Current published generations as
+    /// `(publication_generation, content_generation, project_generation)`.
+    #[cfg(feature = "__test-internals")]
+    pub fn publication_generations_for_test(&self) -> Option<(u64, u64, u64)> {
+        let binding = self.binding.as_ref()?;
+        let index = binding.runtime.acquire().ok()?;
+        let published = index.published_generation();
+        Some((
+            published.publication_generation,
+            published.content_generation,
+            published.project_generation,
+        ))
+    }
+
+    /// Wait until the current publication's knowledge bridge leaves `Loading`.
+    /// Returns its generations as in [`Self::publication_generations_for_test`].
+    #[cfg(feature = "__test-internals")]
+    pub fn wait_until_knowledge_bridge_published_for_test(
+        &self,
+        timeout: Duration,
+    ) -> Option<(u64, u64, u64)> {
+        let started = std::time::Instant::now();
+        loop {
+            if self.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            let binding = self.binding.as_ref()?;
+            let index = binding.runtime.acquire().ok()?;
+            let published = index.published_generation();
+            if !matches!(
+                published.bridge.coverage,
+                crate::live_index::knowledge_bridge::DerivedCoverage::Loading
+            ) {
+                return Some((
+                    published.publication_generation,
+                    published.content_generation,
+                    published.project_generation,
+                ));
+            }
+            if started.elapsed() >= timeout {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 
