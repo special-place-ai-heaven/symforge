@@ -1208,6 +1208,12 @@ async fn keyless_index_folder_joining_read_recovery_does_not_block_it() {
     let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
     let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
     let _autospawn = stel_surface_env::EnvVarGuard::set("SYMFORGE_DAEMON_AUTOSPAWN", "on");
+    // Deterministic forcing for #1083: hold shared recovery past the reader's
+    // 2500 ms budget while the keyless index_folder write may wait up to 30 s.
+    let _recovery_delay = stel_surface_env::EnvVarGuard::set(
+        "SYMFORGE_TEST_DAEMON_RECOVERY_PRE_LANE_DELAY_MS",
+        "3500",
+    );
 
     let mut harness = Harness::start_direct(false).await;
     let warm = harness.read_direct(Some(harness.b_id.clone())).await;
