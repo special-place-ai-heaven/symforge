@@ -130,8 +130,9 @@ structural = search_text(query="fn $N() { $$$ }", structural=True, path_prefix="
         "broken_target exists only in a partly parsed file: {output}"
     );
 
-    let hits_notice = notice_for(&output, 1)
-        .unwrap_or_else(|| panic!("search_symbols hits call must emit a completeness notice: {output}"));
+    let hits_notice = notice_for(&output, 1).unwrap_or_else(|| {
+        panic!("search_symbols hits call must emit a completeness notice: {output}")
+    });
     assert_eq!(
         hits_notice["unparsed_files"],
         json!(2),
@@ -144,7 +145,9 @@ structural = search_text(query="fn $N() { $$$ }", structural=True, path_prefix="
     );
 
     let miss_notice = notice_for(&output, 2).unwrap_or_else(|| {
-        panic!("zero-hit search_symbols must emit a notice for partly parsed in-scope files: {output}")
+        panic!(
+            "zero-hit search_symbols must emit a notice for partly parsed in-scope files: {output}"
+        )
     });
     assert_eq!(
         miss_notice["unparsed_files"],
@@ -340,7 +343,10 @@ async fn direct_mcp_search_symbols_warns_with_partly_parsed_in_scope_paths() {
     let clean = clean_fixture();
     let server = standalone_server(clean.path());
     let mut client = McpClient::connect(server).await;
-    for (label, query) in [("clean hits", "batch_item"), ("clean zero-hit", "broken_target")] {
+    for (label, query) in [
+        ("clean hits", "batch_item"),
+        ("clean zero-hit", "broken_target"),
+    ] {
         let result = client
             .call(
                 "search_symbols",
