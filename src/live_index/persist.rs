@@ -7557,6 +7557,98 @@ mod tests {
         ix25_assert_cold_load(root, &placement);
     }
 
+    #[cfg(all(windows, feature = "server"))]
+    static IX25_HELD_ACTIVE_HANDLE: std::sync::LazyLock<parking_lot::Mutex<Option<std::fs::File>>> =
+        std::sync::LazyLock::new(|| parking_lot::Mutex::new(None));
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn checkpoint_rejection_without_remove_or_marker_does_not_restore_rejected_snapshot() {
+        let (tmp, placement, active, store, server) =
+            ix25_server_fixture("pub fn ix25_both_cleanup_paths_fail_probe() -> i32 { 6 }\n");
+        let root = tmp.path();
+        let marker_path = ix25_rejected_marker_path(&active);
+        std::fs::create_dir(&marker_path).unwrap();
+        super::TEST_MUTATE_WRITTEN_SNAPSHOT
+            .lock()
+            .insert(active.clone(), |path| {
+                ix25_drift_store_hook(path);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    const FILE_SHARE_READ: u32 = 0x0000_0001;
+                    let handle = std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(FILE_SHARE_READ)
+                        .open(path)
+                        .unwrap();
+                    *IX25_HELD_ACTIVE_HANDLE.lock() = Some(handle);
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let parent = path.parent().unwrap();
+                    let mut permissions = std::fs::metadata(parent).unwrap().permissions();
+                    permissions.set_mode(0o555);
+                    std::fs::set_permissions(parent, permissions).unwrap();
+                }
+            });
+
+        let receipt = ix25_checkpoint(&server).await;
+
+        assert!(
+            !super::TEST_MUTATE_WRITTEN_SNAPSHOT
+                .lock()
+                .contains_key(&active)
+        );
+        assert!(
+            receipt.contains("checkpoint verification failed"),
+            "both-cleanup-failure rejection must report verification failure: {receipt}"
+        );
+        assert!(
+            receipt.contains("active rejected snapshot could not be removed"),
+            "rejection must report that active snapshot removal failed: {receipt}"
+        );
+        assert!(
+            receipt.contains("rejected snapshot cannot be marked at rest"),
+            "rejection must report that the marker write also failed: {receipt}"
+        );
+
+        #[cfg(windows)]
+        {
+            IX25_HELD_ACTIVE_HANDLE.lock().take();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let parent = active.parent().unwrap();
+            let mut permissions = std::fs::metadata(parent).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(parent, permissions).unwrap();
+        }
+        std::fs::remove_dir(&marker_path).unwrap();
+        std::fs::remove_file(&store).unwrap();
+        assert!(
+            !marker_path.exists(),
+            "fixture must leave no rejection marker for the new load"
+        );
+        assert!(
+            active.is_file(),
+            "fixture must leave the rejected bytes at the active path {}",
+            active.display()
+        );
+
+        let restored = super::load_snapshot(root, &placement);
+        assert!(
+            restored.is_none(),
+            "a rejected snapshot that could be neither removed nor marked must not be restored by a new load (restored files: {:?})",
+            restored
+                .as_ref()
+                .map(|snapshot| snapshot.files.keys().cloned().collect::<Vec<_>>())
+        );
+        ix25_assert_cold_load(root, &placement);
+    }
+
     #[cfg(feature = "server")]
     #[test]
     fn rejected_snapshot_marker_rejects_matching_bytes_and_accepts_different_newer_bytes() {
