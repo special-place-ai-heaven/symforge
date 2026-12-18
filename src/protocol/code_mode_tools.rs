@@ -1138,7 +1138,8 @@ impl SymForgeServer {
             let mut backend =
                 LocalCodeBackend::new(shared, repo_root, self.project_name.clone(), None)
                     .with_source_authority(authority)
-                    .for_project_binding(Arc::clone(&project_binding));
+                    .for_project_binding(Arc::clone(&project_binding))
+                    .with_shared_checkout_cache(Arc::clone(&self.shared_read_checkout_cache));
             if !fixed_project && selector.is_none() && standalone_stdio(self) {
                 backend = backend.with_read_admission(false);
             }
