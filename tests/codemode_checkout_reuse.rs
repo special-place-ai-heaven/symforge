@@ -3735,3 +3735,110 @@ fn root_replaced_during_load_is_still_refused() {
         failures.join("\n---\n")
     );
 }
+
+#[test]
+fn evicted_checkout_forced_refresh_returns_disk_bytes() {
+    let _serial = serial_guard();
+    let fx = fixture_with_secondary_source_files(4);
+    fx.clean_secondary_state();
+    let home_index = LiveIndex::load(&fx.home).expect("load home index");
+    let cache = Arc::new(SharedCheckoutCache::new());
+    let mut failures = Vec::new();
+    let anchor_path = fx.secondary.join("src/anchor.rs");
+
+    // One long-lived backend wrapper, like one Code Mode script/session, keeps
+    // its per-root checkout backend while the shared cache evicts B's slot.
+    let backend = test_reader_backend(&home_index, &fx.home, Arc::clone(&cache));
+    match read_secondary_symbol(&backend, &anchor_path, SECONDARY_ANCHOR_FN) {
+        Ok(value) => {
+            if let Err(error) = assert_symbol_source(
+                &value,
+                SECONDARY_ANCHOR_SOURCE,
+                "evicted checkout prime read",
+            ) {
+                failures.push(error);
+            }
+        }
+        Err(error) => failures.push(format!("evicted checkout prime read failed: {error}")),
+    }
+
+    // Read more distinct checkout roots than MAX_SHARED_READ_CHECKOUTS (4) so
+    // the LRU cache must evict B's slot while the wrapper still holds its old
+    // cached index.
+    let base_root = fx
+        .home
+        .parent()
+        .expect("fixture base parent for eviction checkouts");
+    for index in 0..5usize {
+        let extra_root = base_root.join(format!("eviction_checkout_{index}_1025"));
+        let symbol = format!("eviction_symbol_{index}_1025");
+        let source = format!("pub fn {symbol}() -> u32 {{\n    {}\n}}", index + 1);
+        write_file(&extra_root, "src/evict.rs", &format!("{source}\n"));
+        init_git_commit(&extra_root);
+        match read_secondary_symbol(&backend, &extra_root.join("src/evict.rs"), &symbol) {
+            Ok(value) => {
+                if let Err(error) = assert_symbol_source(
+                    &value,
+                    &source,
+                    &format!("eviction checkout {index} read"),
+                ) {
+                    failures.push(error);
+                }
+            }
+            Err(error) => failures.push(format!("eviction checkout {index} read failed: {error}")),
+        }
+    }
+
+    // Rewrite B on disk only after its shared cache slot was evicted.
+    write_anchor_version(&fx, "2025");
+    let expected = anchor_version_source("2025");
+    match std::fs::read_to_string(&anchor_path) {
+        Ok(disk) => {
+            if !disk.contains(&expected) {
+                failures.push(format!(
+                    "precondition: rewritten anchor on disk does not contain expected source; disk={disk:?} expected={expected:?}"
+                ));
+            }
+        }
+        Err(error) => failures.push(format!(
+            "precondition: read rewritten anchor from disk failed: {error}"
+        )),
+    }
+
+    match read_secondary_symbol(&backend, &anchor_path, SECONDARY_ANCHOR_FN) {
+        Ok(value) => {
+            if let Err(error) = assert_symbol_source(
+                &value,
+                &expected,
+                "evicted checkout first read after rewrite",
+            ) {
+                failures.push(error);
+            }
+        }
+        Err(error) => failures.push(format!(
+            "evicted checkout first read after rewrite refused or failed: {error}"
+        )),
+    }
+
+    match read_secondary_symbol(&backend, &anchor_path, SECONDARY_ANCHOR_FN) {
+        Ok(value) => {
+            if let Err(error) = assert_symbol_source(
+                &value,
+                &expected,
+                "evicted checkout follow-up read after rewrite",
+            ) {
+                failures.push(error);
+            }
+        }
+        Err(error) => failures.push(format!(
+            "evicted checkout follow-up read after rewrite refused or failed: {error}"
+        )),
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#1042 evicted-checkout forced-refresh failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n---\n")
+    );
+}

@@ -1618,7 +1618,8 @@ impl LocalCodeBackend {
             return Err(checkout_root_changed_refusal());
         }
         backend.invalidate_cached_generation();
-        let (generation, source_set) = backend.snapshot_pair()?;
+        let source_set = checkout.index.published_source_set();
+        let generation = source_set.current_generation();
         let retry_stale = Cell::new(false);
         let retried = execute_op_on_generation_until(
             op,
@@ -1631,7 +1632,7 @@ impl LocalCodeBackend {
             &|path| backend.bump_commitment_frecency(path),
             deadline,
             backend.source_authority.as_deref(),
-            Some(&backend.index),
+            Some(&checkout.index),
             Some(&retry_stale),
         )?;
         if retry_stale.get() {
