@@ -4,6 +4,9 @@
 
 #![cfg(feature = "server")]
 
+#[path = "support/stel_surface_env.rs"]
+mod stel_surface_env;
+
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -285,8 +288,32 @@ fn ephemeral_code_cli_leaves_project_state_and_spill_directory_untouched() {
     );
 }
 
-#[test]
-fn warm_daemon_and_local_backend_return_identical_json_and_mask_secrets() {
+async fn wait_for_first_snapshot(root: &Path) {
+    let snapshot = root.join(".symforge").join("index.bin");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if snapshot
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "daemon first snapshot did not appear at {}",
+            snapshot.display()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+fn run_warm_daemon_and_local_backend_parity(wait_after_daemon_cli_queries: bool) {
+    // Deterministic forcing for #1053: delay the daemon's off-request first
+    // snapshot write so both snapshot-race modes are reachable without deleting
+    // index.bin. The parity test must wait for the snapshot before querying,
+    // not observe a fresh load.
+    let _snapshot_write_delay =
+        stel_surface_env::EnvVarGuard::set("SYMFORGE_TEST_DAEMON_SNAPSHOT_WRITE_DELAY_MS", "3000");
     let repo = tempfile::Builder::new()
         .prefix("symforge-é-")
         .tempdir()
@@ -348,6 +375,9 @@ txt = search_text(query="QueryConfig")
         };
         let hit = query("src/engine.rs");
         let miss = query("src/batch1_missing.rs");
+        if wait_after_daemon_cli_queries {
+            wait_for_first_snapshot(repo.path()).await;
+        }
         let _ = daemon.shutdown_tx.send(());
         (out.0, out.1, hit, miss)
     });
@@ -450,6 +480,16 @@ txt = search_text(query="QueryConfig")
     }
     assert_eq!(daemon_hit["value"], local_hit["value"]);
     assert_eq!(daemon_miss["error"]["kind"], local_miss["error"]["kind"]);
+}
+
+#[test]
+fn warm_daemon_and_local_backend_return_identical_json_and_mask_secrets() {
+    run_warm_daemon_and_local_backend_parity(true);
+}
+
+#[test]
+fn warm_daemon_local_backend_open_requires_first_snapshot_restore() {
+    run_warm_daemon_and_local_backend_parity(false);
 }
 
 fn code_query_cli_receipt(state: &Path, root: &Path, local: bool, path: &str) -> Value {
