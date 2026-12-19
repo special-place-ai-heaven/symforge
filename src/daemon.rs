@@ -5782,6 +5782,17 @@ impl ColdLoadJob {
         {
             return;
         }
+        // Test-internals: delay the daemon's off-request first-build snapshot
+        // write so the CLI parity test can observe the pre-snapshot race. Unset
+        // or zero is a no-op, and production builds compile this seam out.
+        #[cfg(any(test, feature = "__test-internals"))]
+        if let Some(milliseconds) = std::env::var("SYMFORGE_TEST_DAEMON_SNAPSHOT_WRITE_DELAY_MS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|milliseconds| *milliseconds > 0)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(milliseconds.min(60_000)));
+        }
         match live_index::persist::checkpoint_shared_index(&self.index, &self.root, &self.placement)
         {
             Ok(report) => tracing::info!(
