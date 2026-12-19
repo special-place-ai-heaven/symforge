@@ -213,18 +213,7 @@ const DAEMON_IDLE_SHUTDOWN_ENV: &str = "SYMFORGE_DAEMON_IDLE_SHUTDOWN_SECS";
 // zombies die within ~10 minutes of the last client's death.
 const DEFAULT_DAEMON_IDLE_SHUTDOWN_SECS: u64 = 600;
 
-/// Test-only seam (#1115 idle-exit integration tests): shorten the idle window
-/// to milliseconds so a real daemon process can be observed exiting. OFF unless
-/// this env var is set; production never sets it.
-const TEST_DAEMON_IDLE_WINDOW_MS_ENV: &str = "SYMFORGE_TEST_DAEMON_IDLE_WINDOW_MS";
-
 fn daemon_idle_shutdown_from_env() -> Option<std::time::Duration> {
-    if let Ok(raw) = std::env::var(TEST_DAEMON_IDLE_WINDOW_MS_ENV) {
-        let ms = raw.trim().parse::<u64>().unwrap_or(0);
-        if ms > 0 {
-            return Some(std::time::Duration::from_millis(ms.max(100)));
-        }
-    }
     let value = std::env::var(DAEMON_IDLE_SHUTDOWN_ENV).ok()?;
     let secs = value
         .trim()
@@ -6343,16 +6332,14 @@ pub async fn spawn_daemon_at(
     );
     let reaper_state = Arc::downgrade(&state);
     let reaper_task = tokio::spawn(async move {
-        let mut period = tokio::time::Duration::from_secs(
-            (ttl.as_secs() / 4)
-                .clamp(10, 600)
-                .min(SESSION_REAP_TICK_SECS),
-        );
+        let mut period_secs = (ttl.as_secs() / 4)
+            .clamp(10, 600)
+            .min(SESSION_REAP_TICK_SECS);
         if let Some(idle) = idle_shutdown_after {
             // Sweep at least 4x per idle window so shutdown is not overly late.
-            period = period.min((idle / 4).max(tokio::time::Duration::from_millis(25)));
+            period_secs = period_secs.min((idle.as_secs() / 4).max(10));
         }
-        let mut interval = tokio::time::interval(period);
+        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(period_secs));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Fire the idle notification at most once per idle stretch; keep
         // reaping afterwards for embedders that ignore the notification.
@@ -6384,7 +6371,7 @@ pub async fn spawn_daemon_at(
                     if !idle_fired {
                         idle_fired = true;
                         tracing::info!(
-                            idle_ms,
+                            idle_secs = idle_ms / 1000,
                             "no authenticated activity within the idle window; requesting daemon shutdown"
                         );
                         state.idle_shutdown.notify_one();
