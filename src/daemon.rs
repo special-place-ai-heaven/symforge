@@ -120,6 +120,32 @@ const SESSION_REAP_TICK_SECS: u64 = 60;
 const PROJECT_IDLE_GRACE: Duration = Duration::from_secs(15 * 60);
 const PROJECT_IDLE_GRACE_ENV: &str = "SYMFORGE_PROJECT_IDLE_GRACE_SECS";
 const MIN_PROJECT_IDLE_GRACE_SECS: u64 = 60;
+/// #1120: daemon-wide loaded-project memory ceiling. Measured 2026-12-19:
+/// ~410-460 MB private per symforge-sized checkout (7 projects = 2.3 GB), and
+/// #876 saw 9.6 GB on another machine. 2 GiB leaves room for about 4 large
+/// projects before LRU eviction (and on shared/CI machines keeps the daemon
+/// from crowding the OS). Override with
+/// `SYMFORGE_DAEMON_MEMORY_CEILING_MB`; 0 disables the ceiling.
+const DEFAULT_DAEMON_MEMORY_CEILING_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const DAEMON_MEMORY_CEILING_MB_ENV: &str = "SYMFORGE_DAEMON_MEMORY_CEILING_MB";
+/// Test-only seam (#1120): set the ceiling directly in bytes so a tiny
+/// fixture can force eviction deterministically. OFF unless set.
+const TEST_MEMORY_CEILING_BYTES_ENV: &str = "SYMFORGE_TEST_MEMORY_CEILING_BYTES";
+
+fn daemon_memory_ceiling_bytes_from_env() -> u64 {
+    if let Ok(raw) = std::env::var(TEST_MEMORY_CEILING_BYTES_ENV)
+        && let Ok(bytes) = raw.trim().parse::<u64>()
+    {
+        return bytes;
+    }
+    match std::env::var(DAEMON_MEMORY_CEILING_MB_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+    {
+        Some(mb) => mb.saturating_mul(1024 * 1024),
+        None => DEFAULT_DAEMON_MEMORY_CEILING_BYTES,
+    }
+}
 
 /// The idle grace the daemon runs with, plus why an operator value was not
 /// taken as given (refused or raised to the minimum), so health and the log
@@ -420,6 +446,17 @@ pub struct DaemonState {
     /// Resolved once from `SYMFORGE_PROJECT_IDLE_GRACE_SECS`; the sweep and
     /// the idle-projects render read this one value.
     project_idle_grace: ProjectIdleGrace,
+    /// #1120: resolved daemon-wide memory ceiling in bytes (0 disables).
+    memory_ceiling_bytes: u64,
+    /// #1120: projects evicted by the memory ceiling, keyed by project id, so
+    /// an explicit read or dangling active project can re-open transparently.
+    evicted_projects: RwLock<HashMap<String, EvictedProject>>,
+}
+
+#[derive(Clone, Debug)]
+struct EvictedProject {
+    binding: RootBinding,
+    project_name: String,
 }
 
 struct AuthenticatedActivityGuard {
@@ -451,6 +488,7 @@ enum ActivationState {
 
 struct ProjectInstance {
     project_id: String,
+    binding: RootBinding,
     canonical_root: PathBuf,
     project_name: String,
     source_access_mode: SourceAccessMode,
@@ -478,6 +516,11 @@ struct ProjectInstance {
     idle_since: Option<std::time::Instant>,
     opened_at: SystemTime,
     activation_state: ActivationState,
+    /// #1120: epoch millis of last real use (open or runtime_from_session).
+    last_used_at: AtomicU64,
+    /// #1120: live SessionRuntime guards currently serving this project. The
+    /// project serving an in-flight request is never evicted.
+    in_flight_requests: Arc<AtomicU64>,
 }
 
 struct ProjectSlot {
@@ -1224,8 +1267,35 @@ pub struct DaemonHealth {
     pub started_at_unix_secs: Option<u64>,
 }
 
+struct ProjectUseGuard {
+    counter: Arc<AtomicU64>,
+}
+
+impl ProjectUseGuard {
+    fn enter(counter: Arc<AtomicU64>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self { counter }
+    }
+}
+
+impl Clone for ProjectUseGuard {
+    fn clone(&self) -> Self {
+        self.counter.fetch_add(1, Ordering::Relaxed);
+        Self {
+            counter: Arc::clone(&self.counter),
+        }
+    }
+}
+
+impl Drop for ProjectUseGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone)]
 struct SessionRuntime {
+    _project_use_guard: ProjectUseGuard,
     canonical_root: PathBuf,
     project_id: String,
     session_id: String,
@@ -1320,6 +1390,8 @@ impl DaemonState {
             active_authenticated_requests: AtomicU64::new(0),
             idle_shutdown: tokio::sync::Notify::new(),
             project_idle_grace: ProjectIdleGrace::from_env(),
+            memory_ceiling_bytes: daemon_memory_ceiling_bytes_from_env(),
+            evicted_projects: RwLock::new(HashMap::new()),
         }
     }
 
@@ -1674,6 +1746,11 @@ impl DaemonState {
         );
         let now = SystemTime::now();
         let slot = self.ensure_project_slot_for_session(&session_id, project_id, canonical_root)?;
+        self.evicted_projects.write().remove(project_id);
+        slot.metadata
+            .write()
+            .last_used_at
+            .store(now_epoch_millis(), Ordering::Relaxed);
 
         // The session id pins the winning slot before activation begins, so close
         // cannot reap it while watcher startup runs outside the registry lock.
@@ -1888,6 +1965,124 @@ impl DaemonState {
             release_freed_heap();
         }
         count
+    }
+
+    /// #1120: conservative estimate of a loaded project's memory footprint.
+    fn estimated_project_memory_bytes(slot: &ProjectSlot) -> u64 {
+        const RUNTIME_OVERHEAD_BYTES: u64 = 8 * 1024 * 1024;
+        let shared = slot.metadata.read().index.shared();
+        let counts = shared.published_generation().memory_counts();
+        (counts.content_bytes as u64)
+            .saturating_add((counts.references as u64).saturating_mul(48))
+            .saturating_add((counts.trigram_entries as u64).saturating_mul(16))
+            .saturating_add(RUNTIME_OVERHEAD_BYTES)
+    }
+
+    fn evicted_project_binding(&self, selector: &str) -> Option<(String, RootBinding)> {
+        let evicted = self.evicted_projects.read();
+        if let Some(entry) = evicted.get(selector) {
+            return Some((selector.to_string(), entry.binding.clone()));
+        }
+        let matches: Vec<(&String, &EvictedProject)> = evicted
+            .iter()
+            .filter(|(_, entry)| entry.project_name == selector)
+            .collect();
+        if matches.len() == 1 {
+            let (id, entry) = matches[0];
+            return Some((id.clone(), entry.binding.clone()));
+        }
+        None
+    }
+
+    /// #1120: enforce the daemon-wide memory ceiling by evicting least-recently
+    /// used projects that are not serving an in-flight request. Evicted
+    /// projects are detached from every session (dropping the index Arcs they
+    /// held), stopped, recorded for transparent reopen, and logged with their
+    /// size estimate and reason.
+    fn enforce_memory_ceiling(&self) -> usize {
+        let ceiling = self.memory_ceiling_bytes;
+        if ceiling == 0 {
+            return 0;
+        }
+        let candidates: Vec<(String, String, RootBinding, u64, u64, u64)> = {
+            let projects = self.projects.read();
+            projects
+                .iter()
+                .map(|(id, slot)| {
+                    let meta = slot.metadata.read();
+                    (
+                        id.clone(),
+                        meta.project_name.clone(),
+                        meta.binding.clone(),
+                        Self::estimated_project_memory_bytes(slot),
+                        meta.last_used_at.load(Ordering::Relaxed),
+                        meta.in_flight_requests.load(Ordering::Relaxed),
+                    )
+                })
+                .collect()
+        };
+        let mut total: u64 = candidates.iter().map(|entry| entry.3).sum();
+        if total <= ceiling {
+            return 0;
+        }
+        let mut ordered = candidates;
+        ordered.sort_by(|a, b| a.4.cmp(&b.4).then_with(|| a.0.cmp(&b.0)));
+        let mut evicted = 0usize;
+        for (id, name, binding, estimated_bytes, observed_last_used, observed_in_flight) in ordered
+        {
+            if total <= ceiling {
+                break;
+            }
+            if observed_in_flight > 0 {
+                continue;
+            }
+            let removed = {
+                let mut projects = self.projects.write();
+                let can_remove = projects.get(&id).is_some_and(|slot| {
+                    let meta = slot.metadata.read();
+                    meta.in_flight_requests.load(Ordering::Relaxed) == 0
+                        && meta.last_used_at.load(Ordering::Relaxed) == observed_last_used
+                });
+                if !can_remove {
+                    continue;
+                }
+                projects.remove(&id)
+            };
+            let Some(slot) = removed else {
+                continue;
+            };
+            self.evicted_projects.write().insert(
+                id.clone(),
+                EvictedProject {
+                    binding,
+                    project_name: name.clone(),
+                },
+            );
+            {
+                let mut sessions = self.sessions.write();
+                for session in sessions.values_mut() {
+                    session.servers.remove(&id);
+                    session.read_path_servers.remove(&id);
+                    session.working_set.write().remove(&id);
+                }
+            }
+            slot.stop();
+            total = total.saturating_sub(estimated_bytes);
+            evicted += 1;
+            tracing::info!(
+                project = %id,
+                project_name = %name,
+                estimated_bytes,
+                ceiling_bytes = ceiling,
+                reason = "memory ceiling",
+                "evicted least-recently-used project"
+            );
+        }
+        if evicted > 0 {
+            self.gc_orphaned_bases();
+            release_freed_heap();
+        }
+        evicted
     }
 
     /// Whether a loaded project has no session: it is inside its idle grace,
@@ -2467,10 +2662,14 @@ impl DaemonState {
         };
         let server = slot.server_for_session();
         let slot_index = slot.metadata.read().index.shared();
-        slot.metadata
-            .write()
-            .session_ids
-            .insert(session_id.to_string());
+        {
+            let mut project = slot.metadata.write();
+            project.session_ids.insert(session_id.to_string());
+            project
+                .last_used_at
+                .store(now_epoch_millis(), Ordering::Relaxed);
+        }
+        self.evicted_projects.write().remove(project_id);
         let attached = match self.sessions.write().get_mut(session_id) {
             Some(session) => {
                 let replace_server = session
@@ -2610,7 +2809,7 @@ impl DaemonState {
     ) -> Result<SessionRuntime, String> {
         // Clone the session and project slot in separate short critical
         // sections; no daemon-map locks overlap.
-        let session = self
+        let mut session = self
             .sessions
             .read()
             .get(session_id)
@@ -2643,28 +2842,67 @@ impl DaemonState {
                             }
                         }
                     }
-                    candidates.sort();
-                    match matches.len() {
-                        1 => matches.remove(0),
-                        0 => {
-                            return Err(format!(
-                                "project '{selector}' is not open in this session. Open \
-                                 projects: [{}]. Open it first with index_folder(path=..., add=True).",
-                                candidates.join(", ")
-                            ));
-                        }
-                        _ => {
-                            return Err(format!(
-                                "project selector '{selector}' is ambiguous among open \
-                                 projects: [{}]. Use the project id.",
-                                candidates.join(", ")
-                            ));
+                    if let Some((project_id, binding)) = self.evicted_project_binding(selector) {
+                        self.open_project_for_session(session_id, &binding)
+                            .map_err(|error| {
+                                format!(
+                                    "project '{selector}' could not be reopened after memory eviction: {error}"
+                                )
+                            })?;
+                        session = self
+                            .sessions
+                            .read()
+                            .get(session_id)
+                            .cloned()
+                            .ok_or_else(|| format!("unknown session '{session_id}'"))?;
+                        candidates.sort();
+                        project_id
+                    } else {
+                        candidates.sort();
+                        match matches.len() {
+                            1 => matches.remove(0),
+                            0 => {
+                                return Err(format!(
+                                    "project '{selector}' is not open in this session. Open \
+                                     projects: [{}]. Open it first with index_folder(path=..., add=True).",
+                                    candidates.join(", ")
+                                ));
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "project selector '{selector}' is ambiguous among open \
+                                     projects: [{}]. Use the project id.",
+                                    candidates.join(", ")
+                                ));
+                            }
                         }
                     }
                 }
             }
         };
 
+        let reopen_binding = if self.projects.read().contains_key(&target_id) {
+            None
+        } else {
+            self.evicted_projects
+                .read()
+                .get(&target_id)
+                .map(|entry| entry.binding.clone())
+        };
+        if let Some(binding) = reopen_binding {
+            self.open_project_for_session(session_id, &binding)
+                .map_err(|error| {
+                    format!(
+                        "project '{target_id}' could not be reopened after memory eviction: {error}"
+                    )
+                })?;
+            session = self
+                .sessions
+                .read()
+                .get(session_id)
+                .cloned()
+                .ok_or_else(|| format!("unknown session '{session_id}'"))?;
+        }
         let server = session.servers.get(&target_id).cloned().ok_or_else(|| {
             format!(
                 "project '{target_id}' has no session server; reopen it with \
@@ -2698,12 +2936,20 @@ impl DaemonState {
                  ({refusal:?}); reopen it with index_folder(path=...)"
             ));
         }
+        // #1120: mark real use and hold an in-flight guard for the lifetime of
+        // the returned runtime so this project cannot be evicted mid-request.
+        project_meta
+            .last_used_at
+            .store(now_epoch_millis(), Ordering::Relaxed);
+        let project_use_guard =
+            ProjectUseGuard::enter(Arc::clone(&project_meta.in_flight_requests));
         let project_indexes = session
             .servers
             .iter()
             .map(|(id, server)| (id.clone(), server.index.clone()))
             .collect();
         Ok(SessionRuntime {
+            _project_use_guard: project_use_guard,
             canonical_root: project_meta.canonical_root.clone(),
             project_id: target_id.to_owned(),
             session_id: session.session_id.clone(),
@@ -2934,6 +3180,7 @@ impl DaemonState {
                 "The session closed during read admission",
             ));
         };
+        self.evicted_projects.write().remove(project_id);
         if !session.servers.contains_key(project_id)
             && session
                 .read_path_servers
@@ -4630,6 +4877,10 @@ async fn sweep_sessions_off_thread(
                 "unloaded projects that had no session for the idle grace"
             );
         }
+        let evicted = state.enforce_memory_ceiling();
+        if evicted > 0 {
+            tracing::info!(evicted, "reaper evicted projects over the memory ceiling");
+        }
         reaped
     });
     match sweep.await {
@@ -5155,6 +5406,7 @@ impl ProjectInstance {
 
         Ok(Self {
             project_id: binding.root_id.0.clone(),
+            binding: binding.clone(),
             canonical_root: canonical_root.to_path_buf(),
             project_name,
             source_access_mode: binding.access_mode,
@@ -5176,6 +5428,8 @@ impl ProjectInstance {
             idle_since: None,
             opened_at: SystemTime::now(),
             activation_state: ActivationState::Inactive,
+            last_used_at: AtomicU64::new(now_epoch_millis()),
+            in_flight_requests: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -24645,5 +24899,209 @@ mod tests {
         );
         assert_eq!(published.local_empty_reason, None);
         assert!(!job.background.failed.load(Ordering::Acquire));
+    }
+
+    // #1120 - daemon memory ceiling with LRU project eviction.
+    #[tokio::test]
+    async fn memory_ceiling_evicts_lru_idle_protects_in_use_logs_and_reopens() {
+        let _guard = env_lock().await;
+        let home = TempDir::new().expect("state home");
+        let _home_env = EnvVarGuard::set("SYMFORGE_HOME", home.path());
+        {
+            let _unset = EnvVarGuard::unset(TEST_MEMORY_CEILING_BYTES_ENV);
+            let _mb = EnvVarGuard::unset(DAEMON_MEMORY_CEILING_MB_ENV);
+            assert_eq!(
+                daemon_memory_ceiling_bytes_from_env(),
+                DEFAULT_DAEMON_MEMORY_CEILING_BYTES,
+                "ceiling test seam must be OFF by default"
+            );
+        }
+        let _seam = EnvVarGuard::set_str(TEST_MEMORY_CEILING_BYTES_ENV, "1");
+        let mut state = test_daemon_state(home.path());
+        assert_eq!(
+            state.memory_ceiling_bytes, 1,
+            "seam parsed directly in bytes"
+        );
+
+        let project_a = project_dir("symforge-memory-ceiling-a");
+        let project_b = project_dir("symforge-memory-ceiling-b");
+        let project_c = project_dir("symforge-memory-ceiling-c");
+        for (dir, name) in [
+            (&project_a, "a.rs"),
+            (&project_b, "b.rs"),
+            (&project_c, "c.rs"),
+        ] {
+            std::fs::write(
+                dir.path().join("src").join(name),
+                format!("pub fn {}() -> i32 {{ 1 }}\n", &name[..1]),
+            )
+            .expect("write fixture source");
+        }
+        let opened = state
+            .open_project_session(OpenProjectRequest {
+                project_root: project_a.path().display().to_string(),
+                client_name: "memory-ceiling".to_string(),
+                pid: None,
+            })
+            .expect("open A");
+        let id_a = opened.project_id.clone();
+        let add = |state: &DaemonState, path: &std::path::Path| {
+            state
+                .index_folder_for_session(
+                    &opened.session_id,
+                    IndexFolderInput {
+                        path: path.display().to_string(),
+                        idempotency_key: None,
+                        add: Some(true),
+                        allow_protected_root: None,
+                    },
+                )
+                .expect("additive open");
+        };
+        add(&state, project_b.path());
+        add(&state, project_c.path());
+        let id_b = project_key(&canonical_project_root(project_b.path()).expect("canonical b"));
+        let id_c = project_key(&canonical_project_root(project_c.path()).expect("canonical c"));
+
+        let estimates = {
+            let projects = state.projects.read();
+            (
+                DaemonState::estimated_project_memory_bytes(projects.get(&id_a).unwrap()),
+                DaemonState::estimated_project_memory_bytes(projects.get(&id_b).unwrap()),
+                DaemonState::estimated_project_memory_bytes(projects.get(&id_c).unwrap()),
+            )
+        };
+        let (est_a, est_b, est_c) = estimates;
+        let total = est_a + est_b + est_c;
+        assert!(est_a > 0 && est_b > 0 && est_c > 0);
+
+        let weak_a = {
+            let projects = state.projects.read();
+            Arc::downgrade(projects.get(&id_a).expect("A loaded"))
+        };
+
+        // LRU idle eviction: A oldest -> evicted; B and C newer stay.
+        {
+            let projects = state.projects.read();
+            projects
+                .get(&id_a)
+                .unwrap()
+                .metadata
+                .read()
+                .last_used_at
+                .store(100, Ordering::Relaxed);
+            projects
+                .get(&id_b)
+                .unwrap()
+                .metadata
+                .read()
+                .last_used_at
+                .store(200, Ordering::Relaxed);
+            projects
+                .get(&id_c)
+                .unwrap()
+                .metadata
+                .read()
+                .last_used_at
+                .store(300, Ordering::Relaxed);
+        }
+        state.memory_ceiling_bytes = total - est_a;
+        let log = tempfile::NamedTempFile::new().expect("log file");
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.reopen().expect("log writer"))
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        let evicted =
+            tracing::subscriber::with_default(subscriber, || state.enforce_memory_ceiling());
+        assert_eq!(evicted, 1, "A alone should be evicted to meet the ceiling");
+        let log_text = std::fs::read_to_string(log.path()).expect("eviction log");
+        assert!(
+            log_text.contains(&id_a)
+                && log_text.contains("estimated_bytes")
+                && log_text.contains("memory ceiling"),
+            "eviction log must name project, size estimate and reason: {log_text}"
+        );
+        assert!(
+            weak_a.upgrade().is_none(),
+            "evicted project slot memory released"
+        );
+        {
+            let projects = state.projects.read();
+            assert!(!projects.contains_key(&id_a), "LRU A evicted");
+            assert!(projects.contains_key(&id_b), "B kept");
+            assert!(projects.contains_key(&id_c), "C kept");
+        }
+
+        // Evicted ACTIVE project A re-opens transparently on the next read.
+        let runtime_a = state
+            .runtime_for_target(&opened.session_id, None)
+            .expect("active evicted project must reopen transparently");
+        assert_eq!(runtime_a.project_id, id_a);
+        let answer = execute_tool_call(
+            runtime_a,
+            "search_files",
+            serde_json::json!({ "query": "a.rs" }),
+        )
+        .await
+        .expect("reopened A answers correctly");
+        assert!(answer.contains("a.rs"), "expected a.rs in result: {answer}");
+        assert!(state.projects.read().contains_key(&id_a), "A reloaded");
+
+        // In-use project survives even when it is the LRU candidate.
+        let held_a = state
+            .runtime_for_target(&opened.session_id, Some(&id_a))
+            .expect("hold A runtime in flight");
+        let estimates_after = {
+            let projects = state.projects.read();
+            let est_a2 = DaemonState::estimated_project_memory_bytes(projects.get(&id_a).unwrap());
+            let est_b2 = DaemonState::estimated_project_memory_bytes(projects.get(&id_b).unwrap());
+            let est_c2 = DaemonState::estimated_project_memory_bytes(projects.get(&id_c).unwrap());
+            (est_a2, est_b2, est_c2)
+        };
+        let (est_a2, est_b2, est_c2) = estimates_after;
+        let total2 = est_a2 + est_b2 + est_c2;
+        {
+            let projects = state.projects.read();
+            projects
+                .get(&id_a)
+                .unwrap()
+                .metadata
+                .read()
+                .last_used_at
+                .store(100, Ordering::Relaxed);
+            projects
+                .get(&id_b)
+                .unwrap()
+                .metadata
+                .read()
+                .last_used_at
+                .store(200, Ordering::Relaxed);
+            projects
+                .get(&id_c)
+                .unwrap()
+                .metadata
+                .read()
+                .last_used_at
+                .store(300, Ordering::Relaxed);
+        }
+        state.memory_ceiling_bytes = total2 - est_b2;
+        let evicted2 = state.enforce_memory_ceiling();
+        assert_eq!(
+            evicted2, 1,
+            "in-flight oldest A must be skipped; idle next-oldest B evicted"
+        );
+        {
+            let projects = state.projects.read();
+            assert!(projects.contains_key(&id_a), "in-use A survives");
+            assert!(!projects.contains_key(&id_b), "idle B evicted instead");
+            assert!(projects.contains_key(&id_c), "C survives");
+        }
+        assert!(held_a.project_id == id_a);
+        drop(held_a);
+        state.memory_ceiling_bytes = est_a2.saturating_add(est_c2).saturating_add(1_000_000_000);
+        let _ = state.close_session(&opened.session_id);
+        let _ = state.unload_idle_projects(Duration::ZERO);
+        let _ = state.enforce_memory_ceiling();
     }
 }
