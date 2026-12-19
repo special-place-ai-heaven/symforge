@@ -1392,3 +1392,176 @@ async fn keyless_index_folder_joining_recovery_has_no_lock_inversion_and_complet
 async fn keyless_index_folder_forced_slow_recovery_keeps_truthful_refusal_and_completes() {
     run_keyless_index_folder_joining_recovery(true).await;
 }
+
+/// #1114: after the daemon is replaced, a read without `project` must keep
+/// answering from the connector's ACTIVE project (B), or fail loudly. It must
+/// never answer silently from another root (here the adapter HOME, A).
+async fn run_active_project_after_replacement(extra_b_files: usize) {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+
+    // HOME is A; B is opened and ACTIVATED (no `add`), so an omitted selector
+    // targets B on this session.
+    let mut harness = Harness::start_direct(true).await;
+    let warm = harness.read_direct(None).await;
+    assert_b_references(&warm, "warm read without project (active project is B)");
+    let status_before = harness.mcp.call("status", json!({})).await;
+    // Grow B past the 1,000-file open threshold before the replacement, so the
+    // reconnect's restore of the ACTIVE project re-opens a large checkout.
+    for index in 0..extra_b_files {
+        write_fixture(
+            &harness.b_dir,
+            &format!("src/gen/file_{index:04}.rs"),
+            &format!("pub fn generated_{index}() -> usize {{ {index} }}\n"),
+        );
+    }
+
+    let old_port = harness.session.port().expect("session port");
+    harness.stop_daemon();
+    wait_for_port_closed(old_port).await;
+    let control_state = ControlStateDir::new(harness.daemon_home.path().to_path_buf());
+    let replacement = spawn_daemon_at("127.0.0.1", &control_state)
+        .await
+        .expect("spawn replacement daemon");
+    harness.daemon = Some(replacement);
+
+    let started = std::time::Instant::now();
+    let after = harness.read_direct(None).await;
+    let elapsed = started.elapsed();
+    let status_after = harness.mcp.call("status", json!({})).await;
+    eprintln!(
+        "1114 extra_b_files={extra_b_files} read after replacement took {elapsed:?} (is_error={})\n1114 status before replacement: {}\n1114 read after replacement: {}\n1114 status after replacement: {}",
+        after.is_error, status_before.text, after.text, status_after.text
+    );
+
+    let lower = after.text.to_ascii_lowercase();
+    let answers_from_b = lower.contains("sibling_target")
+        && lower.contains("src/lib.rs")
+        && !lower.contains("home_target")
+        && !lower.contains("src/home.rs");
+    let fails_loudly = after.is_error && is_recovery_timeout_or_refusal(&after.text);
+    assert!(
+        answers_from_b || fails_loudly,
+        "after the daemon was replaced a read without project must answer from the active project B or fail loudly; it answered silently from another root (is_error={}): {}\nstatus after: {}",
+        after.is_error,
+        after.text,
+        status_after.text
+    );
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn read_without_project_after_daemon_replacement_never_answers_from_another_root() {
+    run_active_project_after_replacement(0).await;
+}
+
+#[tokio::test]
+async fn read_without_project_after_replacement_with_large_active_project_never_answers_from_another_root()
+ {
+    run_active_project_after_replacement(1100).await;
+}
+
+/// Which root answers a read without `project`: A (adapter HOME) when
+/// `home_target` is found in `src/home.rs`, B when `sibling_target` is found in
+/// `src/lib.rs`. Probes both names so the answer cannot be mistaken.
+async fn root_answering_reads_without_project(harness: &mut Harness) -> String {
+    let home = harness
+        .mcp
+        .call("find_references", json!({"name": "home_target"}))
+        .await;
+    let sibling = harness
+        .mcp
+        .call("find_references", json!({"name": "sibling_target"}))
+        .await;
+    let from_home = home.text.contains("src/home.rs");
+    let from_b = sibling.text.contains("src/lib.rs");
+    match (from_home, from_b) {
+        (true, false) => "home_a".to_string(),
+        (false, true) => "b_sibling".to_string(),
+        _ => format!(
+            "unclear (home probe is_error={} {:?}; sibling probe is_error={} {:?})",
+            home.is_error,
+            home.text.chars().take(160).collect::<String>(),
+            sibling.is_error,
+            sibling.text.chars().take(160).collect::<String>()
+        ),
+    }
+}
+
+fn status_active_project_name(status_text: &str) -> Option<String> {
+    status_text
+        .lines()
+        .find(|line| line.contains(" active=yes "))
+        .and_then(|line| line.split(" name=").nth(1))
+        .and_then(|rest| rest.split_whitespace().next())
+        .map(str::to_string)
+}
+
+/// #1114 signature (a), unrecorded activation: the daemon session's ACTIVE
+/// project is changed by a second client on the SAME session (a direct default
+/// `index_folder` that the adapter never sees, so its ACTIVE mirror stays A).
+/// What `status` reports as active and what a read without `project` answers
+/// from must agree, before and after the daemon is replaced.
+#[tokio::test]
+async fn read_without_project_agrees_with_status_after_an_unrecorded_activation_and_replacement() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+
+    // HOME is A; B is opened with `add`, so the active project is A.
+    let mut harness = Harness::start_direct(false).await;
+    let first = root_answering_reads_without_project(&mut harness).await;
+    assert_eq!(
+        first, "home_a",
+        "before any activation reads answer from HOME"
+    );
+
+    // A second client on the same session activates B in the daemon. The
+    // adapter's connection state does not observe this call.
+    let activated = harness
+        .session
+        .call_tool_value(
+            "index_folder",
+            json!({"path": harness.b_dir.display().to_string()}),
+        )
+        .await
+        .expect("direct default index_folder on the same session");
+    assert!(
+        activated.starts_with("Indexed "),
+        "activation failed: {activated}"
+    );
+
+    let status = harness.mcp.call("status", json!({})).await;
+    let status_active = status_active_project_name(&status.text);
+    let answering = root_answering_reads_without_project(&mut harness).await;
+    eprintln!(
+        "1114 unrecorded activation, before replacement: status active={status_active:?} reads answer from {answering}"
+    );
+    let before_ok = status_active.as_deref() == Some(answering.as_str());
+
+    let old_port = harness.session.port().expect("session port");
+    harness.stop_daemon();
+    wait_for_port_closed(old_port).await;
+    let control_state = ControlStateDir::new(harness.daemon_home.path().to_path_buf());
+    let replacement = spawn_daemon_at("127.0.0.1", &control_state)
+        .await
+        .expect("spawn replacement daemon");
+    harness.daemon = Some(replacement);
+
+    let status_after = harness.mcp.call("status", json!({})).await;
+    let status_active_after = status_active_project_name(&status_after.text);
+    let answering_after = root_answering_reads_without_project(&mut harness).await;
+    eprintln!(
+        "1114 unrecorded activation, after replacement: status active={status_active_after:?} reads answer from {answering_after}"
+    );
+    let after_ok = status_active_after.as_deref() == Some(answering_after.as_str());
+
+    assert!(
+        before_ok && after_ok,
+        "reads without project must answer from the project status reports as active; before replacement status active={status_active:?} but reads answer from {answering}; after replacement status active={status_active_after:?} but reads answer from {answering_after}"
+    );
+    harness.finish().await;
+}
