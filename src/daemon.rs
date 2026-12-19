@@ -120,6 +120,33 @@ const SESSION_REAP_TICK_SECS: u64 = 60;
 const PROJECT_IDLE_GRACE: Duration = Duration::from_secs(15 * 60);
 const PROJECT_IDLE_GRACE_ENV: &str = "SYMFORGE_PROJECT_IDLE_GRACE_SECS";
 const MIN_PROJECT_IDLE_GRACE_SECS: u64 = 60;
+/// #1117: how long a non-active project may sit untouched in a live session
+/// before the session unbinds it. The existing project idle reaper then unloads
+/// the slot after `PROJECT_IDLE_GRACE` if no other session holds it. Matches the
+/// 15 minute project idle grace; override with
+/// `SYMFORGE_SESSION_PROJECT_IDLE_SECS` (clamped to >= 60 s).
+const SESSION_PROJECT_IDLE_WINDOW: Duration = Duration::from_secs(15 * 60);
+const SESSION_PROJECT_IDLE_ENV: &str = "SYMFORGE_SESSION_PROJECT_IDLE_SECS";
+const MIN_SESSION_PROJECT_IDLE_SECS: u64 = 60;
+/// Test-only seam (#1117): shorten the per-session project idle window to
+/// milliseconds. OFF unless this env var is set; production never sets it.
+const TEST_SESSION_PROJECT_IDLE_MS_ENV: &str = "SYMFORGE_TEST_SESSION_PROJECT_IDLE_MS";
+
+fn session_project_idle_window_from_env() -> Duration {
+    if let Ok(raw) = std::env::var(TEST_SESSION_PROJECT_IDLE_MS_ENV) {
+        let ms = raw.trim().parse::<u64>().unwrap_or(0);
+        if ms > 0 {
+            return Duration::from_millis(ms.max(50));
+        }
+    }
+    match std::env::var(SESSION_PROJECT_IDLE_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+    {
+        Some(secs) if secs > 0 => Duration::from_secs(secs.max(MIN_SESSION_PROJECT_IDLE_SECS)),
+        _ => SESSION_PROJECT_IDLE_WINDOW,
+    }
+}
 
 /// The idle grace the daemon runs with, plus why an operator value was not
 /// taken as given (refused or raised to the minimum), so health and the log
@@ -420,6 +447,8 @@ pub struct DaemonState {
     /// Resolved once from `SYMFORGE_PROJECT_IDLE_GRACE_SECS`; the sweep and
     /// the idle-projects render read this one value.
     project_idle_grace: ProjectIdleGrace,
+    /// #1117: per-session non-active project idle window, resolved once.
+    session_project_idle_window: Duration,
 }
 
 struct AuthenticatedActivityGuard {
@@ -451,6 +480,7 @@ enum ActivationState {
 
 struct ProjectInstance {
     project_id: String,
+    binding: RootBinding,
     canonical_root: PathBuf,
     project_name: String,
     source_access_mode: SourceAccessMode,
@@ -511,7 +541,20 @@ struct SessionRecord {
     opened_at: SystemTime,
     /// Epoch millis stored atomically so heartbeats only need a read lock.
     last_seen_at: AtomicU64,
+    /// #1117: per-session-project last real use (epoch millis). Shared across
+    /// clones because request handlers operate on cloned SessionRecords.
+    project_last_used: Arc<RwLock<HashMap<String, u64>>>,
+    /// #1117: projects unbound from this live session by the idle window,
+    /// retained with their root binding so a later explicit read can re-open
+    /// them transparently.
+    unbound_projects: Arc<RwLock<HashMap<String, UnboundSessionProject>>>,
     impact_follow_ups: Arc<crate::sidecar::ImpactFollowUps>,
+}
+
+#[derive(Clone, Debug)]
+struct UnboundSessionProject {
+    binding: RootBinding,
+    project_name: String,
 }
 
 impl Clone for SessionRecord {
@@ -528,6 +571,8 @@ impl Clone for SessionRecord {
             pid: self.pid,
             opened_at: self.opened_at,
             last_seen_at: AtomicU64::new(self.last_seen_at.load(Ordering::Relaxed)),
+            project_last_used: Arc::clone(&self.project_last_used),
+            unbound_projects: Arc::clone(&self.unbound_projects),
             impact_follow_ups: Arc::clone(&self.impact_follow_ups),
         }
     }
@@ -538,6 +583,15 @@ impl SessionRecord {
     fn last_seen_at_time(&self) -> SystemTime {
         let millis = self.last_seen_at.load(Ordering::Relaxed);
         SystemTime::UNIX_EPOCH + Duration::from_millis(millis)
+    }
+
+    /// #1117: record real use of a project in this session and clear any
+    /// pending transparent-reopen entry.
+    fn touch_project(&self, project_id: &str) {
+        self.project_last_used
+            .write()
+            .insert(project_id.to_string(), now_epoch_millis());
+        self.unbound_projects.write().remove(project_id);
     }
 
     /// True when the last heartbeat is older than [`STALE_SESSION_HEARTBEAT`].
@@ -1320,6 +1374,7 @@ impl DaemonState {
             active_authenticated_requests: AtomicU64::new(0),
             idle_shutdown: tokio::sync::Notify::new(),
             project_idle_grace: ProjectIdleGrace::from_env(),
+            session_project_idle_window: session_project_idle_window_from_env(),
         }
     }
 
@@ -1694,6 +1749,7 @@ impl DaemonState {
         let mut working_set = WorkingSet::new();
         working_set.add(project_id.to_string(), base);
 
+        let now_millis = now_epoch_millis();
         let session = SessionRecord {
             session_id: session_id.clone(),
             active_project_id: project_id.to_string(),
@@ -1704,7 +1760,12 @@ impl DaemonState {
             client_name: request.client_name.clone(),
             pid: request.pid,
             opened_at: now,
-            last_seen_at: AtomicU64::new(now_epoch_millis()),
+            last_seen_at: AtomicU64::new(now_millis),
+            project_last_used: Arc::new(RwLock::new(HashMap::from([(
+                project_id.to_string(),
+                now_millis,
+            )]))),
+            unbound_projects: Arc::new(RwLock::new(HashMap::new())),
             impact_follow_ups: Default::default(),
         };
         self.sessions.write().insert(session_id.clone(), session);
@@ -1888,6 +1949,117 @@ impl DaemonState {
             release_freed_heap();
         }
         count
+    }
+
+    /// #1117: unbind non-active projects that a live session has not used for
+    /// `window`. The project slot stays loaded; if this was its last session,
+    /// `idle_since` is set so the existing project idle reaper unloads it after
+    /// `PROJECT_IDLE_GRACE`. Unbound entries stay on the session (with binding)
+    /// so a later explicit read re-opens the project transparently.
+    fn unbind_idle_session_projects(&self, window: Duration) -> usize {
+        let now = now_epoch_millis();
+        let window_ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX);
+        let cutoff = now.saturating_sub(window_ms);
+        let candidates: Vec<(String, String)> = {
+            let sessions = self.sessions.read();
+            let mut out = Vec::new();
+            for (session_id, session) in sessions.iter() {
+                let mut project_ids: HashSet<String> = session.servers.keys().cloned().collect();
+                project_ids.extend(session.read_path_servers.keys().cloned());
+                for entry in session.working_set.read().iter() {
+                    project_ids.insert(entry.project_id.clone());
+                }
+                let activity = session.project_last_used.read();
+                for project_id in project_ids {
+                    if project_id == session.active_project_id {
+                        continue;
+                    }
+                    if activity
+                        .get(&project_id)
+                        .is_some_and(|last| *last <= cutoff)
+                    {
+                        out.push((session_id.clone(), project_id));
+                    }
+                }
+            }
+            out
+        };
+        let mut unbound = 0usize;
+        for (session_id, project_id) in candidates {
+            // Capture the durable binding without holding a session lock.
+            let Some((binding, project_name)) = ({
+                let projects = self.projects.read();
+                projects.get(&project_id).map(|slot| {
+                    let meta = slot.metadata.read();
+                    (meta.binding.clone(), meta.project_name.clone())
+                })
+            }) else {
+                continue;
+            };
+            let removed = {
+                let mut sessions = self.sessions.write();
+                let Some(session) = sessions.get_mut(&session_id) else {
+                    continue;
+                };
+                if session.active_project_id == project_id {
+                    continue;
+                }
+                let still_old = session
+                    .project_last_used
+                    .read()
+                    .get(&project_id)
+                    .is_some_and(|last| *last <= cutoff);
+                if !still_old {
+                    continue;
+                }
+                let mut removed_any = session.working_set.write().remove(&project_id).is_some();
+                removed_any |= session.servers.remove(&project_id).is_some();
+                removed_any |= session.read_path_servers.remove(&project_id).is_some();
+                if !removed_any {
+                    continue;
+                }
+                session.project_last_used.write().remove(&project_id);
+                session.unbound_projects.write().insert(
+                    project_id.clone(),
+                    UnboundSessionProject {
+                        binding,
+                        project_name,
+                    },
+                );
+                true
+            };
+            if !removed {
+                continue;
+            }
+            // Detach project membership outside the sessions lock. Re-check the
+            // session under `projects -> sessions` order in case it reattached
+            // in the gap; if it did, the membership must stay.
+            let mut detached = false;
+            {
+                let projects = self.projects.write();
+                let still_attached = self.sessions.read().get(&session_id).is_some_and(|s| {
+                    s.servers.contains_key(&project_id)
+                        || s.read_path_servers.contains_key(&project_id)
+                        || s.working_set.read().get(&project_id).is_some()
+                });
+                if !still_attached && let Some(slot) = projects.get(&project_id) {
+                    let mut meta = slot.metadata.write();
+                    if meta.session_ids.remove(&session_id) {
+                        detached = true;
+                        if meta.session_ids.is_empty() {
+                            meta.idle_since = Some(std::time::Instant::now());
+                        }
+                    }
+                }
+            }
+            if detached {
+                unbound += 1;
+            }
+        }
+        if unbound > 0 {
+            self.gc_orphaned_bases();
+        }
+        unbound
     }
 
     /// Whether a loaded project has no session: it is inside its idle grace,
@@ -2490,7 +2662,16 @@ impl DaemonState {
             }
             None => false,
         };
-        if !attached {
+        if attached {
+            // Polling: mark the project used and drop any stale unbound entry.
+            // The write lock on sessions is held, so this cannot race unbind.
+            if let Some(session) = self.sessions.write().get_mut(session_id) {
+                session.touch_project(project_id);
+            } else {
+                self.detach_project_membership(session_id, project_id);
+                return false;
+            }
+        } else {
             self.detach_project_membership(session_id, project_id);
         }
         attached
@@ -2526,10 +2707,18 @@ impl DaemonState {
                 if !is_open {
                     return false;
                 }
-                session.active_project_id = project_id.to_string();
+                let now = now_epoch_millis();
+                let previous =
+                    std::mem::replace(&mut session.active_project_id, project_id.to_string());
+                // The previous active project was in use until this switch, so
+                // its per-session idle clock starts now, not when it was opened.
+                session.project_last_used.write().insert(previous, now);
                 session
-                    .last_seen_at
-                    .store(now_epoch_millis(), Ordering::Relaxed);
+                    .project_last_used
+                    .write()
+                    .insert(project_id.to_string(), now);
+                session.unbound_projects.write().remove(project_id);
+                session.last_seen_at.store(now, Ordering::Relaxed);
                 true
             }
             None => false,
@@ -2610,7 +2799,7 @@ impl DaemonState {
     ) -> Result<SessionRuntime, String> {
         // Clone the session and project slot in separate short critical
         // sections; no daemon-map locks overlap.
-        let session = self
+        let mut session = self
             .sessions
             .read()
             .get(session_id)
@@ -2643,22 +2832,69 @@ impl DaemonState {
                             }
                         }
                     }
-                    candidates.sort();
-                    match matches.len() {
-                        1 => matches.remove(0),
-                        0 => {
-                            return Err(format!(
-                                "project '{selector}' is not open in this session. Open \
-                                 projects: [{}]. Open it first with index_folder(path=..., add=True).",
-                                candidates.join(", ")
-                            ));
-                        }
-                        _ => {
-                            return Err(format!(
-                                "project selector '{selector}' is ambiguous among open \
-                                 projects: [{}]. Use the project id.",
-                                candidates.join(", ")
-                            ));
+                    // #1117: a non-active project unbound by the per-session
+                    // idle window re-opens transparently on an explicit read
+                    // (by id, or by a unique name).
+                    let (unbound_id, unbound_binding, unbound_candidates) = {
+                        let unbound = session.unbound_projects.read();
+                        let id_matches = if unbound.contains_key(selector) {
+                            Some(selector.to_string())
+                        } else {
+                            None
+                        };
+                        let name_matches: Vec<String> = unbound
+                            .iter()
+                            .filter(|(_, entry)| entry.project_name == selector)
+                            .map(|(id, _)| id.clone())
+                            .collect();
+                        let matched = id_matches.or_else(|| {
+                            (matches.is_empty() && name_matches.len() == 1)
+                                .then(|| name_matches[0].clone())
+                        });
+                        let binding = matched
+                            .as_ref()
+                            .and_then(|id| unbound.get(id))
+                            .map(|entry| entry.binding.clone());
+                        let mut extra: Vec<String> = unbound
+                            .iter()
+                            .map(|(id, entry)| format!("{} ({id})", entry.project_name))
+                            .collect();
+                        extra.sort();
+                        (matched, binding, extra)
+                    };
+                    if let (Some(project_id), Some(binding)) = (unbound_id, unbound_binding) {
+                        self.open_project_for_session(session_id, &binding)
+                            .map_err(|error| {
+                                format!(
+                                    "project '{selector}' could not be reopened after idle unbind: {error}"
+                                )
+                            })?;
+                        session = self
+                            .sessions
+                            .read()
+                            .get(session_id)
+                            .cloned()
+                            .ok_or_else(|| format!("unknown session '{session_id}'"))?;
+                        project_id
+                    } else {
+                        candidates.extend(unbound_candidates);
+                        candidates.sort();
+                        match matches.len() {
+                            1 => matches.remove(0),
+                            0 => {
+                                return Err(format!(
+                                    "project '{selector}' is not open in this session. Open \
+                                     projects: [{}]. Open it first with index_folder(path=..., add=True).",
+                                    candidates.join(", ")
+                                ));
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "project selector '{selector}' is ambiguous among open \
+                                     projects: [{}]. Use the project id.",
+                                    candidates.join(", ")
+                                ));
+                            }
                         }
                     }
                 }
@@ -2698,6 +2934,7 @@ impl DaemonState {
                  ({refusal:?}); reopen it with index_folder(path=...)"
             ));
         }
+        session.touch_project(target_id);
         let project_indexes = session
             .servers
             .iter()
@@ -4621,6 +4858,15 @@ async fn sweep_sessions_off_thread(
             state.reap_expired_sessions(ttl),
             state.reap_dead_pid_sessions(STALE_SESSION_HEARTBEAT),
         );
+        let window = state.session_project_idle_window;
+        let unbound = state.unbind_idle_session_projects(window);
+        if unbound > 0 {
+            tracing::info!(
+                unbound,
+                window_ms = window.as_millis() as u64,
+                "unbound idle projects from live sessions"
+            );
+        }
         let grace = state.project_idle_grace.grace;
         let unloaded = state.unload_idle_projects(grace);
         if unloaded > 0 {
@@ -5155,6 +5401,7 @@ impl ProjectInstance {
 
         Ok(Self {
             project_id: binding.root_id.0.clone(),
+            binding: binding.clone(),
             canonical_root: canonical_root.to_path_buf(),
             project_name,
             source_access_mode: binding.access_mode,
@@ -6283,6 +6530,7 @@ pub async fn spawn_daemon_at(
     // `Weak` on the state: it exits when the daemon state drops.
     let ttl = session_ttl_from_env();
     let idle_shutdown_after = daemon_idle_shutdown_from_env();
+    let session_project_idle_window = state.session_project_idle_window;
     tracing::info!(
         session_ttl_secs = ttl.as_secs(),
         project_idle_grace = %state.project_idle_grace.render(),
@@ -6290,14 +6538,20 @@ pub async fn spawn_daemon_at(
     );
     let reaper_state = Arc::downgrade(&state);
     let reaper_task = tokio::spawn(async move {
-        let mut period_secs = (ttl.as_secs() / 4)
-            .clamp(10, 600)
-            .min(SESSION_REAP_TICK_SECS);
+        let mut period = tokio::time::Duration::from_secs(
+            (ttl.as_secs() / 4)
+                .clamp(10, 600)
+                .min(SESSION_REAP_TICK_SECS),
+        );
         if let Some(idle) = idle_shutdown_after {
             // Sweep at least 4x per idle window so shutdown is not overly late.
-            period_secs = period_secs.min((idle.as_secs() / 4).max(10));
+            period = period.min((idle / 4).max(tokio::time::Duration::from_secs(10)));
         }
-        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(period_secs));
+        // #1117: sweep at least 4x per per-session project idle window so an
+        // untouched project is unbound promptly (test seam can be milliseconds).
+        period = period
+            .min((session_project_idle_window / 4).max(tokio::time::Duration::from_millis(25)));
+        let mut interval = tokio::time::interval(period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Fire the idle notification at most once per idle stretch; keep
         // reaping afterwards for embedders that ignore the notification.
@@ -12461,6 +12715,211 @@ mod tests {
         let _ = state.close_session(&opened.session_id);
     }
 
+    // #1117 - per-session-project idle unbind
+    #[tokio::test]
+    async fn session_project_idle_seam_is_off_by_default() {
+        let _guard = env_lock().await;
+        {
+            let _seam = EnvVarGuard::unset(TEST_SESSION_PROJECT_IDLE_MS_ENV);
+            let _secs = EnvVarGuard::unset(SESSION_PROJECT_IDLE_ENV);
+            assert_eq!(
+                session_project_idle_window_from_env(),
+                SESSION_PROJECT_IDLE_WINDOW,
+                "unset test seam must keep the production default"
+            );
+        }
+        {
+            let _seam = EnvVarGuard::set_str(TEST_SESSION_PROJECT_IDLE_MS_ENV, "250");
+            assert_eq!(
+                session_project_idle_window_from_env(),
+                Duration::from_millis(250),
+                "test seam shortens the window only when explicitly set"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_project_idle_unbinds_untouched_keeps_used_active_and_reopens() {
+        let _guard = env_lock().await;
+        let state_home = TempDir::new().expect("private state home");
+        let _home = EnvVarGuard::set("SYMFORGE_HOME", state_home.path());
+        let _seam = EnvVarGuard::set_str(TEST_SESSION_PROJECT_IDLE_MS_ENV, "1000");
+        let _secs = EnvVarGuard::unset(SESSION_PROJECT_IDLE_ENV);
+        let project_a = project_dir("symforge-session-idle-a");
+        let project_b = project_dir("symforge-session-idle-b");
+        std::fs::write(
+            project_a.path().join("src").join("a.rs"),
+            "pub fn a() -> i32 { 7 }\n",
+        )
+        .expect("write a.rs");
+        std::fs::write(
+            project_b.path().join("src").join("b.rs"),
+            "pub fn b() -> i32 { 42 }\n",
+        )
+        .expect("write b.rs");
+        let state = Arc::new(test_daemon_state(state_home.path()));
+        assert_eq!(
+            state.session_project_idle_window,
+            Duration::from_millis(1000),
+            "test seam must shorten the state window"
+        );
+
+        let opened = state
+            .open_project_session(OpenProjectRequest {
+                project_root: project_a.path().display().to_string(),
+                client_name: "idle-projects".to_string(),
+                pid: None,
+            })
+            .expect("open A");
+        let active_a = opened.project_id.clone();
+        state
+            .index_folder_for_session(
+                &opened.session_id,
+                IndexFolderInput {
+                    path: project_b.path().display().to_string(),
+                    idempotency_key: None,
+                    add: Some(true),
+                    allow_protected_root: None,
+                },
+            )
+            .expect("additive open B");
+        let project_b_id =
+            project_key(&canonical_project_root(project_b.path()).expect("canonical b"));
+        assert_eq!(state.list_projects().len(), 2);
+
+        let window = state.session_project_idle_window;
+        let window_ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX);
+        let backdate = |session_id: &str, project_id: &str| {
+            state
+                .sessions
+                .read()
+                .get(session_id)
+                .expect("session")
+                .project_last_used
+                .write()
+                .insert(
+                    project_id.to_string(),
+                    now_epoch_millis().saturating_sub(window_ms + 1000),
+                );
+        };
+
+        // (1) Untouched added project B is unbound by the reaper sweep, while
+        // the live session stays; active A stays even when its timestamp is old.
+        backdate(&opened.session_id, &active_a);
+        backdate(&opened.session_id, &project_b_id);
+        sweep_sessions_off_thread(Arc::clone(&state), session_ttl_from_env()).await;
+        {
+            let sessions = state.sessions.read();
+            let session = sessions.get(&opened.session_id).expect("session alive");
+            let ws = session.working_set.read();
+            assert!(ws.get(&active_a).is_some(), "active A must stay bound");
+            assert!(ws.get(&project_b_id).is_none(), "idle B must be unbound");
+            assert!(
+                session.servers.contains_key(&active_a),
+                "active A server stays"
+            );
+            assert!(
+                !session.servers.contains_key(&project_b_id),
+                "B server removed from session"
+            );
+            assert_eq!(
+                session.active_project_id, active_a,
+                "active project never moves"
+            );
+        }
+        {
+            let projects = state.projects.read();
+            assert!(projects.contains_key(&active_a), "A stays loaded");
+            let slot_b = projects
+                .get(&project_b_id)
+                .expect("B slot remains until idle grace");
+            let meta_b = slot_b.metadata.read();
+            assert!(meta_b.session_ids.is_empty(), "B membership removed");
+            assert!(meta_b.idle_since.is_some(), "B marked idle for the reaper");
+        }
+        assert_eq!(
+            state.unload_idle_projects(Duration::ZERO),
+            1,
+            "the existing idle-project reaper unloads B"
+        );
+        {
+            let projects = state.projects.read();
+            assert!(
+                projects.contains_key(&active_a),
+                "A still loaded for the session"
+            );
+            assert!(!projects.contains_key(&project_b_id), "B unloaded");
+        }
+        assert!(
+            state.sessions.read().contains_key(&opened.session_id),
+            "session stays alive after unbind/unload"
+        );
+
+        // (2) A later read of B re-opens it transparently and answers.
+        let runtime_b = state
+            .runtime_for_target(&opened.session_id, Some(&project_b_id))
+            .expect("explicit read after unbind must reopen B");
+        assert_eq!(runtime_b.project_id, project_b_id);
+        assert_eq!(
+            state
+                .sessions
+                .read()
+                .get(&opened.session_id)
+                .unwrap()
+                .active_project_id,
+            active_a,
+            "transparent reopen must not change the active project"
+        );
+        let answer = execute_tool_call(
+            runtime_b,
+            "search_files",
+            serde_json::json!({ "query": "b.rs" }),
+        )
+        .await
+        .expect("reopened project answers reads");
+        assert!(answer.contains("b.rs"), "expected b.rs in result: {answer}");
+        {
+            let sessions = state.sessions.read();
+            let session = sessions.get(&opened.session_id).unwrap();
+            let ws = session.working_set.read();
+            assert!(ws.get(&active_a).is_some());
+            assert!(ws.get(&project_b_id).is_some(), "B rejoined working set");
+        }
+
+        // (3) A project in use is kept across the sweep even when non-active.
+        state
+            .sessions
+            .read()
+            .get(&opened.session_id)
+            .unwrap()
+            .touch_project(&project_b_id);
+        backdate(&opened.session_id, &active_a);
+        sweep_sessions_off_thread(Arc::clone(&state), session_ttl_from_env()).await;
+        {
+            let sessions = state.sessions.read();
+            let session = sessions.get(&opened.session_id).unwrap();
+            let ws = session.working_set.read();
+            assert!(
+                ws.get(&project_b_id).is_some(),
+                "freshly used non-active B must be kept"
+            );
+        }
+
+        // (4) With B idle again but A active, only B unbinds; A stays.
+        backdate(&opened.session_id, &project_b_id);
+        backdate(&opened.session_id, &active_a);
+        sweep_sessions_off_thread(Arc::clone(&state), session_ttl_from_env()).await;
+        {
+            let sessions = state.sessions.read();
+            let session = sessions.get(&opened.session_id).unwrap();
+            let ws = session.working_set.read();
+            assert!(ws.get(&active_a).is_some(), "active A kept");
+            assert!(ws.get(&project_b_id).is_none(), "idle B unbound again");
+        }
+        let _ = state.unload_idle_projects(Duration::ZERO);
+        let _ = state.close_session(&opened.session_id);
+    }
+
     // ── Feature 012 Phase 2 — additive open keeps active project + adds to WS ────
     #[test]
     fn test_index_folder_additive_keeps_active_and_adds_to_working_set() {
@@ -15238,6 +15697,8 @@ mod tests {
                 pid: Some(777),
                 opened_at: SystemTime::now(),
                 last_seen_at: AtomicU64::new(now_epoch_millis()),
+                project_last_used: Arc::new(RwLock::new(HashMap::new())),
+                unbound_projects: Arc::new(RwLock::new(HashMap::new())),
                 impact_follow_ups: Default::default(),
             },
         );
