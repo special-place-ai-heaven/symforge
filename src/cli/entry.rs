@@ -127,7 +127,7 @@ fn startup_index_log_view(
 }
 
 pub(crate) const NO_SAFE_ROOT_REASON: &str =
-    "no safe project root found — starting with empty index";
+    "no safe project root found: launch cwd is not a git checkout root — starting with empty index";
 
 fn local_empty_reason(should_auto_index: bool) -> &'static str {
     if !should_auto_index {
