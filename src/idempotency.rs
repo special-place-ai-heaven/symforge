@@ -536,9 +536,72 @@ const CLAIM_MARKER_RACE_ATTEMPTS: usize = 12;
 const CLAIM_MARKER_RACE_BACKOFF_INITIAL: std::time::Duration = std::time::Duration::from_millis(2);
 const CLAIM_MARKER_RACE_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// Maximum time a waiter waits for a live publisher (marker lock still held)
+/// before failing closed with `Publishing`. Sized for slow fsync under load;
+/// a dead holder releases its lock immediately, so this ceiling never delays
+/// the crashed or stale cases.
+const CLAIM_PUBLICATION_WAIT_CEILING: std::time::Duration = std::time::Duration::from_secs(15);
+/// A freshly created marker is locked immediately by its creator. If a probe
+/// runs in the tiny gap between create_new and lock, treat an unlocked marker
+/// seen for less than this grace as starting, not dead.
+const CLAIM_MARKER_STARTUP_GRACE: std::time::Duration = std::time::Duration::from_millis(150);
+/// A marker path that cannot be probed (for example a deny-ACL) is reported as
+/// the underlying I/O error after this short grace instead of `Publishing`.
+const CLAIM_MARKER_OBSTRUCTION_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+const CLAIM_PUBLICATION_POLL: std::time::Duration = std::time::Duration::from_millis(1);
+
 fn claim_marker_access_is_race(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::PermissionDenied
-        || matches!(error.raw_os_error(), Some(5) | Some(303))
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(5) | Some(303)) {
+        return true;
+    }
+    false
+}
+
+enum ClaimMarkerProbe {
+    Live,
+    Absent,
+    Unlocked,
+    Obstructed(io::Error),
+    ProbeError(io::Error),
+}
+
+fn probe_claim_marker(marker: &std::path::Path) -> ClaimMarkerProbe {
+    let metadata = match fs::metadata(marker) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return ClaimMarkerProbe::Absent,
+        Err(error) => return ClaimMarkerProbe::ProbeError(error),
+    };
+    if !metadata.is_file() {
+        return ClaimMarkerProbe::Obstructed(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "claim marker path {} exists but is not a regular file",
+                marker.display()
+            ),
+        ));
+    }
+    let file = match fs::OpenOptions::new().read(true).write(true).open(marker) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return ClaimMarkerProbe::Absent;
+        }
+        Err(error) => return ClaimMarkerProbe::ProbeError(error),
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            drop(file);
+            ClaimMarkerProbe::Unlocked
+        }
+        Err(std::fs::TryLockError::WouldBlock) => ClaimMarkerProbe::Live,
+        Err(std::fs::TryLockError::Error(error)) if error.kind() == io::ErrorKind::NotFound => {
+            ClaimMarkerProbe::Absent
+        }
+        Err(std::fs::TryLockError::Error(error)) => ClaimMarkerProbe::ProbeError(error),
+    }
 }
 
 fn open_claim_marker(marker: &std::path::Path) -> io::Result<std::fs::File> {
@@ -569,10 +632,14 @@ fn open_claim_marker(marker: &std::path::Path) -> io::Result<std::fs::File> {
             Err(error) => return Err(error),
         }
     }
-    fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(marker)
+        .open(marker)?;
+    // The open file handle carries the holder's liveness signal: the OS
+    // releases this lock immediately if the holder exits or crashes.
+    file.lock()?;
+    Ok(file)
 }
 
 #[derive(Debug, Clone)]
@@ -656,7 +723,7 @@ impl FileReplayStore {
                     break;
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    return self.wait_for_publication(&key_hash, request_hash);
+                    return self.wait_for_publication(&key_hash, request_hash, None);
                 }
                 Err(error)
                     if claim_marker_access_is_race(&error)
@@ -668,7 +735,7 @@ impl FileReplayStore {
                         return self.replay_or_incomplete(&key_hash, request_hash);
                     }
                     if marker.exists() {
-                        return self.wait_for_publication(&key_hash, request_hash);
+                        return self.wait_for_publication(&key_hash, request_hash, Some(error));
                     }
                     std::thread::sleep(backoff);
                     backoff = (backoff * 2).min(CLAIM_MARKER_RACE_BACKOFF_MAX);
@@ -708,19 +775,85 @@ impl FileReplayStore {
         &self,
         key_hash: &str,
         request_hash: &RequestHash,
+        last_race_error: Option<io::Error>,
     ) -> Result<ReplayDecision, IdempotencyError> {
         let marker = self.records_dir.join(format!("{key_hash}.claim"));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + CLAIM_PUBLICATION_WAIT_CEILING;
+        let mut first_unlocked_at: Option<std::time::Instant> = None;
+        let mut first_absent_at: Option<std::time::Instant> = None;
+        let mut last_probe_error: Option<(std::time::Instant, io::Error)> = None;
         loop {
             if self.key_dir_for_hash(key_hash).exists() {
                 return self.replay_or_incomplete(key_hash, request_hash);
             }
-            if !marker.exists() || std::time::Instant::now() >= deadline {
+            match probe_claim_marker(&marker) {
+                ClaimMarkerProbe::Live => {
+                    first_unlocked_at = None;
+                    first_absent_at = None;
+                    last_probe_error = None;
+                }
+                ClaimMarkerProbe::Unlocked => {
+                    first_absent_at = None;
+                    last_probe_error = None;
+                    let first_unlocked =
+                        *first_unlocked_at.get_or_insert_with(std::time::Instant::now);
+                    if first_unlocked.elapsed() >= CLAIM_MARKER_STARTUP_GRACE {
+                        if self.key_dir_for_hash(key_hash).exists() {
+                            return self.replay_or_incomplete(key_hash, request_hash);
+                        }
+                        return Err(IdempotencyError::Publishing {
+                            key_hash: key_hash.to_owned(),
+                        });
+                    }
+                }
+                ClaimMarkerProbe::Absent => {
+                    first_unlocked_at = None;
+                    last_probe_error = None;
+                    if self.key_dir_for_hash(key_hash).exists() {
+                        return self.replay_or_incomplete(key_hash, request_hash);
+                    }
+                    let first_absent = *first_absent_at.get_or_insert_with(std::time::Instant::now);
+                    if first_absent.elapsed() >= CLAIM_MARKER_STARTUP_GRACE {
+                        if self.key_dir_for_hash(key_hash).exists() {
+                            return self.replay_or_incomplete(key_hash, request_hash);
+                        }
+                        return Err(IdempotencyError::Publishing {
+                            key_hash: key_hash.to_owned(),
+                        });
+                    }
+                }
+                ClaimMarkerProbe::Obstructed(error) => {
+                    return Err(IdempotencyError::Io(error));
+                }
+                ClaimMarkerProbe::ProbeError(error) => {
+                    first_unlocked_at = None;
+                    first_absent_at = None;
+                    let first_seen = match &last_probe_error {
+                        Some((first_seen, _)) => *first_seen,
+                        None => std::time::Instant::now(),
+                    };
+                    last_probe_error = Some((first_seen, error));
+                    if first_seen.elapsed() >= CLAIM_MARKER_OBSTRUCTION_GRACE {
+                        let (_, error) = last_probe_error.take().expect("probe error tracked");
+                        return Err(IdempotencyError::Io(error));
+                    }
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                if let Some((_, error)) = last_probe_error {
+                    return Err(IdempotencyError::Io(error));
+                }
+                if let Some(error) = last_race_error {
+                    return Err(IdempotencyError::Io(error));
+                }
+                if self.key_dir_for_hash(key_hash).exists() {
+                    return self.replay_or_incomplete(key_hash, request_hash);
+                }
                 return Err(IdempotencyError::Publishing {
                     key_hash: key_hash.to_owned(),
                 });
             }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            std::thread::sleep(CLAIM_PUBLICATION_POLL);
         }
     }
 
@@ -1596,7 +1729,9 @@ mod tests {
             unreachable!("crash hook must exit after the claim");
         }
         let barrier = state.join("start-race");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // Generous setup guard: under 16x parallel load the parent may need
+        // longer than 10s to spawn all eight children before writing the barrier.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !barrier.exists() {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -1771,6 +1906,7 @@ mod tests {
         let started = std::time::Instant::now();
         let result = store.check_or_reserve(&key, &request);
         let elapsed = started.elapsed();
+        eprintln!("unix_raw_os_error_five_elapsed={elapsed:?} limit=150ms");
         match result {
             Err(IdempotencyError::Io(error)) => {
                 assert_eq!(
@@ -1815,6 +1951,10 @@ mod tests {
             output.status,
             String::from_utf8_lossy(&output.stderr)
         );
+        println!(
+            "unix_raw_os_error_five_child: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
         let key = IdempotencyKey::new("raw-os-error-key").unwrap();
         assert!(
             !store.key_dir_for_hash(&key.key_hash()).exists(),
@@ -1849,6 +1989,7 @@ mod tests {
         let started = std::time::Instant::now();
         let loser = store.check_or_reserve(&key, &request);
         let elapsed = started.elapsed();
+        println!("slow_live_winner_publication_elapsed={elapsed:?}");
         let winner_result = winner.join().unwrap();
         assert!(
             matches!(winner_result, Ok(ReplayDecision::FirstExecution(_))),
@@ -1885,6 +2026,7 @@ mod tests {
         let started = std::time::Instant::now();
         let result = store.check_or_reserve(&key, &request);
         let elapsed = started.elapsed();
+        println!("crashed_claim_holder_elapsed={elapsed:?} limit={FAST_FAIL:?}");
         assert!(
             matches!(result, Err(IdempotencyError::Publishing { .. })),
             "dead claim holder must fail closed with Publishing, got {result:?}"
@@ -1914,6 +2056,7 @@ mod tests {
         let started = std::time::Instant::now();
         let result = store.check_or_reserve(&key, &request);
         let elapsed = started.elapsed();
+        println!("stale_claim_marker_elapsed={elapsed:?} limit={FAST_FAIL:?}");
         assert!(
             matches!(result, Err(IdempotencyError::Publishing { .. })),
             "stale claim marker must fail closed with Publishing, got {result:?}"
@@ -1936,6 +2079,7 @@ mod tests {
         let started = std::time::Instant::now();
         let result = store.check_or_reserve(&key, &request);
         let elapsed = started.elapsed();
+        println!("obstructed_claim_marker_elapsed={elapsed:?}");
         match result {
             Err(IdempotencyError::Io(error)) => {
                 assert!(
