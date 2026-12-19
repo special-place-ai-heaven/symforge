@@ -14,9 +14,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub(crate) fn normalize_exact_path(input: &str) -> String {
-    let normalized = input
-        .trim()
-        .replace('\\', "/")
+    let trimmed = input.trim();
+    let normalized = if cfg!(windows) {
+        trimmed.replace('\\', "/")
+    } else {
+        trimmed.to_string()
+    };
+    let normalized = normalized
         .trim_start_matches("./")
         .trim_start_matches('/')
         .trim_end_matches('/')

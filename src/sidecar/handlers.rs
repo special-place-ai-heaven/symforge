@@ -5241,7 +5241,23 @@ mod tests {
         assert!(is_intra_workspace_path("src/main.rs"));
         assert!(!is_intra_workspace_path("../evil.rs"));
         assert!(!is_intra_workspace_path("src/../../evil.rs"));
+        #[cfg(windows)]
         assert!(!is_intra_workspace_path("..\\evil.rs"));
+        #[cfg(not(windows))]
+        {
+            assert!(is_intra_workspace_path("..\\evil.rs"));
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("root");
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(tmp.path().join("outside_secret.rs"), b"OUTSIDE").unwrap();
+            assert!(
+                matches!(
+                    crate::discovery::resolve_repo_path(&root, "..\\outside_secret.rs"),
+                    Ok(None)
+                ),
+                "a literal backslash name inside the root must not resolve to the parent file"
+            );
+        }
         assert!(!is_intra_workspace_path("\\\\server\\share\\evil.rs"));
         assert!(!is_intra_workspace_path("\\evil.rs"));
     }
