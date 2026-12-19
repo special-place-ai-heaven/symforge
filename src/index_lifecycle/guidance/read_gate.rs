@@ -15,7 +15,12 @@ pub(crate) fn hard_scope_refusal(relative_path: &str) -> Option<String> {
 }
 
 pub(crate) fn normalize_requested_path(raw: &str) -> String {
-    let mut normalized = raw.trim().replace('\\', "/");
+    let trimmed = raw.trim();
+    let mut normalized = if cfg!(windows) {
+        trimmed.replace('\\', "/")
+    } else {
+        trimmed.to_string()
+    };
     while normalized.starts_with("./") {
         normalized = normalized[2..].to_string();
     }
