@@ -92,7 +92,7 @@ fn process_alive(pid: u32) -> bool {
     }
     #[cfg(not(windows))]
     {
-        std::process::Command::new("kill")
+        hidden_command("kill")
             .args(["-0", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -115,7 +115,7 @@ fn stop_pid(pid: u32) {
     }
     #[cfg(not(windows))]
     {
-        let _ = std::process::Command::new("kill")
+        let _ = hidden_command("kill")
             .args(["-KILL", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
