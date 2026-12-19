@@ -420,7 +420,9 @@ pub struct DaemonState {
     /// Concurrency governor — limits parallel tool calls and enforces timeouts.
     governor: crate::sidecar::governor::RequestGovernor,
     hook_impact_governor: crate::sidecar::governor::RequestGovernor,
-    /// Epoch millis of the last completed AUTHENTICATED request — the idle-shutdown signal.
+    /// Epoch millis of the last completed REAL authenticated request — the
+    /// idle-shutdown signal. Heartbeat requests are excluded so a heartbeat-only
+    /// connector cannot keep an idle daemon alive forever (#1115).
     last_activity_at: AtomicU64,
     /// Authenticated handlers currently in flight. Idle shutdown must not cut
     /// off active writes or long indexing requests.
@@ -1047,6 +1049,31 @@ fn authorize_daemon_request(
     state: &SharedDaemonState,
     headers: &HeaderMap,
 ) -> Result<AuthenticatedActivityGuard, StatusCode> {
+    validate_daemon_token(state, headers)?;
+    // Idle-shutdown signal: only REAL authenticated traffic counts as activity,
+    // so unauthenticated probes and heartbeats cannot keep a zombie daemon alive.
+    state
+        .last_activity_at
+        .store(now_epoch_millis(), Ordering::Relaxed);
+    state
+        .active_authenticated_requests
+        .fetch_add(1, Ordering::Relaxed);
+    Ok(AuthenticatedActivityGuard {
+        state: Arc::clone(state),
+    })
+}
+
+/// Heartbeat authentication: validates the token but does not count as idle
+/// activity or hold the in-flight guard. Heartbeats prove a client process is
+/// alive, not that it is doing real work (#1115).
+fn authorize_daemon_heartbeat(
+    state: &SharedDaemonState,
+    headers: &HeaderMap,
+) -> Result<(), StatusCode> {
+    validate_daemon_token(state, headers)
+}
+
+fn validate_daemon_token(state: &SharedDaemonState, headers: &HeaderMap) -> Result<(), StatusCode> {
     // Fail-closed: the daemon always holds a token (see `DaemonState.auth_token`),
     // so there is no unauthenticated-allow path. A local process that cannot read
     // the 0o600 token file (and has no env pin) can no longer drive the daemon.
@@ -1075,17 +1102,7 @@ fn authorize_daemon_request(
     let expected_digest = crate::hash::digest(expected_token.as_bytes());
     let provided_digest = crate::hash::digest(provided_token.as_bytes());
     if constant_time_eq(&expected_digest, &provided_digest) {
-        // Idle-shutdown signal: only AUTHENTICATED traffic counts as activity,
-        // so unauthenticated probes cannot keep a zombie daemon alive.
-        state
-            .last_activity_at
-            .store(now_epoch_millis(), Ordering::Relaxed);
-        state
-            .active_authenticated_requests
-            .fetch_add(1, Ordering::Relaxed);
-        Ok(AuthenticatedActivityGuard {
-            state: Arc::clone(state),
-        })
+        Ok(())
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
@@ -7798,7 +7815,7 @@ async fn heartbeat_handler(
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
 ) -> Result<Json<HeartbeatResponse>, StatusCode> {
-    let _activity = authorize_daemon_request(&state, &headers)?;
+    authorize_daemon_heartbeat(&state, &headers)?;
     Ok(Json(state.heartbeat(&session_id)))
 }
 
@@ -11720,6 +11737,44 @@ mod tests {
                 Err(StatusCode::UNAUTHORIZED)
             ),
             "wrong scheme must 401"
+        );
+    }
+
+    #[tokio::test]
+    async fn heartbeat_auth_does_not_touch_idle_activity() {
+        let state = Arc::new(DaemonState::with_token("hb-token".to_string()));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            header::HeaderValue::from_static("Bearer hb-token"),
+        );
+        state.last_activity_at.store(0, Ordering::Relaxed);
+
+        authorize_daemon_heartbeat(&state, &headers).expect("heartbeat auth");
+        assert_eq!(
+            state.last_activity_at.load(Ordering::Relaxed),
+            0,
+            "heartbeat must not reset the idle clock"
+        );
+        assert_eq!(
+            state.active_authenticated_requests.load(Ordering::Relaxed),
+            0
+        );
+
+        {
+            let _guard = authorize_daemon_request(&state, &headers).expect("real auth");
+            assert_eq!(
+                state.active_authenticated_requests.load(Ordering::Relaxed),
+                1
+            );
+        }
+        assert!(
+            state.last_activity_at.load(Ordering::Relaxed) > 0,
+            "real request must reset the idle clock"
+        );
+        assert_eq!(
+            state.active_authenticated_requests.load(Ordering::Relaxed),
+            0
         );
     }
 
