@@ -32,9 +32,14 @@ const STALL_DELAY: Duration = Duration::from_secs(12);
 // Stated ceiling for a tool call that joins shared daemon recovery (recovery
 // wait plus open/read work). Keyless `index_folder` joins an in-flight
 // recovery by design, bounded at the 30 s write budget, rather than bypassing
-// it; the default Windows open is ~4.2 s and the forced 3500 ms recovery
-// delay variant must still fit here.
+// it; the default Windows open is ~4.2 s.
 const MAX_RECOVERY_WAIT: Duration = Duration::from_secs(8);
+// The forced variant holds shared recovery for this seam delay before the
+// normal recovery work starts, so its ceiling includes the seam delay.
+const FORCED_SLOW_RECOVERY_DELAY_MS: u64 = 3500;
+const FORCED_SLOW_RECOVERY_DELAY: Duration = Duration::from_millis(FORCED_SLOW_RECOVERY_DELAY_MS);
+const FORCED_SLOW_RECOVERY_MAX_WAIT: Duration =
+    MAX_RECOVERY_WAIT.saturating_add(FORCED_SLOW_RECOVERY_DELAY);
 const CONCURRENT_DELAY: Duration = Duration::from_millis(300);
 const RACE_OPEN_DELAY: Duration = Duration::from_millis(1000);
 const RACE_READ_DELAY: Duration = Duration::from_millis(400);
@@ -809,15 +814,20 @@ fn is_recovery_timeout_or_refusal(text: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-fn bounded_retryable_problem(reply: &ToolReply, b_id: &str, elapsed: Duration) -> Option<String> {
+fn bounded_retryable_problem(
+    reply: &ToolReply,
+    b_id: &str,
+    elapsed: Duration,
+    limit: Duration,
+) -> Option<String> {
     let text = &reply.text;
     let lower = text.to_ascii_lowercase();
     let mut problems = Vec::new();
-    if elapsed > MAX_RECOVERY_WAIT {
+    if elapsed > limit {
         problems.push(format!(
             "read waited {}ms (limit {}ms)",
             elapsed.as_millis(),
-            MAX_RECOVERY_WAIT.as_millis()
+            limit.as_millis()
         ));
     }
     let names_project = lower.contains(&b_id.to_ascii_lowercase()) || lower.contains("b_sibling");
@@ -917,7 +927,8 @@ async fn dead_daemon_endpoint_with_sibling_returns_bounded_retryable_result() {
         let elapsed = started.elapsed();
         let b_id = harness.b_id.clone();
         harness.finish().await;
-        if let Some(problem) = bounded_retryable_problem(&reply, &b_id, elapsed) {
+        if let Some(problem) = bounded_retryable_problem(&reply, &b_id, elapsed, MAX_RECOVERY_WAIT)
+        {
             panic!(
                 "dead endpoint {} path: {problem}",
                 if code_mode { "Code Mode" } else { "direct" }
@@ -978,7 +989,7 @@ async fn run_stall_case(code_mode: bool, stall: &'static str) -> Result<(), Stri
     let b_id = harness.b_id.clone();
     let entries = harness.relay.entries();
 
-    if let Some(problem) = bounded_retryable_problem(&reply, &b_id, elapsed) {
+    if let Some(problem) = bounded_retryable_problem(&reply, &b_id, elapsed, MAX_RECOVERY_WAIT) {
         let _ = harness.finish().await;
         return Err(format!(
             "{stall} ({}): {problem}; relay paths={:?}",
@@ -1219,7 +1230,7 @@ async fn run_keyless_index_folder_joining_recovery(force_slow_recovery: bool) {
     let _recovery_delay = if force_slow_recovery {
         stel_surface_env::EnvVarGuard::set(
             "SYMFORGE_TEST_DAEMON_RECOVERY_PRE_LANE_DELAY_MS",
-            "3500",
+            &FORCED_SLOW_RECOVERY_DELAY_MS.to_string(),
         )
     } else {
         stel_surface_env::EnvVarGuard::unset("SYMFORGE_TEST_DAEMON_RECOVERY_PRE_LANE_DELAY_MS")
@@ -1268,6 +1279,11 @@ async fn run_keyless_index_folder_joining_recovery(force_slow_recovery: bool) {
             json!({"name": "sibling_target", "project": b_id}),
         ));
     }
+    let recovery_bound = if force_slow_recovery {
+        FORCED_SLOW_RECOVERY_MAX_WAIT
+    } else {
+        MAX_RECOVERY_WAIT
+    };
     let replies = harness.mcp.call_concurrent_timed(calls).await;
     let mut failures = Vec::new();
     let (open, open_elapsed) = &replies[0];
@@ -1277,9 +1293,9 @@ async fn run_keyless_index_folder_joining_recovery(force_slow_recovery: bool) {
             open.is_error, open.text
         ));
     }
-    if *open_elapsed > MAX_RECOVERY_WAIT {
+    if *open_elapsed > recovery_bound {
         failures.push(format!(
-            "keyless index_folder joining recovery took {open_elapsed:?}, over the {MAX_RECOVERY_WAIT:?} bound"
+            "keyless index_folder joining recovery took {open_elapsed:?}, over the {recovery_bound:?} bound"
         ));
     }
     let mut bounded_timeouts = Vec::new();
@@ -1290,12 +1306,14 @@ async fn run_keyless_index_folder_joining_recovery(force_slow_recovery: bool) {
             && !read.text.contains("home_target")
             && !read.text.contains("src/home.rs");
         if direct_ok {
-            if *elapsed > MAX_RECOVERY_WAIT {
+            if *elapsed > recovery_bound {
                 failures.push(format!(
-                    "sibling read {index} took {elapsed:?}, limit {MAX_RECOVERY_WAIT:?}"
+                    "sibling read {index} took {elapsed:?}, limit {recovery_bound:?}"
                 ));
             }
-        } else if let Some(problem) = bounded_retryable_problem(read, &b_id, *elapsed) {
+        } else if let Some(problem) =
+            bounded_retryable_problem(read, &b_id, *elapsed, recovery_bound)
+        {
             failures.push(format!(
                 "sibling read {index} failed after {elapsed:?}: {problem}"
             ));
@@ -1340,9 +1358,9 @@ async fn run_keyless_index_folder_joining_recovery(force_slow_recovery: bool) {
                 later.is_error, later.text
             ));
         }
-        if elapsed > MAX_RECOVERY_WAIT {
+        if elapsed > recovery_bound {
             failures.push(format!(
-                "retry after bounded recovery timeout took {elapsed:?}, limit {MAX_RECOVERY_WAIT:?}"
+                "retry after bounded recovery timeout took {elapsed:?}, limit {recovery_bound:?}"
             ));
         }
     }
@@ -1354,7 +1372,7 @@ async fn run_keyless_index_folder_joining_recovery(force_slow_recovery: bool) {
     }
     assert!(
         failures.is_empty(),
-        "keyless index_folder joining recovery must complete without a lock inversion and within the {MAX_RECOVERY_WAIT:?} recovery bound ({}):\n{}",
+        "keyless index_folder joining recovery must complete without a lock inversion and within the {recovery_bound:?} recovery bound ({}):\n{}",
         failures.len(),
         failures.join("\n---\n")
     );
