@@ -4,6 +4,9 @@
 
 #![cfg(feature = "server")]
 
+#[path = "support/stel_surface_env.rs"]
+mod stel_surface_env;
+
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -304,7 +307,20 @@ async fn wait_for_first_snapshot(root: &Path) {
     }
 }
 
-fn run_warm_daemon_and_local_backend_parity() {
+const FORCED_SNAPSHOT_WRITE_DELAY_MS: &str = "3000";
+
+fn run_warm_daemon_and_local_backend_parity(force_slow_snapshot_write: bool) {
+    // Serialize the process-global seam env guard with the other in-process
+    // daemon test in this binary so no concurrent daemon sees the delay.
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.blocking_lock();
+    let _snapshot_write_delay = if force_slow_snapshot_write {
+        stel_surface_env::EnvVarGuard::set(
+            "SYMFORGE_TEST_DAEMON_SNAPSHOT_WRITE_DELAY_MS",
+            FORCED_SNAPSHOT_WRITE_DELAY_MS,
+        )
+    } else {
+        stel_surface_env::EnvVarGuard::unset("SYMFORGE_TEST_DAEMON_SNAPSHOT_WRITE_DELAY_MS")
+    };
     let repo = tempfile::Builder::new()
         .prefix("symforge-é-")
         .tempdir()
@@ -475,12 +491,12 @@ txt = search_text(query="QueryConfig")
 
 #[test]
 fn warm_daemon_and_local_backend_return_identical_json_and_mask_secrets() {
-    run_warm_daemon_and_local_backend_parity();
+    run_warm_daemon_and_local_backend_parity(false);
 }
 
 #[test]
 fn warm_daemon_local_backend_open_requires_first_snapshot_restore() {
-    run_warm_daemon_and_local_backend_parity();
+    run_warm_daemon_and_local_backend_parity(true);
 }
 
 fn code_query_cli_receipt(state: &Path, root: &Path, local: bool, path: &str) -> Value {
@@ -505,6 +521,7 @@ missing = symbol_context(name='ghost_fn_xyz')
 
 #[test]
 fn daemon_and_local_lanes_return_identical_notes() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.blocking_lock();
     let repo = build_fixture_repo();
     let daemon_home = TempDir::new().expect("daemon home");
     let control_state = ControlStateDir::new(daemon_home.path().to_path_buf());
