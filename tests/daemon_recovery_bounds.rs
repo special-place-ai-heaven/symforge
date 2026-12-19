@@ -1171,6 +1171,9 @@ async fn keyed_index_folder_first_has_no_lock_inversion_and_completes_within_bou
         .any(|project| project.project_name == "c_third");
     harness.finish().await;
 
+    eprintln!(
+        "keyed index_folder elapsed={open_elapsed:?} sibling read elapsed={read_elapsed:?} bound={MAX_RECOVERY_WAIT:?}"
+    );
     let mut failures = Vec::new();
     if open.is_error || !open.text.contains("Indexed ") {
         failures.push(format!(
@@ -1261,24 +1264,25 @@ async fn run_keyless_index_folder_joining_recovery(force_slow_recovery: bool) {
         .expect("spawn replacement daemon");
     harness.daemon = Some(replacement);
 
-    // Keyless open plus seven sibling reads go on the wire together against
-    // the dead endpoint. A read starts shared recovery; index_folder joins
-    // that in-flight recovery by design (bounded at 30 s) while holding the
+    // Seven sibling reads are sent before the keyless open so a read always
+    // starts shared recovery first, on both platforms. index_folder joins that
+    // in-flight recovery by design (bounded at 30 s) while holding the
     // activation lane, so a lock inversion would leave recovery waiting on the
     // lane until its 5 s timeout. What this proves is no lock inversion and an
     // open that completes within the stated recovery bound, not that the open
     // bypasses recovery.
     let b_id = harness.b_id.clone();
-    let mut calls = vec![(
-        "index_folder",
-        json!({"path": c_dir.display().to_string(), "add": true}),
-    )];
+    let mut calls: Vec<(&str, Value)> = Vec::new();
     for _ in 0..7 {
         calls.push((
             "find_references",
             json!({"name": "sibling_target", "project": b_id}),
         ));
     }
+    calls.push((
+        "index_folder",
+        json!({"path": c_dir.display().to_string(), "add": true}),
+    ));
     let recovery_bound = if force_slow_recovery {
         FORCED_SLOW_RECOVERY_MAX_WAIT
     } else {
@@ -1286,7 +1290,8 @@ async fn run_keyless_index_folder_joining_recovery(force_slow_recovery: bool) {
     };
     let replies = harness.mcp.call_concurrent_timed(calls).await;
     let mut failures = Vec::new();
-    let (open, open_elapsed) = &replies[0];
+    let (open, open_elapsed) = &replies[7];
+    eprintln!("keyless index_folder elapsed={open_elapsed:?} bound={recovery_bound:?}");
     if open.is_error || !open.text.contains("Indexed ") {
         failures.push(format!(
             "keyless index_folder failed after {open_elapsed:?} (is_error={}, text={})",
@@ -1299,7 +1304,7 @@ async fn run_keyless_index_folder_joining_recovery(force_slow_recovery: bool) {
         ));
     }
     let mut bounded_timeouts = Vec::new();
-    for (index, (read, elapsed)) in replies.iter().enumerate().skip(1) {
+    for (index, (read, elapsed)) in replies.iter().take(7).enumerate() {
         let direct_ok = read.text.contains("sibling_target")
             && read.text.contains("src/lib.rs")
             && !is_recovery_timeout_or_refusal(&read.text)
