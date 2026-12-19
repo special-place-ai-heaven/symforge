@@ -530,6 +530,31 @@ pub enum IdempotencyError {
 /// a healthy claim lives for microseconds.
 const SUPERSEDE_MARKER_STALE: std::time::Duration = std::time::Duration::from_secs(60);
 
+fn open_claim_marker(marker: &std::path::Path) -> io::Result<std::fs::File> {
+    #[cfg(any(test, feature = "__test-internals"))]
+    if let Some(sentinel) = std::env::var_os("SYMFORGE_TEST_CLAIM_MARKER_ACCESS_DENIED_ONCE") {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(std::path::PathBuf::from(sentinel))
+        {
+            Ok(file) => {
+                drop(file);
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "forced claim marker create ACCESS_DENIED (test seam)",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker)
+}
+
 #[derive(Debug, Clone)]
 pub struct FileReplayStore {
     records_dir: PathBuf,
@@ -602,11 +627,7 @@ impl FileReplayStore {
         // The callback is a deterministic test seam for the publish boundary.
         before_publish();
         let marker = self.records_dir.join(format!("{key_hash}.claim"));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&marker)
-        {
+        match open_claim_marker(&marker) {
             Ok(mut claim) => {
                 claim.write_all(request_hash.0.as_bytes())?;
                 claim.sync_all()?;
@@ -1622,6 +1643,68 @@ mod tests {
             store.check_or_reserve(&old_key, &request),
             Err(IdempotencyError::IncompleteReservation { .. })
         ));
+    }
+
+    #[test]
+    fn real_process_race_survives_claim_marker_access_denied() {
+        use std::process::Stdio;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("idempotency");
+        let _store = FileReplayStore::open_in(state.clone()).unwrap();
+        let forced = dir.path().join("forced-claim-access-denied");
+        let mut children = Vec::new();
+        let mut results = Vec::new();
+        for index in 0..8 {
+            let result = dir.path().join(format!("result-{index}"));
+            let mut command = crate::process_util::hidden_command(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "internals::idempotency::tests::reservation_process_child",
+                    "--nocapture",
+                ])
+                .env("SYMFORGE_RESERVATION_PROCESS_ACTION", "race")
+                .env("SYMFORGE_RESERVATION_PROCESS_STATE", &state)
+                .env("SYMFORGE_RESERVATION_PROCESS_RESULT", &result)
+                .env("SYMFORGE_TEST_CLAIM_MARKER_ACCESS_DENIED_ONCE", &forced)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            children.push(command.spawn().unwrap());
+            results.push(result);
+        }
+        fs::write(state.join("start-race"), b"go").unwrap();
+        for (index, child) in children.into_iter().enumerate() {
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "reservation child {index} failed with status {}; stderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        assert!(
+            forced.exists(),
+            "forced claim marker ACCESS_DENIED seam did not trigger"
+        );
+        let outcomes: Vec<String> = results
+            .iter()
+            .map(|path| fs::read_to_string(path).unwrap())
+            .collect();
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|result| result.as_str() == "first")
+                .count(),
+            1
+        );
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|result| result.as_str() == "replay")
+                .count(),
+            7
+        );
     }
 
     #[test]
