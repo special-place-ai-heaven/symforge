@@ -530,6 +530,17 @@ pub enum IdempotencyError {
 /// a healthy claim lives for microseconds.
 const SUPERSEDE_MARKER_STALE: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Bounded retry for a claim-marker `create_new` that fails with ACCESS_DENIED
+/// or delete-pending while another contender is publishing.
+const CLAIM_MARKER_RACE_ATTEMPTS: usize = 12;
+const CLAIM_MARKER_RACE_BACKOFF_INITIAL: std::time::Duration = std::time::Duration::from_millis(2);
+const CLAIM_MARKER_RACE_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_millis(50);
+
+fn claim_marker_access_is_race(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied
+        || matches!(error.raw_os_error(), Some(5) | Some(303))
+}
+
 fn open_claim_marker(marker: &std::path::Path) -> io::Result<std::fs::File> {
     #[cfg(any(test, feature = "__test-internals"))]
     if let Some(sentinel) = std::env::var_os("SYMFORGE_TEST_CLAIM_MARKER_ACCESS_DENIED_ONCE") {
@@ -627,16 +638,38 @@ impl FileReplayStore {
         // The callback is a deterministic test seam for the publish boundary.
         before_publish();
         let marker = self.records_dir.join(format!("{key_hash}.claim"));
-        match open_claim_marker(&marker) {
-            Ok(mut claim) => {
-                claim.write_all(request_hash.0.as_bytes())?;
-                claim.sync_all()?;
+        let mut claim = None;
+        let mut backoff = CLAIM_MARKER_RACE_BACKOFF_INITIAL;
+        for attempt in 0..CLAIM_MARKER_RACE_ATTEMPTS {
+            match open_claim_marker(&marker) {
+                Ok(file) => {
+                    claim = Some(file);
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    return self.wait_for_publication(&key_hash, request_hash);
+                }
+                Err(error)
+                    if claim_marker_access_is_race(&error)
+                        && attempt + 1 < CLAIM_MARKER_RACE_ATTEMPTS =>
+                {
+                    // Lost race: another contender may have published or left a
+                    // marker; re-check before retrying create_new with backoff.
+                    if key_dir.exists() {
+                        return self.replay_or_incomplete(&key_hash, request_hash);
+                    }
+                    if marker.exists() {
+                        return self.wait_for_publication(&key_hash, request_hash);
+                    }
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(CLAIM_MARKER_RACE_BACKOFF_MAX);
+                }
+                Err(error) => return Err(IdempotencyError::Io(error)),
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                return self.wait_for_publication(&key_hash, request_hash);
-            }
-            Err(error) => return Err(IdempotencyError::Io(error)),
         }
+        let mut claim = claim.expect("claim marker loop must return or open a marker");
+        claim.write_all(request_hash.0.as_bytes())?;
+        claim.sync_all()?;
         after_claim();
         let result = if key_dir.exists() {
             self.replay_or_incomplete(&key_hash, request_hash)
@@ -793,25 +826,35 @@ impl FileReplayStore {
     /// identity-compare-and-delete primitive the filesystem does not offer.
     pub fn try_claim_supersede(&self, key_hash: &str) -> Result<bool, IdempotencyError> {
         let marker = self.supersede_marker_path(key_hash);
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&marker)
-        {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let stale = fs::metadata(&marker)
-                    .and_then(|meta| meta.modified())
-                    .ok()
-                    .and_then(|modified| modified.elapsed().ok())
-                    .is_some_and(|age| age > SUPERSEDE_MARKER_STALE);
-                if stale {
-                    let _ = fs::remove_file(&marker);
+        let mut backoff = CLAIM_MARKER_RACE_BACKOFF_INITIAL;
+        for attempt in 0..CLAIM_MARKER_RACE_ATTEMPTS {
+            match open_claim_marker(&marker) {
+                Ok(_) => return Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    let stale = fs::metadata(&marker)
+                        .and_then(|meta| meta.modified())
+                        .ok()
+                        .and_then(|modified| modified.elapsed().ok())
+                        .is_some_and(|age| age > SUPERSEDE_MARKER_STALE);
+                    if stale {
+                        let _ = fs::remove_file(&marker);
+                    }
+                    return Ok(false);
                 }
-                Ok(false)
+                Err(error)
+                    if claim_marker_access_is_race(&error)
+                        && attempt + 1 < CLAIM_MARKER_RACE_ATTEMPTS =>
+                {
+                    if marker.exists() {
+                        return Ok(false);
+                    }
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(CLAIM_MARKER_RACE_BACKOFF_MAX);
+                }
+                Err(error) => return Err(IdempotencyError::Io(error)),
             }
-            Err(error) => Err(IdempotencyError::Io(error)),
         }
+        unreachable!("claim marker retry loop must return")
     }
 
     /// Release a claim taken by [`Self::try_claim_supersede`]. Best-effort:
