@@ -4,6 +4,9 @@
 
 #![cfg(feature = "server")]
 
+#[path = "support/stel_surface_env.rs"]
+mod stel_surface_env;
+
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -285,8 +288,39 @@ fn ephemeral_code_cli_leaves_project_state_and_spill_directory_untouched() {
     );
 }
 
-#[test]
-fn warm_daemon_and_local_backend_return_identical_json_and_mask_secrets() {
+async fn wait_for_first_snapshot(root: &Path) {
+    let snapshot = root.join(".symforge").join("index.bin");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if snapshot
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "daemon first snapshot did not appear at {}",
+            snapshot.display()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+const FORCED_SNAPSHOT_WRITE_DELAY_MS: &str = "3000";
+
+fn run_warm_daemon_and_local_backend_parity(force_slow_snapshot_write: bool) {
+    // Serialize the process-global seam env guard with the other in-process
+    // daemon test in this binary so no concurrent daemon sees the delay.
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.blocking_lock();
+    let _snapshot_write_delay = if force_slow_snapshot_write {
+        stel_surface_env::EnvVarGuard::set(
+            "SYMFORGE_TEST_DAEMON_SNAPSHOT_WRITE_DELAY_MS",
+            FORCED_SNAPSHOT_WRITE_DELAY_MS,
+        )
+    } else {
+        stel_surface_env::EnvVarGuard::unset("SYMFORGE_TEST_DAEMON_SNAPSHOT_WRITE_DELAY_MS")
+    };
     let repo = tempfile::Builder::new()
         .prefix("symforge-é-")
         .tempdir()
@@ -341,6 +375,9 @@ txt = search_text(query="QueryConfig")
         .await
         .expect("join blocking");
 
+        // The CLI query and the later local open must compare against the
+        // daemon's persisted first snapshot, not a fresh-load generation 0.
+        wait_for_first_snapshot(repo.path()).await;
         let query = |path| {
             let home = daemon_home.path();
             let root = repo.path();
@@ -452,6 +489,16 @@ txt = search_text(query="QueryConfig")
     assert_eq!(daemon_miss["error"]["kind"], local_miss["error"]["kind"]);
 }
 
+#[test]
+fn warm_daemon_and_local_backend_return_identical_json_and_mask_secrets() {
+    run_warm_daemon_and_local_backend_parity(false);
+}
+
+#[test]
+fn warm_daemon_local_backend_open_requires_first_snapshot_restore() {
+    run_warm_daemon_and_local_backend_parity(true);
+}
+
 fn code_query_cli_receipt(state: &Path, root: &Path, local: bool, path: &str) -> Value {
     let mut query = hidden_command(symforge_bin());
     query.env("SYMFORGE_HOME", state).current_dir(root);
@@ -474,6 +521,7 @@ missing = symbol_context(name='ghost_fn_xyz')
 
 #[test]
 fn daemon_and_local_lanes_return_identical_notes() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.blocking_lock();
     let repo = build_fixture_repo();
     let daemon_home = TempDir::new().expect("daemon home");
     let control_state = ControlStateDir::new(daemon_home.path().to_path_buf());
