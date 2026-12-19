@@ -427,8 +427,8 @@ fn same_publication(
     snapshot: &super::embed_query::EmbeddedQuerySnapshot,
 ) -> bool {
     let view = source.runtime_view();
-    Arc::ptr_eq(&shared.published_generation(), &snapshot.generation)
-        && view.phase == SourceRuntimePhase::Current
-        && view.current_publication_identity.as_deref()
-            == Some(snapshot.publication_identity.as_str())
+    let published = shared.published_generation();
+    view.phase == SourceRuntimePhase::Current
+        && published.content_generation == snapshot.generation.content_generation
+        && published.project_generation == snapshot.generation.project_generation
 }
