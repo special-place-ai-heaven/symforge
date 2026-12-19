@@ -611,7 +611,16 @@ fn rename_lost_publish_race(error: &io::Error) -> bool {
     ) || (cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied)
 }
 
+/// Number of claim-marker `create_new` attempts this process has made. Read by
+/// tests that must know whether an error was retried (#1128), instead of
+/// inferring a retry from elapsed time.
+#[cfg(test)]
+static CLAIM_MARKER_CREATE_ATTEMPTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 fn open_claim_marker(marker: &std::path::Path) -> io::Result<std::fs::File> {
+    #[cfg(test)]
+    CLAIM_MARKER_CREATE_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     #[cfg(any(test, feature = "__test-internals"))]
     if let Some(raw) = std::env::var_os("SYMFORGE_TEST_CLAIM_MARKER_RAW_OS_ERROR")
         && let Some(code) = raw
@@ -1924,10 +1933,9 @@ mod tests {
         let store = FileReplayStore::open_in(std::path::PathBuf::from(state)).unwrap();
         let request = RequestHash::for_tool_request("checkpoint_now", &json!({})).unwrap();
         let key = IdempotencyKey::new("raw-os-error-key").unwrap();
-        let started = std::time::Instant::now();
         let result = store.check_or_reserve(&key, &request);
-        let elapsed = started.elapsed();
-        eprintln!("unix_raw_os_error_five_elapsed={elapsed:?} limit=150ms");
+        let attempts = CLAIM_MARKER_CREATE_ATTEMPTS.load(std::sync::atomic::Ordering::SeqCst);
+        eprintln!("unix_raw_os_error_five_claim_marker_create_attempts={attempts}");
         match result {
             Err(IdempotencyError::Io(error)) => {
                 assert_eq!(
@@ -1940,9 +1948,9 @@ mod tests {
                 panic!("raw OS error 5 from create_new(.claim) must stay fatal, got {other:?}")
             }
         }
-        assert!(
-            elapsed < std::time::Duration::from_millis(150),
-            "fatal raw OS error 5 was treated as contention and retried for {elapsed:?}"
+        assert_eq!(
+            attempts, 1,
+            "fatal raw OS error 5 was treated as contention and retried ({attempts} create attempts)"
         );
     }
 

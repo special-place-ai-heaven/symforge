@@ -310,6 +310,10 @@ async fn run_periodic_checkpoint(server: &protocol::SymForgeServer, interval: st
 }
 
 fn run_daemon() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    if std::env::var_os(daemon::DAEMON_SPAWN_RELAY_ENV).is_some() {
+        return daemon::spawn_daemon_from_relay();
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         // Default worker_threads = num_cpus. Tool handlers that acquire

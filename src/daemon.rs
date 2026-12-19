@@ -4714,6 +4714,53 @@ fn daemon_autospawn_disabled() -> bool {
         .unwrap_or(false)
 }
 
+/// Windows-only environment marker for the short-lived spawn relay (#1115).
+#[cfg(windows)]
+pub(crate) const DAEMON_SPAWN_RELAY_ENV: &str = "SYMFORGE_DAEMON_SPAWN_RELAY";
+
+fn daemon_child_command(current_exe: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(current_exe);
+    if std::env::var_os(DAEMON_IDLE_SHUTDOWN_ENV).is_none() {
+        command.env(
+            DAEMON_IDLE_SHUTDOWN_ENV,
+            DEFAULT_DAEMON_IDLE_SHUTDOWN_SECS.to_string(),
+        );
+    }
+    command
+        .arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+#[cfg(windows)]
+fn configure_windows_detached_no_window(command: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+    stop_std_handle_inheritance();
+}
+
+/// Runs in the short-lived relay process spawned by [`spawn_daemon_process`]
+/// on Windows: spawn the real daemon and exit at once so its parent pid dies.
+#[cfg(windows)]
+pub(crate) fn spawn_daemon_from_relay() -> anyhow::Result<()> {
+    let current_exe = std::env::current_exe().context("locating current symforge executable")?;
+    let mut command = daemon_child_command(&current_exe);
+    command.env_remove(DAEMON_SPAWN_RELAY_ENV);
+    configure_windows_detached_no_window(&mut command);
+    let child = command
+        .spawn()
+        .context("spawning detached symforge daemon from spawn relay")?;
+    // Drop the handle without waiting: the daemon outlives this relay, and
+    // the relay must exit immediately to leave the spawner's process tree.
+    drop(child);
+    Ok(())
+}
+
 /// Spawn `executable daemon` detached; `None` spawns this process's own binary.
 fn spawn_daemon_process(executable: Option<&Path>) -> anyhow::Result<()> {
     let current_exe = match executable {
@@ -4749,36 +4796,31 @@ fn spawn_daemon_process(executable: Option<&Path>) -> anyhow::Result<()> {
             "daemon auto-spawn disabled by {DAEMON_AUTOSPAWN_ENV}; start `symforge daemon` explicitly"
         );
     }
-    let mut command = std::process::Command::new(current_exe);
-    if std::env::var_os(DAEMON_IDLE_SHUTDOWN_ENV).is_none() {
-        command.env(
-            DAEMON_IDLE_SHUTDOWN_ENV,
-            DEFAULT_DAEMON_IDLE_SHUTDOWN_SECS.to_string(),
-        );
-    }
-    command
-        .arg("daemon")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
-        stop_std_handle_inheritance();
+        // #1115: taskkill /T walks parent-pid links. Spawn a short-lived relay
+        // (this same binary) that spawns the daemon and exits at once, so the
+        // daemon's parent pid is dead and a tree kill of the connector cannot
+        // reach it.
+        let mut relay = daemon_child_command(&current_exe);
+        relay.env(DAEMON_SPAWN_RELAY_ENV, "1");
+        configure_windows_detached_no_window(&mut relay);
+        let child = relay.spawn().context("spawning detached symforge daemon")?;
+        crate::process_util::reap_in_background(child);
+        Ok(())
     }
 
-    let child = command
-        .spawn()
-        .context("spawning detached symforge daemon")?;
-    // A spawned daemon that loses the bind race (another daemon already owns
-    // this home) exits at once; collect it so it is not left a zombie (#877).
-    crate::process_util::reap_in_background(child);
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        let mut command = daemon_child_command(&current_exe);
+        let child = command
+            .spawn()
+            .context("spawning detached symforge daemon")?;
+        // A spawned daemon that loses the bind race (another daemon already owns
+        // this home) exits at once; collect it so it is not left a zombie (#877).
+        crate::process_util::reap_in_background(child);
+        Ok(())
+    }
 }
 
 /// A Windows child inherits EVERY inheritable handle of its parent, not just
