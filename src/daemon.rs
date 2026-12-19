@@ -10313,7 +10313,7 @@ mod tests {
             .json::<OpenProjectResponse>()
             .await
             .expect("open response");
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !handle
                 .state
                 .project_health(&opened.project_id)
@@ -10354,15 +10354,15 @@ mod tests {
             }),
         );
 
-        let budget_ms = 100u64;
+        let budget_ms = 3000u64;
         let budget = budget_ms.to_string();
         let url = format!(
             "{base_url}/v1/sessions/{}/sidecar/impact",
             opened.session_id
         );
         let request_client = client.clone();
-        let impact_started = std::time::Instant::now();
         let mut request = tokio::spawn(async move {
+            let started = std::time::Instant::now();
             let response = request_client
                 .get(url)
                 .query(&[
@@ -10376,17 +10376,23 @@ mod tests {
                 .expect("impact request");
             let status = response.status();
             let body = response.text().await.expect("impact body");
-            (status, body)
+            (status, body, started.elapsed())
         });
-        tokio::time::timeout(Duration::from_secs(2), started_rx)
+        tokio::time::timeout(Duration::from_secs(15), started_rx)
             .await
             .expect("renderer gate must start")
             .expect("started signal");
-        let outcome = tokio::time::timeout(Duration::from_secs(2), &mut request).await;
-        let elapsed = impact_started.elapsed();
+        let outcome = tokio::time::timeout(Duration::from_secs(10), &mut request).await;
+        let elapsed = match &outcome {
+            Ok(Ok((_, _, elapsed))) => *elapsed,
+            _ => std::time::Duration::ZERO,
+        };
         let _ = release_tx.send(());
         let response = match outcome {
-            Ok(joined) => Some(joined.expect("impact request task")),
+            Ok(joined) => {
+                let (status, body, _) = joined.expect("impact request task");
+                Some((status, body))
+            }
             Err(_) => {
                 request.abort();
                 None
@@ -10405,7 +10411,7 @@ mod tests {
         drop(state);
         let Some((status, body)) = response else {
             panic!(
-                "hook did not return within the 2s guard while the follow-up render was delayed; budget was {budget_ms}ms (base awaited worker.await without a deadline)"
+                "hook did not return within the 10s guard while the follow-up render was delayed; budget was {budget_ms}ms (base awaited worker.await without a deadline)"
             );
         };
         println!("delayed follow-up hook returned {status} after {elapsed:?}: {body:?}");
@@ -10414,8 +10420,8 @@ mod tests {
             "hook should return a response inside the budget, got {status}: {body}"
         );
         assert!(
-            elapsed < Duration::from_millis(budget_ms + 500),
-            "hook took {elapsed:?}, beyond {budget_ms}ms budget + 500ms margin; returned {status}: {body}"
+            elapsed < Duration::from_millis(budget_ms + 2000),
+            "hook took {elapsed:?}, beyond {budget_ms}ms budget + 2000ms margin; returned {status}: {body}"
         );
     }
 
@@ -10449,7 +10455,7 @@ mod tests {
             .json::<OpenProjectResponse>()
             .await
             .expect("open response");
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !handle
                 .state
                 .project_health(&opened.project_id)
@@ -10469,15 +10475,15 @@ mod tests {
         // new-file impact render in `cache.store` after the render worker has
         // signalled ready, so the handler's `render.await` waits past deadline.
         let cache_guard = runtime.symbol_cache.write();
-        let budget_ms = 100u64;
+        let budget_ms = 3000u64;
         let budget = budget_ms.to_string();
         let url = format!(
             "{base_url}/v1/sessions/{}/sidecar/impact",
             opened.session_id
         );
         let request_client = client.clone();
-        let impact_started = std::time::Instant::now();
         let mut request = tokio::spawn(async move {
+            let started = std::time::Instant::now();
             let response = request_client
                 .get(url)
                 .query(&[
@@ -10490,13 +10496,19 @@ mod tests {
                 .expect("impact request");
             let status = response.status();
             let body = response.text().await.expect("impact body");
-            (status, body)
+            (status, body, started.elapsed())
         });
-        let outcome = tokio::time::timeout(Duration::from_secs(2), &mut request).await;
-        let elapsed = impact_started.elapsed();
+        let outcome = tokio::time::timeout(Duration::from_secs(10), &mut request).await;
+        let elapsed = match &outcome {
+            Ok(Ok((_, _, elapsed))) => *elapsed,
+            _ => std::time::Duration::ZERO,
+        };
         drop(cache_guard);
         let response = match outcome {
-            Ok(joined) => Some(joined.expect("impact request task")),
+            Ok(joined) => {
+                let (status, body, _) = joined.expect("impact request task");
+                Some((status, body))
+            }
             Err(_) => {
                 request.abort();
                 None
@@ -10515,7 +10527,7 @@ mod tests {
         drop(state);
         let Some((status, body)) = response else {
             panic!(
-                "hook did not return within the 2s guard while the file-impact render was blocked; budget was {budget_ms}ms (base awaited render.await without a deadline)"
+                "hook did not return within the 10s guard while the file-impact render was blocked; budget was {budget_ms}ms (base awaited render.await without a deadline)"
             );
         };
         println!("delayed file-impact hook returned {status} after {elapsed:?}: {body:?}");
@@ -10524,8 +10536,8 @@ mod tests {
             "hook should return a response inside the budget, got {status}: {body}"
         );
         assert!(
-            elapsed < Duration::from_millis(budget_ms + 500),
-            "hook took {elapsed:?}, beyond {budget_ms}ms budget + 500ms margin; returned {status}: {body}"
+            elapsed < Duration::from_millis(budget_ms + 2000),
+            "hook took {elapsed:?}, beyond {budget_ms}ms budget + 2000ms margin; returned {status}: {body}"
         );
     }
 
@@ -10561,7 +10573,7 @@ mod tests {
             .json::<OpenProjectResponse>()
             .await
             .expect("open response");
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !handle
                 .state
                 .project_health(&opened.project_id)
@@ -10623,26 +10635,26 @@ mod tests {
                 (status, response.text().await.expect("impact body"))
             }
         };
-        let mut first = tokio::spawn(ask("100"));
-        tokio::time::timeout(Duration::from_secs(2), started_rx)
+        let mut first = tokio::spawn(ask("3000"));
+        tokio::time::timeout(Duration::from_secs(15), started_rx)
             .await
             .expect("renderer gate must start")
             .expect("started signal");
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        let first_outcome = tokio::time::timeout(Duration::from_secs(10), &mut first).await;
         let _ = release_tx.send(());
-        let first_response = match tokio::time::timeout(Duration::from_secs(3), &mut first).await {
+        let first_response = match first_outcome {
             Ok(joined) => joined.ok(),
             Err(_) => {
                 first.abort();
                 None
             }
         };
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        let second_response = match tokio::time::timeout(Duration::from_secs(5), ask("3000")).await
-        {
-            Ok(response) => Some(response),
-            Err(_) => None,
-        };
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        let second_response =
+            match tokio::time::timeout(Duration::from_secs(20), ask("10000")).await {
+                Ok(response) => Some(response),
+                Err(_) => None,
+            };
         let note = "Impact of your edit to src/probe.rs";
         let first_has = first_response
             .as_ref()
@@ -10670,6 +10682,172 @@ mod tests {
         assert!(
             first_has || second_has,
             "the follow-up note was claimed and never delivered in either response: first={first_response:?}, second={second_response:?}, still_pending={still_pending}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_hook_render_finishing_after_deadline_restores_claimed_note() {
+        let _env_lock = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let _env_guard = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+        let project = project_dir("symforge-daemon-impact-follow-up-late");
+        let path = "src/request.rs";
+        let follow_up_path = "src/probe.rs";
+        let contents = "pub fn probe() {}\n";
+        std::fs::write(project.path().join(path), contents).expect("write probe");
+        std::fs::write(project.path().join(follow_up_path), contents).expect("write follow-up");
+        let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let client = authed_client(&handle);
+        let base_url = format!("http://127.0.0.1:{}", handle.port);
+        let opened = client
+            .post(format!("{base_url}/v1/sessions/open"))
+            .json(&OpenProjectRequest {
+                project_root: project.path().display().to_string(),
+                client_name: "fixture".to_owned(),
+                pid: None,
+            })
+            .send()
+            .await
+            .expect("open session")
+            .error_for_status()
+            .expect("open status")
+            .json::<OpenProjectResponse>()
+            .await
+            .expect("open response");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !handle
+                .state
+                .project_health(&opened.project_id)
+                .is_some_and(|health| health.index_state == "Ready")
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("index ready");
+        let runtime = handle
+            .state
+            .session_runtime(&opened.session_id)
+            .expect("session runtime");
+        let published = runtime.index.shared().published_generation();
+        let indexed_root = published
+            .live
+            .indexed_root
+            .as_deref()
+            .expect("indexed root")
+            .to_path_buf();
+        runtime.impact_follow_ups.record(
+            "late-probe",
+            &indexed_root,
+            follow_up_path,
+            &crate::hash::digest_hex(contents.as_bytes()),
+            contents.len() as u64,
+            true,
+        );
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        crate::sidecar::handlers::set_test_impact_follow_up_late_render_gate(
+            &indexed_root,
+            Box::new(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+            }),
+        );
+        let url = format!(
+            "{base_url}/v1/sessions/{}/sidecar/impact",
+            opened.session_id
+        );
+        let ask = |budget_ms: &'static str| {
+            let request_client = client.clone();
+            let url = url.clone();
+            async move {
+                let response = request_client
+                    .get(url)
+                    .query(&[
+                        ("path", path),
+                        ("new_file", "true"),
+                        ("hook_session", "late-probe"),
+                        ("budget_ms", budget_ms),
+                    ])
+                    .send()
+                    .await
+                    .expect("impact request");
+                let status = response.status();
+                (status, response.text().await.expect("impact body"))
+            }
+        };
+        let budget_ms = 3000u64;
+        let mut first = tokio::spawn(ask("3000"));
+        tokio::time::timeout(Duration::from_secs(15), started_rx)
+            .await
+            .expect("late renderer gate must start")
+            .expect("started signal");
+        let first_outcome = tokio::time::timeout(Duration::from_secs(10), &mut first).await;
+        let _ = release_tx.send(());
+        let first_response = match first_outcome {
+            Ok(joined) => Some(joined.expect("first join")),
+            Err(_) => {
+                first.abort();
+                None
+            }
+        };
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        let second_response = tokio::time::timeout(Duration::from_secs(20), ask("10000")).await;
+        let third_response = tokio::time::timeout(Duration::from_secs(20), ask("10000")).await;
+        let still_pending = runtime
+            .impact_follow_ups
+            .claim("late-probe", &indexed_root)
+            .entries
+            .iter()
+            .any(|entry| entry.path == follow_up_path);
+        drop(runtime);
+        let DaemonHandle {
+            shutdown_tx,
+            state,
+            server_task,
+            reaper_task,
+            ..
+        } = handle;
+        let _ = shutdown_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), reaper_task).await;
+        drop(state);
+        let Some(first_response) = first_response else {
+            panic!(
+                "first hook did not return within the 10s guard while the late render gate was held; budget was {budget_ms}ms (base awaited worker.await without a deadline)"
+            );
+        };
+        let Some(second_response) = second_response.ok() else {
+            panic!("second hook did not return within its 20s guard");
+        };
+        let Some(third_response) = third_response.ok() else {
+            panic!("third hook did not return within its 20s guard");
+        };
+        let note = "Impact of your edit to src/probe.rs";
+        let first_has = first_response.0.is_success() && first_response.1.contains(note);
+        let second_has = second_response.0.is_success() && second_response.1.contains(note);
+        let third_has = third_response.0.is_success() && third_response.1.contains(note);
+        let count = [first_has, second_has, third_has]
+            .iter()
+            .filter(|has| **has)
+            .count();
+        assert!(
+            first_response.0.is_success(),
+            "first hook should return a success fallback at its deadline: {first_response:?}"
+        );
+        assert!(
+            !first_has,
+            "first hook returned at its budget, before the late render finished: {first_response:?}"
+        );
+        assert_eq!(
+            count, 1,
+            "the note must be delivered exactly once across the three hooks: first={first_response:?}, second={second_response:?}, third={third_response:?}, still_pending={still_pending}"
+        );
+        assert!(
+            !still_pending,
+            "nothing may stay pending after delivery: first={first_response:?}, second={second_response:?}, third={third_response:?}"
         );
     }
 

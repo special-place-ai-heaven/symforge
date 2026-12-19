@@ -833,6 +833,10 @@ static TEST_IMPACT_FOLLOW_UP_RENDER_GATES: std::sync::Mutex<Vec<TestImpactFollow
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
+static TEST_IMPACT_FOLLOW_UP_LATE_RENDER_GATES: std::sync::Mutex<Vec<TestImpactFollowUpGate>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
 pub(crate) fn set_test_impact_follow_up_render_gate(
     root: &std::path::Path,
     gate: Box<dyn FnOnce() + Send>,
@@ -844,9 +848,34 @@ pub(crate) fn set_test_impact_follow_up_render_gate(
 }
 
 #[cfg(test)]
+pub(crate) fn set_test_impact_follow_up_late_render_gate(
+    root: &std::path::Path,
+    gate: Box<dyn FnOnce() + Send>,
+) {
+    TEST_IMPACT_FOLLOW_UP_LATE_RENDER_GATES
+        .lock()
+        .unwrap()
+        .push((root.to_path_buf(), gate));
+}
+
+#[cfg(test)]
 fn run_test_impact_follow_up_render_gate(root: &std::path::Path) {
     let gate = {
         let mut pending = TEST_IMPACT_FOLLOW_UP_RENDER_GATES.lock().unwrap();
+        pending
+            .iter()
+            .position(|(path, _)| path == root)
+            .map(|index| pending.swap_remove(index).1)
+    };
+    if let Some(gate) = gate {
+        gate();
+    }
+}
+
+#[cfg(test)]
+fn run_test_impact_follow_up_late_render_gate(root: &std::path::Path) {
+    let gate = {
+        let mut pending = TEST_IMPACT_FOLLOW_UP_LATE_RENDER_GATES.lock().unwrap();
         pending
             .iter()
             .position(|(path, _)| path == root)
@@ -990,6 +1019,8 @@ fn delivered_impact_follow_ups_tracked(
             state.impact_follow_ups.restore(&claimed, entry);
             continue;
         }
+        #[cfg(test)]
+        run_test_impact_follow_up_late_render_gate(&fence.indexed_root);
         let disk = file_impact::DiskObservation::Content {
             hash: entry.content_hash.clone(),
             byte_len: entry.byte_len,
