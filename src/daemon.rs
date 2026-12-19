@@ -1549,6 +1549,50 @@ impl DaemonState {
         Ok(slot)
     }
 
+    /// #1118: a root nested inside (or containing) an already-open project
+    /// would index the same files twice. Return a clear refusal naming the
+    /// open project; equal roots keep their existing same-project reuse path.
+    fn nested_project_root_conflict(&self, target_id: &str, target_root: &Path) -> Option<String> {
+        let projects = self.projects.read();
+        Self::nested_project_root_conflict_in(&projects, target_id, target_root)
+    }
+
+    fn nested_project_root_conflict_in(
+        projects: &HashMap<String, Arc<ProjectSlot>>,
+        target_id: &str,
+        target_root: &Path,
+    ) -> Option<String> {
+        for (existing_id, slot) in projects {
+            if existing_id == target_id {
+                continue;
+            }
+            let existing = slot.metadata.read();
+            let existing_root = existing.canonical_root.as_path();
+            if existing_root == target_root {
+                continue;
+            }
+            if target_root.starts_with(existing_root) {
+                return Some(format!(
+                    "Error: nested_project_root: root {} is inside already-open project '{}' ({}) at {}; use the outer project instead of opening a nested root.",
+                    normalized_path_string(target_root),
+                    existing.project_name,
+                    existing_id,
+                    normalized_path_string(existing_root),
+                ));
+            }
+            if existing_root.starts_with(target_root) {
+                return Some(format!(
+                    "Error: nested_project_root: already-open project '{}' ({}) at {} is inside root {}; open a root that does not contain an open project.",
+                    existing.project_name,
+                    existing_id,
+                    normalized_path_string(existing_root),
+                    normalized_path_string(target_root),
+                ));
+            }
+        }
+        None
+    }
+
     fn project_open_gate(&self, project_id: &str) -> Arc<RwLock<()>> {
         let mut gates = self.open_gates.lock();
         if let Some(gate) = gates.get(project_id).and_then(std::sync::Weak::upgrade) {
@@ -1565,6 +1609,11 @@ impl DaemonState {
         session_id: &str,
         binding: &RootBinding,
     ) -> anyhow::Result<(Arc<ProjectSlot>, bool)> {
+        if let Some(refusal) =
+            self.nested_project_root_conflict(&binding.root_id.0, &binding.canonical_root)
+        {
+            anyhow::bail!("{refusal}");
+        }
         let loaded = std::cell::Cell::new(None);
         let slot =
             self.ensure_project_slot_for_session_with(session_id, &binding.root_id.0, || {
@@ -1631,6 +1680,14 @@ impl DaemonState {
                     let instance = load_project()?;
                     let candidate = Arc::new(ProjectSlot::new(instance));
                     let mut projects = self.projects.write();
+                    let candidate_root = candidate.metadata.read().canonical_root.clone();
+                    if let Some(refusal) = Self::nested_project_root_conflict_in(
+                        &projects,
+                        project_id,
+                        &candidate_root,
+                    ) {
+                        anyhow::bail!("{refusal}");
+                    }
                     let slot =
                         Arc::clone(projects.entry(project_id.to_string()).or_insert(candidate));
                     slot.metadata
@@ -1668,6 +1725,9 @@ impl DaemonState {
         request: &OpenProjectRequest,
         canonical_root: &Path,
     ) -> anyhow::Result<OpenProjectResponse> {
+        if let Some(refusal) = self.nested_project_root_conflict(project_id, canonical_root) {
+            anyhow::bail!("{refusal}");
+        }
         let session_id = format!(
             "session-{}",
             self.next_session_id.fetch_add(1, Ordering::Relaxed)
@@ -2232,6 +2292,11 @@ impl DaemonState {
         if checkout_only
             && let Some(refusal) =
                 checkout_only_refusal(&input, self.loopback_read_admission_enabled)
+        {
+            return Ok(refusal);
+        }
+        if let Some(refusal) =
+            self.nested_project_root_conflict(&binding.root_id.0, &binding.canonical_root)
         {
             return Ok(refusal);
         }
@@ -12832,7 +12897,7 @@ mod tests {
     }
 
     #[test]
-    fn test_read_paths_choose_deepest_open_root_and_linked_worktree() {
+    fn test_read_paths_resolve_linked_worktree_and_refuse_nested_open_root() {
         use crate::codemode::CodeReadOp;
         let fixture = TempDir::new().unwrap();
         let home = fixture.path().join("repo");
@@ -12894,27 +12959,50 @@ mod tests {
             Ok::<_, crate::codemode::CodeBackendError>((runtime, args))
         };
         assert!(read(&nested.join("lib.rs")).is_err());
-        for root in [&nested, &linked] {
-            state
-                .index_folder_for_session(
-                    &session.session_id,
-                    IndexFolderInput {
-                        path: root.display().to_string(),
-                        idempotency_key: None,
-                        add: Some(true),
-                        allow_protected_root: None,
-                    },
-                )
-                .unwrap();
-        }
-        for (root, marker) in [(&nested, "nested_route"), (&linked, "dirty_linked_route")] {
-            let (runtime, args) = read(&root.join("lib.rs")).unwrap();
-            assert_eq!(runtime.canonical_root, root.canonicalize().unwrap());
-            assert_eq!(args["path"], "lib.rs");
-            let generation = runtime.index.data_plane().published_generation();
-            let file = generation.live.get_file("lib.rs").unwrap();
-            assert!(std::str::from_utf8(&file.content).unwrap().contains(marker));
-        }
+        let nested_open = state
+            .index_folder_for_session(
+                &session.session_id,
+                IndexFolderInput {
+                    path: nested.display().to_string(),
+                    idempotency_key: None,
+                    add: Some(true),
+                    allow_protected_root: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            nested_open.starts_with("Error: nested_project_root:"),
+            "a nested checkout must not be indexed a second time under its outer root: {nested_open}"
+        );
+        assert!(
+            !state
+                .projects
+                .read()
+                .contains_key(&project_key(&nested.canonicalize().unwrap()))
+        );
+        let linked_open = state
+            .index_folder_for_session(
+                &session.session_id,
+                IndexFolderInput {
+                    path: linked.display().to_string(),
+                    idempotency_key: None,
+                    add: Some(true),
+                    allow_protected_root: None,
+                },
+            )
+            .unwrap();
+        assert!(linked_open.starts_with("Indexed "), "{linked_open}");
+        assert!(read(&nested.join("lib.rs")).is_err());
+        let (runtime, args) = read(&linked.join("lib.rs")).unwrap();
+        assert_eq!(runtime.canonical_root, linked.canonicalize().unwrap());
+        assert_eq!(args["path"], "lib.rs");
+        let generation = runtime.index.data_plane().published_generation();
+        let file = generation.live.get_file("lib.rs").unwrap();
+        assert!(
+            std::str::from_utf8(&file.content)
+                .unwrap()
+                .contains("dirty_linked_route")
+        );
         assert!(read(&fixture.path().join("repo-linked-other/lib.rs")).is_err());
         assert_eq!(
             read(Path::new("lib.rs")).unwrap().0.project_id,
@@ -22081,8 +22169,8 @@ mod tests {
         assert!(root.starts_with("Indexed "), "{root}");
         let unmarked = open(subfolder).await;
         assert!(
-            unmarked.starts_with("Indexed "),
-            "an operator add-open without the marker is unchanged: {unmarked}"
+            unmarked.starts_with("Error: nested_project_root:"),
+            "an operator add-open of a nested root is refused without a second index: {unmarked}"
         );
 
         let _ = handle.shutdown_tx.send(());
