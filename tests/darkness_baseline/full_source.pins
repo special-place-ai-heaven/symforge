@@ -544,7 +544,7 @@ c0e9d9801b08df63b39366eb24fb8d0c69ee329f796c7a8c2c468b088b8785cd  protocol/conve
 
 834ffe50aa2d498786f843211f2bdb1bfc7f0742bdbb4fb3f5fa85848487e45a  protocol/deferred_stdio.rs
 
-cc730c024c607a2d71a886b160d996fa4e2bb2bfb9e38e1a8ba30e35f714f371  protocol/edit.rs
+551af1365daab966a8eb48a95a24b2ae99892140709bd860a06680b695fa242d  protocol/edit.rs
 
 753072fe693836a65b7e8d78ed8f0b4263fa595dc211f1e584f6a811eeb39feb  protocol/edit_format.rs
 
