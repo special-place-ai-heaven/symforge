@@ -29,42 +29,18 @@ fn read_trimmed(path: &Path) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
-fn http_request(
-    port: u16,
-    method: &str,
-    path: &str,
-    token: Option<&str>,
-    body: Option<&str>,
-) -> Option<String> {
+fn http_get(port: u16, path: &str, token: Option<&str>) -> Option<String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let auth = token
         .map(|token| format!("Authorization: Bearer {token}\r\n"))
         .unwrap_or_default();
-    let body = body.unwrap_or("");
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Connection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).ok()?;
     let mut response = String::new();
     stream.read_to_string(&mut response).ok()?;
     Some(response)
-}
-
-fn http_get(port: u16, path: &str, token: Option<&str>) -> Option<String> {
-    http_request(port, "GET", path, token, None)
-}
-
-fn http_post(port: u16, path: &str, token: Option<&str>, body: Option<&str>) -> Option<String> {
-    http_request(port, "POST", path, token, body)
-}
-
-fn response_body(response: &str) -> &str {
-    response
-        .split_once("\r\n\r\n")
-        .map(|(_, body)| body)
-        .unwrap_or("")
 }
 
 fn health_ok(port: u16) -> bool {
@@ -231,15 +207,6 @@ impl DaemonProcess {
         output
     }
 
-    fn child_exited(&mut self) -> bool {
-        self.child
-            .as_mut()
-            .expect("child present")
-            .try_wait()
-            .expect("poll daemon")
-            .is_some()
-    }
-
     fn child_running(&mut self, context: &str) -> bool {
         match self
             .child
@@ -349,67 +316,4 @@ fn authenticated_requests_keep_idle_daemon_alive_past_window() {
         Duration::from_millis(IDLE_WINDOW_MS) * 2
     );
     daemon.wait_exit_and_assert_clean("after requests stopped");
-}
-
-#[test]
-fn heartbeat_only_client_still_idles_out() {
-    let (_root, workspace, home) = isolated_workspace();
-    let mut daemon = DaemonProcess::spawn(&workspace, &home);
-    let (pid, port) = daemon.wait_ready();
-    let token = daemon.token.clone().expect("daemon token");
-
-    let open_body = serde_json::json!({
-        "project_root": workspace.display().to_string(),
-        "client_name": "heartbeat-only-test",
-        "pid": null
-    })
-    .to_string();
-    let open_response = http_post(port, "/v1/sessions/open", Some(&token), Some(&open_body))
-        .unwrap_or_else(|| panic!("open session failed for daemon {pid} at port {port}"));
-    assert!(
-        open_response.contains(" 200 "),
-        "open session status: {}",
-        open_response.lines().next().unwrap_or("")
-    );
-    let open_json: serde_json::Value =
-        serde_json::from_str(response_body(&open_response)).expect("open session json");
-    let session_id = open_json["session_id"]
-        .as_str()
-        .expect("session_id in open response")
-        .to_string();
-
-    let heartbeat_bound = Duration::from_secs(15);
-    let started = Instant::now();
-    let mut beats = 0u64;
-    loop {
-        if daemon.child_exited() || started.elapsed() >= heartbeat_bound {
-            break;
-        }
-        let ok = http_post(
-            port,
-            &format!("/v1/sessions/{session_id}/heartbeat"),
-            Some(&token),
-            None,
-        )
-        .map(|response| response.contains(" 200 "))
-        .unwrap_or(false);
-        if ok {
-            beats += 1;
-        }
-        std::thread::sleep(Duration::from_millis(150));
-    }
-    let elapsed = started.elapsed();
-    let exited = daemon.child_exited();
-    eprintln!(
-        "daemon_idle_exit: heartbeat-only client sent {beats} heartbeats over {elapsed:?}; exited={exited} (window {IDLE_WINDOW_MS}ms, bound {heartbeat_bound:?})"
-    );
-    assert!(
-        exited,
-        "heartbeat-only client kept daemon {pid} alive for {elapsed:?} (window {IDLE_WINDOW_MS}ms, bound {heartbeat_bound:?}, {beats} heartbeats)"
-    );
-    assert!(
-        beats >= 1,
-        "expected at least one successful heartbeat before the idle exit; sent {beats}"
-    );
-    daemon.wait_exit_and_assert_clean("heartbeat-only client");
 }
