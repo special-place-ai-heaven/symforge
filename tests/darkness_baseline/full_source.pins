@@ -424,7 +424,7 @@ fe062e58c7da2ce6def721e0ca804be49181b396bfa32d88cbd04d5720ffce60  live_index/kno
 
 31c8bdec782769fd3ac350aff34a56a62f015c05abcdda9da4ba40eca26622b1  live_index/mod.rs
 
-6c900d9c6e5de4b96288472cc00887327edb1c758e4aba87172319298c989bed  live_index/persist.rs
+be8929dff565b09a61bdcff4cd8350e9e0d0be5b00c898d52290dcaff793470e  live_index/persist.rs
 
 e9bded0e817f58d773b483af7d58856c956096eb8f4ff71130bd3e47d7b3208f  live_index/qualified_usages.rs
 
