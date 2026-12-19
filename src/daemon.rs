@@ -120,6 +120,18 @@ const SESSION_REAP_TICK_SECS: u64 = 60;
 const PROJECT_IDLE_GRACE: Duration = Duration::from_secs(15 * 60);
 const PROJECT_IDLE_GRACE_ENV: &str = "SYMFORGE_PROJECT_IDLE_GRACE_SECS";
 const MIN_PROJECT_IDLE_GRACE_SECS: u64 = 60;
+/// #1119 test-only seam: shorten the daemon reaper sweep interval to
+/// milliseconds so missing-root drops can be observed within a bound. OFF
+/// unless this env var is set; production never sets it.
+const TEST_REAPER_SWEEP_MS_ENV: &str = "SYMFORGE_TEST_REAPER_SWEEP_MS";
+
+fn reaper_test_sweep_interval() -> Option<Duration> {
+    std::env::var(TEST_REAPER_SWEEP_MS_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map(|ms| Duration::from_millis(ms.max(25)))
+}
 
 /// The idle grace the daemon runs with, plus why an operator value was not
 /// taken as given (refused or raised to the minimum), so health and the log
@@ -420,6 +432,16 @@ pub struct DaemonState {
     /// Resolved once from `SYMFORGE_PROJECT_IDLE_GRACE_SECS`; the sweep and
     /// the idle-projects render read this one value.
     project_idle_grace: ProjectIdleGrace,
+    /// #1119: recently dropped projects whose root directory no longer exists,
+    /// keyed by project id, so later reads return a clear error instead of a
+    /// generic "not open" / stale-looking result.
+    vanished_projects: RwLock<HashMap<String, VanishedProject>>,
+}
+
+#[derive(Clone, Debug)]
+struct VanishedProject {
+    canonical_root: PathBuf,
+    project_name: String,
 }
 
 struct AuthenticatedActivityGuard {
@@ -1320,6 +1342,7 @@ impl DaemonState {
             active_authenticated_requests: AtomicU64::new(0),
             idle_shutdown: tokio::sync::Notify::new(),
             project_idle_grace: ProjectIdleGrace::from_env(),
+            vanished_projects: RwLock::new(HashMap::new()),
         }
     }
 
@@ -1674,6 +1697,7 @@ impl DaemonState {
         );
         let now = SystemTime::now();
         let slot = self.ensure_project_slot_for_session(&session_id, project_id, canonical_root)?;
+        self.vanished_projects.write().remove(project_id);
 
         // The session id pins the winning slot before activation begins, so close
         // cannot reap it while watcher startup runs outside the registry lock.
@@ -1888,6 +1912,102 @@ impl DaemonState {
             release_freed_heap();
         }
         count
+    }
+
+    /// #1119: error text for a read targeting a project whose root directory
+    /// was deleted and whose slot was dropped by the reaper.
+    fn vanished_project_error(&self, selector: &str) -> Option<String> {
+        let vanished = self.vanished_projects.read();
+        if let Some(entry) = vanished.get(selector) {
+            return Some(format!(
+                "project '{selector}' root no longer exists: {}; it was dropped from the daemon",
+                entry.canonical_root.display()
+            ));
+        }
+        let mut name_matches: Vec<(&String, &VanishedProject)> = vanished
+            .iter()
+            .filter(|(_, entry)| entry.project_name == selector)
+            .collect();
+        if name_matches.len() == 1 {
+            let (id, entry) = name_matches.remove(0);
+            return Some(format!(
+                "project '{selector}' ({id}) root no longer exists: {}; it was dropped from the daemon",
+                entry.canonical_root.display()
+            ));
+        }
+        None
+    }
+
+    /// #1119: drop every loaded project whose root directory no longer exists,
+    /// even while sessions are still bound to it. Detaches the project from
+    /// every session's working set/servers, stops its watcher/background work,
+    /// records a vanished tombstone for clear later-read errors, and releases
+    /// orphaned bases/heap. Returns how many projects were dropped.
+    fn reap_missing_root_projects(&self) -> usize {
+        let missing: Vec<(String, PathBuf, String)> = {
+            let projects = self.projects.read();
+            projects
+                .iter()
+                .filter_map(|(project_id, slot)| {
+                    let meta = slot.metadata.read();
+                    (!meta.canonical_root.exists()).then(|| {
+                        (
+                            project_id.clone(),
+                            meta.canonical_root.clone(),
+                            meta.project_name.clone(),
+                        )
+                    })
+                })
+                .collect()
+        };
+        if missing.is_empty() {
+            return 0;
+        }
+        let missing_ids: HashSet<String> = missing.iter().map(|(id, _, _)| id.clone()).collect();
+        {
+            let mut vanished = self.vanished_projects.write();
+            for (id, root, name) in &missing {
+                vanished.insert(
+                    id.clone(),
+                    VanishedProject {
+                        canonical_root: root.clone(),
+                        project_name: name.clone(),
+                    },
+                );
+            }
+        }
+        {
+            let mut sessions = self.sessions.write();
+            for session in sessions.values_mut() {
+                session.servers.retain(|id, _| !missing_ids.contains(id));
+                session
+                    .read_path_servers
+                    .retain(|id, _| !missing_ids.contains(id));
+                let mut ws = session.working_set.write();
+                for id in &missing_ids {
+                    ws.remove(id);
+                }
+            }
+        }
+        let removed: Vec<Arc<ProjectSlot>> = {
+            let mut projects = self.projects.write();
+            missing_ids
+                .iter()
+                .filter_map(|id| projects.remove(id))
+                .collect()
+        };
+        for slot in &removed {
+            slot.stop();
+        }
+        if !removed.is_empty() {
+            self.gc_orphaned_bases();
+            release_freed_heap();
+            tracing::info!(
+                dropped = removed.len(),
+                "dropped projects whose root directory no longer exists"
+            );
+        }
+        removed.len()
     }
 
     /// Whether a loaded project has no session: it is inside its idle grace,
@@ -2471,6 +2591,7 @@ impl DaemonState {
             .write()
             .session_ids
             .insert(session_id.to_string());
+        self.vanished_projects.write().remove(project_id);
         let attached = match self.sessions.write().get_mut(session_id) {
             Some(session) => {
                 let replace_server = session
@@ -2643,6 +2764,9 @@ impl DaemonState {
                             }
                         }
                     }
+                    if let Some(message) = self.vanished_project_error(selector) {
+                        return Err(message);
+                    }
                     candidates.sort();
                     match matches.len() {
                         1 => matches.remove(0),
@@ -2665,12 +2789,21 @@ impl DaemonState {
             }
         };
 
-        let server = session.servers.get(&target_id).cloned().ok_or_else(|| {
-            format!(
-                "project '{target_id}' has no session server; reopen it with \
-                 index_folder(path=...)"
-            )
-        })?;
+        let server = match session.servers.get(&target_id).cloned() {
+            Some(server) => server,
+            None => {
+                if let Some(entry) = self.vanished_projects.read().get(&target_id) {
+                    return Err(format!(
+                        "project '{target_id}' root no longer exists: {}; it was dropped from the daemon",
+                        entry.canonical_root.display()
+                    ));
+                }
+                return Err(format!(
+                    "project '{target_id}' has no session server; reopen it with \
+                     index_folder(path=...)"
+                ));
+            }
+        };
         self.runtime_from_session(&session, &target_id, server)
     }
 
@@ -4621,6 +4754,13 @@ async fn sweep_sessions_off_thread(
             state.reap_expired_sessions(ttl),
             state.reap_dead_pid_sessions(STALE_SESSION_HEARTBEAT),
         );
+        let dropped_missing = state.reap_missing_root_projects();
+        if dropped_missing > 0 {
+            tracing::info!(
+                dropped_missing,
+                "reaper dropped projects with missing roots"
+            );
+        }
         let grace = state.project_idle_grace.grace;
         let unloaded = state.unload_idle_projects(grace);
         if unloaded > 0 {
@@ -6290,14 +6430,19 @@ pub async fn spawn_daemon_at(
     );
     let reaper_state = Arc::downgrade(&state);
     let reaper_task = tokio::spawn(async move {
-        let mut period_secs = (ttl.as_secs() / 4)
-            .clamp(10, 600)
-            .min(SESSION_REAP_TICK_SECS);
+        let mut period = tokio::time::Duration::from_secs(
+            (ttl.as_secs() / 4)
+                .clamp(10, 600)
+                .min(SESSION_REAP_TICK_SECS),
+        );
         if let Some(idle) = idle_shutdown_after {
             // Sweep at least 4x per idle window so shutdown is not overly late.
-            period_secs = period_secs.min((idle.as_secs() / 4).max(10));
+            period = period.min((idle / 4).max(tokio::time::Duration::from_secs(10)));
         }
-        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(period_secs));
+        if let Some(test_sweep) = reaper_test_sweep_interval() {
+            period = period.min(test_sweep);
+        }
+        let mut interval = tokio::time::interval(period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Fire the idle notification at most once per idle stretch; keep
         // reaping afterwards for embedders that ignore the notification.
@@ -24645,5 +24790,126 @@ mod tests {
         );
         assert_eq!(published.local_empty_reason, None);
         assert!(!job.background.failed.load(Ordering::Acquire));
+    }
+
+    // #1119 - drop projects whose root directory was deleted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reaper_drops_project_with_deleted_root_and_read_reports_root_gone() {
+        let _guard = env_lock().await;
+        let home = TempDir::new().expect("daemon home");
+        let _home_env = EnvVarGuard::set("SYMFORGE_HOME", home.path());
+        {
+            let _unset = EnvVarGuard::unset(TEST_REAPER_SWEEP_MS_ENV);
+            assert!(
+                reaper_test_sweep_interval().is_none(),
+                "test sweep seam must be OFF by default"
+            );
+        }
+        let _sweep = EnvVarGuard::set_str(TEST_REAPER_SWEEP_MS_ENV, "100");
+        assert_eq!(
+            reaper_test_sweep_interval(),
+            Some(Duration::from_millis(100))
+        );
+
+        let project_a = project_dir("symforge-missing-root-a");
+        let project_b = project_dir("symforge-missing-root-b");
+        std::fs::write(
+            project_a.path().join("src").join("a.rs"),
+            "pub fn a() -> i32 { 1 }\n",
+        )
+        .expect("write a.rs");
+        std::fs::write(
+            project_b.path().join("src").join("b.rs"),
+            "pub fn b() -> i32 { 2 }\n",
+        )
+        .expect("write b.rs");
+
+        let handle = spawn_test_daemon("127.0.0.1", home.path())
+            .await
+            .expect("spawn isolated daemon");
+        let state = Arc::clone(&handle.state);
+        let session = state
+            .open_project_session(OpenProjectRequest {
+                project_root: project_a.path().display().to_string(),
+                client_name: "missing-root".to_string(),
+                pid: None,
+            })
+            .expect("open A");
+        let id_a = session.project_id.clone();
+        state
+            .index_folder_for_session(
+                &session.session_id,
+                IndexFolderInput {
+                    path: project_b.path().display().to_string(),
+                    idempotency_key: None,
+                    add: Some(true),
+                    allow_protected_root: None,
+                },
+            )
+            .expect("add B");
+        let id_b = project_key(&canonical_project_root(project_b.path()).expect("canonical b"));
+
+        let (weak_a, stop_a) = {
+            let projects = state.projects.read();
+            let slot = projects.get(&id_a).expect("A loaded");
+            let meta = slot.metadata.read();
+            (Arc::downgrade(slot), Arc::clone(&meta.stop_token))
+        };
+        assert_eq!(state.projects.read().len(), 2);
+
+        std::fs::remove_dir_all(project_a.path()).expect("delete project A root");
+
+        let bound = Duration::from_secs(10);
+        let started = Instant::now();
+        while state.projects.read().contains_key(&id_a) {
+            assert!(
+                started.elapsed() < bound,
+                "deleted-root project still loaded after {:?} (sweep seam 100ms, bound {bound:?})",
+                started.elapsed()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let elapsed = started.elapsed();
+        eprintln!("missing-root drop: dropped in {elapsed:?} (sweep seam 100ms, bound {bound:?})");
+        assert!(stop_a.load(Ordering::Acquire), "watcher/background stopped");
+        assert!(
+            weak_a.upgrade().is_none(),
+            "project slot memory released once dropped"
+        );
+        {
+            let projects = state.projects.read();
+            assert!(!projects.contains_key(&id_a), "A dropped");
+            assert!(projects.contains_key(&id_b), "existing B root untouched");
+        }
+        assert!(
+            state.sessions.read().contains_key(&session.session_id),
+            "session stays alive while its project is dropped"
+        );
+
+        let active_err = match state.runtime_for_target(&session.session_id, None) {
+            Err(message) => message,
+            Ok(_) => panic!("reading the dropped active project must fail clearly"),
+        };
+        assert!(
+            active_err.contains("root no longer exists"),
+            "active read error must say root no longer exists: {active_err}"
+        );
+        let explicit_err = match state.runtime_for_target(&session.session_id, Some(&id_a)) {
+            Err(message) => message,
+            Ok(_) => panic!("reading the dropped project by id must fail clearly"),
+        };
+        assert!(
+            explicit_err.contains("root no longer exists"),
+            "explicit read error must say root no longer exists: {explicit_err}"
+        );
+        let runtime_b = state
+            .runtime_for_target(&session.session_id, Some(&id_b))
+            .expect("project B with an existing root still reads");
+        assert_eq!(runtime_b.project_id, id_b);
+
+        let _ = state.close_session(&session.session_id);
+        let _ = handle.shutdown_tx.send(());
+        let _ = handle.server_task.await;
+        handle.reaper_task.abort();
     }
 }
