@@ -606,13 +606,12 @@ fn probe_claim_marker(marker: &std::path::Path) -> ClaimMarkerProbe {
 
 fn open_claim_marker(marker: &std::path::Path) -> io::Result<std::fs::File> {
     #[cfg(any(test, feature = "__test-internals"))]
-    if let Some(raw) = std::env::var_os("SYMFORGE_TEST_CLAIM_MARKER_RAW_OS_ERROR") {
-        if let Some(code) = raw
+    if let Some(raw) = std::env::var_os("SYMFORGE_TEST_CLAIM_MARKER_RAW_OS_ERROR")
+        && let Some(code) = raw
             .to_str()
             .and_then(|value| value.trim().parse::<i32>().ok())
-        {
-            return Err(io::Error::from_raw_os_error(code));
-        }
+    {
+        return Err(io::Error::from_raw_os_error(code));
     }
     #[cfg(any(test, feature = "__test-internals"))]
     if let Some(sentinel) = std::env::var_os("SYMFORGE_TEST_CLAIM_MARKER_ACCESS_DENIED_ONCE") {
