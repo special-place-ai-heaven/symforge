@@ -10851,6 +10851,164 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_hook_response_sent_at_deadline_is_delivered_not_lost() {
+        let _env_lock = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let _env_guard = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+        let project = project_dir("symforge-daemon-impact-follow-up-sent-at-deadline");
+        let path = "src/request.rs";
+        let follow_up_path = "src/probe.rs";
+        let contents = "pub fn probe() {}\n";
+        std::fs::write(project.path().join(path), contents).expect("write probe");
+        std::fs::write(project.path().join(follow_up_path), contents).expect("write follow-up");
+        let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let client = authed_client(&handle);
+        let base_url = format!("http://127.0.0.1:{}", handle.port);
+        let opened = client
+            .post(format!("{base_url}/v1/sessions/open"))
+            .json(&OpenProjectRequest {
+                project_root: project.path().display().to_string(),
+                client_name: "fixture".to_owned(),
+                pid: None,
+            })
+            .send()
+            .await
+            .expect("open session")
+            .error_for_status()
+            .expect("open status")
+            .json::<OpenProjectResponse>()
+            .await
+            .expect("open response");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !handle
+                .state
+                .project_health(&opened.project_id)
+                .is_some_and(|health| health.index_state == "Ready")
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("index ready");
+        let runtime = handle
+            .state
+            .session_runtime(&opened.session_id)
+            .expect("session runtime");
+        let published = runtime.index.shared().published_generation();
+        let indexed_root = published
+            .live
+            .indexed_root
+            .as_deref()
+            .expect("indexed root")
+            .to_path_buf();
+        runtime.impact_follow_ups.record(
+            "deadline-probe",
+            &indexed_root,
+            follow_up_path,
+            &crate::hash::digest_hex(contents.as_bytes()),
+            contents.len() as u64,
+            true,
+        );
+        let (worker_started_tx, worker_started_rx) = tokio::sync::oneshot::channel();
+        let (release_worker_tx, release_worker_rx) = std::sync::mpsc::channel::<()>();
+        crate::sidecar::handlers::set_test_impact_follow_up_late_render_gate(
+            &indexed_root,
+            Box::new(move || {
+                let _ = worker_started_tx.send(());
+                let _ = release_worker_rx.recv();
+            }),
+        );
+        let (timeout_entered_tx, timeout_entered_rx) = tokio::sync::oneshot::channel();
+        let (release_timeout_tx, release_timeout_rx) = std::sync::mpsc::channel::<()>();
+        crate::sidecar::handlers::set_test_impact_follow_up_timeout_gate(
+            &indexed_root,
+            Box::new(move || {
+                let _ = timeout_entered_tx.send(());
+                let _ = release_timeout_rx.recv();
+            }),
+        );
+        let (response_sent_tx, response_sent_rx) = tokio::sync::oneshot::channel();
+        crate::sidecar::handlers::set_test_impact_follow_up_after_send_gate(
+            &indexed_root,
+            Box::new(move || {
+                let _ = response_sent_tx.send(());
+            }),
+        );
+        let url = format!(
+            "{base_url}/v1/sessions/{}/sidecar/impact",
+            opened.session_id
+        );
+        let ask = |budget_ms: &'static str| {
+            let request_client = client.clone();
+            let url = url.clone();
+            async move {
+                let response = request_client
+                    .get(url)
+                    .query(&[
+                        ("path", path),
+                        ("new_file", "true"),
+                        ("hook_session", "deadline-probe"),
+                        ("budget_ms", budget_ms),
+                    ])
+                    .send()
+                    .await
+                    .expect("impact request");
+                let status = response.status();
+                (status, response.text().await.expect("impact body"))
+            }
+        };
+        let mut request = tokio::spawn(ask("3000"));
+        tokio::time::timeout(Duration::from_secs(15), worker_started_rx)
+            .await
+            .expect("late render gate must start")
+            .expect("started signal");
+        tokio::time::timeout(Duration::from_secs(15), timeout_entered_rx)
+            .await
+            .expect("timeout drain gate must run")
+            .expect("timeout entered signal");
+        let _ = release_worker_tx.send(());
+        tokio::time::timeout(Duration::from_secs(15), response_sent_rx)
+            .await
+            .expect("response send must complete while receiver is still open")
+            .expect("response sent signal");
+        let _ = release_timeout_tx.send(());
+        let (status, body) = tokio::time::timeout(Duration::from_secs(10), &mut request)
+            .await
+            .expect("hook returns after timeout drain")
+            .expect("request task");
+        let still_pending = runtime
+            .impact_follow_ups
+            .claim("deadline-probe", &indexed_root)
+            .entries
+            .iter()
+            .any(|entry| entry.path == follow_up_path);
+        drop(runtime);
+        let DaemonHandle {
+            shutdown_tx,
+            state,
+            server_task,
+            reaper_task,
+            ..
+        } = handle;
+        let _ = shutdown_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), reaper_task).await;
+        drop(state);
+        let note = "Impact of your edit to src/probe.rs";
+        assert!(status.is_success(), "hook failed: {status}: {body}");
+        assert!(
+            body.contains(note),
+            "a response sent after the deadline but before the receiver drop was lost: {body}"
+        );
+        assert!(
+            !still_pending,
+            "delivered note must not remain queued: {body}"
+        );
+    }
+
     async fn env_lock() -> MutexGuard<'static, ()> {
         ENV_LOCK.lock().await
     }

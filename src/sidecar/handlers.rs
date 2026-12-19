@@ -837,6 +837,14 @@ static TEST_IMPACT_FOLLOW_UP_LATE_RENDER_GATES: std::sync::Mutex<Vec<TestImpactF
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
+static TEST_IMPACT_FOLLOW_UP_TIMEOUT_GATES: std::sync::Mutex<Vec<TestImpactFollowUpGate>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+static TEST_IMPACT_FOLLOW_UP_AFTER_SEND_GATES: std::sync::Mutex<Vec<TestImpactFollowUpGate>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
 pub(crate) fn set_test_impact_follow_up_render_gate(
     root: &std::path::Path,
     gate: Box<dyn FnOnce() + Send>,
@@ -853,6 +861,28 @@ pub(crate) fn set_test_impact_follow_up_late_render_gate(
     gate: Box<dyn FnOnce() + Send>,
 ) {
     TEST_IMPACT_FOLLOW_UP_LATE_RENDER_GATES
+        .lock()
+        .unwrap()
+        .push((root.to_path_buf(), gate));
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_impact_follow_up_timeout_gate(
+    root: &std::path::Path,
+    gate: Box<dyn FnOnce() + Send>,
+) {
+    TEST_IMPACT_FOLLOW_UP_TIMEOUT_GATES
+        .lock()
+        .unwrap()
+        .push((root.to_path_buf(), gate));
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_impact_follow_up_after_send_gate(
+    root: &std::path::Path,
+    gate: Box<dyn FnOnce() + Send>,
+) {
+    TEST_IMPACT_FOLLOW_UP_AFTER_SEND_GATES
         .lock()
         .unwrap()
         .push((root.to_path_buf(), gate));
@@ -886,6 +916,34 @@ fn run_test_impact_follow_up_late_render_gate(root: &std::path::Path) {
     }
 }
 
+#[cfg(test)]
+fn run_test_impact_follow_up_timeout_gate(root: &std::path::Path) {
+    let gate = {
+        let mut pending = TEST_IMPACT_FOLLOW_UP_TIMEOUT_GATES.lock().unwrap();
+        pending
+            .iter()
+            .position(|(path, _)| path == root)
+            .map(|index| pending.swap_remove(index).1)
+    };
+    if let Some(gate) = gate {
+        gate();
+    }
+}
+
+#[cfg(test)]
+fn run_test_impact_follow_up_after_send_gate(root: &std::path::Path) {
+    let gate = {
+        let mut pending = TEST_IMPACT_FOLLOW_UP_AFTER_SEND_GATES.lock().unwrap();
+        pending
+            .iter()
+            .position(|(path, _)| path == root)
+            .map(|index| pending.swap_remove(index).1)
+    };
+    if let Some(gate) = gate {
+        gate();
+    }
+}
+
 const HOOK_IMPACT_DEFAULT_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
 const HOOK_IMPACT_MAX_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -902,6 +960,8 @@ async fn with_impact_follow_ups_off_thread(
     }
     let state = state.clone();
     let fence = fence.clone();
+    #[cfg(test)]
+    let test_indexed_root = fence.indexed_root.clone();
     let (ready, wait_for_ready) = tokio::sync::oneshot::channel();
     let (send_text, wait_for_text) = tokio::sync::oneshot::channel::<String>();
     let (send_response, wait_for_response) =
@@ -922,9 +982,10 @@ async fn with_impact_follow_ups_off_thread(
             with_impact_follow_ups_claimed(&state, &fence, &scope, Ok(text), &|| {
                 send_response.is_closed()
             });
-        if send_response.send(response).is_err()
-            && let Some(claimed) = claimed
-        {
+        let send_failed = send_response.send(response).is_err();
+        #[cfg(test)]
+        run_test_impact_follow_up_after_send_gate(&fence.indexed_root);
+        if send_failed && let Some(claimed) = claimed {
             for entry in claimed.entries.iter().cloned() {
                 state.impact_follow_ups.restore(&claimed, entry);
             }
@@ -941,15 +1002,27 @@ async fn with_impact_follow_ups_off_thread(
     if let Err(text) = send_text.send(text) {
         return Ok(text);
     }
-    match tokio::time::timeout_at(deadline, wait_for_response).await {
+    let mut wait_for_response = wait_for_response;
+    match tokio::time::timeout_at(deadline, &mut wait_for_response).await {
         Ok(Ok(response)) => {
             let _ = worker.await;
             response
         }
         Ok(Err(_)) => Err(StatusCode::INTERNAL_SERVER_ERROR),
         Err(_) => {
-            worker.abort();
-            Ok(fallback)
+            #[cfg(test)]
+            run_test_impact_follow_up_timeout_gate(&test_indexed_root);
+            wait_for_response.close();
+            match wait_for_response.try_recv() {
+                Ok(response) => {
+                    let _ = worker.await;
+                    response
+                }
+                Err(_) => {
+                    worker.abort();
+                    Ok(fallback)
+                }
+            }
         }
     }
 }
