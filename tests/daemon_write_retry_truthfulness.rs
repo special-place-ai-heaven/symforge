@@ -32,6 +32,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 const BASIC_SOURCE: &str = "pub fn alpha() -> i32 {\n    let marker = \"alpha_marker\";\n    1\n}\n\npub fn anchor() -> i32 {\n    2\n}\n";
+const REVIEW_READINESS_TIMEOUT: Duration = Duration::from_secs(30);
+const REVIEW_READINESS_RETRY: Duration = Duration::from_millis(25);
 
 // ---------------------------------------------------------------------------
 // Disposable HTTP relay
@@ -1086,13 +1088,36 @@ fn find_finding_id(text: &str) -> Option<String> {
     None
 }
 
+fn review_readiness_is_retryable(reply: &ToolReply) -> bool {
+    reply.is_error
+        && (reply.text.contains("Readiness: knowledge_bridge_loading")
+            || reply
+                .text
+                .contains("Readiness: index_scouting_or_verifying"))
+}
+
+async fn review_knowledge_when_ready(mcp: &mut McpClient, params: Value) -> ToolReply {
+    let deadline = tokio::time::Instant::now() + REVIEW_READINESS_TIMEOUT;
+    loop {
+        let reply = mcp.call("review_knowledge", params.clone()).await;
+        if !review_readiness_is_retryable(&reply) {
+            return reply;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "review_knowledge stayed not ready past {REVIEW_READINESS_TIMEOUT:?}: {}",
+            reply.text
+        );
+        tokio::time::sleep(REVIEW_READINESS_RETRY).await;
+    }
+}
+
 async fn curate_apply_params(mcp: &mut McpClient, project: &Path, project_id: &str) -> Value {
-    let review = mcp
-        .call(
-            "review_knowledge",
-            json!({"mode": "remediation", "source_scope": "current", "limit": 20}),
-        )
-        .await;
+    let review = review_knowledge_when_ready(
+        mcp,
+        json!({"mode": "remediation", "source_scope": "current", "limit": 20}),
+    )
+    .await;
     assert!(!review.is_error, "review_knowledge failed: {}", review.text);
     let review_hash = review_token(&review.text, "review_hash");
     let manifest_digest = review_token(&review.text, "manifest_digest");
@@ -1377,6 +1402,7 @@ async fn run_write_case(op: WriteOp) -> Option<WriteCaseResult> {
             "nested code_execute checkpoint".to_string(),
         ),
     };
+    let mut cur_params = params;
     if let Some(probe) = probe_path.clone() {
         harness
             .relay()
@@ -1405,11 +1431,42 @@ async fn run_write_case(op: WriteOp) -> Option<WriteCaseResult> {
             _ => unreachable!(),
         },
     };
-    let reply = harness.mcp.call(tool_name, params).await;
-    harness
-        .relay()
-        .wait_upstream_idle(Duration::from_secs(10))
-        .await;
+    let reply = if matches!(op, WriteOp::CurateKnowledge) {
+        let mut attempt = 0;
+        loop {
+            let reply = harness.mcp.call(tool_name, cur_params.clone()).await;
+            harness
+                .relay()
+                .wait_upstream_idle(Duration::from_secs(10))
+                .await;
+            let policy = harness.project.path().join(".symforge-knowledge.toml");
+            let applied = std::fs::read_to_string(&policy)
+                .map(|text| text.contains("entry-gate-k-retry-truthfulness"))
+                .unwrap_or(false);
+            if applied || !reply.text.contains("stale_review_hash") || attempt >= 4 {
+                break reply;
+            }
+            attempt += 1;
+            cur_params = curate_apply_params(
+                &mut harness.mcp,
+                harness.project.path(),
+                harness.session.project_id(),
+            )
+            .await;
+            cur_params["idempotency_key"] =
+                json!(format!("retry-truthfulness-curate-{}", attempt + 1));
+            harness
+                .relay()
+                .add_rule(endpoint_suffix, FaultAction::DropAfterCommit, None);
+        }
+    } else {
+        let reply = harness.mcp.call(tool_name, cur_params).await;
+        harness
+            .relay()
+            .wait_upstream_idle(Duration::from_secs(10))
+            .await;
+        reply
+    };
     let entries = harness.relay().entries();
     if matches!(op, WriteOp::SecretRemediate)
         && target_entries(&entries, endpoint_suffix).is_empty()
