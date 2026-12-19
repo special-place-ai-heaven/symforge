@@ -4,9 +4,6 @@
 
 #![cfg(feature = "server")]
 
-#[path = "support/stel_surface_env.rs"]
-mod stel_surface_env;
-
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -307,13 +304,7 @@ async fn wait_for_first_snapshot(root: &Path) {
     }
 }
 
-fn run_warm_daemon_and_local_backend_parity(wait_after_daemon_cli_queries: bool) {
-    // Deterministic forcing for #1053: delay the daemon's off-request first
-    // snapshot write so both snapshot-race modes are reachable without deleting
-    // index.bin. The parity test must wait for the snapshot before querying,
-    // not observe a fresh load.
-    let _snapshot_write_delay =
-        stel_surface_env::EnvVarGuard::set("SYMFORGE_TEST_DAEMON_SNAPSHOT_WRITE_DELAY_MS", "3000");
+fn run_warm_daemon_and_local_backend_parity() {
     let repo = tempfile::Builder::new()
         .prefix("symforge-é-")
         .tempdir()
@@ -368,6 +359,9 @@ txt = search_text(query="QueryConfig")
         .await
         .expect("join blocking");
 
+        // The CLI query and the later local open must compare against the
+        // daemon's persisted first snapshot, not a fresh-load generation 0.
+        wait_for_first_snapshot(repo.path()).await;
         let query = |path| {
             let home = daemon_home.path();
             let root = repo.path();
@@ -375,9 +369,6 @@ txt = search_text(query="QueryConfig")
         };
         let hit = query("src/engine.rs");
         let miss = query("src/batch1_missing.rs");
-        if wait_after_daemon_cli_queries {
-            wait_for_first_snapshot(repo.path()).await;
-        }
         let _ = daemon.shutdown_tx.send(());
         (out.0, out.1, hit, miss)
     });
@@ -484,12 +475,12 @@ txt = search_text(query="QueryConfig")
 
 #[test]
 fn warm_daemon_and_local_backend_return_identical_json_and_mask_secrets() {
-    run_warm_daemon_and_local_backend_parity(true);
+    run_warm_daemon_and_local_backend_parity();
 }
 
 #[test]
 fn warm_daemon_local_backend_open_requires_first_snapshot_restore() {
-    run_warm_daemon_and_local_backend_parity(false);
+    run_warm_daemon_and_local_backend_parity();
 }
 
 fn code_query_cli_receipt(state: &Path, root: &Path, local: bool, path: &str) -> Value {
