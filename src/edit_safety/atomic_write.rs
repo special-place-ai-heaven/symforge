@@ -21,7 +21,14 @@ fn authority_refused(
 }
 
 fn mask_scope(repo_root: &Path, path: &Path, relative: Option<&Path>) -> Option<(PathBuf, String)> {
-    let normalized = |relative: &Path| relative.to_string_lossy().replace('\\', "/");
+    let normalized = |relative: &Path| {
+        let text = relative.to_string_lossy();
+        if cfg!(windows) {
+            text.replace('\\', "/")
+        } else {
+            text.into_owned()
+        }
+    };
     let relative: Option<PathBuf> = relative.map(|relative| {
         relative
             .components()

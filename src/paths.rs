@@ -152,7 +152,7 @@ pub(crate) fn normalize_event_path(abs_path: &Path, repo_root: &Path) -> Option<
 
     relative
         .ok()
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .map(|p| normalized_path_text(&p.to_string_lossy(), cfg!(windows)))
 }
 
 pub(crate) fn normalized_path_text(path_text: &str, windows: bool) -> String {

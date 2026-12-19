@@ -391,10 +391,12 @@ pub(crate) fn is_intra_workspace_path(path: &str) -> bool {
     if path.contains(':') || path.starts_with('/') || path.starts_with('\\') {
         return false;
     }
-    !path
-        .replace('\\', "/")
-        .split('/')
-        .any(|segment| segment == "..")
+    let normalized = if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    };
+    !normalized.split('/').any(|segment| segment == "..")
 }
 pub(crate) fn repo_map_text_for_generation(
     generation: &crate::live_index::PublishedGeneration,
@@ -406,7 +408,11 @@ pub(crate) fn repo_map_text_for_generation(
 /// components, counted from the project root or, when `scope` is given, from `scope`
 /// (files outside it are not part of the map). Root-level files group under `(root)`.
 fn map_dir_key(file_path: &str, scope: Option<&str>, depth: usize) -> Option<String> {
-    let normalized = file_path.replace('\\', "/");
+    let normalized = if cfg!(windows) {
+        file_path.replace('\\', "/")
+    } else {
+        file_path.to_string()
+    };
     let rest = match scope {
         Some(prefix) if normalized == prefix => return Some(prefix.to_string()),
         Some(prefix) => normalized.strip_prefix(prefix)?.strip_prefix('/')?,
@@ -443,7 +449,13 @@ pub(crate) fn repo_map_text_scoped(
     depth: Option<u32>,
 ) -> String {
     let scope = path_scope
-        .map(|p| p.replace('\\', "/"))
+        .map(|p| {
+            if cfg!(windows) {
+                p.replace('\\', "/")
+            } else {
+                p.to_string()
+            }
+        })
         .map(|p| {
             let mut p = p.as_str();
             while let Some(rest) = p.strip_prefix("./") {
