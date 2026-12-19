@@ -543,6 +543,15 @@ fn claim_marker_access_is_race(error: &io::Error) -> bool {
 
 fn open_claim_marker(marker: &std::path::Path) -> io::Result<std::fs::File> {
     #[cfg(any(test, feature = "__test-internals"))]
+    if let Some(raw) = std::env::var_os("SYMFORGE_TEST_CLAIM_MARKER_RAW_OS_ERROR") {
+        if let Some(code) = raw
+            .to_str()
+            .and_then(|value| value.trim().parse::<i32>().ok())
+        {
+            return Err(io::Error::from_raw_os_error(code));
+        }
+    }
+    #[cfg(any(test, feature = "__test-internals"))]
     if let Some(sentinel) = std::env::var_os("SYMFORGE_TEST_CLAIM_MARKER_ACCESS_DENIED_ONCE") {
         match fs::OpenOptions::new()
             .write(true)
@@ -1748,6 +1757,198 @@ mod tests {
                 .count(),
             7
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_os_error_claim_marker_child() {
+        let Ok(state) = std::env::var("SYMFORGE_CLAIM_MARKER_RAW_ERROR_STATE") else {
+            return;
+        };
+        let store = FileReplayStore::open_in(std::path::PathBuf::from(state)).unwrap();
+        let request = RequestHash::for_tool_request("checkpoint_now", &json!({})).unwrap();
+        let key = IdempotencyKey::new("raw-os-error-key").unwrap();
+        let started = std::time::Instant::now();
+        let result = store.check_or_reserve(&key, &request);
+        let elapsed = started.elapsed();
+        match result {
+            Err(IdempotencyError::Io(error)) => {
+                assert_eq!(
+                    error.raw_os_error(),
+                    Some(5),
+                    "unexpected I/O error kind: {error}"
+                );
+            }
+            other => {
+                panic!("raw OS error 5 from create_new(.claim) must stay fatal, got {other:?}")
+            }
+        }
+        assert!(
+            elapsed < std::time::Duration::from_millis(150),
+            "fatal raw OS error 5 was treated as contention and retried for {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_raw_os_error_five_from_claim_marker_create_stays_fatal() {
+        use std::process::Stdio;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("idempotency");
+        let store = FileReplayStore::open_in(state.clone()).unwrap();
+        let mut command = crate::process_util::hidden_command(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "internals::idempotency::tests::raw_os_error_claim_marker_child",
+                "--nocapture",
+            ])
+            .env("SYMFORGE_CLAIM_MARKER_RAW_ERROR_STATE", &state)
+            .env("SYMFORGE_TEST_CLAIM_MARKER_RAW_OS_ERROR", "5")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "raw OS error 5 child failed with status {}; stderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let key = IdempotencyKey::new("raw-os-error-key").unwrap();
+        assert!(
+            !store.key_dir_for_hash(&key.key_hash()).exists(),
+            "fatal raw OS error 5 must not create a reservation"
+        );
+    }
+
+    #[test]
+    fn slow_live_winner_publication_is_awaited_and_replayed() {
+        const SLOW_PUBLISH_HOLD: std::time::Duration = std::time::Duration::from_secs(3);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileReplayStore::open_in(dir.path().join("idempotency")).unwrap();
+        let key = IdempotencyKey::new("slow-publish-key").unwrap();
+        let request = RequestHash::for_tool_request("checkpoint_now", &json!({})).unwrap();
+        let (claimed_tx, claimed_rx) = std::sync::mpsc::channel();
+        let winner_store = store.clone();
+        let winner_key = key.clone();
+        let winner_request = request.clone();
+        let winner = std::thread::spawn(move || {
+            winner_store.check_or_reserve_with_hooks(
+                &winner_key,
+                &winner_request,
+                || {},
+                move || {
+                    claimed_tx.send(()).unwrap();
+                    std::thread::sleep(SLOW_PUBLISH_HOLD);
+                },
+            )
+        });
+        claimed_rx.recv().unwrap();
+        let started = std::time::Instant::now();
+        let loser = store.check_or_reserve(&key, &request);
+        let elapsed = started.elapsed();
+        let winner_result = winner.join().unwrap();
+        assert!(
+            matches!(winner_result, Ok(ReplayDecision::FirstExecution(_))),
+            "slow winner must finish as first execution: {winner_result:?}"
+        );
+        assert!(
+            matches!(loser, Ok(ReplayDecision::Replay(_))),
+            "loser must wait for the finishing live publisher and replay, got {loser:?} after {elapsed:?}"
+        );
+        assert!(store.key_dir_for_hash(&key.key_hash()).exists());
+    }
+
+    #[test]
+    fn crashed_claim_holder_fails_closed_fast() {
+        use std::process::Stdio;
+        const FAST_FAIL: std::time::Duration = std::time::Duration::from_secs(1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("idempotency");
+        let store = FileReplayStore::open_in(state.clone()).unwrap();
+        let mut crash = crate::process_util::hidden_command(std::env::current_exe().unwrap());
+        crash
+            .args([
+                "--exact",
+                "internals::idempotency::tests::reservation_process_child",
+            ])
+            .env("SYMFORGE_RESERVATION_PROCESS_ACTION", "crash")
+            .env("SYMFORGE_RESERVATION_PROCESS_STATE", &state)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        assert_eq!(crash.status().unwrap().code(), Some(73));
+        let key = IdempotencyKey::new("crash-key").unwrap();
+        let request = RequestHash::for_tool_request("checkpoint_now", &json!({})).unwrap();
+        let started = std::time::Instant::now();
+        let result = store.check_or_reserve(&key, &request);
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(result, Err(IdempotencyError::Publishing { .. })),
+            "dead claim holder must fail closed with Publishing, got {result:?}"
+        );
+        assert!(
+            elapsed < FAST_FAIL,
+            "dead claim holder must fail closed fast, took {elapsed:?} (limit {FAST_FAIL:?})"
+        );
+        assert!(!store.key_dir_for_hash(&key.key_hash()).exists());
+    }
+
+    #[test]
+    fn stale_claim_marker_fails_closed_fast() {
+        const FAST_FAIL: std::time::Duration = std::time::Duration::from_secs(1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileReplayStore::open_in(dir.path().join("idempotency")).unwrap();
+        let key = IdempotencyKey::new("stale-claim-key").unwrap();
+        let request = RequestHash::for_tool_request("checkpoint_now", &json!({})).unwrap();
+        let marker = store.records_dir.join(format!("{}.claim", key.key_hash()));
+        fs::write(&marker, request.as_str().as_bytes()).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 60 * 60);
+        let file = fs::OpenOptions::new().write(true).open(&marker).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        drop(file);
+        let started = std::time::Instant::now();
+        let result = store.check_or_reserve(&key, &request);
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(result, Err(IdempotencyError::Publishing { .. })),
+            "stale claim marker must fail closed with Publishing, got {result:?}"
+        );
+        assert!(
+            elapsed < FAST_FAIL,
+            "stale claim marker must fail closed fast, took {elapsed:?} (limit {FAST_FAIL:?})"
+        );
+        assert!(!store.key_dir_for_hash(&key.key_hash()).exists());
+    }
+
+    #[test]
+    fn obstructed_claim_marker_path_reports_io_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileReplayStore::open_in(dir.path().join("idempotency")).unwrap();
+        let key = IdempotencyKey::new("obstructed-claim-marker").unwrap();
+        let request = RequestHash::for_tool_request("checkpoint_now", &json!({})).unwrap();
+        let marker = store.records_dir.join(format!("{}.claim", key.key_hash()));
+        fs::create_dir_all(&marker).unwrap();
+        let started = std::time::Instant::now();
+        let result = store.check_or_reserve(&key, &request);
+        let elapsed = started.elapsed();
+        match result {
+            Err(IdempotencyError::Io(error)) => {
+                assert!(
+                    !error.to_string().is_empty(),
+                    "obstructed claim marker I/O error must name the cause"
+                );
+            }
+            other => panic!(
+                "obstructed .claim path (directory) must report the I/O error instead of Publishing, got {other:?} after {elapsed:?}"
+            ),
+        }
+        assert!(marker.is_dir());
+        assert!(!store.key_dir_for_hash(&key.key_hash()).exists());
     }
 
     #[test]
