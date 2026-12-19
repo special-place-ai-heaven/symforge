@@ -604,6 +604,13 @@ fn probe_claim_marker(marker: &std::path::Path) -> ClaimMarkerProbe {
     }
 }
 
+fn rename_lost_publish_race(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty
+    ) || (cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied)
+}
+
 fn open_claim_marker(marker: &std::path::Path) -> io::Result<std::fs::File> {
     #[cfg(any(test, feature = "__test-internals"))]
     if let Some(raw) = std::env::var_os("SYMFORGE_TEST_CLAIM_MARKER_RAW_OS_ERROR")
@@ -751,7 +758,22 @@ impl FileReplayStore {
         } else {
             match fs::rename(staged.path(), &key_dir) {
                 Ok(()) => Ok(ReplayDecision::FirstExecution(record)),
-                Err(_) if key_dir.exists() => self.replay_or_incomplete(&key_hash, request_hash),
+                Err(error) if key_dir.exists() || rename_lost_publish_race(&error) => {
+                    let deadline = std::time::Instant::now() + CLAIM_MARKER_STARTUP_GRACE;
+                    loop {
+                        if self.key_dir_for_hash(&key_hash).exists() {
+                            match self.replay_or_incomplete(&key_hash, request_hash) {
+                                Err(IdempotencyError::IncompleteReservation { .. })
+                                    if std::time::Instant::now() < deadline => {}
+                                outcome => break outcome,
+                            }
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            break Err(IdempotencyError::Io(error));
+                        }
+                        std::thread::sleep(CLAIM_PUBLICATION_POLL);
+                    }
+                }
                 Err(error) => Err(IdempotencyError::Io(error)),
             }
         };
