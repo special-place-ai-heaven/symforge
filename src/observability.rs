@@ -1,7 +1,219 @@
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use anyhow::Result;
+use parking_lot::Mutex;
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
+/// Size cap for one daemon log file, and the number of rotated backups kept.
+/// 1 MiB per file, 3 backups: daemon.log plus daemon.log.1..3, at most ~4 MiB.
+pub(crate) const DAEMON_LOG_MAX_BYTES: u64 = 1024 * 1024;
+pub(crate) const DAEMON_LOG_ROTATIONS: usize = 3;
+
+static DAEMON_LOG: OnceLock<Arc<RotatingLog>> = OnceLock::new();
+
+/// Small size-capped rotating log shared by the daemon's tracing layer and its
+/// panic hook. Every write redacts registered secrets (the daemon auth token)
+/// before touching the file; environment values are never logged.
+pub(crate) struct RotatingLog {
+    path: PathBuf,
+    max_bytes: u64,
+    rotations: usize,
+    state: Mutex<LogState>,
+    secrets: Mutex<Vec<Vec<u8>>>,
+}
+
+struct LogState {
+    file: Option<File>,
+    size: u64,
+}
+
+impl RotatingLog {
+    pub(crate) fn open(path: PathBuf, max_bytes: u64, rotations: usize) -> io::Result<Arc<Self>> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let size = file.metadata()?.len();
+        Ok(Arc::new(Self {
+            path,
+            max_bytes: max_bytes.max(1),
+            rotations,
+            state: Mutex::new(LogState {
+                file: Some(file),
+                size,
+            }),
+            secrets: Mutex::new(Vec::new()),
+        }))
+    }
+
+    pub(crate) fn register_secret(&self, secret: &str) {
+        if secret.is_empty() {
+            return;
+        }
+        let bytes = secret.as_bytes().to_vec();
+        let mut secrets = self.secrets.lock();
+        if !secrets.iter().any(|known| known == &bytes) {
+            secrets.push(bytes);
+        }
+    }
+
+    pub(crate) fn write_line(&self, line: &str) -> io::Result<()> {
+        self.write_bytes(line.as_bytes())
+    }
+
+    fn write_bytes(&self, bytes: &[u8]) -> io::Result<()> {
+        let mut data = self.redact(bytes);
+        let cap = self.max_bytes.min(usize::MAX as u64) as usize;
+        if data.len() > cap {
+            data.truncate(cap);
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.state.lock();
+        if state.size.saturating_add(data.len() as u64) > self.max_bytes {
+            self.rotate_locked(&mut state)?;
+        }
+        let file = state
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("daemon log file is not open after rotation"))?;
+        file.write_all(&data)?;
+        state.size = state.size.saturating_add(data.len() as u64);
+        Ok(())
+    }
+
+    fn redact(&self, bytes: &[u8]) -> Vec<u8> {
+        let secrets = self.secrets.lock().clone();
+        let mut data = bytes.to_vec();
+        for secret in secrets {
+            data = replace_all(&data, &secret, b"[REDACTED]");
+        }
+        data
+    }
+
+    fn rotate_locked(&self, state: &mut LogState) -> io::Result<()> {
+        // Windows cannot rename a file while a handle is open, so close the
+        // current log before rotating.
+        state.file.take();
+        if self.rotations > 0 {
+            let oldest = rotated_path(&self.path, self.rotations);
+            let _ = std::fs::remove_file(oldest);
+            for index in (1..self.rotations).rev() {
+                let from = rotated_path(&self.path, index);
+                let to = rotated_path(&self.path, index + 1);
+                if from.exists() {
+                    std::fs::rename(from, to)?;
+                }
+            }
+            if self.path.exists() {
+                std::fs::rename(&self.path, rotated_path(&self.path, 1))?;
+            }
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.path)?;
+        state.file = Some(file);
+        state.size = 0;
+        Ok(())
+    }
+}
+
+fn rotated_path(path: &Path, index: usize) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{index}"));
+    PathBuf::from(name)
+}
+
+fn replace_all(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    if needle.is_empty() {
+        return haystack.to_vec();
+    }
+    let mut out = Vec::with_capacity(haystack.len());
+    let mut index = 0;
+    while index < haystack.len() {
+        if haystack[index..].starts_with(needle) {
+            out.extend_from_slice(replacement);
+            index += needle.len();
+        } else {
+            out.push(haystack[index]);
+            index += 1;
+        }
+    }
+    out
+}
+
+#[derive(Clone)]
+struct DaemonLogWriter {
+    log: Arc<RotatingLog>,
+    buffer: Vec<u8>,
+}
+
+impl DaemonLogWriter {
+    fn new(log: Arc<RotatingLog>) -> Self {
+        Self {
+            log,
+            buffer: Vec::new(),
+        }
+    }
+
+    fn flush_buffer(&mut self) -> io::Result<()> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let data = std::mem::take(&mut self.buffer);
+        self.log.write_bytes(&data)
+    }
+}
+
+impl Write for DaemonLogWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.buffer.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_buffer()
+    }
+}
+
+impl Drop for DaemonLogWriter {
+    fn drop(&mut self) {
+        let _ = self.flush_buffer();
+    }
+}
+
+impl<'a> fmt::MakeWriter<'a> for DaemonLogWriter {
+    type Writer = DaemonLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        DaemonLogWriter::new(Arc::clone(&self.log))
+    }
+}
+
 pub fn init_tracing() -> Result<()> {
+    init_tracing_with_daemon_log(None)
+}
+
+/// Initialize daemon tracing with the daemon log file layer (when available)
+/// and install the panic hook that records panics in the same rotating log.
+pub(crate) fn init_daemon_tracing(log: Option<Arc<RotatingLog>>) -> Result<()> {
+    if let Some(log) = log {
+        let _ = DAEMON_LOG.set(Arc::clone(&log));
+        install_daemon_panic_hook(Arc::clone(&log));
+        init_tracing_with_daemon_log(Some(DaemonLogWriter::new(log)))
+    } else {
+        init_tracing_with_daemon_log(None)
+    }
+}
+
+fn init_tracing_with_daemon_log(file_writer: Option<DaemonLogWriter>) -> Result<()> {
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
     let fmt_layer = fmt::layer()
@@ -9,10 +221,18 @@ pub fn init_tracing() -> Result<()> {
         .with_ansi(false)
         .with_target(true)
         .with_thread_ids(true);
+    let file_layer = file_writer.map(|writer| {
+        fmt::layer()
+            .with_writer(writer)
+            .with_ansi(false)
+            .with_target(true)
+            .with_thread_ids(true)
+    });
 
     tracing_subscriber::registry()
         .with(env_filter)
         .with(fmt_layer)
+        .with(file_layer)
         .try_init()
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
 
@@ -23,4 +243,38 @@ pub fn init_tracing() -> Result<()> {
     );
 
     Ok(())
+}
+
+pub(crate) fn register_daemon_log_secret(secret: &str) {
+    if let Some(log) = DAEMON_LOG.get() {
+        log.register_secret(secret);
+    }
+}
+
+fn install_daemon_panic_hook(log: Arc<RotatingLog>) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("<unnamed>");
+        let location = info
+            .location()
+            .map(|place| format!("{}:{}:{}", place.file(), place.line(), place.column()))
+            .unwrap_or_else(|| "<unknown>".to_owned());
+        let message = if let Some(text) = info.payload().downcast_ref::<&str>() {
+            (*text).to_owned()
+        } else if let Some(text) = info.payload().downcast_ref::<String>() {
+            text.clone()
+        } else {
+            "<non-string panic payload>".to_owned()
+        };
+        let message = message.replace(['\n', '\r'], " ");
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or(0);
+        let _ = log.write_line(&format!(
+            "{millis} PANIC thread={name} location={location} message={message}\n"
+        ));
+        previous(info);
+    }));
 }

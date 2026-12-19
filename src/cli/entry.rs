@@ -318,7 +318,8 @@ fn run_daemon() -> anyhow::Result<()> {
         // (up to 512 threads) and don't starve async workers.
         .build()?
         .block_on(async {
-            observability::init_tracing()?;
+            let daemon_log = daemon::open_daemon_log();
+            observability::init_daemon_tracing(daemon_log)?;
             daemon::run_daemon_until_shutdown("127.0.0.1").await
         })
 }
