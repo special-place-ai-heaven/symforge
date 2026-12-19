@@ -213,7 +213,18 @@ const DAEMON_IDLE_SHUTDOWN_ENV: &str = "SYMFORGE_DAEMON_IDLE_SHUTDOWN_SECS";
 // zombies die within ~10 minutes of the last client's death.
 const DEFAULT_DAEMON_IDLE_SHUTDOWN_SECS: u64 = 600;
 
+/// Test-only seam (#1115 idle-exit integration tests): shorten the idle window
+/// to milliseconds so a real daemon process can be observed exiting. OFF unless
+/// this env var is set; production never sets it.
+const TEST_DAEMON_IDLE_WINDOW_MS_ENV: &str = "SYMFORGE_TEST_DAEMON_IDLE_WINDOW_MS";
+
 fn daemon_idle_shutdown_from_env() -> Option<std::time::Duration> {
+    if let Ok(raw) = std::env::var(TEST_DAEMON_IDLE_WINDOW_MS_ENV) {
+        let ms = raw.trim().parse::<u64>().unwrap_or(0);
+        if ms > 0 {
+            return Some(std::time::Duration::from_millis(ms.max(100)));
+        }
+    }
     let value = std::env::var(DAEMON_IDLE_SHUTDOWN_ENV).ok()?;
     let secs = value
         .trim()
@@ -409,7 +420,9 @@ pub struct DaemonState {
     /// Concurrency governor — limits parallel tool calls and enforces timeouts.
     governor: crate::sidecar::governor::RequestGovernor,
     hook_impact_governor: crate::sidecar::governor::RequestGovernor,
-    /// Epoch millis of the last completed AUTHENTICATED request — the idle-shutdown signal.
+    /// Epoch millis of the last completed REAL authenticated request — the
+    /// idle-shutdown signal. Heartbeat requests are excluded so a heartbeat-only
+    /// connector cannot keep an idle daemon alive forever (#1115).
     last_activity_at: AtomicU64,
     /// Authenticated handlers currently in flight. Idle shutdown must not cut
     /// off active writes or long indexing requests.
@@ -1036,6 +1049,31 @@ fn authorize_daemon_request(
     state: &SharedDaemonState,
     headers: &HeaderMap,
 ) -> Result<AuthenticatedActivityGuard, StatusCode> {
+    validate_daemon_token(state, headers)?;
+    // Idle-shutdown signal: only REAL authenticated traffic counts as activity,
+    // so unauthenticated probes and heartbeats cannot keep a zombie daemon alive.
+    state
+        .last_activity_at
+        .store(now_epoch_millis(), Ordering::Relaxed);
+    state
+        .active_authenticated_requests
+        .fetch_add(1, Ordering::Relaxed);
+    Ok(AuthenticatedActivityGuard {
+        state: Arc::clone(state),
+    })
+}
+
+/// Heartbeat authentication: validates the token but does not count as idle
+/// activity or hold the in-flight guard. Heartbeats prove a client process is
+/// alive, not that it is doing real work (#1115).
+fn authorize_daemon_heartbeat(
+    state: &SharedDaemonState,
+    headers: &HeaderMap,
+) -> Result<(), StatusCode> {
+    validate_daemon_token(state, headers)
+}
+
+fn validate_daemon_token(state: &SharedDaemonState, headers: &HeaderMap) -> Result<(), StatusCode> {
     // Fail-closed: the daemon always holds a token (see `DaemonState.auth_token`),
     // so there is no unauthenticated-allow path. A local process that cannot read
     // the 0o600 token file (and has no env pin) can no longer drive the daemon.
@@ -1064,17 +1102,7 @@ fn authorize_daemon_request(
     let expected_digest = crate::hash::digest(expected_token.as_bytes());
     let provided_digest = crate::hash::digest(provided_token.as_bytes());
     if constant_time_eq(&expected_digest, &provided_digest) {
-        // Idle-shutdown signal: only AUTHENTICATED traffic counts as activity,
-        // so unauthenticated probes cannot keep a zombie daemon alive.
-        state
-            .last_activity_at
-            .store(now_epoch_millis(), Ordering::Relaxed);
-        state
-            .active_authenticated_requests
-            .fetch_add(1, Ordering::Relaxed);
-        Ok(AuthenticatedActivityGuard {
-            state: Arc::clone(state),
-        })
+        Ok(())
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
@@ -4708,6 +4736,53 @@ fn daemon_autospawn_disabled() -> bool {
         .unwrap_or(false)
 }
 
+/// Windows-only environment marker for the short-lived spawn relay (#1115).
+#[cfg(windows)]
+pub(crate) const DAEMON_SPAWN_RELAY_ENV: &str = "SYMFORGE_DAEMON_SPAWN_RELAY";
+
+fn daemon_child_command(current_exe: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(current_exe);
+    if std::env::var_os(DAEMON_IDLE_SHUTDOWN_ENV).is_none() {
+        command.env(
+            DAEMON_IDLE_SHUTDOWN_ENV,
+            DEFAULT_DAEMON_IDLE_SHUTDOWN_SECS.to_string(),
+        );
+    }
+    command
+        .arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+#[cfg(windows)]
+fn configure_windows_detached_no_window(command: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+    stop_std_handle_inheritance();
+}
+
+/// Runs in the short-lived relay process spawned by [`spawn_daemon_process`]
+/// on Windows: spawn the real daemon and exit at once so its parent pid dies.
+#[cfg(windows)]
+pub(crate) fn spawn_daemon_from_relay() -> anyhow::Result<()> {
+    let current_exe = std::env::current_exe().context("locating current symforge executable")?;
+    let mut command = daemon_child_command(&current_exe);
+    command.env_remove(DAEMON_SPAWN_RELAY_ENV);
+    configure_windows_detached_no_window(&mut command);
+    let child = command
+        .spawn()
+        .context("spawning detached symforge daemon from spawn relay")?;
+    // Drop the handle without waiting: the daemon outlives this relay, and
+    // the relay must exit immediately to leave the spawner's process tree.
+    drop(child);
+    Ok(())
+}
+
 /// Spawn `executable daemon` detached; `None` spawns this process's own binary.
 fn spawn_daemon_process(executable: Option<&Path>) -> anyhow::Result<()> {
     let current_exe = match executable {
@@ -4743,36 +4818,31 @@ fn spawn_daemon_process(executable: Option<&Path>) -> anyhow::Result<()> {
             "daemon auto-spawn disabled by {DAEMON_AUTOSPAWN_ENV}; start `symforge daemon` explicitly"
         );
     }
-    let mut command = std::process::Command::new(current_exe);
-    if std::env::var_os(DAEMON_IDLE_SHUTDOWN_ENV).is_none() {
-        command.env(
-            DAEMON_IDLE_SHUTDOWN_ENV,
-            DEFAULT_DAEMON_IDLE_SHUTDOWN_SECS.to_string(),
-        );
-    }
-    command
-        .arg("daemon")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
-        stop_std_handle_inheritance();
+        // #1115: taskkill /T walks parent-pid links. Spawn a short-lived relay
+        // (this same binary) that spawns the daemon and exits at once, so the
+        // daemon's parent pid is dead and a tree kill of the connector cannot
+        // reach it.
+        let mut relay = daemon_child_command(&current_exe);
+        relay.env(DAEMON_SPAWN_RELAY_ENV, "1");
+        configure_windows_detached_no_window(&mut relay);
+        let child = relay.spawn().context("spawning detached symforge daemon")?;
+        crate::process_util::reap_in_background(child);
+        Ok(())
     }
 
-    let child = command
-        .spawn()
-        .context("spawning detached symforge daemon")?;
-    // A spawned daemon that loses the bind race (another daemon already owns
-    // this home) exits at once; collect it so it is not left a zombie (#877).
-    crate::process_util::reap_in_background(child);
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        let mut command = daemon_child_command(&current_exe);
+        let child = command
+            .spawn()
+            .context("spawning detached symforge daemon")?;
+        // A spawned daemon that loses the bind race (another daemon already owns
+        // this home) exits at once; collect it so it is not left a zombie (#877).
+        crate::process_util::reap_in_background(child);
+        Ok(())
+    }
 }
 
 /// A Windows child inherits EVERY inheritable handle of its parent, not just
@@ -6290,14 +6360,16 @@ pub async fn spawn_daemon_at(
     );
     let reaper_state = Arc::downgrade(&state);
     let reaper_task = tokio::spawn(async move {
-        let mut period_secs = (ttl.as_secs() / 4)
-            .clamp(10, 600)
-            .min(SESSION_REAP_TICK_SECS);
+        let mut period = tokio::time::Duration::from_secs(
+            (ttl.as_secs() / 4)
+                .clamp(10, 600)
+                .min(SESSION_REAP_TICK_SECS),
+        );
         if let Some(idle) = idle_shutdown_after {
             // Sweep at least 4x per idle window so shutdown is not overly late.
-            period_secs = period_secs.min((idle.as_secs() / 4).max(10));
+            period = period.min((idle / 4).max(tokio::time::Duration::from_millis(25)));
         }
-        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(period_secs));
+        let mut interval = tokio::time::interval(period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Fire the idle notification at most once per idle stretch; keep
         // reaping afterwards for embedders that ignore the notification.
@@ -6329,7 +6401,7 @@ pub async fn spawn_daemon_at(
                     if !idle_fired {
                         idle_fired = true;
                         tracing::info!(
-                            idle_secs = idle_ms / 1000,
+                            idle_ms,
                             "no authenticated activity within the idle window; requesting daemon shutdown"
                         );
                         state.idle_shutdown.notify_one();
@@ -7743,7 +7815,7 @@ async fn heartbeat_handler(
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
 ) -> Result<Json<HeartbeatResponse>, StatusCode> {
-    let _activity = authorize_daemon_request(&state, &headers)?;
+    authorize_daemon_heartbeat(&state, &headers)?;
     Ok(Json(state.heartbeat(&session_id)))
 }
 
@@ -11665,6 +11737,44 @@ mod tests {
                 Err(StatusCode::UNAUTHORIZED)
             ),
             "wrong scheme must 401"
+        );
+    }
+
+    #[tokio::test]
+    async fn heartbeat_auth_does_not_touch_idle_activity() {
+        let state = Arc::new(DaemonState::with_token("hb-token".to_string()));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            header::HeaderValue::from_static("Bearer hb-token"),
+        );
+        state.last_activity_at.store(0, Ordering::Relaxed);
+
+        authorize_daemon_heartbeat(&state, &headers).expect("heartbeat auth");
+        assert_eq!(
+            state.last_activity_at.load(Ordering::Relaxed),
+            0,
+            "heartbeat must not reset the idle clock"
+        );
+        assert_eq!(
+            state.active_authenticated_requests.load(Ordering::Relaxed),
+            0
+        );
+
+        {
+            let _guard = authorize_daemon_request(&state, &headers).expect("real auth");
+            assert_eq!(
+                state.active_authenticated_requests.load(Ordering::Relaxed),
+                1
+            );
+        }
+        assert!(
+            state.last_activity_at.load(Ordering::Relaxed) > 0,
+            "real request must reset the idle clock"
+        );
+        assert_eq!(
+            state.active_authenticated_requests.load(Ordering::Relaxed),
+            0
         );
     }
 
