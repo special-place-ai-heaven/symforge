@@ -4695,6 +4695,30 @@ fn uses_it() { Widget::default(); }
 
     // -- atomic_write_file --
 
+    /// #1109: one line per concurrent write, shown on passing runs too (the
+    /// nextest `success-output` override in `.config/nextest.toml` covers
+    /// exactly the two tests that call it). `elapsed_ms` is the whole call, the
+    /// wait for a `Current` source plus the write itself. A writer waits at most
+    /// 80 attempts x 25 ms for a non-`Current` source and then returns the
+    /// `PhaseNotCurrent` refusal (`atomic_write_file_expected` in
+    /// `src/edit_safety/atomic_write.rs`).
+    fn report_writer_wait<T>(
+        label: &str,
+        started: std::time::Instant,
+        result: &std::io::Result<T>,
+    ) {
+        const WRITER_WAIT_BOUND_MS: u128 = 80 * 25;
+        let elapsed_ms = started.elapsed().as_millis();
+        let refused = result
+            .as_ref()
+            .err()
+            .is_some_and(|err| err.to_string().contains("PhaseNotCurrent"));
+        eprintln!(
+            "1109 writer {label}: elapsed_ms={elapsed_ms} refused_phase_not_current={refused} bound_ms={WRITER_WAIT_BOUND_MS} margin_ms={}",
+            WRITER_WAIT_BOUND_MS as i128 - elapsed_ms as i128
+        );
+    }
+
     #[test]
     fn test_atomic_write_concurrent_no_hybrid() {
         use std::io::ErrorKind;
@@ -4721,11 +4745,17 @@ fn uses_it() { Widget::default(); }
 
         let ha = std::thread::spawn(move || {
             ba.wait();
-            atomic_write_file(&root_a, None, &target_a, &pa)
+            let started = std::time::Instant::now();
+            let result = atomic_write_file(&root_a, None, &target_a, &pa);
+            report_writer_wait("a", started, &result);
+            result
         });
         let hb = std::thread::spawn(move || {
             bb.wait();
-            atomic_write_file(&root_b, None, &target_b, &pb)
+            let started = std::time::Instant::now();
+            let result = atomic_write_file(&root_b, None, &target_b, &pb);
+            report_writer_wait("b", started, &result);
+            result
         });
 
         let result_a = ha.join().unwrap();
@@ -5616,8 +5646,12 @@ fn uses_it() { Widget::default(); }
             let repo_root = repo_root.clone();
             std::thread::spawn(move || {
                 barrier.wait();
-                guarded_atomic_write_file(&repo_root, None, &path, &base, &body, Some("guard"))
-                    .expect("guarded write must not error")
+                let label = path.file_name().unwrap().to_string_lossy().into_owned();
+                let started = std::time::Instant::now();
+                let result =
+                    guarded_atomic_write_file(&repo_root, None, &path, &base, &body, Some("guard"));
+                report_writer_wait(&label, started, &result);
+                result.expect("guarded write must not error")
             })
         };
 
