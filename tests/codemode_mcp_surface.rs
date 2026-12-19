@@ -1790,7 +1790,18 @@ async fn an_operator_allow_list_without_index_folder_still_refuses_the_add_open(
     );
 }
 
+/// Live wildcard daemon listen. Ignored on Windows: binding `0.0.0.0` makes
+/// Windows Firewall prompt "allow public and private networks" for every new test
+/// binary path. Linux and macOS still run it. The non-loopback bind policy is
+/// covered on every platform, without a socket, by
+/// `test_daemon_bind_policy_allows_non_loopback_with_explicit_opt_in`, and the
+/// add/open refusal it drives is covered without a socket by
+/// `test_checkout_only_open_admits_nothing_a_path_read_would_refuse`.
 #[tokio::test]
+#[cfg_attr(
+    windows,
+    ignore = "binds 0.0.0.0; triggers the Windows Firewall prompt (run with --ignored)"
+)]
 async fn a_daemon_that_refuses_path_reads_refuses_the_add_open_end_to_end() {
     let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
     let _surface = stel_surface_env::set_symforge_surface("code");
