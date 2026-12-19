@@ -1878,9 +1878,9 @@ fn full_source_set_matches_reviewed_darkness_baseline() {
 // test shards add only nextest's `--partition` selector. Three cargo lines out,
 // three in, none a doctest lane; census still 91/53/2.
 const WORKFLOW_FINGERPRINTS: &[(&str, &str)] = &[
-    // Refreshed 2026-12-17 for the embed-musl musl source tarball cache
-    // restore/save steps; no cargo line or doctest lane changed (census unchanged).
-    ("ci.yml", "9e65ab3f652bd796:53424"),
+    // Refreshed 2026-12-19 for the fail-fast cancel steps naming the failing job
+    // before gh run cancel; no cargo line or doctest lane changed (census unchanged).
+    ("ci.yml", "151a71a78a69af47:56570"),
     // Refreshed 2026-11-30 for release.yml runner-plan, ci_prepare, zccache 1.15.6,
     // nextest, and verified release-please version-bump skip; census 100/50/2, no doctests.
     ("release.yml", "2da9ba39961353e8:126888"),

@@ -77,6 +77,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run"
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run" >> "$GITHUB_STEP_SUMMARY"
           if command -v gh >/dev/null 2>&1; then
             gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
           else
@@ -119,6 +121,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run"
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run" >> "$GITHUB_STEP_SUMMARY"
           if command -v gh >/dev/null 2>&1; then
             gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
           else
@@ -190,6 +194,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run"
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run" >> "$GITHUB_STEP_SUMMARY"
           if command -v gh >/dev/null 2>&1; then
             gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
           else
@@ -288,6 +294,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run"
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run" >> "$GITHUB_STEP_SUMMARY"
           if command -v gh >/dev/null 2>&1; then
             gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
           else
@@ -420,6 +428,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run"
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run" >> "$GITHUB_STEP_SUMMARY"
           if command -v gh >/dev/null 2>&1; then
             gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
           else
@@ -484,6 +494,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run"
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run" >> "$GITHUB_STEP_SUMMARY"
           if command -v gh >/dev/null 2>&1; then
             gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
           else
@@ -565,6 +577,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run"
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run" >> "$GITHUB_STEP_SUMMARY"
           if command -v gh >/dev/null 2>&1; then
             gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
           else
@@ -656,6 +670,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run"
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run" >> "$GITHUB_STEP_SUMMARY"
           if command -v gh >/dev/null 2>&1; then
             gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
           else
@@ -733,6 +749,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run"
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run" >> "$GITHUB_STEP_SUMMARY"
           if command -v gh >/dev/null 2>&1; then
             gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
           else
@@ -844,6 +862,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run"
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run" >> "$GITHUB_STEP_SUMMARY"
           if command -v gh >/dev/null 2>&1; then
             gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
           else
@@ -891,6 +911,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run"
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run" >> "$GITHUB_STEP_SUMMARY"
           if command -v gh >/dev/null 2>&1; then
             gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
           else
@@ -930,6 +952,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run"
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run" >> "$GITHUB_STEP_SUMMARY"
           if command -v gh >/dev/null 2>&1; then
             gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
           else
@@ -966,6 +990,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run"
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run" >> "$GITHUB_STEP_SUMMARY"
           if command -v gh >/dev/null 2>&1; then
             gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
           else
@@ -993,6 +1019,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run"
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run" >> "$GITHUB_STEP_SUMMARY"
           if command -v gh >/dev/null 2>&1; then
             gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
           else
@@ -1103,7 +1131,11 @@ jobs:
         if: ${{ failure() && github.event_name != 'schedule' && !contains(github.event.pull_request.labels.*.name, 'ci-full') }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run cancel ${{ github.run_id }} --repo ${{ github.repository }}
+        run: |
+          $job = "${{ github.job }} (${{ matrix.shard }})"
+          Write-Output "::error title=fail-fast::$job failed; cancelling run"
+          Add-Content -Path "$env:GITHUB_STEP_SUMMARY" -Value "::error title=fail-fast::$job failed; cancelling run"
+          gh run cancel ${{ github.run_id }} --repo ${{ github.repository }}
 
   # The one stable check for branch protection: fails unless every job passed
   # or was skipped by design.
@@ -1147,6 +1179,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run"
+          echo "::error title=fail-fast::${{ github.job }} failed; cancelling run" >> "$GITHUB_STEP_SUMMARY"
           if command -v gh >/dev/null 2>&1; then
             gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
           else
