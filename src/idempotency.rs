@@ -550,15 +550,15 @@ const CLAIM_MARKER_STARTUP_GRACE: std::time::Duration = std::time::Duration::fro
 const CLAIM_MARKER_OBSTRUCTION_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 const CLAIM_PUBLICATION_POLL: std::time::Duration = std::time::Duration::from_millis(1);
 
+#[cfg(windows)]
 fn claim_marker_access_is_race(error: &io::Error) -> bool {
-    if error.kind() == io::ErrorKind::PermissionDenied {
-        return true;
-    }
-    #[cfg(windows)]
-    if matches!(error.raw_os_error(), Some(5) | Some(303)) {
-        return true;
-    }
-    false
+    error.kind() == io::ErrorKind::PermissionDenied
+        || matches!(error.raw_os_error(), Some(5) | Some(303))
+}
+
+#[cfg(not(windows))]
+fn claim_marker_access_is_race(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied
 }
 
 enum ClaimMarkerProbe {
