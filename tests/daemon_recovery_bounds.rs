@@ -1171,6 +1171,9 @@ async fn keyed_index_folder_first_has_no_lock_inversion_and_completes_within_bou
         .any(|project| project.project_name == "c_third");
     harness.finish().await;
 
+    eprintln!(
+        "keyed index_folder elapsed={open_elapsed:?} sibling read elapsed={read_elapsed:?} bound={MAX_RECOVERY_WAIT:?}"
+    );
     let mut failures = Vec::new();
     if open.is_error || !open.text.contains("Indexed ") {
         failures.push(format!(

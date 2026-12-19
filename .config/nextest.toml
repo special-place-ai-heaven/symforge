@@ -114,3 +114,11 @@ max-threads = 1
 filter = "binary(checkpoint_fairness) and test(=slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads)"
 test-group = "serial-checkpoint-fairness"
 threads-required = "num-test-threads"
+
+# Daemon recovery bounds (#1088): these tests print their measured elapsed
+# time and bound with eprintln!. Nextest hides the output of a passing test,
+# so CI never showed the margin. Show it immediately for the three bounded
+# tests, so each windows-native run records its own timing margin.
+[[profile.default.overrides]]
+filter = "binary(daemon_recovery_bounds) and (test(=keyless_index_folder_joining_recovery_has_no_lock_inversion_and_completes_within_bound) or test(=keyless_index_folder_forced_slow_recovery_keeps_truthful_refusal_and_completes) or test(=keyed_index_folder_first_has_no_lock_inversion_and_completes_within_bound))"
+success-output = "immediate"
