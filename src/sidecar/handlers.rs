@@ -833,6 +833,18 @@ static TEST_IMPACT_FOLLOW_UP_RENDER_GATES: std::sync::Mutex<Vec<TestImpactFollow
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
+static TEST_IMPACT_FOLLOW_UP_LATE_RENDER_GATES: std::sync::Mutex<Vec<TestImpactFollowUpGate>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+static TEST_IMPACT_FOLLOW_UP_TIMEOUT_GATES: std::sync::Mutex<Vec<TestImpactFollowUpGate>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+static TEST_IMPACT_FOLLOW_UP_AFTER_SEND_GATES: std::sync::Mutex<Vec<TestImpactFollowUpGate>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
 pub(crate) fn set_test_impact_follow_up_render_gate(
     root: &std::path::Path,
     gate: Box<dyn FnOnce() + Send>,
@@ -844,9 +856,84 @@ pub(crate) fn set_test_impact_follow_up_render_gate(
 }
 
 #[cfg(test)]
+pub(crate) fn set_test_impact_follow_up_late_render_gate(
+    root: &std::path::Path,
+    gate: Box<dyn FnOnce() + Send>,
+) {
+    TEST_IMPACT_FOLLOW_UP_LATE_RENDER_GATES
+        .lock()
+        .unwrap()
+        .push((root.to_path_buf(), gate));
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_impact_follow_up_timeout_gate(
+    root: &std::path::Path,
+    gate: Box<dyn FnOnce() + Send>,
+) {
+    TEST_IMPACT_FOLLOW_UP_TIMEOUT_GATES
+        .lock()
+        .unwrap()
+        .push((root.to_path_buf(), gate));
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_impact_follow_up_after_send_gate(
+    root: &std::path::Path,
+    gate: Box<dyn FnOnce() + Send>,
+) {
+    TEST_IMPACT_FOLLOW_UP_AFTER_SEND_GATES
+        .lock()
+        .unwrap()
+        .push((root.to_path_buf(), gate));
+}
+
+#[cfg(test)]
 fn run_test_impact_follow_up_render_gate(root: &std::path::Path) {
     let gate = {
         let mut pending = TEST_IMPACT_FOLLOW_UP_RENDER_GATES.lock().unwrap();
+        pending
+            .iter()
+            .position(|(path, _)| path == root)
+            .map(|index| pending.swap_remove(index).1)
+    };
+    if let Some(gate) = gate {
+        gate();
+    }
+}
+
+#[cfg(test)]
+fn run_test_impact_follow_up_late_render_gate(root: &std::path::Path) {
+    let gate = {
+        let mut pending = TEST_IMPACT_FOLLOW_UP_LATE_RENDER_GATES.lock().unwrap();
+        pending
+            .iter()
+            .position(|(path, _)| path == root)
+            .map(|index| pending.swap_remove(index).1)
+    };
+    if let Some(gate) = gate {
+        gate();
+    }
+}
+
+#[cfg(test)]
+fn run_test_impact_follow_up_timeout_gate(root: &std::path::Path) {
+    let gate = {
+        let mut pending = TEST_IMPACT_FOLLOW_UP_TIMEOUT_GATES.lock().unwrap();
+        pending
+            .iter()
+            .position(|(path, _)| path == root)
+            .map(|index| pending.swap_remove(index).1)
+    };
+    if let Some(gate) = gate {
+        gate();
+    }
+}
+
+#[cfg(test)]
+fn run_test_impact_follow_up_after_send_gate(root: &std::path::Path) {
+    let gate = {
+        let mut pending = TEST_IMPACT_FOLLOW_UP_AFTER_SEND_GATES.lock().unwrap();
         pending
             .iter()
             .position(|(path, _)| path == root)
@@ -873,19 +960,36 @@ async fn with_impact_follow_ups_off_thread(
     }
     let state = state.clone();
     let fence = fence.clone();
+    #[cfg(test)]
+    let test_indexed_root = fence.indexed_root.clone();
     let (ready, wait_for_ready) = tokio::sync::oneshot::channel();
     let (send_text, wait_for_text) = tokio::sync::oneshot::channel::<String>();
+    let (send_response, wait_for_response) =
+        tokio::sync::oneshot::channel::<Result<String, StatusCode>>();
     let worker = tokio::task::spawn_blocking(move || {
-        ready
-            .send(())
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let text = wait_for_text
-            .blocking_recv()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        if deadline <= tokio::time::Instant::now() {
-            return Ok(text);
+        if ready.send(()).is_err() {
+            return;
         }
-        with_impact_follow_ups(&state, &fence, &scope, Ok(text))
+        let Ok(text) = wait_for_text.blocking_recv() else {
+            let _ = send_response.send(Err(StatusCode::INTERNAL_SERVER_ERROR));
+            return;
+        };
+        if deadline <= tokio::time::Instant::now() {
+            let _ = send_response.send(Ok(text));
+            return;
+        }
+        let (response, claimed) =
+            with_impact_follow_ups_claimed(&state, &fence, &scope, Ok(text), &|| {
+                send_response.is_closed()
+            });
+        let send_failed = send_response.send(response).is_err();
+        #[cfg(test)]
+        run_test_impact_follow_up_after_send_gate(&fence.indexed_root);
+        if send_failed && let Some(claimed) = claimed {
+            for entry in claimed.entries.iter().cloned() {
+                state.impact_follow_ups.restore(&claimed, entry);
+            }
+        }
     });
     if !matches!(
         tokio::time::timeout_at(deadline, wait_for_ready).await,
@@ -894,12 +998,33 @@ async fn with_impact_follow_ups_off_thread(
         worker.abort();
         return Ok(text);
     }
+    let fallback = text.clone();
     if let Err(text) = send_text.send(text) {
         return Ok(text);
     }
-    worker
-        .await
-        .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR))
+    let mut wait_for_response = wait_for_response;
+    match tokio::time::timeout_at(deadline, &mut wait_for_response).await {
+        Ok(Ok(response)) => {
+            let _ = worker.await;
+            response
+        }
+        Ok(Err(_)) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Err(_) => {
+            #[cfg(test)]
+            run_test_impact_follow_up_timeout_gate(&test_indexed_root);
+            wait_for_response.close();
+            match wait_for_response.try_recv() {
+                Ok(response) => {
+                    let _ = worker.await;
+                    response
+                }
+                Err(_) => {
+                    worker.abort();
+                    Ok(fallback)
+                }
+            }
+        }
+    }
 }
 
 fn with_impact_follow_ups(
@@ -908,36 +1033,67 @@ fn with_impact_follow_ups(
     scope: &HookScope,
     result: Result<String, StatusCode>,
 ) -> Result<String, StatusCode> {
-    let text = result?;
-    let Some(hook_session) = scope.hook_session.as_deref() else {
-        return Ok(text);
+    with_impact_follow_ups_claimed(state, fence, scope, result, &|| false).0
+}
+
+fn with_impact_follow_ups_claimed(
+    state: &SidecarState,
+    fence: &SidecarQueryFence,
+    scope: &HookScope,
+    result: Result<String, StatusCode>,
+    cancelled: &dyn Fn() -> bool,
+) -> (
+    Result<String, StatusCode>,
+    Option<crate::sidecar::ClaimedImpacts>,
+) {
+    let text = match result {
+        Ok(text) => text,
+        Err(status) => return (Err(status), None),
     };
-    let mut notes = delivered_impact_follow_ups(state, fence, hook_session);
+    let Some(hook_session) = scope.hook_session.as_deref() else {
+        return (Ok(text), None);
+    };
+    let (mut notes, claimed) =
+        delivered_impact_follow_ups_tracked(state, fence, hook_session, cancelled);
+    let claimed = (!claimed.entries.is_empty()).then_some(claimed);
     if notes.is_empty() {
-        return Ok(text);
+        return (Ok(text), claimed);
     }
     if !text.is_empty() {
         notes.push(text);
     }
-    Ok(notes.join("\n\n"))
+    (Ok(notes.join("\n\n")), claimed)
 }
 
-fn delivered_impact_follow_ups(
+fn delivered_impact_follow_ups_tracked(
     state: &SidecarState,
     fence: &SidecarQueryFence,
     hook_session: &str,
-) -> Vec<String> {
+    cancelled: &dyn Fn() -> bool,
+) -> (Vec<String>, crate::sidecar::ClaimedImpacts) {
     let claimed = state
         .impact_follow_ups
         .claim(hook_session, &fence.indexed_root);
     if claimed.entries.is_empty() {
-        return Vec::new();
+        return (Vec::new(), claimed);
     }
     #[cfg(test)]
     run_test_impact_follow_up_render_gate(&fence.indexed_root);
+    if cancelled() {
+        for entry in claimed.entries.iter().cloned() {
+            state.impact_follow_ups.restore(&claimed, entry);
+        }
+        return (Vec::new(), claimed);
+    }
     let shared = state.index.data_plane().clone();
     let mut notes = Vec::new();
     for entry in claimed.entries.iter().cloned() {
+        if cancelled() {
+            state.impact_follow_ups.restore(&claimed, entry);
+            continue;
+        }
+        #[cfg(test)]
+        run_test_impact_follow_up_late_render_gate(&fence.indexed_root);
         let disk = file_impact::DiskObservation::Content {
             hash: entry.content_hash.clone(),
             byte_len: entry.byte_len,
@@ -970,7 +1126,7 @@ fn delivered_impact_follow_ups(
         let body = text.strip_prefix(&heading).unwrap_or(&text);
         notes.push(format!("Impact of your edit to {}: {body}", entry.path));
     }
-    notes
+    (notes, claimed)
 }
 
 fn hook_impact_refusal(live: &crate::live_index::LiveIndex, relative: &str) -> Option<String> {
@@ -1091,7 +1247,7 @@ async fn impact_hook_text(
         let worker_path = path.clone();
         let worker_disk = std::sync::Arc::clone(&disk);
         let (worker_started, wait_for_worker) = tokio::sync::oneshot::channel();
-        let render = tokio::task::spawn_blocking(move || {
+        let mut render = tokio::task::spawn_blocking(move || {
             if worker_started.send(()).is_err() {
                 return Ok(file_impact::PublishedImpact::NotYet);
             }
@@ -1113,10 +1269,15 @@ async fn impact_hook_text(
             )
         });
         let answer = match tokio::time::timeout_at(deadline, wait_for_worker).await {
-            Ok(_) => render
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                .map_err(impact_status)?,
+            Ok(_) => match tokio::time::timeout_at(deadline, &mut render).await {
+                Ok(joined) => joined
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                    .map_err(impact_status)?,
+                Err(_) => {
+                    render.abort();
+                    file_impact::PublishedImpact::NotYet
+                }
+            },
             Err(_) => {
                 render.abort();
                 file_impact::PublishedImpact::NotYet
@@ -5080,7 +5241,23 @@ mod tests {
         assert!(is_intra_workspace_path("src/main.rs"));
         assert!(!is_intra_workspace_path("../evil.rs"));
         assert!(!is_intra_workspace_path("src/../../evil.rs"));
+        #[cfg(windows)]
         assert!(!is_intra_workspace_path("..\\evil.rs"));
+        #[cfg(not(windows))]
+        {
+            assert!(is_intra_workspace_path("..\\evil.rs"));
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("root");
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(tmp.path().join("outside_secret.rs"), b"OUTSIDE").unwrap();
+            assert!(
+                matches!(
+                    crate::discovery::resolve_repo_path(&root, "..\\outside_secret.rs"),
+                    Ok(None)
+                ),
+                "a literal backslash name inside the root must not resolve to the parent file"
+            );
+        }
         assert!(!is_intra_workspace_path("\\\\server\\share\\evil.rs"));
         assert!(!is_intra_workspace_path("\\evil.rs"));
     }

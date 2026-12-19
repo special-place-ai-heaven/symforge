@@ -1096,7 +1096,7 @@ fn repo_relative_file(
     let relative_path = canonical_candidate
         .strip_prefix(&canonical_root)
         .ok()
-        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+        .map(crate::paths::normalized_path_string)
         .filter(|relative| !relative.is_empty())
         .unwrap_or_else(|| crate::protocol::read_gate::normalize_requested_path(path));
     Some((canonical_candidate, metadata, relative_path))
@@ -2544,6 +2544,7 @@ impl SymForgeServer {
         let mut params = params;
         // `./src` names `src`: normalise before any level uses the path.
         if let Some(path) = params.0.path.as_mut() {
+            *path = crate::paths::normalized_path_text(path, cfg!(windows));
             while let Some(rest) = path.strip_prefix("./") {
                 *path = rest.to_string();
             }
@@ -20684,10 +20685,11 @@ mod tests {
                     .await,
             ),
             (
-                "search_text path_prefix backslash",
+                "search_text path_prefix",
                 server
                     .search_text(input(serde_json::json!({
-                        "query": "held", "path_prefix": "src\\held.rs"
+                        "query": "held",
+                        "path_prefix": if cfg!(windows) { "src\\held.rs" } else { "src/held.rs" }
                     })))
                     .await,
             ),
@@ -20712,6 +20714,18 @@ mod tests {
                     && result.contains("access denied")
                     && result.contains("index_folder"),
                 "{lane} must answer with the unverified notice, got: {result}"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let literal = server
+                .search_text(input(serde_json::json!({
+                    "query": "held", "path_prefix": "src\\held.rs"
+                })))
+                .await;
+            assert!(
+                !literal.contains("src/held.rs"),
+                "on Unix a backslash path_prefix must stay literal: {literal}"
             );
         }
 
@@ -24733,10 +24747,10 @@ mod tests {
             Some(repo.path().to_path_buf()),
         );
 
-        let result = server
-            .get_file_content(Parameters(super::GetFileContentInput {
+        let request = |path: &str| {
+            Parameters(super::GetFileContentInput {
                 project: None,
-                path: "./src\\lib.rs".to_string(),
+                path: path.to_string(),
                 mode: None,
                 start_line: None,
                 end_line: None,
@@ -24755,13 +24769,27 @@ mod tests {
                 limit: None,
                 max_tokens: None,
                 force_refresh: None,
-            }))
-            .await;
+            })
+        };
+        let requested = if cfg!(windows) {
+            "./src\\lib.rs"
+        } else {
+            "./src/lib.rs"
+        };
+        let result = server.get_file_content(request(requested)).await;
 
         assert!(
             result.contains("fn fresh() {}"),
             "expected fresh disk content, got: {result}"
         );
+        #[cfg(not(windows))]
+        {
+            let literal = server.get_file_content(request("./src\\lib.rs")).await;
+            assert!(
+                literal.contains("File not found"),
+                "a backslash path must stay literal on Unix, got: {literal}"
+            );
+        }
 
         let guard = server.index.data_plane().read();
         assert!(guard.get_file("src/lib.rs").is_some());

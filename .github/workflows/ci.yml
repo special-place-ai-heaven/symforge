@@ -400,6 +400,10 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: bash execution/ensure_ripgrep.sh
 
+      - name: Show nextest serial test groups
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo nextest show-config test-groups --no-pager
+
       - name: Run tests (process-per-test)
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
@@ -1115,6 +1119,10 @@ jobs:
       - name: Check the embed engine build
         if: matrix.shard == 'lint'
         run: cargo check --no-default-features --features embed
+
+      - name: Show nextest serial test groups
+        if: matrix.shard != 'lint'
+        run: cargo nextest show-config test-groups --no-pager
 
       - name: Run Rust tests (process-per-test)
         if: matrix.shard != 'lint'

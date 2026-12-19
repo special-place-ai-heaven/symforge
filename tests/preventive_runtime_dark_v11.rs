@@ -1878,9 +1878,10 @@ fn full_source_set_matches_reviewed_darkness_baseline() {
 // test shards add only nextest's `--partition` selector. Three cargo lines out,
 // three in, none a doctest lane; census still 91/53/2.
 const WORKFLOW_FINGERPRINTS: &[(&str, &str)] = &[
-    // Refreshed 2026-12-19 for the fail-fast cancel steps naming the failing job
-    // before gh run cancel; no cargo line or doctest lane changed (census unchanged).
-    ("ci.yml", "151a71a78a69af47:56570"),
+    // Refreshed 2026-12-19 for the #1081 nextest serial-group show-config steps
+    // on Linux test-build and Windows test shards plus the fail-fast cancel
+    // steps naming the failing job before gh run cancel; census 100/49/2, no doctests.
+    ("ci.yml", "84267f840460932e:56891"),
     // Refreshed 2026-11-30 for release.yml runner-plan, ci_prepare, zccache 1.15.6,
     // nextest, and verified release-please version-bump skip; census 100/50/2, no doctests.
     ("release.yml", "2da9ba39961353e8:126888"),
@@ -2114,6 +2115,9 @@ const CARGO_LINES: &[(&str, usize)] = &[
         "run: cargo nextest run --lib --bins --tests --no-fail-fast",
         2,
     ),
+    // #1081: Linux test-build and Windows test shards print the serial
+    // checkpoint-fairness group assignment into the CI log.
+    ("run: cargo nextest show-config test-groups --no-pager", 2),
 ];
 
 /// Exact ignore rules that justify the two source-tree skips below. This is a
@@ -2968,8 +2972,8 @@ fn no_gate_builds_doctests() {
     let distinct: std::collections::BTreeSet<_> = seen.iter().collect();
     assert_eq!(
         (seen.len(), distinct.len(), files),
-        (98, 48, 2),
-        "the CI workflows hold ninety-eight cargo-mentioning lines, forty-eight \
+        (100, 49, 2),
+        "the CI workflows hold one hundred cargo-mentioning lines, forty-nine \
          of them distinct, across two workflow files; this walk saw {:?}. A gate \
          added, removed, reworded, or a workflow file added — reconcile \
          CARGO_LINES with the workflows deliberately, never by loosening this \

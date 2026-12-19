@@ -931,7 +931,11 @@ pub fn update_file_from_disk(
     repo_root: &Path,
     relative_path: &str,
 ) -> ReindexResult {
-    let relative = relative_path.replace('\\', "/");
+    let relative = if cfg!(windows) {
+        relative_path.replace('\\', "/")
+    } else {
+        relative_path.to_string()
+    };
     // The embedder's path is caller-supplied: an escape, an absolute path or
     // another spelling of a file is refused before anything is read.
     match crate::discovery::resolve_repo_path(repo_root, &relative) {
@@ -1036,7 +1040,11 @@ pub(crate) fn reconcile_secret_dismissals_at_generation(
 /// no-op case where the path was not tracked), `false` only when a concurrent
 /// retarget invalidated the generation fence.
 pub fn remove_file(shared: &SharedIndex, relative_path: &str) -> bool {
-    let relative = relative_path.replace('\\', "/");
+    let relative = if cfg!(windows) {
+        relative_path.replace('\\', "/")
+    } else {
+        relative_path.to_string()
+    };
     let outcome =
         shared.remove_file_outcome_at_generation(&relative, shared.current_project_generation());
     // V11 observation lane (T029): an applied removal lands as an
