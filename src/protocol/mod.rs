@@ -1886,6 +1886,9 @@ impl SymForgeServer {
         // Shared single-flight recovery. A timed-out reader returns a
         // retryable not-run result while the recovery task continues; old
         // session close is detached so it never blocks the retry.
+        // index_folder joins an in-flight recovery by design: as a write it
+        // waits for shared recovery within the 30 s write budget above and
+        // only skips recovery's wait on the activation lane it already holds.
         let skip_recovery_activation_lane = tool_name == "index_folder"
             || (in_code_execute_attempt && tool_name == "checkpoint_now");
         let recovery_budget = if write_call {
