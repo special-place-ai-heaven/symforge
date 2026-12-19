@@ -46,6 +46,16 @@ Embedders keep their own response bytes and check them with `ReplayOutcome::resp
 
 AAP S14-S16 add opt-in refresh-safe snapshot reads for Graph, File, SymbolSearch, and References via `EmbeddedSourceHandle::query_allowing_refresh`; the claim keeps the prior publication identity and reports `Refreshing`. Strict `query` remains Current-only, and mutating/mixed-disk variants are refused before freshening. `change_version` plus blocking `wait_for_change` provide lossless phase/publication event waits. `begin_graph_publication_lease` pins one Graph snapshot across pages for at most 30 seconds; no more than eight leases are live per source, and expired leases return `GraphPublicationLeaseExpired`.
 
+## [13.1.16](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.15...v13.1.16) (2026-12-19)
+
+
+### Bug Fixes
+
+* **checkpoint:** an identical republish during a checkpoint is not a source move ([e0cb3f3](https://github.com/special-place-ai-heaven/symforge/commit/e0cb3f3fb51afd0d65ca4d5cb03371a273971ef9))
+* **paths:** keep backslashes literal in watcher events on Unix ([ad57fdb](https://github.com/special-place-ai-heaven/symforge/commit/ad57fdbb4092d1d7a9e3af8e476dade74c5d3490))
+* **paths:** keep literal backslash file names on Linux and macOS ([a398175](https://github.com/special-place-ai-heaven/symforge/commit/a398175db68239d8e0d0a53ea685fd217bb9ef45))
+* **paths:** keep Unix backslash aliases literal across remaining lanes ([3d1ace8](https://github.com/special-place-ai-heaven/symforge/commit/3d1ace8aa0ea79b26471138305ee1bd60438cf3c))
+
 ## [13.1.15](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.14...v13.1.15) (2026-12-18)
 
 
