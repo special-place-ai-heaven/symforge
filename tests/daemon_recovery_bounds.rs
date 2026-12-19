@@ -29,6 +29,11 @@ use tokio::sync::oneshot;
 // Injected stalls are deliberately longer than the maximum acceptable wait so
 // a baseline that waits for the stall fails the bound.
 const STALL_DELAY: Duration = Duration::from_secs(12);
+// Stated ceiling for a tool call that joins shared daemon recovery (recovery
+// wait plus open/read work). Keyless `index_folder` joins an in-flight
+// recovery by design, bounded at the 30 s write budget, rather than bypassing
+// it; the default Windows open is ~4.2 s and the forced 3500 ms recovery
+// delay variant must still fit here.
 const MAX_RECOVERY_WAIT: Duration = Duration::from_secs(8);
 const CONCURRENT_DELAY: Duration = Duration::from_millis(300);
 const RACE_OPEN_DELAY: Duration = Duration::from_millis(1000);
@@ -1092,7 +1097,7 @@ async fn concurrent_callers_share_one_recovery_and_both_answer_truthfully() {
 }
 
 #[tokio::test]
-async fn keyed_index_folder_first_does_not_block_running_read_recovery() {
+async fn keyed_index_folder_first_has_no_lock_inversion_and_completes_within_bound() {
     let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
     let _surface = stel_surface_env::set_symforge_surface("full");
     let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
@@ -1188,7 +1193,7 @@ async fn keyed_index_folder_first_does_not_block_running_read_recovery() {
     }
     assert!(
         failures.is_empty(),
-        "keyed index_folder-first lock inversion ({}):\n{}\nrelay entries: {:?}",
+        "keyed index_folder-first must complete without a lock inversion and within the {MAX_RECOVERY_WAIT:?} recovery bound ({}):\n{}\nrelay entries: {:?}",
         failures.len(),
         failures.join("\n---\n"),
         entries
@@ -1201,19 +1206,24 @@ async fn keyed_index_folder_first_does_not_block_running_read_recovery() {
     );
 }
 
-#[tokio::test]
-async fn keyless_index_folder_joining_read_recovery_does_not_block_it() {
+async fn run_keyless_index_folder_joining_recovery(force_slow_recovery: bool) {
     let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
     let _surface = stel_surface_env::set_symforge_surface("full");
     let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
     let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
     let _autospawn = stel_surface_env::EnvVarGuard::set("SYMFORGE_DAEMON_AUTOSPAWN", "on");
-    // Deterministic forcing for #1083: hold shared recovery past the reader's
-    // 2500 ms budget while the keyless index_folder write may wait up to 30 s.
-    let _recovery_delay = stel_surface_env::EnvVarGuard::set(
-        "SYMFORGE_TEST_DAEMON_RECOVERY_PRE_LANE_DELAY_MS",
-        "3500",
-    );
+    // Default run has the recovery delay seam OFF and exercises the normal
+    // dead-endpoint recovery path. Only the explicitly forced variant below
+    // holds shared recovery past the reader's 2500 ms budget; keyless
+    // index_folder joins that recovery by design (30 s write budget).
+    let _recovery_delay = if force_slow_recovery {
+        stel_surface_env::EnvVarGuard::set(
+            "SYMFORGE_TEST_DAEMON_RECOVERY_PRE_LANE_DELAY_MS",
+            "3500",
+        )
+    } else {
+        stel_surface_env::EnvVarGuard::unset("SYMFORGE_TEST_DAEMON_RECOVERY_PRE_LANE_DELAY_MS")
+    };
 
     let mut harness = Harness::start_direct(false).await;
     let warm = harness.read_direct(Some(harness.b_id.clone())).await;
@@ -1241,9 +1251,12 @@ async fn keyless_index_folder_joining_read_recovery_does_not_block_it() {
     harness.daemon = Some(replacement);
 
     // Keyless open plus seven sibling reads go on the wire together against
-    // the dead endpoint. A read starts shared recovery; index_folder holds
-    // the activation lane and joins that recovery, so a lock inversion leaves
-    // recovery waiting on the lane until its 5 s timeout.
+    // the dead endpoint. A read starts shared recovery; index_folder joins
+    // that in-flight recovery by design (bounded at 30 s) while holding the
+    // activation lane, so a lock inversion would leave recovery waiting on the
+    // lane until its 5 s timeout. What this proves is no lock inversion and an
+    // open that completes within the stated recovery bound, not that the open
+    // bypasses recovery.
     let b_id = harness.b_id.clone();
     let mut calls = vec![(
         "index_folder",
@@ -1266,7 +1279,7 @@ async fn keyless_index_folder_joining_read_recovery_does_not_block_it() {
     }
     if *open_elapsed > MAX_RECOVERY_WAIT {
         failures.push(format!(
-            "keyless index_folder took {open_elapsed:?}, limit {MAX_RECOVERY_WAIT:?}"
+            "keyless index_folder joining recovery took {open_elapsed:?}, over the {MAX_RECOVERY_WAIT:?} bound"
         ));
     }
     let mut bounded_timeouts = Vec::new();
@@ -1289,6 +1302,10 @@ async fn keyless_index_folder_joining_read_recovery_does_not_block_it() {
         } else {
             bounded_timeouts.push(index);
         }
+    }
+    if force_slow_recovery && bounded_timeouts.is_empty() {
+        failures
+            .push("forced recovery delay did not exercise a bounded retryable refusal".to_string());
     }
     let recovery_retry = if bounded_timeouts.is_empty() {
         None
@@ -1337,8 +1354,18 @@ async fn keyless_index_folder_joining_read_recovery_does_not_block_it() {
     }
     assert!(
         failures.is_empty(),
-        "keyless dead-daemon lock inversion ({}):\n{}",
+        "keyless index_folder joining recovery must complete without a lock inversion and within the {MAX_RECOVERY_WAIT:?} recovery bound ({}):\n{}",
         failures.len(),
         failures.join("\n---\n")
     );
+}
+
+#[tokio::test]
+async fn keyless_index_folder_joining_recovery_has_no_lock_inversion_and_completes_within_bound() {
+    run_keyless_index_folder_joining_recovery(false).await;
+}
+
+#[tokio::test]
+async fn keyless_index_folder_forced_slow_recovery_keeps_truthful_refusal_and_completes() {
+    run_keyless_index_folder_joining_recovery(true).await;
 }
