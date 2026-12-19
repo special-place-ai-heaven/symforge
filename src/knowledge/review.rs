@@ -568,14 +568,13 @@ fn render_source_header(
         CoverageStatus::Degraded => "degraded",
     };
     format!(
-        "Review knowledge | source_id={} repository_id={} location={} branch={} commit={} working_tree={} publication_generation={} content_generation={} project_generation={} freshness={} manifest_digest={} policy_digest={} manifest_coverage={} bridge_coverage={} authority_coverage={}",
+        "Review knowledge | source_id={} repository_id={} location={} branch={} commit={} working_tree={} content_generation={} project_generation={} freshness={} manifest_digest={} policy_digest={} manifest_coverage={} bridge_coverage={} authority_coverage={}",
         envelope.source.source_id.as_str(),
         envelope.source.repository_id.as_str(),
         source_location_label(&envelope.source.location),
         envelope.source_version.branch.as_deref().unwrap_or("none"),
         envelope.source_version.commit.as_deref().unwrap_or("none"),
         snake_debug(envelope.source_version.working_tree),
-        envelope.publication_generation,
         envelope.content_generation,
         generation.project_generation,
         snake_debug(&envelope.freshness),

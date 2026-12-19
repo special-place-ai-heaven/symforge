@@ -336,7 +336,7 @@ d10e89ffac64a8730e3cadf1f8138c0ae01fd569b482135afc18d278514ea8e1  index_lifecycl
 
 ca726a23dcdbc510079d89cee934437012616517c64c7fe9fc6e84862dc2c7a4  internals.rs
 
-fd15bed866e35cda03ad04863837ccda0b4f7287e1e231fdc187d43be9abf0d5  knowledge/curation.rs
+43a1ea31703d74d6ea8b7a1b9ad24e2a3ff6ee6dbfdb417c7fcc6bb9bc12ac47  knowledge/curation.rs
 
 2f92e67683df7de8851bb27c92f5db038918ff65c6374c623849024165be83cf  knowledge/curation_contract.rs
 
@@ -366,7 +366,7 @@ debbcb420256f3f18f640314be4e308dc1cfe27b52d0f8cbdb2ae6cbd44fe4fc  knowledge/mask
 
 981034f07a8ff22497f0ed6baf1193f98208aac9d005c2c20023117c30fc1e1d  knowledge/python_lookup.rs
 
-80d72e8a39c54db6c1d62018a39288bf6c3d66effeb76f1d8a602be81e63b062  knowledge/review.rs
+66816026eeeae97e5ed848a8f6174a09e59a2fb95f7b873f0e81e73e72c729f9  knowledge/review.rs
 
 3455899d0b53b8aeeac73bc6a2958ae5c9c1c76c1083421cef95ec887bcc11f9  knowledge/review_contract.rs
 
