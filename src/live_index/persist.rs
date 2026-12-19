@@ -14595,7 +14595,7 @@ mod tests {
                 "test-reason",
                 "test detail".to_string(),
             );
-            done_tx.send(result).expect("send quarantine result");
+            let _ = done_tx.send(result);
         });
 
         started_rx.recv().expect("quarantine thread started");
@@ -14607,7 +14607,9 @@ mod tests {
         let result = match early_result {
             Some(result) => result,
             None => done_rx
-                .recv_timeout(Duration::from_secs(2))
+                // Generous post-release ceiling: a slow host or scheduler
+                // can delay quarantine; a stuck quarantine still fails.
+                .recv_timeout(Duration::from_secs(30))
                 .expect("quarantine should finish after releasing lock"),
         }
         .expect("quarantine bad snapshot");

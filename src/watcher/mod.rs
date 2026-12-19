@@ -4659,6 +4659,130 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn process_events_edit_of_backslash_file_updates_only_its_own_entry() {
+        use crate::live_index::store::LiveIndex;
+
+        let dir = tempfile::TempDir::new().expect("root");
+        std::fs::create_dir_all(dir.path().join("src/weird")).expect("src/weird dir");
+        std::fs::write(
+            dir.path().join("src/weird/name.rs"),
+            "pub fn slash_sibling() {}\n",
+        )
+        .expect("slash sibling");
+        std::fs::write(
+            dir.path().join("src/weird\\name.rs"),
+            "pub fn backslash_v1() {}\n",
+        )
+        .expect("backslash file");
+        let shared = LiveIndex::load(dir.path()).expect("cold load");
+        let authority =
+            crate::live_index::index_lifecycle::activation::project_source_authority(dir.path());
+        let observer = authority.register_observer();
+        let expected_gen = shared.current_project_generation();
+        let watcher_info = Arc::new(Mutex::new(WatcherInfo::default()));
+        let mut trackers = HashMap::new();
+
+        std::fs::write(
+            dir.path().join("src/weird\\name.rs"),
+            "pub fn backslash_v2() {}\n",
+        )
+        .expect("edit backslash file");
+        let events = vec![DebouncedEvent {
+            event: notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+                .add_path(dir.path().join("src/weird\\name.rs")),
+            time: Instant::now(),
+        }];
+        process_events(
+            events,
+            dir.path(),
+            &shared,
+            &mut trackers,
+            &watcher_info,
+            &|| false,
+            expected_gen,
+            observer,
+        );
+
+        let index = shared.read();
+        let sibling = index
+            .get_file("src/weird/name.rs")
+            .map(|file| String::from_utf8_lossy(&file.content).into_owned());
+        let own = index
+            .get_file("src/weird\\name.rs")
+            .map(|file| String::from_utf8_lossy(&file.content).into_owned());
+        assert_eq!(
+            sibling.as_deref(),
+            Some("pub fn slash_sibling() {}\n"),
+            "editing the backslash file must not rewrite the slash sibling"
+        );
+        assert_eq!(
+            own.as_deref(),
+            Some("pub fn backslash_v2() {}\n"),
+            "the literal backslash entry must receive its own edit"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_events_delete_of_backslash_file_keeps_slash_sibling() {
+        use crate::live_index::store::LiveIndex;
+
+        let dir = tempfile::TempDir::new().expect("root");
+        std::fs::create_dir_all(dir.path().join("src/weird")).expect("src/weird dir");
+        std::fs::write(
+            dir.path().join("src/weird/name.rs"),
+            "pub fn slash_sibling() {}\n",
+        )
+        .expect("slash sibling");
+        std::fs::write(
+            dir.path().join("src/weird\\name.rs"),
+            "pub fn backslash_v1() {}\n",
+        )
+        .expect("backslash file");
+        let shared = LiveIndex::load(dir.path()).expect("cold load");
+        assert!(shared.read().get_file("src/weird/name.rs").is_some());
+        assert!(shared.read().get_file("src/weird\\name.rs").is_some());
+        let authority =
+            crate::live_index::index_lifecycle::activation::project_source_authority(dir.path());
+        let observer = authority.register_observer();
+        let expected_gen = shared.current_project_generation();
+        let watcher_info = Arc::new(Mutex::new(WatcherInfo::default()));
+        let mut trackers = HashMap::new();
+
+        std::fs::remove_file(dir.path().join("src/weird\\name.rs")).expect("delete backslash file");
+        let events = vec![DebouncedEvent {
+            event: notify::Event::new(EventKind::Remove(notify::event::RemoveKind::File))
+                .add_path(dir.path().join("src/weird\\name.rs")),
+            time: Instant::now(),
+        }];
+        process_events(
+            events,
+            dir.path(),
+            &shared,
+            &mut trackers,
+            &watcher_info,
+            &|| false,
+            expected_gen,
+            observer,
+        );
+
+        let index = shared.read();
+        let sibling = index
+            .get_file("src/weird/name.rs")
+            .map(|file| String::from_utf8_lossy(&file.content).into_owned());
+        assert_eq!(
+            sibling.as_deref(),
+            Some("pub fn slash_sibling() {}\n"),
+            "deleting the backslash file must not drop the slash sibling"
+        );
+        assert!(
+            index.get_file("src/weird\\name.rs").is_none(),
+            "the deleted backslash file must leave the index"
+        );
+    }
+
     #[test]
     fn process_events_on_a_directory_leave_a_fresh_index_current() {
         use crate::live_index::store::LiveIndex;
