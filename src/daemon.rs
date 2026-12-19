@@ -12534,6 +12534,119 @@ mod tests {
     }
 
     #[test]
+    fn nested_project_roots_are_refused_without_a_second_index() {
+        let outer = project_dir("symforge-nested-root-outer");
+        std::fs::write(outer.path().join("src/lib.rs"), "pub fn outer() {}\n").unwrap();
+        let inner_path = outer.path().join("nested");
+        std::fs::create_dir_all(inner_path.join("src")).unwrap();
+        std::fs::write(inner_path.join("src/inner.rs"), "pub fn inner() {}\n").unwrap();
+        let other = project_dir("symforge-nested-root-other");
+        std::fs::write(other.path().join("src/other.rs"), "pub fn other() {}\n").unwrap();
+        let inner_id = project_key(&canonical_project_root(&inner_path).unwrap());
+        let outer_id = project_key(&canonical_project_root(outer.path()).unwrap());
+
+        // Direction 1: outer root A is open, then A/sub is requested.
+        let state = DaemonState::new();
+        let outer_session = state
+            .open_project_session(OpenProjectRequest {
+                project_root: outer.path().display().to_string(),
+                client_name: "nested-outer".to_string(),
+                pid: None,
+            })
+            .expect("open outer root");
+        assert_eq!(outer_session.project_id, outer_id);
+
+        let refused_inner = state
+            .index_folder_for_session(
+                &outer_session.session_id,
+                IndexFolderInput {
+                    path: inner_path.display().to_string(),
+                    idempotency_key: None,
+                    add: Some(true),
+                    allow_protected_root: None,
+                },
+            )
+            .expect("nested refusal is a clean response");
+        assert!(
+            refused_inner.contains("nested_project_root") && refused_inner.contains(&outer_id),
+            "opening A/sub inside already-open A must refuse clearly: {refused_inner}"
+        );
+        assert!(
+            !state.projects.read().contains_key(&inner_id),
+            "A/sub must not be indexed as a second project"
+        );
+        {
+            let sessions = state.sessions.read();
+            let ws = sessions
+                .get(&outer_session.session_id)
+                .expect("outer session")
+                .working_set
+                .read();
+            assert_eq!(ws.len(), 1, "working set must still contain only outer A");
+        }
+
+        // Cross-session open of the nested root is refused as well.
+        let cross_session = state
+            .open_project_session(OpenProjectRequest {
+                project_root: inner_path.display().to_string(),
+                client_name: "nested-cross".to_string(),
+                pid: None,
+            })
+            .expect_err("nested root must not open as another session home");
+        assert!(
+            format!("{cross_session:#}").contains("nested_project_root"),
+            "cross-session nested refusal must name nested_project_root: {cross_session:#}"
+        );
+        assert!(!state.projects.read().contains_key(&inner_id));
+
+        // A non-nested explicit plain folder still opens/activates normally.
+        let other_out = state
+            .index_folder_for_session(
+                &outer_session.session_id,
+                IndexFolderInput {
+                    path: other.path().display().to_string(),
+                    idempotency_key: None,
+                    add: Some(true),
+                    allow_protected_root: None,
+                },
+            )
+            .expect("non-nested plain folder still opens");
+        assert!(other_out.contains("Indexed "), "{other_out}");
+        assert_eq!(state.projects.read().len(), 2);
+
+        // Direction 2: inner root A/sub is open, then the outer root A is requested.
+        let reverse = DaemonState::new();
+        let inner_session = reverse
+            .open_project_session(OpenProjectRequest {
+                project_root: inner_path.display().to_string(),
+                client_name: "nested-inner".to_string(),
+                pid: None,
+            })
+            .expect("open inner root first");
+        assert_eq!(inner_session.project_id, inner_id);
+        let refused_outer = reverse
+            .index_folder_for_session(
+                &inner_session.session_id,
+                IndexFolderInput {
+                    path: outer.path().display().to_string(),
+                    idempotency_key: None,
+                    add: Some(true),
+                    allow_protected_root: None,
+                },
+            )
+            .expect("outer refusal is a clean response");
+        assert!(
+            refused_outer.contains("nested_project_root") && refused_outer.contains(&inner_id),
+            "opening A while A/sub is open must refuse clearly: {refused_outer}"
+        );
+        assert!(
+            !reverse.projects.read().contains_key(&outer_id),
+            "outer A must not be indexed while its nested child is open"
+        );
+        assert_eq!(reverse.projects.read().len(), 1);
+    }
+
+    #[test]
     fn refresh_does_not_race_the_same_projects_cold_load() {
         let dir = project_dir("symforge-refresh-loading");
         assert!(
