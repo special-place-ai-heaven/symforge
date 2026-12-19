@@ -14117,4 +14117,502 @@ mod tests {
         );
         assert!(!published.bridge.cards.is_empty());
     }
+
+    #[cfg(all(feature = "embed", feature = "server"))]
+    #[test]
+    fn identical_bridge_republish_during_checkpoint_is_not_source_moved() {
+        use crate::embed::ProcessIndexRuntime;
+        use crate::embed::parity::host::{
+            HostCheckpointOutcome, HostLimits, HostPhase, HostRequest, HostResponse, HostRights,
+            HostRoom, HostRoomConfig, HostRoomGrant,
+        };
+
+        fn open_room(root: &std::path::Path, room_id: &str) -> HostRoom {
+            let grant = HostRoomGrant::new(
+                room_id.to_owned(),
+                root.to_path_buf(),
+                format!("{room_id}-guest-source"),
+                HostRights {
+                    checkpoint: true,
+                    ..HostRights::read_only()
+                },
+            )
+            .unwrap();
+            let room = HostRoom::open(
+                ProcessIndexRuntime::acquire().unwrap(),
+                grant,
+                HostRoomConfig {
+                    room_id: room_id.to_owned(),
+                    limits: HostLimits::default(),
+                },
+            )
+            .unwrap();
+            let control = room.control().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let HostResponse::Status(status) =
+                    room.dispatch(&HostRequest::Status, &control).unwrap()
+                else {
+                    unreachable!()
+                };
+                if status.phase == HostPhase::Current {
+                    return room;
+                }
+                assert!(Instant::now() < deadline, "source failed to publish");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn publication_generation(room: &HostRoom) -> u64 {
+            let control = room.control().unwrap();
+            let HostResponse::Health(health) =
+                room.dispatch(&HostRequest::Health, &control).unwrap()
+            else {
+                unreachable!()
+            };
+            health
+                .current
+                .expect("reopened source must expose a current publication")
+                .proof
+                .publication_generation
+        }
+
+        let _release = ColdFillGateGuard;
+        let root = TempDir::new().unwrap();
+        knowledge_fixture(root.path());
+
+        let warm = open_room(root.path(), "warm-first");
+        let control = warm.control().unwrap();
+        let HostResponse::Checkpoint(warm_receipt) = warm
+            .dispatch(
+                &HostRequest::Checkpoint {
+                    verify_after_write: true,
+                    export_artifact: false,
+                },
+                &control,
+            )
+            .unwrap()
+        else {
+            panic!("checkpoint response");
+        };
+        assert_eq!(warm_receipt.outcome, HostCheckpointOutcome::WrittenCurrent);
+        warm.close(&control).unwrap();
+        warm.shutdown(&control).unwrap();
+        drop(warm);
+
+        let binding = match crate::discovery::resolve_root_candidate(
+            root.path(),
+            crate::domain::RootCandidateSource::LaunchCwd,
+            crate::domain::RootRequestMode::Automatic,
+        ) {
+            crate::domain::RootResolution::Bound(binding) => binding,
+            other => panic!("fixture root should bind: {other:?}"),
+        };
+        let placement = crate::discovery::resolve_state_placement(&binding);
+        let inactive = placement
+            .directory()
+            .expect("fixture must have project state")
+            .as_path()
+            .to_path_buf();
+        let active = std::fs::canonicalize(&inactive).unwrap().join("index.bin");
+        assert!(
+            active.is_file(),
+            "warm checkpoint must write the active snapshot at {}",
+            active.display()
+        );
+
+        // Restart-restore installs the code index with the knowledge bridge
+        // Loading, and the deferred bridge thread parks on the cold gate.
+        super::hold_cold_knowledge_fill_gate();
+        let reopened = Arc::new(open_room(root.path(), "warm-second"));
+        let before = publication_generation(&reopened);
+
+        let (hook_reached_tx, hook_reached_rx) = std::sync::mpsc::channel();
+        let (release_hook_tx, release_hook_rx) = std::sync::mpsc::channel::<()>();
+        crate::live_index::persist::before_snapshot_write_for_test(active.clone(), move || {
+            hook_reached_tx.send(()).unwrap();
+            release_hook_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("test must release snapshot write hook");
+        });
+        let checkpoint_room = Arc::clone(&reopened);
+        let checkpoint = std::thread::spawn(move || {
+            let control = checkpoint_room.control().unwrap();
+            checkpoint_room.dispatch(
+                &HostRequest::Checkpoint {
+                    verify_after_write: true,
+                    export_artifact: false,
+                },
+                &control,
+            )
+        });
+
+        hook_reached_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("checkpoint must reach the snapshot write hook");
+        // Release the bridge while the checkpoint holds its captured snapshot:
+        // the bridge publishes identical content with a new publication Arc.
+        super::release_cold_knowledge_fill_gate();
+        let started = Instant::now();
+        loop {
+            if publication_generation(&reopened) > before {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "deferred knowledge bridge did not publish after gate release"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        release_hook_tx.send(()).unwrap();
+
+        let response = checkpoint.join().unwrap().expect("checkpoint dispatch");
+        let HostResponse::Checkpoint(receipt) = response else {
+            panic!("checkpoint response");
+        };
+        assert_ne!(
+            receipt.outcome,
+            HostCheckpointOutcome::WrittenButSourceMoved,
+            "an identical bridge republish during checkpoint must not count as source moved: {receipt:?}"
+        );
+
+        let control = reopened.control().unwrap();
+        let _ = reopened.close(&control);
+        let _ = reopened.shutdown(&control);
+    }
+
+    #[cfg(all(feature = "embed", feature = "server"))]
+    #[test]
+    fn real_edit_during_checkpoint_still_reports_source_moved() {
+        use crate::embed::ProcessIndexRuntime;
+        use crate::embed::parity::host::{
+            HostCheckpointOutcome, HostLimits, HostPhase, HostRequest, HostResponse, HostRights,
+            HostRoom, HostRoomConfig, HostRoomGrant,
+        };
+
+        fn open_room(root: &std::path::Path, room_id: &str) -> HostRoom {
+            let grant = HostRoomGrant::new(
+                room_id.to_owned(),
+                root.to_path_buf(),
+                format!("{room_id}-guest-source"),
+                HostRights {
+                    checkpoint: true,
+                    refresh: true,
+                    ..HostRights::read_only()
+                },
+            )
+            .unwrap();
+            let room = HostRoom::open(
+                ProcessIndexRuntime::acquire().unwrap(),
+                grant,
+                HostRoomConfig {
+                    room_id: room_id.to_owned(),
+                    limits: HostLimits::default(),
+                },
+            )
+            .unwrap();
+            let control = room.control().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let HostResponse::Status(status) =
+                    room.dispatch(&HostRequest::Status, &control).unwrap()
+                else {
+                    unreachable!()
+                };
+                if status.phase == HostPhase::Current {
+                    return room;
+                }
+                assert!(Instant::now() < deadline, "source failed to publish");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn health_generations(room: &HostRoom) -> Option<(u64, u64)> {
+            let control = room.control().unwrap();
+            let HostResponse::Health(health) =
+                room.dispatch(&HostRequest::Health, &control).unwrap()
+            else {
+                unreachable!()
+            };
+            health.current.map(|current| {
+                (
+                    current.proof.publication_generation,
+                    current.proof.content_generation,
+                )
+            })
+        }
+
+        let root = TempDir::new().unwrap();
+        knowledge_fixture(root.path());
+        let warm = open_room(root.path(), "edited-first");
+        let control = warm.control().unwrap();
+        let HostResponse::Checkpoint(warm_receipt) = warm
+            .dispatch(
+                &HostRequest::Checkpoint {
+                    verify_after_write: true,
+                    export_artifact: false,
+                },
+                &control,
+            )
+            .unwrap()
+        else {
+            panic!("checkpoint response");
+        };
+        assert_eq!(warm_receipt.outcome, HostCheckpointOutcome::WrittenCurrent);
+        warm.close(&control).unwrap();
+        warm.shutdown(&control).unwrap();
+        drop(warm);
+
+        let binding = match crate::discovery::resolve_root_candidate(
+            root.path(),
+            crate::domain::RootCandidateSource::LaunchCwd,
+            crate::domain::RootRequestMode::Automatic,
+        ) {
+            crate::domain::RootResolution::Bound(binding) => binding,
+            other => panic!("fixture root should bind: {other:?}"),
+        };
+        let placement = crate::discovery::resolve_state_placement(&binding);
+        let inactive = placement
+            .directory()
+            .expect("fixture must have project state")
+            .as_path()
+            .to_path_buf();
+        let active = std::fs::canonicalize(&inactive).unwrap().join("index.bin");
+        let reopened = Arc::new(open_room(root.path(), "edited-second"));
+        let (before_publication, before_content) =
+            health_generations(&reopened).expect("source must expose a current publication");
+
+        let (hook_reached_tx, hook_reached_rx) = std::sync::mpsc::channel();
+        let (release_hook_tx, release_hook_rx) = std::sync::mpsc::channel::<()>();
+        crate::live_index::persist::before_snapshot_write_for_test(active, move || {
+            hook_reached_tx.send(()).unwrap();
+            release_hook_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("test must release snapshot write hook");
+        });
+        let checkpoint_room = Arc::clone(&reopened);
+        let checkpoint = std::thread::spawn(move || {
+            let control = checkpoint_room.control().unwrap();
+            checkpoint_room.dispatch(
+                &HostRequest::Checkpoint {
+                    verify_after_write: true,
+                    export_artifact: false,
+                },
+                &control,
+            )
+        });
+
+        hook_reached_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("checkpoint must reach the snapshot write hook");
+        std::fs::write(
+            root.path().join("src/lib.rs"),
+            "pub fn edited_during_checkpoint() -> u32 { 1064 }\n",
+        )
+        .unwrap();
+        let control = reopened.control().unwrap();
+        let HostResponse::Refresh(_) = reopened.dispatch(&HostRequest::Refresh, &control).unwrap()
+        else {
+            panic!("refresh response");
+        };
+        let started = Instant::now();
+        loop {
+            if let Some((publication, content)) = health_generations(&reopened)
+                && publication > before_publication
+                && content > before_content
+            {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "real edit refresh did not publish new content generation"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        release_hook_tx.send(()).unwrap();
+
+        let response = checkpoint.join().unwrap().expect("checkpoint dispatch");
+        let HostResponse::Checkpoint(receipt) = response else {
+            panic!("checkpoint response");
+        };
+        assert_eq!(
+            receipt.outcome,
+            HostCheckpointOutcome::WrittenButSourceMoved,
+            "a real edit during checkpoint must still count as source moved: {receipt:?}"
+        );
+        let _ = reopened.close(&control);
+        let _ = reopened.shutdown(&control);
+    }
+
+    #[cfg(all(feature = "embed", feature = "server"))]
+    #[test]
+    fn real_edit_with_current_phase_during_checkpoint_still_reports_source_moved() {
+        use crate::embed::ProcessIndexRuntime;
+        use crate::embed::parity::host::{
+            HostCheckpointOutcome, HostLimits, HostPhase, HostRequest, HostResponse, HostRights,
+            HostRoom, HostRoomConfig, HostRoomGrant,
+        };
+
+        fn open_room(root: &std::path::Path, room_id: &str) -> HostRoom {
+            let grant = HostRoomGrant::new(
+                room_id.to_owned(),
+                root.to_path_buf(),
+                format!("{room_id}-guest-source"),
+                HostRights {
+                    checkpoint: true,
+                    refresh: true,
+                    ..HostRights::read_only()
+                },
+            )
+            .unwrap();
+            let room = HostRoom::open(
+                ProcessIndexRuntime::acquire().unwrap(),
+                grant,
+                HostRoomConfig {
+                    room_id: room_id.to_owned(),
+                    limits: HostLimits::default(),
+                },
+            )
+            .unwrap();
+            let control = room.control().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let HostResponse::Status(status) =
+                    room.dispatch(&HostRequest::Status, &control).unwrap()
+                else {
+                    unreachable!()
+                };
+                if status.phase == HostPhase::Current {
+                    return room;
+                }
+                assert!(Instant::now() < deadline, "source failed to publish");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn current_generations(room: &HostRoom) -> Option<(u64, u64)> {
+            let control = room.control().unwrap();
+            let HostResponse::Health(health) =
+                room.dispatch(&HostRequest::Health, &control).unwrap()
+            else {
+                unreachable!()
+            };
+            if health.status.phase != HostPhase::Current {
+                return None;
+            }
+            health.current.map(|current| {
+                (
+                    current.proof.publication_generation,
+                    current.proof.content_generation,
+                )
+            })
+        }
+
+        let root = TempDir::new().unwrap();
+        knowledge_fixture(root.path());
+        let warm = open_room(root.path(), "edited-current-first");
+        let control = warm.control().unwrap();
+        let HostResponse::Checkpoint(warm_receipt) = warm
+            .dispatch(
+                &HostRequest::Checkpoint {
+                    verify_after_write: true,
+                    export_artifact: false,
+                },
+                &control,
+            )
+            .unwrap()
+        else {
+            panic!("checkpoint response");
+        };
+        assert_eq!(warm_receipt.outcome, HostCheckpointOutcome::WrittenCurrent);
+        warm.close(&control).unwrap();
+        warm.shutdown(&control).unwrap();
+        drop(warm);
+
+        let binding = match crate::discovery::resolve_root_candidate(
+            root.path(),
+            crate::domain::RootCandidateSource::LaunchCwd,
+            crate::domain::RootRequestMode::Automatic,
+        ) {
+            crate::domain::RootResolution::Bound(binding) => binding,
+            other => panic!("fixture root should bind: {other:?}"),
+        };
+        let placement = crate::discovery::resolve_state_placement(&binding);
+        let inactive = placement
+            .directory()
+            .expect("fixture must have project state")
+            .as_path()
+            .to_path_buf();
+        let active = std::fs::canonicalize(&inactive).unwrap().join("index.bin");
+        let reopened = Arc::new(open_room(root.path(), "edited-current-second"));
+        let (before_publication, before_content) =
+            current_generations(&reopened).expect("source must expose a current publication");
+
+        let (hook_reached_tx, hook_reached_rx) = std::sync::mpsc::channel();
+        let (release_hook_tx, release_hook_rx) = std::sync::mpsc::channel::<()>();
+        crate::live_index::persist::before_snapshot_write_for_test(active, move || {
+            hook_reached_tx.send(()).unwrap();
+            release_hook_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("test must release snapshot write hook");
+        });
+        let checkpoint_room = Arc::clone(&reopened);
+        let checkpoint = std::thread::spawn(move || {
+            let control = checkpoint_room.control().unwrap();
+            checkpoint_room.dispatch(
+                &HostRequest::Checkpoint {
+                    verify_after_write: false,
+                    export_artifact: false,
+                },
+                &control,
+            )
+        });
+
+        hook_reached_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("checkpoint must reach the snapshot write hook");
+        std::fs::write(
+            root.path().join("src/lib.rs"),
+            "pub fn edited_with_current_phase() -> u32 { 1082 }\n",
+        )
+        .unwrap();
+        let control = reopened.control().unwrap();
+        let HostResponse::Refresh(_) = reopened.dispatch(&HostRequest::Refresh, &control).unwrap()
+        else {
+            panic!("refresh response");
+        };
+        // Release only once the source reports Current at the new content
+        // generation; the old phase-only comparison cannot catch this edit.
+        let started = Instant::now();
+        loop {
+            if let Some((publication, content)) = current_generations(&reopened)
+                && publication > before_publication
+                && content > before_content
+            {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "real edit refresh did not publish Current at new content generation"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        release_hook_tx.send(()).unwrap();
+
+        let response = checkpoint.join().unwrap().expect("checkpoint dispatch");
+        let HostResponse::Checkpoint(receipt) = response else {
+            panic!("checkpoint response");
+        };
+        assert_eq!(
+            receipt.outcome,
+            HostCheckpointOutcome::WrittenButSourceMoved,
+            "a Current-phase real edit during checkpoint must still count as source moved: {receipt:?}"
+        );
+        assert_eq!(
+            receipt.proof, None,
+            "a moved checkpoint must not carry the earlier captured proof: {receipt:?}"
+        );
+        let _ = reopened.close(&control);
+        let _ = reopened.shutdown(&control);
+    }
 }

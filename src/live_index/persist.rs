@@ -302,15 +302,18 @@ static TEST_MUTATE_WRITTEN_SNAPSHOT: std::sync::LazyLock<
 > = std::sync::LazyLock::new(Default::default);
 
 #[cfg(all(test, feature = "server"))]
-type SnapshotWriteHook = (PathBuf, Box<dyn FnOnce() + Send>);
+type SnapshotWriteHook = Box<dyn FnOnce() + Send>;
 
 #[cfg(all(test, feature = "server"))]
-static TEST_BEFORE_SNAPSHOT_WRITE: parking_lot::Mutex<Option<SnapshotWriteHook>> =
-    parking_lot::Mutex::new(None);
+static TEST_BEFORE_SNAPSHOT_WRITE: std::sync::LazyLock<
+    parking_lot::Mutex<HashMap<PathBuf, SnapshotWriteHook>>,
+> = std::sync::LazyLock::new(Default::default);
 
 #[cfg(all(test, feature = "server"))]
 pub(crate) fn before_snapshot_write_for_test(path: PathBuf, hook: impl FnOnce() + Send + 'static) {
-    *TEST_BEFORE_SNAPSHOT_WRITE.lock() = Some((path, Box::new(hook)));
+    TEST_BEFORE_SNAPSHOT_WRITE
+        .lock()
+        .insert(path, Box::new(hook));
 }
 
 fn resolved_snapshot_state<'a>(
@@ -2126,18 +2129,8 @@ fn write_snapshot(
     let (final_path, write_lock) = snapshot_path_and_lock(state_dir)?;
 
     #[cfg(all(test, feature = "server"))]
-    {
-        let hook = {
-            let mut probe = TEST_BEFORE_SNAPSHOT_WRITE.lock();
-            if probe.as_ref().is_some_and(|(path, _)| path == &final_path) {
-                probe.take().map(|(_, hook)| hook)
-            } else {
-                None
-            }
-        };
-        if let Some(hook) = hook {
-            hook();
-        }
+    if let Some(hook) = TEST_BEFORE_SNAPSHOT_WRITE.lock().remove(&final_path) {
+        hook();
     }
 
     let _write_guard = write_lock
