@@ -10529,6 +10529,7 @@ mod tests {
         );
     }
 
+    #[allow(clippy::manual_ok_err)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn daemon_hook_expired_follow_up_render_note_is_not_lost() {
         let _env_lock = env_lock().await;

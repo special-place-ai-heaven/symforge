@@ -875,17 +875,31 @@ async fn with_impact_follow_ups_off_thread(
     let fence = fence.clone();
     let (ready, wait_for_ready) = tokio::sync::oneshot::channel();
     let (send_text, wait_for_text) = tokio::sync::oneshot::channel::<String>();
-    let mut worker = tokio::task::spawn_blocking(move || {
-        ready
-            .send(())
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let text = wait_for_text
-            .blocking_recv()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        if deadline <= tokio::time::Instant::now() {
-            return Ok(text);
+    let (send_response, wait_for_response) =
+        tokio::sync::oneshot::channel::<Result<String, StatusCode>>();
+    let worker = tokio::task::spawn_blocking(move || {
+        if ready.send(()).is_err() {
+            return;
         }
-        with_impact_follow_ups(&state, &fence, &scope, Ok(text))
+        let Ok(text) = wait_for_text.blocking_recv() else {
+            let _ = send_response.send(Err(StatusCode::INTERNAL_SERVER_ERROR));
+            return;
+        };
+        if deadline <= tokio::time::Instant::now() {
+            let _ = send_response.send(Ok(text));
+            return;
+        }
+        let (response, claimed) =
+            with_impact_follow_ups_claimed(&state, &fence, &scope, Ok(text), &|| {
+                send_response.is_closed()
+            });
+        if send_response.send(response).is_err()
+            && let Some(claimed) = claimed
+        {
+            for entry in claimed.entries.iter().cloned() {
+                state.impact_follow_ups.restore(&claimed, entry);
+            }
+        }
     });
     if !matches!(
         tokio::time::timeout_at(deadline, wait_for_ready).await,
@@ -898,8 +912,12 @@ async fn with_impact_follow_ups_off_thread(
     if let Err(text) = send_text.send(text) {
         return Ok(text);
     }
-    match tokio::time::timeout_at(deadline, &mut worker).await {
-        Ok(joined) => joined.unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR)),
+    match tokio::time::timeout_at(deadline, wait_for_response).await {
+        Ok(Ok(response)) => {
+            let _ = worker.await;
+            response
+        }
+        Ok(Err(_)) => Err(StatusCode::INTERNAL_SERVER_ERROR),
         Err(_) => {
             worker.abort();
             Ok(fallback)
@@ -913,36 +931,65 @@ fn with_impact_follow_ups(
     scope: &HookScope,
     result: Result<String, StatusCode>,
 ) -> Result<String, StatusCode> {
-    let text = result?;
-    let Some(hook_session) = scope.hook_session.as_deref() else {
-        return Ok(text);
+    with_impact_follow_ups_claimed(state, fence, scope, result, &|| false).0
+}
+
+fn with_impact_follow_ups_claimed(
+    state: &SidecarState,
+    fence: &SidecarQueryFence,
+    scope: &HookScope,
+    result: Result<String, StatusCode>,
+    cancelled: &dyn Fn() -> bool,
+) -> (
+    Result<String, StatusCode>,
+    Option<crate::sidecar::ClaimedImpacts>,
+) {
+    let text = match result {
+        Ok(text) => text,
+        Err(status) => return (Err(status), None),
     };
-    let mut notes = delivered_impact_follow_ups(state, fence, hook_session);
+    let Some(hook_session) = scope.hook_session.as_deref() else {
+        return (Ok(text), None);
+    };
+    let (mut notes, claimed) =
+        delivered_impact_follow_ups_tracked(state, fence, hook_session, cancelled);
+    let claimed = (!claimed.entries.is_empty()).then_some(claimed);
     if notes.is_empty() {
-        return Ok(text);
+        return (Ok(text), claimed);
     }
     if !text.is_empty() {
         notes.push(text);
     }
-    Ok(notes.join("\n\n"))
+    (Ok(notes.join("\n\n")), claimed)
 }
 
-fn delivered_impact_follow_ups(
+fn delivered_impact_follow_ups_tracked(
     state: &SidecarState,
     fence: &SidecarQueryFence,
     hook_session: &str,
-) -> Vec<String> {
+    cancelled: &dyn Fn() -> bool,
+) -> (Vec<String>, crate::sidecar::ClaimedImpacts) {
     let claimed = state
         .impact_follow_ups
         .claim(hook_session, &fence.indexed_root);
     if claimed.entries.is_empty() {
-        return Vec::new();
+        return (Vec::new(), claimed);
     }
     #[cfg(test)]
     run_test_impact_follow_up_render_gate(&fence.indexed_root);
+    if cancelled() {
+        for entry in claimed.entries.iter().cloned() {
+            state.impact_follow_ups.restore(&claimed, entry);
+        }
+        return (Vec::new(), claimed);
+    }
     let shared = state.index.data_plane().clone();
     let mut notes = Vec::new();
     for entry in claimed.entries.iter().cloned() {
+        if cancelled() {
+            state.impact_follow_ups.restore(&claimed, entry);
+            continue;
+        }
         let disk = file_impact::DiskObservation::Content {
             hash: entry.content_hash.clone(),
             byte_len: entry.byte_len,
@@ -975,7 +1022,7 @@ fn delivered_impact_follow_ups(
         let body = text.strip_prefix(&heading).unwrap_or(&text);
         notes.push(format!("Impact of your edit to {}: {body}", entry.path));
     }
-    notes
+    (notes, claimed)
 }
 
 fn hook_impact_refusal(live: &crate::live_index::LiveIndex, relative: &str) -> Option<String> {
