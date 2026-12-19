@@ -8041,24 +8041,6 @@ mod tests {
         })
     }
 
-    static TEST_QUARANTINE_DELAY_AFTER_LOCK: std::sync::Mutex<Option<std::time::Duration>> =
-        std::sync::Mutex::new(None);
-
-    struct QuarantineDelayAfterLockGuard;
-
-    impl QuarantineDelayAfterLockGuard {
-        fn slow(delay: std::time::Duration) -> Self {
-            *TEST_QUARANTINE_DELAY_AFTER_LOCK.lock().unwrap() = Some(delay);
-            Self
-        }
-    }
-
-    impl Drop for QuarantineDelayAfterLockGuard {
-        fn drop(&mut self) {
-            *TEST_QUARANTINE_DELAY_AFTER_LOCK.lock().unwrap() = None;
-        }
-    }
-
     fn quarantine_bad_snapshot(
         project_root: &Path,
         snapshot_path: &Path,
@@ -8070,13 +8052,7 @@ mod tests {
         let StatePlacement::ProjectLocal { directory } = &placement else {
             unreachable!()
         };
-        let result =
-            super::quarantine_bad_snapshot(directory, snapshot_path, bytes, reason, detail);
-        let delay = *TEST_QUARANTINE_DELAY_AFTER_LOCK.lock().unwrap();
-        if let Some(delay) = delay {
-            std::thread::sleep(delay);
-        }
-        result
+        super::quarantine_bad_snapshot(directory, snapshot_path, bytes, reason, detail)
     }
 
     fn build_snapshot(snapshot_input: SnapshotBuildInput, project_root: &Path) -> IndexSnapshot {
@@ -14595,7 +14571,6 @@ mod tests {
     /// middle of an atomic publish.
     #[test]
     fn test_quarantine_waits_for_snapshot_path_lock() {
-        let _slow_quarantine = QuarantineDelayAfterLockGuard::slow(Duration::from_millis(2500));
         let tmp = TempDir::new().expect("create project");
         let symforge_dir = tmp.path().join(".symforge");
         std::fs::create_dir_all(&symforge_dir).expect("create .symforge");
