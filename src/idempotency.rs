@@ -1555,18 +1555,25 @@ mod tests {
                 .args([
                     "--exact",
                     "internals::idempotency::tests::reservation_process_child",
+                    "--nocapture",
                 ])
                 .env("SYMFORGE_RESERVATION_PROCESS_ACTION", "race")
                 .env("SYMFORGE_RESERVATION_PROCESS_STATE", &state)
                 .env("SYMFORGE_RESERVATION_PROCESS_RESULT", &result)
                 .stdout(Stdio::null())
-                .stderr(Stdio::null());
+                .stderr(Stdio::piped());
             children.push(command.spawn().unwrap());
             results.push(result);
         }
         fs::write(state.join("start-race"), b"go").unwrap();
-        for mut child in children {
-            assert!(child.wait().unwrap().success(), "reservation child failed");
+        for (index, child) in children.into_iter().enumerate() {
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "reservation child {index} failed with status {}; stderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
         let outcomes: Vec<String> = results
             .iter()
