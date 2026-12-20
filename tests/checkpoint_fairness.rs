@@ -660,6 +660,31 @@ fn is_by_design_refusal(failure_line: &str) -> bool {
     failure_line.contains(BY_DESIGN_REFUSAL)
 }
 
+/// What one iteration of the reconcile poll decides from the periodic log and the snapshot.
+#[derive(Debug, PartialEq, Eq)]
+enum PollStep {
+    /// The reconciled write landed and nothing unexpected was logged.
+    Landed,
+    /// Nothing decisive yet: poll again.
+    KeepPolling,
+    /// A periodic checkpoint failed for a reason other than the by-design refusal.
+    Failed(String),
+}
+
+/// The decision the poll loop takes every iteration, shared by the loop and its regression
+/// tests. `periodic_writes` counts the periodic writes logged since the change, `marker_in_snapshot`
+/// is whether the reconciled marker is in the snapshot (only read when a write was logged), and
+/// `failures` are the periodic failure lines logged since the change.
+fn poll_step(periodic_writes: usize, marker_in_snapshot: bool, failures: &[String]) -> PollStep {
+    if periodic_writes > 0 && marker_in_snapshot {
+        return PollStep::Landed;
+    }
+    match failures.iter().find(|line| !is_by_design_refusal(line)) {
+        Some(other) => PollStep::Failed(other.clone()),
+        None => PollStep::KeepPolling,
+    }
+}
+
 #[test]
 fn only_the_source_identity_refusal_is_tolerated() {
     assert!(is_by_design_refusal(
@@ -669,6 +694,57 @@ fn only_the_source_identity_refusal_is_tolerated() {
         "WARN periodic checkpoint failed: injected disk full while writing the checkpoint"
     ));
     assert!(!is_by_design_refusal("WARN periodic checkpoint failed: "));
+}
+
+const REFUSAL_LINE: &str = "WARN periodic checkpoint failed: source identity or version advanced while the published generation was checkpointed";
+const OTHER_LINE: &str = "WARN periodic checkpoint failed: injected disk full while writing the checkpoint";
+
+#[test]
+fn poll_step_fails_on_an_unexpected_error_even_when_the_write_landed() {
+    let failures = vec![OTHER_LINE.to_string()];
+    assert_eq!(
+        poll_step(1, true, &failures),
+        PollStep::Failed(OTHER_LINE.to_string()),
+        "a landed write with the marker must not excuse another periodic checkpoint failure logged in the same poll"
+    );
+}
+
+#[test]
+fn poll_step_tolerates_the_source_identity_refusal_alongside_a_landed_write() {
+    let failures = vec![REFUSAL_LINE.to_string()];
+    assert_eq!(poll_step(1, true, &failures), PollStep::Landed);
+}
+
+#[test]
+fn poll_step_keeps_polling_through_the_refusal_until_the_write_lands() {
+    let failures = vec![REFUSAL_LINE.to_string()];
+    assert_eq!(poll_step(0, false, &failures), PollStep::KeepPolling);
+    assert_eq!(poll_step(1, false, &failures), PollStep::KeepPolling);
+    assert_eq!(poll_step(1, true, &failures), PollStep::Landed);
+}
+
+#[test]
+fn poll_step_first_marker_miss_then_hit_still_fails_on_a_later_error() {
+    assert_eq!(poll_step(1, false, &[]), PollStep::KeepPolling);
+    let failures = vec![OTHER_LINE.to_string()];
+    assert_eq!(
+        poll_step(1, true, &failures),
+        PollStep::Failed(OTHER_LINE.to_string()),
+        "the iteration that finally sees the marker must still reject an error logged since the miss"
+    );
+}
+
+#[test]
+fn poll_step_reports_the_first_unexpected_line_among_tolerated_ones() {
+    let failures = vec![
+        REFUSAL_LINE.to_string(),
+        OTHER_LINE.to_string(),
+        REFUSAL_LINE.to_string(),
+    ];
+    assert_eq!(
+        poll_step(1, true, &failures),
+        PollStep::Failed(OTHER_LINE.to_string())
+    );
 }
 
 #[test]
@@ -717,22 +793,26 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
             Err(error) => read_failures.push(format!("interactive read failed: {error}")),
         }
         let writes = client.periodic_write_count_since(change_mark);
-        if writes > 0 && snapshot_contains_marker(&fixture) {
-            periodic_progress = true;
-            break;
-        }
+        let marker_in_snapshot = writes > 0 && snapshot_contains_marker(&fixture);
         // #1098: a periodic checkpoint that refuses while the changed source has
         // not been republished (build_snapshot's source-identity check) is
         // fail-closed by design and the next tick retries, so that refusal alone
-        // is not terminal. Any other periodic checkpoint failure still fails the
-        // test at once, with its text. The tolerated refusals are reported below,
-        // and the test still fails if no reconciled write ever lands.
+        // is not terminal. `poll_step` is the decision, shared with its regression
+        // tests. The tolerated refusals are reported below, and the test still
+        // fails if no reconciled write ever lands.
         let failures = client.periodic_failures_since(change_mark);
-        if let Some(other) = failures.iter().find(|line| !is_by_design_refusal(line)) {
-            read_failures.push(format!(
-                "periodic checkpoint failed for a reason other than the by-design source-identity refusal: {other}"
-            ));
-            break;
+        match poll_step(writes, marker_in_snapshot, &failures) {
+            PollStep::Landed => {
+                periodic_progress = true;
+                break;
+            }
+            PollStep::Failed(other) => {
+                read_failures.push(format!(
+                    "periodic checkpoint failed for a reason other than the by-design source-identity refusal: {other}"
+                ));
+                break;
+            }
+            PollStep::KeepPolling => {}
         }
         std::thread::sleep(Duration::from_millis(10));
     }
