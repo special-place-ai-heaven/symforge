@@ -690,8 +690,17 @@ fn is_by_design_refusal(failure_line: &str) -> bool {
 /// requested wait is kept as it was. With one, the wait is what is left of it at `now`, never more than
 /// the requested wait, and `None` once nothing is left.
 fn receive_wait(deadline: Option<Instant>, requested: Duration, now: Instant) -> Option<Duration> {
-    let _ = (deadline, now);
-    Some(requested)
+    match deadline {
+        None => Some(requested),
+        Some(deadline) => {
+            let left = deadline.saturating_duration_since(now);
+            if left.is_zero() {
+                None
+            } else {
+                Some(left.min(requested))
+            }
+        }
+    }
 }
 
 /// The send-to-receive decision of `Client::request_until`: the wait to use, or, when the deadline is used
@@ -730,19 +739,20 @@ fn format_poll_timing(
     collection: &FinalCollection,
     outcome: &PollOutcome,
 ) -> String {
-    let landed = outcome.progress;
+    let landed = outcome.observed.write && outcome.observed.marker;
     let refusals = collection
         .failures
         .iter()
         .filter(|line| is_by_design_refusal(line))
         .count();
     format!(
-        "ready={:?} settled={:?} interval={:?} change_to_poll_end={:?} (poll window {:?} from the next tick) reconciled_write_landed={landed} by_design_refusals={refusals} reads={} max_read={:?}",
+        "ready={:?} settled={:?} interval={:?} change_to_poll_end={:?} (poll window {:?} from the next tick) reconciled_write_landed={landed} accepted={} by_design_refusals={refusals} reads={} max_read={:?}",
         inputs.ready_after,
         inputs.settled_after,
         inputs.interval,
         inputs.change_to_poll_end,
         inputs.poll_window,
+        outcome.progress,
         inputs.reads,
         inputs.max_read
     )
@@ -826,9 +836,14 @@ fn refusal_report(failures: &[String]) -> Option<String> {
     if failures.is_empty() {
         return None;
     }
+    let tolerated: Vec<&String> = failures
+        .iter()
+        .filter(|line| is_by_design_refusal(line))
+        .collect();
+    let unexpected = failures.len() - tolerated.len();
     Some(format!(
-        "periodic checkpoint refused before the reconciled write landed ({} refusals): {failures:?}",
-        failures.len()
+        "periodic checkpoint failure lines before the verdict: {} tolerated refusal(s) {tolerated:?}, {unexpected} unexpected line(s)",
+        tolerated.len()
     ))
 }
 
@@ -848,7 +863,14 @@ fn finish_poll(
     if let Some(line) = refusal_report(&collection.failures) {
         report_lines.push(line);
     }
-    let _ = outcome.observed;
+    report_lines.push(format!(
+        "poll observed write={}, marker={}; accepted={}",
+        outcome.observed.write, outcome.observed.marker, outcome.progress
+    ));
+    let context = format!(
+        "poll observed write={}, marker={}; {context}",
+        outcome.observed.write, outcome.observed.marker
+    );
     let verdict = reconcile_verdict(
         outcome.progress,
         outcome.same_poll_error.as_ref(),
@@ -900,33 +922,41 @@ fn run_marker_probe(
 ) -> MarkerOutcome {
     let mut misses = Vec::new();
     loop {
-        match source.read(read_cap) {
+        let remaining = window.saturating_sub(source.elapsed());
+        if remaining.is_zero() {
+            return MarkerOutcome {
+                misses,
+                end: MarkerEnd::Exhausted,
+            };
+        }
+        match source.read(read_cap.min(remaining)) {
             Err(error) => {
                 return MarkerOutcome {
-                    misses: Vec::new(),
+                    misses,
                     end: MarkerEnd::Error(error),
                 };
             }
+            Ok(reply) if reply.text.contains(marker) => {
+                return MarkerOutcome {
+                    misses,
+                    end: MarkerEnd::Found(reply),
+                };
+            }
             Ok(reply) => {
-                if reply.text.contains(marker) {
-                    return MarkerOutcome {
-                        misses,
-                        end: MarkerEnd::Found(reply),
-                    };
-                }
-                if source.elapsed() >= window {
-                    return MarkerOutcome {
-                        misses,
-                        end: MarkerEnd::Exhausted,
-                    };
-                }
                 misses.push(format!(
                     "miss {} after {:?}; envelope={}",
                     misses.len() + 1,
                     source.elapsed(),
                     reply.envelope
                 ));
-                source.sleep(pause);
+                let left = window.saturating_sub(source.elapsed());
+                if left.is_zero() {
+                    return MarkerOutcome {
+                        misses,
+                        end: MarkerEnd::Exhausted,
+                    };
+                }
+                source.sleep(pause.min(left));
             }
         }
     }
