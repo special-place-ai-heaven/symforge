@@ -322,7 +322,7 @@ mod tests {
         let path = dir.path().join("daemon.log");
         let log = RotatingLog::open(path.clone(), 4096, 3).expect("open log");
         let secret = ["secret-hook-", "token-", "54321"].concat();
-        log.register_secret(secret);
+        log.register_secret(&secret);
         install_daemon_panic_hook(Arc::clone(&log));
         let result = std::panic::catch_unwind(|| panic!("hook marker {secret}"));
         assert!(result.is_err());
