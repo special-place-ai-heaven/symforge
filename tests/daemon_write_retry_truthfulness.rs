@@ -1493,7 +1493,6 @@ async fn run_write_case(op: WriteOp) -> Option<WriteCaseResult> {
             "nested code_execute checkpoint".to_string(),
         ),
     };
-    let cur_params = params;
     if let Some(probe) = probe_path.clone() {
         harness
             .relay()
@@ -1522,7 +1521,7 @@ async fn run_write_case(op: WriteOp) -> Option<WriteCaseResult> {
             _ => unreachable!(),
         },
     };
-    let reply = harness.mcp.call(tool_name, cur_params).await;
+    let reply = harness.mcp.call(tool_name, params).await;
     harness
         .relay()
         .wait_upstream_idle(Duration::from_secs(10))
