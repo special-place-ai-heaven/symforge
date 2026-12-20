@@ -127,7 +127,7 @@ fn startup_index_log_view(
 }
 
 pub(crate) const NO_SAFE_ROOT_REASON: &str =
-    "no safe project root found — starting with empty index";
+    "no safe project root found: launch cwd is not a git checkout root — starting with empty index";
 
 fn local_empty_reason(should_auto_index: bool) -> &'static str {
     if !should_auto_index {
@@ -438,6 +438,17 @@ async fn run_mcp_server_async() -> anyhow::Result<()> {
             run_deferred_mcp_server_async(root, false, should_auto_index).await
         }
         StartupPlan::LocalEmpty { .. } => {
+            if use_daemon {
+                tokio::spawn(async {
+                    if let Err(error) = daemon::ensure_daemon_running_for_unbound_connector().await
+                    {
+                        tracing::warn!(
+                            %error,
+                            "daemon startup from an unbound connector failed"
+                        );
+                    }
+                });
+            }
             run_local_mcp_server_async(should_auto_index, None, StdioServe::Direct).await
         }
     }
