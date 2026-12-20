@@ -682,8 +682,10 @@ fn first_error(
     same_poll: Option<&String>,
     final_failures: &[String],
 ) -> Option<(ErrorOrigin, String)> {
-    let _ = (same_poll, final_failures);
-    None
+    if let Some(line) = same_poll {
+        return Some((ErrorOrigin::SamePoll, line.clone()));
+    }
+    first_unexpected_failure(final_failures).map(|line| (ErrorOrigin::FinalOnly, line.clone()))
 }
 
 /// What one iteration of the reconcile poll decides from the periodic log and the snapshot.
