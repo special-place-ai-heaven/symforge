@@ -699,7 +699,8 @@ fn only_the_source_identity_refusal_is_tolerated() {
 }
 
 const REFUSAL_LINE: &str = "WARN periodic checkpoint failed: source identity or version advanced while the published generation was checkpointed";
-const OTHER_LINE: &str = "WARN periodic checkpoint failed: injected disk full while writing the checkpoint";
+const OTHER_LINE: &str =
+    "WARN periodic checkpoint failed: injected disk full while writing the checkpoint";
 
 #[test]
 fn poll_step_fails_on_an_unexpected_error_even_when_the_write_landed() {
