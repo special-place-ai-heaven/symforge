@@ -1980,9 +1980,16 @@ mod tests {
             output.status,
             String::from_utf8_lossy(&output.stderr)
         );
-        println!(
-            "unix_raw_os_error_five_child: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+        let child_stderr = String::from_utf8_lossy(&output.stderr);
+        println!("unix_raw_os_error_five_child: {}", child_stderr.trim());
+        // A child that never ran (for example its test was renamed, so `--exact`
+        // matches nothing) also exits 0; the child's own attempt-count line
+        // proves it ran and made exactly one create attempt.
+        assert!(
+            child_stderr.lines().any(|line| {
+                line.trim() == "unix_raw_os_error_five_claim_marker_create_attempts=1"
+            }),
+            "child did not report exactly one claim-marker create attempt; stderr:\n{child_stderr}"
         );
         let key = IdempotencyKey::new("raw-os-error-key").unwrap();
         assert!(
