@@ -247,7 +247,7 @@ fn init_tracing_with_daemon_log(file_writer: Option<DaemonLogWriter>) -> Result<
 
 pub(crate) fn register_daemon_log_secret(secret: &str) {
     if let Some(log) = DAEMON_LOG.get() {
-        log.register_secret(&secret);
+        log.register_secret(secret);
     }
 }
 
