@@ -3967,6 +3967,7 @@ fn replay_1135_no_write_post_change_full_window() {
         change_mark,
         next_tick,
     );
+    eprintln!("replay1135 no_write: poll.read_failures={:?}", poll.read_failures);
     let poll_ended_at = poll.ended_at;
     let elapsed_from_next_tick = poll_ended_at.saturating_duration_since(next_tick);
     let overrun = elapsed_from_next_tick.saturating_sub(RECONCILE_POLL_WINDOW);
@@ -4363,6 +4364,514 @@ fn replay_1135_natural_1098_visibility_and_parse() {
     assert_eq!(
         warning_order, filtered_warnings,
         "replay1135 natural: warning order differs from raw live collector order; evidence={natural_evidence}"
+    );
+    setup.client.shutdown();
+}
+
+// ===== replay1135 v3 temporary overlay: unparsed persisted payload (strip before final suite) =====
+
+#[cfg(debug_assertions)]
+const REPLAY_1135_PARSE_EVENT: &str =
+    "replay1135 parse budget forced to zero for changed payload";
+
+#[cfg(debug_assertions)]
+struct Replay1135FirstResponseFacts {
+    summary: String,
+    status_ok: bool,
+    value_empty: bool,
+    found_marker: bool,
+    same_project: bool,
+    generation: Option<u64>,
+    index_files: Option<u64>,
+    index_symbols: Option<u64>,
+    unparsed_files: Option<u64>,
+    withheld_files: Option<u64>,
+    freshness_state: Option<String>,
+}
+
+#[cfg(debug_assertions)]
+fn replay_1135_unparsed_response_facts(
+    reply: &ScriptReply,
+    baseline: &ProjectIdentity,
+    label: &str,
+) -> Replay1135FirstResponseFacts {
+    let envelope = &reply.envelope;
+    let status_ok = envelope["status"] == json!("ok");
+    let value = envelope.get("value").cloned().unwrap_or(Value::Null);
+    let value_empty = value.as_array().is_some_and(|rows| rows.is_empty());
+    let found_marker = reply.text.contains(RECONCILE_MARKER);
+    let identity = project_identity(envelope, label);
+    let same_project = matches!(&identity, Ok(found) if found == baseline);
+    let generation = replay_1135_project_generation(envelope);
+    let project = replay_1135_project_evidence(envelope);
+    let index_files = project.and_then(|project| project["index_files"].as_u64());
+    let index_symbols = project.and_then(|project| project["index_symbols"].as_u64());
+    let freshness_raw = project
+        .map(|project| project["freshness"].to_string())
+        .unwrap_or_else(|| "null".to_owned());
+    let freshness_state = project
+        .and_then(|project| project["freshness"]["state"].as_str())
+        .map(str::to_owned);
+    let freshness_reason = project
+        .and_then(|project| project["freshness"]["reason"].as_str())
+        .map(str::to_owned);
+    let notice = envelope["notices"]
+        .as_array()
+        .and_then(|rows| rows.first());
+    let unparsed_files = notice.and_then(|notice| notice["unparsed_files"].as_u64());
+    let withheld_files = notice.and_then(|notice| notice["withheld_files"].as_u64());
+    let omitted_rows = notice.and_then(|notice| notice["omitted_rows"].as_u64());
+    let omitted_rows_inexact =
+        notice.and_then(|notice| notice["omitted_rows_inexact"].as_bool());
+    let notices = replay_1135_notice_fields(envelope);
+    let project_fields = replay_1135_project_fields(envelope);
+    let summary = format!(
+        "status={} value={value} value_empty={value_empty} found_marker={found_marker} index_files={index_files:?} index_symbols={index_symbols:?} unparsed_files={unparsed_files:?} withheld_files={withheld_files:?} omitted_rows={omitted_rows:?} omitted_rows_inexact={omitted_rows_inexact:?} freshness_state={freshness_state:?} freshness_reason={freshness_reason:?} freshness_raw={freshness_raw} notices={notices} project_fields={project_fields} identity={identity:?} same_project={same_project} generation={generation:?} elapsed={:?}",
+        envelope["status"], reply.elapsed
+    );
+    Replay1135FirstResponseFacts {
+        summary,
+        status_ok,
+        value_empty,
+        found_marker,
+        same_project,
+        generation,
+        index_files,
+        index_symbols,
+        unparsed_files,
+        withheld_files,
+        freshness_state,
+    }
+}
+
+#[cfg(debug_assertions)]
+fn replay_1135_snapshot_parse_facts(
+    snapshot: &symforge::live_index::persist::IndexSnapshot,
+) -> String {
+    let mut rows: Vec<String> = snapshot
+        .files
+        .iter()
+        .map(|(path, file)| {
+            let marker_bytes = file
+                .content
+                .windows(RECONCILE_MARKER.len())
+                .any(|window| window == RECONCILE_MARKER.as_bytes());
+            let marker_symbol = file
+                .symbols
+                .iter()
+                .any(|symbol| symbol.name == RECONCILE_MARKER);
+            format!(
+                "{path}: language={:?} byte_len={} content_len={} content_hash={} symbols={} marker_bytes={} marker_symbol={} parse_status={:?} parse_diagnostic={:?}",
+                file.language,
+                file.byte_len,
+                file.content.len(),
+                file.content_hash,
+                file.symbols.len(),
+                marker_bytes,
+                marker_symbol,
+                file.parse_status,
+                file.parse_diagnostic,
+            )
+        })
+        .collect();
+    rows.sort();
+    rows.join(" | ")
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn replay_1135_unparsed_persisted_payload_vs_missing_write() {
+    const MARKER_RETRY_WINDOW: Duration = Duration::from_secs(20);
+    let _serial = serial_guard();
+    let fixture = Fixture::new();
+    let setup = replay_1135_setup(&fixture, "parse_zero_payload");
+    assert!(
+        setup.settled_line.contains(PERIODIC_WRITE_MARK),
+        "replay1135 parse_zero: initial settlement was not a real periodic write: {}",
+        setup.settled_line
+    );
+    assert!(
+        fixture.snapshot_path().is_file(),
+        "replay1135 parse_zero: initial settled snapshot file missing"
+    );
+    assert!(
+        !snapshot_contains_marker(&fixture),
+        "replay1135 parse_zero: initial snapshot already carries the marker"
+    );
+    let (change_mark, change_at, next_tick) = replay_1135_change_fixture(
+        &setup.client,
+        &fixture,
+        setup.settled_at,
+        setup.interval,
+        Some(&setup.sentinel),
+    );
+    let sentinel_present = setup.sentinel.is_file();
+    let poll = replay_1135_poll(
+        &setup.client,
+        &fixture,
+        &setup.baseline,
+        change_mark,
+        next_tick,
+    );
+    let poll_ended_at = poll.ended_at;
+    let writes_at_poll_end = setup.client.periodic_write_count_since(change_mark);
+    let marker_at_poll_end = snapshot_contains_marker(&fixture);
+    let generation_at_poll_end = replay_1135_generation_from_text(&poll.last_probe_text);
+
+    let expected_digest = fixture
+        .store_digest_after_change
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let snapshot_sample_started = Instant::now();
+    let snapshot_writes_before = setup.client.periodic_write_count_since(change_mark);
+    let snapshot = symforge::live_index::persist::load_snapshot_for_root(&fixture.repo);
+    let snapshot_sample_finished = Instant::now();
+    let snapshot_writes_after = setup.client.periodic_write_count_since(change_mark);
+    let snapshot_sample_poll_offset =
+        snapshot_sample_started.saturating_duration_since(poll_ended_at);
+    let snapshot_sample_finished_poll_offset =
+        snapshot_sample_finished.saturating_duration_since(poll_ended_at);
+    let disk_payload = std::fs::read(fixture.repo.join("src/payload.rs"))
+        .map_err(|error| format!("reading changed payload from disk: {error}"));
+    let disk_payload_len = disk_payload.as_ref().ok().map(|bytes| bytes.len());
+    let disk_payload_hash = disk_payload
+        .as_ref()
+        .ok()
+        .map(|bytes| symforge::hash::digest_hex(bytes.as_slice()));
+
+    let query_started = Instant::now();
+    let query_deadline = query_started + MARKER_RETRY_WINDOW;
+    let mut marker_source = LiveMarkerSource {
+        client: setup.client.as_ref(),
+        started: query_started,
+        deadline: query_deadline,
+    };
+    let remaining = MARKER_RETRY_WINDOW.saturating_sub(marker_source.elapsed());
+    let first_read = if remaining.is_zero() {
+        Err("marker window exhausted before the first live query".to_owned())
+    } else {
+        marker_source.read(READ_TIMEOUT.min(remaining))
+    };
+    let first_query_elapsed = marker_source.elapsed();
+    let first_query_poll_offset = query_started.saturating_duration_since(poll_ended_at);
+    let writes_after_first_query = setup.client.periodic_write_count_since(change_mark);
+    let first_facts = first_read.as_ref().ok().map(|reply| {
+        replay_1135_unparsed_response_facts(reply, &setup.baseline, "parse_zero first live query")
+    });
+    let first_read_failure = match &first_read {
+        Err(error) => Some(format!("first live marker query error: {error}")),
+        Ok(_) => match first_facts.as_ref() {
+            None => Some("first live marker query produced no facts".to_owned()),
+            Some(facts) => {
+                if !facts.status_ok {
+                    Some(format!(
+                        "first live marker query status not ok: {}",
+                        facts.summary
+                    ))
+                } else if !facts.same_project {
+                    Some(format!(
+                        "first live marker query project mismatch: {}",
+                        facts.summary
+                    ))
+                } else if facts.generation.is_none() {
+                    Some(format!(
+                        "first live marker query missing project generation: {}",
+                        facts.summary
+                    ))
+                } else {
+                    None
+                }
+            }
+        },
+    };
+    let first_response_summary = first_facts
+        .as_ref()
+        .map(|facts| facts.summary.clone())
+        .unwrap_or_else(|| "missing".to_owned());
+    let first_read_raw = match &first_read {
+        Ok(reply) => format!("{:?}", reply.text),
+        Err(_) => "none".to_owned(),
+    };
+
+    let report = replay_1135_finish(&setup.client, &setup, change_mark, change_at, &poll);
+    let entries = replay_1135_log_entries(&setup.client, change_mark);
+    let warning_order = replay_1135_periodic_warnings(&entries);
+    let all_events = replay_1135_periodic_events(&entries);
+    let filtered_warnings = periodic_failure_lines(
+        entries
+            .iter()
+            .map(|(_, line)| line.clone())
+            .collect(),
+    );
+    let unexpected_warning = warning_order
+        .iter()
+        .find(|line| !is_by_design_refusal(line))
+        .cloned();
+    let parse_event_indices: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, line))| line.contains(REPLAY_1135_PARSE_EVENT))
+        .map(|(index, _)| index)
+        .collect();
+    let write_indices: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, line))| line.contains(PERIODIC_WRITE_MARK))
+        .map(|(index, _)| index)
+        .collect();
+    let parse_event_count = parse_event_indices.len();
+    let parse_before_write = parse_event_indices
+        .iter()
+        .any(|parse_index| write_indices.iter().any(|write_index| parse_index < write_index));
+
+    let snapshot_file_facts = snapshot
+        .as_ref()
+        .map(replay_1135_snapshot_parse_facts)
+        .unwrap_or_else(|| "snapshot=None".to_owned());
+    let payload = snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.files.get("src/payload.rs"));
+    let snapshot_digest = snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.dismissal_store_digest.clone());
+    let snapshot_digest_matches = expected_digest.as_deref().is_some_and(|expected| {
+        snapshot_digest.as_deref() == Some(expected)
+    });
+    let snapshot_project_id = snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.project_id.0.clone());
+    let snapshot_project_matches =
+        snapshot_project_id.as_deref() == Some(setup.baseline.project_id.as_str());
+    let snapshot_file_count = snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.files.len());
+    let payload_present = payload.is_some();
+    let payload_content_marker = payload.is_some_and(|payload| {
+        payload
+            .content
+            .windows(RECONCILE_MARKER.len())
+            .any(|window| window == RECONCILE_MARKER.as_bytes())
+    });
+    let payload_marker_symbol = payload.is_some_and(|payload| {
+        payload
+            .symbols
+            .iter()
+            .any(|symbol| symbol.name == RECONCILE_MARKER)
+    });
+    let payload_symbol_count = payload.map(|payload| payload.symbols.len());
+    let payload_parse_error = payload.and_then(|payload| match &payload.parse_status {
+        symforge::live_index::ParseStatus::Failed { error } => Some(error.clone()),
+        _ => None,
+    });
+    let payload_parse_status = payload.map(|payload| format!("{:?}", payload.parse_status));
+    let payload_parse_diagnostic =
+        payload.map(|payload| format!("{:?}", payload.parse_diagnostic));
+    let payload_digest = payload.map(|payload| payload.content_hash.clone());
+    let payload_bytes_match_disk = match (payload, &disk_payload) {
+        (Some(payload), Ok(disk)) => payload.content.as_slice() == disk.as_slice(),
+        _ => false,
+    };
+    let payload_len_matches_disk = match (payload, &disk_payload) {
+        (Some(payload), Ok(disk)) => {
+            payload.byte_len == disk.len() as u64 && payload.content.len() == disk.len()
+        }
+        _ => false,
+    };
+    let payload_hash_matches_disk = match (payload, &disk_payload_hash) {
+        (Some(payload), Some(hash)) => payload.content_hash == *hash,
+        _ => false,
+    };
+    let other_files_all_parsed = snapshot.as_ref().is_some_and(|snapshot| {
+        snapshot
+            .files
+            .iter()
+            .filter(|(path, _)| path.as_str() != "src/payload.rs")
+            .all(|(_, file)| {
+                matches!(
+                    &file.parse_status,
+                    symforge::live_index::ParseStatus::Parsed
+                )
+            })
+    });
+
+    let first_generation = first_facts.as_ref().and_then(|facts| facts.generation);
+    let writes_stable = writes_at_poll_end == snapshot_writes_before
+        && snapshot_writes_before == snapshot_writes_after
+        && snapshot_writes_after == writes_after_first_query;
+    let generation_comparable = generation_at_poll_end.is_some() && first_generation.is_some();
+    let generation_stable = generation_at_poll_end == first_generation;
+    let snapshot_same_as_first_read =
+        writes_stable && generation_comparable && generation_stable;
+    let snapshot_claim = if snapshot_same_as_first_read {
+        "snapshot_sampled_before_first_read_same_writes_and_generation"
+    } else {
+        "snapshot_sample_not_claimed_same_as_first_read_writes_or_generation_changed_or_unknown"
+    };
+
+    let evidence = format!(
+        "poll_end change_to_poll_end={:?} poll_progress={} same_poll_error={:?} observed_write={} observed_marker={} poll_end_marker_bytes={marker_at_poll_end} writes_at_poll_end={writes_at_poll_end} generation_at_poll_end={generation_at_poll_end:?} poll_read_failures={:?} poll_timing={}; snapshot_sample_at poll_end+{snapshot_sample_poll_offset:?}..+{snapshot_sample_finished_poll_offset:?} writes_before_snapshot={snapshot_writes_before} writes_after_snapshot={snapshot_writes_after} first_query_at poll_end+{first_query_poll_offset:?} writes_after_first_query={writes_after_first_query} writes_stable={writes_stable} generation_comparable={generation_comparable} generation_stable={generation_stable} first_query_generation={first_generation:?} snapshot_claim={snapshot_claim}; sentinel_present={sentinel_present} expected_digest={expected_digest:?} snapshot_digest={snapshot_digest:?} snapshot_digest_matches={snapshot_digest_matches} snapshot_project_id={snapshot_project_id:?} snapshot_project_matches={snapshot_project_matches} snapshot_file_count={snapshot_file_count:?} snapshot_files=[{snapshot_file_facts}]; disk_payload_error={:?} disk_payload_len={disk_payload_len:?} disk_payload_hash={disk_payload_hash:?} payload_present={payload_present} payload_parse_status={payload_parse_status:?} payload_parse_error={payload_parse_error:?} payload_parse_diagnostic={payload_parse_diagnostic:?} payload_symbol_count={payload_symbol_count:?} payload_marker_symbol={payload_marker_symbol} payload_content_marker={payload_content_marker} payload_bytes_match_disk={payload_bytes_match_disk} payload_len_matches_disk={payload_len_matches_disk} payload_hash_matches_disk={payload_hash_matches_disk} payload_digest={payload_digest:?} other_files_all_parsed={other_files_all_parsed}; parse_event_count={parse_event_count} parse_event_indices={parse_event_indices:?} write_indices={write_indices:?} parse_before_write={parse_before_write}; first_query_elapsed={first_query_elapsed:?} first_read_failure={first_read_failure:?} first_response={first_response_summary} first_read_raw={first_read_raw}; warning_order={warning_order:?} filtered_warnings={filtered_warnings:?} unexpected_warning={unexpected_warning:?} events={all_events:?}; report_lines={:?}; timing={}",
+        poll_ended_at.saturating_duration_since(change_at),
+        poll.outcome.progress,
+        poll.outcome.same_poll_error,
+        poll.outcome.observed.write,
+        poll.outcome.observed.marker,
+        poll.read_failures,
+        report.timing,
+        disk_payload.as_ref().err(),
+        &report.report_lines,
+        report.timing
+    );
+    eprintln!(
+        "replay1135 parse_zero poll_end change_to_poll_end={:?} progress={} same_poll_error={:?} writes_at_poll_end={writes_at_poll_end} marker_at_poll_end={marker_at_poll_end} generation_at_poll_end={generation_at_poll_end:?}",
+        poll_ended_at.saturating_duration_since(change_at),
+        poll.outcome.progress,
+        poll.outcome.same_poll_error
+    );
+    for line in &report.report_lines {
+        eprintln!("replay1135 parse_zero report: {line}");
+    }
+    eprintln!("replay1135 parse_zero timing: {}", report.timing);
+    eprintln!("replay1135 parse_zero snapshot_files: {snapshot_file_facts}");
+    eprintln!("replay1135 parse_zero first_response: {first_response_summary}");
+    eprintln!("replay1135 parse_zero first_read_raw: {first_read_raw}");
+    eprintln!(
+        "replay1135 parse_zero ordered_warnings={warning_order:?} events={all_events:?}"
+    );
+    eprintln!("replay1135 parse_zero evidence: {evidence}");
+
+    if let Err(message) = &report.verdict {
+        panic!("replay1135 parse_zero: poll verdict failed: {message}; evidence={evidence}");
+    }
+    if let Some(failure) = &first_read_failure {
+        panic!("replay1135 parse_zero: {failure}; evidence={evidence}");
+    }
+    let Some(snapshot) = snapshot.as_ref() else {
+        panic!("replay1135 parse_zero: snapshot missing after a real reconciled write; evidence={evidence}");
+    };
+    assert!(
+        snapshot_digest_matches,
+        "replay1135 parse_zero: snapshot dismissal digest mismatch; expected_digest={expected_digest:?} snapshot_digest={snapshot_digest:?}; evidence={evidence}"
+    );
+    assert!(
+        snapshot_project_matches,
+        "replay1135 parse_zero: snapshot project id changed; snapshot_project_id={snapshot_project_id:?} baseline={:?}; evidence={evidence}",
+        setup.baseline.project_id
+    );
+    assert!(
+        payload_present && snapshot.files.contains_key("src/payload.rs"),
+        "replay1135 parse_zero: persisted snapshot is missing src/payload.rs; files={:?}; evidence={evidence}",
+        snapshot.files.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        disk_payload.is_ok(),
+        "replay1135 parse_zero: changed payload on disk could not be read: {:?}; evidence={evidence}",
+        disk_payload.as_ref().err()
+    );
+    assert!(
+        payload_bytes_match_disk,
+        "replay1135 parse_zero: saved payload bytes differ from disk; evidence={evidence}"
+    );
+    assert!(
+        payload_len_matches_disk,
+        "replay1135 parse_zero: saved payload byte_len/content length differs from disk; evidence={evidence}"
+    );
+    assert!(
+        payload_hash_matches_disk,
+        "replay1135 parse_zero: saved payload content_hash differs from disk digest; evidence={evidence}"
+    );
+    assert!(
+        payload_content_marker,
+        "replay1135 parse_zero: persisted payload content lacks the changed marker bytes; evidence={evidence}"
+    );
+    assert!(
+        !payload_marker_symbol && payload_symbol_count == Some(0),
+        "replay1135 parse_zero: cancelled payload must persist no marker symbol; marker_symbol={payload_marker_symbol} symbols={payload_symbol_count:?}; evidence={evidence}"
+    );
+    assert_eq!(
+        payload_parse_error.as_deref(),
+        Some("tree-sitter parse cancelled at the 0 ms deadline"),
+        "replay1135 parse_zero: payload did not carry the real tree-sitter zero-budget cancellation; parse_status={payload_parse_status:?} parse_diagnostic={payload_parse_diagnostic:?}; evidence={evidence}"
+    );
+    assert!(
+        other_files_all_parsed,
+        "replay1135 parse_zero: an unaffected file did not parse normally; snapshot_files=[{snapshot_file_facts}]; evidence={evidence}"
+    );
+    assert!(
+        snapshot_file_count == Some(3),
+        "replay1135 parse_zero: expected three snapshot files including the unparsed payload; snapshot_file_count={snapshot_file_count:?} snapshot_files=[{snapshot_file_facts}]; evidence={evidence}"
+    );
+    assert!(
+        payload_parse_diagnostic.as_deref() == Some("None"),
+        "replay1135 parse_zero: cancellation should carry no fabricated syntax diagnostic; parse_diagnostic={payload_parse_diagnostic:?}; evidence={evidence}"
+    );
+    assert!(
+        parse_event_count > 0,
+        "replay1135 parse_zero: zero-budget override never fired in the child; events={all_events:?}; evidence={evidence}"
+    );
+    assert!(
+        parse_before_write,
+        "replay1135 parse_zero: zero-budget cancellation was not logged before the periodic write; parse_event_indices={parse_event_indices:?} write_indices={write_indices:?}; evidence={evidence}"
+    );
+    assert!(
+        writes_at_poll_end > 0,
+        "replay1135 parse_zero: no real post-change periodic write landed; evidence={evidence}"
+    );
+    assert!(
+        marker_at_poll_end,
+        "replay1135 parse_zero: no post-change marker bytes at poll end; evidence={evidence}"
+    );
+    let Some(facts) = first_facts.as_ref() else {
+        panic!("replay1135 parse_zero: first live query produced no response facts; evidence={evidence}");
+    };
+    assert!(
+        facts.status_ok,
+        "replay1135 parse_zero: first live query status was not ok; first_response={first_response_summary}; evidence={evidence}"
+    );
+    assert!(
+        facts.value_empty,
+        "replay1135 parse_zero: first live query value was not the expected empty array; first_response={first_response_summary}; evidence={evidence}"
+    );
+    assert_eq!(
+        facts.index_files,
+        Some(3),
+        "replay1135 parse_zero: first live query index_files mismatch; first_response={first_response_summary}; evidence={evidence}"
+    );
+    assert_eq!(
+        facts.index_symbols,
+        Some(1),
+        "replay1135 parse_zero: first live query index_symbols mismatch; first_response={first_response_summary}; evidence={evidence}"
+    );
+    assert_eq!(
+        facts.unparsed_files,
+        Some(1),
+        "replay1135 parse_zero: first live query must report one unparsed file; first_response={first_response_summary}; evidence={evidence}"
+    );
+    assert_eq!(
+        facts.withheld_files,
+        Some(0),
+        "replay1135 parse_zero: first live query must report zero withheld files; first_response={first_response_summary}; evidence={evidence}"
+    );
+    assert_eq!(
+        facts.freshness_state.as_deref(),
+        Some("snapshot_only"),
+        "replay1135 parse_zero: first live query freshness mismatch; first_response={first_response_summary}; evidence={evidence}"
+    );
+    assert!(
+        facts.same_project,
+        "replay1135 parse_zero: first live query project identity mismatch; first_response={first_response_summary}; evidence={evidence}"
+    );
+    assert!(
+        !facts.found_marker,
+        "replay1135 parse_zero: first live query unexpectedly found the cancelled marker symbol; first_response={first_response_summary}; evidence={evidence}"
+    );
+    assert!(
+        unexpected_warning.is_none(),
+        "replay1135 parse_zero: unexpected periodic warning in exact order: {unexpected_warning:?}; evidence={evidence}"
+    );
+    assert_eq!(
+        warning_order, filtered_warnings,
+        "replay1135 parse_zero: warning order differs from raw live collector order; evidence={evidence}"
     );
     setup.client.shutdown();
 }

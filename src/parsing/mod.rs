@@ -400,12 +400,53 @@ pub(crate) fn parse_within(
     parse_within_from(parser, source, deadline, None)
 }
 
+#[cfg(debug_assertions)]
+fn replay_1135_parse_deadline(source: &str, deadline: Duration) -> Duration {
+    const MODE_ENV: &str = "SYMFORGE_REPLAY_1135_MODE";
+    const ROOT_ENV: &str = "SYMFORGE_REPLAY_1135_ROOT";
+    const SENTINEL_NAME: &str = "replay1135.sentinel";
+    const CHANGED_PAYLOAD_FN: &str = "pub fn reconcile_probe_marker_1021() -> &'static str {";
+    const CHANGED_PAYLOAD_BODY: &str = "\"reconciled_1021\"";
+    if deadline != PARSE_DEADLINE
+        || !source.contains(CHANGED_PAYLOAD_FN)
+        || !source.contains(CHANGED_PAYLOAD_BODY)
+        || std::env::var(MODE_ENV).ok().as_deref() != Some("parse_zero_payload")
+    {
+        return deadline;
+    }
+    let Some(expected_root) = std::env::var_os(ROOT_ENV) else {
+        return deadline;
+    };
+    let Ok(expected_root) = dunce::canonicalize(std::path::PathBuf::from(expected_root)) else {
+        return deadline;
+    };
+    let Some(actual_root) = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| dunce::canonicalize(cwd).ok())
+    else {
+        return deadline;
+    };
+    if actual_root != expected_root {
+        return deadline;
+    }
+    let Some(parent) = actual_root.parent() else {
+        return deadline;
+    };
+    if !parent.join(SENTINEL_NAME).is_file() {
+        return deadline;
+    }
+    tracing::info!("replay1135 parse budget forced to zero for changed payload");
+    Duration::ZERO
+}
+
 fn parse_within_from(
     parser: &mut Parser,
     source: &str,
     deadline: Duration,
     old_tree: Option<&tree_sitter::Tree>,
 ) -> Result<tree_sitter::Tree, String> {
+    #[cfg(debug_assertions)]
+    let deadline = replay_1135_parse_deadline(source, deadline);
     let started = Instant::now();
     let mut cancelled = false;
     let mut check_deadline = |_: &tree_sitter::ParseState| {
