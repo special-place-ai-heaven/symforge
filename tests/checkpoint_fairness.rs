@@ -29,6 +29,14 @@ const PAYLOAD_FUNCTIONS: usize = 50_000;
 const BARRIER_INTERVAL_MS: u64 = 12_000;
 const PROBE_SCRIPT: &str = r#"search_symbols(query="checkpoint_probe")"#;
 const RECONCILE_MARKER: &str = "reconcile_probe_marker_1021";
+/// How long after the tick following the settle write the reconciled write may
+/// take to land (#1098). A green run leaves the poll as soon as the write lands,
+/// so the window only bounds how long a red run waits. Sized from data: the
+/// whole test took 41.4 s on windows-native CI (PR 1135 run for 5b5976d6), so
+/// the poll phase is at most that; locally on Windows it is 9.6-10.8 s idle and
+/// 15.1-18.1 s with 4 Idle burners. 90 s is over 2x the CI whole-test time.
+/// Per-phase times are printed on every run and in every failure message.
+const RECONCILE_POLL_WINDOW: Duration = Duration::from_secs(90);
 const READ_LATENCY_BOUND: Duration = Duration::from_millis(900);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -666,6 +674,7 @@ fn only_the_source_identity_refusal_is_tolerated() {
 #[test]
 fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
     let _serial = serial_guard();
+    let test_started = Instant::now();
     let fixture = Fixture::new();
     let client = Client::start(
         &fixture,
@@ -675,6 +684,7 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
         )],
     );
     let baseline_reply = client.wait_ready();
+    let ready_after = test_started.elapsed();
     let baseline =
         project_identity(&baseline_reply.envelope, "baseline").expect("baseline identity");
     let (_enabled_at, interval) = client.wait_enabled_timing(Duration::from_secs(60));
@@ -683,12 +693,14 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
     let settle_mark = client.log_mark();
     let (write_at, _) =
         client.wait_for_periodic_write_after(settle_mark, interval * 2 + Duration::from_secs(60));
+    let settled_after = test_started.elapsed();
     let next_tick = write_at + interval;
     let lead = Duration::from_millis(300).min(interval / 2);
     sleep_until(next_tick - lead);
     let change_mark = client.log_mark();
     fixture.write_changed_store_and_payload_through_external_links();
-    let deadline = next_tick + Duration::from_secs(45);
+    let change_at = Instant::now();
+    let deadline = next_tick + RECONCILE_POLL_WINDOW;
     let mut latencies = Vec::new();
     let mut read_failures = Vec::new();
     let mut periodic_progress = false;
@@ -728,6 +740,20 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
     let max_latency = latencies.iter().copied().max();
     let writes = client.periodic_write_count_since(change_mark);
     let failures = client.periodic_failures_since(change_mark);
+    // Per-phase times, printed on every run and repeated in every failure
+    // message of this test, so a slow CI run shows where its time went. The
+    // poll window ({RECONCILE_POLL_WINDOW:?}) is measured from the tick after the
+    // settle write, not from the start of the test.
+    let timing = format!(
+        "ready={ready_after:?} settled={settled_after:?} interval={interval:?} change_to_poll_end={:?} (poll window {RECONCILE_POLL_WINDOW:?} from the next tick) reconciled_write_landed={periodic_progress} by_design_refusals={} reads={} max_read={max_latency:?}",
+        change_at.elapsed(),
+        failures
+            .iter()
+            .filter(|line| is_by_design_refusal(line))
+            .count(),
+        latencies.len()
+    );
+    eprintln!("1098 timing (poll phase): {timing}");
     if periodic_progress && !failures.is_empty() {
         eprintln!(
             "1098 periodic checkpoint refused before the reconciled write landed ({} refusals): {failures:?}",
@@ -737,11 +763,11 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
     let logs_tail = client.log_tail(30);
     assert!(
         periodic_progress,
-        "periodic checkpoint did not write the reconciled snapshot; writes={writes}, failures={failures:?}, latencies={latencies:?}, last_probe={last_probe_text:?}, stderr tail:\n{logs_tail}"
+        "periodic checkpoint did not write the reconciled snapshot; timing: {timing}; writes={writes}, failures={failures:?}, latencies={latencies:?}, last_probe={last_probe_text:?}, stderr tail:\n{logs_tail}"
     );
     assert!(
         read_failures.is_empty(),
-        "interactive reads failed during reconcile: {read_failures:?}; latencies={latencies:?}"
+        "interactive reads failed during reconcile: {read_failures:?}; timing: {timing}; latencies={latencies:?}"
     );
     assert!(
         !latencies.is_empty(),
@@ -750,7 +776,7 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
     let max_latency = max_latency.expect("read latencies non-empty");
     assert!(
         max_latency <= READ_LATENCY_BOUND,
-        "Code Mode read was blocked by dismissal reconciliation: max={max_latency:?} (bound {READ_LATENCY_BOUND:?}), latencies={latencies:?}, interval={interval:?}"
+        "Code Mode read was blocked by dismissal reconciliation: max={max_latency:?} (bound {READ_LATENCY_BOUND:?}), latencies={latencies:?}, interval={interval:?}; timing: {timing}"
     );
 
     let expected_digest = fixture
@@ -796,7 +822,7 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
                     "NOT found within the retry window"
                 };
                 panic!(
-                    "#1098: the reindexed marker read was empty {} time(s) although the periodic snapshot already carried it; marker {outcome} after {:?}. Misses:\n{}",
+                    "#1098: the reindexed marker read was empty {} time(s) although the periodic snapshot already carried it; marker {outcome} after {:?}. Misses:\n{}\ntiming: {timing}",
                     miss_log.len(),
                     marker_started.elapsed(),
                     miss_log.join("\n")
@@ -812,6 +838,11 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
         ));
         std::thread::sleep(Duration::from_millis(500));
     };
+    eprintln!(
+        "1098 timing (total): {timing}; marker_probe={:?} total={:?}",
+        marker_started.elapsed(),
+        test_started.elapsed()
+    );
     assert_eq!(
         after_marker.envelope["status"],
         json!("ok"),
