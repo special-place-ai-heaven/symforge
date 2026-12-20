@@ -1790,11 +1790,22 @@ impl SymForgeServer {
                     if omitted_project_selector
                         && let Err(refusal) = client.active_project_selection()
                     {
-                        result_status::clear_project_evidence();
-                        result_status::record_read_outcome(
-                            result_status::ReadOutcome::InvalidRequest,
-                        );
-                        return Some(refusal);
+                        let evidence = result_status::current_project_evidence();
+                        let kept = expected_daemon_project_id
+                            .as_deref()
+                            .is_some_and(|expected| {
+                                client.keep_last_observed_active_for_expected(
+                                    expected,
+                                    evidence.as_ref(),
+                                )
+                            });
+                        if !kept {
+                            result_status::clear_project_evidence();
+                            result_status::record_read_outcome(
+                                result_status::ReadOutcome::InvalidRequest,
+                            );
+                            return Some(refusal);
+                        }
                     }
                     if replay_guarded_write
                         && let Some(error) = replay_failure_result(tool_name, &result)
@@ -2009,11 +2020,22 @@ impl SymForgeServer {
                     if omitted_project_selector
                         && let Err(refusal) = client.active_project_selection()
                     {
-                        result_status::clear_project_evidence();
-                        result_status::record_read_outcome(
-                            result_status::ReadOutcome::InvalidRequest,
-                        );
-                        return Some(refusal);
+                        let evidence = result_status::current_project_evidence();
+                        let kept = expected_daemon_project_id
+                            .as_deref()
+                            .is_some_and(|expected| {
+                                client.keep_last_observed_active_for_expected(
+                                    expected,
+                                    evidence.as_ref(),
+                                )
+                            });
+                        if !kept {
+                            result_status::clear_project_evidence();
+                            result_status::record_read_outcome(
+                                result_status::ReadOutcome::InvalidRequest,
+                            );
+                            return Some(refusal);
+                        }
                     }
                     if replay_guarded_write
                         && let Some(error) = replay_failure_result(tool_name, &result)

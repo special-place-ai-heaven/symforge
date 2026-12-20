@@ -1555,7 +1555,9 @@ async fn read_without_project_agrees_with_status_after_an_unrecorded_activation_
     let status_active_after = status_active_project_name(&status_after.text);
     let answering_after = root_answering_reads_without_project(&mut harness).await;
     eprintln!(
-        "1114 unrecorded activation, after replacement: status active={status_active_after:?} reads answer from {answering_after}"
+        "1114 unrecorded activation, after replacement: status active={status_active_after:?} reads answer from {answering_after} status_error={} status_text={:?}",
+        status_after.is_error,
+        status_after.text.chars().take(500).collect::<String>()
     );
     let after_ok = status_active_after.as_deref() == Some(answering_after.as_str());
 

@@ -3305,6 +3305,27 @@ impl DaemonSessionClient {
         self.active_project_id() == self.project_id
     }
 
+    /// A daemon response header can name a project activated out-of-band while
+    /// this call was pinned to the last observed root and answered from it with
+    /// matching evidence. Keep the last observed root (do not refuse or adopt
+    /// the unknown id); the next observed index_folder retry re-syncs both.
+    pub(crate) fn keep_last_observed_active_for_expected(
+        &self,
+        expected_project_id: &str,
+        evidence: Option<&crate::protocol::result_status::ProjectEvidence>,
+    ) -> bool {
+        if !evidence.is_some_and(|evidence| evidence.project_id == expected_project_id) {
+            return false;
+        }
+        let mut observation = self.active_observation.lock();
+        if matches!(*observation, ActiveProjectObservation::Unresolved(_)) {
+            *observation = ActiveProjectObservation::Confirmed;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Resolve the omitted-project selector only when the daemon's last
     /// session response confirmed an active project this adapter can map to a
     /// known root. Missing or unresolvable ids fail loudly instead of falling
