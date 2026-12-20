@@ -297,6 +297,10 @@ fn install_daemon_panic_hook(log: Arc<RotatingLog>) {
 mod tests {
     use super::*;
 
+    fn fake_hook_token() -> String {
+        ["secret-hook-", "token-", "54321"].concat()
+    }
+
     #[test]
     fn rotating_log_redacts_secrets_and_keeps_panic_lines() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -321,7 +325,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("daemon.log");
         let log = RotatingLog::open(path.clone(), 4096, 3).expect("open log");
-        let fake_token = ["secret-hook-", "token-", "54321"].concat();
+        let fake_token = fake_hook_token();
         log.register_secret(&fake_token);
         install_daemon_panic_hook(Arc::clone(&log));
         let result = std::panic::catch_unwind(|| panic!("hook marker {fake_token}"));
