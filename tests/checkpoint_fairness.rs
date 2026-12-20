@@ -381,7 +381,8 @@ impl Client {
         deadline: Option<Instant>,
     ) -> Result<ScriptReply, String> {
         let started = Instant::now();
-        let tool = self.call_tool_until("code_execute", json!({"code": code}), timeout, deadline)?;
+        let tool =
+            self.call_tool_until("code_execute", json!({"code": code}), timeout, deadline)?;
         let elapsed = started.elapsed();
         let text = tool["content"]
             .as_array()
@@ -1449,11 +1450,17 @@ fn marker_probe_records_a_second_empty_reply_that_crosses_the_deadline_once() {
         vec![
             (
                 Duration::from_secs(5),
-                Ok(reply_with_envelope("{}", json!({"status": "ok", "seq": 11}))),
+                Ok(reply_with_envelope(
+                    "{}",
+                    json!({"status": "ok", "seq": 11}),
+                )),
             ),
             (
                 Duration::from_secs(20),
-                Ok(reply_with_envelope("{}", json!({"status": "ok", "seq": 22}))),
+                Ok(reply_with_envelope(
+                    "{}",
+                    json!({"status": "ok", "seq": 22}),
+                )),
             ),
         ],
     );
@@ -1461,8 +1468,12 @@ fn marker_probe_records_a_second_empty_reply_that_crosses_the_deadline_once() {
     assert_eq!(outcome.misses.len(), 2, "{:?}", outcome.misses);
     assert!(matches!(outcome.end, MarkerEnd::Exhausted));
     let message = marker_probe_verdict(outcome, source.now, "ctx").expect_err("misses fail");
-    let first = message.find("\"seq\":11").expect("the first envelope is in the final output");
-    let second = message.find("\"seq\":22").expect("the crossing envelope is in the final output");
+    let first = message
+        .find("\"seq\":11")
+        .expect("the first envelope is in the final output");
+    let second = message
+        .find("\"seq\":22")
+        .expect("the crossing envelope is in the final output");
     assert!(first < second, "envelopes stay in order: {message}");
     for seq in ["\"seq\":11", "\"seq\":22"] {
         assert_eq!(message.matches(seq).count(), 1, "{seq} once: {message}");
@@ -1504,7 +1515,10 @@ fn marker_probe_lists_distinct_envelopes_in_order_once_each() {
     let one = message.find("\"seq\":1").expect("envelope 1");
     let two = message.find("\"seq\":2").expect("envelope 2");
     let three = message.find("\"seq\":3").expect("envelope 3");
-    assert!(one < two && two < three, "envelopes must stay in order: {message}");
+    assert!(
+        one < two && two < three,
+        "envelopes must stay in order: {message}"
+    );
     for seq in ["\"seq\":1", "\"seq\":2", "\"seq\":3"] {
         assert_eq!(message.matches(seq).count(), 1, "{seq} once: {message}");
     }
@@ -1537,11 +1551,16 @@ fn marker_probe_keeps_a_miss_then_a_timeout_in_order() {
     let outcome = run_marker_probe(&mut source, WINDOW, READ_CAP, PAUSE, RECONCILE_MARKER);
     assert_eq!(outcome.misses.len(), 1);
     let message = marker_probe_verdict(outcome, source.now, "ctx").expect_err("must fail");
-    let miss = message.find("miss 1 after").expect("the earlier miss is reported");
+    let miss = message
+        .find("miss 1 after")
+        .expect("the earlier miss is reported");
     let error = message
         .find("then the read failed: tools/call request 9 timed out after 17.5s")
         .expect("the timeout is reported");
-    assert!(miss < error, "the miss must come before the error: {message}");
+    assert!(
+        miss < error,
+        "the miss must come before the error: {message}"
+    );
 }
 
 #[test]
@@ -1559,7 +1578,9 @@ fn marker_probe_keeps_a_miss_then_another_error_in_order() {
     let outcome = run_marker_probe(&mut source, WINDOW, READ_CAP, PAUSE, RECONCILE_MARKER);
     assert_eq!(outcome.misses.len(), 1);
     let message = marker_probe_verdict(outcome, source.now, "ctx").expect_err("must fail");
-    let miss = message.find("miss 1 after").expect("the earlier miss is reported");
+    let miss = message
+        .find("miss 1 after")
+        .expect("the earlier miss is reported");
     let error = message
         .find("then the read failed: JSON-RPC error for tools/call request 4: boom")
         .expect("the error is reported");
@@ -1738,7 +1759,9 @@ fn landed() -> PollOutcome {
 fn finish_poll_judges_the_collected_log_so_an_empty_final_input_is_caught() {
     let log = ScriptedLog::new(&[WRITE_LINE, OTHER_LINE]);
     let report = finish_poll(&log, 0, &landed(), &[], &plain_context);
-    let message = report.verdict.expect_err("a late error in the log must fail");
+    let message = report
+        .verdict
+        .expect_err("a late error in the log must fail");
     assert!(
         message.starts_with(&format!(
             "{PRIMARY_PREFIX} (first seen in the final collection): {OTHER_LINE};"
@@ -1875,7 +1898,10 @@ fn finish_poll_accepts_a_clean_landed_poll() {
     let report = finish_poll(&log, 0, &landed(), &[], &plain_context);
     assert_eq!(report.verdict, Ok(()));
     assert!(
-        report.report_lines.iter().all(|line| !line.contains("tolerated")),
+        report
+            .report_lines
+            .iter()
+            .all(|line| !line.contains("tolerated")),
         "{:?}",
         report.report_lines
     );
@@ -1909,11 +1935,19 @@ fn receive_wait_is_none_once_dispatch_used_the_whole_budget() {
     let base = Instant::now();
     let deadline = Some(base + Duration::from_secs(20));
     assert_eq!(
-        receive_wait(deadline, Duration::from_secs(20), base + Duration::from_secs(20)),
+        receive_wait(
+            deadline,
+            Duration::from_secs(20),
+            base + Duration::from_secs(20)
+        ),
         None
     );
     assert_eq!(
-        receive_wait(deadline, Duration::from_secs(20), base + Duration::from_secs(21)),
+        receive_wait(
+            deadline,
+            Duration::from_secs(20),
+            base + Duration::from_secs(21)
+        ),
         None
     );
 }
@@ -1933,7 +1967,11 @@ fn receive_wait_never_exceeds_the_requested_wait() {
 fn receive_wait_keeps_a_request_without_a_deadline_unchanged() {
     let base = Instant::now();
     assert_eq!(
-        receive_wait(None, Duration::from_secs(30), base + Duration::from_secs(25)),
+        receive_wait(
+            None,
+            Duration::from_secs(30),
+            base + Duration::from_secs(25)
+        ),
         Some(Duration::from_secs(30))
     );
 }
