@@ -688,6 +688,42 @@ fn first_error(
     first_unexpected_failure(final_failures).map(|line| (ErrorOrigin::FinalOnly, line.clone()))
 }
 
+/// The judgement the live test makes after the poll, shared with its caller-level tests: the
+/// unexpected error seen first is the primary failure, ahead of the missing-write check and the read
+/// failures. `context` is appended to every message (timing, writes, latencies, log tail).
+fn reconcile_verdict(
+    periodic_progress: bool,
+    same_poll_error: Option<&String>,
+    final_failures: &[String],
+    read_failures: &[String],
+    context: &str,
+) -> Result<(), String> {
+    if let Some((origin, line)) = first_error(same_poll_error, final_failures) {
+        let seen = match origin {
+            ErrorOrigin::SamePoll => "rejected in the poll iteration that saw it",
+            ErrorOrigin::FinalOnly => "first seen in the final collection",
+        };
+        let later = final_failures
+            .iter()
+            .filter(|other| !is_by_design_refusal(other) && other.as_str() != line)
+            .count();
+        return Err(format!(
+            "periodic checkpoint failed for a reason other than the by-design source-identity refusal ({seen}): {line}; {later} other unexpected line(s) in the final collection; timing: {context}"
+        ));
+    }
+    if !periodic_progress {
+        return Err(format!(
+            "periodic checkpoint did not write the reconciled snapshot; timing: {context}; failures={final_failures:?}"
+        ));
+    }
+    if !read_failures.is_empty() {
+        return Err(format!(
+            "interactive reads failed during reconcile: {read_failures:?}; timing: {context}"
+        ));
+    }
+    Ok(())
+}
+
 /// What one iteration of the reconcile poll decides from the periodic log and the snapshot.
 #[derive(Debug, PartialEq, Eq)]
 enum PollStep {
@@ -847,6 +883,80 @@ fn first_error_accepts_an_empty_collection() {
     assert_eq!(first_error(None, &[]), None);
 }
 
+const PRIMARY_PREFIX: &str =
+    "periodic checkpoint failed for a reason other than the by-design source-identity refusal";
+
+#[test]
+fn reconcile_verdict_reports_a_final_only_error_first_even_when_the_write_landed() {
+    let failures = vec![OTHER_LINE.to_string()];
+    let message =
+        reconcile_verdict(true, None, &failures, &[], "ctx").expect_err("a late error must fail");
+    assert!(
+        message.starts_with(&format!(
+            "{PRIMARY_PREFIX} (first seen in the final collection): {OTHER_LINE};"
+        )),
+        "the primary failure must lead the message: {message}"
+    );
+}
+
+#[test]
+fn reconcile_verdict_reports_a_same_poll_error_before_the_missing_progress() {
+    let same_poll = OTHER_LINE.to_string();
+    let message = reconcile_verdict(false, Some(&same_poll), &[], &[], "ctx")
+        .expect_err("a same-poll error must fail");
+    assert!(
+        message.starts_with(&format!(
+            "{PRIMARY_PREFIX} (rejected in the poll iteration that saw it): {OTHER_LINE};"
+        )),
+        "the same-poll error must lead the message, not the missing-write check: {message}"
+    );
+}
+
+#[test]
+fn reconcile_verdict_keeps_the_same_poll_error_ahead_of_a_different_later_one() {
+    let same_poll = OTHER_LINE.to_string();
+    let failures = vec![OTHER_LINE_2.to_string()];
+    let message = reconcile_verdict(false, Some(&same_poll), &failures, &[], "ctx")
+        .expect_err("two errors must fail");
+    assert!(
+        message.starts_with(&format!(
+            "{PRIMARY_PREFIX} (rejected in the poll iteration that saw it): {OTHER_LINE}; 1 other unexpected line(s)"
+        )),
+        "the error seen first leads and the later one is counted: {message}"
+    );
+}
+
+#[test]
+fn reconcile_verdict_reports_missing_progress_when_no_error_was_logged() {
+    let message = reconcile_verdict(false, None, &[], &[], "ctx").expect_err("no write must fail");
+    assert!(
+        message.starts_with("periodic checkpoint did not write the reconciled snapshot"),
+        "{message}"
+    );
+}
+
+#[test]
+fn reconcile_verdict_accepts_a_landed_poll_with_only_the_tolerated_refusal() {
+    let failures = vec![REFUSAL_LINE.to_string()];
+    assert_eq!(reconcile_verdict(true, None, &failures, &[], "ctx"), Ok(()));
+}
+
+#[test]
+fn reconcile_verdict_accepts_a_clean_landed_poll() {
+    assert_eq!(reconcile_verdict(true, None, &[], &[], "ctx"), Ok(()));
+}
+
+#[test]
+fn reconcile_verdict_reports_read_failures_after_progress_and_errors() {
+    let reads = vec!["interactive read failed: timeout".to_string()];
+    let message =
+        reconcile_verdict(true, None, &[], &reads, "ctx").expect_err("read failures must fail");
+    assert!(
+        message.starts_with("interactive reads failed during reconcile"),
+        "{message}"
+    );
+}
+
 #[test]
 fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
     let _serial = serial_guard();
@@ -919,7 +1029,6 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
     let max_latency = latencies.iter().copied().max();
     let writes = client.periodic_write_count_since(change_mark);
     let failures = client.periodic_failures_since(change_mark);
-    let first = first_error(same_poll_error.as_ref(), &failures);
     // Per-phase times, printed on every run and repeated in every failure
     // message of this test, so a slow CI run shows where its time went. The
     // poll window ({RECONCILE_POLL_WINDOW:?}) is measured from the tick after the
@@ -940,28 +1049,19 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
             failures.len()
         );
     }
-    if let Some((origin, line)) = &first {
-        let seen = match origin {
-            ErrorOrigin::SamePoll => "rejected in the poll iteration that saw it",
-            ErrorOrigin::FinalOnly => "first seen in the final collection",
-        };
-        let later = failures
-            .iter()
-            .filter(|other| !is_by_design_refusal(other) && *other != line)
-            .count();
-        panic!(
-            "periodic checkpoint failed for a reason other than the by-design source-identity refusal ({seen}): {line}; {later} other unexpected line(s) in the final collection; timing: {timing}"
-        );
-    }
     let logs_tail = client.log_tail(30);
-    assert!(
+    let context = format!(
+        "{timing}; writes={writes}, latencies={latencies:?}, last_probe={last_probe_text:?}, stderr tail:\n{logs_tail}"
+    );
+    if let Err(message) = reconcile_verdict(
         periodic_progress,
-        "periodic checkpoint did not write the reconciled snapshot; timing: {timing}; writes={writes}, failures={failures:?}, latencies={latencies:?}, last_probe={last_probe_text:?}, stderr tail:\n{logs_tail}"
-    );
-    assert!(
-        read_failures.is_empty(),
-        "interactive reads failed during reconcile: {read_failures:?}; timing: {timing}; latencies={latencies:?}"
-    );
+        same_poll_error.as_ref(),
+        &failures,
+        &read_failures,
+        &context,
+    ) {
+        panic!("{message}");
+    }
     assert!(
         !latencies.is_empty(),
         "no interactive read was issued during reconcile; stderr tail:\n{logs_tail}"
