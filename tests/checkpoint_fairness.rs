@@ -1145,6 +1145,98 @@ fn poll_step(periodic_writes: usize, marker_in_snapshot: bool, failures: &[Strin
     }
 }
 
+/// What one poll iteration sees of the periodic log and the snapshot, after the interactive read.
+struct PollSample {
+    writes: usize,
+    marker_in_snapshot: bool,
+    failures: Vec<String>,
+}
+
+/// The reconcile poll's world, driven through this trait so tests can script the clock, the reads and the
+/// log through the same loop the live test runs. `remaining` is the time left to the one absolute poll
+/// deadline and is zero at or after it.
+trait ReconcileSource {
+    fn remaining(&self) -> Duration;
+    fn read(&mut self, timeout: Duration);
+    fn observe(&mut self) -> PollSample;
+    fn sleep(&mut self, pause: Duration);
+}
+
+/// The reconcile poll loop of the live test, shared with its regression tests.
+fn run_reconcile_poll(
+    source: &mut dyn ReconcileSource,
+    read_cap: Duration,
+    pause: Duration,
+) -> PollOutcome {
+    let mut outcome = PollOutcome::default();
+    while !source.remaining().is_zero() {
+        source.read(read_cap);
+        let sample = source.observe();
+        outcome.observed = PollObservation {
+            write: sample.writes > 0,
+            marker: sample.marker_in_snapshot,
+        };
+        match poll_step(sample.writes, sample.marker_in_snapshot, &sample.failures) {
+            PollStep::Landed => {
+                outcome.progress = true;
+                break;
+            }
+            PollStep::Failed(other) => {
+                outcome.same_poll_error = Some(other);
+                break;
+            }
+            PollStep::KeepPolling => {}
+        }
+        source.sleep(pause);
+    }
+    outcome
+}
+
+/// The real reconcile source: the client, the snapshot, the one absolute deadline and real sleeps. It
+/// records the interactive reads for the verdict.
+struct LiveReconcileSource<'a> {
+    client: &'a Client,
+    fixture: &'a Fixture,
+    baseline: &'a ProjectIdentity,
+    change_mark: usize,
+    deadline: Instant,
+    latencies: Vec<Duration>,
+    read_failures: Vec<String>,
+    last_probe_text: String,
+}
+
+impl ReconcileSource for LiveReconcileSource<'_> {
+    fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    fn read(&mut self, timeout: Duration) {
+        match self.client.script_json(PROBE_SCRIPT, timeout) {
+            Ok(reply) => {
+                self.last_probe_text = reply.text.clone();
+                self.latencies.push(reply.elapsed);
+                if let Err(error) = assert_probe_reply(&reply, self.baseline, "during reconcile") {
+                    self.read_failures.push(error);
+                }
+            }
+            Err(error) => self.read_failures.push(format!("interactive read failed: {error}")),
+        }
+    }
+
+    fn observe(&mut self) -> PollSample {
+        let writes = self.client.periodic_write_count_since(self.change_mark);
+        PollSample {
+            writes,
+            marker_in_snapshot: writes > 0 && snapshot_contains_marker(self.fixture),
+            failures: self.client.periodic_failures_since(self.change_mark),
+        }
+    }
+
+    fn sleep(&mut self, pause: Duration) {
+        std::thread::sleep(pause);
+    }
+}
+
 #[test]
 fn only_the_source_identity_refusal_is_tolerated() {
     assert!(is_by_design_refusal(
@@ -2124,6 +2216,366 @@ fn finish_poll_timing_shows_no_landed_write_when_nothing_was_observed() {
     );
 }
 
+const PANIC_PREPARE_LINE: &str =
+    "WARN periodic checkpoint task panicked: task 7 panicked with message `capture exploded`";
+const PANIC_WRITE_LINE: &str =
+    "WARN periodic checkpoint task panicked: task 9 panicked with message `write exploded`";
+
+/// A task panic whose payload names the by-design refusal: it must still never be tolerated.
+fn panic_with_refusal_text() -> String {
+    format!(
+        "WARN periodic checkpoint task panicked: task 3 panicked with message `{BY_DESIGN_REFUSAL}`"
+    )
+}
+
+fn owned(lines: &[&str]) -> Vec<String> {
+    lines.iter().map(|line| line.to_string()).collect()
+}
+
+#[test]
+fn task_panic_text_matches_both_producers_in_entry_rs() {
+    let entry = include_str!("../src/cli/entry.rs");
+    let producers = entry
+        .matches("periodic checkpoint task panicked: {join_error}")
+        .count();
+    assert_eq!(producers, 2);
+    for line in [PANIC_PREPARE_LINE, PANIC_WRITE_LINE] {
+        assert!(line.contains("periodic checkpoint task panicked:"));
+        assert!(!line.contains("periodic checkpoint failed"));
+    }
+}
+
+#[test]
+fn periodic_failure_lines_keep_both_task_panic_lines_and_drop_writes() {
+    let lines = owned(&[
+        WRITE_LINE,
+        PANIC_PREPARE_LINE,
+        REFUSAL_LINE,
+        PANIC_WRITE_LINE,
+    ]);
+    let expected = owned(&[PANIC_PREPARE_LINE, REFUSAL_LINE, PANIC_WRITE_LINE]);
+    assert_eq!(periodic_failure_lines(lines), expected);
+}
+
+#[test]
+fn a_task_panic_is_never_a_by_design_refusal_even_when_its_payload_names_it() {
+    let line = panic_with_refusal_text();
+    assert!(!is_by_design_refusal(&line));
+    let lines = std::slice::from_ref(&line);
+    assert_eq!(first_unexpected_failure(lines), Some(&line));
+}
+
+#[test]
+fn panic_then_successful_write_and_marker_still_fails_through_the_real_filter() {
+    for panic_line in [
+        PANIC_PREPARE_LINE.to_string(),
+        PANIC_WRITE_LINE.to_string(),
+        panic_with_refusal_text(),
+    ] {
+        for lines in [
+            vec![panic_line.clone(), WRITE_LINE.to_string()],
+            vec![WRITE_LINE.to_string(), panic_line.clone()],
+        ] {
+            let writes = periodic_write_lines(&lines);
+            let failures = periodic_failure_lines(lines);
+            let step = poll_step(writes, true, &failures);
+            assert_eq!(step, PollStep::Failed(panic_line.clone()));
+        }
+    }
+}
+
+#[test]
+fn finish_poll_fails_on_a_final_only_task_panic_after_an_accepted_poll() {
+    for line in [PANIC_PREPARE_LINE, PANIC_WRITE_LINE] {
+        let log = ScriptedLog::new(&[WRITE_LINE, line]);
+        let report = finish_poll(&log, 0, &landed(), &[], &plain_context);
+        let message = report
+            .verdict
+            .expect_err("a task panic in the log must fail");
+        assert!(
+            message.starts_with(&format!(
+                "{PRIMARY_PREFIX} (first seen in the final collection): {line};"
+            )),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn finish_poll_keeps_the_earliest_error_and_counts_a_later_task_panic() {
+    let log = ScriptedLog::new(&[PANIC_WRITE_LINE]);
+    let outcome = PollOutcome {
+        progress: false,
+        same_poll_error: Some(OTHER_LINE.to_string()),
+        observed: PollObservation::default(),
+    };
+    let report = finish_poll(&log, 0, &outcome, &[], &plain_context);
+    let message = report.verdict.expect_err("the poll rejected an error");
+    assert!(
+        message.starts_with(&format!(
+            "{PRIMARY_PREFIX} (rejected in the poll iteration that saw it): {OTHER_LINE};"
+        )),
+        "{message}"
+    );
+    assert!(
+        message.contains("1 other unexpected line(s) in the final collection"),
+        "{message}"
+    );
+}
+
+#[test]
+fn finish_poll_accepts_a_landed_poll_with_only_the_tolerated_refusal_in_the_log() {
+    let log = ScriptedLog::new(&[REFUSAL_LINE, WRITE_LINE]);
+    let report = finish_poll(&log, 0, &landed(), &[], &plain_context);
+    assert_eq!(report.verdict, Ok(()));
+    let first = report.report_lines.first().expect("a refusal report line");
+    assert!(first.contains("1 tolerated refusal(s)"), "{first}");
+}
+
+const POLL_DEADLINE: Duration = Duration::from_secs(90);
+const POLL_CAP: Duration = Duration::from_secs(30);
+const POLL_PAUSE: Duration = Duration::from_millis(10);
+
+fn poll_secs(count: u64) -> Duration {
+    Duration::from_secs(count)
+}
+
+/// One scripted poll iteration: what the interactive read costs on the virtual clock, the log lines the
+/// periodic log holds afterwards, and whether the snapshot carries the marker.
+struct PollScriptStep {
+    cost: Duration,
+    lines: Vec<String>,
+    marker: bool,
+}
+
+fn poll_script_step(cost: Duration, lines: &[&str], marker: bool) -> PollScriptStep {
+    PollScriptStep {
+        cost,
+        lines: lines.iter().map(|line| line.to_string()).collect(),
+        marker,
+    }
+}
+
+/// A scripted reconcile source: a virtual clock that each read and sleep advances, the recorded timeouts
+/// and pauses, and one scripted iteration per read. No real sleep, no process.
+struct ScriptedReconcile {
+    now: Duration,
+    steps: VecDeque<PollScriptStep>,
+    events: Vec<String>,
+}
+
+impl ScriptedReconcile {
+    fn new(start: Duration, steps: Vec<PollScriptStep>) -> Self {
+        Self {
+            now: start,
+            steps: steps.into(),
+            events: Vec::new(),
+        }
+    }
+}
+
+impl ReconcileSource for ScriptedReconcile {
+    fn remaining(&self) -> Duration {
+        POLL_DEADLINE.saturating_sub(self.now)
+    }
+
+    fn read(&mut self, timeout: Duration) {
+        self.events.push(format!("read timeout={timeout:?}"));
+        let step = self.steps.front().expect("scripted poll exhausted");
+        self.now += step.cost;
+    }
+
+    fn observe(&mut self) -> PollSample {
+        let step = self.steps.pop_front().expect("scripted poll exhausted");
+        let writes = periodic_write_lines(&step.lines);
+        PollSample {
+            writes,
+            marker_in_snapshot: writes > 0 && step.marker,
+            failures: periodic_failure_lines(step.lines),
+        }
+    }
+
+    fn sleep(&mut self, pause: Duration) {
+        self.events.push(format!("sleep {pause:?}"));
+        self.now += pause;
+    }
+}
+
+fn run_scripted_poll(source: &mut ScriptedReconcile) -> PollOutcome {
+    run_reconcile_poll(source, POLL_CAP, POLL_PAUSE)
+}
+
+#[test]
+fn reconcile_poll_caps_each_read_by_the_budget_left_at_dispatch() {
+    let mut source = ScriptedReconcile::new(
+        poll_secs(85),
+        vec![
+            poll_script_step(poll_secs(1), &[], false),
+            poll_script_step(poll_secs(1), &[WRITE_LINE], true),
+        ],
+    );
+    let outcome = run_scripted_poll(&mut source);
+    assert_eq!(
+        source.events,
+        vec![
+            "read timeout=5s".to_string(),
+            "sleep 10ms".to_string(),
+            "read timeout=3.99s".to_string(),
+        ]
+    );
+    assert!(outcome.progress);
+}
+
+#[test]
+fn reconcile_poll_cuts_the_last_sleep_to_the_time_left_and_then_stops() {
+    let mut source = ScriptedReconcile::new(
+        poll_secs(89),
+        vec![poll_script_step(Duration::from_millis(995), &[], false)],
+    );
+    let outcome = run_scripted_poll(&mut source);
+    assert_eq!(
+        source.events,
+        vec!["read timeout=1s".to_string(), "sleep 5ms".to_string()]
+    );
+    assert!(!outcome.progress);
+}
+
+#[test]
+fn reconcile_poll_does_not_sleep_when_the_read_used_the_whole_budget() {
+    let mut source = ScriptedReconcile::new(
+        poll_secs(89),
+        vec![poll_script_step(poll_secs(1), &[], false)],
+    );
+    let outcome = run_scripted_poll(&mut source);
+    assert_eq!(source.events, vec!["read timeout=1s".to_string()]);
+    assert!(!outcome.progress);
+}
+
+#[test]
+fn reconcile_poll_never_starts_a_read_with_zero_budget() {
+    let mut source = ScriptedReconcile::new(POLL_DEADLINE, Vec::new());
+    let outcome = run_scripted_poll(&mut source);
+    assert!(source.events.is_empty());
+    assert!(!outcome.progress);
+    assert_eq!(outcome.same_poll_error, None);
+    assert_eq!(outcome.observed, PollObservation::default());
+}
+
+#[test]
+fn reconcile_poll_rejects_a_write_and_marker_seen_after_the_deadline() {
+    let mut source = ScriptedReconcile::new(
+        poll_secs(85),
+        vec![poll_script_step(poll_secs(6), &[WRITE_LINE], true)],
+    );
+    let outcome = run_scripted_poll(&mut source);
+    assert_eq!(source.events, vec!["read timeout=5s".to_string()]);
+    assert!(!outcome.progress);
+    assert_eq!(outcome.same_poll_error, None);
+    assert!(outcome.observed.write && outcome.observed.marker);
+}
+
+#[test]
+fn reconcile_poll_rejects_a_landing_exactly_at_the_deadline() {
+    let mut source = ScriptedReconcile::new(
+        poll_secs(85),
+        vec![poll_script_step(poll_secs(5), &[WRITE_LINE], true)],
+    );
+    let outcome = run_scripted_poll(&mut source);
+    assert!(!outcome.progress);
+    assert!(outcome.observed.write && outcome.observed.marker);
+}
+
+#[test]
+fn reconcile_poll_accepts_a_landing_one_nanosecond_before_the_deadline() {
+    let cost = poll_secs(5) - Duration::from_nanos(1);
+    let mut source = ScriptedReconcile::new(
+        poll_secs(85),
+        vec![poll_script_step(cost, &[WRITE_LINE], true)],
+    );
+    let outcome = run_scripted_poll(&mut source);
+    assert!(outcome.progress);
+}
+
+#[test]
+fn reconcile_poll_reports_an_unexpected_error_even_after_the_deadline() {
+    let mut source = ScriptedReconcile::new(
+        poll_secs(85),
+        vec![poll_script_step(poll_secs(6), &[WRITE_LINE, OTHER_LINE], true)],
+    );
+    let outcome = run_scripted_poll(&mut source);
+    assert_eq!(outcome.same_poll_error, Some(OTHER_LINE.to_string()));
+    assert!(!outcome.progress);
+}
+
+#[test]
+fn reconcile_poll_reports_a_task_panic_naming_the_refusal_even_after_the_deadline() {
+    let panic_line = panic_with_refusal_text();
+    let mut source = ScriptedReconcile::new(
+        poll_secs(85),
+        vec![poll_script_step(poll_secs(6), &[WRITE_LINE, panic_line.as_str()], true)],
+    );
+    let outcome = run_scripted_poll(&mut source);
+    assert_eq!(outcome.same_poll_error, Some(panic_line));
+    assert!(!outcome.progress);
+}
+
+#[test]
+fn reconcile_poll_does_not_accept_a_late_landing_beside_only_the_refusal() {
+    let lines = [REFUSAL_LINE, WRITE_LINE];
+    let mut source = ScriptedReconcile::new(
+        poll_secs(85),
+        vec![poll_script_step(poll_secs(6), &lines, true)],
+    );
+    let outcome = run_scripted_poll(&mut source);
+    assert_eq!(outcome.same_poll_error, None);
+    let log = ScriptedLog::new(&lines);
+    let report = finish_poll(&log, 0, &outcome, &[], &plain_context);
+    let message = report.verdict.expect_err("a late landing is not accepted");
+    assert!(
+        message.contains("did not write the reconciled snapshot"),
+        "{message}"
+    );
+    assert!(
+        message.contains("poll observed write=true, marker=true"),
+        "{message}"
+    );
+    let expected = "poll observed write=true, marker=true; accepted=false";
+    assert!(report.report_lines.iter().any(|line| line == expected));
+}
+
+#[test]
+fn reconcile_poll_lands_early_with_one_read_at_the_full_cap() {
+    let mut source = ScriptedReconcile::new(
+        Duration::ZERO,
+        vec![poll_script_step(poll_secs(1), &[WRITE_LINE], true)],
+    );
+    let outcome = run_scripted_poll(&mut source);
+    assert_eq!(source.events, vec!["read timeout=30s".to_string()]);
+    assert!(outcome.progress);
+}
+
+#[test]
+fn reconcile_poll_keeps_polling_through_the_refusal_until_the_write_lands() {
+    let mut source = ScriptedReconcile::new(
+        Duration::ZERO,
+        vec![
+            poll_script_step(poll_secs(1), &[REFUSAL_LINE], false),
+            poll_script_step(poll_secs(1), &[REFUSAL_LINE, WRITE_LINE], true),
+        ],
+    );
+    let outcome = run_scripted_poll(&mut source);
+    assert_eq!(
+        source.events,
+        vec![
+            "read timeout=30s".to_string(),
+            "sleep 10ms".to_string(),
+            "read timeout=30s".to_string(),
+        ]
+    );
+    assert!(outcome.progress);
+    assert_eq!(outcome.same_poll_error, None);
+}
+
 #[test]
 fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
     let _serial = serial_guard();
@@ -2153,57 +2605,31 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
     let change_mark = client.log_mark();
     fixture.write_changed_store_and_payload_through_external_links();
     let change_at = Instant::now();
-    let deadline = next_tick + RECONCILE_POLL_WINDOW;
-    let mut latencies = Vec::new();
-    let mut read_failures = Vec::new();
-    let mut periodic_progress = false;
-    let mut same_poll_error: Option<String> = None;
-    let mut observed = PollObservation::default();
-    let mut last_probe_text = String::new();
-    while Instant::now() < deadline {
-        match client.script_json(PROBE_SCRIPT, READ_TIMEOUT) {
-            Ok(reply) => {
-                last_probe_text = reply.text.clone();
-                latencies.push(reply.elapsed);
-                if let Err(error) = assert_probe_reply(&reply, &baseline, "during reconcile") {
-                    read_failures.push(error);
-                }
-            }
-            Err(error) => read_failures.push(format!("interactive read failed: {error}")),
-        }
-        let writes = client.periodic_write_count_since(change_mark);
-        let marker_in_snapshot = writes > 0 && snapshot_contains_marker(&fixture);
-        observed = PollObservation {
-            write: writes > 0,
-            marker: marker_in_snapshot,
-        };
-        // #1098: a periodic checkpoint that refuses while the changed source has
-        // not been republished (build_snapshot's source-identity check) is
-        // fail-closed by design and the next tick retries, so that refusal alone
-        // is not terminal. `poll_step` is the decision, shared with its regression
-        // tests. The tolerated refusals are reported below, and the test still
-        // fails if no reconciled write ever lands.
-        let failures = client.periodic_failures_since(change_mark);
-        match poll_step(writes, marker_in_snapshot, &failures) {
-            PollStep::Landed => {
-                periodic_progress = true;
-                break;
-            }
-            PollStep::Failed(other) => {
-                same_poll_error = Some(other);
-                break;
-            }
-            PollStep::KeepPolling => {}
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-
-    let max_latency = latencies.iter().copied().max();
-    let outcome = PollOutcome {
-        progress: periodic_progress,
-        same_poll_error,
-        observed,
+    // #1098: a periodic checkpoint that refuses while the changed source has
+    // not been republished (build_snapshot's source-identity check) is
+    // fail-closed by design and the next tick retries, so that refusal alone
+    // is not terminal. `run_reconcile_poll` is the loop and `poll_step` its
+    // decision, both shared with their regression tests. The tolerated refusals
+    // are reported below, and the test still fails if no reconciled write ever
+    // lands.
+    let mut source = LiveReconcileSource {
+        client: &client,
+        fixture: &fixture,
+        baseline: &baseline,
+        change_mark,
+        deadline: next_tick + RECONCILE_POLL_WINDOW,
+        latencies: Vec::new(),
+        read_failures: Vec::new(),
+        last_probe_text: String::new(),
     };
+    let outcome = run_reconcile_poll(&mut source, READ_TIMEOUT, Duration::from_millis(10));
+    let LiveReconcileSource {
+        latencies,
+        read_failures,
+        last_probe_text,
+        ..
+    } = source;
+    let max_latency = latencies.iter().copied().max();
     // Per-phase times, printed on every run and repeated in every failure
     // message of this test, so a slow CI run shows where its time went. The
     // poll window ({RECONCILE_POLL_WINDOW:?}) is measured from the tick after the
