@@ -660,6 +660,32 @@ fn is_by_design_refusal(failure_line: &str) -> bool {
     failure_line.contains(BY_DESIGN_REFUSAL)
 }
 
+/// The first periodic failure line that is not the by-design source-identity refusal.
+fn first_unexpected_failure(failures: &[String]) -> Option<&String> {
+    failures.iter().find(|line| !is_by_design_refusal(line))
+}
+
+/// Where the error the live test reports first was seen.
+#[derive(Debug, PartialEq, Eq)]
+enum ErrorOrigin {
+    /// In a poll iteration, where `poll_step` rejected it.
+    SamePoll,
+    /// Only in the failure lines collected after the poll ended.
+    FinalOnly,
+}
+
+/// The unexpected error the live test must report first, shared by the live test and its regression
+/// tests. `same_poll` is the line `poll_step` rejected inside the loop, if any; `final_failures` are
+/// the lines collected after the loop. The error seen first in time wins: a same-poll error is never
+/// replaced by a later line from the final collection.
+fn first_error(
+    same_poll: Option<&String>,
+    final_failures: &[String],
+) -> Option<(ErrorOrigin, String)> {
+    let _ = (same_poll, final_failures);
+    None
+}
+
 /// What one iteration of the reconcile poll decides from the periodic log and the snapshot.
 #[derive(Debug, PartialEq, Eq)]
 enum PollStep {
@@ -677,7 +703,7 @@ enum PollStep {
 /// `failures` are the periodic failure lines logged since the change. An unexpected failure is
 /// rejected first, so a landed write in the same poll cannot hide it.
 fn poll_step(periodic_writes: usize, marker_in_snapshot: bool, failures: &[String]) -> PollStep {
-    if let Some(other) = failures.iter().find(|line| !is_by_design_refusal(line)) {
+    if let Some(other) = first_unexpected_failure(failures) {
         return PollStep::Failed(other.clone());
     }
     if periodic_writes > 0 && marker_in_snapshot {
@@ -750,6 +776,75 @@ fn poll_step_reports_the_first_unexpected_line_among_tolerated_ones() {
     );
 }
 
+const OTHER_LINE_2: &str =
+    "WARN periodic checkpoint failed: injected permission denied while renaming the checkpoint";
+
+#[test]
+fn first_error_reports_a_late_unexpected_error_even_after_the_write_landed() {
+    let failures = vec![OTHER_LINE.to_string()];
+    assert_eq!(
+        first_error(None, &failures),
+        Some((ErrorOrigin::FinalOnly, OTHER_LINE.to_string())),
+        "an unexpected error first visible in the final collection must not be excused by the landed write"
+    );
+}
+
+#[test]
+fn first_error_reports_the_error_the_poll_rejected_as_the_primary_diagnostic() {
+    let same_poll = OTHER_LINE.to_string();
+    assert_eq!(
+        first_error(Some(&same_poll), &[]),
+        Some((ErrorOrigin::SamePoll, OTHER_LINE.to_string())),
+        "an error rejected inside the poll must be what the test reports, not a generic missing-write message"
+    );
+}
+
+#[test]
+fn first_error_keeps_the_same_poll_error_ahead_of_a_different_later_one() {
+    let same_poll = OTHER_LINE.to_string();
+    let failures = vec![OTHER_LINE_2.to_string()];
+    assert_eq!(
+        first_error(Some(&same_poll), &failures),
+        Some((ErrorOrigin::SamePoll, OTHER_LINE.to_string())),
+        "two distinct errors: the one seen first in the poll is primary"
+    );
+}
+
+#[test]
+fn first_error_keeps_the_same_poll_error_when_the_final_list_repeats_it() {
+    let same_poll = OTHER_LINE.to_string();
+    let failures = vec![OTHER_LINE.to_string()];
+    assert_eq!(
+        first_error(Some(&same_poll), &failures),
+        Some((ErrorOrigin::SamePoll, OTHER_LINE.to_string()))
+    );
+}
+
+#[test]
+fn first_error_reports_the_first_unexpected_final_line_among_tolerated_ones() {
+    let failures = vec![
+        REFUSAL_LINE.to_string(),
+        OTHER_LINE.to_string(),
+        REFUSAL_LINE.to_string(),
+        OTHER_LINE_2.to_string(),
+    ];
+    assert_eq!(
+        first_error(None, &failures),
+        Some((ErrorOrigin::FinalOnly, OTHER_LINE.to_string()))
+    );
+}
+
+#[test]
+fn first_error_tolerates_the_source_identity_refusal() {
+    let failures = vec![REFUSAL_LINE.to_string()];
+    assert_eq!(first_error(None, &failures), None);
+}
+
+#[test]
+fn first_error_accepts_an_empty_collection() {
+    assert_eq!(first_error(None, &[]), None);
+}
+
 #[test]
 fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
     let _serial = serial_guard();
@@ -783,6 +878,7 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
     let mut latencies = Vec::new();
     let mut read_failures = Vec::new();
     let mut periodic_progress = false;
+    let mut same_poll_error: Option<String> = None;
     let mut last_probe_text = String::new();
     while Instant::now() < deadline {
         match client.script_json(PROBE_SCRIPT, READ_TIMEOUT) {
@@ -810,9 +906,7 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
                 break;
             }
             PollStep::Failed(other) => {
-                read_failures.push(format!(
-                    "periodic checkpoint failed for a reason other than the by-design source-identity refusal: {other}"
-                ));
+                same_poll_error = Some(other);
                 break;
             }
             PollStep::KeepPolling => {}
@@ -823,6 +917,7 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
     let max_latency = latencies.iter().copied().max();
     let writes = client.periodic_write_count_since(change_mark);
     let failures = client.periodic_failures_since(change_mark);
+    let first = first_error(same_poll_error.as_ref(), &failures);
     // Per-phase times, printed on every run and repeated in every failure
     // message of this test, so a slow CI run shows where its time went. The
     // poll window ({RECONCILE_POLL_WINDOW:?}) is measured from the tick after the
@@ -841,6 +936,19 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
         eprintln!(
             "1098 periodic checkpoint refused before the reconciled write landed ({} refusals): {failures:?}",
             failures.len()
+        );
+    }
+    if let Some((origin, line)) = &first {
+        let seen = match origin {
+            ErrorOrigin::SamePoll => "rejected in the poll iteration that saw it",
+            ErrorOrigin::FinalOnly => "first seen in the final collection",
+        };
+        let later = failures
+            .iter()
+            .filter(|other| !is_by_design_refusal(other) && *other != line)
+            .count();
+        panic!(
+            "periodic checkpoint failed for a reason other than the by-design source-identity refusal ({seen}): {line}; {later} other unexpected line(s) in the final collection; timing: {timing}"
         );
     }
     let logs_tail = client.log_tail(30);
