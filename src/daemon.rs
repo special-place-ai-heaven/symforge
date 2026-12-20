@@ -4738,12 +4738,48 @@ fn daemon_child_command(current_exe: &Path) -> std::process::Command {
 
 #[cfg(windows)]
 fn configure_windows_detached_no_window(command: &mut std::process::Command) {
+    configure_windows_detached_no_window_flags(command, false);
+}
+
+#[cfg(windows)]
+fn configure_windows_detached_no_window_flags(
+    command: &mut std::process::Command,
+    breakaway: bool,
+) {
     use std::os::windows::process::CommandExt;
 
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    command.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    let flags = DETACHED_PROCESS
+        | CREATE_NO_WINDOW
+        | if breakaway {
+            CREATE_BREAKAWAY_FROM_JOB
+        } else {
+            0
+        };
+    command.creation_flags(flags);
     stop_std_handle_inheritance();
+}
+
+/// Spawn the relay outside the connector's Job object when the job allows
+/// breakaway. A job without BREAKAWAY_OK rejects CREATE_BREAKAWAY_FROM_JOB with
+/// ERROR_ACCESS_DENIED (5); retry once with the previous no-window flags so the
+/// fallback still starts the daemon.
+#[cfg(windows)]
+fn spawn_windows_relay(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    configure_windows_detached_no_window_flags(command, true);
+    match command.spawn() {
+        Ok(child) => Ok(child),
+        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+            configure_windows_detached_no_window_flags(command, false);
+            command.spawn()
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Runs in the short-lived relay process spawned by [`spawn_daemon_process`]
@@ -4806,8 +4842,7 @@ fn spawn_daemon_process(executable: Option<&Path>) -> anyhow::Result<()> {
         // reach it.
         let mut relay = daemon_child_command(&current_exe);
         relay.env(DAEMON_SPAWN_RELAY_ENV, "1");
-        configure_windows_detached_no_window(&mut relay);
-        let child = relay.spawn().context("spawning detached symforge daemon")?;
+        let child = spawn_windows_relay(&mut relay).context("spawning detached symforge daemon")?;
         crate::process_util::reap_in_background(child);
         Ok(())
     }
