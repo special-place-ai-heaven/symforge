@@ -32,6 +32,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 const BASIC_SOURCE: &str = "pub fn alpha() -> i32 {\n    let marker = \"alpha_marker\";\n    1\n}\n\npub fn anchor() -> i32 {\n    2\n}\n";
+const REVIEW_READINESS_TIMEOUT: Duration = Duration::from_secs(30);
+const REVIEW_READINESS_RETRY: Duration = Duration::from_millis(25);
 
 // ---------------------------------------------------------------------------
 // Disposable HTTP relay
@@ -1140,13 +1142,36 @@ fn find_finding_id(text: &str) -> Option<String> {
     None
 }
 
+fn review_readiness_is_retryable(reply: &ToolReply) -> bool {
+    reply.is_error
+        && (reply.text.contains("Readiness: knowledge_bridge_loading")
+            || reply
+                .text
+                .contains("Readiness: index_scouting_or_verifying"))
+}
+
+async fn review_knowledge_when_ready(mcp: &mut McpClient, params: Value) -> ToolReply {
+    let deadline = tokio::time::Instant::now() + REVIEW_READINESS_TIMEOUT;
+    loop {
+        let reply = mcp.call("review_knowledge", params.clone()).await;
+        if !review_readiness_is_retryable(&reply) {
+            return reply;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "review_knowledge stayed not ready past {REVIEW_READINESS_TIMEOUT:?}: {}",
+            reply.text
+        );
+        tokio::time::sleep(REVIEW_READINESS_RETRY).await;
+    }
+}
+
 async fn curate_apply_params(mcp: &mut McpClient, project: &Path, project_id: &str) -> Value {
-    let review = mcp
-        .call(
-            "review_knowledge",
-            json!({"mode": "remediation", "source_scope": "current", "limit": 20}),
-        )
-        .await;
+    let review = review_knowledge_when_ready(
+        mcp,
+        json!({"mode": "remediation", "source_scope": "current", "limit": 20}),
+    )
+    .await;
     assert!(!review.is_error, "review_knowledge failed: {}", review.text);
     let review_hash = review_token(&review.text, "review_hash");
     let manifest_digest = review_token(&review.text, "manifest_digest");
@@ -1431,6 +1456,7 @@ async fn run_write_case(op: WriteOp) -> Option<WriteCaseResult> {
             "nested code_execute checkpoint".to_string(),
         ),
     };
+    let cur_params = params;
     if let Some(probe) = probe_path.clone() {
         harness
             .relay()
@@ -1459,7 +1485,7 @@ async fn run_write_case(op: WriteOp) -> Option<WriteCaseResult> {
             _ => unreachable!(),
         },
     };
-    let reply = harness.mcp.call(tool_name, params).await;
+    let reply = harness.mcp.call(tool_name, cur_params).await;
     harness
         .relay()
         .wait_upstream_idle(Duration::from_secs(10))
