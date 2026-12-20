@@ -15,6 +15,27 @@ CANCEL_STEP_RE = re.compile(
     r"^      - name: Cancel run after failure\n        if: (.+)$",
     re.MULTILINE,
 )
+CANCEL_EMIT_RE = re.compile(r"::error title=fail-fast::.+ failed; cancelling run")
+
+
+def cancel_steps(text: str) -> list[str]:
+    lines = text.splitlines()
+    blocks: list[str] = []
+    index = 0
+    while index < len(lines):
+        if lines[index] != "      - name: Cancel run after failure":
+            index += 1
+            continue
+        block = [lines[index]]
+        index += 1
+        while index < len(lines):
+            line = lines[index]
+            if line.startswith("      - name: ") or re.match(r"^  [A-Za-z0-9_-]+:\s*$", line):
+                break
+            block.append(line)
+            index += 1
+        blocks.append("\n".join(block))
+    return blocks
 
 
 class CiCancelConditions(unittest.TestCase):
@@ -29,6 +50,23 @@ class CiCancelConditions(unittest.TestCase):
             self.assertIn("failure()", condition)
             self.assertIn("github.event_name != 'schedule'", condition)
             self.assertIn("!contains(github.event.pull_request.labels.*.name, 'ci-full')", condition)
+
+    def test_every_cancel_step_emits_error_line_before_cancel(self) -> None:
+        steps = cancel_steps(self.text)
+        self.assertEqual(len(steps), 16, steps)
+        cancel_commands = ("gh run cancel", '/cancel"')
+        for step in steps:
+            emits = list(CANCEL_EMIT_RE.finditer(step))
+            self.assertGreaterEqual(len(emits), 2, step)
+            summary_lines = [
+                line
+                for line in step.splitlines()
+                if "GITHUB_STEP_SUMMARY" in line and CANCEL_EMIT_RE.search(line)
+            ]
+            self.assertTrue(summary_lines, step)
+            cancel_positions = [step.find(command) for command in cancel_commands if step.find(command) != -1]
+            self.assertTrue(cancel_positions, step)
+            self.assertLess(emits[0].start(), min(cancel_positions), step)
 
     def test_ci_result_aggregator_keeps_the_schedule_exemption(self) -> None:
         job = self.text.split("  ci-result:\n", 1)[1]

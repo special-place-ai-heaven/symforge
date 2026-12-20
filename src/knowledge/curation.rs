@@ -3464,6 +3464,34 @@ mod tests {
     }
 
     #[test]
+    fn identical_republish_keeps_review_hash_and_curation_applies() {
+        let fixture = CrashFixture::new("identical-republish");
+        let coordinator = KnowledgeCurationCoordinator::default();
+        let before = fixture.index.published_source_set().current_generation();
+        let prepared = fixture.index.prepare_authority_rebuild();
+        assert!(
+            fixture.index.publish_prepared_authority(prepared),
+            "derived-only identical republish must be accepted"
+        );
+        let after = fixture.index.published_source_set().current_generation();
+        assert_eq!(before.content_generation, after.content_generation);
+        assert_ne!(
+            before.publication_generation, after.publication_generation,
+            "fixture must bump publication_generation only"
+        );
+        let plan = curation_plan_current(&after).expect("plan after identical republish");
+        assert_eq!(
+            plan.review_hash, fixture.input.if_source_review_hash,
+            "an identical republish must keep the reviewed content hash"
+        );
+        assert_eq!(plan.manifest_digest, fixture.input.if_manifest_digest);
+        assert_eq!(plan.policy_digest, fixture.input.if_policy_digest);
+        let applied = fixture.execute(&coordinator);
+        assert!(!applied.contains("stale_review_hash"), "{applied}");
+        assert!(applied.contains("status=applied"), "{applied}");
+    }
+
+    #[test]
     fn legacy_curation_replay_without_physical_root_binding_fails_closed() {
         let fixture = CrashFixture::new("legacy-unbound-root");
         let coordinator = KnowledgeCurationCoordinator::default();
