@@ -32,6 +32,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 const BASIC_SOURCE: &str = "pub fn alpha() -> i32 {\n    let marker = \"alpha_marker\";\n    1\n}\n\npub fn anchor() -> i32 {\n    2\n}\n";
+const REVIEW_READINESS_TIMEOUT: Duration = Duration::from_secs(30);
+const REVIEW_READINESS_RETRY: Duration = Duration::from_millis(25);
 
 // ---------------------------------------------------------------------------
 // Disposable HTTP relay
@@ -953,6 +955,50 @@ fn target_entries<'a>(entries: &'a [RelayEntry], suffix: &str) -> Vec<&'a RelayE
         .collect()
 }
 
+/// What the daemon actually answered for each relay entry of a case, so a
+/// failure names the daemon's reply and not only the connector's view (#1094).
+fn describe_upstream(target: &[&RelayEntry]) -> String {
+    target
+        .iter()
+        .map(|entry| {
+            format!(
+                "delivered={} action={:?} upstream_status={:?} upstream_response={:?}",
+                entry.delivered,
+                entry.action,
+                entry.upstream_status,
+                entry
+                    .upstream_response
+                    .as_deref()
+                    .map(|text| text.chars().take(300).collect::<String>())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// True when the daemon itself refused the one request it received and the
+/// relay then dropped that answer (`DropAfterCommit`), and the connector told
+/// the caller the outcome is unknown and that it did not retry. The effect not
+/// being applied is then the truthful result of a refused write, not a lost
+/// write. A daemon answer that is not an explicit refusal, a relay-side
+/// upstream error, more than one attempt, or a connector message without the
+/// unknown-outcome and not-retried text all stay strict failures.
+fn daemon_refused_response_lost(target: &[&RelayEntry], reply_text: &str) -> bool {
+    let [entry] = target else {
+        return false;
+    };
+    let lower = reply_text.to_ascii_lowercase();
+    entry.delivered
+        && entry.action == Some(FaultAction::DropAfterCommit)
+        && entry.upstream_done
+        && entry
+            .upstream_response
+            .as_deref()
+            .is_some_and(|body| body.trim_start().starts_with("Error:"))
+        && lower.contains("outcome unknown")
+        && lower.contains("not retried automatically")
+}
+
 #[derive(Clone, Copy, Debug)]
 enum WriteOp {
     InsertSymbol,
@@ -980,6 +1026,7 @@ struct WriteCaseResult {
     effect_ok: bool,
     detail: String,
     response_excerpt: String,
+    upstream: String,
 }
 
 fn summarize_failures(results: &[WriteCaseResult]) -> String {
@@ -987,7 +1034,7 @@ fn summarize_failures(results: &[WriteCaseResult]) -> String {
         .iter()
         .map(|r| {
             format!(
-                "[{}] delivered={} target_total={} is_error={} warning={} effect_ok={} detail={} response={}",
+                "[{}] delivered={} target_total={} is_error={} warning={} effect_ok={} detail={} response={} relay=[{}]",
                 r.name,
                 r.delivered,
                 r.target_total,
@@ -995,7 +1042,8 @@ fn summarize_failures(results: &[WriteCaseResult]) -> String {
                 r.warning,
                 r.effect_ok,
                 r.detail,
-                r.response_excerpt
+                r.response_excerpt,
+                r.upstream
             )
         })
         .collect::<Vec<_>>()
@@ -1022,7 +1070,14 @@ fn check_case(
     let excerpt: String = reply.text.chars().take(600).collect();
     let mut problems = Vec::new();
     if !effect_ok {
-        problems.push(detail.clone());
+        if daemon_refused_response_lost(&target, &reply.text) {
+            eprintln!(
+                "1094 {name}: daemon refused the write and its answer was lost; connector said outcome unknown and did not retry (truthful). relay=[{}] effect={detail}",
+                describe_upstream(&target)
+            );
+        } else {
+            problems.push(detail.clone());
+        }
     }
     if probe_changed == Some(true) {
         problems.push("probe path changed again after the first upstream response".to_string());
@@ -1055,6 +1110,7 @@ fn check_case(
             effect_ok,
             detail: problems.join("; "),
             response_excerpt: excerpt,
+            upstream: describe_upstream(&target),
         })
     }
 }
@@ -1086,13 +1142,36 @@ fn find_finding_id(text: &str) -> Option<String> {
     None
 }
 
+fn review_readiness_is_retryable(reply: &ToolReply) -> bool {
+    reply.is_error
+        && (reply.text.contains("Readiness: knowledge_bridge_loading")
+            || reply
+                .text
+                .contains("Readiness: index_scouting_or_verifying"))
+}
+
+async fn review_knowledge_when_ready(mcp: &mut McpClient, params: Value) -> ToolReply {
+    let deadline = tokio::time::Instant::now() + REVIEW_READINESS_TIMEOUT;
+    loop {
+        let reply = mcp.call("review_knowledge", params.clone()).await;
+        if !review_readiness_is_retryable(&reply) {
+            return reply;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "review_knowledge stayed not ready past {REVIEW_READINESS_TIMEOUT:?}: {}",
+            reply.text
+        );
+        tokio::time::sleep(REVIEW_READINESS_RETRY).await;
+    }
+}
+
 async fn curate_apply_params(mcp: &mut McpClient, project: &Path, project_id: &str) -> Value {
-    let review = mcp
-        .call(
-            "review_knowledge",
-            json!({"mode": "remediation", "source_scope": "current", "limit": 20}),
-        )
-        .await;
+    let review = review_knowledge_when_ready(
+        mcp,
+        json!({"mode": "remediation", "source_scope": "current", "limit": 20}),
+    )
+    .await;
     assert!(!review.is_error, "review_knowledge failed: {}", review.text);
     let review_hash = review_token(&review.text, "review_hash");
     let manifest_digest = review_token(&review.text, "manifest_digest");
@@ -1377,6 +1456,7 @@ async fn run_write_case(op: WriteOp) -> Option<WriteCaseResult> {
             "nested code_execute checkpoint".to_string(),
         ),
     };
+    let cur_params = params;
     if let Some(probe) = probe_path.clone() {
         harness
             .relay()
@@ -1405,7 +1485,7 @@ async fn run_write_case(op: WriteOp) -> Option<WriteCaseResult> {
             _ => unreachable!(),
         },
     };
-    let reply = harness.mcp.call(tool_name, params).await;
+    let reply = harness.mcp.call(tool_name, cur_params).await;
     harness
         .relay()
         .wait_upstream_idle(Duration::from_secs(10))
@@ -2468,5 +2548,128 @@ async fn daemon_index_folder_post_dispatch_error_is_http_200_truthful_for_old_pr
         warning,
         "client-visible result for daemon post-dispatch error must keep outcome-unknown/check-state wording; got is_error={} text={}",
         reply.is_error, reply.text
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #1094: classify "daemon refused, response lost" (no daemon, no load)
+// ---------------------------------------------------------------------------
+
+const UNKNOWN_OUTCOME_TEXT: &str = "Error: daemon_transport: insert_symbol may have reached the daemon before the connection was lost; outcome unknown (the operation may have run). The write was not retried automatically. Check repository state before trying again.";
+
+fn relay_entry(
+    action: Option<FaultAction>,
+    upstream_response: Option<&str>,
+    upstream_status: Option<u16>,
+) -> RelayEntry {
+    RelayEntry {
+        path: "/v1/sessions/session-1/tools/insert_symbol".to_string(),
+        request_headers: Vec::new(),
+        request_body: "{}".to_string(),
+        action,
+        delivered: true,
+        upstream_status,
+        upstream_response: upstream_response.map(str::to_string),
+        probe_state: None,
+        upstream_done: upstream_response.is_some(),
+        client_closed_at: None,
+        upstream_done_at: None,
+    }
+}
+
+fn unknown_outcome_reply() -> ToolReply {
+    ToolReply {
+        text: UNKNOWN_OUTCOME_TEXT.to_string(),
+        is_error: true,
+        raw: json!({"isError": true}),
+    }
+}
+
+fn check_insert_case(entries: &[RelayEntry], reply: &ToolReply) -> Option<WriteCaseResult> {
+    check_case(
+        "insert_symbol",
+        reply,
+        entries,
+        "/tools/insert_symbol",
+        false,
+        "inserted_once count=0".to_string(),
+        None,
+        false,
+        true,
+    )
+}
+
+#[test]
+fn daemon_refusal_with_lost_response_is_a_truthful_outcome_not_a_failure() {
+    let entries = [relay_entry(
+        Some(FaultAction::DropAfterCommit),
+        Some("Error: source mutation authority refused: PhaseNotCurrent { phase: Refreshing }"),
+        Some(200),
+    )];
+    let failure = check_insert_case(&entries, &unknown_outcome_reply());
+    assert!(
+        failure.is_none(),
+        "a daemon refusal whose answer the relay dropped, reported as outcome unknown and not retried, is truthful: {failure:?}"
+    );
+}
+
+#[test]
+fn lost_write_stays_a_failure_when_the_daemon_did_not_refuse() {
+    let entries = [relay_entry(
+        Some(FaultAction::DropAfterCommit),
+        Some("Inserted `inserted_once` after `anchor` in src/lib.rs"),
+        Some(200),
+    )];
+    let failure = check_insert_case(&entries, &unknown_outcome_reply())
+        .expect("a daemon success with no effect must stay a failure");
+    assert!(
+        failure.detail.contains("inserted_once count=0"),
+        "{failure:?}"
+    );
+    let summary = summarize_failures(&[failure]);
+    assert!(
+        summary.contains("upstream_status=Some(200)")
+            && summary.contains("Inserted `inserted_once`"),
+        "failure summary must name the daemon's answer: {summary}"
+    );
+}
+
+#[test]
+fn refusal_stays_a_failure_without_the_unknown_outcome_text() {
+    let entries = [relay_entry(
+        Some(FaultAction::DropAfterCommit),
+        Some("Error: refused"),
+        Some(200),
+    )];
+    let reply = ToolReply {
+        text: "Inserted `inserted_once` after `anchor`".to_string(),
+        is_error: false,
+        raw: json!({}),
+    };
+    assert!(check_insert_case(&entries, &reply).is_some());
+}
+
+#[test]
+fn refusal_stays_a_failure_after_a_resend_or_a_relay_side_error() {
+    let refusal = || {
+        relay_entry(
+            Some(FaultAction::DropAfterCommit),
+            Some("Error: refused"),
+            Some(200),
+        )
+    };
+    let resent = [refusal(), refusal()];
+    assert!(
+        check_insert_case(&resent, &unknown_outcome_reply()).is_some(),
+        "two attempts are not the single not-retried attempt"
+    );
+    let relay_error = [relay_entry(
+        Some(FaultAction::DropAfterCommit),
+        Some("relay upstream error: connection refused"),
+        None,
+    )];
+    assert!(
+        check_insert_case(&relay_error, &unknown_outcome_reply()).is_some(),
+        "a relay-side error is not a daemon answer"
     );
 }

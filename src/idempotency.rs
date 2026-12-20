@@ -611,7 +611,16 @@ fn rename_lost_publish_race(error: &io::Error) -> bool {
     ) || (cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied)
 }
 
+/// Number of claim-marker `create_new` attempts this process has made. Read by
+/// tests that must know whether an error was retried (#1128), instead of
+/// inferring a retry from elapsed time.
+#[cfg(test)]
+static CLAIM_MARKER_CREATE_ATTEMPTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 fn open_claim_marker(marker: &std::path::Path) -> io::Result<std::fs::File> {
+    #[cfg(test)]
+    CLAIM_MARKER_CREATE_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     #[cfg(any(test, feature = "__test-internals"))]
     if let Some(raw) = std::env::var_os("SYMFORGE_TEST_CLAIM_MARKER_RAW_OS_ERROR")
         && let Some(code) = raw
@@ -644,7 +653,35 @@ fn open_claim_marker(marker: &std::path::Path) -> io::Result<std::fs::File> {
         .open(marker)?;
     // The open file handle carries the holder's liveness signal: the OS
     // releases this lock immediately if the holder exits or crashes.
-    file.lock()?;
+    #[cfg(any(test, feature = "__test-internals"))]
+    let lock_result =
+        if let Some(sentinel) = std::env::var_os("SYMFORGE_TEST_CLAIM_MARKER_LOCK_ERROR_ONCE") {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(std::path::PathBuf::from(sentinel))
+            {
+                Ok(sentinel_file) => {
+                    drop(sentinel_file);
+                    Err(io::Error::other(
+                        "forced claim marker lock failure (test seam)",
+                    ))
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => file.lock(),
+                Err(error) => Err(error),
+            }
+        } else {
+            file.lock()
+        };
+    #[cfg(not(any(test, feature = "__test-internals")))]
+    let lock_result = file.lock();
+    if let Err(error) = lock_result {
+        // A marker we created but could not lock would otherwise look like a
+        // live or starting claim until its stale grace expires.
+        drop(file);
+        let _ = fs::remove_file(marker);
+        return Err(error);
+    }
     Ok(file)
 }
 
@@ -1924,10 +1961,9 @@ mod tests {
         let store = FileReplayStore::open_in(std::path::PathBuf::from(state)).unwrap();
         let request = RequestHash::for_tool_request("checkpoint_now", &json!({})).unwrap();
         let key = IdempotencyKey::new("raw-os-error-key").unwrap();
-        let started = std::time::Instant::now();
         let result = store.check_or_reserve(&key, &request);
-        let elapsed = started.elapsed();
-        eprintln!("unix_raw_os_error_five_elapsed={elapsed:?} limit=150ms");
+        let attempts = CLAIM_MARKER_CREATE_ATTEMPTS.load(std::sync::atomic::Ordering::SeqCst);
+        eprintln!("unix_raw_os_error_five_claim_marker_create_attempts={attempts}");
         match result {
             Err(IdempotencyError::Io(error)) => {
                 assert_eq!(
@@ -1940,9 +1976,9 @@ mod tests {
                 panic!("raw OS error 5 from create_new(.claim) must stay fatal, got {other:?}")
             }
         }
-        assert!(
-            elapsed < std::time::Duration::from_millis(150),
-            "fatal raw OS error 5 was treated as contention and retried for {elapsed:?}"
+        assert_eq!(
+            attempts, 1,
+            "fatal raw OS error 5 was treated as contention and retried ({attempts} create attempts)"
         );
     }
 
@@ -2085,6 +2121,73 @@ mod tests {
         assert!(
             elapsed < FAST_FAIL,
             "stale claim marker must fail closed fast, took {elapsed:?} (limit {FAST_FAIL:?})"
+        );
+        assert!(!store.key_dir_for_hash(&key.key_hash()).exists());
+    }
+
+    #[test]
+    fn claim_marker_lock_failure_child() {
+        let Ok(state) = std::env::var("SYMFORGE_CLAIM_MARKER_LOCK_ERROR_STATE") else {
+            return;
+        };
+        let store = FileReplayStore::open_in(std::path::PathBuf::from(state)).unwrap();
+        let request = RequestHash::for_tool_request("checkpoint_now", &json!({})).unwrap();
+        let key = IdempotencyKey::new("claim-lock-failure-key").unwrap();
+        let result = store.check_or_reserve(&key, &request);
+        match result {
+            Err(IdempotencyError::Io(error)) => {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("forced claim marker lock failure")
+                );
+            }
+            other => {
+                panic!("forced claim marker lock failure must return an I/O error, got {other:?}")
+            }
+        }
+        assert!(!store.key_dir_for_hash(&key.key_hash()).exists());
+    }
+
+    #[test]
+    fn claim_marker_removed_when_lock_fails_after_create() {
+        use std::process::Stdio;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("idempotency");
+        let store = FileReplayStore::open_in(state.clone()).unwrap();
+        let sentinel = dir.path().join("forced-claim-lock-failure");
+        let mut command = {
+            let mut command = crate::process_util::hidden_command(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "internals::idempotency::tests::claim_marker_lock_failure_child",
+                    "--nocapture",
+                ])
+                .env("SYMFORGE_CLAIM_MARKER_LOCK_ERROR_STATE", &state)
+                .env("SYMFORGE_TEST_CLAIM_MARKER_LOCK_ERROR_ONCE", &sentinel)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            command
+        };
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "claim marker lock failure child failed with status {}; stderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            sentinel.exists(),
+            "forced claim marker lock failure seam did not trigger"
+        );
+        let key = IdempotencyKey::new("claim-lock-failure-key").unwrap();
+        let marker = store.records_dir.join(format!("{}.claim", key.key_hash()));
+        assert!(
+            !marker.exists(),
+            "lock failure after create_new(.claim) left an orphan marker at {}",
+            marker.display()
         );
         assert!(!store.key_dir_for_hash(&key.key_hash()).exists());
     }

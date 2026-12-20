@@ -122,3 +122,11 @@ threads-required = "num-test-threads"
 [[profile.default.overrides]]
 filter = "binary(daemon_recovery_bounds) and (test(=keyless_index_folder_joining_recovery_has_no_lock_inversion_and_completes_within_bound) or test(=keyless_index_folder_forced_slow_recovery_keeps_truthful_refusal_and_completes) or test(=keyed_index_folder_first_has_no_lock_inversion_and_completes_within_bound))"
 success-output = "immediate"
+
+# Concurrent writer wait (#1109): these two lib tests print one line per writer
+# (elapsed_ms, refused or not, the ~2 s wait bound and its margin). Show it on
+# passing runs too, so CI records how close a writer came to the
+# `PhaseNotCurrent` refusal instead of only seeing the rare failure.
+[[profile.default.overrides]]
+filter = "binary(symforge) and (test(=internals::protocol::edit::tests::test_atomic_write_concurrent_no_hybrid) or test(=internals::protocol::edit::tests::guarded_writes_to_distinct_files_both_commit))"
+success-output = "immediate"
