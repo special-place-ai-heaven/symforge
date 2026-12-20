@@ -84,7 +84,9 @@ fn daemon_token_file_name() -> String {
 /// Rotating daemon log under the daemon state directory (1 MiB per file,
 /// 3 backups: daemon.log plus daemon.log.1..3). Test seams are off unless set.
 const DAEMON_LOG_FILE_NAME: &str = "daemon.log";
+#[cfg(any(test, feature = "__test-internals"))]
 const TEST_DAEMON_LOG_MAX_BYTES_ENV: &str = "SYMFORGE_TEST_DAEMON_LOG_MAX_BYTES";
+#[cfg(any(test, feature = "__test-internals"))]
 const TEST_DAEMON_SHUTDOWN_AFTER_MS_ENV: &str = "SYMFORGE_TEST_DAEMON_SHUTDOWN_AFTER_MS";
 
 /// Read a daemon runtime file under `dir`, OS-tagged name first then legacy.
@@ -6399,6 +6401,7 @@ pub async fn spawn_daemon_at(
     })
 }
 
+#[cfg(any(test, feature = "__test-internals"))]
 async fn test_daemon_shutdown_deadline() -> &'static str {
     let delay = std::env::var(TEST_DAEMON_SHUTDOWN_AFTER_MS_ENV)
         .ok()
@@ -6413,27 +6416,36 @@ async fn test_daemon_shutdown_deadline() -> &'static str {
     }
 }
 
+#[cfg(not(any(test, feature = "__test-internals")))]
+async fn test_daemon_shutdown_deadline() -> &'static str {
+    std::future::pending::<&'static str>().await
+}
+
 pub async fn run_daemon_until_shutdown(bind_host: &str) -> anyhow::Result<()> {
     let parent_pid = current_parent_pid()
         .map(|pid| pid.to_string())
         .unwrap_or_else(|| "unknown".to_owned());
-    tracing::info!(
+    crate::observability::write_daemon_lifecycle(&format!(
         "daemon start version={} pid={} parent_pid={parent_pid}",
         env!("CARGO_PKG_VERSION"),
         std::process::id()
-    );
+    ));
     // Task 9: foreground/service starts go through the guarded seam so they
     // can never clobber a live daemon's runtime record.
     let handle = match guarded_daemon_start(bind_host).await {
         Ok(GuardedStart::Started(handle)) => handle,
         Ok(GuardedStart::AlreadyRunning { port }) => {
-            tracing::warn!("daemon shutdown reason=already_running port={port}");
+            crate::observability::write_daemon_lifecycle(&format!(
+                "daemon shutdown reason=already_running port={port}"
+            ));
             anyhow::bail!(
                 "a compatible symforge daemon is already running on port {port}; not starting a second one"
             );
         }
         Err(error) => {
-            tracing::error!("daemon shutdown reason=start_failed error={error:#}");
+            crate::observability::write_daemon_lifecycle(&format!(
+                "daemon shutdown reason=start_failed error={error:#}"
+            ));
             return Err(error);
         }
     };
@@ -6483,7 +6495,9 @@ pub async fn run_daemon_until_shutdown(bind_host: &str) -> anyhow::Result<()> {
             },
         }
     };
-    tracing::info!("daemon shutdown reason={shutdown_reason}");
+    crate::observability::write_daemon_lifecycle(&format!(
+        "daemon shutdown reason={shutdown_reason}"
+    ));
     let DaemonHandle {
         shutdown_tx,
         server_task,
@@ -9263,6 +9277,7 @@ fn daemon_dir_for(control_state_dir: &ControlStateDir) -> io::Result<PathBuf> {
 }
 
 fn daemon_log_max_bytes() -> u64 {
+    #[cfg(any(test, feature = "__test-internals"))]
     if let Ok(raw) = std::env::var(TEST_DAEMON_LOG_MAX_BYTES_ENV)
         && let Ok(bytes) = raw.trim().parse::<u64>()
         && bytes >= 64

@@ -251,6 +251,23 @@ pub(crate) fn register_daemon_log_secret(secret: &str) {
     }
 }
 
+fn now_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0)
+}
+
+/// Lifecycle lines (start/shutdown) must survive RUST_LOG=error, so they are
+/// written to the rotating file directly instead of through the global filter.
+pub(crate) fn write_daemon_lifecycle(line: &str) {
+    if let Some(log) = DAEMON_LOG.get() {
+        let _ = log.write_line(&format!("{} {line}\n", now_millis()));
+    } else {
+        tracing::info!("{line}");
+    }
+}
+
 fn install_daemon_panic_hook(log: Arc<RotatingLog>) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -268,13 +285,55 @@ fn install_daemon_panic_hook(log: Arc<RotatingLog>) {
             "<non-string panic payload>".to_owned()
         };
         let message = message.replace(['\n', '\r'], " ");
-        let millis = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_millis())
-            .unwrap_or(0);
+        let millis = now_millis();
         let _ = log.write_line(&format!(
             "{millis} PANIC thread={name} location={location} message={message}\n"
         ));
         previous(info);
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotating_log_redacts_secrets_and_keeps_panic_lines() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("daemon.log");
+        let log = RotatingLog::open(path.clone(), 4096, 3).expect("open log");
+        log.register_secret("secret-line-token-12345");
+        log.write_line("line with secret-line-token-12345 present\n")
+            .expect("write secret line");
+        log.write_line("1700000000000 PANIC thread=t location=f:1 message=boom\n")
+            .expect("write panic line");
+        let contents = std::fs::read_to_string(&path).expect("read log");
+        assert!(contents.contains("[REDACTED]"), "{contents}");
+        assert!(
+            !contents.contains("secret-line-token-12345"),
+            "secret must be redacted: {contents}"
+        );
+        assert!(contents.contains("PANIC"), "{contents}");
+    }
+
+    #[test]
+    fn installed_panic_hook_writes_a_redacted_panic_line() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("daemon.log");
+        let log = RotatingLog::open(path.clone(), 4096, 3).expect("open log");
+        let secret = "secret-hook-token-54321";
+        log.register_secret(secret);
+        install_daemon_panic_hook(Arc::clone(&log));
+        let result = std::panic::catch_unwind(|| panic!("hook marker {secret}"));
+        assert!(result.is_err());
+        let contents = std::fs::read_to_string(&path).expect("read log");
+        let _ = std::panic::take_hook();
+        assert!(contents.contains("PANIC"), "{contents}");
+        assert!(contents.contains("hook marker"), "{contents}");
+        assert!(
+            !contents.contains(secret),
+            "secret must be redacted: {contents}"
+        );
+        assert!(contents.contains("[REDACTED]"), "{contents}");
+    }
 }
