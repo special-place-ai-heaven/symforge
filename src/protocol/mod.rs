@@ -1788,6 +1788,7 @@ impl SymForgeServer {
             {
                 Ok(Ok(result)) => {
                     if omitted_project_selector
+                        && !write_call
                         && let Err(refusal) = client.active_project_selection()
                     {
                         let evidence = result_status::current_project_evidence();
@@ -2018,6 +2019,7 @@ impl SymForgeServer {
             {
                 Ok(Ok(result)) => {
                     if omitted_project_selector
+                        && !write_call
                         && let Err(refusal) = client.active_project_selection()
                     {
                         let evidence = result_status::current_project_evidence();

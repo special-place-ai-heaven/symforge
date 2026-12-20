@@ -3190,8 +3190,7 @@ impl DaemonSessionClient {
         }
         let mut roots = self.opened_roots.lock();
         if !roots.iter().any(|existing| existing == &root) {
-            roots.push(root.clone());
-            self.resolve_known_root_observation(&root);
+            roots.push(root);
         }
     }
 
