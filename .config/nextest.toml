@@ -130,3 +130,11 @@ success-output = "immediate"
 [[profile.default.overrides]]
 filter = "binary(symforge) and (test(=internals::protocol::edit::tests::test_atomic_write_concurrent_no_hybrid) or test(=internals::protocol::edit::tests::guarded_writes_to_distinct_files_both_commit))"
 success-output = "immediate"
+
+# Checkpoint fairness (#1098): the test prints its per-phase times (ready,
+# settle, change-to-poll-end, refusals, reads, marker probe, total) as the
+# "1098 timing" lines. Show them on passing runs too, so a green windows-native
+# run records how much of the poll window it used.
+[[profile.default.overrides]]
+filter = "binary(checkpoint_fairness) and test(=slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads)"
+success-output = "immediate"
