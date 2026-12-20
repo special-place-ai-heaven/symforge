@@ -683,7 +683,7 @@ const BY_DESIGN_REFUSAL: &str =
     "source identity or version advanced while the published generation was checkpointed";
 
 fn is_by_design_refusal(failure_line: &str) -> bool {
-    failure_line.contains(BY_DESIGN_REFUSAL)
+    !is_task_panic(failure_line) && failure_line.contains(BY_DESIGN_REFUSAL)
 }
 
 /// How long the receive wait may be, decided AFTER the request was written. Without a deadline the
@@ -768,11 +768,22 @@ fn periodic_write_lines(lines: &[String]) -> usize {
         .count()
 }
 
-/// The periodic checkpoint failure lines among collected log lines.
+/// The text both periodic checkpoint task-panic producers in `src/cli/entry.rs` log.
+const TASK_PANIC_MARK: &str = "periodic checkpoint task panicked";
+
+fn is_task_panic(line: &str) -> bool {
+    line.contains(TASK_PANIC_MARK)
+}
+
+fn is_periodic_failure(line: &str) -> bool {
+    line.contains("periodic checkpoint failed") || is_task_panic(line)
+}
+
+/// The periodic checkpoint failure lines among collected log lines: a failed checkpoint and a task panic.
 fn periodic_failure_lines(lines: Vec<String>) -> Vec<String> {
     lines
         .into_iter()
-        .filter(|line| line.contains("periodic checkpoint failed"))
+        .filter(|line| is_periodic_failure(line))
         .collect()
 }
 
@@ -1169,8 +1180,12 @@ fn run_reconcile_poll(
     pause: Duration,
 ) -> PollOutcome {
     let mut outcome = PollOutcome::default();
-    while !source.remaining().is_zero() {
-        source.read(read_cap);
+    loop {
+        let budget = source.remaining();
+        if budget.is_zero() {
+            return outcome;
+        }
+        source.read(read_cap.min(budget));
         let sample = source.observe();
         outcome.observed = PollObservation {
             write: sample.writes > 0,
@@ -1178,18 +1193,21 @@ fn run_reconcile_poll(
         };
         match poll_step(sample.writes, sample.marker_in_snapshot, &sample.failures) {
             PollStep::Landed => {
-                outcome.progress = true;
-                break;
+                outcome.progress = !source.remaining().is_zero();
+                return outcome;
             }
             PollStep::Failed(other) => {
                 outcome.same_poll_error = Some(other);
-                break;
+                return outcome;
             }
             PollStep::KeepPolling => {}
         }
-        source.sleep(pause);
+        let left = source.remaining();
+        if left.is_zero() {
+            return outcome;
+        }
+        source.sleep(pause.min(left));
     }
-    outcome
 }
 
 /// The real reconcile source: the client, the snapshot, the one absolute deadline and real sleeps. It
@@ -1211,7 +1229,10 @@ impl ReconcileSource for LiveReconcileSource<'_> {
     }
 
     fn read(&mut self, timeout: Duration) {
-        match self.client.script_json(PROBE_SCRIPT, timeout) {
+        match self
+            .client
+            .script_json_until(PROBE_SCRIPT, timeout, Some(self.deadline))
+        {
             Ok(reply) => {
                 self.last_probe_text = reply.text.clone();
                 self.latencies.push(reply.elapsed);
