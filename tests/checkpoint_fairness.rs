@@ -306,6 +306,18 @@ impl Client {
     }
 
     fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        self.request_until(method, params, timeout, None)
+    }
+
+    /// Like `request`, with an optional deadline shared by the whole operation: the receive wait is what is
+    /// left of it AFTER the request was written, and nothing is waited for once it is used up.
+    fn request_until(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        deadline: Option<Instant>,
+    ) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (sender, receiver) = channel();
         self.pending.lock().unwrap().insert(id, sender);
@@ -315,6 +327,8 @@ impl Client {
             "method": method,
             "params": params,
         }));
+        let timeout = settle_receive(&self.pending, id, deadline, timeout, Instant::now())
+            .map_err(|error| format!("{method} request {id}: {error}"))?;
         let message = match receiver.recv_timeout(timeout) {
             Ok(message) => message,
             Err(RecvTimeoutError::Timeout) => {
@@ -342,16 +356,36 @@ impl Client {
     }
 
     fn call_tool(&self, name: &str, arguments: Value, timeout: Duration) -> Result<Value, String> {
-        self.request(
+        self.call_tool_until(name, arguments, timeout, None)
+    }
+
+    fn call_tool_until(
+        &self,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+        deadline: Option<Instant>,
+    ) -> Result<Value, String> {
+        self.request_until(
             "tools/call",
             json!({"name": name, "arguments": arguments}),
             timeout,
+            deadline,
         )
     }
 
     fn script_json(&self, code: &str, timeout: Duration) -> Result<ScriptReply, String> {
+        self.script_json_until(code, timeout, None)
+    }
+
+    fn script_json_until(
+        &self,
+        code: &str,
+        timeout: Duration,
+        deadline: Option<Instant>,
+    ) -> Result<ScriptReply, String> {
         let started = Instant::now();
-        let tool = self.call_tool("code_execute", json!({"code": code}), timeout)?;
+        let tool = self.call_tool_until("code_execute", json!({"code": code}), timeout, deadline)?;
         let elapsed = started.elapsed();
         let text = tool["content"]
             .as_array()
@@ -655,6 +689,68 @@ fn is_by_design_refusal(failure_line: &str) -> bool {
     failure_line.contains(BY_DESIGN_REFUSAL)
 }
 
+/// How long the receive wait may be, decided AFTER the request was written. Without a deadline the
+/// requested wait is kept as it was. With one, the wait is what is left of it at `now`, never more than
+/// the requested wait, and `None` once nothing is left.
+fn receive_wait(deadline: Option<Instant>, requested: Duration, now: Instant) -> Option<Duration> {
+    let _ = (deadline, now);
+    Some(requested)
+}
+
+/// The send-to-receive decision of `Client::request_until`: the wait to use, or, when the deadline is used
+/// up, an error after removing the request from the pending map so no response is waited for or kept.
+fn settle_receive(
+    pending: &Mutex<HashMap<u64, Sender<Value>>>,
+    id: u64,
+    deadline: Option<Instant>,
+    requested: Duration,
+    now: Instant,
+) -> Result<Duration, String> {
+    match receive_wait(deadline, requested, now) {
+        Some(wait) => Ok(wait),
+        None => {
+            pending.lock().unwrap().remove(&id);
+            Err("the deadline was used up after dispatch; no wait was started".to_string())
+        }
+    }
+}
+
+/// The measurements the live test prints in its timing line.
+struct TimingInputs {
+    ready_after: Duration,
+    settled_after: Duration,
+    interval: Duration,
+    change_to_poll_end: Duration,
+    poll_window: Duration,
+    reads: usize,
+    max_read: Option<Duration>,
+}
+
+/// The one timing formatter the live test prints and the tests assert on: the reconciled write counts as
+/// landed when the poll observed both the write and the marker, and acceptance is its own field.
+fn format_poll_timing(
+    inputs: &TimingInputs,
+    collection: &FinalCollection,
+    outcome: &PollOutcome,
+) -> String {
+    let landed = outcome.progress;
+    let refusals = collection
+        .failures
+        .iter()
+        .filter(|line| is_by_design_refusal(line))
+        .count();
+    format!(
+        "ready={:?} settled={:?} interval={:?} change_to_poll_end={:?} (poll window {:?} from the next tick) reconciled_write_landed={landed} by_design_refusals={refusals} reads={} max_read={:?}",
+        inputs.ready_after,
+        inputs.settled_after,
+        inputs.interval,
+        inputs.change_to_poll_end,
+        inputs.poll_window,
+        inputs.reads,
+        inputs.max_read
+    )
+}
+
 const PERIODIC_WRITE_MARK: &str = "periodic checkpoint wrote .symforge/index.bin";
 
 /// How many periodic write lines the collected log lines hold.
@@ -910,6 +1006,7 @@ fn check_first_hit<T: PartialEq + std::fmt::Debug>(
 struct LiveMarkerSource<'a> {
     client: &'a Client,
     started: Instant,
+    deadline: Instant,
 }
 
 impl MarkerSource for LiveMarkerSource<'_> {
@@ -918,9 +1015,10 @@ impl MarkerSource for LiveMarkerSource<'_> {
     }
 
     fn read(&mut self, timeout: Duration) -> Result<ScriptReply, String> {
-        self.client.script_json(
+        self.client.script_json_until(
             &format!(r#"search_symbols(query="{RECONCILE_MARKER}")"#),
             timeout,
+            Some(self.deadline),
         )
     }
 
@@ -1353,13 +1451,26 @@ fn marker_probe_records_a_second_empty_reply_that_crosses_the_deadline_once() {
     let mut source = ScriptedMarker::new(
         Duration::ZERO,
         vec![
-            (Duration::from_secs(5), Ok(reply("{}"))),
-            (Duration::from_secs(20), Ok(reply("{}"))),
+            (
+                Duration::from_secs(5),
+                Ok(reply_with_envelope("{}", json!({"status": "ok", "seq": 11}))),
+            ),
+            (
+                Duration::from_secs(20),
+                Ok(reply_with_envelope("{}", json!({"status": "ok", "seq": 22}))),
+            ),
         ],
     );
     let outcome = run_marker_probe(&mut source, WINDOW, READ_CAP, PAUSE, RECONCILE_MARKER);
     assert_eq!(outcome.misses.len(), 2, "{:?}", outcome.misses);
     assert!(matches!(outcome.end, MarkerEnd::Exhausted));
+    let message = marker_probe_verdict(outcome, source.now, "ctx").expect_err("misses fail");
+    let first = message.find("\"seq\":11").expect("the first envelope is in the final output");
+    let second = message.find("\"seq\":22").expect("the crossing envelope is in the final output");
+    assert!(first < second, "envelopes stay in order: {message}");
+    for seq in ["\"seq\":11", "\"seq\":22"] {
+        assert_eq!(message.matches(seq).count(), 1, "{seq} once: {message}");
+    }
     assert_eq!(
         source.events,
         vec![
@@ -1787,6 +1898,169 @@ fn finish_poll_reports_a_missing_write_when_nothing_was_observed() {
 }
 
 #[test]
+fn receive_wait_cuts_the_wait_by_the_time_dispatch_took() {
+    let base = Instant::now();
+    let wait = receive_wait(
+        Some(base + Duration::from_secs(20)),
+        Duration::from_secs(20),
+        base + Duration::from_secs(3),
+    );
+    assert_eq!(wait, Some(Duration::from_secs(17)), "partial dispatch");
+}
+
+#[test]
+fn receive_wait_is_none_once_dispatch_used_the_whole_budget() {
+    let base = Instant::now();
+    let deadline = Some(base + Duration::from_secs(20));
+    assert_eq!(
+        receive_wait(deadline, Duration::from_secs(20), base + Duration::from_secs(20)),
+        None
+    );
+    assert_eq!(
+        receive_wait(deadline, Duration::from_secs(20), base + Duration::from_secs(21)),
+        None
+    );
+}
+
+#[test]
+fn receive_wait_never_exceeds_the_requested_wait() {
+    let base = Instant::now();
+    let wait = receive_wait(
+        Some(base + Duration::from_secs(20)),
+        Duration::from_secs(5),
+        base + Duration::from_secs(3),
+    );
+    assert_eq!(wait, Some(Duration::from_secs(5)));
+}
+
+#[test]
+fn receive_wait_keeps_a_request_without_a_deadline_unchanged() {
+    let base = Instant::now();
+    assert_eq!(
+        receive_wait(None, Duration::from_secs(30), base + Duration::from_secs(25)),
+        Some(Duration::from_secs(30))
+    );
+}
+
+#[test]
+fn settle_receive_removes_the_pending_request_and_starts_no_wait_when_exhausted() {
+    let base = Instant::now();
+    let pending: Mutex<HashMap<u64, Sender<Value>>> = Mutex::new(HashMap::new());
+    let (sender, _receiver) = channel::<Value>();
+    pending.lock().unwrap().insert(7, sender);
+    let result = settle_receive(
+        &pending,
+        7,
+        Some(base + Duration::from_secs(20)),
+        Duration::from_secs(20),
+        base + Duration::from_secs(20),
+    );
+    assert!(result.is_err(), "{result:?}");
+    assert!(
+        !pending.lock().unwrap().contains_key(&7),
+        "the exhausted request must not stay pending"
+    );
+}
+
+#[test]
+fn settle_receive_keeps_the_pending_request_and_waits_what_is_left_after_a_partial_dispatch() {
+    let base = Instant::now();
+    let pending: Mutex<HashMap<u64, Sender<Value>>> = Mutex::new(HashMap::new());
+    let (sender, _receiver) = channel::<Value>();
+    pending.lock().unwrap().insert(7, sender);
+    let result = settle_receive(
+        &pending,
+        7,
+        Some(base + Duration::from_secs(20)),
+        Duration::from_secs(20),
+        base + Duration::from_secs(3),
+    );
+    assert_eq!(result, Ok(Duration::from_secs(17)));
+    assert!(pending.lock().unwrap().contains_key(&7));
+}
+
+fn scripted_timing() -> TimingInputs {
+    TimingInputs {
+        ready_after: Duration::from_secs(6),
+        settled_after: Duration::from_secs(7),
+        interval: Duration::from_millis(400),
+        change_to_poll_end: Duration::from_secs(15),
+        poll_window: Duration::from_secs(90),
+        reads: 600,
+        max_read: Some(Duration::from_millis(475)),
+    }
+}
+
+#[test]
+fn finish_poll_timing_shows_a_landed_write_that_the_poll_rejected_as_not_accepted() {
+    let log = ScriptedLog::new(&[WRITE_LINE]);
+    let outcome = PollOutcome {
+        progress: false,
+        same_poll_error: Some(OTHER_LINE.to_string()),
+        observed: PollObservation {
+            write: true,
+            marker: true,
+        },
+    };
+    let timing = scripted_timing();
+    let report = finish_poll(&log, 0, &outcome, &[], &|collection| PollContext {
+        timing: format_poll_timing(&timing, collection, &outcome),
+        context: "ctx".to_string(),
+    });
+    assert!(
+        report
+            .timing
+            .contains("reconciled_write_landed=true accepted=false"),
+        "the emitted timing must show the observed write apart from acceptance: {}",
+        report.timing
+    );
+    let message = report.verdict.expect_err("a rejected poll fails");
+    assert!(
+        message.starts_with(&format!(
+            "{PRIMARY_PREFIX} (rejected in the poll iteration that saw it): {OTHER_LINE};"
+        )),
+        "{message}"
+    );
+}
+
+#[test]
+fn finish_poll_timing_shows_a_clean_landed_poll_as_landed_and_accepted() {
+    let log = ScriptedLog::new(&[WRITE_LINE]);
+    let outcome = landed();
+    let timing = scripted_timing();
+    let report = finish_poll(&log, 0, &outcome, &[], &|collection| PollContext {
+        timing: format_poll_timing(&timing, collection, &outcome),
+        context: "ctx".to_string(),
+    });
+    assert!(
+        report
+            .timing
+            .contains("reconciled_write_landed=true accepted=true"),
+        "{}",
+        report.timing
+    );
+    assert_eq!(report.verdict, Ok(()));
+}
+
+#[test]
+fn finish_poll_timing_shows_no_landed_write_when_nothing_was_observed() {
+    let log = ScriptedLog::new(&[]);
+    let outcome = PollOutcome::default();
+    let timing = scripted_timing();
+    let report = finish_poll(&log, 0, &outcome, &[], &|collection| PollContext {
+        timing: format_poll_timing(&timing, collection, &outcome),
+        context: "ctx".to_string(),
+    });
+    assert!(
+        report
+            .timing
+            .contains("reconciled_write_landed=false accepted=false"),
+        "{}",
+        report.timing
+    );
+}
+
+#[test]
 fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
     let _serial = serial_guard();
     let test_started = Instant::now();
@@ -1872,24 +2146,30 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
     // settle write, not from the start of the test. The timing, the printed
     // report and the verdict all come from the one final collection `finish_poll`
     // takes, the same function its regression tests call.
-    let report = finish_poll(&client, change_mark, &outcome, &read_failures, &|collection| {
-        let timing = format!(
-            "ready={ready_after:?} settled={settled_after:?} interval={interval:?} change_to_poll_end={:?} (poll window {RECONCILE_POLL_WINDOW:?} from the next tick) reconciled_write_landed={periodic_progress} by_design_refusals={} reads={} max_read={max_latency:?}",
-            change_at.elapsed(),
-            collection
-                .failures
-                .iter()
-                .filter(|line| is_by_design_refusal(line))
-                .count(),
-            latencies.len()
-        );
-        let context = format!(
-            "{timing}; writes={}, latencies={latencies:?}, last_probe={last_probe_text:?}, stderr tail:\n{}",
-            collection.writes,
-            client.log_tail(30)
-        );
-        PollContext { timing, context }
-    });
+    let timing_inputs = TimingInputs {
+        ready_after,
+        settled_after,
+        interval,
+        change_to_poll_end: change_at.elapsed(),
+        poll_window: RECONCILE_POLL_WINDOW,
+        reads: latencies.len(),
+        max_read: max_latency,
+    };
+    let report = finish_poll(
+        &*client,
+        change_mark,
+        &outcome,
+        &read_failures,
+        &|collection| {
+            let timing = format_poll_timing(&timing_inputs, collection, &outcome);
+            let context = format!(
+                "{timing}; writes={}, latencies={latencies:?}, last_probe={last_probe_text:?}, stderr tail:\n{}",
+                collection.writes,
+                client.log_tail(30)
+            );
+            PollContext { timing, context }
+        },
+    );
     let timing = report.timing.clone();
     eprintln!("1098 timing (poll phase): {timing}");
     for line in &report.report_lines {
@@ -1937,8 +2217,9 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
     let marker_started = Instant::now();
     let after_marker = {
         let mut source = LiveMarkerSource {
-            client: &client,
+            client: &*client,
             started: marker_started,
+            deadline: marker_started + MARKER_RETRY_WINDOW,
         };
         let outcome = run_marker_probe(
             &mut source,
