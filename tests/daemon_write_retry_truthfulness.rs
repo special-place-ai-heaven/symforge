@@ -976,6 +976,42 @@ fn describe_upstream(target: &[&RelayEntry]) -> String {
         .join("; ")
 }
 
+/// The daemon refusals a lost-response case may be explained by (#1129
+/// follow-up). Only these named codes are accepted, so a daemon that refuses
+/// with anything else, or refuses everything, cannot make the test pass. Each
+/// was observed in a daemon answer on this test's relay.
+const ACCEPTED_DAEMON_REFUSALS: &[&str] = &[
+    "Error: stale_review_hash",
+    "Error: idempotency_conflict",
+    "Error: source mutation authority refused: PhaseNotCurrent",
+];
+
+fn is_named_daemon_refusal(body: &str) -> bool {
+    let body = body.trim_start();
+    ACCEPTED_DAEMON_REFUSALS
+        .iter()
+        .any(|code| body.starts_with(code))
+}
+
+thread_local! {
+    /// Cases this test thread accepted as "daemon refused, response lost".
+    static ACCEPTED_REFUSALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn accepted_refusals_on_this_thread() -> usize {
+    ACCEPTED_REFUSALS.with(std::cell::Cell::get)
+}
+
+/// A run in which every drop case was explained by a daemon refusal proves
+/// nothing about lost writes: at least one case must have succeeded for real.
+fn refusal_cap_violation(accepted: usize, total: usize) -> Option<String> {
+    (total > 0 && accepted >= total).then(|| {
+        format!(
+            "all {total} drop cases were accepted as 'daemon refused, response lost' ({accepted} of {total}); at least one write must have succeeded for the test to mean anything"
+        )
+    })
+}
+
 /// True when the daemon itself refused the one request it received and the
 /// relay then dropped that answer (`DropAfterCommit`), and the connector told
 /// the caller the outcome is unknown and that it did not retry. The effect not
@@ -994,7 +1030,7 @@ fn daemon_refused_response_lost(target: &[&RelayEntry], reply_text: &str) -> boo
         && entry
             .upstream_response
             .as_deref()
-            .is_some_and(|body| body.trim_start().starts_with("Error:"))
+            .is_some_and(is_named_daemon_refusal)
         && lower.contains("outcome unknown")
         && lower.contains("not retried automatically")
 }
@@ -1071,6 +1107,7 @@ fn check_case(
     let mut problems = Vec::new();
     if !effect_ok {
         if daemon_refused_response_lost(&target, &reply.text) {
+            ACCEPTED_REFUSALS.with(|count| count.set(count.get() + 1));
             eprintln!(
                 "1094 {name}: daemon refused the write and its answer was lost; connector said outcome unknown and did not retry (truthful). relay=[{}] effect={detail}",
                 describe_upstream(&target)
@@ -1456,7 +1493,6 @@ async fn run_write_case(op: WriteOp) -> Option<WriteCaseResult> {
             "nested code_execute checkpoint".to_string(),
         ),
     };
-    let cur_params = params;
     if let Some(probe) = probe_path.clone() {
         harness
             .relay()
@@ -1485,7 +1521,7 @@ async fn run_write_case(op: WriteOp) -> Option<WriteCaseResult> {
             _ => unreachable!(),
         },
     };
-    let reply = harness.mcp.call(tool_name, cur_params).await;
+    let reply = harness.mcp.call(tool_name, params).await;
     harness
         .relay()
         .wait_upstream_idle(Duration::from_secs(10))
@@ -1673,6 +1709,7 @@ async fn every_write_on_the_retry_path_is_truthful_after_a_lost_response() {
         WriteOp::NestedCodeExecuteCheckpoint,
     ];
     let mut failures = Vec::new();
+    let accepted_before = accepted_refusals_on_this_thread();
     for op in ops {
         if let Some(failure) = run_write_case(op).await {
             failures.push(failure);
@@ -1684,6 +1721,10 @@ async fn every_write_on_the_retry_path_is_truthful_after_a_lost_response() {
         failures.len(),
         summarize_failures(&failures)
     );
+    let accepted = accepted_refusals_on_this_thread() - accepted_before;
+    if let Some(problem) = refusal_cap_violation(accepted, ops.len()) {
+        panic!("{problem}");
+    }
 }
 
 #[tokio::test]
@@ -2672,4 +2713,54 @@ fn refusal_stays_a_failure_after_a_resend_or_a_relay_side_error() {
         check_insert_case(&relay_error, &unknown_outcome_reply()).is_some(),
         "a relay-side error is not a daemon answer"
     );
+}
+
+#[test]
+fn only_named_daemon_refusals_are_accepted_as_truthful() {
+    for code in ACCEPTED_DAEMON_REFUSALS {
+        let entries = [relay_entry(
+            Some(FaultAction::DropAfterCommit),
+            Some(&format!("{code}; detail")),
+            Some(200),
+        )];
+        assert!(
+            check_insert_case(&entries, &unknown_outcome_reply()).is_none(),
+            "named refusal {code:?} must be accepted"
+        );
+    }
+    let unnamed = [relay_entry(
+        Some(FaultAction::DropAfterCommit),
+        Some("Error: some_unnamed_refusal"),
+        Some(200),
+    )];
+    assert!(
+        check_insert_case(&unnamed, &unknown_outcome_reply()).is_some(),
+        "a refusal that is not on the named list must stay a failure"
+    );
+}
+
+#[test]
+fn a_run_where_every_drop_case_is_a_daemon_refusal_fails_the_cap() {
+    // Simulates a daemon that refuses every write: all 13 drop cases of the
+    // real test are accepted as refusals, and the cap must reject that run.
+    let before = accepted_refusals_on_this_thread();
+    let entries = [relay_entry(
+        Some(FaultAction::DropAfterCommit),
+        Some("Error: stale_review_hash; capture a fresh current-source review."),
+        Some(200),
+    )];
+    for _ in 0..13 {
+        assert!(check_insert_case(&entries, &unknown_outcome_reply()).is_none());
+    }
+    let accepted = accepted_refusals_on_this_thread() - before;
+    assert_eq!(accepted, 13, "every simulated refusal is counted");
+    assert!(
+        refusal_cap_violation(accepted, 13).is_some(),
+        "13 of 13 refusals must fail the cap"
+    );
+    assert!(
+        refusal_cap_violation(12, 13).is_none(),
+        "one real success keeps the run valid"
+    );
+    assert!(refusal_cap_violation(0, 13).is_none());
 }
