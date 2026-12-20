@@ -12,7 +12,8 @@
 
 #![cfg(feature = "server")]
 
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Stdio};
@@ -435,17 +436,11 @@ impl Client {
     }
 
     fn periodic_write_count_since(&self, mark: usize) -> usize {
-        self.lines_since(mark)
-            .into_iter()
-            .filter(|line| line.contains("periodic checkpoint wrote .symforge/index.bin"))
-            .count()
+        periodic_write_lines(&self.lines_since(mark))
     }
 
     fn periodic_failures_since(&self, mark: usize) -> Vec<String> {
-        self.lines_since(mark)
-            .into_iter()
-            .filter(|line| line.contains("periodic checkpoint failed"))
-            .collect()
+        periodic_failure_lines(self.lines_since(mark))
     }
 
     fn wait_for_periodic_write_after(&self, mark: usize, wait: Duration) -> (Instant, String) {
@@ -658,6 +653,280 @@ const BY_DESIGN_REFUSAL: &str =
 
 fn is_by_design_refusal(failure_line: &str) -> bool {
     failure_line.contains(BY_DESIGN_REFUSAL)
+}
+
+const PERIODIC_WRITE_MARK: &str = "periodic checkpoint wrote .symforge/index.bin";
+
+/// How many periodic write lines the collected log lines hold.
+fn periodic_write_lines(lines: &[String]) -> usize {
+    lines
+        .iter()
+        .filter(|line| line.contains(PERIODIC_WRITE_MARK))
+        .count()
+}
+
+/// The periodic checkpoint failure lines among collected log lines.
+fn periodic_failure_lines(lines: Vec<String>) -> Vec<String> {
+    lines
+        .into_iter()
+        .filter(|line| line.contains("periodic checkpoint failed"))
+        .collect()
+}
+
+/// The source of collected periodic log lines: the live client, or a scripted log in tests.
+trait CheckpointLog {
+    fn collected_since(&self, mark: usize) -> Vec<String>;
+}
+
+impl CheckpointLog for Client {
+    fn collected_since(&self, mark: usize) -> Vec<String> {
+        self.lines_since(mark)
+    }
+}
+
+/// What the last poll iteration saw, kept apart from whether the poll accepted the result.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PollObservation {
+    write: bool,
+    marker: bool,
+}
+
+/// How the poll loop ended: acceptance, the error it rejected, and what it observed.
+#[derive(Debug, Default)]
+struct PollOutcome {
+    progress: bool,
+    same_poll_error: Option<String>,
+    observed: PollObservation,
+}
+
+/// The one final collection of the periodic log, shared by the printed report, the timing line and the
+/// verdict.
+#[derive(Debug)]
+struct FinalCollection {
+    failures: Vec<String>,
+    writes: usize,
+}
+
+fn collect_final(log: &dyn CheckpointLog, mark: usize) -> FinalCollection {
+    let lines = log.collected_since(mark);
+    FinalCollection {
+        writes: periodic_write_lines(&lines),
+        failures: periodic_failure_lines(lines),
+    }
+}
+
+/// The two strings the live test derives from the final collection: the timing line and the context
+/// appended to every verdict message.
+struct PollContext {
+    timing: String,
+    context: String,
+}
+
+struct PollReport {
+    timing: String,
+    report_lines: Vec<String>,
+    verdict: Result<(), String>,
+}
+
+/// The tolerated refusals and the unexpected lines among the failure lines, counted apart.
+fn refusal_report(failures: &[String]) -> Option<String> {
+    if failures.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "periodic checkpoint refused before the reconciled write landed ({} refusals): {failures:?}",
+        failures.len()
+    ))
+}
+
+/// Everything the live test does after the poll, in one function the regression tests call too: one
+/// collection of the log feeds the timing, the printed report and the verdict; what the poll observed
+/// is reported apart from whether it accepted the result; the first cause leads the verdict.
+fn finish_poll(
+    log: &dyn CheckpointLog,
+    mark: usize,
+    outcome: &PollOutcome,
+    read_failures: &[String],
+    describe: &dyn Fn(&FinalCollection) -> PollContext,
+) -> PollReport {
+    let collection = collect_final(log, mark);
+    let PollContext { timing, context } = describe(&collection);
+    let mut report_lines = Vec::new();
+    if let Some(line) = refusal_report(&collection.failures) {
+        report_lines.push(line);
+    }
+    let _ = outcome.observed;
+    let verdict = reconcile_verdict(
+        outcome.progress,
+        outcome.same_poll_error.as_ref(),
+        &collection.failures,
+        read_failures,
+        &context,
+    );
+    PollReport {
+        timing,
+        report_lines,
+        verdict,
+    }
+}
+
+/// The reindexed-marker probe after the reconcile, driven through this trait so tests can script replies
+/// and elapsed time through the same loop the live test runs.
+trait MarkerSource {
+    fn elapsed(&self) -> Duration;
+    fn read(&mut self, timeout: Duration) -> Result<ScriptReply, String>;
+    fn sleep(&mut self, pause: Duration);
+}
+
+#[derive(Debug)]
+enum MarkerEnd {
+    /// The marker was in a reply.
+    Found(ScriptReply),
+    /// The budget ran out without the marker.
+    Exhausted,
+    /// A read failed (timeout or another error).
+    Error(String),
+}
+
+#[derive(Debug)]
+struct MarkerOutcome {
+    /// Every empty reply, in order, each recorded exactly once, including one that crossed the deadline.
+    misses: Vec<String>,
+    end: MarkerEnd,
+}
+
+/// Probe for `marker` within `window`: each read is dispatched with at most the budget left at dispatch
+/// time, no read or sleep happens once the budget is exhausted, the last sleep is cut to the time left,
+/// and every empty reply is recorded in order.
+fn run_marker_probe(
+    source: &mut dyn MarkerSource,
+    window: Duration,
+    read_cap: Duration,
+    pause: Duration,
+    marker: &str,
+) -> MarkerOutcome {
+    let mut misses = Vec::new();
+    loop {
+        match source.read(read_cap) {
+            Err(error) => {
+                return MarkerOutcome {
+                    misses: Vec::new(),
+                    end: MarkerEnd::Error(error),
+                };
+            }
+            Ok(reply) => {
+                if reply.text.contains(marker) {
+                    return MarkerOutcome {
+                        misses,
+                        end: MarkerEnd::Found(reply),
+                    };
+                }
+                if source.elapsed() >= window {
+                    return MarkerOutcome {
+                        misses,
+                        end: MarkerEnd::Exhausted,
+                    };
+                }
+                misses.push(format!(
+                    "miss {} after {:?}; envelope={}",
+                    misses.len() + 1,
+                    source.elapsed(),
+                    reply.envelope
+                ));
+                source.sleep(pause);
+            }
+        }
+    }
+}
+
+/// The reply of a clean first hit, or the failure message for any miss, error or exhausted budget. A later
+/// hit after a miss is still a failure (the open #1098 symptom is the miss itself). Earlier misses always
+/// come first in the message, in order, before the way the probe ended.
+fn marker_probe_verdict(
+    outcome: MarkerOutcome,
+    elapsed: Duration,
+    timing: &str,
+) -> Result<ScriptReply, String> {
+    let MarkerOutcome { misses, end } = outcome;
+    if let MarkerEnd::Error(error) = &end {
+        if misses.is_empty() {
+            return Err(format!(
+                "post-reconcile marker read failed: {error}; timing: {timing}"
+            ));
+        }
+        return Err(format!(
+            "#1098: the reindexed marker read was empty {} time(s) before the read failed. Misses:\n{}\nthen the read failed: {error}\ntiming: {timing}",
+            misses.len(),
+            misses.join("\n")
+        ));
+    }
+    if misses.is_empty() {
+        return match end {
+            MarkerEnd::Found(reply) => Ok(reply),
+            _ => Err(format!(
+                "post-reconcile marker probe ended without a reply or a miss record after {elapsed:?}; timing: {timing}"
+            )),
+        };
+    }
+    let outcome = if matches!(end, MarkerEnd::Found(_)) {
+        "FOUND"
+    } else {
+        "NOT found within the retry window"
+    };
+    Err(format!(
+        "#1098: the reindexed marker read was empty {} time(s) although the periodic snapshot already carried it; marker {outcome} after {elapsed:?}. Misses:\n{}\ntiming: {timing}",
+        misses.len(),
+        misses.join("\n")
+    ))
+}
+
+/// The status, marker and project checks on a clean first hit, shared by the live test and its tests.
+fn check_first_hit<T: PartialEq + std::fmt::Debug>(
+    reply: &ScriptReply,
+    identity: Result<T, String>,
+    baseline: &T,
+) -> Result<(), String> {
+    if reply.envelope["status"] != json!("ok") {
+        return Err(format!("post-reconcile marker read failed: {}", reply.text));
+    }
+    if !reply.text.contains(RECONCILE_MARKER) {
+        return Err(format!(
+            "reconciliation must reindex the changed payload in the original project: {}",
+            reply.text
+        ));
+    }
+    match identity {
+        Ok(found) if &found == baseline => Ok(()),
+        Ok(found) => Err(format!(
+            "original project binding must remain intact after reconcile: found {found:?}, expected {baseline:?}"
+        )),
+        Err(error) => Err(format!(
+            "post-reconcile marker identity unreadable: {error}"
+        )),
+    }
+}
+
+/// The real marker source: the client, a wall clock started when the probe began, and real sleeps.
+struct LiveMarkerSource<'a> {
+    client: &'a Client,
+    started: Instant,
+}
+
+impl MarkerSource for LiveMarkerSource<'_> {
+    fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    fn read(&mut self, timeout: Duration) -> Result<ScriptReply, String> {
+        self.client.script_json(
+            &format!(r#"search_symbols(query="{RECONCILE_MARKER}")"#),
+            timeout,
+        )
+    }
+
+    fn sleep(&mut self, pause: Duration) {
+        std::thread::sleep(pause);
+    }
 }
 
 /// The first periodic failure line that is not the by-design source-identity refusal.
@@ -957,6 +1226,566 @@ fn reconcile_verdict_reports_read_failures_after_progress_and_errors() {
     );
 }
 
+const READ_CAP: Duration = Duration::from_secs(30);
+const PAUSE: Duration = Duration::from_millis(500);
+const WINDOW: Duration = Duration::from_secs(20);
+
+/// A scripted marker source: a virtual clock that each reply and sleep advances, the recorded timeouts
+/// and pauses, and replies served in order. No real sleep and no process.
+struct ScriptedMarker {
+    now: Duration,
+    steps: VecDeque<(Duration, Result<ScriptReply, String>)>,
+    events: Vec<String>,
+}
+
+impl ScriptedMarker {
+    fn new(start: Duration, steps: Vec<(Duration, Result<ScriptReply, String>)>) -> Self {
+        Self {
+            now: start,
+            steps: steps.into(),
+            events: Vec::new(),
+        }
+    }
+}
+
+impl MarkerSource for ScriptedMarker {
+    fn elapsed(&self) -> Duration {
+        self.now
+    }
+
+    fn read(&mut self, timeout: Duration) -> Result<ScriptReply, String> {
+        self.events.push(format!("read timeout={timeout:?}"));
+        let (cost, result) = self
+            .steps
+            .pop_front()
+            .expect("the probe asked for a read the script did not provide");
+        self.now += cost;
+        result
+    }
+
+    fn sleep(&mut self, pause: Duration) {
+        self.events.push(format!("sleep {pause:?}"));
+        self.now += pause;
+    }
+}
+
+fn reply(text: &str) -> ScriptReply {
+    ScriptReply {
+        envelope: json!({"status": "ok"}),
+        text: text.to_string(),
+        elapsed: Duration::ZERO,
+    }
+}
+
+fn reply_with_envelope(text: &str, envelope: Value) -> ScriptReply {
+    ScriptReply {
+        envelope,
+        text: text.to_string(),
+        elapsed: Duration::ZERO,
+    }
+}
+
+#[test]
+fn marker_probe_dispatches_every_read_with_the_budget_left_at_dispatch() {
+    let mut source = ScriptedMarker::new(
+        Duration::ZERO,
+        vec![
+            (Duration::from_secs(5), Ok(reply("{}"))),
+            (Duration::from_secs(1), Ok(reply(RECONCILE_MARKER))),
+        ],
+    );
+    let outcome = run_marker_probe(&mut source, WINDOW, READ_CAP, PAUSE, RECONCILE_MARKER);
+    assert_eq!(
+        source.events,
+        vec![
+            "read timeout=20s".to_string(),
+            "sleep 500ms".to_string(),
+            "read timeout=14.5s".to_string(),
+        ],
+        "the first read gets min(cap, window) and the next only what is left at its dispatch"
+    );
+    assert_eq!(outcome.misses.len(), 1);
+}
+
+#[test]
+fn marker_probe_does_no_read_or_sleep_once_the_budget_is_exhausted() {
+    let mut source = ScriptedMarker::new(WINDOW, vec![]);
+    let outcome = run_marker_probe(&mut source, WINDOW, READ_CAP, PAUSE, RECONCILE_MARKER);
+    assert!(source.events.is_empty(), "{:?}", source.events);
+    assert!(outcome.misses.is_empty());
+    assert!(matches!(outcome.end, MarkerEnd::Exhausted));
+}
+
+#[test]
+fn marker_probe_sleeps_only_the_time_left_before_the_deadline() {
+    let mut source = ScriptedMarker::new(
+        Duration::ZERO,
+        vec![(Duration::from_millis(19_800), Ok(reply("{}")))],
+    );
+    let outcome = run_marker_probe(&mut source, WINDOW, READ_CAP, PAUSE, RECONCILE_MARKER);
+    assert_eq!(
+        source.events,
+        vec!["read timeout=20s".to_string(), "sleep 200ms".to_string()],
+        "the last sleep is cut to the 200 ms left, and nothing runs after it"
+    );
+    assert_eq!(outcome.misses.len(), 1);
+    assert!(matches!(outcome.end, MarkerEnd::Exhausted));
+}
+
+#[test]
+fn marker_probe_records_an_empty_reply_that_crosses_the_deadline_exactly_once() {
+    let mut source = ScriptedMarker::new(
+        Duration::ZERO,
+        vec![(Duration::from_secs(25), Ok(reply("{}")))],
+    );
+    let outcome = run_marker_probe(&mut source, WINDOW, READ_CAP, PAUSE, RECONCILE_MARKER);
+    assert_eq!(outcome.misses.len(), 1, "{:?}", outcome.misses);
+    assert!(matches!(outcome.end, MarkerEnd::Exhausted));
+    assert_eq!(
+        source.events,
+        vec!["read timeout=20s".to_string()],
+        "no sleep after the crossing reply"
+    );
+}
+
+#[test]
+fn marker_probe_records_a_second_empty_reply_that_crosses_the_deadline_once() {
+    let mut source = ScriptedMarker::new(
+        Duration::ZERO,
+        vec![
+            (Duration::from_secs(5), Ok(reply("{}"))),
+            (Duration::from_secs(20), Ok(reply("{}"))),
+        ],
+    );
+    let outcome = run_marker_probe(&mut source, WINDOW, READ_CAP, PAUSE, RECONCILE_MARKER);
+    assert_eq!(outcome.misses.len(), 2, "{:?}", outcome.misses);
+    assert!(matches!(outcome.end, MarkerEnd::Exhausted));
+    assert_eq!(
+        source.events,
+        vec![
+            "read timeout=20s".to_string(),
+            "sleep 500ms".to_string(),
+            "read timeout=14.5s".to_string(),
+        ],
+        "the crossing reply is recorded once and nothing runs after it"
+    );
+}
+
+#[test]
+fn marker_probe_lists_distinct_envelopes_in_order_once_each() {
+    let mut source = ScriptedMarker::new(
+        Duration::ZERO,
+        vec![
+            (
+                Duration::from_secs(1),
+                Ok(reply_with_envelope("{}", json!({"status": "ok", "seq": 1}))),
+            ),
+            (
+                Duration::from_secs(1),
+                Ok(reply_with_envelope("{}", json!({"status": "ok", "seq": 2}))),
+            ),
+            (
+                Duration::from_secs(1),
+                Ok(reply_with_envelope("{}", json!({"status": "ok", "seq": 3}))),
+            ),
+            (Duration::from_secs(1), Ok(reply(RECONCILE_MARKER))),
+        ],
+    );
+    let outcome = run_marker_probe(&mut source, WINDOW, READ_CAP, PAUSE, RECONCILE_MARKER);
+    assert_eq!(outcome.misses.len(), 3);
+    let message = marker_probe_verdict(outcome, source.now, "ctx").expect_err("a miss fails");
+    let one = message.find("\"seq\":1").expect("envelope 1");
+    let two = message.find("\"seq\":2").expect("envelope 2");
+    let three = message.find("\"seq\":3").expect("envelope 3");
+    assert!(one < two && two < three, "envelopes must stay in order: {message}");
+    for seq in ["\"seq\":1", "\"seq\":2", "\"seq\":3"] {
+        assert_eq!(message.matches(seq).count(), 1, "{seq} once: {message}");
+    }
+}
+
+#[test]
+fn marker_probe_records_an_empty_reply_that_lands_exactly_on_the_deadline() {
+    let mut source = ScriptedMarker::new(
+        Duration::ZERO,
+        vec![(Duration::from_secs(20), Ok(reply("{}")))],
+    );
+    let outcome = run_marker_probe(&mut source, WINDOW, READ_CAP, PAUSE, RECONCILE_MARKER);
+    assert_eq!(outcome.misses.len(), 1, "{:?}", outcome.misses);
+    assert!(matches!(outcome.end, MarkerEnd::Exhausted));
+    assert_eq!(source.events, vec!["read timeout=20s".to_string()]);
+}
+
+#[test]
+fn marker_probe_keeps_a_miss_then_a_timeout_in_order() {
+    let mut source = ScriptedMarker::new(
+        Duration::ZERO,
+        vec![
+            (Duration::from_secs(2), Ok(reply("{}"))),
+            (
+                Duration::from_secs(30),
+                Err("tools/call request 9 timed out after 17.5s".to_string()),
+            ),
+        ],
+    );
+    let outcome = run_marker_probe(&mut source, WINDOW, READ_CAP, PAUSE, RECONCILE_MARKER);
+    assert_eq!(outcome.misses.len(), 1);
+    let message = marker_probe_verdict(outcome, source.now, "ctx").expect_err("must fail");
+    let miss = message.find("miss 1 after").expect("the earlier miss is reported");
+    let error = message
+        .find("then the read failed: tools/call request 9 timed out after 17.5s")
+        .expect("the timeout is reported");
+    assert!(miss < error, "the miss must come before the error: {message}");
+}
+
+#[test]
+fn marker_probe_keeps_a_miss_then_another_error_in_order() {
+    let mut source = ScriptedMarker::new(
+        Duration::ZERO,
+        vec![
+            (Duration::from_secs(2), Ok(reply("{}"))),
+            (
+                Duration::from_secs(1),
+                Err("JSON-RPC error for tools/call request 4: boom".to_string()),
+            ),
+        ],
+    );
+    let outcome = run_marker_probe(&mut source, WINDOW, READ_CAP, PAUSE, RECONCILE_MARKER);
+    assert_eq!(outcome.misses.len(), 1);
+    let message = marker_probe_verdict(outcome, source.now, "ctx").expect_err("must fail");
+    let miss = message.find("miss 1 after").expect("the earlier miss is reported");
+    let error = message
+        .find("then the read failed: JSON-RPC error for tools/call request 4: boom")
+        .expect("the error is reported");
+    assert!(miss < error, "{message}");
+}
+
+#[test]
+fn marker_probe_reports_an_error_with_no_earlier_miss() {
+    let mut source = ScriptedMarker::new(
+        Duration::ZERO,
+        vec![(Duration::from_secs(1), Err("boom".to_string()))],
+    );
+    let outcome = run_marker_probe(&mut source, WINDOW, READ_CAP, PAUSE, RECONCILE_MARKER);
+    let message = marker_probe_verdict(outcome, source.now, "ctx").expect_err("must fail");
+    assert!(
+        message.starts_with("post-reconcile marker read failed: boom"),
+        "{message}"
+    );
+}
+
+#[test]
+fn marker_probe_recovery_after_a_miss_still_fails() {
+    let mut source = ScriptedMarker::new(
+        Duration::ZERO,
+        vec![
+            (Duration::from_secs(1), Ok(reply("{}"))),
+            (Duration::from_secs(1), Ok(reply(RECONCILE_MARKER))),
+        ],
+    );
+    let outcome = run_marker_probe(&mut source, WINDOW, READ_CAP, PAUSE, RECONCILE_MARKER);
+    let message = marker_probe_verdict(outcome, source.now, "ctx").expect_err("must fail");
+    assert!(
+        message.starts_with("#1098: the reindexed marker read was empty 1 time(s)")
+            && message.contains("marker FOUND after"),
+        "{message}"
+    );
+}
+
+#[test]
+fn marker_probe_accepts_a_clean_first_hit() {
+    let mut source = ScriptedMarker::new(
+        Duration::ZERO,
+        vec![(Duration::from_secs(1), Ok(reply(RECONCILE_MARKER)))],
+    );
+    let outcome = run_marker_probe(&mut source, WINDOW, READ_CAP, PAUSE, RECONCILE_MARKER);
+    let accepted =
+        marker_probe_verdict(outcome, source.now, "ctx").expect("a clean first hit passes");
+    assert!(accepted.text.contains(RECONCILE_MARKER));
+}
+
+#[test]
+fn first_hit_check_accepts_status_marker_and_matching_project() {
+    let hit = reply(RECONCILE_MARKER);
+    assert_eq!(
+        check_first_hit(&hit, Ok("project-a".to_string()), &"project-a".to_string()),
+        Ok(())
+    );
+}
+
+#[test]
+fn first_hit_check_rejects_a_status_that_is_not_ok_first() {
+    let hit = reply_with_envelope(RECONCILE_MARKER, json!({"status": "error"}));
+    let message = check_first_hit(&hit, Ok("project-a".to_string()), &"project-b".to_string())
+        .expect_err("a non-ok status must fail");
+    assert!(
+        message.starts_with("post-reconcile marker read failed:"),
+        "{message}"
+    );
+}
+
+#[test]
+fn first_hit_check_rejects_a_reply_without_the_marker() {
+    let hit = reply("{}");
+    let message = check_first_hit(&hit, Ok("project-a".to_string()), &"project-a".to_string())
+        .expect_err("a missing marker must fail");
+    assert!(
+        message.starts_with("reconciliation must reindex the changed payload"),
+        "{message}"
+    );
+}
+
+#[test]
+fn first_hit_check_rejects_a_changed_project() {
+    let hit = reply(RECONCILE_MARKER);
+    let message = check_first_hit(&hit, Ok("project-b".to_string()), &"project-a".to_string())
+        .expect_err("a changed project must fail");
+    assert!(
+        message.starts_with("original project binding must remain intact after reconcile"),
+        "{message}"
+    );
+}
+
+#[test]
+fn first_hit_check_reports_an_unreadable_identity() {
+    let hit = reply(RECONCILE_MARKER);
+    let message = check_first_hit::<String>(
+        &hit,
+        Err("envelope has no receipts array".to_string()),
+        &"project-a".to_string(),
+    )
+    .expect_err("an unreadable identity must fail");
+    assert!(
+        message.starts_with("post-reconcile marker identity unreadable:"),
+        "{message}"
+    );
+}
+
+#[test]
+fn refusal_report_counts_zero_tolerated_refusals_for_unexpected_lines() {
+    let failures = vec![OTHER_LINE.to_string()];
+    let report = refusal_report(&failures).expect("a non-empty collection reports");
+    assert!(
+        report.contains("0 tolerated refusal(s)") && report.contains("1 unexpected line(s)"),
+        "{report}"
+    );
+}
+
+#[test]
+fn refusal_report_separates_tolerated_from_unexpected_lines() {
+    let failures = vec![
+        REFUSAL_LINE.to_string(),
+        OTHER_LINE.to_string(),
+        REFUSAL_LINE.to_string(),
+    ];
+    let report = refusal_report(&failures).expect("a non-empty collection reports");
+    assert!(
+        report.contains("2 tolerated refusal(s)") && report.contains("1 unexpected line(s)"),
+        "{report}"
+    );
+    assert_eq!(refusal_report(&[]), None);
+}
+
+const WRITE_LINE: &str = "INFO periodic checkpoint wrote .symforge/index.bin";
+
+/// A scripted log for the true-caller tests; counts how often the final collection is taken.
+struct ScriptedLog {
+    lines: Vec<String>,
+    collections: Cell<usize>,
+}
+
+impl ScriptedLog {
+    fn new(lines: &[&str]) -> Self {
+        Self {
+            lines: lines.iter().map(|line| line.to_string()).collect(),
+            collections: Cell::new(0),
+        }
+    }
+}
+
+impl CheckpointLog for ScriptedLog {
+    fn collected_since(&self, _mark: usize) -> Vec<String> {
+        self.collections.set(self.collections.get() + 1);
+        self.lines.clone()
+    }
+}
+
+fn plain_context(collection: &FinalCollection) -> PollContext {
+    PollContext {
+        timing: format!("timing writes={}", collection.writes),
+        context: format!("context writes={}", collection.writes),
+    }
+}
+
+fn landed() -> PollOutcome {
+    PollOutcome {
+        progress: true,
+        same_poll_error: None,
+        observed: PollObservation {
+            write: true,
+            marker: true,
+        },
+    }
+}
+
+#[test]
+fn finish_poll_judges_the_collected_log_so_an_empty_final_input_is_caught() {
+    let log = ScriptedLog::new(&[WRITE_LINE, OTHER_LINE]);
+    let report = finish_poll(&log, 0, &landed(), &[], &plain_context);
+    let message = report.verdict.expect_err("a late error in the log must fail");
+    assert!(
+        message.starts_with(&format!(
+            "{PRIMARY_PREFIX} (first seen in the final collection): {OTHER_LINE};"
+        )),
+        "{message}"
+    );
+}
+
+#[test]
+fn finish_poll_collects_the_log_once_for_the_report_the_timing_and_the_verdict() {
+    let log = ScriptedLog::new(&[WRITE_LINE, REFUSAL_LINE]);
+    let report = finish_poll(&log, 0, &landed(), &[], &plain_context);
+    assert_eq!(log.collections.get(), 1, "one shared final collection");
+    assert_eq!(report.timing, "timing writes=1");
+    assert_eq!(report.verdict, Ok(()));
+    assert!(
+        report
+            .report_lines
+            .iter()
+            .any(|line| line.contains("1 tolerated refusal(s)")),
+        "{:?}",
+        report.report_lines
+    );
+}
+
+#[test]
+fn finish_poll_prints_zero_tolerated_refusals_for_an_unexpected_line() {
+    let log = ScriptedLog::new(&[WRITE_LINE, OTHER_LINE]);
+    let report = finish_poll(&log, 0, &landed(), &[], &plain_context);
+    assert!(
+        report
+            .report_lines
+            .iter()
+            .any(|line| line.contains("0 tolerated refusal(s)") && line.contains("1 unexpected")),
+        "{:?}",
+        report.report_lines
+    );
+}
+
+#[test]
+fn finish_poll_prints_the_exact_count_of_two_tolerated_refusals() {
+    let log = ScriptedLog::new(&[REFUSAL_LINE, WRITE_LINE, REFUSAL_LINE]);
+    let report = finish_poll(&log, 0, &landed(), &[], &plain_context);
+    assert!(
+        report
+            .report_lines
+            .iter()
+            .any(|line| line.contains("2 tolerated refusal(s)") && line.contains("0 unexpected")),
+        "{:?}",
+        report.report_lines
+    );
+    assert_eq!(report.verdict, Ok(()));
+}
+
+#[test]
+fn finish_poll_reports_the_observed_write_apart_from_acceptance() {
+    let log = ScriptedLog::new(&[WRITE_LINE]);
+    let outcome = PollOutcome {
+        progress: false,
+        same_poll_error: Some(OTHER_LINE.to_string()),
+        observed: PollObservation {
+            write: true,
+            marker: true,
+        },
+    };
+    let report = finish_poll(&log, 0, &outcome, &[], &plain_context);
+    assert!(
+        report
+            .report_lines
+            .iter()
+            .any(|line| line == "poll observed write=true, marker=true; accepted=false"),
+        "{:?}",
+        report.report_lines
+    );
+    let message = report.verdict.expect_err("a rejected poll fails");
+    assert!(
+        message.starts_with(&format!(
+            "{PRIMARY_PREFIX} (rejected in the poll iteration that saw it): {OTHER_LINE};"
+        )),
+        "{message}"
+    );
+    assert!(
+        message.contains("poll observed write=true, marker=true"),
+        "{message}"
+    );
+}
+
+#[test]
+fn finish_poll_keeps_the_first_cause_first_with_two_distinct_errors() {
+    let log = ScriptedLog::new(&[WRITE_LINE, OTHER_LINE_2]);
+    let outcome = PollOutcome {
+        progress: false,
+        same_poll_error: Some(OTHER_LINE.to_string()),
+        observed: PollObservation {
+            write: true,
+            marker: false,
+        },
+    };
+    let message = finish_poll(&log, 0, &outcome, &[], &plain_context)
+        .verdict
+        .expect_err("two errors must fail");
+    assert!(
+        message.starts_with(&format!(
+            "{PRIMARY_PREFIX} (rejected in the poll iteration that saw it): {OTHER_LINE}; 1 other unexpected line(s)"
+        )),
+        "{message}"
+    );
+}
+
+#[test]
+fn finish_poll_rejects_a_refusal_mixed_with_disk_full() {
+    let log = ScriptedLog::new(&[WRITE_LINE, REFUSAL_LINE, OTHER_LINE]);
+    let report = finish_poll(&log, 0, &landed(), &[], &plain_context);
+    let message = report.verdict.expect_err("a mixed collection must fail");
+    assert!(
+        message.starts_with(&format!(
+            "{PRIMARY_PREFIX} (first seen in the final collection): {OTHER_LINE};"
+        )),
+        "{message}"
+    );
+    assert!(
+        report
+            .report_lines
+            .iter()
+            .any(|line| line.contains("1 tolerated refusal(s)") && line.contains("1 unexpected")),
+        "{:?}",
+        report.report_lines
+    );
+}
+
+#[test]
+fn finish_poll_accepts_a_clean_landed_poll() {
+    let log = ScriptedLog::new(&[WRITE_LINE]);
+    let report = finish_poll(&log, 0, &landed(), &[], &plain_context);
+    assert_eq!(report.verdict, Ok(()));
+    assert!(
+        report.report_lines.iter().all(|line| !line.contains("tolerated")),
+        "{:?}",
+        report.report_lines
+    );
+}
+
+#[test]
+fn finish_poll_reports_a_missing_write_when_nothing_was_observed() {
+    let log = ScriptedLog::new(&[]);
+    let report = finish_poll(&log, 0, &PollOutcome::default(), &[], &plain_context);
+    let message = report.verdict.expect_err("no write must fail");
+    assert!(
+        message.starts_with("periodic checkpoint did not write the reconciled snapshot")
+            && message.contains("poll observed write=false, marker=false"),
+        "{message}"
+    );
+}
+
 #[test]
 fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
     let _serial = serial_guard();
@@ -991,6 +1820,7 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
     let mut read_failures = Vec::new();
     let mut periodic_progress = false;
     let mut same_poll_error: Option<String> = None;
+    let mut observed = PollObservation::default();
     let mut last_probe_text = String::new();
     while Instant::now() < deadline {
         match client.script_json(PROBE_SCRIPT, READ_TIMEOUT) {
@@ -1005,6 +1835,10 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
         }
         let writes = client.periodic_write_count_since(change_mark);
         let marker_in_snapshot = writes > 0 && snapshot_contains_marker(&fixture);
+        observed = PollObservation {
+            write: writes > 0,
+            marker: marker_in_snapshot,
+        };
         // #1098: a periodic checkpoint that refuses while the changed source has
         // not been republished (build_snapshot's source-identity check) is
         // fail-closed by design and the next tick retries, so that refusal alone
@@ -1027,41 +1861,44 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
     }
 
     let max_latency = latencies.iter().copied().max();
-    let writes = client.periodic_write_count_since(change_mark);
-    let failures = client.periodic_failures_since(change_mark);
+    let outcome = PollOutcome {
+        progress: periodic_progress,
+        same_poll_error,
+        observed,
+    };
     // Per-phase times, printed on every run and repeated in every failure
     // message of this test, so a slow CI run shows where its time went. The
     // poll window ({RECONCILE_POLL_WINDOW:?}) is measured from the tick after the
-    // settle write, not from the start of the test.
-    let timing = format!(
-        "ready={ready_after:?} settled={settled_after:?} interval={interval:?} change_to_poll_end={:?} (poll window {RECONCILE_POLL_WINDOW:?} from the next tick) reconciled_write_landed={periodic_progress} by_design_refusals={} reads={} max_read={max_latency:?}",
-        change_at.elapsed(),
-        failures
-            .iter()
-            .filter(|line| is_by_design_refusal(line))
-            .count(),
-        latencies.len()
-    );
-    eprintln!("1098 timing (poll phase): {timing}");
-    if periodic_progress && !failures.is_empty() {
-        eprintln!(
-            "1098 periodic checkpoint refused before the reconciled write landed ({} refusals): {failures:?}",
-            failures.len()
+    // settle write, not from the start of the test. The timing, the printed
+    // report and the verdict all come from the one final collection `finish_poll`
+    // takes, the same function its regression tests call.
+    let report = finish_poll(&client, change_mark, &outcome, &read_failures, &|collection| {
+        let timing = format!(
+            "ready={ready_after:?} settled={settled_after:?} interval={interval:?} change_to_poll_end={:?} (poll window {RECONCILE_POLL_WINDOW:?} from the next tick) reconciled_write_landed={periodic_progress} by_design_refusals={} reads={} max_read={max_latency:?}",
+            change_at.elapsed(),
+            collection
+                .failures
+                .iter()
+                .filter(|line| is_by_design_refusal(line))
+                .count(),
+            latencies.len()
         );
+        let context = format!(
+            "{timing}; writes={}, latencies={latencies:?}, last_probe={last_probe_text:?}, stderr tail:\n{}",
+            collection.writes,
+            client.log_tail(30)
+        );
+        PollContext { timing, context }
+    });
+    let timing = report.timing.clone();
+    eprintln!("1098 timing (poll phase): {timing}");
+    for line in &report.report_lines {
+        eprintln!("1098 {line}");
     }
-    let logs_tail = client.log_tail(30);
-    let context = format!(
-        "{timing}; writes={writes}, latencies={latencies:?}, last_probe={last_probe_text:?}, stderr tail:\n{logs_tail}"
-    );
-    if let Err(message) = reconcile_verdict(
-        periodic_progress,
-        same_poll_error.as_ref(),
-        &failures,
-        &read_failures,
-        &context,
-    ) {
+    if let Err(message) = &report.verdict {
         panic!("{message}");
     }
+    let logs_tail = client.log_tail(30);
     assert!(
         !latencies.is_empty(),
         "no interactive read was issued during reconcile; stderr tail:\n{logs_tail}"
@@ -1098,60 +1935,35 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
     // every envelope in the message, so a run that hits the gap is never green.
     const MARKER_RETRY_WINDOW: Duration = Duration::from_secs(20);
     let marker_started = Instant::now();
-    let mut miss_log: Vec<String> = Vec::new();
-    let after_marker = loop {
-        let reply = client
-            .script_json(
-                &format!(r#"search_symbols(query="{RECONCILE_MARKER}")"#),
-                Duration::from_secs(30),
-            )
-            .expect("post-reconcile marker read");
-        if reply.text.contains(RECONCILE_MARKER) || marker_started.elapsed() >= MARKER_RETRY_WINDOW
-        {
-            if !miss_log.is_empty() {
-                let outcome = if reply.text.contains(RECONCILE_MARKER) {
-                    "FOUND"
-                } else {
-                    "NOT found within the retry window"
-                };
-                panic!(
-                    "#1098: the reindexed marker read was empty {} time(s) although the periodic snapshot already carried it; marker {outcome} after {:?}. Misses:\n{}\ntiming: {timing}",
-                    miss_log.len(),
-                    marker_started.elapsed(),
-                    miss_log.join("\n")
-                );
-            }
-            break reply;
+    let after_marker = {
+        let mut source = LiveMarkerSource {
+            client: &client,
+            started: marker_started,
+        };
+        let outcome = run_marker_probe(
+            &mut source,
+            MARKER_RETRY_WINDOW,
+            Duration::from_secs(30),
+            Duration::from_millis(500),
+            RECONCILE_MARKER,
+        );
+        match marker_probe_verdict(outcome, marker_started.elapsed(), &timing) {
+            Ok(reply) => reply,
+            Err(message) => panic!("{message}"),
         }
-        miss_log.push(format!(
-            "miss {} after {:?}; envelope={}",
-            miss_log.len() + 1,
-            marker_started.elapsed(),
-            reply.envelope
-        ));
-        std::thread::sleep(Duration::from_millis(500));
     };
     eprintln!(
         "1098 timing (total): {timing}; marker_probe={:?} total={:?}",
         marker_started.elapsed(),
         test_started.elapsed()
     );
-    assert_eq!(
-        after_marker.envelope["status"],
-        json!("ok"),
-        "post-reconcile marker read failed: {}",
-        after_marker.text
-    );
-    assert!(
-        after_marker.text.contains(RECONCILE_MARKER),
-        "reconciliation must reindex the changed payload in the original project: {}",
-        after_marker.text
-    );
-    assert_eq!(
-        project_identity(&after_marker.envelope, "post-reconcile marker").unwrap(),
-        baseline,
-        "original project binding must remain intact after reconcile"
-    );
+    if let Err(message) = check_first_hit(
+        &after_marker,
+        project_identity(&after_marker.envelope, "post-reconcile marker"),
+        &baseline,
+    ) {
+        panic!("{message}");
+    }
 
     let after_probe = client
         .script_json(PROBE_SCRIPT, Duration::from_secs(30))
