@@ -3146,3 +3146,1202 @@ fn sustained_guarded_nested_traffic_does_not_starve_periodic_checkpoints() {
         client.log_tail(40)
     );
 }
+
+// ===== replay1135 private temporary overlay v2 (strip before final suite) =====
+// Debug-only tests. Activation in the child is keyed by fixture root/mode plus a fixed sentinel
+// file next to the fixture repo; the child never deletes any env-supplied or sentinel path.
+// One-shot faults use process-local state in the child.
+
+#[cfg(debug_assertions)]
+const REPLAY_1135_ROOT_ENV: &str = "SYMFORGE_REPLAY_1135_ROOT";
+#[cfg(debug_assertions)]
+const REPLAY_1135_MODE_ENV: &str = "SYMFORGE_REPLAY_1135_MODE";
+#[cfg(debug_assertions)]
+const REPLAY_1135_SENTINEL_NAME: &str = "replay1135.sentinel";
+#[cfg(debug_assertions)]
+const REPLAY_1135_SUPPRESS_EVENT: &str =
+    "replay1135 suppression intercepted periodic persistence attempt before write";
+
+#[cfg(debug_assertions)]
+fn replay_1135_sentinel_path(fixture: &Fixture) -> PathBuf {
+    fixture
+        .repo
+        .parent()
+        .expect("fixture repo must have a base directory")
+        .join(REPLAY_1135_SENTINEL_NAME)
+}
+
+#[cfg(debug_assertions)]
+fn replay_1135_start_client(fixture: &Fixture, mode: &'static str) -> Arc<Client> {
+    let root_literal = fixture.repo.to_string_lossy().into_owned();
+    let extra_env = [
+        (
+            "SYMFORGE_TOOLS",
+            "code_execute,search_symbols,status,health",
+        ),
+        (REPLAY_1135_ROOT_ENV, root_literal.as_str()),
+        (REPLAY_1135_MODE_ENV, mode),
+    ];
+    Client::start(fixture, &extra_env)
+}
+
+#[cfg(debug_assertions)]
+fn replay_1135_project_evidence<'a>(envelope: &'a Value) -> Option<&'a Value> {
+    envelope["receipts"].as_array()?.iter().find_map(|receipt| {
+        if receipt["source"] != json!("project") {
+            return None;
+        }
+        receipt.get("project").filter(|project| project.is_object())
+    })
+}
+
+#[cfg(debug_assertions)]
+fn replay_1135_project_generation(envelope: &Value) -> Option<u64> {
+    replay_1135_project_evidence(envelope)?["generation"].as_u64()
+}
+
+#[cfg(debug_assertions)]
+fn replay_1135_generation_from_text(text: &str) -> Option<u64> {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|envelope| replay_1135_project_generation(&envelope))
+}
+
+#[cfg(debug_assertions)]
+fn replay_1135_project_fields(envelope: &Value) -> String {
+    let Some(project) = replay_1135_project_evidence(envelope) else {
+        return "project_receipt=missing".to_owned();
+    };
+    format!(
+        "project_id={} project_name={} canonical_root={} generation={} index_state={} index_symbols={} index_files={} freshness={} trust={}",
+        project["project_id"],
+        project["project_name"],
+        project["canonical_root"],
+        project["generation"],
+        project["index_state"],
+        project["index_symbols"],
+        project["index_files"],
+        project["freshness"],
+        project["trust"]
+    )
+}
+
+#[cfg(debug_assertions)]
+fn replay_1135_notice_fields(envelope: &Value) -> String {
+    let Some(notices) = envelope["notices"].as_array() else {
+        return "notices=none".to_owned();
+    };
+    if notices.is_empty() {
+        return "notices=[]".to_owned();
+    }
+    let rows: Vec<String> = notices
+        .iter()
+        .map(|notice| {
+            format!(
+                "call={} op={} unparsed_files={} withheld_files={} omitted_rows={} omitted_rows_inexact={} withheld={}",
+                notice["call"],
+                notice["op"],
+                notice["unparsed_files"],
+                notice["withheld_files"],
+                notice["omitted_rows"],
+                notice["omitted_rows_inexact"],
+                notice["withheld"]
+            )
+        })
+        .collect();
+    format!("notices=[{}]", rows.join("; "))
+}
+
+#[cfg(debug_assertions)]
+struct Replay1135ReplyFacts {
+    fields: String,
+    status_ok: bool,
+    found_marker: bool,
+    same_project: bool,
+    generation: Option<u64>,
+}
+
+#[cfg(debug_assertions)]
+fn replay_1135_inspect_reply(
+    reply: &ScriptReply,
+    baseline: &ProjectIdentity,
+    label: &str,
+) -> Replay1135ReplyFacts {
+    let envelope = &reply.envelope;
+    let identity = project_identity(envelope, label);
+    let same_project = matches!(&identity, Ok(found) if found == baseline);
+    let status_ok = envelope["status"] == json!("ok");
+    let found_marker = reply.text.contains(RECONCILE_MARKER);
+    let generation = replay_1135_project_generation(envelope);
+    let value = envelope.get("value").cloned().unwrap_or(Value::Null);
+    let value_len = value.as_array().map(|rows| rows.len());
+    let notice_fields = replay_1135_notice_fields(envelope);
+    let project_fields = replay_1135_project_fields(envelope);
+    let fields = format!(
+        "status={} status_ok={status_ok} value={value} value_len={value_len:?} {notice_fields} {project_fields} identity={identity:?} same_project={same_project} generation={generation:?} elapsed={:?}",
+        envelope["status"], reply.elapsed
+    );
+    Replay1135ReplyFacts {
+        fields,
+        status_ok,
+        found_marker,
+        same_project,
+        generation,
+    }
+}
+
+#[cfg(debug_assertions)]
+struct Replay1135SnapshotFacts {
+    summary: String,
+    payload_present: bool,
+    content_marker: bool,
+    marker_symbol: bool,
+}
+
+#[cfg(debug_assertions)]
+fn replay_1135_snapshot_facts(
+    snapshot: Option<&symforge::live_index::persist::IndexSnapshot>,
+    expected_digest: Option<&str>,
+    byte_marker_at_poll_end: bool,
+) -> Replay1135SnapshotFacts {
+    let Some(snapshot) = snapshot else {
+        return Replay1135SnapshotFacts {
+            summary: format!("snapshot=None byte_marker_at_poll_end={byte_marker_at_poll_end}"),
+            payload_present: false,
+            content_marker: false,
+            marker_symbol: false,
+        };
+    };
+    let digest_matches =
+        expected_digest.is_some_and(|expected| expected == snapshot.dismissal_store_digest);
+    let Some(payload) = snapshot.files.get("src/payload.rs") else {
+        return Replay1135SnapshotFacts {
+            summary: format!(
+                "snapshot=Some files={} payload_present=false byte_marker_at_poll_end={byte_marker_at_poll_end} digest={} expected_digest={expected_digest:?} digest_matches={digest_matches} project_id={}",
+                snapshot.files.len(),
+                snapshot.dismissal_store_digest,
+                snapshot.project_id.0
+            ),
+            payload_present: false,
+            content_marker: false,
+            marker_symbol: false,
+        };
+    };
+    let marker_symbol = payload
+        .symbols
+        .iter()
+        .any(|symbol| symbol.name == RECONCILE_MARKER);
+    let content_marker = payload
+        .content
+        .windows(RECONCILE_MARKER.len())
+        .any(|window| window == RECONCILE_MARKER.as_bytes());
+    let parse_status = format!("{:?}", payload.parse_status);
+    let parse_diagnostic = payload
+        .parse_diagnostic
+        .as_ref()
+        .map(|diagnostic| format!("{diagnostic:?}"));
+    let summary = format!(
+        "snapshot=Some files={} payload_present=true byte_marker_at_poll_end={byte_marker_at_poll_end} content_marker={content_marker} marker_symbol={marker_symbol} symbols={} parse_status={parse_status} parse_diagnostic={parse_diagnostic:?} digest={} expected_digest={expected_digest:?} digest_matches={digest_matches} project_id={} manifest_digest={}",
+        snapshot.files.len(),
+        payload.symbols.len(),
+        snapshot.dismissal_store_digest,
+        snapshot.project_id.0,
+        snapshot.source_identity.manifest_digest
+    );
+    Replay1135SnapshotFacts {
+        summary,
+        payload_present: true,
+        content_marker,
+        marker_symbol,
+    }
+}
+
+#[cfg(debug_assertions)]
+fn replay_1135_snapshot_summary(fixture: &Fixture) -> String {
+    let byte_marker = snapshot_contains_marker(fixture);
+    let Some(snapshot) = symforge::live_index::persist::load_snapshot_for_root(&fixture.repo) else {
+        return format!("snapshot=None byte_marker={byte_marker}");
+    };
+    let Some(payload) = snapshot.files.get("src/payload.rs") else {
+        return format!(
+            "snapshot=Some files={} payload=missing byte_marker={byte_marker} project_id={}",
+            snapshot.files.len(),
+            snapshot.project_id.0
+        );
+    };
+    let marker_symbol = payload
+        .symbols
+        .iter()
+        .any(|symbol| symbol.name == RECONCILE_MARKER);
+    let content_marker = payload
+        .content
+        .windows(RECONCILE_MARKER.len())
+        .any(|window| window == RECONCILE_MARKER.as_bytes());
+    let parse_status = format!("{:?}", payload.parse_status);
+    let parse_diagnostic = payload
+        .parse_diagnostic
+        .as_ref()
+        .map(|diagnostic| format!("{diagnostic:?}"));
+    format!(
+        "snapshot files={} byte_marker={byte_marker} content_marker={content_marker} marker_symbol={marker_symbol} symbols={} parse_status={parse_status} parse_diagnostic={parse_diagnostic:?} project_id={}",
+        snapshot.files.len(),
+        payload.symbols.len(),
+        snapshot.project_id.0
+    )
+}
+
+#[cfg(debug_assertions)]
+fn replay_1135_log_entries(client: &Client, mark: usize) -> Vec<(Instant, String)> {
+    let logs = client.logs.lock().unwrap();
+    logs.iter().skip(mark).cloned().collect()
+}
+
+#[cfg(debug_assertions)]
+fn replay_1135_periodic_events(entries: &[(Instant, String)]) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|(_, line)| {
+            line.contains(PERIODIC_WRITE_MARK)
+                || line.contains("periodic checkpoint failed")
+                || line.contains("periodic checkpoint task panicked")
+        })
+        .map(|(_, line)| line.clone())
+        .collect()
+}
+
+#[cfg(debug_assertions)]
+fn replay_1135_periodic_warnings(entries: &[(Instant, String)]) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|(_, line)| {
+            line.contains("periodic checkpoint failed")
+                || line.contains("periodic checkpoint task panicked")
+        })
+        .map(|(_, line)| line.clone())
+        .collect()
+}
+
+#[cfg(debug_assertions)]
+fn replay_1135_wait_for_line(client: &Client, mark: usize, needle: &str, wait: Duration) -> String {
+    let deadline = Instant::now() + wait;
+    loop {
+        if let Some(line) = client
+            .lines_since(mark)
+            .into_iter()
+            .find(|line| line.contains(needle))
+        {
+            return line;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "replay1135 line {needle:?} never appeared; stderr tail:\n{}",
+            client.log_tail(60)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(debug_assertions)]
+struct Replay1135Setup {
+    client: Arc<Client>,
+    baseline: ProjectIdentity,
+    baseline_generation: Option<u64>,
+    ready_after: Duration,
+    interval: Duration,
+    settled_at: Instant,
+    settled_after: Duration,
+    settled_line: String,
+    sentinel: PathBuf,
+}
+
+#[cfg(debug_assertions)]
+fn replay_1135_setup(fixture: &Fixture, mode: &'static str) -> Replay1135Setup {
+    let started = Instant::now();
+    let client = replay_1135_start_client(fixture, mode);
+    let baseline_reply = client.wait_ready();
+    let ready_after = started.elapsed();
+    let baseline = project_identity(&baseline_reply.envelope, "replay1135 baseline")
+        .expect("replay1135 baseline identity");
+    let baseline_generation = replay_1135_project_generation(&baseline_reply.envelope);
+    let (_enabled_at, interval) = client.wait_enabled_timing(Duration::from_secs(60));
+    let sentinel = replay_1135_sentinel_path(fixture);
+    assert!(
+        !sentinel.exists(),
+        "replay1135 sentinel must not exist before the fixture change: {}",
+        sentinel.display()
+    );
+    let settle_mark = client.log_mark();
+    let (settled_at, settled_line) = client.wait_for_periodic_write_after(
+        settle_mark,
+        interval * 2 + Duration::from_secs(60),
+    );
+    let settled_after = started.elapsed();
+    Replay1135Setup {
+        client,
+        baseline,
+        baseline_generation,
+        ready_after,
+        interval,
+        settled_at,
+        settled_after,
+        settled_line,
+        sentinel,
+    }
+}
+
+#[cfg(debug_assertions)]
+fn replay_1135_change_fixture(
+    client: &Client,
+    fixture: &Fixture,
+    settled_at: Instant,
+    interval: Duration,
+    sentinel: Option<&Path>,
+) -> (usize, Instant, Instant) {
+    let next_tick = settled_at + interval;
+    let lead = Duration::from_millis(300).min(interval / 2);
+    sleep_until(next_tick - lead);
+    let change_mark = client.log_mark();
+    fixture.write_changed_store_and_payload_through_external_links();
+    let change_at = Instant::now();
+    if let Some(sentinel) = sentinel {
+        std::fs::write(sentinel, b"armed at fixture change\n")
+            .expect("write replay1135 sentinel");
+    }
+    (change_mark, change_at, next_tick)
+}
+
+#[cfg(debug_assertions)]
+struct Replay1135Poll {
+    outcome: PollOutcome,
+    latencies: Vec<Duration>,
+    read_failures: Vec<String>,
+    last_probe_text: String,
+    ended_at: Instant,
+}
+
+#[cfg(debug_assertions)]
+fn replay_1135_poll(
+    client: &Arc<Client>,
+    fixture: &Fixture,
+    baseline: &ProjectIdentity,
+    change_mark: usize,
+    next_tick: Instant,
+) -> Replay1135Poll {
+    let mut source = LiveReconcileSource {
+        client: client.as_ref(),
+        fixture,
+        baseline,
+        change_mark,
+        deadline: next_tick + RECONCILE_POLL_WINDOW,
+        latencies: Vec::new(),
+        read_failures: Vec::new(),
+        last_probe_text: String::new(),
+    };
+    let outcome = run_reconcile_poll(&mut source, READ_TIMEOUT, Duration::from_millis(10));
+    let ended_at = Instant::now();
+    let LiveReconcileSource {
+        latencies,
+        read_failures,
+        last_probe_text,
+        ..
+    } = source;
+    Replay1135Poll {
+        outcome,
+        latencies,
+        read_failures,
+        last_probe_text,
+        ended_at,
+    }
+}
+
+#[cfg(debug_assertions)]
+fn replay_1135_finish(
+    client: &Client,
+    setup: &Replay1135Setup,
+    change_mark: usize,
+    change_at: Instant,
+    poll: &Replay1135Poll,
+) -> PollReport {
+    let timing_inputs = TimingInputs {
+        ready_after: setup.ready_after,
+        settled_after: setup.settled_after,
+        interval: setup.interval,
+        change_to_poll_end: poll.ended_at.saturating_duration_since(change_at),
+        poll_window: RECONCILE_POLL_WINDOW,
+        reads: poll.latencies.len(),
+        max_read: poll.latencies.iter().copied().max(),
+    };
+    finish_poll(
+        client,
+        change_mark,
+        &poll.outcome,
+        &poll.read_failures,
+        &|collection| {
+            let timing = format_poll_timing(&timing_inputs, collection, &poll.outcome);
+            let context = format!(
+                "{timing}; writes={}; poll_ended_at={:?}; last_probe={:?}; stderr tail:\n{}",
+                collection.writes,
+                poll.ended_at.saturating_duration_since(change_at),
+                poll.last_probe_text,
+                client.log_tail(40)
+            );
+            PollContext { timing, context }
+        },
+    )
+}
+
+#[cfg(debug_assertions)]
+fn replay_1135_run_panic_case(mode: &'static str, panic_text: &str) {
+    let _serial = serial_guard();
+    let fixture = Fixture::new();
+    let setup = replay_1135_setup(&fixture, mode);
+    assert!(
+        setup.settled_line.contains(PERIODIC_WRITE_MARK),
+        "replay1135 {mode}: initial settlement was not a real periodic write: {}",
+        setup.settled_line
+    );
+    let (change_mark, change_at, next_tick) = replay_1135_change_fixture(
+        &setup.client,
+        &fixture,
+        setup.settled_at,
+        setup.interval,
+        Some(&setup.sentinel),
+    );
+    let poll = replay_1135_poll(
+        &setup.client,
+        &fixture,
+        &setup.baseline,
+        change_mark,
+        next_tick,
+    );
+    let poll_ended_at = poll.ended_at;
+    let writes_at_poll_end = setup.client.periodic_write_count_since(change_mark);
+    let marker_at_poll_end = snapshot_contains_marker(&fixture);
+    eprintln!(
+        "replay1135 {mode}: poll_end change_to_poll_end={:?} poll_progress={} same_poll_error={:?} observed_write={} observed_marker={} writes_at_poll_end={} marker_at_poll_end={}",
+        poll_ended_at.saturating_duration_since(change_at),
+        poll.outcome.progress,
+        poll.outcome.same_poll_error,
+        poll.outcome.observed.write,
+        poll.outcome.observed.marker,
+        writes_at_poll_end,
+        marker_at_poll_end
+    );
+    let later_write = setup.client.wait_for_periodic_write_after(
+        change_mark,
+        setup.interval * 4 + Duration::from_secs(60),
+    );
+    let marker_after_later_write = snapshot_contains_marker(&fixture);
+    let entries = replay_1135_log_entries(&setup.client, change_mark);
+    let events = replay_1135_periodic_events(&entries);
+    let report = replay_1135_finish(&setup.client, &setup, change_mark, change_at, &poll);
+    eprintln!(
+        "replay1135 {mode}: poll_progress={} same_poll_error={:?} poll_end_to_later_write={:?} marker_after_later_write={} events={events:?}",
+        poll.outcome.progress,
+        poll.outcome.same_poll_error,
+        later_write
+            .0
+            .saturating_duration_since(poll_ended_at),
+        marker_after_later_write
+    );
+    for line in &report.report_lines {
+        eprintln!("replay1135 {mode} report: {line}");
+    }
+    eprintln!("replay1135 {mode} timing: {}", report.timing);
+    assert!(
+        marker_after_later_write,
+        "replay1135 {mode}: the one-shot fault must be followed by a real write that leaves the marker in the snapshot; events={events:?}; stderr tail:\n{}",
+        setup.client.log_tail(60)
+    );
+    let message = match &report.verdict {
+        Ok(()) => panic!(
+            "replay1135 {mode}: the live probe accepted a task panic at the {mode} site; writes_at_poll_end={writes_at_poll_end} marker_at_poll_end={marker_at_poll_end} events={events:?}; stderr tail:\n{}",
+            setup.client.log_tail(80)
+        ),
+        Err(message) => message.clone(),
+    };
+    assert!(
+        message.starts_with(&format!(
+            "{PRIMARY_PREFIX} (rejected in the poll iteration that saw it): "
+        )),
+        "replay1135 {mode}: {message}"
+    );
+    assert!(
+        message.contains("periodic checkpoint task panicked"),
+        "replay1135 {mode}: {message}"
+    );
+    assert!(message.contains(panic_text), "replay1135 {mode}: {message}");
+    assert!(
+        poll.outcome
+            .same_poll_error
+            .as_deref()
+            .is_some_and(|line| line.contains(panic_text)),
+        "replay1135 {mode}: poll did not reject the panic in the iteration that saw it: same_poll_error={:?}; events={events:?}",
+        poll.outcome.same_poll_error
+    );
+    let panic_index = entries
+        .iter()
+        .position(|(_, line)| line.contains("periodic checkpoint task panicked"))
+        .expect("replay1135 panic line in ordered log");
+    let write_index = entries
+        .iter()
+        .position(|(_, line)| line.contains(PERIODIC_WRITE_MARK))
+        .expect("replay1135 later write line in ordered log");
+    assert!(
+        panic_index < write_index,
+        "replay1135 {mode}: the later write did not follow the panic in log order; events={events:?}"
+    );
+    setup.client.shutdown();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn replay_1135_join_panic_prepare_site() {
+    replay_1135_run_panic_case("prepare", "replay1135 injected prepare task panic");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn replay_1135_join_panic_write_site() {
+    replay_1135_run_panic_case("write", "replay1135 injected write task panic");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn replay_1135_disk_full_warning_then_real_write_and_marker() {
+    let _serial = serial_guard();
+    let fixture = Fixture::new();
+    let setup = replay_1135_setup(&fixture, "disk_full_after_write");
+    assert!(
+        setup.settled_line.contains(PERIODIC_WRITE_MARK),
+        "replay1135 disk_full: initial settlement was not a real periodic write: {}",
+        setup.settled_line
+    );
+    let (change_mark, change_at, next_tick) = replay_1135_change_fixture(
+        &setup.client,
+        &fixture,
+        setup.settled_at,
+        setup.interval,
+        Some(&setup.sentinel),
+    );
+    let poll = replay_1135_poll(
+        &setup.client,
+        &fixture,
+        &setup.baseline,
+        change_mark,
+        next_tick,
+    );
+    let poll_ended_at = poll.ended_at;
+    let writes_at_poll_end = setup.client.periodic_write_count_since(change_mark);
+    let marker_at_poll_end = snapshot_contains_marker(&fixture);
+    let warning = poll.outcome.same_poll_error.clone();
+    eprintln!(
+        "replay1135 disk_full: poll_end change_to_poll_end={:?} poll_progress={} same_poll_error={:?} observed_write={} observed_marker={} writes_at_poll_end={} marker_at_poll_end={}",
+        poll_ended_at.saturating_duration_since(change_at),
+        poll.outcome.progress,
+        poll.outcome.same_poll_error,
+        poll.outcome.observed.write,
+        poll.outcome.observed.marker,
+        writes_at_poll_end,
+        marker_at_poll_end
+    );
+    let later_write = setup.client.wait_for_periodic_write_after(
+        change_mark,
+        setup.interval * 4 + Duration::from_secs(60),
+    );
+    let marker_after_later_write = snapshot_contains_marker(&fixture);
+    let entries = replay_1135_log_entries(&setup.client, change_mark);
+    let events = replay_1135_periodic_events(&entries);
+    let report = replay_1135_finish(&setup.client, &setup, change_mark, change_at, &poll);
+    eprintln!(
+        "replay1135 disk_full: poll_progress={} same_poll_error={:?} marker_at_poll_end={} later_write_at={:?} marker_after_later_write={} events={events:?}",
+        poll.outcome.progress,
+        poll.outcome.same_poll_error,
+        marker_at_poll_end,
+        later_write.0.saturating_duration_since(change_at),
+        marker_after_later_write
+    );
+    for line in &report.report_lines {
+        eprintln!("replay1135 disk_full report: {line}");
+    }
+    eprintln!("replay1135 disk_full timing: {}", report.timing);
+    let warning_line = warning.expect(
+        "replay1135 disk_full: the injected warning must be rejected in the poll iteration that saw it",
+    );
+    assert!(
+        warning_line.contains(
+            "periodic checkpoint failed: injected disk full while writing the checkpoint"
+        ),
+        "replay1135 disk_full: {warning_line}"
+    );
+    assert!(
+        !poll.outcome.progress,
+        "replay1135 disk_full: a later successful write must not accept the poll; events={events:?}"
+    );
+    assert!(
+        marker_after_later_write,
+        "replay1135 disk_full: the real write after the injected warning must leave the marker in the snapshot; events={events:?}; stderr tail:\n{}",
+        setup.client.log_tail(60)
+    );
+    let message = match &report.verdict {
+        Ok(()) => panic!(
+            "replay1135 disk_full: the final verdict accepted the injected warning; events={events:?}; stderr tail:\n{}",
+            setup.client.log_tail(80)
+        ),
+        Err(message) => message.clone(),
+    };
+    assert!(
+        message.starts_with(&format!(
+            "{PRIMARY_PREFIX} (rejected in the poll iteration that saw it): "
+        )),
+        "replay1135 disk_full: {message}"
+    );
+    assert!(
+        message.contains("injected disk full while writing the checkpoint"),
+        "replay1135 disk_full: {message}"
+    );
+    let warning_index = entries
+        .iter()
+        .position(|(_, line)| {
+            line.contains("periodic checkpoint failed: injected disk full while writing the checkpoint")
+        })
+        .expect("replay1135 injected warning in ordered log");
+    let write_index = entries
+        .iter()
+        .position(|(_, line)| line.contains(PERIODIC_WRITE_MARK))
+        .expect("replay1135 later write line in ordered log");
+    assert!(
+        warning_index < write_index,
+        "replay1135 disk_full: the later write did not follow the injected warning in log order; events={events:?}"
+    );
+    setup.client.shutdown();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn replay_1135_final_only_warning_through_live_collector() {
+    let _serial = serial_guard();
+    let fixture = Fixture::new();
+    let setup = replay_1135_setup(&fixture, "final_warning");
+    let (change_mark, change_at, next_tick) = replay_1135_change_fixture(
+        &setup.client,
+        &fixture,
+        setup.settled_at,
+        setup.interval,
+        None,
+    );
+    let poll = replay_1135_poll(
+        &setup.client,
+        &fixture,
+        &setup.baseline,
+        change_mark,
+        next_tick,
+    );
+    let poll_ended_at = poll.ended_at;
+    eprintln!(
+        "replay1135 final_only: poll_end change_to_poll_end={:?} poll_progress={} same_poll_error={:?} observed_marker={} writes_at_poll_end={}",
+        poll_ended_at.saturating_duration_since(change_at),
+        poll.outcome.progress,
+        poll.outcome.same_poll_error,
+        poll.outcome.observed.marker,
+        setup.client.periodic_write_count_since(change_mark)
+    );
+    assert!(
+        poll.outcome.progress,
+        "replay1135 final_only: natural poll did not land before arming the final warning: same_poll_error={:?}; stderr tail:\n{}",
+        poll.outcome.same_poll_error,
+        setup.client.log_tail(60)
+    );
+    assert!(
+        poll.outcome.same_poll_error.is_none(),
+        "replay1135 final_only: unexpected same-poll error before arming: {:?}",
+        poll.outcome.same_poll_error
+    );
+    assert!(
+        snapshot_contains_marker(&fixture),
+        "replay1135 final_only: natural poll landed without snapshot marker"
+    );
+    let arm_mark = setup.client.log_mark();
+    std::fs::write(&setup.sentinel, b"final-only warning\n")
+        .expect("write replay1135 final sentinel");
+    let warning_line = replay_1135_wait_for_line(
+        &setup.client,
+        arm_mark,
+        "injected final-only disk full",
+        setup.interval * 4 + Duration::from_secs(20),
+    );
+    let entries = replay_1135_log_entries(&setup.client, change_mark);
+    let events = replay_1135_periodic_events(&entries);
+    let report = replay_1135_finish(&setup.client, &setup, change_mark, change_at, &poll);
+    eprintln!(
+        "replay1135 final_only: poll_accepted={} same_poll_error={:?} warning={warning_line:?} events={events:?}",
+        poll.outcome.progress, poll.outcome.same_poll_error
+    );
+    for line in &report.report_lines {
+        eprintln!("replay1135 final_only report: {line}");
+    }
+    eprintln!("replay1135 final_only timing: {}", report.timing);
+    let message = match &report.verdict {
+        Ok(()) => panic!(
+            "replay1135 final_only: the final collection accepted the live final-only warning; events={events:?}; stderr tail:\n{}",
+            setup.client.log_tail(80)
+        ),
+        Err(message) => message.clone(),
+    };
+    assert!(
+        message.starts_with(&format!(
+            "{PRIMARY_PREFIX} (first seen in the final collection): "
+        )),
+        "replay1135 final_only: {message}"
+    );
+    assert!(
+        message.contains("injected final-only disk full while writing the checkpoint"),
+        "replay1135 final_only: {message}"
+    );
+    let write_index = entries
+        .iter()
+        .position(|(_, line)| line.contains(PERIODIC_WRITE_MARK))
+        .expect("replay1135 landed write in ordered log");
+    let warning_index = entries
+        .iter()
+        .position(|(_, line)| line.contains("injected final-only disk full"))
+        .expect("replay1135 final-only warning in ordered log");
+    assert!(
+        warning_index > write_index,
+        "replay1135 final_only: the final-only warning must follow the landed write; events={events:?}"
+    );
+    setup.client.shutdown();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn replay_1135_no_write_post_change_full_window() {
+    let _serial = serial_guard();
+    let fixture = Fixture::new();
+    let setup = replay_1135_setup(&fixture, "suppress_write");
+    assert!(
+        setup.settled_line.contains(PERIODIC_WRITE_MARK),
+        "replay1135 no_write: initial settlement was not a real periodic write: {}",
+        setup.settled_line
+    );
+    assert!(
+        fixture.snapshot_path().is_file(),
+        "replay1135 no_write: initial settled snapshot file missing"
+    );
+    assert!(
+        !snapshot_contains_marker(&fixture),
+        "replay1135 no_write: initial snapshot already carries the marker"
+    );
+    let (change_mark, change_at, next_tick) = replay_1135_change_fixture(
+        &setup.client,
+        &fixture,
+        setup.settled_at,
+        setup.interval,
+        Some(&setup.sentinel),
+    );
+    let poll = replay_1135_poll(
+        &setup.client,
+        &fixture,
+        &setup.baseline,
+        change_mark,
+        next_tick,
+    );
+    let poll_ended_at = poll.ended_at;
+    let elapsed_from_next_tick = poll_ended_at.saturating_duration_since(next_tick);
+    let overrun = elapsed_from_next_tick.saturating_sub(RECONCILE_POLL_WINDOW);
+    let writes = setup.client.periodic_write_count_since(change_mark);
+    let marker_in_snapshot = snapshot_contains_marker(&fixture);
+    let failures = setup.client.periodic_failures_since(change_mark);
+    let entries = replay_1135_log_entries(&setup.client, change_mark);
+    let events = replay_1135_periodic_events(&entries);
+    let intercept_count = entries
+        .iter()
+        .filter(|(_, line)| line.contains(REPLAY_1135_SUPPRESS_EVENT))
+        .count();
+    eprintln!(
+        "replay1135 no_write: poll_end change_to_poll_end={:?} elapsed_from_next_tick={elapsed_from_next_tick:?} window={RECONCILE_POLL_WINDOW:?} overrun={overrun:?} progress={} same_poll_error={:?} writes={writes} marker_in_snapshot={marker_in_snapshot} intercept_events={intercept_count} failures={failures:?} reads={} max_read={:?} read_failures={} events={events:?}",
+        poll_ended_at.saturating_duration_since(change_at),
+        poll.outcome.progress,
+        poll.outcome.same_poll_error,
+        poll.latencies.len(),
+        poll.latencies.iter().copied().max(),
+        poll.read_failures.len()
+    );
+    let snapshot_summary = replay_1135_snapshot_summary(&fixture);
+    let report = replay_1135_finish(&setup.client, &setup, change_mark, change_at, &poll);
+    for line in &report.report_lines {
+        eprintln!("replay1135 no_write report: {line}");
+    }
+    eprintln!("replay1135 no_write timing: {}", report.timing);
+    assert!(
+        intercept_count > 0,
+        "replay1135 no_write: suppression never intercepted a real post-settlement persistence attempt; events={events:?}; stderr tail:\n{}",
+        setup.client.log_tail(80)
+    );
+    assert_eq!(
+        writes, 0,
+        "replay1135 no_write: suppressed persistence still logged a post-change write; intercept_events={intercept_count} events={events:?}"
+    );
+    assert!(
+        !marker_in_snapshot,
+        "replay1135 no_write: suppressed persistence left the marker in the snapshot; snapshot={snapshot_summary}"
+    );
+    assert!(
+        !poll.outcome.progress,
+        "replay1135 no_write: the missing-progress poll unexpectedly accepted"
+    );
+    assert!(
+        poll.outcome.same_poll_error.is_none(),
+        "replay1135 no_write: suppression must not synthesize a same-poll failure line: {:?}",
+        poll.outcome.same_poll_error
+    );
+    assert!(
+        first_unexpected_failure(&failures).is_none(),
+        "replay1135 no_write: unexpected periodic warning during the no-write window: {failures:?}"
+    );
+    assert!(
+        !poll.latencies.is_empty(),
+        "replay1135 no_write: the poll did not issue any interactive read"
+    );
+    assert!(
+        elapsed_from_next_tick >= RECONCILE_POLL_WINDOW,
+        "replay1135 no_write: the poll ended before the full window: elapsed={elapsed_from_next_tick:?} window={RECONCILE_POLL_WINDOW:?}"
+    );
+    let message = match &report.verdict {
+        Ok(()) => panic!(
+            "replay1135 no_write: the missing-progress verdict accepted a no-write window; events={events:?}; stderr tail:\n{}",
+            setup.client.log_tail(80)
+        ),
+        Err(message) => message.clone(),
+    };
+    assert!(
+        message.starts_with("periodic checkpoint did not write the reconciled snapshot"),
+        "replay1135 no_write: {message}"
+    );
+    assert!(
+        report
+            .timing
+            .contains("reconciled_write_landed=false accepted=false"),
+        "replay1135 no_write: {}",
+        report.timing
+    );
+    setup.client.shutdown();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn replay_1135_natural_1098_visibility_and_parse() {
+    let _serial = serial_guard();
+    let fixture = Fixture::new();
+    let setup = replay_1135_setup(&fixture, "none");
+    assert!(
+        setup.settled_line.contains(PERIODIC_WRITE_MARK),
+        "replay1135 natural: initial settlement was not a real periodic write: {}",
+        setup.settled_line
+    );
+    assert!(
+        fixture.snapshot_path().is_file(),
+        "replay1135 natural: initial settled snapshot file missing"
+    );
+    assert!(
+        !snapshot_contains_marker(&fixture),
+        "replay1135 natural: initial snapshot already carries the marker"
+    );
+    let (change_mark, change_at, next_tick) = replay_1135_change_fixture(
+        &setup.client,
+        &fixture,
+        setup.settled_at,
+        setup.interval,
+        None,
+    );
+    let poll = replay_1135_poll(
+        &setup.client,
+        &fixture,
+        &setup.baseline,
+        change_mark,
+        next_tick,
+    );
+    let poll_ended_at = poll.ended_at;
+    let writes_at_poll_end = setup.client.periodic_write_count_since(change_mark);
+    let poll_marker_observed = poll.outcome.observed.marker;
+    let poll_end_marker_bytes = snapshot_contains_marker(&fixture);
+    let generation_at_poll_end = replay_1135_generation_from_text(&poll.last_probe_text);
+    eprintln!(
+        "replay1135 natural poll_end change_to_poll_end={:?} progress={} same_poll_error={:?} observed_write={} observed_marker={} poll_end_marker_bytes={} writes={} baseline_generation={:?} generation_at_poll_end={:?}",
+        poll_ended_at.saturating_duration_since(change_at),
+        poll.outcome.progress,
+        poll.outcome.same_poll_error,
+        poll.outcome.observed.write,
+        poll_marker_observed,
+        poll_end_marker_bytes,
+        writes_at_poll_end,
+        setup.baseline_generation,
+        generation_at_poll_end
+    );
+    let report = replay_1135_finish(&setup.client, &setup, change_mark, change_at, &poll);
+    for line in &report.report_lines {
+        eprintln!("replay1135 natural report: {line}");
+    }
+    eprintln!("replay1135 natural timing: {}", report.timing);
+
+    const MARKER_RETRY_WINDOW: Duration = Duration::from_secs(20);
+    let expected_digest = fixture
+        .store_digest_after_change
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let snapshot_sample_started = Instant::now();
+    let snapshot_writes_before = setup.client.periodic_write_count_since(change_mark);
+    let pre_read_snapshot = symforge::live_index::persist::load_snapshot_for_root(&fixture.repo);
+    let snapshot_sample_finished = Instant::now();
+    let snapshot_writes_after = setup.client.periodic_write_count_since(change_mark);
+    let snapshot_digest = pre_read_snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.dismissal_store_digest.clone());
+    let snapshot_payload_present = pre_read_snapshot
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.files.contains_key("src/payload.rs"));
+    let snapshot_project_id = pre_read_snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.project_id.0.to_string());
+    let snapshot_sample_poll_offset =
+        snapshot_sample_started.saturating_duration_since(poll_ended_at);
+    let snapshot_sample_finished_poll_offset =
+        snapshot_sample_finished.saturating_duration_since(poll_ended_at);
+
+    let marker_started = Instant::now();
+    let marker_deadline = marker_started + MARKER_RETRY_WINDOW;
+    let mut marker_source = LiveMarkerSource {
+        client: setup.client.as_ref(),
+        started: marker_started,
+        deadline: marker_deadline,
+    };
+    let first_remaining = MARKER_RETRY_WINDOW.saturating_sub(marker_source.elapsed());
+    let first_read = if first_remaining.is_zero() {
+        Err("marker retry window exhausted before the first live read".to_owned())
+    } else {
+        marker_source.read(Duration::from_secs(30).min(first_remaining))
+    };
+    let first_read_elapsed = marker_source.elapsed();
+    let first_query_poll_offset = marker_started.saturating_duration_since(poll_ended_at);
+    let writes_after_first_query = setup.client.periodic_write_count_since(change_mark);
+
+    let first_facts = match &first_read {
+        Ok(reply) => Some(replay_1135_inspect_reply(
+            reply,
+            &setup.baseline,
+            "first live marker read",
+        )),
+        Err(_) => None,
+    };
+    let first_status_ok = first_facts
+        .as_ref()
+        .is_some_and(|facts| facts.status_ok);
+    let first_found_marker = first_facts
+        .as_ref()
+        .is_some_and(|facts| facts.found_marker);
+    let first_same_project = first_facts
+        .as_ref()
+        .is_some_and(|facts| facts.same_project);
+    let first_generation = first_facts.as_ref().and_then(|facts| facts.generation);
+    let first_empty_success = first_status_ok && !first_found_marker;
+    let first_read_fields = first_facts.as_ref().map(|facts| facts.fields.clone());
+    let first_read_failure = match &first_read {
+        Err(error) => Some(format!("first live marker read error: {error}")),
+        Ok(reply) => {
+            if reply.envelope["status"] != json!("ok") {
+                Some(format!(
+                    "first live marker read status not ok: {}",
+                    reply.text
+                ))
+            } else if !reply.text.contains(RECONCILE_MARKER) {
+                let value = reply
+                    .envelope
+                    .get("value")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let notice_fields = replay_1135_notice_fields(&reply.envelope);
+                Some(format!(
+                    "first live marker read missed the published marker (empty success): same_project={first_same_project} value={value} {notice_fields}"
+                ))
+            } else {
+                match check_first_hit(
+                    reply,
+                    project_identity(&reply.envelope, "first live marker read"),
+                    &setup.baseline,
+                ) {
+                    Ok(()) => {
+                        if replay_1135_project_generation(&reply.envelope).is_none() {
+                            Some("first live marker read project receipt missing generation".to_owned())
+                        } else {
+                            None
+                        }
+                    }
+                    Err(message) => Some(message),
+                }
+            }
+        }
+    };
+
+    let mut raw_errors: Vec<String> = Vec::new();
+    if let Err(error) = &first_read {
+        raw_errors.push(format!("first_read error: {error}"));
+    }
+    let mut later_observations: Vec<String> = Vec::new();
+    let mut later_attempts = 0usize;
+    let mut later_found = false;
+    let mut last_later_generation: Option<u64> = None;
+    if first_empty_success && marker_source.elapsed() < MARKER_RETRY_WINDOW {
+        loop {
+            let remaining = MARKER_RETRY_WINDOW.saturating_sub(marker_source.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            later_attempts += 1;
+            let attempt_started = marker_source.elapsed();
+            let attempt = marker_source.read(Duration::from_secs(30).min(remaining));
+            let attempt_elapsed = marker_source.elapsed();
+            match &attempt {
+                Ok(reply) => {
+                    let facts = replay_1135_inspect_reply(
+                        reply,
+                        &setup.baseline,
+                        "later live marker probe",
+                    );
+                    let found = facts.found_marker;
+                    last_later_generation = facts.generation;
+                    later_observations.push(format!(
+                        "later_probe={later_attempts} started_at={attempt_started:?} elapsed={attempt_elapsed:?} found_marker={found} same_project={} generation={:?} fields={}",
+                        facts.same_project, facts.generation, facts.fields
+                    ));
+                    if found {
+                        later_found = true;
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let error_line = format!(
+                        "later_probe={later_attempts} started_at={attempt_started:?} elapsed={attempt_elapsed:?} error={error}"
+                    );
+                    raw_errors.push(error_line.clone());
+                    later_observations.push(error_line);
+                }
+            }
+            let left = MARKER_RETRY_WINDOW.saturating_sub(marker_source.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            marker_source.sleep(Duration::from_millis(500).min(left));
+        }
+    }
+    let marker_total_elapsed = marker_source.elapsed();
+    let writes_after_all_probes = setup.client.periodic_write_count_since(change_mark);
+
+    let snapshot_facts = replay_1135_snapshot_facts(
+        pre_read_snapshot.as_ref(),
+        expected_digest.as_deref(),
+        poll_end_marker_bytes,
+    );
+    let snapshot_digest_matches = snapshot_digest == expected_digest;
+    let all_entries = replay_1135_log_entries(&setup.client, change_mark);
+    let warning_order = replay_1135_periodic_warnings(&all_entries);
+    let all_events = replay_1135_periodic_events(&all_entries);
+    let filtered_warnings = periodic_failure_lines(
+        all_entries
+            .iter()
+            .map(|(_, line)| line.clone())
+            .collect(),
+    );
+    let unexpected_warning = warning_order
+        .iter()
+        .find(|line| !is_by_design_refusal(line))
+        .cloned();
+    let generation_at_end = last_later_generation.or(first_generation);
+    let writes_stable = writes_at_poll_end == snapshot_writes_before
+        && snapshot_writes_before == snapshot_writes_after
+        && snapshot_writes_after == writes_after_first_query
+        && writes_after_first_query == writes_after_all_probes;
+    let generation_comparable =
+        generation_at_poll_end.is_some() && first_generation.is_some();
+    let generation_stable =
+        generation_at_poll_end == first_generation && first_generation == generation_at_end;
+    let snapshot_same_as_first_read =
+        writes_stable && generation_comparable && generation_stable;
+    let snapshot_claim = if snapshot_same_as_first_read {
+        "snapshot_sampled_before_first_read_same_writes_and_generation"
+    } else {
+        "snapshot_sample_not_claimed_same_as_first_read_writes_or_generation_changed_or_unknown"
+    };
+
+    let natural_evidence = format!(
+        "poll_end change_to_poll_end={:?} poll_progress={} same_poll_error={:?} observed_marker={} poll_end_marker_bytes={} writes_at_poll_end={} generation_at_poll_end={:?} poll_timing={}; snapshot_sample_at poll_end+{snapshot_sample_poll_offset:?}..+{snapshot_sample_finished_poll_offset:?} before_first_query_at poll_end+{first_query_poll_offset:?}; snapshot_digest={snapshot_digest:?} expected_digest={expected_digest:?} snapshot_digest_matches={snapshot_digest_matches} snapshot_payload_present={snapshot_payload_present} snapshot_project_id={snapshot_project_id:?} snapshot_writes_before={snapshot_writes_before} snapshot_writes_after={snapshot_writes_after} writes_after_first_query={writes_after_first_query} writes_after_all_probes={writes_after_all_probes} generation_at_first_query={first_generation:?} generation_at_end={generation_at_end:?} writes_stable={writes_stable} generation_comparable={generation_comparable} generation_stable={generation_stable} snapshot_claim={snapshot_claim}; first_read_elapsed={first_read_elapsed:?} first_read_fields={first_read_fields:?} first_read_failure={first_read_failure:?}; later_attempts={later_attempts} later_found={later_found} marker_total_elapsed={marker_total_elapsed:?} later_observations={later_observations:?}; raw_errors={raw_errors:?}; snapshot={}; warning_order={warning_order:?} unexpected_warning={unexpected_warning:?} events={all_events:?}; timing={}",
+        poll_ended_at.saturating_duration_since(change_at),
+        poll.outcome.progress,
+        poll.outcome.same_poll_error,
+        poll_marker_observed,
+        poll_end_marker_bytes,
+        writes_at_poll_end,
+        generation_at_poll_end,
+        report.timing,
+        snapshot_facts.summary,
+        report.timing
+    );
+    eprintln!("replay1135 natural snapshot_parse: {}", snapshot_facts.summary);
+    eprintln!(
+        "replay1135 natural first_read fields={first_read_fields:?} error={:?} elapsed={first_read_elapsed:?}",
+        first_read.as_ref().err()
+    );
+    eprintln!(
+        "replay1135 natural later observations={later_observations:?} raw_errors={raw_errors:?} attempts={later_attempts} found={later_found} total_elapsed={marker_total_elapsed:?}"
+    );
+    eprintln!(
+        "replay1135 natural ordered_warnings={warning_order:?} events={all_events:?}"
+    );
+    eprintln!("replay1135 natural evidence: {natural_evidence}");
+
+    if let Err(message) = &report.verdict {
+        panic!("replay1135 natural: poll verdict failed: {message}; evidence={natural_evidence}");
+    }
+    if let Some(failure) = &first_read_failure {
+        panic!("replay1135 natural #1098: {failure}; evidence={natural_evidence}");
+    }
+    assert!(
+        snapshot_digest_matches,
+        "replay1135 natural: snapshot dismissal digest mismatch; snapshot_digest={snapshot_digest:?} expected_digest={expected_digest:?}; evidence={natural_evidence}"
+    );
+    assert!(
+        snapshot_payload_present && snapshot_facts.payload_present,
+        "replay1135 natural: persisted snapshot is missing the payload binding; evidence={natural_evidence}"
+    );
+    assert!(
+        snapshot_facts.content_marker,
+        "replay1135 natural: persisted snapshot content lacks marker bytes; evidence={natural_evidence}"
+    );
+    assert!(
+        snapshot_facts.marker_symbol,
+        "replay1135 natural: persisted snapshot has marker bytes but not a parsed marker symbol; evidence={natural_evidence}"
+    );
+    assert!(
+        !poll.latencies.is_empty(),
+        "replay1135 natural: no interactive read was issued during reconcile; evidence={natural_evidence}"
+    );
+    let max_latency = poll
+        .latencies
+        .iter()
+        .copied()
+        .max()
+        .expect("replay1135 natural: non-empty latencies");
+    assert!(
+        max_latency <= READ_LATENCY_BOUND,
+        "replay1135 natural: interactive read exceeded bound: max={max_latency:?} bound={READ_LATENCY_BOUND:?}; evidence={natural_evidence}"
+    );
+    assert!(
+        unexpected_warning.is_none(),
+        "replay1135 natural: unexpected periodic warning in exact order: {unexpected_warning:?}; evidence={natural_evidence}"
+    );
+    assert_eq!(
+        warning_order, filtered_warnings,
+        "replay1135 natural: warning order differs from raw live collector order; evidence={natural_evidence}"
+    );
+    setup.client.shutdown();
+}

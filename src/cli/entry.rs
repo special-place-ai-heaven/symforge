@@ -196,6 +196,90 @@ async fn checkpoint_test_barrier(stage: &str) {
     }
 }
 
+#[cfg(debug_assertions)]
+mod replay_1135 {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const ROOT_ENV: &str = "SYMFORGE_REPLAY_1135_ROOT";
+    const MODE_ENV: &str = "SYMFORGE_REPLAY_1135_MODE";
+    const SENTINEL_NAME: &str = "replay1135.sentinel";
+    static PREPARE_FIRED: AtomicBool = AtomicBool::new(false);
+    static WRITE_FIRED: AtomicBool = AtomicBool::new(false);
+    static DISK_FULL_FIRED: AtomicBool = AtomicBool::new(false);
+    static FINAL_WARNING_FIRED: AtomicBool = AtomicBool::new(false);
+
+    fn fixture_active(root: &Path, mode: &str) -> bool {
+        if std::env::var(MODE_ENV).ok().as_deref() != Some(mode) {
+            return false;
+        }
+        let Some(expected) = std::env::var(ROOT_ENV).ok() else {
+            return false;
+        };
+        let Ok(actual) = dunce::canonicalize(root) else {
+            return false;
+        };
+        let Ok(expected) = dunce::canonicalize(&expected) else {
+            return false;
+        };
+        actual == expected
+    }
+
+    fn sentinel_present(root: &Path) -> bool {
+        root.parent()
+            .map(|parent| parent.join(SENTINEL_NAME).is_file())
+            .unwrap_or(false)
+    }
+
+    fn fire_once(root: &Path, mode: &str, fired: &AtomicBool) -> bool {
+        if !fixture_active(root, mode) || !sentinel_present(root) {
+            return false;
+        }
+        !fired.swap(true, Ordering::SeqCst)
+    }
+
+    pub(super) fn panic_if_armed(root: &Path, site: &str) {
+        let fired = match site {
+            "prepare" => &PREPARE_FIRED,
+            "write" => &WRITE_FIRED,
+            _ => return,
+        };
+        if fire_once(root, site, fired) {
+            panic!("replay1135 injected {site} task panic");
+        }
+    }
+
+    pub(super) fn report_disk_full_warning(
+        root: &Path,
+        result: anyhow::Result<crate::live_index::persist::SnapshotWriteReport>,
+    ) -> anyhow::Result<crate::live_index::persist::SnapshotWriteReport> {
+        if result.is_ok() && fire_once(root, "disk_full_after_write", &DISK_FULL_FIRED) {
+            return Err(anyhow::anyhow!(
+                "injected disk full while writing the checkpoint"
+            ));
+        }
+        result
+    }
+
+    pub(super) fn final_only_warning(root: &Path) {
+        if fire_once(root, "final_warning", &FINAL_WARNING_FIRED) {
+            tracing::warn!(
+                "periodic checkpoint failed: injected final-only disk full while writing the checkpoint"
+            );
+        }
+    }
+
+    pub(super) fn suppress_write(root: &Path) -> bool {
+        if fixture_active(root, "suppress_write") && sentinel_present(root) {
+            tracing::info!(
+                "replay1135 suppression intercepted periodic persistence attempt before write"
+            );
+            return true;
+        }
+        false
+    }
+}
+
 async fn run_periodic_checkpoint(server: &protocol::SymForgeServer, interval: std::time::Duration) {
     use crate::domain::{CapabilityStatus, CapabilityUnavailableReason};
 
@@ -217,6 +301,8 @@ async fn run_periodic_checkpoint(server: &protocol::SymForgeServer, interval: st
     let reconcile_placement = placement.clone();
     let reconcile_index = Arc::clone(&index);
     let prepared = tokio::task::spawn_blocking(move || {
+        #[cfg(debug_assertions)]
+        replay_1135::panic_if_armed(&reconcile_root, "prepare");
         let capture = persist::begin_periodic_checkpoint(&reconcile_root, &reconcile_placement)?;
         persist::reconcile_periodic_checkpoint_dismissals(
             &reconcile_index,
@@ -256,10 +342,16 @@ async fn run_periodic_checkpoint(server: &protocol::SymForgeServer, interval: st
             let write_root = root.clone();
             let write_placement = placement.clone();
             let written = tokio::task::spawn_blocking(move || {
+                #[cfg(debug_assertions)]
+                replay_1135::panic_if_armed(&write_root, "write");
                 input.and_then(|input| {
                     let Some(input) = input else {
                         return Ok(None);
                     };
+                    #[cfg(debug_assertions)]
+                    if replay_1135::suppress_write(&write_root) {
+                        return Ok(None);
+                    }
                     persist::write_periodic_checkpoint(input, &write_root, &write_placement)
                 })
             })
@@ -280,6 +372,8 @@ async fn run_periodic_checkpoint(server: &protocol::SymForgeServer, interval: st
     let Some(result) = result.transpose() else {
         return;
     };
+    #[cfg(debug_assertions)]
+    let result = replay_1135::report_disk_full_warning(&root, result);
     {
         let _activation = server.code_mode_activation_lane.lock().await;
         if server.capture_repo_root().as_ref() == Some(&root)
@@ -307,6 +401,8 @@ async fn run_periodic_checkpoint(server: &protocol::SymForgeServer, interval: st
             "periodic checkpoint failed: {error:#}"
         ),
     }
+    #[cfg(debug_assertions)]
+    replay_1135::final_only_warning(&root);
 }
 
 fn run_daemon() -> anyhow::Result<()> {
