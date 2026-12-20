@@ -438,6 +438,17 @@ async fn run_mcp_server_async() -> anyhow::Result<()> {
             run_deferred_mcp_server_async(root, false, should_auto_index).await
         }
         StartupPlan::LocalEmpty { .. } => {
+            if use_daemon {
+                tokio::spawn(async {
+                    if let Err(error) = daemon::ensure_daemon_running_for_unbound_connector().await
+                    {
+                        tracing::warn!(
+                            %error,
+                            "daemon startup from an unbound connector failed"
+                        );
+                    }
+                });
+            }
             run_local_mcp_server_async(should_auto_index, None, StdioServe::Direct).await
         }
     }

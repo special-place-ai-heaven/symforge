@@ -3958,6 +3958,15 @@ pub async fn connect_or_spawn_session(
     connect_or_spawn_session_at(project_root, client_name, pid, control_state_dir).await
 }
 
+/// #1118 follow-up: an unbound connector (no safe project root to auto-bind)
+/// still starts or attaches to the shared daemon. Only the project session is
+/// skipped; the daemon runtime itself is not.
+pub(crate) async fn ensure_daemon_running_for_unbound_connector() -> anyhow::Result<()> {
+    let control_state_dir = process_control_state_dir()?;
+    let _ = ensure_daemon_running_at(control_state_dir).await?;
+    Ok(())
+}
+
 /// Attach to an ALREADY-RUNNING compatible local daemon without spawning one.
 ///
 /// Absence is `Ok(None)`; an incompatible Code Mode revision is an error with
