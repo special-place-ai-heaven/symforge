@@ -355,10 +355,6 @@ impl Client {
             .ok_or_else(|| format!("response {id} has no result: {message}"))
     }
 
-    fn call_tool(&self, name: &str, arguments: Value, timeout: Duration) -> Result<Value, String> {
-        self.call_tool_until(name, arguments, timeout, None)
-    }
-
     fn call_tool_until(
         &self,
         name: &str,
@@ -2217,7 +2213,7 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
     let marker_started = Instant::now();
     let after_marker = {
         let mut source = LiveMarkerSource {
-            client: &*client,
+            client: client.as_ref(),
             started: marker_started,
             deadline: marker_started + MARKER_RETRY_WINDOW,
         };
