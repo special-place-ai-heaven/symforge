@@ -321,17 +321,17 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("daemon.log");
         let log = RotatingLog::open(path.clone(), 4096, 3).expect("open log");
-        let secret = ["secret-hook-", "token-", "54321"].concat();
-        log.register_secret(&secret);
+        let fake_token = ["secret-hook-", "token-", "54321"].concat();
+        log.register_secret(&fake_token);
         install_daemon_panic_hook(Arc::clone(&log));
-        let result = std::panic::catch_unwind(|| panic!("hook marker {secret}"));
+        let result = std::panic::catch_unwind(|| panic!("hook marker {fake_token}"));
         assert!(result.is_err());
         let contents = std::fs::read_to_string(&path).expect("read log");
         let _ = std::panic::take_hook();
         assert!(contents.contains("PANIC"), "{contents}");
         assert!(contents.contains("hook marker"), "{contents}");
         assert!(
-            !contents.contains(&secret),
+            !contents.contains(&fake_token),
             "secret must be redacted: {contents}"
         );
         assert!(contents.contains("[REDACTED]"), "{contents}");
