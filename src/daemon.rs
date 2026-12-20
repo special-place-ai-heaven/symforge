@@ -131,6 +131,10 @@ const DAEMON_MEMORY_CEILING_MB_ENV: &str = "SYMFORGE_DAEMON_MEMORY_CEILING_MB";
 /// Test-only seam (#1120): set the ceiling directly in bytes so a tiny
 /// fixture can force eviction deterministically. OFF unless set.
 const TEST_MEMORY_CEILING_BYTES_ENV: &str = "SYMFORGE_TEST_MEMORY_CEILING_BYTES";
+/// Test-only seam (#1120): inject the process real-memory reading. Gated like
+/// the PR 1130 test seams; OFF unless the internal test feature or unit tests.
+#[cfg(any(test, feature = "__test-internals"))]
+const TEST_DAEMON_MEMORY_READING_BYTES_ENV: &str = "SYMFORGE_TEST_DAEMON_MEMORY_READING_BYTES";
 
 fn daemon_memory_ceiling_bytes_from_env() -> u64 {
     if let Ok(raw) = std::env::var(TEST_MEMORY_CEILING_BYTES_ENV)
@@ -613,6 +617,56 @@ fn release_freed_heap() {
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn release_freed_heap() {}
+
+#[cfg(any(test, feature = "__test-internals"))]
+fn test_memory_reading_override() -> Option<u64> {
+    std::env::var(TEST_DAEMON_MEMORY_READING_BYTES_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+}
+
+#[cfg(not(any(test, feature = "__test-internals")))]
+fn test_memory_reading_override() -> Option<u64> {
+    None
+}
+
+/// Current process real memory: injected test seam when present, otherwise
+/// Linux VmRSS from /proc/self/status or Windows private bytes (PagefileUsage).
+fn current_process_memory_bytes() -> Option<u64> {
+    if let Some(bytes) = test_memory_reading_override() {
+        return Some(bytes);
+    }
+    platform_current_process_memory_bytes()
+}
+
+#[cfg(target_os = "linux")]
+fn platform_current_process_memory_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok())
+        .map(|kib| kib * 1024)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn platform_current_process_memory_bytes() -> Option<u64> {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    let mut counters = PROCESS_MEMORY_COUNTERS::default();
+    let size = u32::try_from(std::mem::size_of::<PROCESS_MEMORY_COUNTERS>()).ok()?;
+    // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no close;
+    // counters is live and writable for size bytes for the duration of the call.
+    unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) }.ok()?;
+    u64::try_from(counters.PagefileUsage).ok()
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn platform_current_process_memory_bytes() -> Option<u64> {
+    None
+}
 
 /// Current time as milliseconds since the Unix epoch.
 fn now_epoch_millis() -> u64 {
@@ -2004,6 +2058,7 @@ impl DaemonState {
         if ceiling == 0 {
             return 0;
         }
+        let _real_memory_bytes = current_process_memory_bytes();
         let candidates: Vec<(String, String, RootBinding, u64, u64, u64)> = {
             let projects = self.projects.read();
             projects
@@ -25083,6 +25138,10 @@ mod tests {
                 .store(300, Ordering::Relaxed);
         }
         state.memory_ceiling_bytes = total - est_a;
+        let _reading = EnvVarGuard::set_str(
+            TEST_DAEMON_MEMORY_READING_BYTES_ENV,
+            &(state.memory_ceiling_bytes + 1_000_000).to_string(),
+        );
         let log = tempfile::NamedTempFile::new().expect("log file");
         let subscriber = tracing_subscriber::fmt()
             .with_writer(log.reopen().expect("log writer"))
@@ -25163,6 +25222,11 @@ mod tests {
                 .store(300, Ordering::Relaxed);
         }
         state.memory_ceiling_bytes = total2 - est_b2;
+        drop(_reading);
+        let _reading2 = EnvVarGuard::set_str(
+            TEST_DAEMON_MEMORY_READING_BYTES_ENV,
+            &(state.memory_ceiling_bytes + 1_000_000).to_string(),
+        );
         let evicted2 = state.enforce_memory_ceiling();
         assert_eq!(
             evicted2, 1,
@@ -25177,8 +25241,167 @@ mod tests {
         assert!(held_a.project_id == id_a);
         drop(held_a);
         state.memory_ceiling_bytes = est_a2.saturating_add(est_c2).saturating_add(1_000_000_000);
+        drop(_reading2);
+        let _reading3 = EnvVarGuard::set_str(TEST_DAEMON_MEMORY_READING_BYTES_ENV, "1");
         let _ = state.close_session(&opened.session_id);
         let _ = state.unload_idle_projects(Duration::ZERO);
         let _ = state.enforce_memory_ceiling();
+    }
+
+    // #1120 amendment: real process memory drives the ceiling; one LRU
+    // eviction per sweep, re-measured next sweep. RED on 41fa63c7 behaviour
+    // because its estimate sum stays below the ceiling here.
+    #[tokio::test]
+    async fn memory_ceiling_uses_real_memory_evicts_one_per_sweep_and_rechecks() {
+        let _guard = env_lock().await;
+        let home = TempDir::new().expect("state home");
+        let _home_env = EnvVarGuard::set("SYMFORGE_HOME", home.path());
+        let _unset_reading = EnvVarGuard::unset(TEST_DAEMON_MEMORY_READING_BYTES_ENV);
+        let _ceiling_env = EnvVarGuard::set_str(TEST_MEMORY_CEILING_BYTES_ENV, "0");
+        assert!(
+            current_process_memory_bytes().is_some_and(|bytes| bytes > 0),
+            "platform real-memory reading must be available by default"
+        );
+
+        let project_a = project_dir("symforge-real-memory-a");
+        let project_b = project_dir("symforge-real-memory-b");
+        let project_c = project_dir("symforge-real-memory-c");
+        for (dir, name) in [
+            (&project_a, "a.rs"),
+            (&project_b, "b.rs"),
+            (&project_c, "c.rs"),
+        ] {
+            std::fs::write(
+                dir.path().join("src").join(name),
+                format!("pub fn {}() -> i32 {{ 1 }}\n", &name[..1]),
+            )
+            .expect("write fixture source");
+        }
+        let mut state = test_daemon_state(home.path());
+        let opened = state
+            .open_project_session(OpenProjectRequest {
+                project_root: project_a.path().display().to_string(),
+                client_name: "real-memory-ceiling".to_string(),
+                pid: None,
+            })
+            .expect("open A");
+        let id_a = opened.project_id.clone();
+        for path in [project_b.path(), project_c.path()] {
+            state
+                .index_folder_for_session(
+                    &opened.session_id,
+                    IndexFolderInput {
+                        path: path.display().to_string(),
+                        idempotency_key: None,
+                        add: Some(true),
+                        allow_protected_root: None,
+                    },
+                )
+                .expect("additive open");
+        }
+        let id_b = project_key(&canonical_project_root(project_b.path()).expect("canonical b"));
+        let id_c = project_key(&canonical_project_root(project_c.path()).expect("canonical c"));
+        let estimates = {
+            let projects = state.projects.read();
+            (
+                DaemonState::estimated_project_memory_bytes(projects.get(&id_a).unwrap()),
+                DaemonState::estimated_project_memory_bytes(projects.get(&id_b).unwrap()),
+                DaemonState::estimated_project_memory_bytes(projects.get(&id_c).unwrap()),
+            )
+        };
+        let estimated_total = estimates.0 + estimates.1 + estimates.2;
+        let ceiling = estimated_total + 10_000_000;
+        state.memory_ceiling_bytes = ceiling;
+        {
+            let projects = state.projects.read();
+            projects
+                .get(&id_a)
+                .unwrap()
+                .metadata
+                .read()
+                .last_used_at
+                .store(100, Ordering::Relaxed);
+            projects
+                .get(&id_b)
+                .unwrap()
+                .metadata
+                .read()
+                .last_used_at
+                .store(200, Ordering::Relaxed);
+            projects
+                .get(&id_c)
+                .unwrap()
+                .metadata
+                .read()
+                .last_used_at
+                .store(300, Ordering::Relaxed);
+        }
+
+        let high_reading = (ceiling + 5_000_000).to_string();
+        let low_reading = ceiling.to_string();
+        let log = tempfile::NamedTempFile::new().expect("log file");
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.reopen().expect("log writer"))
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            {
+                let _reading =
+                    EnvVarGuard::set_str(TEST_DAEMON_MEMORY_READING_BYTES_ENV, &high_reading);
+                assert_eq!(
+                    current_process_memory_bytes(),
+                    Some(ceiling + 5_000_000),
+                    "injected reading seam active"
+                );
+                assert_eq!(
+                    state.enforce_memory_ceiling(),
+                    1,
+                    "real memory above ceiling with estimates below must evict exactly one project"
+                );
+                let projects = state.projects.read();
+                assert!(!projects.contains_key(&id_a), "LRU A evicted first");
+                assert!(projects.contains_key(&id_b), "B kept for next sweep");
+                assert!(projects.contains_key(&id_c), "C kept for next sweep");
+            }
+            {
+                let _reading =
+                    EnvVarGuard::set_str(TEST_DAEMON_MEMORY_READING_BYTES_ENV, &low_reading);
+                assert_eq!(
+                    state.enforce_memory_ceiling(),
+                    0,
+                    "next sweep re-measures real memory and does not evict a batch"
+                );
+                let projects = state.projects.read();
+                assert!(
+                    projects.contains_key(&id_b),
+                    "B kept when real memory is at ceiling"
+                );
+                assert!(
+                    projects.contains_key(&id_c),
+                    "C kept when real memory is at ceiling"
+                );
+            }
+            {
+                let _reading =
+                    EnvVarGuard::set_str(TEST_DAEMON_MEMORY_READING_BYTES_ENV, &high_reading);
+                assert_eq!(
+                    state.enforce_memory_ceiling(),
+                    1,
+                    "second above-ceiling sweep evicts exactly one more project"
+                );
+                let projects = state.projects.read();
+                assert!(!projects.contains_key(&id_b), "B evicted on second sweep");
+                assert!(projects.contains_key(&id_c), "C kept after second sweep");
+            }
+        });
+        let log_text = std::fs::read_to_string(log.path()).expect("eviction log");
+        assert!(
+            log_text.contains("real_bytes=")
+                && log_text.contains("estimated_bytes=")
+                && log_text.contains("memory ceiling"),
+            "eviction log must report real_bytes, estimated_bytes, and reason: {log_text}"
+        );
+        let _ = state.close_session(&opened.session_id);
     }
 }
