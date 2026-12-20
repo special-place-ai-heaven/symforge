@@ -2058,7 +2058,6 @@ impl DaemonState {
         if ceiling == 0 {
             return 0;
         }
-        let _real_memory_bytes = current_process_memory_bytes();
         let candidates: Vec<(String, String, RootBinding, u64, u64, u64)> = {
             let projects = self.projects.read();
             projects
@@ -2076,18 +2075,18 @@ impl DaemonState {
                 })
                 .collect()
         };
-        let mut total: u64 = candidates.iter().map(|entry| entry.3).sum();
-        if total <= ceiling {
+        let estimated_total: u64 = candidates.iter().map(|entry| entry.3).sum();
+        let real_bytes = current_process_memory_bytes().unwrap_or(estimated_total);
+        if real_bytes <= ceiling {
             return 0;
         }
         let mut ordered = candidates;
         ordered.sort_by(|a, b| a.4.cmp(&b.4).then_with(|| a.0.cmp(&b.0)));
-        let mut evicted = 0usize;
+        // One eviction per reaper sweep. Freed heap is not returned to the OS
+        // immediately, so the next sweep re-measures real memory before
+        // deciding whether another project needs eviction.
         for (id, name, binding, estimated_bytes, observed_last_used, observed_in_flight) in ordered
         {
-            if total <= ceiling {
-                break;
-            }
             if observed_in_flight > 0 {
                 continue;
             }
@@ -2122,22 +2121,20 @@ impl DaemonState {
                 }
             }
             slot.stop();
-            total = total.saturating_sub(estimated_bytes);
-            evicted += 1;
+            self.gc_orphaned_bases();
+            release_freed_heap();
             tracing::info!(
                 project = %id,
                 project_name = %name,
+                real_bytes,
                 estimated_bytes,
                 ceiling_bytes = ceiling,
                 reason = "memory ceiling",
                 "evicted least-recently-used project"
             );
+            return 1;
         }
-        if evicted > 0 {
-            self.gc_orphaned_bases();
-            release_freed_heap();
-        }
-        evicted
+        0
     }
 
     /// Whether a loaded project has no session: it is inside its idle grace,
