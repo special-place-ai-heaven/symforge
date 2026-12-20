@@ -1219,7 +1219,9 @@ impl ReconcileSource for LiveReconcileSource<'_> {
                     self.read_failures.push(error);
                 }
             }
-            Err(error) => self.read_failures.push(format!("interactive read failed: {error}")),
+            Err(error) => self
+                .read_failures
+                .push(format!("interactive read failed: {error}")),
         }
     }
 
@@ -2500,7 +2502,11 @@ fn reconcile_poll_accepts_a_landing_one_nanosecond_before_the_deadline() {
 fn reconcile_poll_reports_an_unexpected_error_even_after_the_deadline() {
     let mut source = ScriptedReconcile::new(
         poll_secs(85),
-        vec![poll_script_step(poll_secs(6), &[WRITE_LINE, OTHER_LINE], true)],
+        vec![poll_script_step(
+            poll_secs(6),
+            &[WRITE_LINE, OTHER_LINE],
+            true,
+        )],
     );
     let outcome = run_scripted_poll(&mut source);
     assert_eq!(outcome.same_poll_error, Some(OTHER_LINE.to_string()));
@@ -2512,7 +2518,11 @@ fn reconcile_poll_reports_a_task_panic_naming_the_refusal_even_after_the_deadlin
     let panic_line = panic_with_refusal_text();
     let mut source = ScriptedReconcile::new(
         poll_secs(85),
-        vec![poll_script_step(poll_secs(6), &[WRITE_LINE, panic_line.as_str()], true)],
+        vec![poll_script_step(
+            poll_secs(6),
+            &[WRITE_LINE, panic_line.as_str()],
+            true,
+        )],
     );
     let outcome = run_scripted_poll(&mut source);
     assert_eq!(outcome.same_poll_error, Some(panic_line));
