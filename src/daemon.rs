@@ -269,6 +269,16 @@ pub struct DaemonHandle {
     reaper_task: tokio::task::JoinHandle<()>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ActiveProjectObservation {
+    /// The last daemon session response named the project in the adapter mirror.
+    Confirmed,
+    /// A daemon session response carried no active-project id.
+    Missing,
+    /// The daemon named an active project this adapter cannot map to a root.
+    Unresolved(String),
+}
+
 #[derive(Clone)]
 pub struct DaemonSessionClient {
     http_client: reqwest::Client,
@@ -286,6 +296,9 @@ pub struct DaemonSessionClient {
     /// active. Shared across clones so a reconnect can restore the active
     /// project after re-opening the working set.
     active_root: std::sync::Arc<parking_lot::Mutex<Option<PathBuf>>>,
+    /// Whether the last daemon session response confirmed the active project.
+    /// Shared across clones alongside the ACTIVE mirror.
+    active_observation: std::sync::Arc<parking_lot::Mutex<ActiveProjectObservation>>,
     /// Serializes daemon-backed `index_folder` calls through the matching
     /// adapter ACTIVE-mirror update. Without one shared lane, two overlapping
     /// default opens can activate in daemon order B -> C but record their
@@ -1170,6 +1183,9 @@ fn default_project_freshness() -> FreshnessStatus {
 // package version. Never use this marker to authorize process replacement.
 const CODE_QUERY_REVISION_HEADER: &str = "x-symforge-code-query-revision";
 const CODE_QUERY_REVISION: &str = "8";
+/// Every successful daemon response tied to a session names that session's
+/// current ACTIVE project id so the adapter mirror follows the daemon truth.
+pub(crate) const SESSION_ACTIVE_PROJECT_HEADER: &str = "x-symforge-session-active-project";
 
 fn check_code_query_revision(headers: &HeaderMap) -> anyhow::Result<()> {
     let revisions = headers.get_all(CODE_QUERY_REVISION_HEADER);
@@ -3141,6 +3157,9 @@ impl DaemonSessionClient {
             project_root: None,
             opened_roots: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
             active_root: std::sync::Arc::new(parking_lot::Mutex::new(None)),
+            active_observation: std::sync::Arc::new(parking_lot::Mutex::new(
+                ActiveProjectObservation::Confirmed,
+            )),
             activation_lane: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             daemon_started_at: None,
         }
@@ -3171,7 +3190,19 @@ impl DaemonSessionClient {
         }
         let mut roots = self.opened_roots.lock();
         if !roots.iter().any(|existing| existing == &root) {
-            roots.push(root);
+            roots.push(root.clone());
+            self.resolve_known_root_observation(&root);
+        }
+    }
+
+    /// A daemon response can name the active project just before the adapter
+    /// records its root (the default `index_folder` path). Once that root is
+    /// known, the pending id is resolved instead of staying refused forever.
+    fn resolve_known_root_observation(&self, root: &Path) {
+        let id = project_key(root);
+        let mut observation = self.active_observation.lock();
+        if matches!(&*observation, ActiveProjectObservation::Unresolved(active) if active == &id) {
+            *observation = ActiveProjectObservation::Confirmed;
         }
     }
 
@@ -3180,6 +3211,7 @@ impl DaemonSessionClient {
     /// active project after re-opening the working set. Recording `None`
     /// means home is active again.
     pub(crate) fn record_active_root(&self, root: PathBuf) {
+        self.resolve_known_root_observation(&root);
         *self.active_root.lock() = Some(root);
     }
 
@@ -3271,6 +3303,100 @@ impl DaemonSessionClient {
     /// immutable adapter HOME project.
     pub(crate) fn active_project_is_home(&self) -> bool {
         self.active_project_id() == self.project_id
+    }
+
+    /// Resolve the omitted-project selector only when the daemon's last
+    /// session response confirmed an active project this adapter can map to a
+    /// known root. Missing or unresolvable ids fail loudly instead of falling
+    /// back to adapter HOME.
+    pub(crate) fn active_project_selection(&self) -> Result<String, String> {
+        let observation = self.active_observation.lock().clone();
+        match observation {
+            ActiveProjectObservation::Confirmed => Ok(self.active_project_id()),
+            ActiveProjectObservation::Missing => Err(format!(
+                "Error: project_routing: daemon session response carried no active project id; refusing an omitted-project read instead of falling back to adapter HOME project '{}'. Restore daemon routing and retry.",
+                self.project_id
+            )),
+            ActiveProjectObservation::Unresolved(id) => Err(format!(
+                "Error: project_routing: daemon session active project '{id}' cannot be resolved from this adapter's open projects; refusing an omitted-project read instead of falling back to adapter HOME project '{}'. Restore daemon routing and retry.",
+                self.project_id
+            )),
+        }
+    }
+
+    fn known_root_for_project_id(&self, project_id: &str) -> Option<PathBuf> {
+        let mut roots = self.opened_roots.lock().clone();
+        if let Some(home) = self.project_root.clone() {
+            roots.push(home);
+        }
+        if let Some(active) = self.active_root.lock().clone() {
+            roots.push(active);
+        }
+        roots
+            .into_iter()
+            .find(|root| project_key(root) == project_id)
+    }
+
+    /// Adopt the session ACTIVE project id a daemon response carries. A
+    /// mismatch is logged once, naming both ids, before the mirror moves.
+    fn adopt_session_active_project_header(&self, headers: &reqwest::header::HeaderMap) {
+        let values: Vec<_> = headers
+            .get_all(SESSION_ACTIVE_PROJECT_HEADER)
+            .iter()
+            .collect();
+        let daemon_active = (values.len() == 1)
+            .then(|| values[0].to_str().ok())
+            .flatten()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let adapter_active = self.active_project_id();
+        let Some(daemon_active) = daemon_active else {
+            let mut observation = self.active_observation.lock();
+            if *observation != ActiveProjectObservation::Missing {
+                *observation = ActiveProjectObservation::Missing;
+                tracing::warn!(
+                    adapter_active_project = %adapter_active,
+                    "daemon session response carried no active project id; omitted-project reads will refuse"
+                );
+            }
+            return;
+        };
+        if daemon_active == adapter_active {
+            *self.active_observation.lock() = ActiveProjectObservation::Confirmed;
+            return;
+        }
+        if daemon_active == self.project_id {
+            *self.active_root.lock() = None;
+            *self.active_observation.lock() = ActiveProjectObservation::Confirmed;
+            tracing::warn!(
+                adapter_active_project = %adapter_active,
+                daemon_active_project = %daemon_active,
+                "daemon session active project differs from adapter mirror; adopting daemon active project"
+            );
+            return;
+        }
+        if let Some(root) = self.known_root_for_project_id(&daemon_active) {
+            *self.active_root.lock() = Some(root);
+            *self.active_observation.lock() = ActiveProjectObservation::Confirmed;
+            tracing::warn!(
+                adapter_active_project = %adapter_active,
+                daemon_active_project = %daemon_active,
+                "daemon session active project differs from adapter mirror; adopting daemon active project"
+            );
+            return;
+        }
+        let mut observation = self.active_observation.lock();
+        let changed = *observation != ActiveProjectObservation::Unresolved(daemon_active.clone());
+        *observation = ActiveProjectObservation::Unresolved(daemon_active.clone());
+        drop(observation);
+        if changed {
+            tracing::warn!(
+                adapter_active_project = %adapter_active,
+                daemon_active_project = %daemon_active,
+                "daemon session active project cannot be resolved from this adapter's known roots; omitted-project reads will refuse"
+            );
+        }
     }
 
     #[cfg(test)]
@@ -3582,6 +3708,7 @@ impl DaemonSessionClient {
             .with_context(|| format!("calling daemon tool '{tool_name}'"))?
             .error_for_status()
             .with_context(|| format!("daemon rejected tool '{tool_name}'"))?;
+        self.adopt_session_active_project_header(response.headers());
 
         // Task 7: the daemon's selected-project receipt arrives out-of-band as
         // a response header; parse the typed evidence and record it in the
@@ -3672,12 +3799,14 @@ impl DaemonSessionClient {
             "{}/v1/sessions/{}/heartbeat",
             self.base_url, self.session_id
         ));
-        apply_daemon_auth_header(request, self.auth_token.as_deref())
+        let response = apply_daemon_auth_header(request, self.auth_token.as_deref())
             .send()
             .await
             .context("sending daemon heartbeat")?
             .error_for_status()
-            .context("daemon heartbeat status")?
+            .context("daemon heartbeat status")?;
+        self.adopt_session_active_project_header(response.headers());
+        response
             .json::<HeartbeatResponse>()
             .await
             .context("daemon heartbeat body")
@@ -3748,6 +3877,7 @@ impl DaemonSessionClient {
         let response = response
             .error_for_status()
             .context("daemon code-query status")?;
+        self.adopt_session_active_project_header(response.headers());
         let reply = response
             .json::<crate::codemode::DaemonCodeQueryResponse>()
             .await
@@ -6214,7 +6344,39 @@ fn abort_watcher_task(
     aborted
 }
 
+/// Name the session's current ACTIVE project on every successful session
+/// response (tools, code-query, sidecar, heartbeat). Open-session and unknown
+/// sessions have no existing session to name.
+async fn attach_session_active_project_header(
+    State(state): State<SharedDaemonState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let session_id = request
+        .uri()
+        .path()
+        .strip_prefix("/v1/sessions/")
+        .and_then(|rest| rest.split('/').next())
+        .filter(|segment| !segment.is_empty() && *segment != "open")
+        .map(str::to_owned);
+    let mut response = next.run(request).await;
+    if let Some(session_id) = session_id
+        && let Some(active) = state
+            .sessions
+            .read()
+            .get(&session_id)
+            .map(|session| session.active_project_id.clone())
+        && let Ok(value) = axum::http::HeaderValue::from_str(&active)
+    {
+        response
+            .headers_mut()
+            .insert(SESSION_ACTIVE_PROJECT_HEADER, value);
+    }
+    response
+}
+
 pub fn build_router(state: SharedDaemonState) -> Router {
+    let state_for_active_project_header = Arc::clone(&state);
     Router::new()
         .route("/health", get(daemon_health_handler))
         .route("/v1/projects", get(list_projects_handler))
@@ -6289,6 +6451,10 @@ pub fn build_router(state: SharedDaemonState) -> Router {
         )
         .route("/v1/sessions/{session_id}", delete(close_session_handler))
         .with_state(state)
+        .layer(axum::middleware::from_fn_with_state(
+            state_for_active_project_header,
+            attach_session_active_project_header,
+        ))
 }
 
 pub async fn spawn_daemon(bind_host: &str) -> anyhow::Result<DaemonHandle> {

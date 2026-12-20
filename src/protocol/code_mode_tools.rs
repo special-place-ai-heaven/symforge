@@ -955,7 +955,14 @@ impl SymForgeServer {
                         ),
                     },
                     None => {
-                        let active_id = client.active_project_id();
+                        let active_id = match client.active_project_selection() {
+                            Ok(id) => id,
+                            Err(refusal) => {
+                                super::result_status::clear_project_evidence();
+                                return Ok(ResultStatus::new(OutcomeClass::InvalidRequest)
+                                    .into_call_tool_result(refusal));
+                            }
+                        };
                         (
                             (!client.active_project_is_home()).then(|| {
                                 format!(
@@ -998,6 +1005,14 @@ impl SymForgeServer {
                 operator_tools.clone(),
             )
             .await?;
+            if selector.is_none() {
+                let client = daemon_lock.read().await;
+                if let Err(refusal) = client.active_project_selection() {
+                    super::result_status::clear_project_evidence();
+                    return Ok(ResultStatus::new(OutcomeClass::InvalidRequest)
+                        .into_call_tool_result(refusal));
+                }
+            }
             if input_required_pending(&request_context) {
                 return Ok(confirmation_pending_result());
             }

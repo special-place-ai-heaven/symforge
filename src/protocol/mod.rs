@@ -1606,6 +1606,16 @@ impl SymForgeServer {
                 return Some(format!("Daemon proxy serialization failed: {error}"));
             }
         };
+        let omitted_project_selector = tool_name != "index_folder"
+            && value.get("project").is_none_or(serde_json::Value::is_null)
+            && value.get("projects").is_none_or(serde_json::Value::is_null);
+        if omitted_project_selector {
+            let client = daemon_lock.read().await;
+            if let Err(refusal) = client.active_project_selection() {
+                result_status::record_read_outcome(result_status::ReadOutcome::InvalidRequest);
+                return Some(refusal);
+            }
+        }
         let follows_absolute_path = value.get("project").is_none_or(serde_json::Value::is_null)
             && crate::codemode::read_routes::compatibility_read_op(tool_name)
                 .zip(value.as_object())
@@ -1676,7 +1686,19 @@ impl SymForgeServer {
                         }
                     }
                     Some(serde_json::Value::Null) | None => {
-                        let active_project_id = client.active_project_id();
+                        let active_project_id = if tool_name == "index_folder" {
+                            client.active_project_id()
+                        } else {
+                            match client.active_project_selection() {
+                                Ok(id) => id,
+                                Err(refusal) => {
+                                    result_status::record_read_outcome(
+                                        result_status::ReadOutcome::InvalidRequest,
+                                    );
+                                    return Some(refusal);
+                                }
+                            }
+                        };
                         (
                             (!client.active_project_is_home()).then(|| {
                                 format!(
@@ -1765,6 +1787,15 @@ impl SymForgeServer {
             .await
             {
                 Ok(Ok(result)) => {
+                    if omitted_project_selector
+                        && let Err(refusal) = client.active_project_selection()
+                    {
+                        result_status::clear_project_evidence();
+                        result_status::record_read_outcome(
+                            result_status::ReadOutcome::InvalidRequest,
+                        );
+                        return Some(refusal);
+                    }
                     if replay_guarded_write
                         && let Some(error) = replay_failure_result(tool_name, &result)
                     {
@@ -1975,6 +2006,15 @@ impl SymForgeServer {
             .await
             {
                 Ok(Ok(result)) => {
+                    if omitted_project_selector
+                        && let Err(refusal) = client.active_project_selection()
+                    {
+                        result_status::clear_project_evidence();
+                        result_status::record_read_outcome(
+                            result_status::ReadOutcome::InvalidRequest,
+                        );
+                        return Some(refusal);
+                    }
                     if replay_guarded_write
                         && let Some(error) = replay_failure_result(tool_name, &result)
                     {
@@ -3526,14 +3566,49 @@ mod tests {
         calls: Arc<AtomicUsize>,
         body: Arc<String>,
         read_outcome_header: Option<String>,
+        emit_active_project_header: bool,
+        active_project_header_override: Option<String>,
     }
 
     async fn fake_tool_handler(
+        AxumPath((_session_id, tool_name)): AxumPath<(String, String)>,
         State(state): State<FakeToolState>,
-        _body: axum::body::Bytes,
+        body: axum::body::Bytes,
     ) -> (HeaderMap, String) {
         state.calls.fetch_add(1, Ordering::Relaxed);
         let mut headers = HeaderMap::new();
+        let args =
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap_or(serde_json::Value::Null);
+        if state.emit_active_project_header {
+            let active = state
+                .active_project_header_override
+                .clone()
+                .unwrap_or_else(|| {
+                    args.get("project")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| {
+                            args.get(crate::daemon::PRIVATE_PROJECT_ROUTE_PIN)
+                                .and_then(serde_json::Value::as_str)
+                        })
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            (tool_name == "index_folder")
+                                .then(|| {
+                                    args.get("path").and_then(serde_json::Value::as_str).map(
+                                        |path| {
+                                            crate::daemon::project_key(std::path::Path::new(path))
+                                        },
+                                    )
+                                })
+                                .flatten()
+                        })
+                        .unwrap_or_else(|| "home-project-id".to_string())
+                });
+            headers.insert(
+                crate::daemon::SESSION_ACTIVE_PROJECT_HEADER,
+                HeaderValue::from_str(&active).expect("valid fake active header"),
+            );
+        }
         if let Some(outcome) = state.read_outcome_header {
             headers.insert(
                 result_status::READ_OUTCOME_HEADER,
@@ -3554,9 +3629,34 @@ mod tests {
         spawn_fake_tool_server_with_read_outcome_header(body, None).await
     }
 
+    async fn spawn_fake_tool_server_with_active(
+        body: &str,
+        active_header: Option<Option<&str>>,
+    ) -> (
+        String,
+        tokio::sync::oneshot::Sender<()>,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        spawn_fake_tool_server_with_options(body, None, active_header).await
+    }
+
     async fn spawn_fake_tool_server_with_read_outcome_header(
         body: &str,
         read_outcome_header: Option<&str>,
+    ) -> (
+        String,
+        tokio::sync::oneshot::Sender<()>,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        spawn_fake_tool_server_with_options(body, read_outcome_header, None).await
+    }
+
+    async fn spawn_fake_tool_server_with_options(
+        body: &str,
+        read_outcome_header: Option<&str>,
+        active_header: Option<Option<&str>>,
     ) -> (
         String,
         tokio::sync::oneshot::Sender<()>,
@@ -3572,6 +3672,8 @@ mod tests {
             calls: Arc::clone(&calls),
             body: Arc::new(body.to_string()),
             read_outcome_header: read_outcome_header.map(str::to_string),
+            emit_active_project_header: !matches!(active_header, Some(None)),
+            active_project_header_override: active_header.flatten().map(str::to_string),
         };
         let app = Router::new()
             .route(
@@ -3703,21 +3805,27 @@ mod tests {
     async fn blocking_index_folder_handler(
         State(state): State<BlockingIndexFolderState>,
         Json(args): Json<serde_json::Value>,
-    ) -> String {
+    ) -> (HeaderMap, String) {
         let call = state.calls.fetch_add(1, Ordering::SeqCst);
-        state.paths.lock().push(
-            args.get("path")
-                .and_then(serde_json::Value::as_str)
-                .expect("index_folder path")
-                .to_string(),
-        );
+        let path = args
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .expect("index_folder path")
+            .to_string();
+        state.paths.lock().push(path.clone());
         if call == 0 {
             state.first_entered.notify_one();
             state.release_first.notified().await;
         } else {
             state.second_entered.notify_one();
         }
-        "Indexed 0 files, 0 symbols.".to_string()
+        let mut headers = HeaderMap::new();
+        let active = crate::daemon::project_key(std::path::Path::new(&path));
+        headers.insert(
+            crate::daemon::SESSION_ACTIVE_PROJECT_HEADER,
+            HeaderValue::from_str(&active).expect("valid fake active header"),
+        );
+        (headers, "Indexed 0 files, 0 symbols.".to_string())
     }
 
     async fn spawn_blocking_index_folder_server() -> (
@@ -3776,6 +3884,10 @@ mod tests {
         let project = args
             .get("project")
             .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                args.get(crate::daemon::PRIVATE_PROJECT_ROUTE_PIN)
+                    .and_then(serde_json::Value::as_str)
+            })
             .unwrap_or("<daemon-home>");
         let evidence_project = state
             .evidence_project_override
@@ -3808,6 +3920,31 @@ mod tests {
             freshness: None,
         };
         let mut headers = HeaderMap::new();
+        let active_header = args
+            .get("project")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                args.get(crate::daemon::PRIVATE_PROJECT_ROUTE_PIN)
+                    .and_then(serde_json::Value::as_str)
+            })
+            .map(str::to_owned)
+            .filter(|id| id == "home-project-id" || id.starts_with("project-v1-"))
+            .or_else(|| {
+                (tool_name == "index_folder")
+                    .then(|| {
+                        args.get("path")
+                            .and_then(serde_json::Value::as_str)
+                            .map(|path| crate::daemon::project_key(std::path::Path::new(path)))
+                    })
+                    .flatten()
+            })
+            .unwrap_or_else(|| "home-project-id".to_string());
+        if let Some(active) = Some(active_header) {
+            headers.insert(
+                crate::daemon::SESSION_ACTIVE_PROJECT_HEADER,
+                HeaderValue::from_str(&active).expect("valid fake active header"),
+            );
+        }
         if state.malformed_evidence_for_tool.as_deref() == Some(tool_name.as_str()) {
             headers.insert(
                 crate::protocol::result_status::PROJECT_EVIDENCE_HEADER,
@@ -3921,7 +4058,7 @@ mod tests {
         AxumPath((_session_id, tool_name)): AxumPath<(String, String)>,
         State(state): State<FailingAskThenEchoState>,
         Json(args): Json<serde_json::Value>,
-    ) -> Result<String, StatusCode> {
+    ) -> Result<(HeaderMap, String), StatusCode> {
         state
             .requests
             .lock()
@@ -3935,8 +4072,20 @@ mod tests {
         let project = args
             .get("project")
             .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                args.get(crate::daemon::PRIVATE_PROJECT_ROUTE_PIN)
+                    .and_then(serde_json::Value::as_str)
+            })
             .unwrap_or("<daemon-active>");
-        Ok(format!("selected-project={project}; tool={tool_name}"))
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            crate::daemon::SESSION_ACTIVE_PROJECT_HEADER,
+            HeaderValue::from_str(project).expect("valid fake active header"),
+        );
+        Ok((
+            headers,
+            format!("selected-project={project}; tool={tool_name}"),
+        ))
     }
 
     async fn spawn_failing_ask_then_echo_server() -> (
@@ -4556,6 +4705,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn daemon_proxy_refuses_omitted_read_when_response_omits_or_unresolves_active_project() {
+        for (active_header, expected) in [
+            (None, "carried no active project id"),
+            (
+                Some("project-v1-unknown-active-project"),
+                "cannot be resolved from this adapter's open projects",
+            ),
+        ] {
+            let (base_url, shutdown, calls, server_task) =
+                spawn_fake_tool_server_with_active("daemon-ok", Some(active_header)).await;
+            let daemon_client = crate::daemon::DaemonSessionClient::new_for_test(
+                base_url,
+                "home-project-id".to_string(),
+                "session-id".to_string(),
+                "home-project".to_string(),
+            );
+            let server = SymForgeServer::new_daemon_proxy(daemon_client);
+            let result = server
+                .proxy_tool_call("health", &serde_json::json!({}))
+                .await
+                .expect("fake daemon responds");
+            assert!(
+                result.contains(expected)
+                    && result.contains("refusing an omitted-project read")
+                    && result.contains("adapter HOME project 'home-project-id'"),
+                "omitted read must refuse loudly for active_header={active_header:?}: {result}"
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            let _ = shutdown.send(());
+            server_task.await.expect("fake daemon server task");
+        }
+    }
+
+    #[tokio::test]
     async fn daemon_proxy_facade_calls_fail_closed_on_missing_or_malformed_outcome_header() {
         let _surface = crate::protocol::surface_probe::SurfaceEnvVarGuard::set(
             "SYMFORGE_SURFACE",
@@ -5043,9 +5226,9 @@ mod tests {
         let (base_url, shutdown, calls, server_task) = spawn_fake_tool_server("daemon-ok").await;
         let daemon_client = crate::daemon::DaemonSessionClient::new_for_test(
             base_url,
-            "project-id".to_string(),
+            "home-project-id".to_string(),
             "session-id".to_string(),
-            "project-name".to_string(),
+            "home-project".to_string(),
         );
         let server = SymForgeServer::new_daemon_proxy(daemon_client);
         server.daemon_degraded.lock().degraded = true;
