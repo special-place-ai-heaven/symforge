@@ -674,14 +674,16 @@ enum PollStep {
 /// The decision the poll loop takes every iteration, shared by the loop and its regression
 /// tests. `periodic_writes` counts the periodic writes logged since the change, `marker_in_snapshot`
 /// is whether the reconciled marker is in the snapshot (only read when a write was logged), and
-/// `failures` are the periodic failure lines logged since the change.
+/// `failures` are the periodic failure lines logged since the change. An unexpected failure is
+/// rejected first, so a landed write in the same poll cannot hide it.
 fn poll_step(periodic_writes: usize, marker_in_snapshot: bool, failures: &[String]) -> PollStep {
-    if periodic_writes > 0 && marker_in_snapshot {
-        return PollStep::Landed;
+    if let Some(other) = failures.iter().find(|line| !is_by_design_refusal(line)) {
+        return PollStep::Failed(other.clone());
     }
-    match failures.iter().find(|line| !is_by_design_refusal(line)) {
-        Some(other) => PollStep::Failed(other.clone()),
-        None => PollStep::KeepPolling,
+    if periodic_writes > 0 && marker_in_snapshot {
+        PollStep::Landed
+    } else {
+        PollStep::KeepPolling
     }
 }
 
