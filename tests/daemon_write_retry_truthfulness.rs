@@ -1402,7 +1402,7 @@ async fn run_write_case(op: WriteOp) -> Option<WriteCaseResult> {
             "nested code_execute checkpoint".to_string(),
         ),
     };
-    let mut cur_params = params;
+    let cur_params = params;
     if let Some(probe) = probe_path.clone() {
         harness
             .relay()
@@ -1431,42 +1431,11 @@ async fn run_write_case(op: WriteOp) -> Option<WriteCaseResult> {
             _ => unreachable!(),
         },
     };
-    let reply = if matches!(op, WriteOp::CurateKnowledge) {
-        let mut attempt = 0;
-        loop {
-            let reply = harness.mcp.call(tool_name, cur_params.clone()).await;
-            harness
-                .relay()
-                .wait_upstream_idle(Duration::from_secs(10))
-                .await;
-            let policy = harness.project.path().join(".symforge-knowledge.toml");
-            let applied = std::fs::read_to_string(&policy)
-                .map(|text| text.contains("entry-gate-k-retry-truthfulness"))
-                .unwrap_or(false);
-            if applied || !reply.text.contains("stale_review_hash") || attempt >= 4 {
-                break reply;
-            }
-            attempt += 1;
-            cur_params = curate_apply_params(
-                &mut harness.mcp,
-                harness.project.path(),
-                harness.session.project_id(),
-            )
-            .await;
-            cur_params["idempotency_key"] =
-                json!(format!("retry-truthfulness-curate-{}", attempt + 1));
-            harness
-                .relay()
-                .add_rule(endpoint_suffix, FaultAction::DropAfterCommit, None);
-        }
-    } else {
-        let reply = harness.mcp.call(tool_name, cur_params).await;
-        harness
-            .relay()
-            .wait_upstream_idle(Duration::from_secs(10))
-            .await;
-        reply
-    };
+    let reply = harness.mcp.call(tool_name, cur_params).await;
+    harness
+        .relay()
+        .wait_upstream_idle(Duration::from_secs(10))
+        .await;
     let entries = harness.relay().entries();
     if matches!(op, WriteOp::SecretRemediate)
         && target_entries(&entries, endpoint_suffix).is_empty()
