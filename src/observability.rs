@@ -247,7 +247,7 @@ fn init_tracing_with_daemon_log(file_writer: Option<DaemonLogWriter>) -> Result<
 
 pub(crate) fn register_daemon_log_secret(secret: &str) {
     if let Some(log) = DAEMON_LOG.get() {
-        log.register_secret(secret);
+        log.register_secret(&secret);
     }
 }
 
@@ -331,7 +331,7 @@ mod tests {
         assert!(contents.contains("PANIC"), "{contents}");
         assert!(contents.contains("hook marker"), "{contents}");
         assert!(
-            !contents.contains(secret),
+            !contents.contains(&secret),
             "secret must be redacted: {contents}"
         );
         assert!(contents.contains("[REDACTED]"), "{contents}");
