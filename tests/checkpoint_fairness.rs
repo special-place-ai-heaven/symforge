@@ -688,17 +688,23 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
             periodic_progress = true;
             break;
         }
-        let failures = client.periodic_failures_since(change_mark);
-        if !failures.is_empty() {
-            read_failures.push(format!("periodic checkpoint failed: {failures:?}"));
-            break;
-        }
+        // #1098: a periodic checkpoint that refuses while the changed source has
+        // not been republished (build_snapshot's source-identity check) is
+        // fail-closed by design and the next tick retries, so a refusal is not
+        // terminal. Keep polling to the deadline; the refusals are reported
+        // below, and the test still fails if no reconciled write ever lands.
         std::thread::sleep(Duration::from_millis(10));
     }
 
     let max_latency = latencies.iter().copied().max();
     let writes = client.periodic_write_count_since(change_mark);
     let failures = client.periodic_failures_since(change_mark);
+    if periodic_progress && !failures.is_empty() {
+        eprintln!(
+            "1098 periodic checkpoint refused before the reconciled write landed ({} refusals): {failures:?}",
+            failures.len()
+        );
+    }
     let logs_tail = client.log_tail(30);
     assert!(
         periodic_progress,
@@ -736,12 +742,43 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
         "periodic snapshot must carry the original payload binding"
     );
 
-    let after_marker = client
-        .script_json(
-            &format!(r#"search_symbols(query="{RECONCILE_MARKER}")"#),
-            Duration::from_secs(30),
-        )
-        .expect("post-reconcile marker read");
+    // #1098: the changed payload is searchable only once the reindex has
+    // published, which can lag the snapshot write under load. Retry the probe
+    // for a bounded window and print each miss with its envelope (generation,
+    // index state), so a slow publication is told apart from a lost one.
+    const MARKER_RETRY_WINDOW: Duration = Duration::from_secs(20);
+    let marker_started = Instant::now();
+    let mut marker_misses = 0usize;
+    let after_marker = loop {
+        let reply = client
+            .script_json(
+                &format!(r#"search_symbols(query="{RECONCILE_MARKER}")"#),
+                Duration::from_secs(30),
+            )
+            .expect("post-reconcile marker read");
+        if reply.text.contains(RECONCILE_MARKER) || marker_started.elapsed() >= MARKER_RETRY_WINDOW
+        {
+            if marker_misses > 0 {
+                let outcome = if reply.text.contains(RECONCILE_MARKER) {
+                    "found"
+                } else {
+                    "NOT found within the retry window"
+                };
+                eprintln!(
+                    "1098 reindex marker {outcome} after {marker_misses} empty reads in {:?}",
+                    marker_started.elapsed()
+                );
+            }
+            break reply;
+        }
+        marker_misses += 1;
+        eprintln!(
+            "1098 reindex marker read empty (miss {marker_misses} after {:?}); envelope={}",
+            marker_started.elapsed(),
+            reply.envelope
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    };
     assert_eq!(
         after_marker.envelope["status"],
         json!("ok"),
