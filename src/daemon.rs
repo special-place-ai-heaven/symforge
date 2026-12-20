@@ -24910,4 +24910,44 @@ mod tests {
         assert_eq!(published.local_empty_reason, None);
         assert!(!job.background.failed.load(Ordering::Acquire));
     }
+
+    #[test]
+    fn record_opened_root_does_not_confirm_unresolved_active_without_active_move() {
+        let home = TempDir::new().expect("control home");
+        let control = ControlStateDir::new(home.path().to_path_buf());
+        let client = DaemonSessionClient::new_with_auth_token(
+            "http://127.0.0.1:1".to_string(),
+            "home-project-id".to_string(),
+            "session-id".to_string(),
+            "home-project".to_string(),
+            None,
+            control,
+        );
+        let other = TempDir::new().expect("other project");
+        let other_root = other.path().canonicalize().expect("canonical other");
+        let other_id = project_key(&other_root);
+        *client.active_observation.lock() = ActiveProjectObservation::Unresolved(other_id.clone());
+        assert!(client.active_project_selection().is_err());
+
+        client.record_opened_root(other_root.clone());
+        assert!(
+            matches!(
+                &*client.active_observation.lock(),
+                ActiveProjectObservation::Unresolved(id) if id == &other_id
+            ),
+            "record_opened_root(add:true) must not confirm an unresolved active id without an active_root move"
+        );
+        assert!(client.active_project_selection().is_err());
+
+        client.record_active_root(other_root.clone());
+        assert_eq!(
+            client.active_project_selection().as_deref(),
+            Ok(other_id.as_str()),
+            "a real active_root move confirms the matching id"
+        );
+        assert_eq!(
+            client.active_root.lock().as_deref(),
+            Some(other_root.as_path())
+        );
+    }
 }

@@ -4761,6 +4761,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn daemon_proxy_omitted_write_with_missing_or_unresolved_active_header_returns_applied_result()
+     {
+        for active_header in [None, Some("project-v1-unknown-active-project")] {
+            let (base_url, shutdown, calls, server_task) =
+                spawn_fake_tool_server_with_active("write-applied", Some(active_header)).await;
+            let daemon_client = crate::daemon::DaemonSessionClient::new_for_test(
+                base_url,
+                "home-project-id".to_string(),
+                "session-id".to_string(),
+                "home-project".to_string(),
+            );
+            let server = SymForgeServer::new_daemon_proxy(daemon_client);
+            let result = server
+                .proxy_tool_call("checkpoint_now", &serde_json::json!({}))
+                .await;
+            assert_eq!(
+                result.as_deref(),
+                Some("write-applied"),
+                "an applied omitted-project write must not be reported as a refused read (active_header={active_header:?}): {result:?}"
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            let _ = shutdown.send(());
+            server_task.await.expect("fake daemon server task");
+        }
+    }
+
+    #[tokio::test]
     async fn daemon_proxy_facade_calls_fail_closed_on_missing_or_malformed_outcome_header() {
         let _surface = crate::protocol::surface_probe::SurfaceEnvVarGuard::set(
             "SYMFORGE_SURFACE",
