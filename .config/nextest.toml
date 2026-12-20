@@ -138,11 +138,3 @@ success-output = "immediate"
 [[profile.default.overrides]]
 filter = "binary(checkpoint_fairness) and test(=slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads)"
 success-output = "immediate"
-
-# replay1135 private temporary overlay: one isolated, no-retry execution per state and explicit logs.
-[[profile.default.overrides]]
-filter = "binary(checkpoint_fairness) and test(/^replay_1135_/)"
-test-group = "serial-checkpoint-fairness"
-threads-required = "num-test-threads"
-retries = 0
-success-output = "immediate"
