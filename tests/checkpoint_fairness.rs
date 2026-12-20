@@ -642,6 +642,27 @@ fn release_barrier(directory: &Path, stage: &str) {
         .unwrap_or_else(|error| panic!("release checkpoint barrier stage {stage:?}: {error}"));
 }
 
+/// The one periodic-checkpoint refusal that is fail-closed by design:
+/// `build_snapshot` (src/live_index/persist.rs) bails with this text while the
+/// changed source is not yet republished, and the next tick retries.
+const BY_DESIGN_REFUSAL: &str =
+    "source identity or version advanced while the published generation was checkpointed";
+
+fn is_by_design_refusal(failure_line: &str) -> bool {
+    failure_line.contains(BY_DESIGN_REFUSAL)
+}
+
+#[test]
+fn only_the_source_identity_refusal_is_tolerated() {
+    assert!(is_by_design_refusal(
+        "WARN periodic checkpoint failed: source identity or version advanced while the published generation was checkpointed"
+    ));
+    assert!(!is_by_design_refusal(
+        "WARN periodic checkpoint failed: injected disk full while writing the checkpoint"
+    ));
+    assert!(!is_by_design_refusal("WARN periodic checkpoint failed: "));
+}
+
 #[test]
 fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
     let _serial = serial_guard();
@@ -690,9 +711,17 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
         }
         // #1098: a periodic checkpoint that refuses while the changed source has
         // not been republished (build_snapshot's source-identity check) is
-        // fail-closed by design and the next tick retries, so a refusal is not
-        // terminal. Keep polling to the deadline; the refusals are reported
-        // below, and the test still fails if no reconciled write ever lands.
+        // fail-closed by design and the next tick retries, so that refusal alone
+        // is not terminal. Any other periodic checkpoint failure still fails the
+        // test at once, with its text. The tolerated refusals are reported below,
+        // and the test still fails if no reconciled write ever lands.
+        let failures = client.periodic_failures_since(change_mark);
+        if let Some(other) = failures.iter().find(|line| !is_by_design_refusal(line)) {
+            read_failures.push(format!(
+                "periodic checkpoint failed for a reason other than the by-design source-identity refusal: {other}"
+            ));
+            break;
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
 
@@ -742,13 +771,15 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
         "periodic snapshot must carry the original payload binding"
     );
 
-    // #1098: the changed payload is searchable only once the reindex has
-    // published, which can lag the snapshot write under load. Retry the probe
-    // for a bounded window and print each miss with its envelope (generation,
-    // index state), so a slow publication is told apart from a lost one.
+    // #1098: the periodic snapshot already carries the marker, so the live
+    // generation had it. An empty read right afterwards is the open #1098
+    // question (a read that does not see a write that was already published),
+    // not something to retry into a pass. The bounded wait only classifies the
+    // gap (slow publication vs lost), and the test then FAILS on any miss with
+    // every envelope in the message, so a run that hits the gap is never green.
     const MARKER_RETRY_WINDOW: Duration = Duration::from_secs(20);
     let marker_started = Instant::now();
-    let mut marker_misses = 0usize;
+    let mut miss_log: Vec<String> = Vec::new();
     let after_marker = loop {
         let reply = client
             .script_json(
@@ -758,25 +789,27 @@ fn slow_periodic_dismissal_reconcile_does_not_block_code_mode_reads() {
             .expect("post-reconcile marker read");
         if reply.text.contains(RECONCILE_MARKER) || marker_started.elapsed() >= MARKER_RETRY_WINDOW
         {
-            if marker_misses > 0 {
+            if !miss_log.is_empty() {
                 let outcome = if reply.text.contains(RECONCILE_MARKER) {
-                    "found"
+                    "FOUND"
                 } else {
                     "NOT found within the retry window"
                 };
-                eprintln!(
-                    "1098 reindex marker {outcome} after {marker_misses} empty reads in {:?}",
-                    marker_started.elapsed()
+                panic!(
+                    "#1098: the reindexed marker read was empty {} time(s) although the periodic snapshot already carried it; marker {outcome} after {:?}. Misses:\n{}",
+                    miss_log.len(),
+                    marker_started.elapsed(),
+                    miss_log.join("\n")
                 );
             }
             break reply;
         }
-        marker_misses += 1;
-        eprintln!(
-            "1098 reindex marker read empty (miss {marker_misses} after {:?}); envelope={}",
+        miss_log.push(format!(
+            "miss {} after {:?}; envelope={}",
+            miss_log.len() + 1,
             marker_started.elapsed(),
             reply.envelope
-        );
+        ));
         std::thread::sleep(Duration::from_millis(500));
     };
     assert_eq!(
