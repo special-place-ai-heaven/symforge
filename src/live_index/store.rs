@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, Weak, mpsc};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 #[cfg(test)]
@@ -2418,14 +2418,126 @@ pub struct PreUpdateSnapshot {
     pub symbols: Vec<PreUpdateSymbol>,
 }
 
-pub(crate) enum PublishedContent {
+pub(crate) enum PreUpdateCommit {
+    Taken,
+    WriterBusy,
+    ProjectMoved,
+    Missing,
+    Superseded,
+}
+
+/// A published file and the matching pre-update snapshot, borrowed without
+/// consuming the snapshot. The replacement fence travels with the clone so a
+/// receiver can commit it only after its work succeeds.
+pub(crate) enum PublishedContentPeek {
     WriterBusy,
     NotPublished,
+    Superseded,
     ProjectMoved,
     Published {
         published: Arc<PublishedGeneration>,
-        pre_update: Option<PreUpdateSnapshot>,
+        pre_update: Option<(PreUpdateSnapshot, PublicationFence)>,
     },
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImpactPublishPoint {
+    BeforeSettle,
+    AfterSettle,
+}
+
+#[cfg(test)]
+type TestImpactPublishGate = (usize, ImpactPublishPoint, Box<dyn FnOnce() + Send>);
+
+#[cfg(test)]
+static TEST_IMPACT_PUBLISH_GATES: std::sync::Mutex<Vec<TestImpactPublishGate>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Removes any gate of this index that no publication reached.
+#[cfg(test)]
+pub(crate) struct TestImpactPublishGateGuard(usize);
+
+#[cfg(test)]
+impl Drop for TestImpactPublishGateGuard {
+    fn drop(&mut self) {
+        TEST_IMPACT_PUBLISH_GATES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(handle, ..)| *handle != self.0);
+    }
+}
+
+/// Runs `gate` once, inside the next publication of `shared`, while it holds
+/// the path registry.
+#[cfg(test)]
+pub(crate) fn set_test_impact_publish_gate(
+    shared: &SharedIndex,
+    point: ImpactPublishPoint,
+    gate: Box<dyn FnOnce() + Send>,
+) -> TestImpactPublishGateGuard {
+    let handle = Arc::as_ptr(shared) as usize;
+    TEST_IMPACT_PUBLISH_GATES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((handle, point, gate));
+    TestImpactPublishGateGuard(handle)
+}
+
+#[cfg(test)]
+fn run_test_impact_publish_gate(handle: &SharedIndexHandle, point: ImpactPublishPoint) {
+    let handle = std::ptr::from_ref(handle) as usize;
+    let gate = {
+        let mut gates = TEST_IMPACT_PUBLISH_GATES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gates
+            .iter()
+            .position(|(of, at, _)| *of == handle && *at == point)
+            .map(|index| gates.remove(index).2)
+    };
+    if let Some(gate) = gate {
+        gate();
+    }
+}
+
+pub(crate) struct ImpactPathTicket {
+    path: String,
+    expires_at: Instant,
+    observation: OnceLock<ImpactPathObservation>,
+}
+
+struct ImpactPathVersions {
+    versions: HashMap<String, Weak<AtomicU64>>,
+    pending: mpsc::Receiver<Option<Weak<ImpactPathTicket>>>,
+}
+
+/// Path version at hook entry, retained only while a request or its note exists.
+#[derive(Clone, Debug)]
+pub(crate) struct ImpactPathObservation {
+    version: Arc<AtomicU64>,
+    observed_version: u64,
+    observed_hash: Option<String>,
+}
+
+impl PartialEq for ImpactPathObservation {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.version, &other.version)
+            && self.observed_version == other.observed_version
+            && self.observed_hash == other.observed_hash
+    }
+}
+
+impl Eq for ImpactPathObservation {}
+
+impl ImpactPathObservation {
+    fn expected_version(&self, hash: &str) -> u64 {
+        self.observed_version + u64::from(self.observed_hash.as_deref() != Some(hash))
+    }
+
+    pub(crate) fn is_superseded(&self, hash: &str) -> bool {
+        self.version.load(Ordering::Acquire) > self.expected_version(hash)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2451,6 +2563,19 @@ fn pre_update_snapshot(existing: &IndexedFile) -> PreUpdateSnapshot {
     }
 }
 
+/// Compare the published inputs to file impact, including symbols on a reparse
+/// of the same content. Shared rows need no symbol comparison.
+fn impact_file_changed(before: Option<&IndexedFile>, after: Option<&IndexedFile>) -> bool {
+    match (before, after) {
+        (Some(before), Some(after)) => {
+            !std::ptr::eq(before, after)
+                && (before.content_hash != after.content_hash || before.symbols != after.symbols)
+        }
+        (None, None) => false,
+        _ => true,
+    }
+}
+
 /// What a full reload does with the per-file `analyze_file_impact` baselines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreUpdateRetention {
@@ -2462,7 +2587,7 @@ enum PreUpdateRetention {
 
 /// The slot updates [`SharedIndexHandle::update_file`] and the watcher's
 /// removals would have made for every file a full reload replaced: the prior
-/// image of a file whose bytes changed, and a cleared slot for a removed or
+/// image of changed file impact inputs, and a cleared slot for a removed or
 /// newly admitted file. Untouched files are absent, so their slots survive.
 fn changed_file_baselines(
     previous: &LiveIndex,
@@ -2471,7 +2596,7 @@ fn changed_file_baselines(
     let mut baselines: Vec<_> = next
         .all_files()
         .filter_map(|(path, file)| match previous.get_file(path) {
-            Some(prior) if prior.content_hash == file.content_hash => None,
+            Some(prior) if !impact_file_changed(Some(prior), Some(file)) => None,
             Some(prior) => Some((path.clone(), Some(pre_update_snapshot(prior)))),
             None => Some((path.clone(), None)),
         })
@@ -2577,6 +2702,8 @@ pub struct SharedIndexHandle {
     /// the index entry is replaced. Consumed (take) by `analyze_file_impact` to
     /// compute accurate diffs even when the watcher re-indexes before the hook fires.
     pre_update_snapshots: Mutex<HashMap<String, StoredPreUpdateSnapshot>>,
+    impact_path_versions: Mutex<ImpactPathVersions>,
+    pending_impact_paths: mpsc::Sender<Option<Weak<ImpactPathTicket>>>,
     /// Single-flights P1 local-ref/worktree reconcile. A reconcile pass reads the
     /// latest git topology, so two overlapping passes are redundant AND unsafe: the
     /// older pass's deletion step, working from a stale `local_branch_refs`
@@ -2886,6 +3013,7 @@ impl SharedIndexHandle {
                 publication_started.elapsed()
             );
         }
+        let (pending_impact_paths, pending) = mpsc::channel();
         Self {
             reload_progress: ReloadProgressSink::default(),
             live: ArcSwap::new(live),
@@ -2914,6 +3042,11 @@ impl SharedIndexHandle {
             git_temporal: ArcSwap::new(temporal),
             git_temporal_jobs: Mutex::new(super::git_temporal::GitTemporalJobQueue::default()),
             pre_update_snapshots: Mutex::new(HashMap::new()),
+            impact_path_versions: Mutex::new(ImpactPathVersions {
+                versions: HashMap::new(),
+                pending,
+            }),
+            pending_impact_paths,
             ref_reconcile_lock: Mutex::new(()),
             self_weak: OnceLock::new(),
             defer_cold_knowledge: AtomicBool::new(false),
@@ -3900,34 +4033,128 @@ impl SharedIndexHandle {
         self.publications.subscribe()
     }
 
-    pub(crate) fn take_pre_update_for_published_content(
+    pub(crate) fn queue_impact_path_observation(
+        &self,
+        path: &str,
+        expires_at: Instant,
+    ) -> Arc<ImpactPathTicket> {
+        let ticket = Arc::new(ImpactPathTicket {
+            path: path.to_owned(),
+            expires_at,
+            observation: OnceLock::new(),
+        });
+        self.pending_impact_paths
+            .send(Some(Arc::downgrade(&ticket)))
+            .expect("the index owns the impact registration receiver");
+        ticket
+    }
+
+    pub(crate) fn finish_impact_path_observation(
+        &self,
+        ticket: &ImpactPathTicket,
+    ) -> Option<ImpactPathObservation> {
+        let mut paths = self.impact_path_versions.lock();
+        if ticket.observation.get().is_none() {
+            paths
+                .versions
+                .retain(|_, version| version.strong_count() != 0);
+            self.settle_pending_impact_paths(&mut paths, &self.published_generation());
+        }
+        if Instant::now() >= ticket.expires_at {
+            return None;
+        }
+        Some(
+            ticket
+                .observation
+                .get()
+                .expect("the queued impact ticket precedes this worker's marker")
+                .clone(),
+        )
+    }
+
+    fn settle_pending_impact_paths(
+        &self,
+        paths: &mut ImpactPathVersions,
+        published: &PublishedGeneration,
+    ) {
+        // The sender never waits for the registry lock. With the sole receiver
+        // under that lock, the marker cuts a finite batch: any later tickets
+        // for a publisher's batch will be settled against the new publication.
+        self.pending_impact_paths
+            .send(None)
+            .expect("the index owns the impact registration receiver");
+        while let Some(ticket) = paths
+            .pending
+            .try_recv()
+            .expect("the receiver can read through its queued marker")
+        {
+            let Some(ticket) = ticket.upgrade() else {
+                continue;
+            };
+            if Instant::now() >= ticket.expires_at {
+                continue;
+            }
+            let version = paths
+                .versions
+                .get(&ticket.path)
+                .and_then(Weak::upgrade)
+                .unwrap_or_else(|| {
+                    let version = Arc::new(AtomicU64::new(0));
+                    paths
+                        .versions
+                        .insert(ticket.path.clone(), Arc::downgrade(&version));
+                    version
+                });
+            ticket
+                .observation
+                .set(ImpactPathObservation {
+                    observed_version: version.load(Ordering::Relaxed),
+                    observed_hash: published
+                        .live
+                        .files
+                        .get(&ticket.path)
+                        .map(|file| file.content_hash.clone()),
+                    version,
+                })
+                .expect("each impact ticket is queued and settled once");
+        }
+    }
+
+    /// Read the current published file and clone its pre-update snapshot while
+    /// holding the same writer lock. This leaves
+    /// the slot available until a receiving handler conditionally commits it.
+    pub(crate) fn peek_pre_update_for_published_content(
         &self,
         path: &str,
         expected_gen: u64,
         content_hash: &str,
+        observation: Option<&ImpactPathObservation>,
         wait: Duration,
-    ) -> PublishedContent {
+    ) -> PublishedContentPeek {
         let Some(_wg) = self.write_mutex.try_lock_for(wait) else {
-            return PublishedContent::WriterBusy;
+            return PublishedContentPeek::WriterBusy;
         };
         if self.project_generation.load(Ordering::Acquire) != expected_gen {
-            return PublishedContent::ProjectMoved;
+            return PublishedContentPeek::ProjectMoved;
         }
         let published = self.published_generation();
+        if observation.is_some_and(|observation| observation.is_superseded(content_hash)) {
+            return PublishedContentPeek::Superseded;
+        }
         if published
             .live
             .files
             .get(path)
             .is_none_or(|file| file.content_hash != content_hash)
         {
-            return PublishedContent::NotPublished;
+            return PublishedContentPeek::NotPublished;
         }
         let pre_update = self
             .pre_update_snapshots
             .lock()
-            .remove(path)
-            .map(|stored| stored.snapshot);
-        PublishedContent::Published {
+            .get(path)
+            .map(|stored| (stored.snapshot.clone(), stored.replacement));
+        PublishedContentPeek::Published {
             published,
             pre_update,
         }
@@ -4544,7 +4771,7 @@ impl SharedIndexHandle {
         if let Some(baselines) = baselines {
             let replacement = self.publication_fence();
             for (path, snapshot) in baselines {
-                self.record_pre_update_snapshot_for_publication(&path, snapshot, replacement);
+                self.record_pre_update_snapshot_for_publication(&path, snapshot, None, replacement);
             }
         }
         // Recorded only now that these verdicts are installed: every early
@@ -4566,10 +4793,20 @@ impl SharedIndexHandle {
         &self,
         path: &str,
         snapshot: Option<PreUpdateSnapshot>,
+        previous: Option<&IndexedFile>,
         replacement: PublicationFence,
     ) -> bool {
-        let snapshot_created = snapshot.is_some();
         let mut snapshots = self.pre_update_snapshots.lock();
+        // Keep the existing baseline and fence when the impact inputs are
+        // unchanged. An explicit update can still fill an empty slot.
+        if previous.is_some() && snapshots.contains_key(path) {
+            let published = self.published_generation();
+            let after = published.live.files.get(path).map(|file| file.as_ref());
+            if !impact_file_changed(previous, after) {
+                return false;
+            }
+        }
+        let snapshot_created = snapshot.is_some();
         if let Some(snapshot) = snapshot {
             snapshots.insert(
                 path.to_string(),
@@ -4619,7 +4856,8 @@ impl SharedIndexHandle {
         let path_clone = path.clone();
         // Capture pre-update symbols so analyze_file_impact can diff correctly
         // even when the watcher re-indexes before the hook fires.
-        let pre_update = current.get_file(&path).map(pre_update_snapshot);
+        let previous = current.get_file(&path);
+        let pre_update = previous.map(pre_update_snapshot);
         let mut live = (*current).clone();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             live.update_file(path, file);
@@ -4631,6 +4869,7 @@ impl SharedIndexHandle {
                 self.record_pre_update_snapshot_for_publication(
                     &path_clone,
                     pre_update,
+                    previous,
                     replacement,
                 );
             }
@@ -4674,7 +4913,8 @@ impl SharedIndexHandle {
         let current = self.live.load_full();
         // Capture pre-update symbols so analyze_file_impact can diff correctly
         // even when the watcher re-indexes before the hook fires.
-        let pre_update = current.get_file(path).map(pre_update_snapshot);
+        let previous = current.get_file(path);
+        let pre_update = previous.map(pre_update_snapshot);
         let mut live = (*current).clone();
         let path_owned = path.to_string();
         let path_clone = path_owned.clone();
@@ -4688,6 +4928,7 @@ impl SharedIndexHandle {
                 self.record_pre_update_snapshot_for_publication(
                     &path_clone,
                     pre_update,
+                    previous,
                     replacement,
                 );
             }
@@ -4745,7 +4986,8 @@ impl SharedIndexHandle {
         }
 
         let current = self.live.load_full();
-        let pre_update = current.get_file(path).map(pre_update_snapshot);
+        let previous = current.get_file(path);
+        let pre_update = previous.map(pre_update_snapshot);
 
         let parse_status = match &file.parse_status {
             ParseStatus::Parsed => crate::domain::index::ParseStatus::Parsed,
@@ -4795,8 +5037,12 @@ impl SharedIndexHandle {
         self.swap_and_publish(live);
         let published = self.published_generation();
         let replacement = PublicationFence::from_published(&published);
-        let snapshot_created =
-            self.record_pre_update_snapshot_for_publication(path, pre_update, replacement);
+        let snapshot_created = self.record_pre_update_snapshot_for_publication(
+            path,
+            pre_update,
+            previous,
+            replacement,
+        );
         Some(IndexedFilePublicationReceipt {
             published,
             snapshot_created,
@@ -4942,7 +5188,8 @@ impl SharedIndexHandle {
     pub fn add_file(&self, path: String, file: IndexedFile) {
         let _wg = self.write_mutex.lock();
         let current = self.live.load_full();
-        let pre_update = current.get_file(&path).map(pre_update_snapshot);
+        let previous = current.get_file(&path);
+        let pre_update = previous.map(pre_update_snapshot);
         let mut live = (*current).clone();
         let path_clone = path.clone();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -4955,6 +5202,7 @@ impl SharedIndexHandle {
                 self.record_pre_update_snapshot_for_publication(
                     &path_clone,
                     pre_update,
+                    previous,
                     replacement,
                 );
             }
@@ -5693,9 +5941,19 @@ impl SharedIndexHandle {
         self.recompute_freshness_locked(&live, scout_plan.as_deref());
         if content_changed {
             self.swap_and_publish(live);
+            let published = self.published_generation();
             let mut snapshots = self.pre_update_snapshots.lock();
             for path in removed_paths.iter().chain(&evicted_rows) {
                 snapshots.remove(path);
+            }
+            // This batch installs no pre-update copies. Changed or dropped
+            // rows must not retain a snapshot from an earlier publication.
+            for path in receipt.indexed.iter().chain(&receipt.refused) {
+                let before = current.files.get(path).map(|file| file.as_ref());
+                let after = published.live.files.get(path).map(|file| file.as_ref());
+                if snapshots.contains_key(path) && impact_file_changed(before, after) {
+                    snapshots.remove(path);
+                }
             }
         } else {
             self.swap_and_publish_retaining_content(live);
@@ -5984,7 +6242,30 @@ impl SharedIndexHandle {
         self.live.store(live);
         after_live_swap();
         self.published_state.store(published_state);
-        self.published_source_set.store(published_source_set);
+        {
+            let mut paths = self.impact_path_versions.lock();
+            #[cfg(test)]
+            run_test_impact_publish_gate(self, ImpactPublishPoint::BeforeSettle);
+            // Tickets before this cut observe the publication being replaced.
+            self.settle_pending_impact_paths(&mut paths, &previous);
+            #[cfg(test)]
+            run_test_impact_publish_gate(self, ImpactPublishPoint::AfterSettle);
+            let current = published_source_set.current_generation();
+            paths.versions.retain(|path, version| {
+                let Some(version) = version.upgrade() else {
+                    return false;
+                };
+                let before = previous.live.files.get(path).map(|file| file.as_ref());
+                let after = current.live.files.get(path).map(|file| file.as_ref());
+                if previous.project_generation != current.project_generation
+                    || impact_file_changed(before, after)
+                {
+                    version.fetch_add(1, Ordering::Release);
+                }
+                true
+            });
+            self.published_source_set.store(published_source_set);
+        }
         self.publications.send_replace(generation);
         if let Some(owner) = deferred_owner {
             info!("publication/knowledge bridge deferred on cold publish (loading)");
@@ -6090,6 +6371,40 @@ impl SharedIndexHandle {
             );
             return None;
         }
+        self.take_pre_update_snapshot_for_replacement(path, replacement)
+    }
+
+    /// Nonblocking form for request handlers that have already rendered from a
+    /// clone. A busy writer, stale project, missing slot, or replacement fence
+    /// mismatch leaves the stored snapshot untouched.
+    pub(crate) fn try_take_pre_update_snapshot_for_publication_at_generation(
+        &self,
+        path: &str,
+        expected_gen: u64,
+        replacement: PublicationFence,
+    ) -> PreUpdateCommit {
+        let Some(_wg) = self.write_mutex.try_lock() else {
+            return PreUpdateCommit::WriterBusy;
+        };
+        if self.project_generation.load(Ordering::Acquire) != expected_gen {
+            return PreUpdateCommit::ProjectMoved;
+        }
+        let mut snapshots = self.pre_update_snapshots.lock();
+        match snapshots.get(path) {
+            None => PreUpdateCommit::Missing,
+            Some(stored) if stored.replacement != replacement => PreUpdateCommit::Superseded,
+            Some(_) => {
+                snapshots.remove(path);
+                PreUpdateCommit::Taken
+            }
+        }
+    }
+
+    fn take_pre_update_snapshot_for_replacement(
+        &self,
+        path: &str,
+        replacement: PublicationFence,
+    ) -> Option<PreUpdateSnapshot> {
         let mut snapshots = self.pre_update_snapshots.lock();
         if snapshots
             .get(path)
@@ -14617,5 +14932,256 @@ mod tests {
         );
         let _ = reopened.close(&control);
         let _ = reopened.shutdown(&control);
+    }
+}
+
+/// Ledger 33: which publication may replace or retire the copy from before an edit.
+#[cfg(test)]
+mod ledger33_copy_replacement {
+    use super::*;
+
+    const BEFORE: &str = "pub fn connect() {}\n";
+    const AFTER: &str = "pub fn connect() {}\npub fn close() {}\n";
+
+    fn edit(root: &std::path::Path, shared: &SharedIndex, name: &str, content: &str) {
+        let path = root.join(name);
+        std::fs::write(&path, content).expect("write");
+        let receipt = crate::live_index::single_file::admit_and_index_single_path_with_receipt(
+            name,
+            &path,
+            shared,
+            shared.current_project_generation(),
+        );
+        assert_eq!(
+            receipt.outcome,
+            crate::live_index::single_file::ReindexOutcome::Reindexed
+        );
+    }
+
+    /// Each file indexed as `BEFORE`, then edited to `AFTER`: one copy each.
+    fn edited(names: &[&str]) -> (tempfile::TempDir, SharedIndex) {
+        let root = tempfile::tempdir().expect("root");
+        for name in names {
+            std::fs::write(root.path().join(name), BEFORE).expect("seed");
+        }
+        let shared = LiveIndex::load(root.path()).expect("cold load");
+        for name in names {
+            edit(root.path(), &shared, name, AFTER);
+        }
+        (root, shared)
+    }
+
+    /// The names in the stored copy and the publication that owns it.
+    fn copy_of(shared: &SharedIndex, name: &str) -> Option<(Vec<String>, PublicationFence)> {
+        shared
+            .peek_pre_update_snapshot_at_generation(name, shared.current_project_generation())
+            .map(|(copy, fence)| {
+                let names = copy.symbols.iter().map(|s| s.name.clone()).collect();
+                (names, fence)
+            })
+    }
+
+    fn published_file(shared: &SharedIndex, name: &str) -> IndexedFile {
+        shared.read().get_file(name).expect("indexed").clone()
+    }
+
+    #[test]
+    fn republishing_the_same_bytes_keeps_the_copy_from_before_the_edit() {
+        let (_root, shared) = edited(&["db.rs"]);
+        let kept = copy_of(&shared, "db.rs").expect("the edit left a copy");
+        assert_eq!(kept.0, ["connect"]);
+        let before = shared.published_generation().publication_generation;
+
+        shared.update_file("db.rs".to_string(), published_file(&shared, "db.rs"));
+
+        assert!(
+            shared.published_generation().publication_generation > before,
+            "a real publication, not a hash skip"
+        );
+        assert_eq!(copy_of(&shared, "db.rs").as_ref(), Some(&kept));
+        let generation = shared.current_project_generation();
+        let take = || {
+            shared
+                .take_pre_update_snapshot_for_publication_at_generation("db.rs", generation, kept.1)
+        };
+        assert!(take().is_some(), "the copy is still usable");
+        assert!(take().is_none(), "and only once");
+    }
+
+    #[test]
+    fn a_receipt_for_the_same_bytes_claims_no_new_copy() {
+        let (root, shared) = edited(&["db.rs"]);
+        let kept = copy_of(&shared, "db.rs").expect("the edit left a copy");
+        let file = published_file(&shared, "db.rs");
+        let scouted = crate::discovery::scout_single_path("db.rs", &root.path().join("db.rs"))
+            .expect("scout");
+        let targets = match &scouted.decision {
+            crate::domain::ScoutDecision::Ingest { targets } => *targets,
+            other => panic!("expected an ingest decision, got {other:?}"),
+        };
+        let state_generation = shared.published_generation().health.generation;
+
+        let receipt = shared
+            .publish_indexed_file_at_generation(
+                "db.rs",
+                file,
+                scouted,
+                targets,
+                shared.current_project_generation(),
+                state_generation,
+            )
+            .expect("published");
+
+        assert!(!receipt.snapshot_created, "nothing changed to copy");
+        assert_eq!(copy_of(&shared, "db.rs"), Some(kept));
+    }
+
+    #[test]
+    fn a_verify_batch_retires_only_the_changed_files_copy() {
+        let (root, shared) = edited(&["db.rs", "peer.rs"]);
+        let peer = copy_of(&shared, "peer.rs").expect("the peer's copy");
+        assert!(copy_of(&shared, "db.rs").is_some());
+
+        let path = root.path().join("db.rs");
+        let bytes = b"pub fn connect() {}\npub fn open() {}\n".to_vec();
+        std::fs::write(&path, &bytes).expect("third content");
+        let scouted = crate::discovery::scout_single_path("db.rs", &path).expect("scout");
+        let published = shared.published_generation();
+        let verified = crate::live_index::single_file::prepare_snapshot_verify_from_observation(
+            "db.rs",
+            scouted,
+            Some(bytes),
+            published.live.files.get("db.rs"),
+            Some(root.path()),
+            |targets, bytes| crate::knowledge::classify_stable_content("db.rs", targets, bytes),
+        )
+        .expect("a settled observation");
+        let receipt = shared
+            .publish_snapshot_verify_at_generation(
+                shared.current_project_generation(),
+                &[],
+                vec![verified],
+                None,
+            )
+            .expect("same project");
+        assert_eq!(receipt.indexed, ["db.rs"]);
+
+        assert_eq!(
+            copy_of(&shared, "db.rs"),
+            None,
+            "the copy from before an earlier publication is obsolete"
+        );
+        assert_eq!(copy_of(&shared, "peer.rs"), Some(peer));
+    }
+}
+
+#[cfg(test)]
+mod ledger33_impact_tickets {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn pending_impact_tickets_settle_expire_and_drain() {
+        let shared = LiveIndex::empty();
+        let later = Instant::now() + Duration::from_secs(60);
+        drop(shared.queue_impact_path_observation("src/skipped.rs", later));
+        let expired = shared.queue_impact_path_observation("src/skipped.rs", Instant::now());
+        let first = shared.queue_impact_path_observation("src/shared.rs", later);
+        let second = shared.queue_impact_path_observation("src/shared.rs", later);
+
+        assert!(shared.finish_impact_path_observation(&expired).is_none());
+        let first = shared
+            .finish_impact_path_observation(&first)
+            .expect("a live ticket in the same batch settles");
+        let second = shared
+            .finish_impact_path_observation(&second)
+            .expect("a live ticket in the same batch settles");
+        assert!(Arc::ptr_eq(&first.version, &second.version));
+
+        let paths = shared.impact_path_versions.lock();
+        assert!(
+            !paths.versions.contains_key("src/skipped.rs"),
+            "a dropped or expired ticket registers nothing"
+        );
+        assert!(matches!(
+            paths.pending.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+    }
+
+    /// Ledger 37. Workers are plain threads, so this measures the registry lock
+    /// and the drain, not the Tokio blocking pool.
+    #[test]
+    #[ignore = "measurement for ledger 37; sets no time bound"]
+    fn measure_impact_ticket_burst() {
+        for count in [16_usize, 64, 256] {
+            let shared = LiveIndex::empty();
+            let (reached, at_gate) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let (settled, drained) = mpsc::channel();
+            let _before = set_test_impact_publish_gate(
+                &shared,
+                ImpactPublishPoint::BeforeSettle,
+                Box::new(move || {
+                    reached.send(()).unwrap();
+                    let _ = released.recv();
+                }),
+            );
+            let _after = set_test_impact_publish_gate(
+                &shared,
+                ImpactPublishPoint::AfterSettle,
+                Box::new(move || settled.send(Instant::now()).unwrap()),
+            );
+            let writer = shared.clone();
+            let publisher = std::thread::spawn(move || {
+                let next = (*writer.live.load_full()).clone();
+                let _writer = writer.write_mutex.lock();
+                writer.swap_and_publish(next);
+            });
+            at_gate.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let later = Instant::now() + Duration::from_secs(60);
+            let (started, starting) = mpsc::channel();
+            let mut tickets = Vec::new();
+            let workers: Vec<_> = (0..count)
+                .map(|index| {
+                    let ticket =
+                        shared.queue_impact_path_observation(&format!("{index}.rs"), later);
+                    tickets.push(ticket.clone());
+                    let shared = shared.clone();
+                    let started = started.clone();
+                    std::thread::spawn(move || {
+                        started.send(()).unwrap();
+                        assert!(shared.finish_impact_path_observation(&ticket).is_some());
+                    })
+                })
+                .collect();
+            for _ in 0..count {
+                starting.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            let parked = workers
+                .iter()
+                .filter(|worker| !worker.is_finished())
+                .count();
+            let unsettled = tickets
+                .iter()
+                .filter(|ticket| ticket.observation.get().is_none())
+                .count();
+            let released_at = Instant::now();
+            drop(release);
+            let drain = drained
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .duration_since(released_at);
+            publisher.join().unwrap();
+            for worker in workers {
+                worker.join().unwrap();
+            }
+            eprintln!(
+                "impact burst tickets={count} parked={parked} unsettled={unsettled} \
+                 drain={drain:?} last_worker={:?}",
+                released_at.elapsed()
+            );
+        }
     }
 }
