@@ -4127,7 +4127,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn hook_impact_answers_a_published_edit_without_the_lock_or_a_publication() {
         let project = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(project.path().join("src")).unwrap();
@@ -4394,7 +4394,7 @@ mod tests {
         });
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn hook_impact_answers_a_metadata_only_file_from_its_size_without_reading_it() {
         let project = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(project.path().join("src")).unwrap();
@@ -4420,7 +4420,7 @@ mod tests {
         assert!(text.contains("Tier 2 (metadata only)"), "{text}");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn hook_impact_answers_an_unchanged_file_without_a_publication() {
         let project = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(project.path().join("src")).unwrap();
@@ -4526,7 +4526,7 @@ mod tests {
     // impact_handler — edit path
     // -----------------------------------------------------------------------
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_impact_handler_edit_returns_formatted_text() {
         let file = make_indexed_file(
             "src/db.rs",
@@ -4582,7 +4582,7 @@ mod tests {
     /// When the watcher purges the index entry before analyze_file_impact
     /// runs, there is no pre-count to report. The response must not claim
     /// `Previously had 0 symbols` as if zero were a measured pre-state.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_impact_handler_edit_honest_wording_when_index_already_purged() {
         // Index is empty; the caller asks about a path the watcher already
         // removed (or which never existed). The handler should acknowledge
@@ -4679,7 +4679,7 @@ mod tests {
     /// method inside `impl Foo`, it must exclude files that only reference
     /// an unrelated same-named method (e.g. `Bar::new`). The fix type-scopes
     /// the caller list using find_parent_impl_type + file-presence filter.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_impact_handler_type_scopes_caller_review() {
         use std::io::Write;
         use tempfile::TempDir;
@@ -4890,7 +4890,7 @@ mod tests {
 
     /// A single missing-file observation retains the last-valid index record;
     /// the watcher retry/reconciliation path owns confirmed deletion.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_impact_handler_edit_preserves_index_when_file_unreadable() {
         let file = make_indexed_file(
             "src/db.rs",
