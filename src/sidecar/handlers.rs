@@ -24,6 +24,7 @@ use crate::index_lifecycle::guidance::read_context::ContextSourceAuthority;
 use crate::index_lifecycle::guidance::read_context::{
     append_parse_status_lines, is_intra_workspace_path, parse_state_label,
 };
+use crate::live_index::store::{ImpactPathObservation, PreUpdateCommit};
 use crate::sidecar::{SidecarState, SymbolSnapshot, SymbolSnapshotCache};
 use crate::watcher;
 
@@ -812,21 +813,60 @@ async fn hook_impact_handler_inner(
             .budget_ms
             .map_or(HOOK_IMPACT_DEFAULT_BUDGET, std::time::Duration::from_millis)
             .min(HOOK_IMPACT_MAX_BUDGET);
-    let result = impact_hook_text(&state, &params, &fence, &scope, deadline).await;
-    let result =
-        finish_impact_response_at_fence(&state, &fence, with_withheld_note(&state, result));
-    let result = if blocking_follow_ups {
-        let result =
-            with_impact_follow_ups_off_thread(&state, &fence, scope, result, deadline).await;
-        finish_impact_response_at_fence(&state, &fence, result)
-    } else {
-        with_impact_follow_ups(&state, &fence, &scope, result)
+    let initial = prepare_hook_impact(&state, &params, &fence, &scope, deadline).await?;
+    let follow_ups = match scope.hook_session.as_deref() {
+        Some(session) if blocking_follow_ups => {
+            prepare_impact_follow_ups_off_thread(&state, &fence, session, &initial.path, deadline)
+                .await?
+        }
+        Some(session) => Some(PreparedImpactFollowUps::prepare(
+            &state,
+            &fence,
+            session,
+            Some(&initial.path),
+            &|| false,
+        )?),
+        None => None,
+    };
+
+    // Both results belong to the response that this handler can now return.
+    let result = initial.accept(&state, &fence, &scope);
+    let text = finish_impact_response_at_fence(&state, &fence, with_withheld_note(&state, result))?;
+    let result = match follow_ups {
+        Some(prepared) => prepared.accept(text),
+        None => Ok(text),
     };
     with_staleness_marker(&published, result)
 }
 
 #[cfg(test)]
 type TestImpactFollowUpGate = (std::path::PathBuf, Box<dyn FnOnce() + Send>);
+
+#[cfg(test)]
+static TEST_IMPACT_TICKET_LIFETIMES: std::sync::Mutex<
+    Vec<(std::path::PathBuf, std::time::Duration)>,
+> = std::sync::Mutex::new(Vec::new());
+
+/// The next hook impact request under `root` gives its path ticket `lifetime`.
+#[cfg(test)]
+pub(crate) fn set_test_impact_ticket_lifetime(
+    root: &std::path::Path,
+    lifetime: std::time::Duration,
+) {
+    TEST_IMPACT_TICKET_LIFETIMES
+        .lock()
+        .unwrap()
+        .push((root.to_path_buf(), lifetime));
+}
+
+#[cfg(test)]
+fn take_test_impact_ticket_lifetime(root: &std::path::Path) -> Option<std::time::Duration> {
+    let mut pending = TEST_IMPACT_TICKET_LIFETIMES.lock().unwrap();
+    pending
+        .iter()
+        .position(|(path, _)| path == root)
+        .map(|index| pending.swap_remove(index).1)
+}
 
 #[cfg(test)]
 static TEST_IMPACT_FOLLOW_UP_RENDER_GATES: std::sync::Mutex<Vec<TestImpactFollowUpGate>> =
@@ -947,80 +987,67 @@ fn run_test_impact_follow_up_after_send_gate(root: &std::path::Path) {
 const HOOK_IMPACT_DEFAULT_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
 const HOOK_IMPACT_MAX_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
-async fn with_impact_follow_ups_off_thread(
+async fn prepare_impact_follow_ups_off_thread(
     state: &SidecarState,
     fence: &SidecarQueryFence,
-    scope: HookScope,
-    result: Result<String, StatusCode>,
+    hook_session: &str,
+    initial_path: &str,
     deadline: tokio::time::Instant,
-) -> Result<String, StatusCode> {
-    let text = result?;
-    if scope.hook_session.is_none() || deadline <= tokio::time::Instant::now() {
-        return Ok(text);
+) -> Result<Option<PreparedImpactFollowUps>, StatusCode> {
+    if deadline <= tokio::time::Instant::now() {
+        return Ok(None);
     }
     let state = state.clone();
     let fence = fence.clone();
+    let hook_session = hook_session.to_string();
+    let initial_path = initial_path.to_string();
     #[cfg(test)]
     let test_indexed_root = fence.indexed_root.clone();
     let (ready, wait_for_ready) = tokio::sync::oneshot::channel();
-    let (send_text, wait_for_text) = tokio::sync::oneshot::channel::<String>();
-    let (send_response, wait_for_response) =
-        tokio::sync::oneshot::channel::<Result<String, StatusCode>>();
+    let (start, wait_for_start) = tokio::sync::oneshot::channel::<()>();
+    let (send_response, mut wait_for_response) = tokio::sync::oneshot::channel();
     let worker = tokio::task::spawn_blocking(move || {
-        if ready.send(()).is_err() {
+        if ready.send(()).is_err() || wait_for_start.blocking_recv().is_err() {
             return;
         }
-        let Ok(text) = wait_for_text.blocking_recv() else {
-            let _ = send_response.send(Err(StatusCode::INTERNAL_SERVER_ERROR));
-            return;
-        };
-        if deadline <= tokio::time::Instant::now() {
-            let _ = send_response.send(Ok(text));
-            return;
-        }
-        let (response, claimed) =
-            with_impact_follow_ups_claimed(&state, &fence, &scope, Ok(text), &|| {
-                send_response.is_closed()
-            });
-        let send_failed = send_response.send(response).is_err();
+        let prepared = (tokio::time::Instant::now() < deadline)
+            .then(|| {
+                PreparedImpactFollowUps::prepare(
+                    &state,
+                    &fence,
+                    &hook_session,
+                    Some(&initial_path),
+                    &|| send_response.is_closed(),
+                )
+            })
+            .transpose();
+        let sent = send_response.send(prepared);
         #[cfg(test)]
         run_test_impact_follow_up_after_send_gate(&fence.indexed_root);
-        if send_failed && let Some(claimed) = claimed {
-            for entry in claimed.entries.iter().cloned() {
-                state.impact_follow_ups.restore(&claimed, entry);
-            }
-        }
+        drop(sent);
     });
     if !matches!(
         tokio::time::timeout_at(deadline, wait_for_ready).await,
         Ok(Ok(()))
     ) {
         worker.abort();
-        return Ok(text);
+        return Ok(None);
     }
-    let fallback = text.clone();
-    if let Err(text) = send_text.send(text) {
-        return Ok(text);
+    if start.send(()).is_err() {
+        return Ok(None);
     }
-    let mut wait_for_response = wait_for_response;
     match tokio::time::timeout_at(deadline, &mut wait_for_response).await {
-        Ok(Ok(response)) => {
-            let _ = worker.await;
-            response
-        }
+        Ok(Ok(response)) => response,
         Ok(Err(_)) => Err(StatusCode::INTERNAL_SERVER_ERROR),
         Err(_) => {
             #[cfg(test)]
             run_test_impact_follow_up_timeout_gate(&test_indexed_root);
             wait_for_response.close();
             match wait_for_response.try_recv() {
-                Ok(response) => {
-                    let _ = worker.await;
-                    response
-                }
+                Ok(response) => response,
                 Err(_) => {
                     worker.abort();
-                    Ok(fallback)
+                    Ok(None)
                 }
             }
         }
@@ -1033,100 +1060,169 @@ fn with_impact_follow_ups(
     scope: &HookScope,
     result: Result<String, StatusCode>,
 ) -> Result<String, StatusCode> {
-    with_impact_follow_ups_claimed(state, fence, scope, result, &|| false).0
-}
-
-fn with_impact_follow_ups_claimed(
-    state: &SidecarState,
-    fence: &SidecarQueryFence,
-    scope: &HookScope,
-    result: Result<String, StatusCode>,
-    cancelled: &dyn Fn() -> bool,
-) -> (
-    Result<String, StatusCode>,
-    Option<crate::sidecar::ClaimedImpacts>,
-) {
-    let text = match result {
-        Ok(text) => text,
-        Err(status) => return (Err(status), None),
-    };
+    let text = result?;
     let Some(hook_session) = scope.hook_session.as_deref() else {
-        return (Ok(text), None);
+        return Ok(text);
     };
-    let (mut notes, claimed) =
-        delivered_impact_follow_ups_tracked(state, fence, hook_session, cancelled);
-    let claimed = (!claimed.entries.is_empty()).then_some(claimed);
-    if notes.is_empty() {
-        return (Ok(text), claimed);
-    }
-    if !text.is_empty() {
-        notes.push(text);
-    }
-    (Ok(notes.join("\n\n")), claimed)
+    PreparedImpactFollowUps::prepare(state, fence, hook_session, None, &|| false)?.accept(text)
 }
 
-fn delivered_impact_follow_ups_tracked(
-    state: &SidecarState,
-    fence: &SidecarQueryFence,
-    hook_session: &str,
-    cancelled: &dyn Fn() -> bool,
-) -> (Vec<String>, crate::sidecar::ClaimedImpacts) {
-    let claimed = state
-        .impact_follow_ups
-        .claim(hook_session, &fence.indexed_root);
-    if claimed.entries.is_empty() {
-        return (Vec::new(), claimed);
-    }
-    #[cfg(test)]
-    run_test_impact_follow_up_render_gate(&fence.indexed_root);
-    if cancelled() {
-        for entry in claimed.entries.iter().cloned() {
-            state.impact_follow_ups.restore(&claimed, entry);
-        }
-        return (Vec::new(), claimed);
-    }
-    let shared = state.index.data_plane().clone();
-    let mut notes = Vec::new();
-    for entry in claimed.entries.iter().cloned() {
-        if cancelled() {
-            state.impact_follow_ups.restore(&claimed, entry);
-            continue;
+// Keep the claim in the channel payload until the receiver accepts it. A send
+// can succeed even when the request is dropped without reading the payload.
+struct PreparedImpactFollowUps {
+    state: SidecarState,
+    fence: SidecarQueryFence,
+    claimed: crate::sidecar::ClaimedImpacts,
+    answers: Vec<Result<file_impact::PublishedImpact, file_impact::ImpactFailure>>,
+    handled: usize,
+}
+
+impl PreparedImpactFollowUps {
+    fn prepare(
+        state: &SidecarState,
+        fence: &SidecarQueryFence,
+        hook_session: &str,
+        skip_path: Option<&str>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, StatusCode> {
+        capture_sidecar_generation_at_fence(state, fence)?;
+        let claimed = state.impact_follow_ups.claim_for_generation(
+            hook_session,
+            &fence.indexed_root,
+            fence.project_generation,
+            skip_path,
+        );
+        let mut prepared = Self {
+            state: state.clone(),
+            fence: fence.clone(),
+            claimed,
+            answers: Vec::new(),
+            handled: 0,
+        };
+        if prepared.claimed.entries.is_empty() {
+            return Ok(prepared);
         }
         #[cfg(test)]
-        run_test_impact_follow_up_late_render_gate(&fence.indexed_root);
-        let disk = file_impact::DiskObservation::Content {
-            hash: entry.content_hash.clone(),
-            byte_len: entry.byte_len,
-        };
+        run_test_impact_follow_up_render_gate(&fence.indexed_root);
+        let shared = state.index.data_plane();
         let mut cache = SidecarImpactCache {
             state,
             expected_generation: fence.project_generation,
         };
-        let answer = file_impact::impact_from_publication(
-            &shared,
-            &fence.indexed_root,
-            &entry.path,
-            entry.new_file,
-            fence.project_generation,
-            &disk,
-            std::time::Duration::ZERO,
-            &mut cache,
-            &mut hook_impact_refusal,
-        );
-        let render = match answer {
-            Ok(file_impact::PublishedImpact::Ready(render)) => render,
-            Ok(file_impact::PublishedImpact::NoBaseline(_)) => continue,
-            _ => {
-                state.impact_follow_ups.restore(&claimed, entry);
-                continue;
+        for entry in &prepared.claimed.entries {
+            if cancelled() {
+                break;
             }
-        };
-        let text = apply_impact_stats(state, HOOK_RENDER_OPTIONS, render).text;
-        let heading = format!("── Impact: {} ──\n", entry.path);
-        let body = text.strip_prefix(&heading).unwrap_or(&text);
-        notes.push(format!("Impact of your edit to {}: {body}", entry.path));
+            #[cfg(test)]
+            run_test_impact_follow_up_late_render_gate(&fence.indexed_root);
+            let disk = file_impact::DiskObservation::Content {
+                hash: entry.content_hash.clone(),
+                byte_len: entry.byte_len,
+            };
+            prepared
+                .answers
+                .push(file_impact::impact_from_publication_peek(
+                    shared,
+                    &fence.indexed_root,
+                    &entry.path,
+                    entry.new_file,
+                    fence.project_generation,
+                    &disk,
+                    entry.observation.as_ref(),
+                    std::time::Duration::ZERO,
+                    &mut cache,
+                    &mut hook_impact_refusal,
+                ));
+        }
+        Ok(prepared)
     }
-    (notes, claimed)
+
+    fn accept(mut self, text: String) -> Result<String, StatusCode> {
+        if self.claimed.entries.is_empty() {
+            return Ok(text);
+        }
+        let published = capture_sidecar_generation_at_fence(&self.state, &self.fence)?;
+        let shared = self.state.index.data_plane();
+        let mut notes = Vec::new();
+        for answer in std::mem::take(&mut self.answers) {
+            let entry = &self.claimed.entries[self.handled];
+            let project_generation = self.fence.project_generation;
+            match answer {
+                Ok(file_impact::PublishedImpact::Ready(render, replacement)) => {
+                    let commit = replacement.map(|replacement| {
+                        shared.try_take_pre_update_snapshot_for_publication_at_generation(
+                            &entry.path,
+                            project_generation,
+                            replacement,
+                        )
+                    });
+                    match commit {
+                        Some(PreUpdateCommit::Taken) | None => {
+                            if commit.is_some()
+                                || (render.published.content_generation
+                                    == published.content_generation
+                                    && !entry.observation.as_ref().is_some_and(|observation| {
+                                        observation.is_superseded(&entry.content_hash)
+                                    }))
+                            {
+                                let rendered =
+                                    apply_impact_stats(&self.state, HOOK_RENDER_OPTIONS, render)
+                                        .text;
+                                let heading = format!(
+                                    "── Impact: {} ──
+",
+                                    entry.path
+                                );
+                                let body = rendered.strip_prefix(&heading).unwrap_or(&rendered);
+                                notes
+                                    .push(format!("Impact of your edit to {}: {body}", entry.path));
+                            } else {
+                                self.restore(entry);
+                            }
+                        }
+                        Some(PreUpdateCommit::WriterBusy) => self.restore(entry),
+                        Some(PreUpdateCommit::Missing | PreUpdateCommit::Superseded) => {}
+                        Some(PreUpdateCommit::ProjectMoved) => {
+                            return Err(StatusCode::SERVICE_UNAVAILABLE);
+                        }
+                    }
+                }
+                Ok(
+                    file_impact::PublishedImpact::NoBaseline(_)
+                    | file_impact::PublishedImpact::Superseded,
+                ) => {}
+                Ok(file_impact::PublishedImpact::NotYet) | Err(_) => self.restore(entry),
+            }
+            self.handled += 1;
+        }
+        if notes.is_empty() {
+            return Ok(text);
+        }
+        if !text.is_empty() {
+            notes.push(text);
+        }
+        Ok(notes.join(
+            "
+
+",
+        ))
+    }
+
+    fn restore(&self, entry: &crate::sidecar::PendingImpact) {
+        if capture_sidecar_generation_at_fence(&self.state, &self.fence).is_ok() {
+            self.state
+                .impact_follow_ups
+                .restore(&self.claimed, entry.clone());
+        }
+    }
+}
+
+impl Drop for PreparedImpactFollowUps {
+    fn drop(&mut self) {
+        for entry in &self.claimed.entries[self.handled..] {
+            self.restore(entry);
+        }
+    }
 }
 
 fn hook_impact_refusal(live: &crate::live_index::LiveIndex, relative: &str) -> Option<String> {
@@ -1162,35 +1258,121 @@ fn impact_request_path(root: &std::path::Path, requested: &str) -> Result<String
     Ok(normalized_path)
 }
 
-async fn impact_hook_text(
+struct PreparedInitialImpact {
+    path: String,
+    disk: std::sync::Arc<file_impact::DiskObservation>,
+    observation: ImpactPathObservation,
+    new_file: bool,
+    request_started: std::time::Instant,
+    render: file_impact::ImpactRender,
+    replacement: Option<crate::live_index::store::PublicationFence>,
+}
+
+impl PreparedInitialImpact {
+    fn accept(
+        self,
+        state: &SidecarState,
+        fence: &SidecarQueryFence,
+        scope: &HookScope,
+    ) -> Result<String, StatusCode> {
+        let shared = state.index.data_plane();
+        let generation = fence.project_generation;
+        capture_sidecar_generation_at_fence(state, fence)?;
+        if let Some(replacement) = self.replacement {
+            match shared.try_take_pre_update_snapshot_for_publication_at_generation(
+                &self.path,
+                generation,
+                replacement,
+            ) {
+                PreUpdateCommit::Taken => {}
+                PreUpdateCommit::WriterBusy => {
+                    capture_sidecar_generation_at_fence(state, fence)?;
+                    if let (
+                        Some(session),
+                        file_impact::DiskObservation::Content { hash, byte_len },
+                    ) = (scope.hook_session.as_deref(), self.disk.as_ref())
+                    {
+                        state.impact_follow_ups.record_observed_at(
+                            session,
+                            &fence.indexed_root,
+                            &self.path,
+                            hash,
+                            *byte_len,
+                            self.new_file,
+                            self.request_started,
+                            Some(generation),
+                            Some(self.observation),
+                        );
+                    }
+                    return Err(StatusCode::ACCEPTED);
+                }
+                PreUpdateCommit::ProjectMoved => return Err(StatusCode::SERVICE_UNAVAILABLE),
+                PreUpdateCommit::Missing | PreUpdateCommit::Superseded => {
+                    let published = capture_sidecar_generation_at_fence(state, fence)?;
+                    if let file_impact::DiskObservation::Content { hash, .. } = self.disk.as_ref()
+                        && let Some(file) = published.live.get_file(&self.path)
+                        && &file.content_hash == hash
+                    {
+                        return Ok(file_impact::unchanged_published_impact(&self.path, file));
+                    }
+                    return Err(StatusCode::ACCEPTED);
+                }
+            }
+        } else if let file_impact::DiskObservation::Content { hash, .. } = self.disk.as_ref()
+            && self.observation.is_superseded(hash)
+        {
+            return Err(StatusCode::ACCEPTED);
+        }
+        state.impact_follow_ups.forget_through(
+            &fence.indexed_root,
+            &self.path,
+            self.request_started,
+            Some(generation),
+        );
+        Ok(apply_impact_stats(state, HOOK_RENDER_OPTIONS, self.render).text)
+    }
+}
+
+async fn prepare_hook_impact(
     state: &SidecarState,
     params: &ImpactParams,
     fence: &SidecarQueryFence,
     scope: &HookScope,
     deadline: tokio::time::Instant,
-) -> Result<String, StatusCode> {
+) -> Result<PreparedInitialImpact, StatusCode> {
+    let request_started = std::time::Instant::now();
     let root = fence.indexed_root.clone();
     let path = impact_request_path(&root, &params.path)?;
     let new_file = params.new_file.unwrap_or(false);
     let generation = fence.project_generation;
     let shared = state.index.data_plane().clone();
+    let lifetime = super::IMPACT_FOLLOW_UP_TTL;
+    #[cfg(test)]
+    let lifetime = take_test_impact_ticket_lifetime(&root).unwrap_or(lifetime);
+    let path_ticket = shared.queue_impact_path_observation(&path, request_started + lifetime);
     let mut publications = shared.subscribe_publications();
     let observer = shared.clone();
     let observed_root = root.clone();
     let observed_path = path.clone();
     let mut observation = tokio::task::spawn_blocking(move || {
-        file_impact::observe_disk(&observer, &observed_root, &observed_path)
+        let path_observation = observer.finish_impact_path_observation(&path_ticket);
+        let disk = file_impact::observe_disk(&observer, &observed_root, &observed_path);
+        (path_observation, disk)
     });
-    let disk = match tokio::time::timeout_at(deadline, &mut observation).await {
-        Ok(Ok(disk)) => std::sync::Arc::new(disk),
+    let (path_observation, disk) = match tokio::time::timeout_at(deadline, &mut observation).await {
+        Ok(Ok((Some(path_observation), disk))) => (path_observation, std::sync::Arc::new(disk)),
         Ok(Err(_)) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
-        Err(_) => {
+        late => {
             let continuation_state = state.clone();
             let continuation_root = root.clone();
             let continuation_path = path.clone();
             let continuation_session = scope.hook_session.clone();
             tokio::spawn(async move {
-                let Ok(observation) = observation.await else {
+                let joined = match late {
+                    Ok(joined) => joined,
+                    Err(_) => observation.await,
+                };
+                let Ok((path_observation, observation)) = joined else {
                     return;
                 };
                 let shared = continuation_state.index.data_plane().clone();
@@ -1199,14 +1381,19 @@ async fn impact_hook_text(
                 }
                 let should_admit = match observation {
                     file_impact::DiskObservation::Content { hash, byte_len } => {
-                        if let Some(hook_session) = continuation_session.as_deref() {
-                            continuation_state.impact_follow_ups.record(
+                        if let (Some(hook_session), Some(path_observation)) =
+                            (continuation_session.as_deref(), path_observation)
+                        {
+                            continuation_state.impact_follow_ups.record_observed_at(
                                 hook_session,
                                 &continuation_root,
                                 &continuation_path,
                                 &hash,
                                 byte_len,
                                 new_file,
+                                request_started,
+                                Some(generation),
+                                Some(path_observation),
                             );
                         }
                         true
@@ -1246,6 +1433,7 @@ async fn impact_hook_text(
         let worker_root = root.clone();
         let worker_path = path.clone();
         let worker_disk = std::sync::Arc::clone(&disk);
+        let worker_observation = path_observation.clone();
         let (worker_started, wait_for_worker) = tokio::sync::oneshot::channel();
         let mut render = tokio::task::spawn_blocking(move || {
             if worker_started.send(()).is_err() {
@@ -1256,13 +1444,14 @@ async fn impact_hook_text(
                 state: &worker,
                 expected_generation: generation,
             };
-            file_impact::impact_from_publication(
+            file_impact::impact_from_publication_peek(
                 &shared,
                 &worker_root,
                 &worker_path,
                 new_file,
                 generation,
                 &worker_disk,
+                Some(&worker_observation),
                 deadline.saturating_duration_since(tokio::time::Instant::now()),
                 &mut cache,
                 &mut hook_impact_refusal,
@@ -1283,11 +1472,24 @@ async fn impact_hook_text(
                 file_impact::PublishedImpact::NotYet
             }
         };
-        if let file_impact::PublishedImpact::Ready(render)
-        | file_impact::PublishedImpact::NoBaseline(render) = answer
+        let prepared = match answer {
+            file_impact::PublishedImpact::Ready(render, replacement) => Some((render, replacement)),
+            file_impact::PublishedImpact::NoBaseline(render) => Some((render, None)),
+            file_impact::PublishedImpact::NotYet => None,
+            file_impact::PublishedImpact::Superseded => return Err(StatusCode::ACCEPTED),
+        };
+        if let Some((render, replacement)) = prepared
+            && tokio::time::Instant::now() < deadline
         {
-            state.impact_follow_ups.forget(&root, &path);
-            return Ok(apply_impact_stats(state, HOOK_RENDER_OPTIONS, render).text);
+            return Ok(PreparedInitialImpact {
+                path,
+                disk,
+                observation: path_observation,
+                new_file,
+                request_started,
+                render,
+                replacement,
+            });
         }
         if !admission_started {
             admission_started = true;
@@ -1310,16 +1512,20 @@ async fn impact_hook_text(
                 Ok(Ok(()))
             );
         if !published {
+            capture_sidecar_generation_at_fence(state, fence)?;
             if let (Some(hook_session), file_impact::DiskObservation::Content { hash, byte_len }) =
                 (scope.hook_session.as_deref(), disk.as_ref())
             {
-                state.impact_follow_ups.record(
+                state.impact_follow_ups.record_observed_at(
                     hook_session,
                     &root,
                     &path,
                     hash,
                     *byte_len,
                     new_file,
+                    request_started,
+                    Some(generation),
+                    Some(path_observation),
                 );
             }
             return Err(StatusCode::ACCEPTED);
@@ -4014,9 +4220,14 @@ mod tests {
             .await
             .expect("the pending answer starts publishing the edit")
             .expect("publication signal");
-        let _ = shared.peek_pre_update_snapshot_at_generation(
-            "src/db.rs",
-            shared.current_project_generation(),
+        assert!(
+            shared
+                .peek_pre_update_snapshot_at_generation(
+                    "src/db.rs",
+                    shared.current_project_generation(),
+                )
+                .is_some(),
+            "the copy from before the edit was taken before any follow-up could read it"
         );
         PendingEditProject {
             project,
@@ -4108,6 +4319,79 @@ mod tests {
         assert_eq!(notes.len(), 1, "{answers:#?}");
         assert!(notes[0].contains("[Added]   fn close"), "{}", notes[0]);
         drop(pending.project);
+    }
+
+    #[test]
+    #[allow(clippy::await_holding_lock)]
+    fn hook_impact_202_with_a_running_render_still_reports_the_edit_to_the_session_once() {
+        use std::{future::poll_fn, pin::pin, task::Poll};
+
+        fn session_a() -> Query<HookScope> {
+            Query(HookScope {
+                hook_session: Some("session-a".to_string()),
+            })
+        }
+        async fn outline_of_other(state: &SidecarState) -> String {
+            let params = serde_json::from_value(serde_json::json!({ "path": "src/other.rs" }))
+                .expect("outline params");
+            hook_outline_handler(State(state.clone()), Query(params), session_a())
+                .await
+                .expect("outline answer")
+        }
+
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join("src")).unwrap();
+        let source = project.path().join("src/db.rs");
+        std::fs::write(&source, "pub fn connect() {}\n").unwrap();
+        std::fs::write(project.path().join("src/other.rs"), "pub fn other() {}\n").unwrap();
+        let state = loaded_state(project.path());
+        std::fs::write(&source, "pub fn connect() {}\npub fn close() {}\n").unwrap();
+        // Paused time: the budget is spent only by `advance`.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // Holds the render at its symbol cache store. parking_lot refuses a
+            // new read once a writer waits, which is how we know it got there.
+            let cache = state.symbol_cache.read();
+            let mut request = pin!(hook_impact_handler(
+                State(state.clone()),
+                Query(hook_impact_params("src/db.rs")),
+                session_a()
+            ));
+            let started = std::time::Instant::now();
+            while state.symbol_cache.try_read().is_some() {
+                assert!(
+                    poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx)))
+                        .await
+                        .is_pending()
+                );
+                assert!(
+                    started.elapsed().as_secs() < 5,
+                    "no render reached the cache"
+                );
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(HOOK_IMPACT_DEFAULT_BUDGET * 2).await;
+            let answer = poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await;
+            assert_eq!(answer, Poll::Ready(Err(StatusCode::ACCEPTED)));
+            drop(cache);
+            // One blocking thread, in order: the render has finished after this.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+            let note = outline_of_other(&state).await;
+            assert!(
+                note.starts_with("Impact of your edit to src/db.rs: "),
+                "{note}"
+            );
+            assert_eq!(note.matches("Impact of your edit").count(), 1, "{note}");
+            assert!(note.contains("[Added]   fn close"), "{note}");
+            let after = outline_of_other(&state).await;
+            assert!(!after.contains("Impact of your edit"), "{after}");
+        });
     }
 
     #[tokio::test]
@@ -8246,5 +8530,1357 @@ mod tests {
             plain.contains(OUTBOUND_LINK_PLAIN) || plain.contains("plain.rs"),
             "ordinary in-repo file must still be served: {plain}"
         );
+    }
+
+    /// Ledger 33: which answer may spend the copy from before an edit.
+    /// Every case runs on one blocking thread with paused time.
+    #[allow(clippy::await_holding_lock)]
+    mod copy_ownership {
+        use super::*;
+        use std::{future::poll_fn, path::PathBuf, pin::Pin, task::Poll};
+
+        const BEFORE: &str = "pub fn connect() {}\n";
+        const AFTER: &str = "pub fn connect() {}\npub fn close() {}\n";
+        const BETWEEN: &str = "pub fn connect() {}\npub fn extra() {}\n";
+
+        type Answer = Result<String, StatusCode>;
+        type Request = Pin<Box<dyn Future<Output = Answer>>>;
+
+        struct Edit {
+            project: tempfile::TempDir,
+            source: PathBuf,
+            state: SidecarState,
+        }
+
+        fn publish(edit: &Edit, content: &str) {
+            std::fs::write(&edit.source, content).unwrap();
+            let shared = edit.state.index.data_plane();
+            let receipt = crate::watcher::admit_and_index_single_path_with_receipt(
+                "src/db.rs",
+                &edit.source,
+                shared,
+                shared.current_project_generation(),
+            );
+            assert!(matches!(
+                receipt.outcome,
+                crate::live_index::single_file::ReindexOutcome::Reindexed
+            ));
+        }
+
+        /// `db.rs` indexed as `BEFORE`, then edited to `AFTER` and published.
+        fn published_edit() -> Edit {
+            let project = tempfile::tempdir().unwrap();
+            std::fs::create_dir(project.path().join("src")).unwrap();
+            let source = project.path().join("src/db.rs");
+            std::fs::write(&source, BEFORE).unwrap();
+            std::fs::write(project.path().join("src/other.rs"), "pub fn other() {}\n").unwrap();
+            let state = loaded_state(project.path());
+            let edit = Edit {
+                project,
+                source,
+                state,
+            };
+            publish(&edit, AFTER);
+            edit
+        }
+
+        fn copy_kept(edit: &Edit) -> bool {
+            let shared = edit.state.index.data_plane();
+            shared
+                .peek_pre_update_snapshot_at_generation(
+                    "src/db.rs",
+                    shared.current_project_generation(),
+                )
+                .is_some()
+        }
+
+        fn paused_runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .max_blocking_threads(1)
+                .build()
+                .unwrap()
+        }
+
+        fn scope(session: Option<&str>) -> Query<HookScope> {
+            Query(HookScope {
+                hook_session: session.map(str::to_string),
+            })
+        }
+
+        fn impact_request(state: &SidecarState, session: Option<&str>) -> Request {
+            Box::pin(hook_impact_handler(
+                State(state.clone()),
+                Query(hook_impact_params("src/db.rs")),
+                scope(session),
+            ))
+        }
+
+        async fn later_answer(state: &SidecarState, session: &str) -> String {
+            let params = serde_json::from_value(serde_json::json!({ "path": "src/other.rs" }))
+                .expect("outline params");
+            hook_outline_handler(State(state.clone()), Query(params), scope(Some(session)))
+                .await
+                .expect("outline answer")
+        }
+
+        async fn poll_once(request: &mut Request) -> Poll<Answer> {
+            poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await
+        }
+
+        /// Drive `request` until its render waits to write the symbol cache,
+        /// which the caller holds for reading.
+        async fn until_render_waits(state: &SidecarState, request: &mut Request) {
+            let started = std::time::Instant::now();
+            while state.symbol_cache.try_read().is_some() {
+                assert!(poll_once(request).await.is_pending());
+                assert!(
+                    started.elapsed().as_secs() < 5,
+                    "no render reached the cache"
+                );
+                tokio::task::yield_now().await;
+            }
+        }
+
+        async fn spend_the_budget(request: &mut Request) {
+            tokio::time::advance(HOOK_IMPACT_DEFAULT_BUDGET * 2).await;
+            assert_eq!(
+                poll_once(request).await,
+                Poll::Ready(Err(StatusCode::ACCEPTED))
+            );
+        }
+
+        /// One blocking thread, in order: earlier renders have finished after this.
+        async fn blocking_work_done() {
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+        }
+
+        #[test]
+        fn an_immediate_answer_spends_the_copy_and_owes_no_follow_up() {
+            let edit = published_edit();
+            paused_runtime().block_on(async {
+                let answer = impact_request(&edit.state, Some("session-a"))
+                    .await
+                    .expect("immediate answer");
+                assert!(answer.contains("[Added]   fn close"), "{answer}");
+                assert!(!copy_kept(&edit), "a delivered answer spends the copy");
+                let note = later_answer(&edit.state, "session-a").await;
+                assert!(!note.contains("Impact of your edit"), "{note}");
+                let again = impact_request(&edit.state, None)
+                    .await
+                    .expect("second answer");
+                assert!(!again.contains("[Added]"), "{again}");
+                assert!(again.contains("content hash identical"), "{again}");
+            });
+        }
+
+        #[test]
+        fn concurrent_answers_report_the_edit_exactly_once() {
+            let edit = published_edit();
+            paused_runtime().block_on(async {
+                let cache = edit.state.symbol_cache.read();
+                let mut first = impact_request(&edit.state, None);
+                until_render_waits(&edit.state, &mut first).await;
+                drop(cache);
+                blocking_work_done().await;
+                // The first answer is rendered, and not delivered until the second is.
+                let second = impact_request(&edit.state, None)
+                    .await
+                    .expect("second answer");
+                let first = first.await.expect("first answer");
+                let reports = [&first, &second]
+                    .iter()
+                    .filter(|answer| answer.contains("[Added]   fn close"))
+                    .count();
+                assert_eq!(reports, 1, "{first}\n---\n{second}");
+            });
+        }
+
+        #[test]
+        fn a_queued_render_cancelled_at_the_deadline_leaves_the_copy() {
+            let edit = published_edit();
+            paused_runtime().block_on(async {
+                let occupy = || {
+                    let (started, ready) = tokio::sync::oneshot::channel();
+                    let (release, blocked) = std::sync::mpsc::channel::<()>();
+                    let task = tokio::task::spawn_blocking(move || {
+                        started.send(()).unwrap();
+                        let _ = blocked.recv();
+                    });
+                    (ready, release, task)
+                };
+                let (first_ready, first_release, first) = occupy();
+                first_ready.await.unwrap();
+                let mut request = impact_request(&edit.state, Some("session-a"));
+                // The disk observation is queued behind the first occupant.
+                assert!(poll_once(&mut request).await.is_pending());
+                let (second_ready, second_release, second) = occupy();
+                first_release.send(()).unwrap();
+                second_ready.await.unwrap();
+                // The observation is done; the render is queued and cannot start.
+                assert!(poll_once(&mut request).await.is_pending());
+                spend_the_budget(&mut request).await;
+                second_release.send(()).unwrap();
+                first.await.unwrap();
+                second.await.unwrap();
+                blocking_work_done().await;
+                assert!(copy_kept(&edit), "a render that never ran spends nothing");
+                let note = later_answer(&edit.state, "session-a").await;
+                assert_eq!(
+                    note.matches("Impact of your edit to src/db.rs").count(),
+                    1,
+                    "{note}"
+                );
+                assert!(note.contains("[Added]   fn close"), "{note}");
+            });
+        }
+
+        #[test]
+        fn a_dropped_request_with_a_running_render_does_not_spend_the_copy() {
+            let edit = published_edit();
+            paused_runtime().block_on(async {
+                let cache = edit.state.symbol_cache.read();
+                let mut request = impact_request(&edit.state, None);
+                until_render_waits(&edit.state, &mut request).await;
+                drop(request);
+                drop(cache);
+                blocking_work_done().await;
+                let later = impact_request(&edit.state, None)
+                    .await
+                    .expect("later answer");
+                assert!(
+                    later.contains("[Added]   fn close"),
+                    "the cancelled answer was never delivered: {later}"
+                );
+            });
+        }
+
+        #[test]
+        fn a_late_render_keeps_the_newer_copy_of_a_same_hash_replacement() {
+            let edit = published_edit();
+            paused_runtime().block_on(async {
+                let cache = edit.state.symbol_cache.read();
+                let mut request = impact_request(&edit.state, None);
+                until_render_waits(&edit.state, &mut request).await;
+                spend_the_budget(&mut request).await;
+                // The same bytes come back, but what preceded them is different now.
+                publish(&edit, BETWEEN);
+                publish(&edit, AFTER);
+                drop(cache);
+                blocking_work_done().await;
+                let later = impact_request(&edit.state, None)
+                    .await
+                    .expect("later answer");
+                assert!(later.contains("[Added]   fn close"), "{later}");
+                assert!(
+                    later.contains("[Removed] fn extra"),
+                    "the newest copy is the baseline: {later}"
+                );
+            });
+        }
+
+        #[test]
+        fn a_late_render_puts_nothing_back_after_the_project_is_switched() {
+            let edit = published_edit();
+            paused_runtime().block_on(async {
+                let cache = edit.state.symbol_cache.read();
+                let mut request = impact_request(&edit.state, Some("session-a"));
+                until_render_waits(&edit.state, &mut request).await;
+                spend_the_budget(&mut request).await;
+                let shared = edit.state.index.data_plane();
+                shared.reset_to_empty();
+                shared.reload(edit.project.path()).unwrap();
+                drop(cache);
+                blocking_work_done().await;
+                assert!(!copy_kept(&edit), "no copy crosses a project switch");
+                let note = later_answer(&edit.state, "session-a").await;
+                assert!(!note.contains("Impact of your edit"), "{note}");
+            });
+        }
+    }
+
+    /// Ledger 33: a note rendered for an answer nobody received is still owed.
+    mod follow_up_handoff {
+        use super::*;
+        use std::{future::poll_fn, path::PathBuf, pin::pin, task::Poll};
+
+        type Gate = fn(&std::path::Path, Box<dyn FnOnce() + Send>);
+
+        /// `db.rs` edited and published, and `session-a` still owed a note for it.
+        fn session_owed_a_note() -> (tempfile::TempDir, SidecarState, PathBuf) {
+            const BEFORE: &str = "pub fn connect() {}\n";
+            const AFTER: &str = "pub fn connect() {}\npub fn close() {}\n";
+
+            let project = tempfile::tempdir().unwrap();
+            std::fs::create_dir(project.path().join("src")).unwrap();
+            let source = project.path().join("src/db.rs");
+            std::fs::write(&source, BEFORE).unwrap();
+            std::fs::write(project.path().join("src/other.rs"), "pub fn other() {}\n").unwrap();
+            let state = loaded_state(project.path());
+            let shared = state.index.data_plane().clone();
+            std::fs::write(&source, AFTER).unwrap();
+            let receipt = crate::watcher::admit_and_index_single_path_with_receipt(
+                "src/db.rs",
+                &source,
+                &shared,
+                shared.current_project_generation(),
+            );
+            assert!(matches!(
+                receipt.outcome,
+                crate::live_index::single_file::ReindexOutcome::Reindexed
+            ));
+            let root = shared
+                .published_generation()
+                .live
+                .indexed_root
+                .clone()
+                .expect("indexed root");
+            state.impact_follow_ups.record(
+                "session-a",
+                &root,
+                "src/db.rs",
+                &crate::hash::digest_hex(AFTER.as_bytes()),
+                AFTER.len() as u64,
+                false,
+            );
+            (project, state, root)
+        }
+
+        fn scope() -> Query<HookScope> {
+            Query(HookScope {
+                hook_session: Some("session-a".to_string()),
+            })
+        }
+
+        /// Paused time and one blocking thread: nothing expires or overtakes.
+        fn paused_runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .max_blocking_threads(1)
+                .build()
+                .unwrap()
+        }
+
+        /// Stop the follow-up worker at `set`'s seam. Dropping the sender also
+        /// releases it, so a failed assertion cannot leave the runtime waiting.
+        fn hold(
+            set: Gate,
+            root: &std::path::Path,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            set(
+                root,
+                Box::new(move || {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                }),
+            );
+            (started_rx, release_tx)
+        }
+
+        async fn the_note_arrives_once(state: &SidecarState, root: &std::path::Path) {
+            let next_answer = async || {
+                let params = serde_json::from_value(serde_json::json!({ "path": "src/other.rs" }))
+                    .expect("outline params");
+                hook_outline_handler(State(state.clone()), Query(params), scope())
+                    .await
+                    .expect("outline answer")
+            };
+            let note = next_answer().await;
+            assert_eq!(
+                note.matches("Impact of your edit to src/db.rs").count(),
+                1,
+                "{note}"
+            );
+            assert!(note.contains("[Added]   fn close"), "{note}");
+            let after = next_answer().await;
+            assert!(!after.contains("Impact of your edit"), "{after}");
+            let left = state.impact_follow_ups.claim("session-a", root);
+            assert!(left.entries.is_empty(), "nothing is still owed");
+            let report =
+                impact_handler(State(state.clone()), Query(hook_impact_params("src/db.rs")))
+                    .await
+                    .expect("direct report");
+            assert!(
+                !report.contains("[Added]"),
+                "the delivered note spent the copy: {report}"
+            );
+        }
+
+        #[test]
+        fn a_late_follow_up_for_an_edited_file_is_delivered_by_the_next_answer() {
+            let (_project, state, root) = session_owed_a_note();
+            paused_runtime().block_on(async {
+                let (mut rendering, finish_render) =
+                    hold(set_test_impact_follow_up_late_render_gate, &root);
+                let mut request = pin!(daemon_hook_impact_handler(
+                    State(state.clone()),
+                    Query(hook_impact_params("src/other.rs")),
+                    scope()
+                ));
+                let waiting = std::time::Instant::now();
+                while rendering.try_recv().is_err() {
+                    assert!(
+                        poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx)))
+                            .await
+                            .is_pending()
+                    );
+                    assert!(
+                        waiting.elapsed().as_secs() < 5,
+                        "the late render gate never ran"
+                    );
+                    tokio::task::yield_now().await;
+                }
+                tokio::time::advance(HOOK_IMPACT_DEFAULT_BUDGET * 2).await;
+                let Poll::Ready(fallback) =
+                    poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await
+                else {
+                    panic!("the answer must fall back at its deadline");
+                };
+                let fallback = fallback.expect("fallback answer");
+                assert!(!fallback.contains("Impact of your edit"), "{fallback}");
+
+                finish_render.send(()).unwrap();
+                // One blocking thread, in order: the late worker has finished after this.
+                tokio::task::spawn_blocking(|| ()).await.unwrap();
+                the_note_arrives_once(&state, &root).await;
+            });
+        }
+
+        #[test]
+        fn a_note_sent_to_a_request_dropped_before_reading_it_is_delivered_by_the_next_answer() {
+            let (_project, state, root) = session_owed_a_note();
+            paused_runtime().block_on(async {
+                let (mut rendering, finish_render) =
+                    hold(set_test_impact_follow_up_late_render_gate, &root);
+                let (mut sent, finish_worker) =
+                    hold(set_test_impact_follow_up_after_send_gate, &root);
+                let mut request = Box::pin(daemon_hook_impact_handler(
+                    State(state.clone()),
+                    Query(hook_impact_params("src/other.rs")),
+                    scope(),
+                ));
+                let waiting = std::time::Instant::now();
+                while rendering.try_recv().is_err() {
+                    assert!(
+                        poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx)))
+                            .await
+                            .is_pending()
+                    );
+                    assert!(
+                        waiting.elapsed().as_secs() < 5,
+                        "the late render gate never ran"
+                    );
+                    tokio::task::yield_now().await;
+                }
+                // The request is not polled again, so it cannot read what is sent.
+                finish_render.send(()).unwrap();
+                while sent.try_recv().is_err() {
+                    assert!(
+                        waiting.elapsed().as_secs() < 5,
+                        "the worker never sent its answer"
+                    );
+                    tokio::task::yield_now().await;
+                }
+                drop(request);
+                finish_worker.send(()).unwrap();
+                tokio::task::spawn_blocking(|| ()).await.unwrap();
+                the_note_arrives_once(&state, &root).await;
+            });
+        }
+
+        /// The daemon's own answer for `db.rs` has rendered, and its request is
+        /// dropped while the follow-up worker still owes it the response.
+        fn the_edit_survives_a_dropped_initial_answer(after_send: bool) {
+            let (_project, state, root) = session_owed_a_note();
+            // A note for another file gives the follow-up worker a seam to stop at.
+            let other = "pub fn other() {}\n";
+            state.impact_follow_ups.record(
+                "session-a",
+                &root,
+                "src/other.rs",
+                &crate::hash::digest_hex(other.as_bytes()),
+                other.len() as u64,
+                false,
+            );
+            paused_runtime().block_on(async {
+                let (mut rendering, finish_render) =
+                    hold(set_test_impact_follow_up_late_render_gate, &root);
+                let sent_seam =
+                    after_send.then(|| hold(set_test_impact_follow_up_after_send_gate, &root));
+                let ask = || {
+                    daemon_hook_impact_handler(
+                        State(state.clone()),
+                        Query(hook_impact_params("src/db.rs")),
+                        scope(),
+                    )
+                };
+                let mut request = Box::pin(ask());
+                let waiting = std::time::Instant::now();
+                while rendering.try_recv().is_err() {
+                    assert!(
+                        poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx)))
+                            .await
+                            .is_pending()
+                    );
+                    assert!(
+                        waiting.elapsed().as_secs() < 5,
+                        "the follow-up worker never started rendering"
+                    );
+                    tokio::task::yield_now().await;
+                }
+                if let Some((mut sent, finish_worker)) = sent_seam {
+                    finish_render.send(()).unwrap();
+                    while sent.try_recv().is_err() {
+                        assert!(
+                            waiting.elapsed().as_secs() < 5,
+                            "the worker never sent its answer"
+                        );
+                        tokio::task::yield_now().await;
+                    }
+                    drop(request);
+                    finish_worker.send(()).unwrap();
+                } else {
+                    drop(request);
+                    finish_render.send(()).unwrap();
+                }
+                tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+                let next = ask().await.expect("next answer");
+                assert_eq!(
+                    next.matches("[Added]   fn close").count(),
+                    1,
+                    "nobody received the first answer: {next}"
+                );
+                let after = ask().await.expect("answer after that");
+                assert!(!after.contains("[Added]"), "{after}");
+            });
+        }
+
+        #[test]
+        fn an_initial_answer_dropped_while_follow_ups_render_is_still_owed() {
+            the_edit_survives_a_dropped_initial_answer(false);
+        }
+
+        #[test]
+        fn an_initial_answer_dropped_after_the_worker_sent_it_is_still_owed() {
+            the_edit_survives_a_dropped_initial_answer(true);
+        }
+    }
+
+    /// Ledger 33: a pending note or a prepared answer owns one publication, not
+    /// whatever later has the same bytes.
+    mod replacement_ownership {
+        use super::*;
+        use crate::live_index::store::{ImpactPublishPoint, set_test_impact_publish_gate};
+        use std::{future::poll_fn, path::PathBuf, pin::pin, task::Poll};
+
+        const FIRST: &str = "pub fn connect() {}\n";
+        const SHARED: &str = "pub fn connect() {}\npub fn close() {}\n";
+        const BETWEEN: &str = "pub fn connect() {}\npub fn extra() {}\n";
+
+        struct Project {
+            _dir: tempfile::TempDir,
+            source: PathBuf,
+            state: SidecarState,
+        }
+
+        /// `db.rs` indexed as `FIRST`.
+        fn project() -> Project {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("src")).unwrap();
+            let source = dir.path().join("src/db.rs");
+            std::fs::write(&source, FIRST).unwrap();
+            std::fs::write(dir.path().join("src/other.rs"), "pub fn other() {}\n").unwrap();
+            let state = loaded_state(dir.path());
+            Project {
+                _dir: dir,
+                source,
+                state,
+            }
+        }
+
+        fn publish(project: &Project, content: &str) {
+            std::fs::write(&project.source, content).unwrap();
+            let shared = project.state.index.data_plane();
+            let receipt = crate::watcher::admit_and_index_single_path_with_receipt(
+                "src/db.rs",
+                &project.source,
+                shared,
+                shared.current_project_generation(),
+            );
+            assert!(matches!(
+                receipt.outcome,
+                crate::live_index::single_file::ReindexOutcome::Reindexed
+            ));
+        }
+
+        fn copy_kept(project: &Project) -> bool {
+            let shared = project.state.index.data_plane();
+            shared
+                .peek_pre_update_snapshot_at_generation(
+                    "src/db.rs",
+                    shared.current_project_generation(),
+                )
+                .is_some()
+        }
+
+        /// Paused time and one blocking thread: nothing expires or overtakes.
+        fn paused_runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .max_blocking_threads(1)
+                .build()
+                .unwrap()
+        }
+
+        fn scope(session: &str) -> Query<HookScope> {
+            Query(HookScope {
+                hook_session: Some(session.to_string()),
+            })
+        }
+
+        async fn next_answer(project: &Project, session: &str) -> String {
+            outline_answer(project.state.clone(), session.to_string()).await
+        }
+
+        async fn outline_answer(state: SidecarState, session: impl AsRef<str>) -> String {
+            let params = serde_json::from_value(serde_json::json!({ "path": "src/other.rs" }))
+                .expect("outline params");
+            hook_outline_handler(State(state), Query(params), scope(session.as_ref()))
+                .await
+                .expect("outline answer")
+        }
+
+        /// `session` asks about `content`, already on disk, and gets 202 before
+        /// the disk is read. Returns once its note is owed and `content` published.
+        async fn answered_202(project: &Project, session: &str, content: &str) {
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let occupant = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = blocked.recv();
+            });
+            ready.await.unwrap();
+            {
+                let mut request = pin!(hook_impact_handler(
+                    State(project.state.clone()),
+                    Query(hook_impact_params("src/db.rs")),
+                    scope(session)
+                ));
+                assert!(
+                    poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx)))
+                        .await
+                        .is_pending()
+                );
+                tokio::time::advance(HOOK_IMPACT_DEFAULT_BUDGET * 2).await;
+                let answer = poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await;
+                assert_eq!(answer, Poll::Ready(Err(StatusCode::ACCEPTED)));
+            }
+            drop(release);
+            occupant.await.unwrap();
+            let waiting = std::time::Instant::now();
+            // The note is recorded in the same step that queues the admission.
+            while !project
+                .state
+                .impact_follow_ups
+                .pending
+                .lock()
+                .entries
+                .iter()
+                .any(|entry| entry.hook_session == session && entry.path == "src/db.rs")
+            {
+                assert!(waiting.elapsed().as_secs() < 5, "the 202 left no note");
+                tokio::task::yield_now().await;
+            }
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            let published = project.state.index.data_plane().published_generation();
+            assert!(
+                published
+                    .live
+                    .get_file("src/db.rs")
+                    .is_some_and(|file| file.content == content.as_bytes()),
+                "the pending edit is published"
+            );
+        }
+
+        /// A edits `FIRST` to `SHARED`; then B edits `BETWEEN` to the same bytes.
+        fn a_keeps_off_b(published_before_the_202: bool) {
+            let project = project();
+            paused_runtime().block_on(async {
+                if published_before_the_202 {
+                    publish(&project, SHARED);
+                } else {
+                    std::fs::write(&project.source, SHARED).unwrap();
+                }
+                answered_202(&project, "session-a", SHARED).await;
+                publish(&project, BETWEEN);
+                std::fs::write(&project.source, SHARED).unwrap();
+                answered_202(&project, "session-b", SHARED).await;
+
+                let a = next_answer(&project, "session-a").await;
+                assert!(
+                    !a.contains("[Removed] fn extra"),
+                    "A was shown B's change: {a}"
+                );
+                assert!(copy_kept(&project), "A's note must not spend B's copy");
+                let b = next_answer(&project, "session-b").await;
+                assert_eq!(
+                    b.matches("Impact of your edit to src/db.rs").count(),
+                    1,
+                    "{b}"
+                );
+                assert!(b.contains("[Added]   fn close"), "{b}");
+                assert!(b.contains("[Removed] fn extra"), "{b}");
+                assert!(!copy_kept(&project), "B's delivery spends B's copy");
+                for session in ["session-a", "session-b"] {
+                    let again = next_answer(&project, session).await;
+                    assert!(!again.contains("Impact of your edit"), "{again}");
+                }
+            });
+        }
+
+        #[test]
+        fn a_note_pending_before_publication_never_takes_a_later_sessions_change() {
+            a_keeps_off_b(false);
+        }
+
+        #[test]
+        fn a_note_for_an_already_published_edit_never_takes_a_later_sessions_change() {
+            a_keeps_off_b(true);
+        }
+
+        #[test]
+        fn a_note_whose_publication_follows_the_202_is_delivered_once() {
+            let project = project();
+            paused_runtime().block_on(async {
+                std::fs::write(&project.source, SHARED).unwrap();
+                answered_202(&project, "session-a", SHARED).await;
+                let note = next_answer(&project, "session-a").await;
+                assert_eq!(
+                    note.matches("Impact of your edit to src/db.rs").count(),
+                    1,
+                    "{note}"
+                );
+                assert!(note.contains("[Added]   fn close"), "{note}");
+                assert!(!note.contains("[Removed]"), "{note}");
+                assert!(!copy_kept(&project), "the delivery spends the copy");
+                let again = next_answer(&project, "session-a").await;
+                assert!(!again.contains("Impact of your edit"), "{again}");
+            });
+        }
+
+        type Gate = fn(&std::path::Path, Box<dyn FnOnce() + Send>);
+
+        /// Stop the follow-up worker at `set`'s seam. Dropping the sender also
+        /// releases it, so a failed assertion cannot leave the runtime waiting.
+        fn hold(
+            set: Gate,
+            root: &std::path::Path,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            set(
+                root,
+                Box::new(move || {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                }),
+            );
+            (started_rx, release_tx)
+        }
+
+        /// A daemon request for `path` has prepared its answer and follow-ups and
+        /// accepted neither; then the same bytes are published again over other
+        /// ones. `noted` is the file whose pending note the worker prepares.
+        async fn accepted_after_a_replacement(project: &Project, path: &str) -> String {
+            let root = project
+                .state
+                .index
+                .data_plane()
+                .published_generation()
+                .live
+                .indexed_root
+                .clone()
+                .expect("indexed root");
+            let (mut rendering, finish_render) =
+                hold(set_test_impact_follow_up_late_render_gate, &root);
+            let (mut sent, finish_worker) = hold(set_test_impact_follow_up_after_send_gate, &root);
+            let mut request = Box::pin(daemon_hook_impact_handler(
+                State(project.state.clone()),
+                Query(hook_impact_params(path)),
+                scope("session-a"),
+            ));
+            let waiting = std::time::Instant::now();
+            while rendering.try_recv().is_err() {
+                assert!(
+                    poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx)))
+                        .await
+                        .is_pending()
+                );
+                assert!(
+                    waiting.elapsed().as_secs() < 5,
+                    "the follow-up worker never started rendering"
+                );
+                tokio::task::yield_now().await;
+            }
+            // Not polled again until the replacement is in place.
+            finish_render.send(()).unwrap();
+            while sent.try_recv().is_err() {
+                assert!(
+                    waiting.elapsed().as_secs() < 5,
+                    "the worker never sent what it prepared"
+                );
+                tokio::task::yield_now().await;
+            }
+            publish(project, BETWEEN);
+            publish(project, SHARED);
+            finish_worker.send(()).unwrap();
+            request.await.expect("answer")
+        }
+
+        /// The replacement's own change is still there to report.
+        async fn the_replacement_is_unspent(project: &Project) {
+            assert!(copy_kept(project), "an old receipt spent the newer copy");
+            let later = impact_handler(
+                State(project.state.clone()),
+                Query(hook_impact_params("src/db.rs")),
+            )
+            .await
+            .expect("later answer");
+            assert!(later.contains("[Removed] fn extra"), "{later}");
+            assert!(!copy_kept(project), "the report spends the newer copy");
+            let again = impact_handler(
+                State(project.state.clone()),
+                Query(hook_impact_params("src/db.rs")),
+            )
+            .await
+            .expect("answer after that");
+            assert!(
+                !again.contains("[Removed] fn extra"),
+                "reported twice: {again}"
+            );
+            let owed = next_answer(project, "session-a").await;
+            assert!(
+                !owed.contains("[Removed] fn extra"),
+                "reported twice: {owed}"
+            );
+        }
+
+        fn owe(project: &Project, path: &str, content: &str) {
+            let root = project
+                .state
+                .index
+                .data_plane()
+                .published_generation()
+                .live
+                .indexed_root
+                .clone()
+                .expect("indexed root");
+            project.state.impact_follow_ups.record(
+                "session-a",
+                &root,
+                path,
+                &crate::hash::digest_hex(content.as_bytes()),
+                content.len() as u64,
+                false,
+            );
+        }
+
+        #[test]
+        fn a_prepared_follow_up_cannot_spend_a_same_bytes_replacement() {
+            let project = project();
+            publish(&project, SHARED);
+            owe(&project, "src/db.rs", SHARED);
+            paused_runtime().block_on(async {
+                let body = accepted_after_a_replacement(&project, "src/other.rs").await;
+                assert!(!body.contains("Impact of your edit to src/db.rs"), "{body}");
+                the_replacement_is_unspent(&project).await;
+            });
+        }
+
+        #[test]
+        fn a_prepared_answer_cannot_spend_a_same_bytes_replacement() {
+            let project = project();
+            publish(&project, SHARED);
+            // A note for another file gives the follow-up worker a seam to stop at.
+            owe(&project, "src/other.rs", "pub fn other() {}\n");
+            paused_runtime().block_on(async {
+                let body = accepted_after_a_replacement(&project, "src/db.rs").await;
+                assert!(!body.contains("[Added]   fn close"), "{body}");
+                the_replacement_is_unspent(&project).await;
+            });
+        }
+
+        #[test]
+        fn a_delayed_note_survives_another_files_publication_and_a_new_timestamp() {
+            let project = project();
+            paused_runtime().block_on(async {
+                std::fs::write(&project.source, SHARED).unwrap();
+                answered_202(&project, "session-a", SHARED).await;
+                let shared = project.state.index.data_plane();
+                let admit = |path: &str, file: &std::path::Path| {
+                    crate::watcher::admit_and_index_single_path_with_receipt(
+                        path,
+                        file,
+                        shared,
+                        shared.current_project_generation(),
+                    )
+                    .outcome
+                };
+                let other = project.source.with_file_name("other.rs");
+                std::fs::write(&other, "pub fn other() {}\npub fn more() {}\n").unwrap();
+                assert!(matches!(
+                    admit("src/other.rs", &other),
+                    crate::live_index::single_file::ReindexOutcome::Reindexed
+                ));
+                let before = shared.published_generation().publication_generation;
+                std::fs::File::options()
+                    .write(true)
+                    .open(&project.source)
+                    .unwrap()
+                    .set_modified(
+                        std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    admit("src/db.rs", &project.source),
+                    crate::live_index::single_file::ReindexOutcome::HashSkip
+                ));
+                assert!(
+                    shared.published_generation().publication_generation > before,
+                    "the new timestamp was published"
+                );
+
+                let note = next_answer(&project, "session-a").await;
+                assert_eq!(
+                    note.matches("Impact of your edit to src/db.rs").count(),
+                    1,
+                    "{note}"
+                );
+                assert!(note.contains("[Added]   fn close"), "{note}");
+                assert!(!note.contains("[Removed]"), "{note}");
+                assert!(!copy_kept(&project), "the delivery spends the copy");
+                let again = next_answer(&project, "session-a").await;
+                assert!(!again.contains("Impact of your edit"), "{again}");
+            });
+        }
+
+        /// A edits `FIRST` to `SHARED`, the file goes back, and B makes the very
+        /// same edit: equal bytes before and after, two different publications.
+        fn a_leaves_bs_identical_edit_alone(published_before_the_202: bool) {
+            let project = project();
+            paused_runtime().block_on(async {
+                if published_before_the_202 {
+                    publish(&project, SHARED);
+                } else {
+                    std::fs::write(&project.source, SHARED).unwrap();
+                }
+                answered_202(&project, "session-a", SHARED).await;
+                publish(&project, FIRST);
+                std::fs::write(&project.source, SHARED).unwrap();
+                answered_202(&project, "session-b", SHARED).await;
+
+                // The text cannot tell the two edits apart; the copy can.
+                next_answer(&project, "session-a").await;
+                assert!(copy_kept(&project), "A's note must not spend B's copy");
+                let b = next_answer(&project, "session-b").await;
+                assert_eq!(
+                    b.matches("Impact of your edit to src/db.rs").count(),
+                    1,
+                    "{b}"
+                );
+                assert!(b.contains("[Added]   fn close"), "{b}");
+                assert!(!copy_kept(&project), "B's delivery spends B's copy");
+                for session in ["session-a", "session-b"] {
+                    let again = next_answer(&project, session).await;
+                    assert!(!again.contains("Impact of your edit"), "{again}");
+                }
+            });
+        }
+
+        #[test]
+        fn a_note_pending_before_publication_leaves_a_later_identical_edit_alone() {
+            a_leaves_bs_identical_edit_alone(false);
+        }
+
+        #[test]
+        fn a_note_for_a_published_edit_leaves_a_later_identical_edit_alone() {
+            a_leaves_bs_identical_edit_alone(true);
+        }
+
+        /// A real publication of `rel`, stopped while it holds the path registry.
+        /// Dropping the release sender lets it go, also when a test panics.
+        struct HeldPublication {
+            release: std::sync::mpsc::Sender<()>,
+            publisher: std::thread::JoinHandle<()>,
+            _gate: crate::live_index::store::TestImpactPublishGateGuard,
+        }
+
+        impl HeldPublication {
+            fn finish(self) {
+                drop(self.release);
+                self.publisher.join().expect("publisher");
+            }
+        }
+
+        fn hold_publication(
+            project: &Project,
+            point: ImpactPublishPoint,
+            rel: &'static str,
+            content: &str,
+        ) -> HeldPublication {
+            let shared = project.state.index.data_plane().clone();
+            let (reached, at_gate) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let gate = set_test_impact_publish_gate(
+                &shared,
+                point,
+                Box::new(move || {
+                    reached.send(()).expect("the test waits at the gate");
+                    let _ = released.recv();
+                }),
+            );
+            let path = project._dir.path().join(rel);
+            std::fs::write(&path, content).unwrap();
+            let publisher = std::thread::spawn(move || {
+                let receipt = crate::watcher::admit_and_index_single_path_with_receipt(
+                    rel,
+                    &path,
+                    &shared,
+                    shared.current_project_generation(),
+                );
+                assert!(matches!(
+                    receipt.outcome,
+                    crate::live_index::single_file::ReindexOutcome::Reindexed
+                ));
+            });
+            at_gate
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the publication reached the path registry");
+            HeldPublication {
+                release,
+                publisher,
+                _gate: gate,
+            }
+        }
+
+        /// `session` asks about `src/db.rs` while `held` is stopped and must get
+        /// 202 at its deadline. The watchdog thread releases the publication only
+        /// if no answer comes, so a blocked handler fails instead of hanging.
+        async fn answers_202_while_held(
+            project: &Project,
+            session: &str,
+            held: HeldPublication,
+        ) -> HeldPublication {
+            let (answered, waiting) = std::sync::mpsc::channel::<()>();
+            let watchdog = std::thread::spawn(move || {
+                if waiting.recv_timeout(std::time::Duration::from_secs(5))
+                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    held.finish();
+                    return None;
+                }
+                Some(held)
+            });
+            let answer = {
+                let mut request = pin!(hook_impact_handler(
+                    State(project.state.clone()),
+                    Query(hook_impact_params("src/db.rs")),
+                    scope(session)
+                ));
+                assert!(
+                    poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx)))
+                        .await
+                        .is_pending()
+                );
+                tokio::time::advance(HOOK_IMPACT_DEFAULT_BUDGET * 2).await;
+                poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await
+            };
+            drop(answered);
+            let held = watchdog
+                .join()
+                .expect("watchdog")
+                .expect("no answer while the publication held the path registry");
+            assert_eq!(answer, Poll::Ready(Err(StatusCode::ACCEPTED)));
+            held
+        }
+
+        fn note_pending(project: &Project, session: &str) -> bool {
+            project
+                .state
+                .impact_follow_ups
+                .pending
+                .lock()
+                .entries
+                .iter()
+                .any(|entry| entry.hook_session == session && entry.path == "src/db.rs")
+        }
+
+        async fn an_impact_request_gets_202_and_keeps_its_note(point: ImpactPublishPoint) {
+            let project = project();
+            let held = hold_publication(&project, point, "src/db.rs", SHARED);
+            answers_202_while_held(&project, "session-a", held)
+                .await
+                .finish();
+            let waiting = std::time::Instant::now();
+            while !note_pending(&project, "session-a") {
+                assert!(waiting.elapsed().as_secs() < 5, "the 202 left no note");
+                tokio::task::yield_now().await;
+            }
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+            let other = next_answer(&project, "session-b").await;
+            assert!(!other.contains("Impact of your edit"), "{other}");
+            let tasks: Vec<_> = (0..16)
+                .map(|_| tokio::spawn(outline_answer(project.state.clone(), "session-a")))
+                .collect();
+            let mut answers = Vec::new();
+            for task in tasks {
+                answers.push(task.await.unwrap());
+            }
+            let notes: Vec<&String> = answers
+                .iter()
+                .filter(|answer| answer.contains("Impact of your edit"))
+                .collect();
+            assert_eq!(notes.len(), 1, "{answers:#?}");
+            assert!(notes[0].contains("[Added]   fn close"), "{}", notes[0]);
+            let again = next_answer(&project, "session-a").await;
+            assert!(!again.contains("Impact of your edit"), "{again}");
+        }
+
+        #[test]
+        fn an_impact_request_gets_202_while_a_publication_is_still_installing() {
+            paused_runtime().block_on(an_impact_request_gets_202_and_keeps_its_note(
+                ImpactPublishPoint::BeforeSettle,
+            ));
+        }
+
+        #[test]
+        fn an_impact_request_queued_after_the_publisher_settled_gets_202_and_its_note() {
+            paused_runtime().block_on(an_impact_request_gets_202_and_keeps_its_note(
+                ImpactPublishPoint::AfterSettle,
+            ));
+        }
+
+        /// Keeps the only blocking thread busy until the sender is dropped, so
+        /// the request's worker cannot start.
+        async fn occupy_blocking_thread()
+        -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let occupant = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = blocked.recv();
+            });
+            ready.await.unwrap();
+            (release, occupant)
+        }
+
+        /// The released worker ran and its continuation had a turn.
+        async fn late_work_done() {
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            tokio::task::yield_now().await;
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+        }
+
+        const UNRELATED: &str = "pub fn other() {}\npub fn more() {}\n";
+
+        fn a_leaves_a_later_same_byte_edit_alone(point: ImpactPublishPoint, a_file_is_new: bool) {
+            let project = project();
+            if a_file_is_new {
+                std::fs::remove_file(&project.source).unwrap();
+                let shared = project.state.index.data_plane();
+                shared.reload(project._dir.path()).unwrap();
+                assert!(
+                    shared
+                        .published_generation()
+                        .live
+                        .get_file("src/db.rs")
+                        .is_none()
+                );
+            }
+            std::fs::write(&project.source, SHARED).unwrap();
+            let held = hold_publication(&project, point, "src/other.rs", UNRELATED);
+            paused_runtime().block_on(async {
+                let (release, occupant) = occupy_blocking_thread().await;
+                answers_202_while_held(&project, "session-a", held)
+                    .await
+                    .finish();
+                publish(&project, BETWEEN);
+                publish(&project, SHARED);
+                drop(release);
+                occupant.await.unwrap();
+                late_work_done().await;
+                answered_202(&project, "session-b", SHARED).await;
+
+                let a = next_answer(&project, "session-a").await;
+                assert!(
+                    !a.contains("[Removed] fn extra"),
+                    "A was shown B's change: {a}"
+                );
+                assert!(copy_kept(&project), "A's note must not spend B's copy");
+                let b = next_answer(&project, "session-b").await;
+                assert_eq!(b.matches("[Removed] fn extra").count(), 1, "{b}");
+                assert!(!copy_kept(&project), "B's delivery spends B's copy");
+                let again = next_answer(&project, "session-b").await;
+                assert!(!again.contains("Impact of your edit"), "{again}");
+            });
+        }
+
+        #[test]
+        fn a_note_taken_under_a_held_publication_leaves_a_later_same_byte_edit_alone() {
+            a_leaves_a_later_same_byte_edit_alone(ImpactPublishPoint::BeforeSettle, false);
+        }
+
+        #[test]
+        fn a_note_queued_after_the_publisher_settled_leaves_a_later_same_byte_edit_alone() {
+            a_leaves_a_later_same_byte_edit_alone(ImpactPublishPoint::AfterSettle, false);
+        }
+
+        #[test]
+        fn a_note_for_a_new_file_leaves_a_later_same_byte_edit_alone() {
+            a_leaves_a_later_same_byte_edit_alone(ImpactPublishPoint::BeforeSettle, true);
+        }
+
+        fn a_project_change_drops_the_note(point: ImpactPublishPoint) {
+            let project = project();
+            std::fs::write(&project.source, SHARED).unwrap();
+            let held = hold_publication(&project, point, "src/other.rs", UNRELATED);
+            paused_runtime().block_on(async {
+                let (release, occupant) = occupy_blocking_thread().await;
+                answers_202_while_held(&project, "session-a", held)
+                    .await
+                    .finish();
+                let shared = project.state.index.data_plane();
+                shared.reset_to_empty();
+                shared.reload(project._dir.path()).unwrap();
+                drop(release);
+                occupant.await.unwrap();
+                late_work_done().await;
+                assert!(
+                    !note_pending(&project, "session-a"),
+                    "a note crossed a project change"
+                );
+
+                publish(&project, BETWEEN);
+                let a = next_answer(&project, "session-a").await;
+                assert!(!a.contains("Impact of your edit"), "{a}");
+                assert!(copy_kept(&project), "the new project's copy survives");
+            });
+        }
+
+        #[test]
+        fn a_note_taken_under_a_held_publication_is_dropped_by_a_project_change() {
+            a_project_change_drops_the_note(ImpactPublishPoint::BeforeSettle);
+        }
+
+        #[test]
+        fn a_note_queued_after_the_publisher_settled_is_dropped_by_a_project_change() {
+            a_project_change_drops_the_note(ImpactPublishPoint::AfterSettle);
+        }
+
+        /// `session-a` edits `db.rs` and its path ticket is already expired when
+        /// the worker settles it.
+        fn edit_with_an_expired_ticket(project: &Project) {
+            let root = project
+                .state
+                .index
+                .data_plane()
+                .read()
+                .indexed_root
+                .clone()
+                .expect("indexed root");
+            std::fs::write(&project.source, SHARED).unwrap();
+            set_test_impact_ticket_lifetime(&root, std::time::Duration::ZERO);
+        }
+
+        async fn assert_indexed_without_a_note(project: &Project) {
+            let published = || {
+                project
+                    .state
+                    .index
+                    .data_plane()
+                    .published_generation()
+                    .live
+                    .get_file("src/db.rs")
+                    .is_some_and(|file| file.content == SHARED.as_bytes())
+            };
+            let waiting = std::time::Instant::now();
+            while !published() {
+                assert!(
+                    waiting.elapsed().as_secs() < 5,
+                    "the expired request did not index the file"
+                );
+                tokio::task::yield_now().await;
+            }
+            late_work_done().await;
+            assert!(
+                !note_pending(project, "session-a"),
+                "an expired ticket left a note"
+            );
+            let a = next_answer(project, "session-a").await;
+            assert!(!a.contains("Impact of your edit"), "{a}");
+            assert!(copy_kept(project), "the copy stays for others");
+        }
+
+        #[test]
+        fn an_expired_impact_ticket_drops_the_note_and_still_indexes_the_file() {
+            let project = project();
+            edit_with_an_expired_ticket(&project);
+            paused_runtime().block_on(async {
+                let (release, occupant) = occupy_blocking_thread().await;
+                {
+                    let mut request = pin!(hook_impact_handler(
+                        State(project.state.clone()),
+                        Query(hook_impact_params("src/db.rs")),
+                        scope("session-a")
+                    ));
+                    assert!(
+                        poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx)))
+                            .await
+                            .is_pending()
+                    );
+                    tokio::time::advance(HOOK_IMPACT_DEFAULT_BUDGET * 2).await;
+                    let answer = poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await;
+                    assert_eq!(answer, Poll::Ready(Err(StatusCode::ACCEPTED)));
+                }
+                drop(release);
+                occupant.await.unwrap();
+                assert_indexed_without_a_note(&project).await;
+            });
+        }
+
+        #[test]
+        fn an_expired_impact_ticket_seen_before_the_deadline_still_indexes_the_file() {
+            let project = project();
+            edit_with_an_expired_ticket(&project);
+            paused_runtime().block_on(async {
+                let asked = tokio::time::Instant::now();
+                let answer = hook_impact_handler(
+                    State(project.state.clone()),
+                    Query(hook_impact_params("src/db.rs")),
+                    scope("session-a"),
+                )
+                .await;
+                assert_eq!(answer, Err(StatusCode::ACCEPTED));
+                assert_eq!(
+                    asked.elapsed(),
+                    std::time::Duration::ZERO,
+                    "the answer came from the finished worker, not the deadline"
+                );
+                assert_indexed_without_a_note(&project).await;
+            });
+        }
     }
 }

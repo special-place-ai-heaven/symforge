@@ -163,6 +163,73 @@ fn plan_fingerprint(plan: &crate::discovery::ScoutPlan) -> String {
     )
 }
 
+#[cfg(feature = "__test-internals")]
+static HOLD_FIRST_PUBLICATION: std::sync::Mutex<Vec<(ProjectKey, std::sync::mpsc::Receiver<()>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Holds one source's first publication until dropped; see
+/// `hold_first_publication_for_test`.
+#[cfg(feature = "__test-internals")]
+pub struct FirstPublicationHoldForTest {
+    key: ProjectKey,
+    _release: std::sync::mpsc::Sender<()>,
+}
+
+#[cfg(feature = "__test-internals")]
+impl Drop for FirstPublicationHoldForTest {
+    fn drop(&mut self) {
+        HOLD_FIRST_PUBLICATION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(key, _)| *key != self.key);
+    }
+}
+
+/// The next source opened at `root` publishes nothing until the returned value
+/// is dropped. Drop it before the source's handle, whose drop joins the worker.
+/// After 30 seconds the publication goes on, so a failed open cannot hang.
+#[cfg(feature = "__test-internals")]
+pub fn hold_first_publication_for_test(root: &std::path::Path) -> FirstPublicationHoldForTest {
+    let crate::domain::RootResolution::Bound(binding) = crate::discovery::resolve_root_candidate(
+        root,
+        crate::domain::RootCandidateSource::McpClientRoot,
+        crate::domain::RootRequestMode::Automatic,
+    ) else {
+        panic!("test root must resolve to an embedded binding");
+    };
+    let key = ProjectKey::new(&binding.root_id.0);
+    let (release, released) = std::sync::mpsc::channel();
+    HOLD_FIRST_PUBLICATION
+        .lock()
+        .expect("first publication hold mutex")
+        .push((key.clone(), released));
+    FirstPublicationHoldForTest {
+        key,
+        _release: release,
+    }
+}
+
+#[cfg(feature = "__test-internals")]
+fn install_first_publication_hold_for_test(key: &ProjectKey, source: &EmbeddedBinding) {
+    let released = {
+        let mut holds = HOLD_FIRST_PUBLICATION
+            .lock()
+            .expect("first publication hold mutex");
+        holds
+            .iter()
+            .position(|(held, _)| held == key)
+            .map(|index| holds.swap_remove(index).1)
+    };
+    if let Some(released) = released {
+        *source
+            .before_baseline
+            .lock()
+            .expect("before baseline mutex") = Some(Box::new(move || {
+            let _ = released.recv_timeout(std::time::Duration::from_secs(30));
+        }));
+    }
+}
+
 /// Parks one source's observer poll; see `hold_observer_for_test`.
 #[cfg(feature = "__test-internals")]
 pub struct ObserverHoldForTest {
@@ -433,6 +500,7 @@ pub(crate) struct EmbeddedShutdownReport {
 #[derive(Debug, Clone)]
 struct EmbeddedRuntimeState {
     phase: super::public_api::SourceRuntimePhase,
+    blocked_detail: Option<String>,
     current_publication_identity: Option<String>,
     /// Content and project generations recorded with the identity above. A later
     /// publication with the same pair is a derived/bridge-only change (or a
@@ -659,6 +727,7 @@ impl EmbeddedBinding {
             trust_mode,
             state: std::sync::Mutex::new(EmbeddedRuntimeState {
                 phase: super::public_api::SourceRuntimePhase::Loading,
+                blocked_detail: None,
                 current_publication_identity: None,
                 current_content_generation: None,
                 current_project_generation: None,
@@ -1127,12 +1196,20 @@ impl EmbeddedBinding {
             super::guidance::freshen::observed_publication(self.runtime.data_plane())
         else {
             drop(state);
-            self.set_blocked();
             // A blocked source is reloaded only when the disk differs from
             // this baseline, so the baseline is what the reload itself saw:
             // the fingerprint above was taken after it, and a block that
             // cleared in between would otherwise never be seen to clear.
             let reloaded = self.runtime.data_plane().published_generation();
+            let unknown_source = reloaded
+                .scout_plan
+                .as_deref()
+                .is_some_and(|plan| plan.issues.iter().any(|issue| issue.path_id.is_none()));
+            self.set_blocked_with(
+                unknown_source
+                    .then(crate::discovery::global_excludes_path)
+                    .and_then(Result::err),
+            );
             return Some(
                 reloaded
                     .scout_plan
@@ -1226,10 +1303,10 @@ impl EmbeddedBinding {
                 .ok_or_else(|| refuse(SourceRefusalKind::SourceUnavailable, RetryAdvice::OnEvent));
         }
         if state.phase != SourceRuntimePhase::Current {
-            return Err(refuse(
-                SourceRefusalKind::SourceUnavailable,
-                RetryAdvice::OnEvent,
-            ));
+            return Err(
+                refuse(SourceRefusalKind::SourceUnavailable, RetryAdvice::OnEvent)
+                    .with_detail(state.blocked_detail.clone()),
+            );
         }
         let authority_publication = authority
             .current_publication()
@@ -1349,6 +1426,7 @@ impl EmbeddedBinding {
                 .expect("refresh snapshot mutex") = None;
         }
         state.phase = phase;
+        state.blocked_detail = None;
         self.advance_change(&mut state);
         if matches!(
             phase,
@@ -1365,10 +1443,15 @@ impl EmbeddedBinding {
     }
 
     fn set_blocked(&self) {
+        self.set_blocked_with(None);
+    }
+
+    fn set_blocked_with(&self, detail: Option<String>) {
         let mut state = self.state.lock().expect("embedded state mutex");
         if self.shutdown_started.load(Ordering::Acquire) {
             return;
         }
+        state.blocked_detail = detail;
         if state.phase != super::public_api::SourceRuntimePhase::Blocked {
             state.phase = super::public_api::SourceRuntimePhase::Blocked;
             state.current_publication_identity = None;
@@ -1424,7 +1507,8 @@ impl EmbeddedBinding {
                 operation,
                 retry,
                 normalized_arguments,
-            ));
+            )
+            .with_detail(state.blocked_detail.clone()));
         }
         let publication_identity = self
             .effective_current_publication_identity(&state)
@@ -1737,6 +1821,8 @@ impl EmbeddedSourceFactory {
             trust_mode,
         );
         rollback.bind(Arc::clone(&source));
+        #[cfg(feature = "__test-internals")]
+        install_first_publication_hold_for_test(&key, &source);
         if source.start().is_err() {
             return Err(EmbeddedOpenError::WorkerUnavailable);
         }
@@ -2408,10 +2494,10 @@ impl EmbeddedSourceHandle {
                 SourceRuntimePhase::Current | SourceRuntimePhase::Refreshing
             )
         {
-            return Err(refuse(
-                SourceRefusalKind::SourceUnavailable,
-                RetryAdvice::OnEvent,
-            ));
+            return Err(
+                refuse(SourceRefusalKind::SourceUnavailable, RetryAdvice::OnEvent)
+                    .with_detail(state.blocked_detail.clone()),
+            );
         }
         Ok(())
     }
@@ -2566,10 +2652,10 @@ impl EmbeddedSourceHandle {
             .ok_or_else(|| refuse(SourceRefusalKind::SourceUnavailable, RetryAdvice::Never))?;
         let state = binding.state.lock().expect("embedded state mutex");
         if state.phase != SourceRuntimePhase::Current {
-            return Err(refuse(
-                SourceRefusalKind::SourceUnavailable,
-                RetryAdvice::OnEvent,
-            ));
+            return Err(
+                refuse(SourceRefusalKind::SourceUnavailable, RetryAdvice::OnEvent)
+                    .with_detail(state.blocked_detail.clone()),
+            );
         }
         let index = binding
             .runtime

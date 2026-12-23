@@ -83,11 +83,11 @@ pub fn checked_out_worktrees(repository: &Repository) -> Result<Vec<CheckedOutWo
 
     let mut out: Vec<CheckedOutWorktree> = Vec::new();
     for entry in names.iter() {
-        // git2 yields `Result<Option<&str>, Error>`; a worktree we cannot even
+        // git2 yields `Result<&str, Error>`; a worktree we cannot even
         // NAME (non-UTF-8 or errored listing) cannot be identified or have its
         // admin HEAD read — record it UNRESOLVED so reconcile fails CLOSED rather
         // than silently ignore a possibly-checked-out branch (finding D3).
-        let Ok(Some(name)) = entry else {
+        let Ok(name) = entry else {
             out.push(CheckedOutWorktree {
                 name: "<unnameable-worktree>".to_string(),
                 path: PathBuf::new(),
@@ -221,6 +221,35 @@ mod tests {
             "the worktree working directory is captured, got {:?}",
             wt.path
         );
+    }
+
+    // Linux only: some filesystems, APFS among them, refuse such a name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_worktree_with_an_undecodable_name_is_recorded_unresolved() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        init_repo(root);
+        commit_initial(root);
+        let repository = git2::Repository::open(root).expect("open");
+        let wt_parent = tempfile::tempdir().expect("wt tempdir");
+        let wt_path = wt_parent.path().join("feature-wt");
+        add_worktree_on_branch(&repository, &wt_path, "feature-wt", "feature");
+
+        // git2 only adds UTF-8 names, so rename the admin directory it wrote.
+        let admin = repository.commondir().join("worktrees");
+        let undecodable = std::ffi::OsStr::from_bytes(b"wt-\xff");
+        std::fs::rename(admin.join("feature-wt"), admin.join(undecodable)).expect("rename");
+
+        let checked_out = checked_out_worktrees(&repository).expect("classify");
+        assert_eq!(checked_out.len(), 1, "the worktree is still recorded");
+        let wt = &checked_out[0];
+        assert_eq!(wt.name, "<unnameable-worktree>");
+        assert!(!wt.head_resolved, "an unnamed worktree must fail closed");
+        assert_eq!(wt.head_ref, None);
+        assert!(wt.path.as_os_str().is_empty());
     }
 
     #[test]

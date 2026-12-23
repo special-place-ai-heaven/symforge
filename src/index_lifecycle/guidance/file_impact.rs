@@ -10,7 +10,8 @@ use std::sync::Arc;
 use crate::domain::{SymbolKind, SymbolRecord};
 use crate::live_index::single_file::{ReindexOutcome, ReindexReceipt};
 use crate::live_index::store::{
-    IndexedFile, PreUpdateSnapshot, PublicationFence, PublishedContent, SharedIndex,
+    ImpactPathObservation, IndexedFile, PreUpdateSnapshot, PublicationFence, PublishedContentPeek,
+    SharedIndex,
 };
 use crate::live_index::{LiveIndex, PublishedGeneration};
 
@@ -409,19 +410,23 @@ pub(crate) fn observe_disk(shared: &SharedIndex, root: &Path, path: &str) -> Dis
 }
 
 pub(crate) enum PublishedImpact {
-    Ready(ImpactRender),
+    Ready(ImpactRender, Option<PublicationFence>),
     NoBaseline(ImpactRender),
     NotYet,
+    Superseded,
 }
 
+/// Render a hook response without consuming the pre-update snapshot.
+/// The returned replacement fence is the only snapshot this render may spend.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn impact_from_publication(
+pub(crate) fn impact_from_publication_peek(
     shared: &SharedIndex,
     root: &Path,
     path: &str,
     new_file: bool,
     expected_generation: u64,
     disk: &DiskObservation,
+    observation: Option<&ImpactPathObservation>,
     wait: std::time::Duration,
     cache: &mut dyn ImpactSymbolCache,
     refuse: &mut ImpactRefusal<'_>,
@@ -439,9 +444,10 @@ pub(crate) fn impact_from_publication(
                 .live
                 .get_file(path)
                 .map_or(0, |file| file.symbols.len());
-            return Ok(PublishedImpact::Ready(not_found_render(
-                root, path, published, previous,
-            )));
+            return Ok(PublishedImpact::Ready(
+                not_found_render(root, path, published, previous),
+                None,
+            ));
         }
         DiskObservation::Unreadable => {
             let text = if new_file {
@@ -450,17 +456,24 @@ pub(crate) fn impact_from_publication(
                 )
             } else {
                 format!(
-                    "── Impact: {path} ──
-Status: temporarily unreadable — last-valid state retained"
+                    "── Impact: {path} ──\nStatus: temporarily unreadable — last-valid state retained"
                 )
             };
-            return Ok(PublishedImpact::Ready(ImpactRender {
-                text,
-                published,
-                stats: ImpactStats::None,
-            }));
+            return Ok(PublishedImpact::Ready(
+                ImpactRender {
+                    text,
+                    published,
+                    stats: ImpactStats::None,
+                },
+                None,
+            ));
         }
     };
+    if let Some(hash) = hash
+        && observation.is_some_and(|observation| observation.is_superseded(hash))
+    {
+        return Ok(PublishedImpact::Superseded);
+    }
     let Some(hash) = hash.filter(|hash| {
         published
             .live
@@ -470,28 +483,41 @@ Status: temporarily unreadable — last-valid state retained"
     }) else {
         return Ok(
             match settled_skip_text(shared, &published, path, byte_len, refuse) {
-                Some(text) => PublishedImpact::Ready(ImpactRender {
-                    text,
-                    published,
-                    stats: ImpactStats::None,
-                }),
+                Some(text) => PublishedImpact::Ready(
+                    ImpactRender {
+                        text,
+                        published,
+                        stats: ImpactStats::None,
+                    },
+                    None,
+                ),
                 None => PublishedImpact::NotYet,
             },
         );
     };
-    let (published, pre_update) =
-        match shared.take_pre_update_for_published_content(path, expected_generation, hash, wait) {
-            PublishedContent::WriterBusy | PublishedContent::NotPublished => {
-                return Ok(PublishedImpact::NotYet);
-            }
-            PublishedContent::ProjectMoved => return Err(ImpactFailure::Unavailable),
-            PublishedContent::Published {
-                published,
-                pre_update,
-            } => (published, pre_update),
-        };
+    let (published, pre_update) = match shared.peek_pre_update_for_published_content(
+        path,
+        expected_generation,
+        hash,
+        observation,
+        wait,
+    ) {
+        PublishedContentPeek::WriterBusy | PublishedContentPeek::NotPublished => {
+            return Ok(PublishedImpact::NotYet);
+        }
+        PublishedContentPeek::ProjectMoved => {
+            return Err(ImpactFailure::Unavailable);
+        }
+        PublishedContentPeek::Superseded => return Ok(PublishedImpact::Superseded),
+        PublishedContentPeek::Published {
+            published,
+            pre_update,
+        } => (published, pre_update),
+    };
+    let replacement = pre_update.as_ref().map(|(_, replacement)| *replacement);
     if new_file {
-        return render_new_file(&published, path, cache).map(PublishedImpact::Ready);
+        return render_new_file(&published, path, cache)
+            .map(|render| PublishedImpact::Ready(render, replacement));
     }
     let (post_symbols, post_content) = {
         let file = published
@@ -500,7 +526,7 @@ Status: temporarily unreadable — last-valid state retained"
             .ok_or(ImpactFailure::NotFound)?;
         (symbol_snapshots(file), file.content.clone())
     };
-    let Some(pre) = pre_update else {
+    let Some((pre, replacement)) = pre_update else {
         return render_edit_diff(
             path,
             post_symbols.clone(),
@@ -524,7 +550,7 @@ Status: temporarily unreadable — last-valid state retained"
         false,
         cache,
     )
-    .map(PublishedImpact::Ready)
+    .map(|render| PublishedImpact::Ready(render, Some(replacement)))
 }
 
 fn settled_skip_text(
@@ -873,6 +899,28 @@ fn edit_impact(
     )
 }
 
+fn unchanged_impact_status(symbol_count: usize, content_identical: bool) -> String {
+    let basis = if content_identical {
+        "re-read from disk; content hash identical to the indexed copy"
+    } else {
+        "re-read from disk; no symbol added, changed or removed"
+    };
+    format!(
+        "Status: indexed and unchanged
+Basis: {basis}
+Symbols: {symbol_count}
+Tip: Use what_changed to see recent modifications.",
+    )
+}
+
+pub(crate) fn unchanged_published_impact(path: &str, file: &IndexedFile) -> String {
+    let status = unchanged_impact_status(file.symbols.len(), true);
+    format!(
+        "── Impact: {path} ──
+{status}"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_edit_diff(
     path: &str,
@@ -936,14 +984,9 @@ fn render_edit_diff(
     lines.push(format!("── Impact: {} ──", path));
 
     if added.is_empty() && changed.is_empty() && removed.is_empty() {
-        let basis = if content_identical {
-            "re-read from disk; content hash identical to the indexed copy"
-        } else {
-            "re-read from disk; no symbol added, changed or removed"
-        };
-        lines.push(format!(
-            "Status: indexed and unchanged\nBasis: {basis}\nSymbols: {}\nTip: Use what_changed to see recent modifications.",
-            post_symbols.len()
+        lines.push(unchanged_impact_status(
+            post_symbols.len(),
+            content_identical,
         ));
     } else {
         lines.push("Status: changed on disk since last index".to_string());

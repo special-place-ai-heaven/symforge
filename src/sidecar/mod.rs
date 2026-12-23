@@ -241,6 +241,9 @@ pub struct PendingImpact {
     pub byte_len: u64,
     pub new_file: bool,
     recorded_at: std::time::Instant,
+    record_order: u64,
+    project_generation: Option<u64>,
+    pub(crate) observation: Option<crate::live_index::store::ImpactPathObservation>,
 }
 
 impl PendingImpact {
@@ -248,23 +251,53 @@ impl PendingImpact {
         self.hook_session == other.hook_session
             && self.root == other.root
             && self.path == other.path
+            && self.project_generation == other.project_generation
+    }
+
+    fn claim_key(&self) -> ImpactClaimKey {
+        (
+            self.hook_session.clone(),
+            (
+                self.root.clone(),
+                self.path.clone(),
+                self.project_generation,
+            ),
+        )
+    }
+
+    fn order(&self) -> ImpactRequestOrder {
+        (self.recorded_at, self.record_order)
     }
 }
 
-type ImpactFileKey = (PathBuf, String);
+type ImpactFileKey = (PathBuf, String, Option<u64>);
+type ImpactClaimKey = (String, ImpactFileKey);
+type ImpactRequestOrder = (std::time::Instant, u64);
 
 #[derive(Debug, Default)]
 struct PendingImpacts {
     entries: Vec<PendingImpact>,
-    forgets: HashMap<ImpactFileKey, u64>,
+    forgotten_through: HashMap<ImpactFileKey, std::time::Instant>,
+    // Keep request order after a claim leaves the pending queue.
+    latest_claimed: HashMap<ImpactClaimKey, ImpactRequestOrder>,
+    record_order: u64,
 }
 
 impl PendingImpacts {
-    fn forgets_of(&self, root: &std::path::Path, path: &str) -> u64 {
-        self.forgets
-            .get(&(root.to_path_buf(), path.to_string()))
-            .copied()
-            .unwrap_or(0)
+    fn is_forgotten(&self, entry: &PendingImpact) -> bool {
+        self.forgotten_through
+            .get(&(
+                entry.root.clone(),
+                entry.path.clone(),
+                entry.project_generation,
+            ))
+            .is_some_and(|cutoff| entry.recorded_at <= *cutoff)
+    }
+
+    fn has_newer_claim(&self, entry: &PendingImpact) -> bool {
+        self.latest_claimed
+            .get(&entry.claim_key())
+            .is_some_and(|order| *order > entry.order())
     }
 }
 
@@ -275,7 +308,6 @@ pub struct ImpactFollowUps {
 
 pub struct ClaimedImpacts {
     pub entries: Vec<PendingImpact>,
-    forgets_at_claim: Vec<u64>,
 }
 
 impl ImpactFollowUps {
@@ -288,59 +320,173 @@ impl ImpactFollowUps {
         byte_len: u64,
         new_file: bool,
     ) {
-        let entry = PendingImpact {
+        self.record_at(
+            hook_session,
+            root,
+            path,
+            content_hash,
+            byte_len,
+            new_file,
+            std::time::Instant::now(),
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_at(
+        &self,
+        hook_session: &str,
+        root: &std::path::Path,
+        path: &str,
+        content_hash: &str,
+        byte_len: u64,
+        new_file: bool,
+        recorded_at: std::time::Instant,
+        project_generation: Option<u64>,
+    ) {
+        self.record_observed_at(
+            hook_session,
+            root,
+            path,
+            content_hash,
+            byte_len,
+            new_file,
+            recorded_at,
+            project_generation,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_observed_at(
+        &self,
+        hook_session: &str,
+        root: &std::path::Path,
+        path: &str,
+        content_hash: &str,
+        byte_len: u64,
+        new_file: bool,
+        recorded_at: std::time::Instant,
+        project_generation: Option<u64>,
+        observation: Option<crate::live_index::store::ImpactPathObservation>,
+    ) {
+        if recorded_at.elapsed() >= IMPACT_FOLLOW_UP_TTL {
+            return;
+        }
+        let mut entry = PendingImpact {
             hook_session: hook_session.to_string(),
             root: root.to_path_buf(),
             path: path.to_string(),
             content_hash: content_hash.to_string(),
             byte_len,
             new_file,
-            recorded_at: std::time::Instant::now(),
+            recorded_at,
+            record_order: 0,
+            project_generation,
+            observation,
         };
         let mut pending = self.pending.lock();
+        // Request start determines order. Serialize records to break timestamp ties.
+        pending.record_order += 1;
+        entry.record_order = pending.record_order;
+        if pending.is_forgotten(&entry)
+            || pending.has_newer_claim(&entry)
+            || pending
+                .entries
+                .iter()
+                .any(|held| held.same_file(&entry) && held.recorded_at > recorded_at)
+        {
+            return;
+        }
         pending.entries.retain(|held| !held.same_file(&entry));
         push_bounded(&mut pending.entries, entry);
     }
 
+    #[cfg(test)]
     pub fn forget(&self, root: &std::path::Path, path: &str) {
+        self.forget_through(root, path, std::time::Instant::now(), None);
+    }
+
+    pub(crate) fn forget_through(
+        &self,
+        root: &std::path::Path,
+        path: &str,
+        cutoff: std::time::Instant,
+        project_generation: Option<u64>,
+    ) {
         let mut pending = self.pending.lock();
+        pending.entries.retain(|entry| {
+            entry.root != root
+                || entry.path != path
+                || entry.recorded_at > cutoff
+                || (entry.project_generation.is_some()
+                    && entry.project_generation != project_generation)
+        });
         pending
-            .entries
-            .retain(|entry| entry.root != root || entry.path != path);
-        *pending
-            .forgets
-            .entry((root.to_path_buf(), path.to_string()))
-            .or_default() += 1;
+            .forgotten_through
+            .retain(|_, prior| prior.elapsed() < IMPACT_FOLLOW_UP_TTL);
+        pending
+            .forgotten_through
+            .entry((root.to_path_buf(), path.to_string(), project_generation))
+            .and_modify(|previous| *previous = (*previous).max(cutoff))
+            .or_insert(cutoff);
     }
 
     pub fn claim(&self, hook_session: &str, root: &std::path::Path) -> ClaimedImpacts {
+        self.claim_matching(hook_session, root, None, None)
+    }
+
+    pub(crate) fn claim_for_generation(
+        &self,
+        hook_session: &str,
+        root: &std::path::Path,
+        generation: u64,
+        skip_path: Option<&str>,
+    ) -> ClaimedImpacts {
+        self.claim_matching(hook_session, root, Some(generation), skip_path)
+    }
+
+    fn claim_matching(
+        &self,
+        hook_session: &str,
+        root: &std::path::Path,
+        generation: Option<u64>,
+        skip_path: Option<&str>,
+    ) -> ClaimedImpacts {
         let mut pending = self.pending.lock();
         pending
             .entries
             .retain(|entry| entry.recorded_at.elapsed() < IMPACT_FOLLOW_UP_TTL);
-        let (entries, kept) = std::mem::take(&mut pending.entries)
+        pending
+            .latest_claimed
+            .retain(|_, (recorded_at, _)| recorded_at.elapsed() < IMPACT_FOLLOW_UP_TTL);
+        let (entries, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut pending.entries)
             .into_iter()
-            .partition(|entry| entry.hook_session == hook_session && entry.root == root);
+            .partition(|entry| {
+                entry.hook_session == hook_session
+                    && entry.root == root
+                    && skip_path != Some(entry.path.as_str())
+                    && (generation.is_none()
+                        || entry.project_generation.is_none()
+                        || entry.project_generation == generation)
+            });
         pending.entries = kept;
-        let forgets_at_claim = entries
-            .iter()
-            .map(|entry: &PendingImpact| pending.forgets_of(&entry.root, &entry.path))
-            .collect();
-        ClaimedImpacts {
-            entries,
-            forgets_at_claim,
+        for entry in &entries {
+            pending
+                .latest_claimed
+                .insert(entry.claim_key(), entry.order());
         }
+        ClaimedImpacts { entries }
     }
 
     pub fn restore(&self, claimed: &ClaimedImpacts, entry: PendingImpact) {
+        if entry.recorded_at.elapsed() >= IMPACT_FOLLOW_UP_TTL {
+            return;
+        }
         let mut pending = self.pending.lock();
-        let forgets_at_claim = claimed
-            .entries
-            .iter()
-            .zip(&claimed.forgets_at_claim)
-            .find(|(held, _)| held.same_file(&entry))
-            .map(|(_, forgets)| *forgets);
-        if forgets_at_claim != Some(pending.forgets_of(&entry.root, &entry.path))
+        if pending.is_forgotten(&entry)
+            || pending.has_newer_claim(&entry)
+            || !claimed.entries.contains(&entry)
             || pending.entries.iter().any(|held| held.same_file(&entry))
         {
             return;
@@ -626,5 +772,331 @@ mod tests {
         follow_ups.restore(&unrelated, unrelated.entries[0].clone());
         assert!(follow_ups.claim("session-a", root).entries.is_empty());
         assert_eq!(follow_ups.claim("session-b", root).entries.len(), 0);
+    }
+}
+
+// Test clock for note lifetimes. A by-value `elapsed` is picked before
+// `Instant::elapsed(&self)`, so the queue's own lines read it unchanged.
+// It moves only forward, only on this thread, and only while a test holds it.
+#[cfg(test)]
+thread_local! {
+    static CLOCK_AHEAD: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+#[cfg(test)]
+trait AheadElapsed {
+    fn elapsed(self) -> std::time::Duration;
+}
+
+#[cfg(test)]
+impl AheadElapsed for std::time::Instant {
+    fn elapsed(self) -> std::time::Duration {
+        (std::time::Instant::now() + CLOCK_AHEAD.get()).saturating_duration_since(self)
+    }
+}
+
+#[cfg(test)]
+struct ClockAhead;
+
+#[cfg(test)]
+impl ClockAhead {
+    fn by(ahead: std::time::Duration) -> Self {
+        CLOCK_AHEAD.set(ahead);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ClockAhead {
+    fn drop(&mut self) {
+        CLOCK_AHEAD.set(std::time::Duration::ZERO);
+    }
+}
+
+/// Ledger 33: the pending-note queue keeps request order and project
+/// generations apart, whenever a request gets round to writing. Times are
+/// explicit; nothing waits.
+#[cfg(test)]
+mod follow_up_request_order {
+    use super::*;
+    use std::{
+        path::Path,
+        time::{Duration, Instant},
+    };
+
+    struct Queue {
+        follow_ups: ImpactFollowUps,
+        start: Instant,
+    }
+
+    impl Queue {
+        fn new() -> Self {
+            Self {
+                follow_ups: ImpactFollowUps::default(),
+                start: Instant::now(),
+            }
+        }
+
+        fn at(&self, second: u64) -> Instant {
+            self.start + Duration::from_secs(second)
+        }
+
+        /// The request that started at `second`, in `generation`, leaves `hash`
+        /// owed for `path`.
+        fn record_in(&self, generation: u64, path: &str, hash: &str, second: u64) {
+            self.follow_ups.record_at(
+                "session-a",
+                Path::new("root"),
+                path,
+                hash,
+                1,
+                false,
+                self.at(second),
+                Some(generation),
+            );
+        }
+
+        fn record(&self, hash: &str, second: u64) {
+            self.record_in(1, "src/db.rs", hash, second);
+        }
+
+        fn claim_in(&self, generation: u64, skip_path: Option<&str>) -> ClaimedImpacts {
+            self.follow_ups.claim_for_generation(
+                "session-a",
+                Path::new("root"),
+                generation,
+                skip_path,
+            )
+        }
+
+        fn claim(&self) -> ClaimedImpacts {
+            self.claim_in(1, None)
+        }
+
+        fn restore(&self, claimed: &ClaimedImpacts) {
+            for entry in &claimed.entries {
+                self.follow_ups.restore(claimed, entry.clone());
+            }
+        }
+
+        fn forget_in(&self, generation: u64, second: u64) {
+            self.follow_ups.forget_through(
+                Path::new("root"),
+                "src/db.rs",
+                self.at(second),
+                Some(generation),
+            );
+        }
+
+        /// What `generation` is still owed, taking it.
+        fn owed_in(&self, generation: u64) -> Vec<String> {
+            hashes(&self.claim_in(generation, None))
+        }
+
+        fn owed(&self) -> Vec<String> {
+            self.owed_in(1)
+        }
+    }
+
+    fn hashes(claimed: &ClaimedImpacts) -> Vec<String> {
+        claimed
+            .entries
+            .iter()
+            .map(|entry| entry.content_hash.clone())
+            .collect()
+    }
+
+    #[test]
+    fn an_earlier_request_does_not_evict_a_newer_pending_edit() {
+        let queue = Queue::new();
+        queue.record("newer", 2);
+        queue.record("older", 1);
+        assert_eq!(queue.owed(), ["newer"]);
+    }
+
+    #[test]
+    fn an_earlier_claim_is_not_restored_over_a_newer_pending_edit() {
+        let queue = Queue::new();
+        queue.record("older", 1);
+        let older = queue.claim();
+        queue.record("newer", 2);
+        queue.restore(&older);
+        assert_eq!(queue.owed(), ["newer"]);
+    }
+
+    #[test]
+    fn an_earlier_claim_is_not_restored_after_the_newer_edit_was_claimed() {
+        let queue = Queue::new();
+        queue.record("older", 1);
+        let older = queue.claim();
+        queue.record("newer", 2);
+        assert_eq!(queue.owed(), ["newer"]);
+        queue.restore(&older);
+        assert_eq!(queue.owed(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_earlier_request_recording_late_does_not_follow_a_claimed_newer_edit() {
+        let queue = Queue::new();
+        queue.record("newer", 2);
+        assert_eq!(queue.owed(), ["newer"]);
+        queue.record("older", 1);
+        assert_eq!(queue.owed(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn forgetting_through_a_delivered_request_keeps_only_later_edits() {
+        let queue = Queue::new();
+        queue.record("later", 3);
+        queue.forget_in(1, 2);
+        queue.record("older", 1);
+        assert_eq!(queue.owed(), ["later"]);
+
+        let queue = Queue::new();
+        queue.record("older", 1);
+        let older = queue.claim();
+        queue.forget_in(1, 3);
+        queue.forget_in(1, 1);
+        queue.restore(&older);
+        queue.record("between", 2);
+        assert_eq!(queue.owed(), Vec::<String>::new());
+        queue.record("later", 4);
+        assert_eq!(queue.owed(), ["later"]);
+    }
+
+    #[test]
+    fn a_project_generation_is_owed_only_its_own_notes() {
+        let queue = Queue::new();
+        queue.record_in(1, "src/db.rs", "before-the-switch", 2);
+        queue.record_in(2, "src/db.rs", "after-the-switch", 1);
+        assert_eq!(queue.owed_in(2), ["after-the-switch"]);
+        assert_eq!(queue.owed_in(1), ["before-the-switch"]);
+    }
+
+    #[test]
+    fn a_delivery_in_one_generation_forgets_nothing_in_another() {
+        let queue = Queue::new();
+        queue.record_in(1, "src/db.rs", "first", 1);
+        queue.record_in(2, "src/db.rs", "second", 1);
+        queue.forget_in(2, 3);
+        queue.record_in(2, "src/db.rs", "second-late", 2);
+        assert_eq!(queue.owed_in(2), Vec::<String>::new());
+        assert_eq!(queue.owed_in(1), ["first"]);
+        queue.record_in(1, "src/db.rs", "first-late", 2);
+        assert_eq!(queue.owed_in(1), ["first-late"]);
+    }
+
+    #[test]
+    fn the_file_an_answer_reports_itself_stays_owed() {
+        let queue = Queue::new();
+        queue.record("answered-here", 1);
+        queue.record_in(1, "src/other.rs", "elsewhere", 1);
+        assert_eq!(hashes(&queue.claim_in(1, Some("src/db.rs"))), ["elsewhere"]);
+        assert_eq!(queue.owed(), ["answered-here"]);
+    }
+
+    impl Queue {
+        fn record_for(&self, session: &str, path: &str, hash: &str, recorded_at: Instant) {
+            self.follow_ups.record_at(
+                session,
+                Path::new("root"),
+                path,
+                hash,
+                1,
+                false,
+                recorded_at,
+                Some(1),
+            );
+        }
+
+        fn claim_by(&self, session: &str) -> ClaimedImpacts {
+            self.follow_ups
+                .claim_for_generation(session, Path::new("root"), 1, None)
+        }
+
+        /// As many live notes as the queue holds, one per file.
+        fn fill_to_the_limit(&self) -> Vec<String> {
+            (0..IMPACT_FOLLOW_UP_LIMIT)
+                .map(|n| {
+                    let hash = format!("live-{n}");
+                    let path = format!("src/file{n}.rs");
+                    self.record_for("session-a", &path, &hash, self.at(LATER + 1));
+                    hash
+                })
+                .collect()
+        }
+    }
+
+    /// Two answers hold a claim on the same file, both are cancelled, and the
+    /// older one gives its note back first.
+    fn both_cancelled_older_restored_first(older_second: u64, newer_second: u64) {
+        let queue = Queue::new();
+        queue.record("older", older_second);
+        let older = queue.claim();
+        queue.record("newer", newer_second);
+        let newer = queue.claim();
+        queue.restore(&older);
+        queue.restore(&newer);
+        assert_eq!(queue.owed(), ["newer"]);
+        assert_eq!(queue.owed(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_cancelled_older_claim_restored_first_leaves_the_newer_note_owed_once() {
+        both_cancelled_older_restored_first(1, 2);
+    }
+
+    #[test]
+    fn cancelled_claims_from_the_same_instant_owe_the_later_record_once() {
+        both_cancelled_older_restored_first(1, 1);
+    }
+
+    #[test]
+    fn a_newer_claim_in_one_session_does_not_bar_another_sessions_note() {
+        let queue = Queue::new();
+        queue.record("a-older", 1);
+        let older = queue.claim();
+        queue.record("a-newer", 3);
+        assert_eq!(queue.owed(), ["a-newer"]);
+        queue.restore(&older);
+        queue.record_for("session-b", "src/db.rs", "b-note", queue.at(2));
+        let other = queue.claim_by("session-b");
+        assert_eq!(hashes(&other), ["b-note"]);
+        queue.restore(&other);
+        assert_eq!(hashes(&queue.claim_by("session-b")), ["b-note"]);
+    }
+
+    /// Seconds after a test's start: once the clock is this far ahead, a note
+    /// from the first seconds has expired and one from `LATER + 1` is live.
+    const LATER: u64 = 3600;
+
+    #[test]
+    fn an_expired_record_displaces_nothing_at_the_limit() {
+        let queue = Queue::new();
+        let _clock = ClockAhead::by(Duration::from_secs(LATER));
+        assert!(
+            queue.at(1).elapsed() >= IMPACT_FOLLOW_UP_TTL,
+            "the test clock moved"
+        );
+        let live = queue.fill_to_the_limit();
+        queue.record_for("session-a", "src/db.rs", "expired", queue.at(1));
+        assert_eq!(queue.owed(), live);
+    }
+
+    #[test]
+    fn an_expired_restore_displaces_nothing_at_the_limit() {
+        let queue = Queue::new();
+        queue.record("expiring", 1);
+        let claimed = queue.claim();
+        assert_eq!(hashes(&claimed), ["expiring"]);
+        let _clock = ClockAhead::by(Duration::from_secs(LATER));
+        assert!(
+            queue.at(1).elapsed() >= IMPACT_FOLLOW_UP_TTL,
+            "the test clock moved"
+        );
+        let live = queue.fill_to_the_limit();
+        queue.restore(&claimed);
+        assert_eq!(queue.owed(), live);
     }
 }
