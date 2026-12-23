@@ -974,6 +974,11 @@ fn expired_started_reads_as_uncertain_with_since() {
     ));
 }
 
+fn whole_millis(time: SystemTime) -> SystemTime {
+    let elapsed = time.duration_since(UNIX_EPOCH).unwrap();
+    UNIX_EPOCH + Duration::new(elapsed.as_secs(), elapsed.subsec_millis() * 1_000_000)
+}
+
 #[test]
 fn mark_uncertain_records_since() {
     let dir = tempfile::tempdir().unwrap();
@@ -983,9 +988,31 @@ fn mark_uncertain_records_since() {
     store.mark_started(&lease).unwrap();
     let uncertain = store.mark_uncertain(&lease).unwrap();
     let since = uncertain.uncertain_since().expect("since");
-    assert!(since >= before);
+    assert!(since >= whole_millis(before));
     assert!(since <= SystemTime::now());
     assert_eq!(uncertain.state, ReplayState::Uncertain);
+}
+
+#[cfg(feature = "__test-internals")]
+#[test]
+fn uncertain_since_is_stored_in_whole_milliseconds() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path(), &dir.path().join("state"));
+    let key = key();
+    let t0 = UNIX_EPOCH + Duration::new(1_700_000_000, 123_789_000);
+    let lease_for = Duration::from_secs(30);
+    let lease = acquired(
+        store
+            .reserve_with_lease_at(&key, &request(), lease_for, t0)
+            .unwrap(),
+    );
+    store.mark_started_at(&lease, t0).unwrap();
+    let expired = store.inspect_at(&key, t0 + lease_for).unwrap().unwrap();
+    assert_eq!(expired.state, ReplayState::Uncertain);
+    assert_eq!(
+        expired.uncertain_since(),
+        Some(UNIX_EPOCH + Duration::from_millis(1_700_000_030_123))
+    );
 }
 
 #[test]
