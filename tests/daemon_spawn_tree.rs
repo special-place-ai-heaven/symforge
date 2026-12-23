@@ -11,16 +11,23 @@ use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use symforge::process_util::hidden_command;
 use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation};
 
+const SYMFORGE: &str = env!("CARGO_BIN_EXE_symforge");
 const STARTUP_BOUND: Duration = Duration::from_secs(90);
 const SURVIVAL_BOUND: Duration = Duration::from_secs(10);
 
 /// The client exit wait of `init_integration`.
 const CLIENT_EXIT_BOUND: Duration = Duration::from_secs(5);
+
+/// Every test here holds this for its whole run. `cargo test` runs them as
+/// threads of one process, and a process that one test starts would inherit the
+/// handle another test has made inheritable.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// Kills the connector tree and this home's daemon while armed (the pattern of
 /// `daemon_job_breakaway`).
@@ -50,7 +57,8 @@ impl Drop for StartupGuard {
 
 struct IsolatedDaemon {
     child: Child,
-    _stdin: std::process::ChildStdin,
+    stdin: std::process::ChildStdin,
+    replies: Receiver<String>,
     daemon_pid: u32,
     daemon_port: u16,
 }
@@ -66,6 +74,34 @@ impl Drop for IsolatedDaemon {
             .args(["/PID", &self.child.id().to_string(), "/T", "/F"])
             .output();
         let _ = self.child.wait();
+        // Its executable cannot be deleted while it still runs.
+        let killed = Instant::now();
+        while process_alive(self.daemon_pid) && killed.elapsed() < SURVIVAL_BOUND {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl IsolatedDaemon {
+    fn call(&mut self, id: u64, tool: &str, arguments: serde_json::Value) -> serde_json::Value {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments }
+        });
+        writeln!(self.stdin, "{request}").expect("write tool call");
+        self.stdin.flush().expect("flush tool call");
+        loop {
+            let line = self
+                .replies
+                .recv_timeout(STARTUP_BOUND)
+                .unwrap_or_else(|error| panic!("no reply to {tool}: {error}"));
+            let reply: serde_json::Value = serde_json::from_str(&line).expect("JSON-RPC line");
+            if reply["id"] == id {
+                return reply["result"].clone();
+            }
+        }
     }
 }
 
@@ -109,7 +145,11 @@ fn process_alive(pid: u32) -> bool {
 }
 
 fn connector_command(workspace: &Path, home: &Path) -> std::process::Command {
-    let mut command = hidden_command(env!("CARGO_BIN_EXE_symforge"));
+    connector_command_of(Path::new(SYMFORGE), workspace, home)
+}
+
+fn connector_command_of(program: &Path, workspace: &Path, home: &Path) -> std::process::Command {
+    let mut command = hidden_command(program);
     command
         .current_dir(workspace)
         .env("RUST_LOG", "error")
@@ -161,8 +201,8 @@ fn wait_for_daemon(home: &Path) -> (u32, u16) {
     (daemon_pid, daemon_port)
 }
 
-fn start_isolated_daemon(workspace: &Path, home: &Path) -> IsolatedDaemon {
-    let mut child = connector_command(workspace, home)
+fn start_isolated_daemon(connector: &mut std::process::Command, home: &Path) -> IsolatedDaemon {
+    let mut child = connector
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn isolated symforge connector");
@@ -172,12 +212,19 @@ fn start_isolated_daemon(workspace: &Path, home: &Path) -> IsolatedDaemon {
         armed: true,
     };
     let mut stdin = child.stdin.take().expect("connector stdin");
-    let mut stdout = BufReader::new(child.stdout.take().expect("connector stdout"));
+    let stdout = BufReader::new(child.stdout.take().expect("connector stdout"));
+    let (reply, replies) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in stdout.lines().map_while(Result::ok) {
+            if reply.send(line).is_err() {
+                break;
+            }
+        }
+    });
     writeln!(stdin, "{}", initialize_request()).expect("write initialize");
     stdin.flush().expect("flush initialize");
-    let mut line = String::new();
-    stdout
-        .read_line(&mut line)
+    let line = replies
+        .recv_timeout(STARTUP_BOUND)
         .expect("read initialize response");
     assert!(
         line.contains("\"result\""),
@@ -188,7 +235,8 @@ fn start_isolated_daemon(workspace: &Path, home: &Path) -> IsolatedDaemon {
     startup_guard.armed = false;
     IsolatedDaemon {
         child,
-        _stdin: stdin,
+        stdin,
+        replies,
         daemon_pid,
         daemon_port,
     }
@@ -330,6 +378,7 @@ fn private_project() -> (tempfile::TempDir, PathBuf, PathBuf) {
 
 #[test]
 fn process_tree_kill_of_connector_leaves_daemon_alive() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let root = tempfile::tempdir().expect("temp root");
     let workspace = root.path().join("workspace");
     let home = root.path().join("home");
@@ -338,7 +387,7 @@ fn process_tree_kill_of_connector_leaves_daemon_alive() {
     std::fs::write(workspace.join("main.rs"), "pub fn fixture() -> i32 { 1 }\n")
         .expect("fixture file");
 
-    let daemon = start_isolated_daemon(&workspace, &home);
+    let daemon = start_isolated_daemon(&mut connector_command(&workspace, &home), &home);
     assert!(
         process_alive(daemon.daemon_pid),
         "daemon {} must be alive before the tree kill",
@@ -381,16 +430,16 @@ fn process_tree_kill_of_connector_leaves_daemon_alive() {
 
 #[test]
 fn a_closed_client_releases_its_piped_output_while_its_daemon_lives() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let (_root, workspace, home) = private_project();
     let mut client = start_piped_client(&workspace, &home, None);
     client.close_and_expect_release();
 }
 
-/// Ledger diagnostic only, never proof of a fix. Run it alone: while the write
-/// end is inheritable here, any process this test process starts would get it.
+/// A handle beyond the three std ones, which the client itself only inherited.
 #[test]
-#[ignore = "diagnostic: does the daemon inherit an extra handle; run alone"]
-fn diagnostic_extra_inheritable_handle_reaches_the_daemon() {
+fn a_closed_client_releases_an_extra_inherited_handle_while_its_daemon_lives() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let (_root, workspace, home) = private_project();
     let (read, write) = std::io::pipe().expect("extra pipe");
     set_inheritable(write.as_raw_handle(), true).expect("inheritable write end");
@@ -400,13 +449,132 @@ fn diagnostic_extra_inheritable_handle_reaches_the_daemon() {
     client.close_and_expect_release();
     let ended = extra_end
         .recv_timeout((closed_at + CLIENT_EXIT_BOUND).saturating_duration_since(Instant::now()));
-    eprintln!(
-        "daemon_spawn_tree diagnostic: extra pipe end {:?} after stdin closed, bound {CLIENT_EXIT_BOUND:?}, daemon pid {}",
-        ended.map(|at| at.duration_since(closed_at)),
-        client.daemon_pid
-    );
     assert!(
         ended.is_ok(),
         "the daemon holds an inherited handle: the extra pipe is still open after {CLIENT_EXIT_BOUND:?}"
     );
+}
+
+fn git(directory: &Path, args: &[&str]) {
+    let output = hidden_command("git")
+        .arg("-C")
+        .arg(directory)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The relay gives the daemon no standard handles. It must still write its log
+/// lines, serve a session, and run a child process: an edit into a linked
+/// worktree makes it run `git worktree list` and read the answer.
+#[test]
+fn a_relayed_daemon_logs_serves_and_runs_git() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let (_root, workspace, home) = private_project();
+    let linked = workspace.with_file_name("linked");
+    git(&workspace, &["init", "-q"]);
+    git(&workspace, &["add", "."]);
+    git(&workspace, &["commit", "-q", "-m", "seed"]);
+    let linked_text = linked.to_str().expect("UTF-8 temp path");
+    git(
+        &workspace,
+        &["worktree", "add", "-q", "-b", "linked", linked_text],
+    );
+
+    let mut daemon = start_isolated_daemon(
+        connector_command(&workspace, &home)
+            .env("RUST_LOG", "info")
+            .env("SYMFORGE_SURFACE", "full")
+            .env("SYMFORGE_AUTO_INDEX", "true")
+            .env("SYMFORGE_WORKSPACE_ROOT", &workspace)
+            .env_remove("SYMFORGE_TOOLS")
+            .env_remove("SYMFORGE_WORKTREE_AWARE"),
+        &home,
+    );
+    writeln!(
+        daemon.stdin,
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )
+    .expect("write initialized");
+
+    let served_by_daemon = |health: &serde_json::Value| {
+        health["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("Runtime: mode=daemon_reused_session"))
+    };
+    let started = Instant::now();
+    let mut id = 2;
+    loop {
+        let health = daemon.call(id, "health", serde_json::json!({}));
+        id += 1;
+        if served_by_daemon(&health)
+            && health["_meta"]["symforge/project_evidence"]["index_state"] == "Ready"
+        {
+            break;
+        }
+        assert!(
+            started.elapsed() < STARTUP_BOUND,
+            "the daemon never served a ready index: {health}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let edited = daemon.call(
+        id,
+        "edit_within_symbol",
+        serde_json::json!({
+            "path": "main.rs",
+            "name": "fixture",
+            "old_text": "{ 1 }",
+            "new_text": "{ 2 }",
+            "working_directory": linked_text,
+        }),
+    );
+    let written = std::fs::read_to_string(linked.join("main.rs")).expect("linked file");
+    assert!(
+        written.contains("{ 2 }"),
+        "the daemon could not run git for the linked worktree: {edited}"
+    );
+    let health = daemon.call(id + 1, "health", serde_json::json!({}));
+    assert!(
+        served_by_daemon(&health),
+        "the client served the edit itself, not the daemon: {health}"
+    );
+}
+
+/// Beyond `MAX_PATH`, this test can start a program only through its `\\?\` path,
+/// which `Command` passes on unchanged. The canonical root brings the prefix.
+#[test]
+fn a_daemon_starts_from_a_program_path_beyond_max_path() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let (root, workspace, home) = private_project();
+    let mut folder = root.path().canonicalize().expect("prefixed temp root");
+    while folder.as_os_str().len() <= 260 {
+        folder.push("a-long-install-folder-name-of-forty-chars");
+    }
+    std::fs::create_dir_all(&folder).expect("long install folder");
+    let program = folder.join("symforge.exe");
+    std::fs::copy(SYMFORGE, &program).expect("copy symforge into the long folder");
+    let version = hidden_command(&program)
+        .arg("--version")
+        .env("SYMFORGE_HOME", &home)
+        .output();
+    assert!(
+        version.as_ref().is_ok_and(|output| output.status.success()),
+        "this machine refuses a program path of {} characters, so it cannot check the daemon: {version:?}",
+        program.as_os_str().len()
+    );
+
+    drop(start_isolated_daemon(
+        &mut connector_command_of(&program, &workspace, &home),
+        &home,
+    ));
+    root.close().expect("remove the long install folder");
 }

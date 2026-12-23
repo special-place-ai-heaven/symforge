@@ -4803,11 +4803,6 @@ fn daemon_child_command(current_exe: &Path) -> std::process::Command {
 }
 
 #[cfg(windows)]
-fn configure_windows_detached_no_window(command: &mut std::process::Command) {
-    configure_windows_detached_no_window_flags(command, false);
-}
-
-#[cfg(windows)]
 fn configure_windows_detached_no_window_flags(
     command: &mut std::process::Command,
     breakaway: bool,
@@ -4848,20 +4843,96 @@ fn spawn_windows_relay(
     }
 }
 
+/// `exe` as the NUL-terminated program path of `CreateProcessW`, which takes a
+/// plain path of up to `MAX_PATH`, 260 units with the NUL. A longer one needs
+/// the `\\?\` prefix. A path that has a prefix is unchanged.
+#[cfg(windows)]
+fn long_program_path(exe: &Path) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+
+    /// The limit of a new directory, 12 units below `MAX_PATH`; it counts the NUL.
+    const LEGACY_MAX_PATH: usize = 248;
+
+    let absolute = std::path::absolute(exe)?;
+    let mut wide: Vec<u16> = absolute
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    if wide.len() >= LEGACY_MAX_PATH
+        && let Some(Component::Prefix(prefix)) = absolute.components().next()
+    {
+        let (replaced, verbatim) = match prefix.kind() {
+            Prefix::Disk(_) => (0, r"\\?\"),
+            Prefix::UNC(..) => (2, r"\\?\UNC\"),
+            _ => return Ok(wide),
+        };
+        wide.splice(..replaced, verbatim.encode_utf16());
+    }
+    Ok(wide)
+}
+
 /// Runs in the short-lived relay process spawned by [`spawn_daemon_process`]
 /// on Windows: spawn the real daemon and exit at once so its parent pid dies.
+///
+/// The relay inherited every inheritable handle of the client, so the daemon
+/// must inherit none: it would hold them open for its whole life. `Command`
+/// cannot say that on stable Rust (`inherit_handles`, rust-lang/rust#146407).
+/// The daemon takes over the relay's environment, which `daemon_child_command`
+/// prepared, and starts without standard handles.
 #[cfg(windows)]
+#[allow(unsafe_code)]
 pub(crate) fn spawn_daemon_from_relay() -> anyhow::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
     let current_exe = std::env::current_exe().context("locating current symforge executable")?;
-    let mut command = daemon_child_command(&current_exe);
-    command.env_remove(DAEMON_SPAWN_RELAY_ENV);
-    configure_windows_detached_no_window(&mut command);
-    let child = command
-        .spawn()
-        .context("spawning detached symforge daemon from spawn relay")?;
-    // Drop the handle without waiting: the daemon outlives this relay, and
-    // the relay must exit immediately to leave the spawner's process tree.
-    drop(child);
+    // A Windows path cannot contain a quote, so quoting it whole is enough.
+    let mut command_line = std::ffi::OsString::from("\"");
+    command_line.push(&current_exe);
+    command_line.push("\" daemon");
+    let mut command_line: Vec<u16> = command_line
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let application =
+        long_program_path(&current_exe).context("preparing the symforge executable path")?;
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut daemon = PROCESS_INFORMATION::default();
+    // SAFETY: `remove_var` is always sound on Windows.
+    unsafe { std::env::remove_var(DAEMON_SPAWN_RELAY_ENV) };
+    // SAFETY: both strings are NUL-terminated and, like the two structs, live
+    // across the call; `command_line` is writable, as CreateProcessW requires.
+    unsafe {
+        CreateProcessW(
+            PCWSTR(application.as_ptr()),
+            Some(PWSTR(command_line.as_mut_ptr())),
+            None,
+            None,
+            false,
+            DETACHED_PROCESS | CREATE_NO_WINDOW,
+            None,
+            PCWSTR::null(),
+            &raw const startup,
+            &raw mut daemon,
+        )
+    }
+    .context("spawning detached symforge daemon from spawn relay")?;
+    // Close without waiting: the daemon outlives this relay, and the relay
+    // must exit immediately to leave the spawner's process tree.
+    // SAFETY: CreateProcessW succeeded, so this process owns both handles.
+    unsafe {
+        let _ = CloseHandle(daemon.hThread);
+        let _ = CloseHandle(daemon.hProcess);
+    }
     Ok(())
 }
 
@@ -4927,9 +4998,11 @@ fn spawn_daemon_process(executable: Option<&Path>) -> anyhow::Result<()> {
 }
 
 /// A Windows child inherits EVERY inheritable handle of its parent, not just
-/// the three it is given, so the detached daemon would otherwise hold this
-/// process's own stdio: a harness pipe when a stdio session spawns it, or the
-/// caller's pipe when `symforge update | tee` restarts it. A daemon holding a
+/// the three it is given. The relay passes none of them on to the daemon, but
+/// it would hold this process's own stdio while it runs, and an executable
+/// without that relay would hold it for good: a harness pipe when a stdio
+/// session spawns it, or the caller's pipe when `symforge update | tee`
+/// restarts it. A daemon holding a
 /// write end keeps that reader from ever seeing EOF (measured: a piped
 /// `symforge update` hung until the daemon exited). Clearing the inherit flag
 /// is safe for later children: `Stdio::inherit` duplicates the std handles
@@ -9919,6 +9992,36 @@ mod tests {
             stable_path_identity_for_platform(nested, true),
             "Windows separator compatibility must remain intact"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn long_program_path_adds_the_prefix_from_248_units() {
+        let path = |root: &str, len: usize| format!("{root}{}", "a".repeat(len - root.len()));
+        let drive = |len| path(r"C:\", len);
+        let share = |len| path(r"\\server\share\", len);
+        let unchanged = |given: String| (given.clone(), given);
+        for (given, expected) in [
+            unchanged(r"C:\bin\symforge.exe".to_owned()),
+            unchanged(r"\\?\C:\bin\symforge.exe".to_owned()),
+            // 246 characters and the NUL are one below the limit of 248.
+            unchanged(drive(246)),
+            (drive(247), format!(r"\\?\{}", drive(247))),
+            (drive(300), format!(r"\\?\{}", drive(300))),
+            unchanged(share(246)),
+            (share(247), format!(r"\\?\UNC\{}", &share(247)[2..])),
+            (share(300), format!(r"\\?\UNC\{}", &share(300)[2..])),
+            unchanged(path(r"\\?\C:\", 300)),
+            unchanged(path(r"\\?\UNC\server\share\", 300)),
+        ] {
+            let wide = long_program_path(Path::new(&given)).expect("convert the path");
+            assert_eq!(
+                String::from_utf16(&wide).expect("UTF-16"),
+                format!("{expected}\0"),
+                "{} characters: {given}",
+                given.len()
+            );
+        }
     }
 
     #[cfg(unix)]

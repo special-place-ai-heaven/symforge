@@ -16,9 +16,10 @@ use std::process::{Child, Command};
 /// Build a `Command` that never opens a console window on Windows.
 ///
 /// Use this for EVERY helper-process spawn (`tasklist`, `taskkill`, `git`,
-/// `npm`, version probes). The one deliberate exception is
-/// `spawn_daemon_process`, which sets its own `DETACHED_PROCESS |
-/// CREATE_NO_WINDOW` combination.
+/// `npm`, version probes). The two deliberate exceptions, both in
+/// `src/daemon.rs`, set their own `DETACHED_PROCESS | CREATE_NO_WINDOW`
+/// combination: `spawn_daemon_process`, and on Windows
+/// `spawn_daemon_from_relay`, which calls `CreateProcessW` itself.
 pub fn hidden_command(program: impl AsRef<OsStr>) -> Command {
     #[allow(unused_mut)]
     let mut command = Command::new(program);
@@ -55,10 +56,12 @@ mod tests {
     /// console-less parent allocates a brand-new conhost window that steals
     /// focus — during the 2026-07-11 fork-bomb incident this flooded the
     /// desktop and made the machine unusable. Every process spawn must go
-    /// through [`hidden_command`] (CREATE_NO_WINDOW); the ONE deliberate
-    /// exception is `spawn_daemon_process` in `src/daemon.rs`, which sets its
-    /// own `DETACHED_PROCESS | CREATE_NO_WINDOW` combination. This tripwire
-    /// scans the source tree and fails on any new raw `Command::new(` call.
+    /// through [`hidden_command`] (CREATE_NO_WINDOW); the TWO deliberate
+    /// exceptions are in `src/daemon.rs` and set their own `DETACHED_PROCESS |
+    /// CREATE_NO_WINDOW` combination: `spawn_daemon_process`, and
+    /// `spawn_daemon_from_relay` with a direct `CreateProcessW`. This tripwire
+    /// scans the source tree and fails on any new raw `Command::new(` or
+    /// `CreateProcessW(` call.
     #[test]
     fn test_no_raw_command_spawns_outside_hidden_command() {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -88,19 +91,23 @@ mod tests {
                         .expect("under tree root")
                         .to_string_lossy()
                         .replace('\\', "/");
-                    if tree == "src" && relative == "process_util.rs" {
-                        continue; // the one place allowed to build raw Commands
-                    }
+                    // the one place allowed to build raw Commands
+                    let builds_commands = tree == "src" && relative == "process_util.rs";
                     let contents = std::fs::read_to_string(&path).expect("read source file");
                     let mut hits = 0usize;
+                    let mut direct_starts = Vec::new();
                     for (number, line) in contents.lines().enumerate() {
                         let trimmed = line.trim_start();
                         if trimmed.starts_with("//") || trimmed.starts_with("//!") {
                             continue; // docs/comments may mention the pattern
                         }
-                        if line.contains("Command::new(") {
+                        if line.contains("Command::new(") && !builds_commands {
                             hits += 1;
                             offenders.push(format!("{tree}/{relative}:{}", number + 1));
+                        }
+                        // concat! keeps this line from matching itself.
+                        if line.contains(concat!("CreateProcessW", "(")) {
+                            direct_starts.push(format!("{tree}/{relative}:{}", number + 1));
                         }
                     }
                     if tree == "src" && relative == "daemon.rs" && hits == 1 {
@@ -108,12 +115,17 @@ mod tests {
                         // DETACHED_PROCESS | CREATE_NO_WINDOW flags.
                         offenders.pop();
                     }
+                    if tree == "src" && relative == "daemon.rs" && direct_starts.len() == 1 {
+                        // So does the single spawn_daemon_from_relay site.
+                        direct_starts.clear();
+                    }
+                    offenders.append(&mut direct_starts);
                 }
             }
         }
         assert!(
             offenders.is_empty(),
-            "raw Command::new( spawns found — route them through \
+            "raw Command::new( or CreateProcessW spawns found — route them through \
              process_util::hidden_command so no console window can ever open: {offenders:?}"
         );
     }
