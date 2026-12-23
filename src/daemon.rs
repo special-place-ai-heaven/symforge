@@ -4820,7 +4820,7 @@ fn configure_windows_detached_no_window_flags(
             0
         };
     command.creation_flags(flags);
-    stop_std_handle_inheritance();
+    crate::process_util::stop_std_handle_inheritance();
 }
 
 /// Spawn the relay outside the connector's Job object when the job allows
@@ -4994,43 +4994,6 @@ fn spawn_daemon_process(executable: Option<&Path>) -> anyhow::Result<()> {
         // this home) exits at once; collect it so it is not left a zombie (#877).
         crate::process_util::reap_in_background(child);
         Ok(())
-    }
-}
-
-/// A Windows child inherits EVERY inheritable handle of its parent, not just
-/// the three it is given. The relay passes none of them on to the daemon, but
-/// it would hold this process's own stdio while it runs, and an executable
-/// without that relay would hold it for good: a harness pipe when a stdio
-/// session spawns it, or the caller's pipe when `symforge update | tee`
-/// restarts it. A daemon holding a
-/// write end keeps that reader from ever seeing EOF (measured: a piped
-/// `symforge update` hung until the daemon exited). Clearing the inherit flag
-/// is safe for later children: `Stdio::inherit` duplicates the std handles
-/// into a fresh inheritable copy.
-#[cfg(windows)]
-#[allow(unsafe_code)]
-fn stop_std_handle_inheritance() {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::{
-        HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
-    };
-
-    for (name, raw) in [
-        ("stdin", std::io::stdin().as_raw_handle()),
-        ("stdout", std::io::stdout().as_raw_handle()),
-        ("stderr", std::io::stderr().as_raw_handle()),
-    ] {
-        if raw.is_null() {
-            continue; // no such handle, nothing to inherit
-        }
-        // SAFETY: `raw` is this process's live std handle, borrowed for the
-        // call only; SetHandleInformation changes its inherit flag and touches
-        // no memory we own.
-        if let Err(error) =
-            unsafe { SetHandleInformation(HANDLE(raw), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }
-        {
-            tracing::warn!("could not stop the daemon inheriting {name}: {error}");
-        }
     }
 }
 

@@ -214,8 +214,8 @@ tikv-jemalloc-sys = { version = "0.7", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # Native Win32 calls: the self-update move-aside fallback (cli/update.rs),
-# sidecar process waits, filesystem identity queries, and the process
-# resident-memory line in health.
+# sidecar process waits, filesystem identity queries, the job object of the
+# PATH-shadow version check, and the process resident-memory line in health.
 windows = { version = "0.62", features = [
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
@@ -224,6 +224,7 @@ windows = { version = "0.62", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }
