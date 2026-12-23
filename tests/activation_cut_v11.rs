@@ -2183,7 +2183,9 @@ fn preventive_v1_is_the_only_live_mode() {
 /// close-then-reopen releasing the source.
 #[test]
 fn embedded_source_has_one_handle_and_no_raw_bypass() {
+    use std::time::{Duration, Instant};
     use symforge::live_index::index_lifecycle::activation::{ActivationCut, ActivationMode};
+    use symforge::live_index::index_lifecycle::embedded::hold_first_publication_for_test;
     use symforge::live_index::index_lifecycle::public_api::{
         EmbeddedSourceSpec, ProcessRuntimeApi, SourceRuntimePhase,
     };
@@ -2199,11 +2201,15 @@ fn embedded_source_has_one_handle_and_no_raw_bypass() {
         "embed acquisition drives the ceremony before serving"
     );
 
+    let hold = hold_first_publication_for_test(root.path());
     let handle = runtime
         .open_embedded_source(EmbeddedSourceSpec::current_worktree(
             root.path().to_path_buf(),
         ))
         .expect("the sole handle admits");
+    // Bound after the handle, so a failing assertion releases the publication
+    // before the handle's drop joins the worker.
+    let release = hold;
     assert!(handle.is_open());
 
     // The one raw-bypass shape still spellable: a SECOND handle to the held
@@ -2226,6 +2232,19 @@ fn embedded_source_has_one_handle_and_no_raw_bypass() {
         view.current_publication_identity.is_none(),
         "a handle with no publication must not invent one"
     );
+    assert_eq!(view.source_version, 0);
+
+    // Released, the same handle reports its first publication.
+    drop(release);
+    let until = Instant::now() + Duration::from_secs(20);
+    while handle.runtime_view().phase == SourceRuntimePhase::Loading {
+        assert!(Instant::now() < until, "source never left Loading");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let view = handle.runtime_view();
+    assert_eq!(view.phase, SourceRuntimePhase::Current);
+    assert!(view.current_publication_identity.is_some());
+    assert_eq!(view.source_version, 1);
 
     // Close releases the source; the receipt reports what the close DID.
     let receipt = handle.begin_close();
