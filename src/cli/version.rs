@@ -5,11 +5,17 @@ use std::time::Duration;
 
 const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// Internal env switch set by the PATH-shadow check on its `--version` child,
+/// which has 500 ms: it prints its version without asking npm for a newer one.
+pub(crate) const VERSION_CHECK_ENV: &str = "SYMFORGE_VERSION_CHECK";
+
 pub fn run_version() -> anyhow::Result<()> {
-    for line in version_lines(
-        env!("CARGO_PKG_VERSION"),
-        latest_npm_version_with_timeout(UPDATE_CHECK_TIMEOUT).as_deref(),
-    ) {
+    let latest = if std::env::var_os(VERSION_CHECK_ENV).is_some() {
+        None
+    } else {
+        latest_npm_version_with_timeout(UPDATE_CHECK_TIMEOUT)
+    };
+    for line in version_lines(env!("CARGO_PKG_VERSION"), latest.as_deref()) {
         println!("{line}");
     }
 

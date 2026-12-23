@@ -47,6 +47,42 @@ pub fn reap_in_background(mut child: Child) {
         });
 }
 
+/// Called before the start of a child that may outlive the call it is for. A
+/// Windows child inherits EVERY inheritable handle of its parent, not just the
+/// three it is given, so it would hold this process's own stdio: a harness pipe
+/// of a stdio session, or the caller's pipe in `symforge update | tee`. A held
+/// write end keeps that reader from ever seeing EOF (measured: a piped
+/// `symforge update` hung until the daemon exited). Such children are the relay
+/// of `spawn_daemon_process` and the program of a PATH-shadow version check.
+/// Clearing the inherit flag is safe for later children: `Stdio::inherit`
+/// duplicates the std handles into a fresh inheritable copy.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) fn stop_std_handle_inheritance() {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{
+        HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
+    };
+
+    for (name, raw) in [
+        ("stdin", std::io::stdin().as_raw_handle()),
+        ("stdout", std::io::stdout().as_raw_handle()),
+        ("stderr", std::io::stderr().as_raw_handle()),
+    ] {
+        if raw.is_null() {
+            continue; // no such handle, nothing to inherit
+        }
+        // SAFETY: `raw` is this process's live std handle, borrowed for the
+        // call only; SetHandleInformation changes its inherit flag and touches
+        // no memory we own.
+        if let Err(error) =
+            unsafe { SetHandleInformation(HANDLE(raw), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }
+        {
+            tracing::warn!("could not stop children inheriting {name}: {error}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

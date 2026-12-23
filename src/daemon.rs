@@ -4820,7 +4820,7 @@ fn configure_windows_detached_no_window_flags(
             0
         };
     command.creation_flags(flags);
-    stop_std_handle_inheritance();
+    crate::process_util::stop_std_handle_inheritance();
 }
 
 /// Spawn the relay outside the connector's Job object when the job allows
@@ -4843,34 +4843,32 @@ fn spawn_windows_relay(
     }
 }
 
-/// `exe` as the NUL-terminated program path of `CreateProcessW`, which takes a
-/// plain path of up to `MAX_PATH`, 260 units with the NUL. A longer one needs
-/// the `\\?\` prefix. A path that has a prefix is unchanged.
+/// `exe` as a program path that `Command` can start. `Command` passes a plain
+/// path over `MAX_PATH`, 260 units with the NUL, on as it is, and Windows then
+/// refuses it unless it has the `\\?\` prefix. A shorter path and one that has
+/// a prefix are unchanged.
 #[cfg(windows)]
-fn long_program_path(exe: &Path) -> std::io::Result<Vec<u16>> {
-    use std::os::windows::ffi::OsStrExt;
+fn long_program_path(exe: &Path) -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Component, Prefix};
 
     /// The limit of a new directory, 12 units below `MAX_PATH`; it counts the NUL.
     const LEGACY_MAX_PATH: usize = 248;
 
     let absolute = std::path::absolute(exe)?;
-    let mut wide: Vec<u16> = absolute
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    if wide.len() >= LEGACY_MAX_PATH
+    let mut wide: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    if wide.len() + 1 >= LEGACY_MAX_PATH
         && let Some(Component::Prefix(prefix)) = absolute.components().next()
     {
         let (replaced, verbatim) = match prefix.kind() {
             Prefix::Disk(_) => (0, r"\\?\"),
             Prefix::UNC(..) => (2, r"\\?\UNC\"),
-            _ => return Ok(wide),
+            _ => return Ok(exe.to_path_buf()),
         };
         wide.splice(..replaced, verbatim.encode_utf16());
+        return Ok(std::ffi::OsString::from_wide(&wide).into());
     }
-    Ok(wide)
+    Ok(exe.to_path_buf())
 }
 
 /// Runs in the short-lived relay process spawned by [`spawn_daemon_process`]
@@ -4900,8 +4898,11 @@ pub(crate) fn spawn_daemon_from_relay() -> anyhow::Result<()> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let application =
-        long_program_path(&current_exe).context("preparing the symforge executable path")?;
+    let application: Vec<u16> = current_exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
     let startup = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
         ..Default::default()
@@ -4934,6 +4935,16 @@ pub(crate) fn spawn_daemon_from_relay() -> anyhow::Result<()> {
         let _ = CloseHandle(daemon.hProcess);
     }
     Ok(())
+}
+
+/// The relay that starts the daemon of `executable` and exits. A program sees
+/// itself under the path it was started with, so the relay finds a long path
+/// already with its prefix and passes it to `CreateProcessW` as it is.
+#[cfg(windows)]
+fn relay_command(executable: &Path) -> std::io::Result<std::process::Command> {
+    let mut relay = daemon_child_command(&long_program_path(executable)?);
+    relay.env(DAEMON_SPAWN_RELAY_ENV, "1");
+    Ok(relay)
 }
 
 /// Spawn `executable daemon` detached; `None` spawns this process's own binary.
@@ -4977,8 +4988,8 @@ fn spawn_daemon_process(executable: Option<&Path>) -> anyhow::Result<()> {
         // (this same binary) that spawns the daemon and exits at once, so the
         // daemon's parent pid is dead and a tree kill of the connector cannot
         // reach it.
-        let mut relay = daemon_child_command(&current_exe);
-        relay.env(DAEMON_SPAWN_RELAY_ENV, "1");
+        let mut relay =
+            relay_command(&current_exe).context("preparing the symforge executable path")?;
         let child = spawn_windows_relay(&mut relay).context("spawning detached symforge daemon")?;
         crate::process_util::reap_in_background(child);
         Ok(())
@@ -4994,43 +5005,6 @@ fn spawn_daemon_process(executable: Option<&Path>) -> anyhow::Result<()> {
         // this home) exits at once; collect it so it is not left a zombie (#877).
         crate::process_util::reap_in_background(child);
         Ok(())
-    }
-}
-
-/// A Windows child inherits EVERY inheritable handle of its parent, not just
-/// the three it is given. The relay passes none of them on to the daemon, but
-/// it would hold this process's own stdio while it runs, and an executable
-/// without that relay would hold it for good: a harness pipe when a stdio
-/// session spawns it, or the caller's pipe when `symforge update | tee`
-/// restarts it. A daemon holding a
-/// write end keeps that reader from ever seeing EOF (measured: a piped
-/// `symforge update` hung until the daemon exited). Clearing the inherit flag
-/// is safe for later children: `Stdio::inherit` duplicates the std handles
-/// into a fresh inheritable copy.
-#[cfg(windows)]
-#[allow(unsafe_code)]
-fn stop_std_handle_inheritance() {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::{
-        HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
-    };
-
-    for (name, raw) in [
-        ("stdin", std::io::stdin().as_raw_handle()),
-        ("stdout", std::io::stdout().as_raw_handle()),
-        ("stderr", std::io::stderr().as_raw_handle()),
-    ] {
-        if raw.is_null() {
-            continue; // no such handle, nothing to inherit
-        }
-        // SAFETY: `raw` is this process's live std handle, borrowed for the
-        // call only; SetHandleInformation changes its inherit flag and touches
-        // no memory we own.
-        if let Err(error) =
-            unsafe { SetHandleInformation(HANDLE(raw), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }
-        {
-            tracing::warn!("could not stop the daemon inheriting {name}: {error}");
-        }
     }
 }
 
@@ -10014,12 +9988,31 @@ mod tests {
             unchanged(path(r"\\?\C:\", 300)),
             unchanged(path(r"\\?\UNC\server\share\", 300)),
         ] {
-            let wide = long_program_path(Path::new(&given)).expect("convert the path");
+            let path = long_program_path(Path::new(&given)).expect("convert the path");
             assert_eq!(
-                String::from_utf16(&wide).expect("UTF-16"),
-                format!("{expected}\0"),
+                path.to_str(),
+                Some(expected.as_str()),
                 "{} characters: {given}",
                 given.len()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_relay_gets_the_prefix_for_a_program_path_beyond_max_path() {
+        let long = format!(r"C:\{}symforge.exe", r"a-long-install-folder\".repeat(12));
+        assert!(long.len() > 260);
+        let short = r"C:\bin\symforge.exe";
+        for (given, expected) in [
+            (long.as_str(), format!(r"\\?\{long}")),
+            (short, short.to_owned()),
+        ] {
+            let relay = relay_command(Path::new(given)).expect("the relay command");
+            assert_eq!(
+                relay.get_program(),
+                expected.as_str(),
+                "Windows refuses to start a relay through a plain path of over 260 characters"
             );
         }
     }
