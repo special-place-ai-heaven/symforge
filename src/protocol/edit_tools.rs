@@ -488,8 +488,7 @@ pub(crate) enum EditError {
 fn session_stale_recovery() -> String {
     match crate::protocol::surface_probe::connection_surface_or_env() {
         crate::protocol::surface_probe::SurfaceProfile::Compact => {
-            "set SYMFORGE_WORKSPACE_ROOT to the project path (or run `symforge init` for \
-             this harness) and reconnect to refresh repo_root"
+            "set SYMFORGE_WORKSPACE_ROOT to the project path and reconnect to refresh repo_root"
                 .to_string()
         }
         crate::protocol::surface_probe::SurfaceProfile::Code => {
