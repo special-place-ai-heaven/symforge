@@ -142,7 +142,7 @@ serde_ignored = "0.1.14"
 # PyYAML/libyaml-style lenient flow-collection indentation real CI configs rely on
 # (SF-STRESS-016). It ships no dynamic `Value`, so the small one the extractors walk
 # lives in `src/parsing/config_extractors/yaml_value.rs`.
-serde-saphyr = { version = "2.1", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
 toml_edit = "0.25"
 thiserror = "2.0"
 # `net` and `io-util` are NOT here: they are server-only and are declared on the
