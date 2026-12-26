@@ -48,6 +48,55 @@ AAP S14-S16 add opt-in refresh-safe snapshot reads for Graph, File, SymbolSearch
 
 `SourceRefusal::detail` and `parity::QueryRefusal::detail` return the global Git configuration problem that blocks a source, when it is known, and `None` otherwise. The `Display` text of `SourceRefusal` ends with that detail when there is one. `QueryRefusal::message`, its `Display` text, the refusal kinds and the retry advice are unchanged. `parity::API_VERSION` stays 1.
 
+## [13.2.0](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.16...v13.2.0) (2026-12-26)
+
+
+### Features
+
+* **embed:** let callers read why a source is blocked ([22cb4f0](https://github.com/special-place-ai-heaven/symforge/commit/22cb4f0bd2ca1dac7d026e73edc9b8272a82d70c))
+* **embed:** name blocked sources, deliver edit notes once, update git2 ([#1151](https://github.com/special-place-ai-heaven/symforge/issues/1151)) ([86db5b2](https://github.com/special-place-ai-heaven/symforge/commit/86db5b2f74e3843ce18a84af6e6820329291a650))
+
+
+### Bug Fixes
+
+* **daemon:** cover idle exit with isolated process tests ([76d4385](https://github.com/special-place-ai-heaven/symforge/commit/76d4385378e31c9a1e4b1a3dce3c2c0a890d4265))
+* **daemon:** ignore heartbeats for idle shutdown ([84f4aa9](https://github.com/special-place-ai-heaven/symforge/commit/84f4aa9f979ce3cda47cdb9952bf34eba06210b5))
+* **daemon:** leave the spawner process tree on Windows ([649b08c](https://github.com/special-place-ai-heaven/symforge/commit/649b08c69d91dc0b06006308d3a3934de9dfbc7a))
+* **daemon:** leave the spawner's process tree on Windows so a tree-kill cannot take the shared daemon ([b471eac](https://github.com/special-place-ai-heaven/symforge/commit/b471eacf0745255013e37e4f1bfa3d1d6e2b2bc1))
+* **daemon:** let the relay break away from a connector job ([e73971f](https://github.com/special-place-ai-heaven/symforge/commit/e73971f60d0990b5290e22413a0a5b4bb8b56811))
+* **daemon:** refuse nested project roots without indexing twice ([af93266](https://github.com/special-place-ai-heaven/symforge/commit/af9326619ac782cf9a38640f70832e18851a7b84))
+* **daemon:** start daemon from an unbound connector ([#1118](https://github.com/special-place-ai-heaven/symforge/issues/1118)) ([6782ab5](https://github.com/special-place-ai-heaven/symforge/commit/6782ab5fec79f7447f166c5095ed6863b034bd1d))
+* **daemon:** start the daemon from a plain path over 260 characters ([afb0521](https://github.com/special-place-ai-heaven/symforge/commit/afb0521216f7434faf816bd235bcb3001f7f0b32))
+* **daemon:** start the Windows daemon without inherited handles ([0d3eb4e](https://github.com/special-place-ai-heaven/symforge/commit/0d3eb4ef26955afdcbd4d4b423592503c73c9bf8))
+* **daemon:** start the Windows daemon without inherited handles ([#1153](https://github.com/special-place-ai-heaven/symforge/issues/1153)) ([781ad1d](https://github.com/special-place-ai-heaven/symforge/commit/781ad1dfdc488b7055829d62465b12002cf52552))
+* **daemon:** Windows relay breaks away from the connector's Job object (part of [#1115](https://github.com/special-place-ai-heaven/symforge/issues/1115)) ([2eca89d](https://github.com/special-place-ai-heaven/symforge/commit/2eca89d90d4b439c0bf8aa9d186132cc5430494e))
+* **deps:** update git2 to 0.22.0 (RUSTSEC-2026-0706) ([2f892b4](https://github.com/special-place-ai-heaven/symforge/commit/2f892b4d0fab92aeba0264ae24f07b5a67deef04))
+* **discovery:** auto-bind launch cwd only at a git checkout root ([bee9da7](https://github.com/special-place-ai-heaven/symforge/commit/bee9da7959358b6eba90b7d858871d1ef8e354fb))
+* **discovery:** auto-bind the launch cwd only when it is inside a git checkout ([cd42440](https://github.com/special-place-ai-heaven/symforge/commit/cd42440cffed148f6cec160933ee5f3a5abda469))
+* **embed:** name the Git configuration problem that blocks a source ([2d4586a](https://github.com/special-place-ai-heaven/symforge/commit/2d4586a48d81d66e0612835116b401dcd3824cb8))
+* **health:** end a slow version check with everything it started ([#1157](https://github.com/special-place-ai-heaven/symforge/issues/1157)) ([004e040](https://github.com/special-place-ai-heaven/symforge/commit/004e040a70c577d728a81d51e123552216b7f970))
+* **health:** stop a version check that takes too long ([eff92f1](https://github.com/special-place-ai-heaven/symforge/commit/eff92f1cb27046e73514a7e4ef417a986a832345))
+* **hooks:** deliver a pending edit note once under concurrent answers ([8c36b6b](https://github.com/special-place-ai-heaven/symforge/commit/8c36b6b347fc40da7a9ea3b38a72b867002b73ec))
+* **idempotency:** cfg-split claim race predicate for clean Linux clippy ([2e8c2f8](https://github.com/special-place-ai-heaven/symforge/commit/2e8c2f8f526f20aade171f3613c509dae2808ccd))
+* **idempotency:** remove claim marker when lock fails after create ([a93d9cc](https://github.com/special-place-ai-heaven/symforge/commit/a93d9ccaf4e4618b1db63727a02a141653733acc))
+* **idempotency:** remove the claim marker when locking it fails ([2d71aef](https://github.com/special-place-ai-heaven/symforge/commit/2d71aef3d3b8658cf5e1a213da1475e67fbe162f))
+* **idempotency:** treat a Windows claim-marker access denial as a lost race ([08b7260](https://github.com/special-place-ai-heaven/symforge/commit/08b726059f114acb517fcefdf839076de3349899))
+* **idempotency:** wait for a live claim holder and fail fast on a dead one ([a29622a](https://github.com/special-place-ai-heaven/symforge/commit/a29622ac00ebe56e0335472ec42717e30df208c4))
+* **idempotency:** wait for published record after a lost rename race ([8e6b2fa](https://github.com/special-place-ai-heaven/symforge/commit/8e6b2faf43d3b1f9447105a9ac435385df49a272))
+* **idempotency:** wait on live claim lock and fail closed fast on dead holders ([9951d3c](https://github.com/special-place-ai-heaven/symforge/commit/9951d3c745af34d76c3140524bbc55a175394be2))
+* **knowledge:** exclude publication_generation from review hash ([0e7c0d6](https://github.com/special-place-ai-heaven/symforge/commit/0e7c0d673124f9d43e7e31b47f3ff9a93b8872ab))
+* **knowledge:** make the review hash content-addressed (drop publication_generation) ([e3bf2b6](https://github.com/special-place-ai-heaven/symforge/commit/e3bf2b62ccc5af979f1e61d4ae2bfad076bf743d))
+* **sidecar:** bound the hook's impact waits by its deadline ([8c905e3](https://github.com/special-place-ai-heaven/symforge/commit/8c905e3d5e6ba67d66ea1f0e6d678d444162a5db))
+* **sidecar:** deliver follow-up response sent at the deadline ([cb5ff9d](https://github.com/special-place-ai-heaven/symforge/commit/cb5ff9d592e97562268bcd29fc55b877ded98019))
+* **test:** drop stale_review_hash retry loop from write truthfulness ([1a500c1](https://github.com/special-place-ai-heaven/symforge/commit/1a500c1c6c98af6c104b158a5ae7e9ba89884044))
+
+
+### Reverts
+
+* **daemon:** remove heartbeat idle-exit change from PR 1121 ([21f330b](https://github.com/special-place-ai-heaven/symforge/commit/21f330b5597fcb9ebb741765eff589fa5c934a91))
+* **daemon:** remove hidden_command change from idle-exit split ([31d3d64](https://github.com/special-place-ai-heaven/symforge/commit/31d3d64dfa4032e5205c84b1352b23254591cdc0))
+* **daemon:** remove idle-exit seam and tests from PR 1121 ([25a12f8](https://github.com/special-place-ai-heaven/symforge/commit/25a12f860c3842ef54b3b68d57a00266682009ba))
+
 ## [13.1.16](https://github.com/special-place-ai-heaven/symforge/compare/v13.1.15...v13.1.16) (2026-12-19)
 
 
