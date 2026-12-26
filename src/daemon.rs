@@ -1557,6 +1557,50 @@ impl DaemonState {
         Ok(slot)
     }
 
+    /// #1118: a root nested inside (or containing) an already-open project
+    /// would index the same files twice. Return a clear refusal naming the
+    /// open project; equal roots keep their existing same-project reuse path.
+    fn nested_project_root_conflict(&self, target_id: &str, target_root: &Path) -> Option<String> {
+        let projects = self.projects.read();
+        Self::nested_project_root_conflict_in(&projects, target_id, target_root)
+    }
+
+    fn nested_project_root_conflict_in(
+        projects: &HashMap<String, Arc<ProjectSlot>>,
+        target_id: &str,
+        target_root: &Path,
+    ) -> Option<String> {
+        for (existing_id, slot) in projects {
+            if existing_id == target_id {
+                continue;
+            }
+            let existing = slot.metadata.read();
+            let existing_root = existing.canonical_root.as_path();
+            if existing_root == target_root {
+                continue;
+            }
+            if target_root.starts_with(existing_root) {
+                return Some(format!(
+                    "Error: nested_project_root: root {} is inside already-open project '{}' ({}) at {}; use the outer project instead of opening a nested root.",
+                    normalized_path_string(target_root),
+                    existing.project_name,
+                    existing_id,
+                    normalized_path_string(existing_root),
+                ));
+            }
+            if existing_root.starts_with(target_root) {
+                return Some(format!(
+                    "Error: nested_project_root: already-open project '{}' ({}) at {} is inside root {}; open a root that does not contain an open project.",
+                    existing.project_name,
+                    existing_id,
+                    normalized_path_string(existing_root),
+                    normalized_path_string(target_root),
+                ));
+            }
+        }
+        None
+    }
+
     fn project_open_gate(&self, project_id: &str) -> Arc<RwLock<()>> {
         let mut gates = self.open_gates.lock();
         if let Some(gate) = gates.get(project_id).and_then(std::sync::Weak::upgrade) {
@@ -1573,6 +1617,11 @@ impl DaemonState {
         session_id: &str,
         binding: &RootBinding,
     ) -> anyhow::Result<(Arc<ProjectSlot>, bool)> {
+        if let Some(refusal) =
+            self.nested_project_root_conflict(&binding.root_id.0, &binding.canonical_root)
+        {
+            anyhow::bail!("{refusal}");
+        }
         let loaded = std::cell::Cell::new(None);
         let slot =
             self.ensure_project_slot_for_session_with(session_id, &binding.root_id.0, || {
@@ -1639,6 +1688,14 @@ impl DaemonState {
                     let instance = load_project()?;
                     let candidate = Arc::new(ProjectSlot::new(instance));
                     let mut projects = self.projects.write();
+                    let candidate_root = candidate.metadata.read().canonical_root.clone();
+                    if let Some(refusal) = Self::nested_project_root_conflict_in(
+                        &projects,
+                        project_id,
+                        &candidate_root,
+                    ) {
+                        anyhow::bail!("{refusal}");
+                    }
                     let slot =
                         Arc::clone(projects.entry(project_id.to_string()).or_insert(candidate));
                     slot.metadata
@@ -1676,6 +1733,9 @@ impl DaemonState {
         request: &OpenProjectRequest,
         canonical_root: &Path,
     ) -> anyhow::Result<OpenProjectResponse> {
+        if let Some(refusal) = self.nested_project_root_conflict(project_id, canonical_root) {
+            anyhow::bail!("{refusal}");
+        }
         let session_id = format!(
             "session-{}",
             self.next_session_id.fetch_add(1, Ordering::Relaxed)
@@ -2240,6 +2300,11 @@ impl DaemonState {
         if checkout_only
             && let Some(refusal) =
                 checkout_only_refusal(&input, self.loopback_read_admission_enabled)
+        {
+            return Ok(refusal);
+        }
+        if let Some(refusal) =
+            self.nested_project_root_conflict(&binding.root_id.0, &binding.canonical_root)
         {
             return Ok(refusal);
         }
@@ -3901,6 +3966,15 @@ pub async fn connect_or_spawn_session(
     connect_or_spawn_session_at(project_root, client_name, pid, control_state_dir).await
 }
 
+/// #1118 follow-up: an unbound connector (no safe project root to auto-bind)
+/// still starts or attaches to the shared daemon. Only the project session is
+/// skipped; the daemon runtime itself is not.
+pub(crate) async fn ensure_daemon_running_for_unbound_connector() -> anyhow::Result<()> {
+    let control_state_dir = process_control_state_dir()?;
+    let _ = ensure_daemon_running_at(control_state_dir).await?;
+    Ok(())
+}
+
 /// Attach to an ALREADY-RUNNING compatible local daemon without spawning one.
 ///
 /// Absence is `Ok(None)`; an incompatible Code Mode revision is an error with
@@ -4737,11 +4811,6 @@ fn daemon_child_command(current_exe: &Path) -> std::process::Command {
 }
 
 #[cfg(windows)]
-fn configure_windows_detached_no_window(command: &mut std::process::Command) {
-    configure_windows_detached_no_window_flags(command, false);
-}
-
-#[cfg(windows)]
 fn configure_windows_detached_no_window_flags(
     command: &mut std::process::Command,
     breakaway: bool,
@@ -4759,7 +4828,7 @@ fn configure_windows_detached_no_window_flags(
             0
         };
     command.creation_flags(flags);
-    stop_std_handle_inheritance();
+    crate::process_util::stop_std_handle_inheritance();
 }
 
 /// Spawn the relay outside the connector's Job object when the job allows
@@ -4782,21 +4851,108 @@ fn spawn_windows_relay(
     }
 }
 
+/// `exe` as a program path that `Command` can start. `Command` passes a plain
+/// path over `MAX_PATH`, 260 units with the NUL, on as it is, and Windows then
+/// refuses it unless it has the `\\?\` prefix. A shorter path and one that has
+/// a prefix are unchanged.
+#[cfg(windows)]
+fn long_program_path(exe: &Path) -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Component, Prefix};
+
+    /// The limit of a new directory, 12 units below `MAX_PATH`; it counts the NUL.
+    const LEGACY_MAX_PATH: usize = 248;
+
+    let absolute = std::path::absolute(exe)?;
+    let mut wide: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    if wide.len() + 1 >= LEGACY_MAX_PATH
+        && let Some(Component::Prefix(prefix)) = absolute.components().next()
+    {
+        let (replaced, verbatim) = match prefix.kind() {
+            Prefix::Disk(_) => (0, r"\\?\"),
+            Prefix::UNC(..) => (2, r"\\?\UNC\"),
+            _ => return Ok(exe.to_path_buf()),
+        };
+        wide.splice(..replaced, verbatim.encode_utf16());
+        return Ok(std::ffi::OsString::from_wide(&wide).into());
+    }
+    Ok(exe.to_path_buf())
+}
+
 /// Runs in the short-lived relay process spawned by [`spawn_daemon_process`]
 /// on Windows: spawn the real daemon and exit at once so its parent pid dies.
+///
+/// The relay inherited every inheritable handle of the client, so the daemon
+/// must inherit none: it would hold them open for its whole life. `Command`
+/// cannot say that on stable Rust (`inherit_handles`, rust-lang/rust#146407).
+/// The daemon takes over the relay's environment, which `daemon_child_command`
+/// prepared, and starts without standard handles.
 #[cfg(windows)]
+#[allow(unsafe_code)]
 pub(crate) fn spawn_daemon_from_relay() -> anyhow::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
     let current_exe = std::env::current_exe().context("locating current symforge executable")?;
-    let mut command = daemon_child_command(&current_exe);
-    command.env_remove(DAEMON_SPAWN_RELAY_ENV);
-    configure_windows_detached_no_window(&mut command);
-    let child = command
-        .spawn()
-        .context("spawning detached symforge daemon from spawn relay")?;
-    // Drop the handle without waiting: the daemon outlives this relay, and
-    // the relay must exit immediately to leave the spawner's process tree.
-    drop(child);
+    // A Windows path cannot contain a quote, so quoting it whole is enough.
+    let mut command_line = std::ffi::OsString::from("\"");
+    command_line.push(&current_exe);
+    command_line.push("\" daemon");
+    let mut command_line: Vec<u16> = command_line
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let application: Vec<u16> = current_exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut daemon = PROCESS_INFORMATION::default();
+    // SAFETY: `remove_var` is always sound on Windows.
+    unsafe { std::env::remove_var(DAEMON_SPAWN_RELAY_ENV) };
+    // SAFETY: both strings are NUL-terminated and, like the two structs, live
+    // across the call; `command_line` is writable, as CreateProcessW requires.
+    unsafe {
+        CreateProcessW(
+            PCWSTR(application.as_ptr()),
+            Some(PWSTR(command_line.as_mut_ptr())),
+            None,
+            None,
+            false,
+            DETACHED_PROCESS | CREATE_NO_WINDOW,
+            None,
+            PCWSTR::null(),
+            &raw const startup,
+            &raw mut daemon,
+        )
+    }
+    .context("spawning detached symforge daemon from spawn relay")?;
+    // Close without waiting: the daemon outlives this relay, and the relay
+    // must exit immediately to leave the spawner's process tree.
+    // SAFETY: CreateProcessW succeeded, so this process owns both handles.
+    unsafe {
+        let _ = CloseHandle(daemon.hThread);
+        let _ = CloseHandle(daemon.hProcess);
+    }
     Ok(())
+}
+
+/// The relay that starts the daemon of `executable` and exits. A program sees
+/// itself under the path it was started with, so the relay finds a long path
+/// already with its prefix and passes it to `CreateProcessW` as it is.
+#[cfg(windows)]
+fn relay_command(executable: &Path) -> std::io::Result<std::process::Command> {
+    let mut relay = daemon_child_command(&long_program_path(executable)?);
+    relay.env(DAEMON_SPAWN_RELAY_ENV, "1");
+    Ok(relay)
 }
 
 /// Spawn `executable daemon` detached; `None` spawns this process's own binary.
@@ -4840,8 +4996,8 @@ fn spawn_daemon_process(executable: Option<&Path>) -> anyhow::Result<()> {
         // (this same binary) that spawns the daemon and exits at once, so the
         // daemon's parent pid is dead and a tree kill of the connector cannot
         // reach it.
-        let mut relay = daemon_child_command(&current_exe);
-        relay.env(DAEMON_SPAWN_RELAY_ENV, "1");
+        let mut relay =
+            relay_command(&current_exe).context("preparing the symforge executable path")?;
         let child = spawn_windows_relay(&mut relay).context("spawning detached symforge daemon")?;
         crate::process_util::reap_in_background(child);
         Ok(())
@@ -4857,41 +5013,6 @@ fn spawn_daemon_process(executable: Option<&Path>) -> anyhow::Result<()> {
         // this home) exits at once; collect it so it is not left a zombie (#877).
         crate::process_util::reap_in_background(child);
         Ok(())
-    }
-}
-
-/// A Windows child inherits EVERY inheritable handle of its parent, not just
-/// the three it is given, so the detached daemon would otherwise hold this
-/// process's own stdio: a harness pipe when a stdio session spawns it, or the
-/// caller's pipe when `symforge update | tee` restarts it. A daemon holding a
-/// write end keeps that reader from ever seeing EOF (measured: a piped
-/// `symforge update` hung until the daemon exited). Clearing the inherit flag
-/// is safe for later children: `Stdio::inherit` duplicates the std handles
-/// into a fresh inheritable copy.
-#[cfg(windows)]
-#[allow(unsafe_code)]
-fn stop_std_handle_inheritance() {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::{
-        HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
-    };
-
-    for (name, raw) in [
-        ("stdin", std::io::stdin().as_raw_handle()),
-        ("stdout", std::io::stdout().as_raw_handle()),
-        ("stderr", std::io::stderr().as_raw_handle()),
-    ] {
-        if raw.is_null() {
-            continue; // no such handle, nothing to inherit
-        }
-        // SAFETY: `raw` is this process's live std handle, borrowed for the
-        // call only; SetHandleInformation changes its inherit flag and touches
-        // no memory we own.
-        if let Err(error) =
-            unsafe { SetHandleInformation(HANDLE(raw), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }
-        {
-            tracing::warn!("could not stop the daemon inheriting {name}: {error}");
-        }
     }
 }
 
@@ -9988,6 +10109,55 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn long_program_path_adds_the_prefix_from_248_units() {
+        let path = |root: &str, len: usize| format!("{root}{}", "a".repeat(len - root.len()));
+        let drive = |len| path(r"C:\", len);
+        let share = |len| path(r"\\server\share\", len);
+        let unchanged = |given: String| (given.clone(), given);
+        for (given, expected) in [
+            unchanged(r"C:\bin\symforge.exe".to_owned()),
+            unchanged(r"\\?\C:\bin\symforge.exe".to_owned()),
+            // 246 characters and the NUL are one below the limit of 248.
+            unchanged(drive(246)),
+            (drive(247), format!(r"\\?\{}", drive(247))),
+            (drive(300), format!(r"\\?\{}", drive(300))),
+            unchanged(share(246)),
+            (share(247), format!(r"\\?\UNC\{}", &share(247)[2..])),
+            (share(300), format!(r"\\?\UNC\{}", &share(300)[2..])),
+            unchanged(path(r"\\?\C:\", 300)),
+            unchanged(path(r"\\?\UNC\server\share\", 300)),
+        ] {
+            let path = long_program_path(Path::new(&given)).expect("convert the path");
+            assert_eq!(
+                path.to_str(),
+                Some(expected.as_str()),
+                "{} characters: {given}",
+                given.len()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_relay_gets_the_prefix_for_a_program_path_beyond_max_path() {
+        let long = format!(r"C:\{}symforge.exe", r"a-long-install-folder\".repeat(12));
+        assert!(long.len() > 260);
+        let short = r"C:\bin\symforge.exe";
+        for (given, expected) in [
+            (long.as_str(), format!(r"\\?\{long}")),
+            (short, short.to_owned()),
+        ] {
+            let relay = relay_command(Path::new(given)).expect("the relay command");
+            assert_eq!(
+                relay.get_program(),
+                expected.as_str(),
+                "Windows refuses to start a relay through a plain path of over 260 characters"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn normalized_path_string_preserves_literal_backslash_components() {
@@ -12752,6 +12922,119 @@ mod tests {
     }
 
     #[test]
+    fn nested_project_roots_are_refused_without_a_second_index() {
+        let outer = project_dir("symforge-nested-root-outer");
+        std::fs::write(outer.path().join("src/lib.rs"), "pub fn outer() {}\n").unwrap();
+        let inner_path = outer.path().join("nested");
+        std::fs::create_dir_all(inner_path.join("src")).unwrap();
+        std::fs::write(inner_path.join("src/inner.rs"), "pub fn inner() {}\n").unwrap();
+        let other = project_dir("symforge-nested-root-other");
+        std::fs::write(other.path().join("src/other.rs"), "pub fn other() {}\n").unwrap();
+        let inner_id = project_key(&canonical_project_root(&inner_path).unwrap());
+        let outer_id = project_key(&canonical_project_root(outer.path()).unwrap());
+
+        // Direction 1: outer root A is open, then A/sub is requested.
+        let state = DaemonState::new();
+        let outer_session = state
+            .open_project_session(OpenProjectRequest {
+                project_root: outer.path().display().to_string(),
+                client_name: "nested-outer".to_string(),
+                pid: None,
+            })
+            .expect("open outer root");
+        assert_eq!(outer_session.project_id, outer_id);
+
+        let refused_inner = state
+            .index_folder_for_session(
+                &outer_session.session_id,
+                IndexFolderInput {
+                    path: inner_path.display().to_string(),
+                    idempotency_key: None,
+                    add: Some(true),
+                    allow_protected_root: None,
+                },
+            )
+            .expect("nested refusal is a clean response");
+        assert!(
+            refused_inner.contains("nested_project_root") && refused_inner.contains(&outer_id),
+            "opening A/sub inside already-open A must refuse clearly: {refused_inner}"
+        );
+        assert!(
+            !state.projects.read().contains_key(&inner_id),
+            "A/sub must not be indexed as a second project"
+        );
+        {
+            let sessions = state.sessions.read();
+            let ws = sessions
+                .get(&outer_session.session_id)
+                .expect("outer session")
+                .working_set
+                .read();
+            assert_eq!(ws.len(), 1, "working set must still contain only outer A");
+        }
+
+        // Cross-session open of the nested root is refused as well.
+        let cross_session = state
+            .open_project_session(OpenProjectRequest {
+                project_root: inner_path.display().to_string(),
+                client_name: "nested-cross".to_string(),
+                pid: None,
+            })
+            .expect_err("nested root must not open as another session home");
+        assert!(
+            format!("{cross_session:#}").contains("nested_project_root"),
+            "cross-session nested refusal must name nested_project_root: {cross_session:#}"
+        );
+        assert!(!state.projects.read().contains_key(&inner_id));
+
+        // A non-nested explicit plain folder still opens/activates normally.
+        let other_out = state
+            .index_folder_for_session(
+                &outer_session.session_id,
+                IndexFolderInput {
+                    path: other.path().display().to_string(),
+                    idempotency_key: None,
+                    add: Some(true),
+                    allow_protected_root: None,
+                },
+            )
+            .expect("non-nested plain folder still opens");
+        assert!(other_out.contains("Indexed "), "{other_out}");
+        assert_eq!(state.projects.read().len(), 2);
+
+        // Direction 2: inner root A/sub is open, then the outer root A is requested.
+        let reverse = DaemonState::new();
+        let inner_session = reverse
+            .open_project_session(OpenProjectRequest {
+                project_root: inner_path.display().to_string(),
+                client_name: "nested-inner".to_string(),
+                pid: None,
+            })
+            .expect("open inner root first");
+        assert_eq!(inner_session.project_id, inner_id);
+        let refused_outer = reverse
+            .index_folder_for_session(
+                &inner_session.session_id,
+                IndexFolderInput {
+                    path: outer.path().display().to_string(),
+                    idempotency_key: None,
+                    add: Some(true),
+                    allow_protected_root: None,
+                },
+            )
+            .expect("outer refusal is a clean response");
+        assert!(
+            refused_outer.contains("nested_project_root") && refused_outer.contains(&inner_id),
+            "opening A while A/sub is open must refuse clearly: {refused_outer}"
+        );
+        assert!(
+            !reverse.projects.read().contains_key(&outer_id),
+            "outer A must not be indexed while its nested child is open"
+        );
+        assert_eq!(reverse.projects.read().len(), 1);
+    }
+
+    #[test]
     fn refresh_does_not_race_the_same_projects_cold_load() {
         let dir = project_dir("symforge-refresh-loading");
         assert!(
@@ -12937,7 +13220,7 @@ mod tests {
     }
 
     #[test]
-    fn test_read_paths_choose_deepest_open_root_and_linked_worktree() {
+    fn test_read_paths_resolve_linked_worktree_and_refuse_nested_open_root() {
         use crate::codemode::CodeReadOp;
         let fixture = TempDir::new().unwrap();
         let home = fixture.path().join("repo");
@@ -12999,27 +13282,50 @@ mod tests {
             Ok::<_, crate::codemode::CodeBackendError>((runtime, args))
         };
         assert!(read(&nested.join("lib.rs")).is_err());
-        for root in [&nested, &linked] {
-            state
-                .index_folder_for_session(
-                    &session.session_id,
-                    IndexFolderInput {
-                        path: root.display().to_string(),
-                        idempotency_key: None,
-                        add: Some(true),
-                        allow_protected_root: None,
-                    },
-                )
-                .unwrap();
-        }
-        for (root, marker) in [(&nested, "nested_route"), (&linked, "dirty_linked_route")] {
-            let (runtime, args) = read(&root.join("lib.rs")).unwrap();
-            assert_eq!(runtime.canonical_root, root.canonicalize().unwrap());
-            assert_eq!(args["path"], "lib.rs");
-            let generation = runtime.index.data_plane().published_generation();
-            let file = generation.live.get_file("lib.rs").unwrap();
-            assert!(std::str::from_utf8(&file.content).unwrap().contains(marker));
-        }
+        let nested_open = state
+            .index_folder_for_session(
+                &session.session_id,
+                IndexFolderInput {
+                    path: nested.display().to_string(),
+                    idempotency_key: None,
+                    add: Some(true),
+                    allow_protected_root: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            nested_open.starts_with("Error: nested_project_root:"),
+            "a nested checkout must not be indexed a second time under its outer root: {nested_open}"
+        );
+        assert!(
+            !state
+                .projects
+                .read()
+                .contains_key(&project_key(&nested.canonicalize().unwrap()))
+        );
+        let linked_open = state
+            .index_folder_for_session(
+                &session.session_id,
+                IndexFolderInput {
+                    path: linked.display().to_string(),
+                    idempotency_key: None,
+                    add: Some(true),
+                    allow_protected_root: None,
+                },
+            )
+            .unwrap();
+        assert!(linked_open.starts_with("Indexed "), "{linked_open}");
+        assert!(read(&nested.join("lib.rs")).is_err());
+        let (runtime, args) = read(&linked.join("lib.rs")).unwrap();
+        assert_eq!(runtime.canonical_root, linked.canonicalize().unwrap());
+        assert_eq!(args["path"], "lib.rs");
+        let generation = runtime.index.data_plane().published_generation();
+        let file = generation.live.get_file("lib.rs").unwrap();
+        assert!(
+            std::str::from_utf8(&file.content)
+                .unwrap()
+                .contains("dirty_linked_route")
+        );
         assert!(read(&fixture.path().join("repo-linked-other/lib.rs")).is_err());
         assert_eq!(
             read(Path::new("lib.rs")).unwrap().0.project_id,
@@ -22186,8 +22492,8 @@ mod tests {
         assert!(root.starts_with("Indexed "), "{root}");
         let unmarked = open(subfolder).await;
         assert!(
-            unmarked.starts_with("Indexed "),
-            "an operator add-open without the marker is unchanged: {unmarked}"
+            unmarked.starts_with("Error: nested_project_root:"),
+            "an operator add-open of a nested root is refused without a second index: {unmarked}"
         );
 
         let _ = handle.shutdown_tx.send(());

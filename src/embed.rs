@@ -8,8 +8,11 @@
 //! ```
 //!
 //! This namespace exposes the frozen V11 base atoms plus explicitly documented
-//! additive embed surfaces: the versioned parity API and the refresh contract
-//! (`docs/contracts/embed-refresh-v1.json`).
+//! additive embed surfaces: the versioned parity API, the refresh contract
+//! (`docs/contracts/embed-refresh-v1.json`) and the refusal details.
+//! [`SourceRefusal::detail`] and [`parity::QueryRefusal::detail`] name the
+//! configuration problem that blocks the source, when known, and are `None`
+//! otherwise; `QueryRefusal::message`, kinds and retry advice are unchanged.
 //! The frozen base remains recorded in
 //! `specs/020-repository-knowledge-index/contracts/public-api-v11.json`
 //! (`migration_v10.introduced_v11_atoms`), alongside the kept engine identity
@@ -296,6 +299,12 @@ mod contract {
             crate::embed::parity::QueryClaim,
             crate::embed::parity::QueryRefusal,
         > = EmbeddedSourceHandle::query_with_graph_lease;
+        // Additive to the frozen V11 base: the configuration problem that
+        // blocks the source, when known, `None` otherwise. `message()`, kinds
+        // and retry advice are unchanged.
+        let _source_detail: fn(&SourceRefusal) -> Option<&str> = SourceRefusal::detail;
+        let _query_detail: fn(&crate::embed::parity::QueryRefusal) -> Option<&str> =
+            crate::embed::parity::QueryRefusal::detail;
         let _ = (
             _acquire,
             _open,

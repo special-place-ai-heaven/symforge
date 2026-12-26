@@ -2877,13 +2877,17 @@ fn find_project_root_with(consult_claude_project_dir: bool) -> Option<PathBuf> {
     }
     if consult_claude_project_dir
         && let Some(start) = claude_project_dir_start()
-        && let Some(root) = root_from_walk(&start, RootCandidateSource::ClaudeProjectDir)
+        && let Some(root) = root_from_walk(&start, RootCandidateSource::ClaudeProjectDir, true)
     {
         return Some(root);
     }
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    root_from_walk(&cwd, RootCandidateSource::LaunchCwd)
+    // #1118: an auto-bound launch cwd must be (inside) a git checkout root.
+    // A plain folder is not indexed/hidden-pinned just because a connector
+    // started there; explicit index_folder and SYMFORGE_WORKSPACE_ROOT still
+    // bind plain folders.
+    root_from_walk(&cwd, RootCandidateSource::LaunchCwd, false)
 }
 
 /// Blank an inherited `CLAUDE_PROJECT_DIR` once under the test door.
@@ -2930,15 +2934,20 @@ fn claude_project_dir_start() -> Option<PathBuf> {
     path.is_dir().then_some(path)
 }
 
-/// Walk upward from `start` for a `.git` directory, falling back to `start`
-/// itself (labelled `fallback_source`) when there is none.
+/// Walk upward from `start` for a `.git` directory. When none is found,
+/// fall back to `start` itself (labelled `fallback_source`) only if
+/// `allow_plain_fallback` is true; launch-CWD discovery passes false (#1118).
 ///
 /// Try to find a git root first (scoped by repo boundary), BUT run the same
 /// sensitive/forbidden guard on the discovered `.git` root that the fallback
 /// uses. A `.git` planted at a sensitive ancestor (e.g. `git init` in
 /// `C:\Users\<name>` or a malicious `/etc/.git`) must NOT be selected and
 /// indexed unguarded: it is refused, not indexed.
-fn root_from_walk(start: &Path, fallback_source: RootCandidateSource) -> Option<PathBuf> {
+fn root_from_walk(
+    start: &Path,
+    fallback_source: RootCandidateSource,
+    allow_plain_fallback: bool,
+) -> Option<PathBuf> {
     let mut current = start.to_path_buf();
     loop {
         if current.join(".git").exists() {
@@ -2954,8 +2963,13 @@ fn root_from_walk(start: &Path, fallback_source: RootCandidateSource) -> Option<
         }
     }
 
-    // No git root found: use `start` if it is not a forbidden directory.
-    validate_workspace_candidate(start, "walk start", fallback_source)
+    // No git root found: launch-CWD discovery refuses plain folders (#1118);
+    // an explicit CLAUDE_PROJECT_DIR hint keeps its documented self fallback.
+    if allow_plain_fallback {
+        validate_workspace_candidate(start, "walk start", fallback_source)
+    } else {
+        None
+    }
 }
 
 /// Walk up from `start` looking for a `.git`-bearing ancestor STRICTLY ABOVE
@@ -7753,6 +7767,23 @@ mod tests {
         fn cwd_only_root() -> Option<PathBuf> {
             let _ws = RootEnvGuard::set(None);
             find_project_root()
+        }
+
+        #[test]
+        fn cwd_walk_requires_a_git_checkout_root() {
+            let plain = TempDir::new().unwrap();
+            assert_eq!(
+                root_from_walk(plain.path(), RootCandidateSource::LaunchCwd, false),
+                None,
+                "a plain folder (no .git) must not be auto-bound as launch cwd"
+            );
+
+            let (_tmp, repo) = repo_with_src();
+            assert_eq!(
+                root_from_walk(&repo.join("src"), RootCandidateSource::LaunchCwd, false),
+                Some(repo.canonicalize().unwrap()),
+                "a nested cwd inside a git checkout still binds the checkout root"
+            );
         }
 
         #[test]

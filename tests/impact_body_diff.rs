@@ -323,14 +323,45 @@ impl PolicyEngine {
 
 // ─── Sidecar /impact hook parity (HOOK-05 path) ─────────────────────────────
 
-async fn raw_http_get(port: u16, path: &str, query: &str) -> anyhow::Result<String> {
-    let url = format!("http://127.0.0.1:{port}{path}?{query}");
-    let response = HTTP_CLIENT.get(url).send().await?;
-    Ok(response.text().await?)
+/// The server's own largest answer budget, `HOOK_IMPACT_MAX_BUDGET`.
+const SETTLE_LIMIT: Duration = Duration::from_secs(10);
+const PREFIX_QUERY: &str = "path=src/hook_parity.rs";
+const PREFIX_QUERY_NO_BUDGET: &str = "path=src/hook_parity.rs&budget_ms=0";
+
+/// GET until the answer is 200. `/impact` answers 202 when its budget ends and
+/// goes on indexing. Request n sends `queries[n]`; the last one is repeated.
+async fn raw_http_get_settled(
+    port: u16,
+    path: &str,
+    queries: &[&str],
+    limit: Duration,
+) -> anyhow::Result<String> {
+    use anyhow::Context as _;
+
+    let started = std::time::Instant::now();
+    let mut asked = 0_usize;
+    loop {
+        let query = queries[asked.min(queries.len() - 1)];
+        asked += 1;
+        let response = HTTP_CLIENT
+            .get(format!("http://127.0.0.1:{port}{path}?{query}"))
+            .send()
+            .await
+            .with_context(|| format!("GET {path} request {asked} after {:?}", started.elapsed()))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::OK {
+            return Ok(response.text().await?);
+        }
+        anyhow::ensure!(
+            status == reqwest::StatusCode::ACCEPTED && started.elapsed() < limit,
+            "GET {path} last answered {status} after {asked} requests in {:?}",
+            started.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sidecar_impact_prefix_comment_matches_mcp_handler() {
+async fn prefix_comment_answer(queries: &[&str], limit: Duration) -> anyhow::Result<String> {
     let _guard = CWD_LOCK.lock().await;
     let original = std::env::current_dir().expect("cwd");
     let dir = TempDir::new().expect("tempdir");
@@ -359,12 +390,41 @@ async fn sidecar_impact_prefix_comment_matches_mcp_handler() {
     .expect("spawn sidecar");
     tokio::time::sleep(Duration::from_millis(30)).await;
 
-    let body = raw_http_get(handle.port, "/impact", &format!("path={rel}"))
-        .await
-        .expect("GET /impact must succeed");
+    let answer = raw_http_get_settled(handle.port, "/impact", queries, limit).await;
 
     handle.shutdown_and_join().await;
     std::env::set_current_dir(&original).expect("restore cwd");
+    answer
+}
 
-    assert_no_changed_symbols(&body);
+fn assert_compared_and_unchanged(body: &str) {
+    assert_no_changed_symbols(body);
+    assert!(
+        body.contains("Basis: re-read from disk; no symbol added, changed or removed"),
+        "expected a comparison with the pre-edit text; got:\n{body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sidecar_impact_prefix_comment_matches_mcp_handler() {
+    let body = prefix_comment_answer(&[PREFIX_QUERY], SETTLE_LIMIT)
+        .await
+        .expect("GET /impact must succeed");
+    assert_compared_and_unchanged(&body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sidecar_impact_compares_after_a_202() {
+    let body = prefix_comment_answer(&[PREFIX_QUERY_NO_BUDGET, PREFIX_QUERY], SETTLE_LIMIT)
+        .await
+        .expect("GET /impact must succeed");
+    assert_compared_and_unchanged(&body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sidecar_impact_that_only_answers_202_fails_by_name() {
+    let error = prefix_comment_answer(&[PREFIX_QUERY_NO_BUDGET], Duration::from_millis(200))
+        .await
+        .expect_err("a zero budget never answers 200");
+    assert!(error.to_string().contains("202 Accepted"), "{error}");
 }

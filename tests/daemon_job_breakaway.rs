@@ -103,6 +103,33 @@ impl Drop for IsolatedDaemon {
     }
 }
 
+/// Stops what a failed startup leaves behind: the connector tree, then the
+/// daemon recorded in this test's own temp `SYMFORGE_HOME` (never the shared
+/// live daemon). Disarmed once [`IsolatedDaemon`] exists.
+struct StartupGuard {
+    home: PathBuf,
+    connector_pid: u32,
+    armed: bool,
+}
+
+impl Drop for StartupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let _ = hidden_command("taskkill")
+            .args(["/PID", &self.connector_pid.to_string(), "/T", "/F"])
+            .output();
+        if let Some(pid) = read_trimmed(&daemon_runtime_path(&self.home, "pid"))
+            .and_then(|text| text.parse::<u32>().ok())
+        {
+            let _ = hidden_command("taskkill")
+                .args(["/PID", &pid.to_string(), "/F"])
+                .output();
+        }
+    }
+}
+
 fn daemon_runtime_path(home: &Path, suffix: &str) -> PathBuf {
     home.join("daemon").join(format!("daemon.windows.{suffix}"))
 }
@@ -195,6 +222,14 @@ fn start_connector_in_job(workspace: &Path, home: &Path, allow_breakaway: bool) 
         .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
         .spawn()
         .expect("spawn isolated symforge connector");
+    // Armed from the spawn until the IsolatedDaemon below exists (and its own
+    // Drop takes over): every exit path in between, panic included, stops the
+    // connector tree and any daemon that already broke away from this temp home.
+    let mut startup_guard = StartupGuard {
+        home: home.to_path_buf(),
+        connector_pid: child.id(),
+        armed: true,
+    };
     job.assign(&child);
     resume_process_threads(child.id());
 
@@ -243,6 +278,7 @@ fn start_connector_in_job(workspace: &Path, home: &Path, allow_breakaway: bool) 
         "daemon_job_breakaway: daemon ready pid={daemon_pid} port={daemon_port} breakaway_ok={allow_breakaway} elapsed={:?} bound={STARTUP_BOUND:?}",
         started.elapsed()
     );
+    startup_guard.armed = false;
     IsolatedDaemon {
         child: Some(child),
         _stdin: stdin,

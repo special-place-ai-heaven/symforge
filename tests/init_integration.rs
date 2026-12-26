@@ -1524,6 +1524,9 @@ fn drive_stdio_mcp(name: &str, command: &str, args: &[String]) {
         .current_dir(cwd.path())
         .env("SYMFORGE_AUTO_INDEX", "false")
         .env("SYMFORGE_SURFACE", "full")
+        .env("SYMFORGE_HOME", cwd.path())
+        .env("SYMFORGE_NO_DAEMON", "1")
+        .env("SYMFORGE_DAEMON_AUTOSPAWN", "off")
         .env_remove("SYMFORGE_WORKSPACE_ROOT")
         .env_remove("CLAUDE_PROJECT_DIR")
         .stdin(Stdio::piped())
@@ -1616,6 +1619,10 @@ fn drive_stdio_mcp(name: &str, command: &str, args: &[String]) {
         }
     }
     let _ = stderr_thread.join();
+    assert!(
+        !cwd.path().join("daemon").exists(),
+        "{name}: the launch pair reached for a daemon in its private SYMFORGE_HOME"
+    );
 }
 
 fn recv_id(
