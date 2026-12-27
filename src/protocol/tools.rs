@@ -6363,7 +6363,7 @@ impl SymForgeServer {
             }
             let attach = match crate::protocol::surface_probe::connection_surface_or_env() {
                 crate::protocol::surface_probe::SurfaceProfile::Compact => {
-                    "set SYMFORGE_WORKSPACE_ROOT (or run `symforge init`) and reconnect"
+                    "set SYMFORGE_WORKSPACE_ROOT and reconnect"
                 }
                 crate::protocol::surface_probe::SurfaceProfile::Code => {
                     "use code_search(query=\"reindex\") to find the local indexing call"

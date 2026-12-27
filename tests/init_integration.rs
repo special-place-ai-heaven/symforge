@@ -1288,6 +1288,261 @@ fn test_run_init_kilo_writes_symforge_rules_guidance() {
     );
 }
 
+/// Run the real `symforge init` on a temp home. The environment is cleared so a
+/// variable such as `CODEX_HOME` cannot lead it to the runner's own configs.
+fn init_command(home: &std::path::Path, args: &[&str]) -> std::process::Command {
+    let mut command = symforge::process_util::hidden_command(env!("CARGO_BIN_EXE_symforge"));
+    command.arg("init").args(args).current_dir(home).env_clear();
+    for key in ["PATH", "SystemRoot", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    command
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("APPDATA", home.join("AppData/Roaming"))
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .stdin(std::process::Stdio::null());
+    command
+}
+
+fn run_init_command(home: &std::path::Path, args: &[&str]) -> String {
+    let output = init_command(home, args).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{stderr}");
+    stderr
+}
+
+fn desktop_config_dir(home: &std::path::Path) -> std::path::PathBuf {
+    if cfg!(windows) {
+        home.join("AppData/Roaming/Claude")
+    } else if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/Claude")
+    } else {
+        home.join(".config/Claude")
+    }
+}
+
+/// A Claude Desktop root is never removed or left silently.
+#[test]
+fn desktop_init_reports_the_root_it_removes_or_keeps() {
+    let home = TempDir::new().unwrap();
+    let config_dir = desktop_config_dir(home.path());
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let config_path = config_dir.join("claude_desktop_config.json");
+    let write_root = |root: &str| {
+        let entry = serde_json::json!({ "env": { "SYMFORGE_WORKSPACE_ROOT": root } });
+        let config = serde_json::json!({ "mcpServers": { "symforge": entry } });
+        std::fs::write(&config_path, config.to_string()).unwrap();
+    };
+    let init = || run_init_command(home.path(), &["--client", "claude-desktop"]);
+
+    write_root(r"\\?\C:\repo");
+    let removed = init();
+    assert!(
+        removed.contains(r"removed the fixed project folder \\?\C:\repo"),
+        "{removed}"
+    );
+    assert!(!read_text(&config_path).contains("SYMFORGE_WORKSPACE_ROOT"));
+    let clean = init();
+    assert!(!clean.contains("fixed project folder"), "{clean}");
+
+    write_root("/user/chosen");
+    let kept = init();
+    assert!(
+        kept.contains("kept the fixed project folder /user/chosen"),
+        "{kept}"
+    );
+    assert!(read_text(&config_path).contains("/user/chosen"));
+}
+
+/// One client's damaged config is reported and left alone; the rest are set up.
+#[test]
+fn init_configures_the_other_clients_when_one_config_is_broken() {
+    let home = TempDir::new().unwrap();
+    let desktop = desktop_config_dir(home.path()).join("claude_desktop_config.json");
+    std::fs::create_dir_all(desktop.parent().unwrap()).unwrap();
+    for (broken, client) in [
+        ("{\"mcpServers\":{", "Claude Desktop"),
+        ("", "Claude Desktop"),
+    ] {
+        std::fs::write(&desktop, broken).unwrap();
+        for dir in [".codex", ".cursor"] {
+            let _ = std::fs::remove_dir_all(home.path().join(dir));
+            std::fs::create_dir_all(home.path().join(dir)).unwrap();
+        }
+
+        let output = init_command(home.path(), &[]).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains(&format!("{client} was not configured")),
+            "{stderr}"
+        );
+        assert_eq!(read_text(&desktop), broken);
+        for config in [".codex/config.toml", ".cursor/mcp.json"] {
+            assert!(
+                read_text(&home.path().join(config)).contains("symforge"),
+                "{config} was skipped: {stderr}"
+            );
+        }
+    }
+}
+
+/// A failed client does not cost the others the skill that was asked for, and a
+/// client named on its own fails without the summary.
+#[test]
+fn a_broken_client_config_does_not_skip_the_requested_skill() {
+    let home = TempDir::new().unwrap();
+    std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+    let desktop = desktop_config_dir(home.path()).join("claude_desktop_config.json");
+    std::fs::create_dir_all(desktop.parent().unwrap()).unwrap();
+    std::fs::write(&desktop, "{").unwrap();
+
+    let all = init_command(home.path(), &["--code-skill"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&all.stderr);
+    assert!(!all.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("symforge-code skill written to"),
+        "{stderr}"
+    );
+
+    let named = init_command(home.path(), &["--client", "claude-desktop", "--code-skill"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&named.stderr);
+    assert!(!named.status.success(), "{stderr}");
+    assert!(stderr.contains("parsing"), "{stderr}");
+    assert!(!stderr.contains("not configured"), "{stderr}");
+    assert!(!stderr.contains("skill written"), "{stderr}");
+}
+
+/// A throwaway binary is refused before anything is written, the skill included.
+#[test]
+fn a_refused_binary_installs_no_skill() {
+    let home = TempDir::new().unwrap();
+    std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+    let copy = home.path().join("symforge-smoke-test/symforge.exe");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_symforge"), &copy).unwrap();
+    let template = init_command(home.path(), &["--code-skill"]);
+    let mut command = symforge::process_util::hidden_command(&copy);
+    command
+        .args(template.get_args())
+        .current_dir(home.path())
+        .env_clear()
+        .stdin(std::process::Stdio::null());
+    for (key, value) in template.get_envs() {
+        if let Some(value) = value {
+            command.env(key, value);
+        }
+    }
+    let output = command.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("refusing to register"), "{stderr}");
+    assert!(!home.path().join(".claude/skills").exists(), "{stderr}");
+}
+
+/// A project file that cannot be written does not stop the steps after it.
+#[cfg(windows)]
+#[test]
+fn an_unwritable_project_config_does_not_stop_init() {
+    let home = TempDir::new().unwrap();
+    std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+    let project = home.path().join("project");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    let config = project.join(".mcp.json");
+    let entry = serde_json::json!({ "command": r"C:\old\symforge.exe", "args": [] });
+    std::fs::write(
+        &config,
+        serde_json::json!({ "mcpServers": { "symforge": entry } }).to_string(),
+    )
+    .unwrap();
+    let cursor = project.join(".cursor/mcp.json");
+    std::fs::create_dir_all(cursor.parent().unwrap()).unwrap();
+    std::fs::copy(&config, &cursor).unwrap();
+    let writable = std::fs::metadata(&config).unwrap().permissions();
+    let mut locked = writable.clone();
+    locked.set_readonly(true);
+    std::fs::set_permissions(&config, locked).unwrap();
+
+    let output = init_command(home.path(), &[])
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    std::fs::set_permissions(&config, writable).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains(".mcp.json was not configured"), "{stderr}");
+    assert!(
+        !read_text(&cursor).contains("old"),
+        "one locked file must not stop the next: {stderr}"
+    );
+    assert!(stderr.contains("gitignore_hygiene="), "{stderr}");
+}
+
+/// Naming the client registers it before the app has ever created its folder.
+#[test]
+fn desktop_init_creates_a_missing_config_folder() {
+    let home = TempDir::new().unwrap();
+    run_init_command(home.path(), &["--client", "claude-desktop"]);
+    let config = read_text(&desktop_config_dir(home.path()).join("claude_desktop_config.json"));
+    assert!(config.contains("symforge"), "{config}");
+}
+
+/// Setup checks first: a second run finds every client correct and leaves every
+/// file alone.
+#[test]
+fn a_second_init_rewrites_no_client_file() {
+    let home = TempDir::new().unwrap();
+    std::fs::create_dir_all(desktop_config_dir(home.path())).unwrap();
+    for dir in [
+        ".claude",
+        ".codex",
+        ".gemini",
+        ".cursor",
+        ".grok",
+        ".omp/agent",
+        ".copilot",
+        ".cline",
+    ] {
+        std::fs::create_dir_all(home.path().join(dir)).unwrap();
+    }
+    fn snapshot(
+        dir: &std::path::Path,
+        files: &mut std::collections::BTreeMap<std::path::PathBuf, std::time::SystemTime>,
+    ) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                snapshot(&entry.path(), files);
+            } else {
+                files.insert(entry.path(), entry.metadata().unwrap().modified().unwrap());
+            }
+        }
+    }
+
+    run_init_command(home.path(), &[]);
+    let (mut first, mut second) = Default::default();
+    snapshot(home.path(), &mut first);
+    let report = run_init_command(home.path(), &[]);
+    snapshot(home.path(), &mut second);
+
+    assert!(
+        first.len() > 8,
+        "init must have configured the clients: {first:?}"
+    );
+    assert_eq!(first, second);
+    assert!(
+        !report.contains("repaired in") && !report.contains("registered in"),
+        "{report}"
+    );
+}
+
 /// Generated command+args from each stdio writer, then a real MCP session.
 /// Config files are temp copies. This does not read or write the runner's
 /// home directory (Grok Bot uses `~/.cursor/mcp.json`; the cursor case below
