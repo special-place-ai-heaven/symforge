@@ -14,7 +14,7 @@ mod mask_restore;
 pub(crate) mod mask_values;
 pub mod masking;
 #[cfg(test)]
-mod masking_tests;
+pub(crate) mod masking_tests;
 #[cfg(test)]
 mod placeholder_form_tests;
 mod placeholder_forms;

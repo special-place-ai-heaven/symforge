@@ -157,7 +157,8 @@ pub struct StelEditRequest {
     /// When true, commit a validated single-symbol edit. Default / omitted = preview dry_run only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apply: Option<bool>,
-    /// When set on apply, must match the current indexed symbol body bytes exactly.
+    /// The symbol's source as last read, as `get_symbol` shows it. On apply, a
+    /// different current source refuses the edit and nothing is written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub if_match: Option<String>,
     /// Replay guard for committed apply (forwarded to legacy `replace_symbol_body`).

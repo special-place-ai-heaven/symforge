@@ -809,3 +809,91 @@ async fn structural_rewrite_routes_by_project() {
         "the other repository is untouched"
     );
 }
+
+/// A second `symforge serve` process on the same repository.
+struct OtherProcess(std::process::Child);
+
+impl Drop for OtherProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn start_other_process(project: &str) -> (OtherProcess, String) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|socket| socket.local_addr())
+        .expect("free port")
+        .port();
+    let address = format!("127.0.0.1:{port}");
+    let child = symforge::process_util::hidden_command(env!("CARGO_BIN_EXE_symforge"))
+        .args(["serve", "--listen", &address, "--project", project])
+        .env("SYMFORGE_SURFACE", "full")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn symforge serve");
+    let child = OtherProcess(child);
+    let started = std::time::Instant::now();
+    while tokio::net::TcpStream::connect(&address).await.is_err() {
+        assert!(started.elapsed() < WAIT, "the second server never listened");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    (child, format!("http://{address}/mcp"))
+}
+
+/// #1156: two clients edit two functions of one file at the same moment. On one
+/// server both edits land. Across two processes one may be refused, but an edit
+/// that is reported as written is in the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_edits_of_one_file_lose_nothing_that_was_reported_as_written() {
+    let repo = tempfile::TempDir::new().expect("repo");
+    std::fs::create_dir(repo.path().join(".git")).expect("plant .git");
+    let file = repo.path().join("pair.rs");
+    std::fs::write(
+        &file,
+        "pub fn left() -> u32 { 0 }\n\npub fn right() -> u32 { 0 }\n",
+    )
+    .expect("seed");
+    let project = spec("pair", repo.path());
+    let served = start(args(vec![project.clone()], false)).await;
+    let mut other = None;
+
+    let edit = |url: String, name: &'static str, value: u32| async move {
+        let body = format!("pub fn {name}() -> u32 {{ {value} }}");
+        let arguments = serde_json::json!({"path": "pair.rs", "name": name, "new_body": body});
+        let (text, refused) = call(&url, "replace_symbol_body", arguments).await;
+        (body, text, refused)
+    };
+    for value in 1..=60 {
+        // The second process starts after the one-server rounds, so none of
+        // its writes can get one of those refused.
+        let one_server = value <= 30;
+        if !one_server && other.is_none() {
+            other = Some(start_other_process(&project).await);
+        }
+        let right_url = other.as_ref().map_or(&served.url, |(_, url)| url);
+        let answers = tokio::join!(
+            edit(served.url.clone(), "left", value),
+            edit(right_url.clone(), "right", value)
+        );
+        let on_disk = std::fs::read_to_string(&file).expect("read");
+        for name in ["left", "right"] {
+            let copies = on_disk.matches(&format!("fn {name}(")).count();
+            assert_eq!(copies, 1, "round {value}: {on_disk}");
+        }
+        let answers = [answers.0, answers.1];
+        for (body, text, refused) in &answers {
+            assert!(!(one_server && *refused), "round {value} refused: {text}");
+            assert!(
+                *refused || on_disk.contains(body.as_str()),
+                "round {value} lost `{body}`, reported as written:\n{text}\non disk:\n{on_disk}"
+            );
+        }
+        assert!(
+            answers.iter().any(|(_, _, refused)| !refused),
+            "round {value}: both refused: {answers:?}"
+        );
+    }
+}

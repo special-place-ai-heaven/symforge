@@ -20,6 +20,11 @@ pub(crate) struct StagedImage {
 pub(crate) trait BatchIo {
     type Report;
 
+    /// Held from the first compare to the last write.
+    fn lock_writes(&self) -> std::io::Result<Option<std::fs::File>> {
+        Ok(None)
+    }
+
     fn matches(&mut self, image: &StagedImage, expected: Option<&[u8]>) -> Result<bool, String>;
     fn write(&mut self, image: &StagedImage, bytes: &[u8]) -> Result<Self::Report, String>;
     fn read_real(&mut self, image: &StagedImage) -> Result<Vec<u8>, String>;
@@ -152,6 +157,17 @@ pub(crate) fn commit_staged_locked<I: BatchIo>(
     io: &mut I,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<(usize, I::Report)>, BatchAbort> {
+    let _project_lock = match (order.first(), io.lock_writes()) {
+        (Some((_, index)), Err(error)) => {
+            return Err(BatchAbort::WriteFailed {
+                index: *index,
+                reason: error.to_string(),
+                restored: 0,
+                uncertain: Vec::new(),
+            });
+        }
+        (_, lock) => lock.ok().flatten(),
+    };
     let mut reals = vec![None; images.len()];
     for (_, index) in order {
         let image = &images[*index];
@@ -267,6 +283,10 @@ pub(crate) struct ProtocolBatchIo<'a> {
 #[cfg(feature = "server")]
 impl BatchIo for ProtocolBatchIo<'_> {
     type Report = super::atomic_write::AtomicWriteReport;
+
+    fn lock_writes(&self) -> std::io::Result<Option<std::fs::File>> {
+        super::atomic_write::lock_project_writes(self.project_state_dir)
+    }
 
     fn matches(&mut self, image: &StagedImage, expected: Option<&[u8]>) -> Result<bool, String> {
         let expected = expected.ok_or_else(|| "batch_absent_target_unsupported".to_string())?;

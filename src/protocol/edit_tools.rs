@@ -102,6 +102,20 @@ mod tests {
     /// (or the rename header) proves the apply path was reached and must win
     /// over prose matching, or a successful write reports `isError:true`.
     #[test]
+    fn refusals_that_wrote_nothing_are_never_a_success() {
+        for text in [
+            "Idempotency conflict: existing request a, incoming request b",
+            "Write conflict for src/lib.rs; on-disk bytes changed after staging. No batch edit was applied.",
+            &super::write_conflict_message("target", "src/lib.rs"),
+        ] {
+            assert!(
+                super::classify_edit_output(text, false).is_terminal_failure(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn echoed_refusal_phrases_never_downgrade_a_reached_apply_path() {
         use super::{EditResultStatus as S, classify_edit_output as c};
         let rename = "Renamed `old` -> `new` - 2 site(s) across 1 file(s)\n\n                      -- Uncertain matches (NOT applied - review manually) - 1 site(s) --\n                        src/lib.rs\n    L3: let m = \"symbol not found: {name} in {path}\";\n";
@@ -407,6 +421,8 @@ fn classify_edit_output(text: &str, dry_run: bool) -> EditResultStatus {
         || text.contains("unavailable")
         || text.starts_with("Error writing ")
         || text.contains("Write failed")
+        || text.starts_with(edit_format::WRITE_MODE_FAILED_SENTINEL)
+        || text.starts_with("Write conflict for ")
         || text.contains("ROLLBACK INCOMPLETE")
         // A safety refusal applied nothing; the compact facade already treats
         // it as an apply failure (`symforge_edit_internal_failure`).
@@ -420,6 +436,7 @@ fn classify_edit_output(text: &str, dry_run: bool) -> EditResultStatus {
         EditResultStatus::InternalFailure
     } else if is_error_output(text)
         || text.starts_with("ProjectConfigTrustEnforced:")
+        || text.starts_with("Idempotency conflict:")
         || text.starts_with("Overlapping edits")
         || text.contains("path escapes repo root")
         || text.contains("Path containment error")
@@ -793,9 +810,33 @@ fn probe_mutation_replay<T: Serialize>(
         .ok_or_else(|| "Error: durable project-state replay has no bound source.".to_string())?
 }
 
-/// NON-RESERVING replay probe for a `symforge_edit` apply, keyed off the plan
-/// step the facade will dispatch.
-///
+/// One edit at a time, from reading the file to updating the index, so two
+/// edits that arrive together both land instead of one being refused. The
+/// daemon queues edits before they get here; `serve` and a client without a
+/// daemon do not. Reads never take it.
+static EDIT_QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn write_conflict_message(name: &str, path: &str) -> String {
+    format!(
+        "{} — guarded apply rejected: {path} changed on disk after this edit of `{name}` read it; \
+         the other change was left intact and nothing was written. Read the symbol again and retry, \
+         with a new idempotency_key if you passed one.",
+        edit_format::WRITE_MODE_FAILED_SENTINEL,
+    )
+}
+
+fn check_if_match(
+    root: &std::path::Path,
+    path: &str,
+    file: &crate::live_index::store::IndexedFile,
+    sym: &crate::domain::SymbolRecord,
+    if_match: Option<&str>,
+) -> Result<(), String> {
+    crate::stel::edit_apply::if_match_accepts(if_match, Some(root), path, file, sym)
+        .then_some(())
+        .ok_or_else(|| format!("Error: {}", crate::stel::edit_apply::IF_MATCH_MISMATCH))
+}
+
 /// The `symforge_edit` local-apply path runs `run_pre_apply_gates` (including
 /// the Replace `if_match` guard) BEFORE the legacy tool's own
 /// `begin_mutation_replay`. After a first successful apply the body has changed,
@@ -1069,6 +1110,7 @@ impl SymForgeServer {
         if let Some(result) = self.proxy_tool_call("replace_symbol_body", &params.0).await {
             return result;
         }
+        let _turn = EDIT_QUEUE.lock().await;
         if let Some(refusal) = self.foreign_project_refusal(params.0.project.as_deref()) {
             return refusal;
         }
@@ -1166,6 +1208,15 @@ impl SymForgeServer {
             Ok(s) => s,
             Err(e) => return fail_and_return_bound_mutation_replay(&idempotency, e),
         };
+        if let Err(message) = check_if_match(
+            &repo_root,
+            &params.0.path,
+            &file,
+            &sym,
+            params.0.if_match.as_deref(),
+        ) {
+            return fail_and_return_bound_mutation_replay(&idempotency, message);
+        }
         let evidence_anchor = symbol_anchor(&params.0.path, &sym);
         let source = crate::edit_safety::structural::SourceTree::new(
             &file.content,
@@ -1224,24 +1275,9 @@ impl SymForgeServer {
                 impact: None,
             });
         }
-        // TR-06 / FR-009 (design D1): re-verify the `if_match` guard against the
-        // bytes ACTUALLY on disk, in the same per-path-locked critical section
-        // as the write. `file.content` is the exact base the splice in
-        // `new_content` was computed against (the index snapshot for a
-        // pass-through edit, or the rebased worktree target). If the caller
-        // supplied `if_match` and the on-disk bytes diverged from that base
-        // after their read, a concurrent writer changed the file: reject without
-        // writing so the concurrent change is preserved — and report a failed
-        // guarded apply, never a success (FR-010). The kept STEL pre-flight
-        // (`run_pre_apply_gates`) still fails fast; THIS is the actual guarantee
-        // at the write.
-        //
-        // EXACT-BYTE comparison (`base == disk`) stays correct under a worktree
-        // reroute (F6: `StelEditRequest.working_directory` now reaches here):
-        // `rebase_edit_base_for_reroute` guarantees `file.content` is either
-        // byte-identical to the target or freshly re-read FROM the target, so
-        // base and disk are the same file's bytes — line-ending differences
-        // between worktree and index never enter this compare.
+        // `file.content` is the exact base the splice was computed against: the
+        // index snapshot, or under a reroute the worktree target's own bytes. The
+        // write refuses when the disk no longer holds it.
         let write_report = match edit::guarded_atomic_write_file_expected(
             &repo_root,
             project_state.as_ref(),
@@ -1249,19 +1285,11 @@ impl SymForgeServer {
             Some(std::path::Path::new(&params.0.path)),
             &file.content,
             &new_content,
-            params.0.if_match.as_deref(),
             None,
         ) {
             Ok(edit::GuardedWriteOutcome::Written(report)) => report,
             Ok(edit::GuardedWriteOutcome::Rejected) => {
-                let output = format!(
-                    "{} — guarded apply rejected: on-disk body of `{}` in {} \
-                     changed since if_match was captured; the concurrent change was left intact \
-                     and nothing was written. Re-read the symbol and retry.",
-                    edit_format::WRITE_MODE_FAILED_SENTINEL,
-                    params.0.name,
-                    params.0.path
-                );
+                let output = write_conflict_message(&params.0.name, &params.0.path);
                 fail_mutation_replay(&idempotency, &output);
                 return output;
             }
@@ -1378,6 +1406,7 @@ impl SymForgeServer {
         if let Some(result) = self.proxy_tool_call("insert_symbol", &params.0).await {
             return result;
         }
+        let _turn = EDIT_QUEUE.lock().await;
         if let Some(refusal) = self.foreign_project_refusal(params.0.project.as_deref()) {
             return refusal;
         }
@@ -1479,6 +1508,15 @@ impl SymForgeServer {
             Ok(s) => s,
             Err(e) => return fail_and_return_bound_mutation_replay(&idempotency, e),
         };
+        if let Err(message) = check_if_match(
+            &repo_root,
+            &params.0.path,
+            &file,
+            &sym,
+            params.0.if_match.as_deref(),
+        ) {
+            return fail_and_return_bound_mutation_replay(&idempotency, message);
+        }
         let evidence_anchor = symbol_anchor(&params.0.path, &sym);
         let source = crate::edit_safety::structural::SourceTree::new(
             &file.content,
@@ -1546,15 +1584,21 @@ impl SymForgeServer {
                 impact: None,
             });
         }
-        let write_report = match edit::atomic_write_file_expected(
+        let write_report = match edit::guarded_atomic_write_file_expected(
             &repo_root,
             project_state.as_ref(),
             &resolved_path,
             Some(std::path::Path::new(&params.0.path)),
+            &file.content,
             &new_content,
             None,
         ) {
-            Ok(report) => report,
+            Ok(edit::GuardedWriteOutcome::Written(report)) => report,
+            Ok(edit::GuardedWriteOutcome::Rejected) => {
+                let output = write_conflict_message(&params.0.name, &params.0.path);
+                fail_mutation_replay(&idempotency, &output);
+                return output;
+            }
             Err(e) => {
                 let output = format!("Error writing {}: {e}", params.0.path);
                 fail_mutation_replay(&idempotency, &output);
@@ -1648,6 +1692,7 @@ impl SymForgeServer {
         if let Some(result) = self.proxy_tool_call("delete_symbol", &params.0).await {
             return result;
         }
+        let _turn = EDIT_QUEUE.lock().await;
         if let Some(refusal) = self.foreign_project_refusal(params.0.project.as_deref()) {
             return refusal;
         }
@@ -1785,15 +1830,21 @@ impl SymForgeServer {
             });
         }
         let deleted_bytes = (sym.byte_range.1 - sym.byte_range.0) as usize;
-        let write_report = match edit::atomic_write_file_expected(
+        let write_report = match edit::guarded_atomic_write_file_expected(
             &repo_root,
             project_state.as_ref(),
             &resolved_path,
             Some(std::path::Path::new(&params.0.path)),
+            &file.content,
             &new_content,
             None,
         ) {
-            Ok(report) => report,
+            Ok(edit::GuardedWriteOutcome::Written(report)) => report,
+            Ok(edit::GuardedWriteOutcome::Rejected) => {
+                let output = write_conflict_message(&params.0.name, &params.0.path);
+                fail_mutation_replay(&idempotency, &output);
+                return output;
+            }
             Err(e) => {
                 let output = format!("Error writing {}: {e}", params.0.path);
                 fail_mutation_replay(&idempotency, &output);
@@ -1889,6 +1940,7 @@ impl SymForgeServer {
         if let Some(result) = self.proxy_tool_call("edit_within_symbol", &params.0).await {
             return result;
         }
+        let _turn = EDIT_QUEUE.lock().await;
         if let Some(refusal) = self.foreign_project_refusal(params.0.project.as_deref()) {
             return refusal;
         }
@@ -1986,6 +2038,15 @@ impl SymForgeServer {
             Ok(s) => s,
             Err(e) => return fail_and_return_bound_mutation_replay(&idempotency, e),
         };
+        if let Err(message) = check_if_match(
+            &repo_root,
+            &params.0.path,
+            &file,
+            &sym,
+            params.0.if_match.as_deref(),
+        ) {
+            return fail_and_return_bound_mutation_replay(&idempotency, message);
+        }
         let evidence_anchor = symbol_anchor(&params.0.path, &sym);
         let source = crate::edit_safety::structural::SourceTree::new(
             &file.content,
@@ -2062,15 +2123,21 @@ impl SymForgeServer {
             });
         }
         let old_sym_bytes = sym_end - sym_start;
-        let write_report = match edit::atomic_write_file_expected(
+        let write_report = match edit::guarded_atomic_write_file_expected(
             &repo_root,
             project_state.as_ref(),
             &resolved_path,
             Some(std::path::Path::new(&params.0.path)),
+            &file.content,
             &new_content,
             None,
         ) {
-            Ok(report) => report,
+            Ok(edit::GuardedWriteOutcome::Written(report)) => report,
+            Ok(edit::GuardedWriteOutcome::Rejected) => {
+                let output = write_conflict_message(&params.0.name, &params.0.path);
+                fail_mutation_replay(&idempotency, &output);
+                return output;
+            }
             Err(e) => {
                 let output = format!("Error writing {}: {e}", params.0.path);
                 fail_mutation_replay(&idempotency, &output);
@@ -2187,6 +2254,7 @@ impl SymForgeServer {
         if let Some(result) = self.proxy_tool_call("batch_edit", &params.0).await {
             return result;
         }
+        let _turn = EDIT_QUEUE.lock().await;
         if let Some(refusal) = self.foreign_project_refusal(params.0.project.as_deref()) {
             return refusal;
         }
@@ -2457,6 +2525,7 @@ impl SymForgeServer {
         if let Some(result) = self.proxy_tool_call("batch_rename", &params.0).await {
             return result;
         }
+        let _turn = EDIT_QUEUE.lock().await;
         if let Some(refusal) = self.foreign_project_refusal(params.0.project.as_deref()) {
             return refusal;
         }
@@ -2576,6 +2645,7 @@ impl SymForgeServer {
         if let Some(result) = self.proxy_tool_call("batch_insert", &params.0).await {
             return result;
         }
+        let _turn = EDIT_QUEUE.lock().await;
         if let Some(refusal) = self.foreign_project_refusal(params.0.project.as_deref()) {
             return refusal;
         }
