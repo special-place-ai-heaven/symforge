@@ -62,7 +62,7 @@ cc79c99d32aae0b565f0e3afe276405f86711fa4369f27886ad5b9b82e26c1be  codemode/runne
 
 371981b6ba6e25774abae058deec8ea039b3b01f067d08a83bea8c3879c06489  codemode/value.rs
 
-31ceff420859b3705365376b0a4f7e99e7ff1fd51eea7d4c2b3b6e3db8a7ffa6  daemon.rs
+f09eb08a0a0a402a2383aba8a7511a313c53971aeca8cb8b63306ef6832c454f  daemon.rs
 
 30a0dc7038a6a194b2937adc667bf223f06f52779b2e49a28f8c111218bccb55  discovery/mod.rs
 
@@ -604,7 +604,7 @@ f2a81ae06d5917fc2efc8545d3bffc289370092ea77cc4f93cbdf685c866d274  protocol/sessi
 
 ea8af001eb43ac3050dac1b976cfe2046206f862f17c70decb3ce600e77c0ba1  protocol/tool_contract.rs
 
-44ca741771fe6ec36a2d170d8d4e18dada576d7ae94ef79bd9ac7b0336c04a88  protocol/tools.rs
+2d8d6e71e2d9a2152fc3ab64b109f2e5482eb9338ff68a7879deedf4f0a71db3  protocol/tools.rs
 
 0eb7dcca3abac8755b17029b1c5330405770e49b5535c7e5bba1947cd277b853  protocol/tools/tests/find_references.rs
 
