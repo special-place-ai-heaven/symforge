@@ -132,6 +132,9 @@ const MIN_PROJECT_IDLE_GRACE_SECS: u64 = 60;
 /// working set before it refuses, and how often it looks.
 const SESSION_ATTACH_WAIT: Duration = Duration::from_secs(10);
 const SESSION_ATTACH_RETRY: Duration = Duration::from_millis(10);
+/// How long a read waits for an unload of the same project to finish stopping
+/// it before it answers that the project is busy.
+const PROJECT_GATE_WAIT: Duration = Duration::from_millis(250);
 
 /// The idle grace the daemon runs with, plus why an operator value was not
 /// taken as given (refused or raised to the minimum), so health and the log
@@ -2145,29 +2148,41 @@ impl DaemonState {
     /// Unload every project slot that has had no session for `grace`, and
     /// return how many it unloaded. The emptiness is re-checked under the
     /// registry write lock that joins take, so a session that joined the slot
-    /// first keeps it.
+    /// first keeps it. Each project's open gate is held until its slot has
+    /// stopped: stopping retires the project's admission entry by id, and a
+    /// project opened again in between would be retired with it.
     fn unload_idle_projects(&self, grace: Duration) -> usize {
-        let unloaded: Vec<Arc<ProjectSlot>> = {
-            let mut projects = self.projects.write();
-            let expired: Vec<String> = projects
-                .iter()
-                .filter(|(_, slot)| {
-                    let project = slot.metadata.read();
-                    project.session_ids.is_empty()
-                        && project
-                            .idle_since
-                            .is_some_and(|since| since.elapsed() >= grace)
-                })
-                .map(|(id, _)| id.clone())
-                .collect();
-            expired
-                .iter()
-                .filter_map(|id| projects.remove(id))
-                .collect()
+        let expired = |slot: &ProjectSlot| {
+            let project = slot.metadata.read();
+            project.session_ids.is_empty()
+                && project
+                    .idle_since
+                    .is_some_and(|since| since.elapsed() >= grace)
         };
-        let count = unloaded.len();
-        for slot in unloaded {
-            slot.stop();
+        let candidates: Vec<String> = self
+            .projects
+            .read()
+            .iter()
+            .filter(|(_, slot)| expired(slot))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut count = 0;
+        for project_id in candidates {
+            let gate = self.project_open_gate(&project_id);
+            let Some(_closing) = gate.try_write() else {
+                continue;
+            };
+            let slot = {
+                let mut projects = self.projects.write();
+                if !projects.get(&project_id).is_some_and(|slot| expired(slot)) {
+                    continue;
+                }
+                projects.remove(&project_id)
+            };
+            if let Some(slot) = slot {
+                slot.stop();
+                count += 1;
+            }
         }
         if count > 0 {
             self.gc_orphaned_bases();
@@ -2209,6 +2224,10 @@ impl DaemonState {
                     let Some(slot) = projects.get(&project_id) else {
                         continue;
                     };
+                    // An `index_folder` that is still running is a use.
+                    if self.project_open_gate(&project_id).is_locked() {
+                        continue;
+                    }
                     let mut project = slot.metadata.write();
                     if working_set.remove(&project_id).is_some() {
                         session.unbound_projects.insert(
@@ -3285,14 +3304,14 @@ impl DaemonState {
         let project_id = &binding.root_id.0;
         let gate = self.project_open_gate(project_id);
         let opening = gate
-            .try_read()
+            .try_read_for(PROJECT_GATE_WAIT)
             .ok_or_else(|| CodeBackendError::refusal("project_routing", INDEX_FOLDER_LOADING))?;
         let (slot, _) = self
             .ensure_project_slot_for_binding(session_id, binding)
-            .map_err(|_| {
+            .map_err(|error| {
                 CodeBackendError::refusal(
                     "project_routing",
-                    "The checkout could not be loaded for reading",
+                    format!("The checkout could not be loaded for reading: {error:#}."),
                 )
             })?;
         drop(opening);
@@ -3347,10 +3366,12 @@ impl DaemonState {
             .write()
             .session_ids
             .insert(session_id.to_owned());
-        drop(projects);
+        // `projects` stays held, so no idle sweep lands between the membership
+        // and the server that relies on it.
         let mut sessions = self.sessions.write();
         let Some(session) = sessions.get_mut(session_id) else {
             drop(sessions);
+            drop(projects);
             self.detach_project_membership(session_id, project_id);
             return Err(CodeBackendError::refusal(
                 "unknown_session",
@@ -5135,15 +5156,15 @@ async fn sweep_sessions_off_thread(
             state.reap_expired_sessions(ttl),
             state.reap_dead_pid_sessions(STALE_SESSION_HEARTBEAT),
         );
-        let unbound = state.unbind_idle_session_projects(PROJECT_IDLE_GRACE);
+        let grace = state.project_idle_grace.grace;
+        let unbound = state.unbind_idle_session_projects(grace);
         if unbound > 0 {
             tracing::info!(
                 unbound,
-                window_secs = PROJECT_IDLE_GRACE.as_secs(),
+                window_secs = grace.as_secs(),
                 "unbound projects that live sessions had not used for the idle window"
             );
         }
-        let grace = state.project_idle_grace.grace;
         let unloaded = state.unload_idle_projects(grace);
         if unloaded > 0 {
             tracing::info!(
@@ -13474,14 +13495,27 @@ mod tests {
             .runtime_for_target(session_id, Some(&b_name))
             .expect("a unique name reopens an unloaded project");
         assert_eq!(runtime.project_id, b);
-        let answer = execute_tool_call(
-            runtime,
-            "search_files",
-            serde_json::json!({ "query": "b.rs" }),
-        )
-        .await
-        .expect("read after reopen");
-        assert!(answer.contains("b.rs"), "{answer}");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let runtime = state
+                .runtime_for_target(session_id, Some(&b_name))
+                .expect("the reopened project stays open");
+            let answer = execute_tool_call(
+                runtime,
+                "search_files",
+                serde_json::json!({ "query": "b.rs" }),
+            )
+            .await
+            .expect("read after reopen");
+            if answer.contains("b.rs") {
+                break;
+            }
+            assert!(
+                answer.contains("Index is loading") && Instant::now() < deadline,
+                "{answer}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert!(idle_is_open(&state, session_id, &b));
         assert_eq!(
             state.sessions.read()[session_id].active_project_id,
@@ -13529,6 +13563,63 @@ mod tests {
             );
             assert_eq!(slot.metadata.read().session_ids.len(), 2);
         }
+    }
+
+    #[test]
+    fn idle_project_reopened_while_it_unloads_stays_usable() {
+        let project_a = project_dir("symforge-idle-race-a");
+        let project_b = project_dir("symforge-idle-race-b");
+        let state = DaemonState::new();
+        let opened = idle_open(&state, project_a.path());
+        let session_id = opened.session_id.as_str();
+        let (b, _) = idle_add(&state, session_id, project_b.path());
+        idle_sweep(&state, session_id, &b);
+        let slot = Arc::clone(&state.projects.read()[&b]);
+
+        std::thread::scope(|scope| {
+            // Stopping the slot waits for this lock, after the unload took the
+            // project out of the registry.
+            let stopping = slot.mutation.lock();
+            let unload = scope.spawn(|| state.unload_idle_projects(Duration::ZERO));
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while state.projects.read().contains_key(&b) {
+                assert!(Instant::now() < deadline, "the unload never started");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let early = state.runtime_for_target(session_id, Some(&b)).err();
+            drop(stopping);
+            assert_eq!(unload.join().unwrap(), 1);
+            assert!(
+                early.is_some_and(|error| error.contains(INDEX_FOLDER_LOADING)),
+                "a call during the unload is told to retry"
+            );
+        });
+
+        let runtime = state
+            .runtime_for_target(session_id, Some(&b))
+            .expect("the retry opens the project again");
+        assert!(
+            runtime.index.acquire().is_ok(),
+            "the reopened project must not be retired by the old slot"
+        );
+    }
+
+    #[test]
+    fn idle_project_being_indexed_is_not_unbound() {
+        let project_a = project_dir("symforge-idle-indexing-a");
+        let project_b = project_dir("symforge-idle-indexing-b");
+        let state = DaemonState::new();
+        let opened = idle_open(&state, project_a.path());
+        let session_id = opened.session_id.as_str();
+        let (b, _) = idle_add(&state, session_id, project_b.path());
+        idle_backdate(&state, session_id, &b);
+
+        let gate = state.project_open_gate(&b);
+        let indexing = gate.write();
+        assert_eq!(state.unbind_idle_session_projects(PROJECT_IDLE_GRACE), 0);
+        assert!(idle_is_open(&state, session_id, &b));
+        drop(indexing);
+        assert_eq!(state.unbind_idle_session_projects(PROJECT_IDLE_GRACE), 1);
     }
 
     #[test]
