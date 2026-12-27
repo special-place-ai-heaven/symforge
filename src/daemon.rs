@@ -81,6 +81,14 @@ fn daemon_token_file_name() -> String {
     crate::paths::os_tagged_runtime_file_name("daemon", "token")
 }
 
+/// Rotating daemon log under the daemon state directory (1 MiB per file,
+/// 3 backups: daemon.log plus daemon.log.1..3). Test seams are off unless set.
+const DAEMON_LOG_FILE_NAME: &str = "daemon.log";
+#[cfg(any(test, feature = "__test-internals"))]
+const TEST_DAEMON_LOG_MAX_BYTES_ENV: &str = "SYMFORGE_TEST_DAEMON_LOG_MAX_BYTES";
+#[cfg(any(test, feature = "__test-internals"))]
+const TEST_DAEMON_SHUTDOWN_AFTER_MS_ENV: &str = "SYMFORGE_TEST_DAEMON_SHUTDOWN_AFTER_MS";
+
 /// Read a daemon runtime file under `dir`, OS-tagged name first then legacy.
 fn read_daemon_runtime(dir: &std::path::Path, tagged: &str, legacy: &str) -> io::Result<String> {
     match std::fs::read_to_string(dir.join(tagged)) {
@@ -6438,6 +6446,7 @@ pub async fn spawn_daemon_at(
     // writing the token first guarantees a client that observes the port can
     // always read a valid token (no open-then-tokenless window).
     let auth_token = establish_daemon_auth_token();
+    crate::observability::register_daemon_log_secret(&auth_token);
     write_daemon_token_file_at(control_state_dir, &auth_token)?;
     write_daemon_port_file_at(control_state_dir, port)?;
     write_daemon_pid_file_at(control_state_dir, std::process::id())?;
@@ -6548,49 +6557,103 @@ pub async fn spawn_daemon_at(
     })
 }
 
+#[cfg(any(test, feature = "__test-internals"))]
+async fn test_daemon_shutdown_deadline() -> &'static str {
+    let delay = std::env::var(TEST_DAEMON_SHUTDOWN_AFTER_MS_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|millis| *millis > 0);
+    match delay {
+        Some(millis) => {
+            tokio::time::sleep(Duration::from_millis(millis.min(60_000))).await;
+            "test_shutdown"
+        }
+        None => std::future::pending::<&'static str>().await,
+    }
+}
+
+#[cfg(not(any(test, feature = "__test-internals")))]
+async fn test_daemon_shutdown_deadline() -> &'static str {
+    std::future::pending::<&'static str>().await
+}
+
 pub async fn run_daemon_until_shutdown(bind_host: &str) -> anyhow::Result<()> {
+    let parent_pid = current_parent_pid()
+        .map(|pid| pid.to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+    crate::observability::write_daemon_lifecycle(&format!(
+        "daemon start version={} pid={} parent_pid={parent_pid}",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id()
+    ));
     // Task 9: foreground/service starts go through the guarded seam so they
     // can never clobber a live daemon's runtime record.
-    let handle = match guarded_daemon_start(bind_host).await? {
-        GuardedStart::Started(handle) => handle,
-        GuardedStart::AlreadyRunning { port } => {
+    let handle = match guarded_daemon_start(bind_host).await {
+        Ok(GuardedStart::Started(handle)) => handle,
+        Ok(GuardedStart::AlreadyRunning { port }) => {
+            crate::observability::write_daemon_lifecycle(&format!(
+                "daemon shutdown reason=already_running port={port}"
+            ));
             anyhow::bail!(
                 "a compatible symforge daemon is already running on port {port}; not starting a second one"
             );
         }
+        Err(error) => {
+            crate::observability::write_daemon_lifecycle(&format!(
+                "daemon shutdown reason=start_failed error={error:#}"
+            ));
+            return Err(error);
+        }
     };
     tracing::info!(port = handle.port, "shared daemon started");
-    // Wait for SIGINT (Ctrl+C), SIGTERM (kill, systemd, containers), or the
-    // reaper's idle-shutdown notification. All trigger the same graceful path.
+    // Wait for SIGINT (Ctrl+C), SIGTERM (kill, systemd, containers),
+    // the reaper's idle-shutdown notification, or the test-only deadline.
+    // All trigger the same graceful path.
     let idle_state = Arc::clone(&handle.state);
     #[cfg(unix)]
-    {
+    let shutdown_reason = {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate())?;
+        let mut sigterm = signal(SignalKind::terminate()).inspect_err(log_signal_failure)?;
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 tracing::info!("received SIGINT, shutting down");
+                "sigint"
             },
             _ = sigterm.recv() => {
                 tracing::info!("received SIGTERM, shutting down");
+                "sigterm"
             },
             _ = idle_state.idle_shutdown.notified() => {
                 tracing::info!("idle-shutdown window elapsed, shutting down");
+                "idle_exit"
+            },
+            reason = test_daemon_shutdown_deadline() => {
+                tracing::info!(reason, "test shutdown deadline reached");
+                reason
             },
         }
-    }
+    };
     #[cfg(not(unix))]
-    {
+    let shutdown_reason = {
         tokio::select! {
             result = tokio::signal::ctrl_c() => {
-                result?;
+                result.inspect_err(log_signal_failure)?;
                 tracing::info!("received Ctrl+C, shutting down");
+                "ctrl_c"
             },
             _ = idle_state.idle_shutdown.notified() => {
                 tracing::info!("idle-shutdown window elapsed, shutting down");
+                "idle_exit"
+            },
+            reason = test_daemon_shutdown_deadline() => {
+                tracing::info!(reason, "test shutdown deadline reached");
+                reason
             },
         }
-    }
+    };
+    crate::observability::write_daemon_lifecycle(&format!(
+        "daemon shutdown reason={shutdown_reason}"
+    ));
     let DaemonHandle {
         shutdown_tx,
         server_task,
@@ -6600,11 +6663,27 @@ pub async fn run_daemon_until_shutdown(bind_host: &str) -> anyhow::Result<()> {
     reaper_task.abort();
     let _ = shutdown_tx.send(());
     match tokio::time::timeout(tokio::time::Duration::from_secs(5), server_task).await {
-        Ok(Ok(())) => {}
-        Ok(Err(join_err)) => tracing::warn!("daemon server task ended with join error: {join_err}"),
-        Err(_) => tracing::warn!("timed out waiting for daemon server task to shut down"),
+        Ok(Ok(())) => crate::observability::write_daemon_lifecycle("daemon stopped"),
+        Ok(Err(join_err)) => {
+            tracing::warn!("daemon server task ended with join error: {join_err}");
+            crate::observability::write_daemon_lifecycle(&format!(
+                "daemon server task failed while stopping: {join_err}"
+            ));
+        }
+        Err(_) => {
+            tracing::warn!("timed out waiting for daemon server task to shut down");
+            crate::observability::write_daemon_lifecycle(
+                "daemon exits with its server task still running after 5 s",
+            );
+        }
     }
     Ok(())
+}
+
+fn log_signal_failure(error: &io::Error) {
+    crate::observability::write_daemon_lifecycle(&format!(
+        "daemon shutdown reason=signal_handler_failed error={error}"
+    ));
 }
 
 async fn daemon_health_handler(
@@ -9367,6 +9446,84 @@ fn daemon_dir_for(control_state_dir: &ControlStateDir) -> io::Result<PathBuf> {
     let dir = paths::control_state_path(control_state_dir, "daemon");
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
+}
+
+fn daemon_log_max_bytes() -> u64 {
+    #[cfg(any(test, feature = "__test-internals"))]
+    if let Ok(raw) = std::env::var(TEST_DAEMON_LOG_MAX_BYTES_ENV)
+        && let Ok(bytes) = raw.trim().parse::<u64>()
+        && bytes >= 64
+    {
+        return bytes;
+    }
+    crate::observability::DAEMON_LOG_MAX_BYTES
+}
+
+/// Open the daemon log under `daemon_dir_for(control_state_dir)`. A logging
+/// problem never prevents the daemon from serving; it falls back to stderr.
+pub(crate) fn open_daemon_log() -> Option<Arc<crate::observability::RotatingLog>> {
+    let dir = match process_control_state_dir().and_then(daemon_dir_for) {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("symforge daemon log unavailable: {error}");
+            return None;
+        }
+    };
+    match crate::observability::RotatingLog::open(
+        dir.join(DAEMON_LOG_FILE_NAME),
+        daemon_log_max_bytes(),
+        crate::observability::DAEMON_LOG_ROTATIONS,
+    ) {
+        Ok(log) => Some(log),
+        Err(error) => {
+            eprintln!("symforge daemon log unavailable: {error}");
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+fn current_parent_pid() -> Option<u32> {
+    Some(std::os::unix::process::parent_id())
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn current_parent_pid() -> Option<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32, Process32First, Process32Next, TH32CS_SNAPPROCESS,
+    };
+
+    let pid = std::process::id();
+    // SAFETY: the snapshot handle is checked and closed on every return path;
+    // PROCESSENTRY32 is initialized with its required dwSize before the call.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        if snapshot.is_invalid() {
+            return None;
+        }
+        let mut entry = PROCESSENTRY32 {
+            dwSize: std::mem::size_of::<PROCESSENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut parent = None;
+        let mut has_entry = Process32First(snapshot, &mut entry).is_ok();
+        while has_entry {
+            if entry.th32ProcessID == pid {
+                parent = Some(entry.th32ParentProcessID);
+                break;
+            }
+            has_entry = Process32Next(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+        parent
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn current_parent_pid() -> Option<u32> {
+    None
 }
 
 fn write_daemon_port_file_at(control_state_dir: &ControlStateDir, port: u16) -> io::Result<()> {
