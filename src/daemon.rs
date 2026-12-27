@@ -279,13 +279,19 @@ fn session_ttl_from_env() -> std::time::Duration {
 }
 
 /// Zombie-daemon guard: seconds without any AUTHENTICATED request before the
-/// daemon shuts itself down. Detached auto-spawn defaults to 600 seconds;
-/// an explicitly managed `symforge daemon` remains persistent unless this
-/// variable is set. Values are clamped to at least 60 seconds; `0` disables.
+/// daemon shuts itself down. Heartbeats do not count: they prove that a client
+/// process is alive, not that anyone uses the daemon (#1115). Detached
+/// auto-spawn defaults to 600 seconds; an explicitly managed `symforge daemon`
+/// remains persistent unless this variable is set. Values are clamped to at
+/// least 60 seconds; `0` disables.
 const DAEMON_IDLE_SHUTDOWN_ENV: &str = "SYMFORGE_DAEMON_IDLE_SHUTDOWN_SECS";
 // Snapshot-backed respawn costs milliseconds, so a short window is cheap:
 // zombies die within ~10 minutes of the last client's death.
 const DEFAULT_DAEMON_IDLE_SHUTDOWN_SECS: u64 = 600;
+/// Set in `active_authenticated_requests` once an idle daemon has decided to
+/// stop. One atomic holds both facts, so a request either counts before the
+/// decision and prevents it, or sees the bit and is refused before it runs.
+const DAEMON_STOPPING: u64 = 1 << 63;
 
 fn daemon_idle_shutdown_from_env() -> Option<std::time::Duration> {
     let value = std::env::var(DAEMON_IDLE_SHUTDOWN_ENV).ok()?;
@@ -360,6 +366,16 @@ pub struct DaemonSessionClient {
     /// active. Shared across clones so a reconnect can restore the active
     /// project after re-opening the working set.
     active_root: std::sync::Arc<parking_lot::Mutex<Option<PathBuf>>>,
+    /// The daemon could not restore `active_root`, so its session is on home.
+    active_unrestored: std::sync::Arc<AtomicBool>,
+    /// The folder `active_root` named when it was recorded, as
+    /// [`physical_root_key`] saw it.
+    active_root_key: std::sync::Arc<parking_lot::Mutex<Option<[u8; 16]>>>,
+    /// Set once the active project was lost or moved without this client doing
+    /// it. Calls that can edit then need `project`, until a default
+    /// `index_folder` succeeds or a reconnect restores the lost project. One
+    /// state for all successors of a reconnect.
+    lost_active: std::sync::Arc<parking_lot::Mutex<Option<LostActive>>>,
     /// Serializes daemon-backed `index_folder` calls through the matching
     /// adapter ACTIVE-mirror update. Without one shared lane, two overlapping
     /// default opens can activate in daemon order B -> C but record their
@@ -377,6 +393,27 @@ pub struct DaemonSessionClient {
     control_state_dir: ControlStateDir,
     /// Stored so reconnection can re-open a session at the same project root.
     project_root: Option<PathBuf>,
+}
+
+/// The active project a client lost and the one its daemon named instead.
+struct LostActive {
+    lost: String,
+    current: ActiveProjectMoved,
+}
+
+impl LostActive {
+    fn refusal(&self) -> String {
+        let id = &self.current.project_id;
+        format!(
+            "Error: project_routing: project {} is no longer the active project of this \
+             connection; project '{id}' ({}) is. Nothing was run. Pass project='{id}'. For \
+             another folder, run index_folder(path=..., add=True) and pass the project_id it \
+             returns. An index_folder without `project` or add=True, where allowed, ends this \
+             once it succeeds.",
+            self.lost,
+            self.current.root.display(),
+        )
+    }
 }
 
 /// Single-flight gate: concurrent first opens of one project id join one cold load.
@@ -483,10 +520,12 @@ pub struct DaemonState {
     /// Concurrency governor — limits parallel tool calls and enforces timeouts.
     governor: crate::sidecar::governor::RequestGovernor,
     hook_impact_governor: crate::sidecar::governor::RequestGovernor,
-    /// Epoch millis of the last completed AUTHENTICATED request — the idle-shutdown signal.
+    /// Epoch millis of the last AUTHENTICATED request other than a heartbeat —
+    /// the idle-shutdown signal.
     last_activity_at: AtomicU64,
     /// Authenticated handlers currently in flight. Idle shutdown must not cut
-    /// off active writes or long indexing requests.
+    /// off active writes or long indexing requests. [`DAEMON_STOPPING`] is the
+    /// top bit.
     active_authenticated_requests: AtomicU64,
     /// Notified by the reaper once the idle-shutdown window elapses;
     /// `run_daemon_until_shutdown` treats it like a shutdown signal.
@@ -634,19 +673,28 @@ impl UnboundProject {
             return format!(
                 "project '{}' ({}) was closed because its root folder was replaced by another \
                  folder at the same path: {root}. Nothing was run. Open the new folder with \
-                 index_folder(path={root}). Otherwise pass `project` with an open project, or \
-                 open another folder with index_folder(path=...).",
+                 index_folder(path={root}, add=True). Otherwise pass `project` with an open \
+                 project, or open another folder with index_folder(path=..., add=True) and pass \
+                 the project_id it returns.",
                 self.project_name, self.binding.root_id.0,
             );
         }
         format!(
             "project '{}' ({}) was closed because its root folder no longer exists: {root}. \
              Nothing was run. If the folder is back, open it again with \
-             index_folder(path={root}). Otherwise pass `project` with an open project, or open \
-             another folder with index_folder(path=...).",
+             index_folder(path={root}, add=True). Otherwise pass `project` with an open project, \
+             or open another folder with index_folder(path=..., add=True) and pass the \
+             project_id it returns.",
             self.project_name, self.binding.root_id.0,
         )
     }
+}
+
+fn root_folder_name(root: &Path) -> String {
+    root.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("project")
+        .to_string()
 }
 
 fn path_missing(path: &Path) -> bool {
@@ -778,12 +826,12 @@ impl SessionRecord {
                     };
                     if project.root_replaced {
                         return format!(
-                            "{id}{active} name={} root={root} state=root-replaced (another folder was at its root path when it was closed; index_folder(path={root}) opens the folder there now)",
+                            "{id}{active} name={} root={root} state=root-replaced (another folder was at its root path when it was closed; index_folder(path={root}, add=True) opens the folder there now)",
                             project.project_name,
                         );
                     }
                     return format!(
-                        "{id}{active} name={} root={root} state=root-gone (its root folder was missing when it was closed; if it is back, index_folder(path={root}) opens it again)",
+                        "{id}{active} name={} root={root} state=root-gone (its root folder was missing when it was closed; if it is back, index_folder(path={root}, add=True) opens it again)",
                         project.project_name,
                     );
                 }
@@ -1351,10 +1399,31 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     acc == 0
 }
 
+/// Authorize a request that counts as use of the daemon. A daemon that is
+/// already stopping answers 503: nothing ran, and the client finds or starts
+/// another one.
 fn authorize_daemon_request(
     state: &SharedDaemonState,
     headers: &HeaderMap,
 ) -> Result<AuthenticatedActivityGuard, StatusCode> {
+    check_daemon_token(state, headers)?;
+    state
+        .last_activity_at
+        .store(now_epoch_millis(), Ordering::Relaxed);
+    let before = state
+        .active_authenticated_requests
+        .fetch_add(1, Ordering::AcqRel);
+    let activity = AuthenticatedActivityGuard {
+        state: Arc::clone(state),
+    };
+    if before >= DAEMON_STOPPING {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(activity)
+}
+
+/// The token check alone, for heartbeats and the active-project check.
+fn check_daemon_token(state: &DaemonState, headers: &HeaderMap) -> Result<(), StatusCode> {
     // Fail-closed: the daemon always holds a token (see `DaemonState.auth_token`),
     // so there is no unauthenticated-allow path. A local process that cannot read
     // the 0o600 token file (and has no env pin) can no longer drive the daemon.
@@ -1383,24 +1452,46 @@ fn authorize_daemon_request(
     let expected_digest = crate::hash::digest(expected_token.as_bytes());
     let provided_digest = crate::hash::digest(provided_token.as_bytes());
     if constant_time_eq(&expected_digest, &provided_digest) {
-        // Idle-shutdown signal: only AUTHENTICATED traffic counts as activity,
-        // so unauthenticated probes cannot keep a zombie daemon alive.
-        state
-            .last_activity_at
-            .store(now_epoch_millis(), Ordering::Relaxed);
-        state
-            .active_authenticated_requests
-            .fetch_add(1, Ordering::Relaxed);
-        Ok(AuthenticatedActivityGuard {
-            state: Arc::clone(state),
-        })
+        Ok(())
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
 }
 
+/// The daemon refused a tool call because it is stopping: nothing ran. The body
+/// proves it, a bare 503 could come from anything between client and daemon.
+#[derive(Debug)]
+pub(crate) struct DaemonStopping;
+
+const DAEMON_STOPPING_BODY: &str = "symforge daemon is stopping; nothing was run";
+
+impl std::fmt::Display for DaemonStopping {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(DAEMON_STOPPING_BODY)
+    }
+}
+
+impl std::error::Error for DaemonStopping {}
+
+/// Turn the stopping daemon's refusal into the typed [`DaemonStopping`].
+async fn refuse_stopping_daemon(response: reqwest::Response) -> anyhow::Result<reqwest::Response> {
+    if response.status() != StatusCode::SERVICE_UNAVAILABLE {
+        return Ok(response);
+    }
+    let body = response.text().await.unwrap_or_default();
+    if body == DAEMON_STOPPING_BODY {
+        return Err(DaemonStopping.into());
+    }
+    anyhow::bail!("503 Service Unavailable: {body}")
+}
+
 fn daemon_auth_error(status: StatusCode) -> (StatusCode, String) {
-    (status, "daemon authentication required".to_string())
+    let message = if status == StatusCode::SERVICE_UNAVAILABLE {
+        DAEMON_STOPPING_BODY
+    } else {
+        "daemon authentication required"
+    };
+    (status, message.to_string())
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1408,6 +1499,39 @@ pub struct OpenProjectRequest {
     pub project_root: String,
     pub client_name: String,
     pub pid: Option<u32>,
+}
+
+/// What a reconnecting client had open in its last session.
+#[derive(Default, Deserialize, Serialize)]
+struct PreviousProjects {
+    /// Become #1117 unbound records: nothing loads until a call names one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    known_roots: Vec<String>,
+    /// Opened and made active; home when absent or not openable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_root: Option<String>,
+    /// The folder `active_root` named, as [`physical_root_key`] saw it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_root_key: Option<[u8; 16]>,
+}
+
+/// The `/v1/sessions/open` body: [`OpenProjectRequest`] and what to restore.
+#[derive(Deserialize, Serialize)]
+struct OpenSessionRequest {
+    #[serde(flatten)]
+    open: OpenProjectRequest,
+    #[serde(flatten)]
+    previous: PreviousProjects,
+}
+
+#[derive(Deserialize, Serialize)]
+struct OpenSessionResponse {
+    #[serde(flatten)]
+    opened: OpenProjectResponse,
+    /// The session's active project once `previous` is restored. A daemon that
+    /// does not know that field leaves this out.
+    #[serde(default)]
+    active_project_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -1449,6 +1573,16 @@ impl std::fmt::Display for ActiveProjectMoved {
 
 impl std::error::Error for ActiveProjectMoved {}
 
+/// What the daemon said before a script starts.
+#[derive(Debug)]
+pub(crate) enum ScriptStart {
+    Ready,
+    /// The text to answer with; nothing was run.
+    Refused(String),
+    /// The daemon is gone or stopping: recover before the script starts.
+    Unreachable(String),
+}
+
 async fn refuse_unexpected_active_project(
     State(state): State<SharedDaemonState>,
     request: axum::extract::Request,
@@ -1465,7 +1599,7 @@ async fn refuse_unexpected_active_project(
         .strip_prefix("/v1/sessions/")
         .and_then(|rest| rest.split('/').next());
     if let (Some(expected), Some(session_id)) = (expected, session_id)
-        && authorize_daemon_request(&state, request.headers()).is_ok()
+        && check_daemon_token(&state, request.headers()).is_ok()
         && let Some(moved) = state.active_project_other_than(session_id, expected)
     {
         return (StatusCode::CONFLICT, Json(moved)).into_response();
@@ -1928,7 +2062,8 @@ impl DaemonState {
         let slot = self.ensure_project_slot_for_session_with(session_id, project_id, || {
             ProjectInstance::load_for_session_open(canonical_root)
         })?;
-        // Only a plain open retries: `index_folder` reloads inline anyway.
+        // Session opens and `restore_projects` retry; `index_folder` reloads
+        // inline anyway.
         slot.retry_failed_background_load();
         Ok(slot)
     }
@@ -1992,6 +2127,7 @@ impl DaemonState {
         &self,
         session_id: &str,
         binding: &RootBinding,
+        cold_index_budget: Option<Duration>,
     ) -> anyhow::Result<(Arc<ProjectSlot>, bool)> {
         if let Some(refusal) =
             self.nested_project_root_conflict(&binding.root_id.0, &binding.canonical_root)
@@ -2002,7 +2138,11 @@ impl DaemonState {
         let slot =
             self.ensure_project_slot_for_session_with(session_id, &binding.root_id.0, || {
                 let state_placement = crate::discovery::resolve_state_placement(binding);
-                let project = ProjectInstance::load_bound(binding, state_placement)?;
+                let project = ProjectInstance::load_bound_within(
+                    binding,
+                    state_placement,
+                    cold_index_budget,
+                )?;
                 loaded.set(Some(project.index.shared()));
                 Ok(project)
             })?;
@@ -2211,6 +2351,195 @@ impl DaemonState {
             &request,
             &binding.canonical_root,
         )
+    }
+
+    /// [`Self::open_project_session`] for a client that had other projects open.
+    fn open_session_with_projects(
+        &self,
+        request: OpenSessionRequest,
+    ) -> anyhow::Result<OpenSessionResponse> {
+        let previous = &request.previous;
+        let home = PathBuf::from(&request.open.project_root);
+        let home_gone = (previous.active_root.is_some() || !previous.known_roots.is_empty())
+            && path_missing(&home);
+        let opened = if home_gone {
+            self.open_session_without_home(&request.open, &home)
+        } else {
+            self.open_project_session(request.open)?
+        };
+        match self.restore_projects(&opened, &request.previous) {
+            Ok(active) => Ok(OpenSessionResponse {
+                opened,
+                active_project_id: Some(active),
+            }),
+            Err(error) => {
+                self.close_session(&opened.session_id);
+                Err(error)
+            }
+        }
+    }
+
+    /// The session of a client whose home folder was deleted while no daemon ran.
+    /// Home is its active project, as a record that only `index_folder` opens.
+    fn open_session_without_home(
+        &self,
+        request: &OpenProjectRequest,
+        home: &Path,
+    ) -> OpenProjectResponse {
+        let project_id = project_key(home);
+        let project_name = root_folder_name(home);
+        let session_id = format!(
+            "session-{}",
+            self.next_session_id.fetch_add(1, Ordering::Relaxed)
+        );
+        let gone = UnboundProject {
+            project_name: project_name.clone(),
+            binding: RootBinding {
+                source: RootCandidateSource::McpClientRoot,
+                canonical_root: home.to_path_buf(),
+                root_id: crate::domain::ProjectId(project_id.clone()),
+                access_mode: SourceAccessMode::NormalProject,
+            },
+            root_gone: true,
+            root_replaced: false,
+        };
+        let session = SessionRecord {
+            session_id: session_id.clone(),
+            active_project_id: project_id.clone(),
+            home_project_id: project_id.clone(),
+            working_set: Arc::new(RwLock::new(WorkingSet::new())),
+            servers: HashMap::new(),
+            read_path_servers: HashMap::new(),
+            client_name: request.client_name.clone(),
+            pid: request.pid,
+            opened_at: SystemTime::now(),
+            last_seen_at: AtomicU64::new(now_epoch_millis()),
+            project_last_used: Default::default(),
+            unbound_projects: HashMap::from([(project_id.clone(), gone)]),
+            impact_follow_ups: Default::default(),
+        };
+        self.sessions.write().insert(session_id.clone(), session);
+        OpenProjectResponse {
+            project_id,
+            session_id,
+            project_name,
+            canonical_root: normalized_path_string(home),
+            session_count: 0,
+        }
+    }
+
+    /// Hand the new session its previous projects and return its active one, which
+    /// is home when the previous one cannot be opened. A project that is already
+    /// loaded is joined, never reloaded.
+    fn restore_projects(
+        &self,
+        opened: &OpenProjectResponse,
+        previous: &PreviousProjects,
+    ) -> anyhow::Result<String> {
+        let session_id = opened.session_id.as_str();
+        let bindings: Vec<RootBinding> = previous
+            .known_roots
+            .iter()
+            .filter_map(|root| {
+                match crate::protocol::tools::resolve_explicit_index_folder_root(Path::new(root)) {
+                    RootResolution::Bound(binding) => Some(binding),
+                    RootResolution::Unbound { .. } => {
+                        tracing::warn!(root, "a project of the previous session is not openable");
+                        None
+                    }
+                }
+            })
+            .collect();
+        if let Some(session) = self.sessions.write().get_mut(session_id) {
+            for binding in bindings {
+                let id = binding.root_id.0.clone();
+                if session.working_set.read().get(&id).is_some() {
+                    continue;
+                }
+                session.unbound_projects.insert(
+                    id,
+                    UnboundProject {
+                        project_name: root_folder_name(&binding.canonical_root),
+                        binding,
+                        root_gone: false,
+                        root_replaced: false,
+                    },
+                );
+            }
+        }
+
+        if let Some(active_root) = previous.active_root.as_deref()
+            && let Err(error) =
+                self.restore_active_project(opened, active_root, previous.active_root_key)
+        {
+            tracing::warn!(
+                root = active_root,
+                "the active project was not restored; the session stays on home: {error:#}"
+            );
+        }
+        self.sessions
+            .read()
+            .get(session_id)
+            .map(|session| session.active_project_id.clone())
+            .with_context(|| {
+                format!("session '{session_id}' closed before its projects were restored")
+            })
+    }
+
+    fn restore_active_project(
+        &self,
+        opened: &OpenProjectResponse,
+        active_root: &str,
+        active_root_key: Option<[u8; 16]>,
+    ) -> anyhow::Result<()> {
+        let session_id = opened.session_id.as_str();
+        let RootResolution::Bound(binding) =
+            crate::protocol::tools::resolve_explicit_index_folder_root(Path::new(active_root))
+        else {
+            anyhow::bail!("{active_root} is not an openable project folder");
+        };
+        let project_id = &binding.root_id.0;
+        if *project_id != opened.project_id {
+            // Another folder is at the path now. As in a running session, only
+            // `index_folder` opens it.
+            if let (Some(before), Some(now)) =
+                (active_root_key, physical_root_key(&binding.canonical_root))
+                && before != now
+            {
+                let mut sessions = self.sessions.write();
+                let session = sessions
+                    .get_mut(session_id)
+                    .with_context(|| format!("session '{session_id}' closed meanwhile"))?;
+                session.unbound_projects.insert(
+                    project_id.clone(),
+                    UnboundProject {
+                        project_name: root_folder_name(&binding.canonical_root),
+                        binding: binding.clone(),
+                        root_gone: true,
+                        root_replaced: true,
+                    },
+                );
+                session.active_project_id = project_id.clone();
+                return Ok(());
+            }
+            let gate = self.project_open_gate(project_id);
+            let opening = gate.read();
+            let (slot, _) = self.ensure_project_slot_for_binding(
+                session_id,
+                &binding,
+                Some(SESSION_OPEN_COLD_INDEX_BUDGET),
+            )?;
+            slot.retry_failed_background_load();
+            drop(opening);
+            slot.activate();
+            anyhow::ensure!(
+                self.add_project_to_session(session_id, project_id)
+                    .map_err(anyhow::Error::msg)?
+                    && self.set_active_project(session_id, project_id),
+                "the project or session '{session_id}' closed meanwhile"
+            );
+        }
+        Ok(())
     }
 
     fn active_project_other_than(
@@ -2790,6 +3119,32 @@ impl DaemonState {
             .any(|slot| slot.metadata.read().session_ids.is_empty())
     }
 
+    /// Whether a project is loading or being changed. Such work can outlive the
+    /// request that started it.
+    fn has_running_project_work(&self) -> bool {
+        self.projects
+            .read()
+            .values()
+            .any(|slot| slot.mutation.is_locked() || slot.metadata.read().load_in_flight())
+    }
+
+    /// Refuse new requests from here on, unless one is in flight.
+    fn begin_idle_stop(&self) -> bool {
+        self.active_authenticated_requests
+            .compare_exchange(0, DAEMON_STOPPING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Resolves once the idle window has elapsed and new requests are refused.
+    async fn idle_stop_begun(&self) {
+        loop {
+            self.idle_shutdown.notified().await;
+            if self.begin_idle_stop() {
+                return;
+            }
+        }
+    }
+
     /// Loaded projects that no session holds, with the time left before the
     /// reaper unloads each. `None` while every loaded project has a session.
     fn render_idle_projects(&self) -> Option<String> {
@@ -3266,7 +3621,8 @@ impl DaemonState {
     ) -> anyhow::Result<String> {
         let target_project_id = &binding.root_id.0;
         let target_root = &binding.canonical_root;
-        let (target_slot, created) = self.ensure_project_slot_for_binding(session_id, binding)?;
+        let (target_slot, created) =
+            self.ensure_project_slot_for_binding(session_id, binding, None)?;
         // Reload while the slot can still be Inactive so the first observer is
         // the post-reload watcher. activate()-then-reload used to start a
         // watcher only to hard-abort it under spawn_blocking, which raced the
@@ -3874,7 +4230,7 @@ impl DaemonState {
             .try_read_for(PROJECT_GATE_WAIT)
             .ok_or_else(|| CodeBackendError::refusal("project_routing", PROJECT_GATE_BUSY))?;
         let (slot, _) = self
-            .ensure_project_slot_for_binding(session_id, binding)
+            .ensure_project_slot_for_binding(session_id, binding, None)
             .map_err(|error| {
                 CodeBackendError::refusal(
                     "project_routing",
@@ -4163,6 +4519,9 @@ impl DaemonSessionClient {
             project_root: None,
             opened_roots: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
             active_root: std::sync::Arc::new(parking_lot::Mutex::new(None)),
+            active_unrestored: Default::default(),
+            active_root_key: Default::default(),
+            lost_active: Default::default(),
             activation_lane: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             daemon_started_at: None,
         }
@@ -4202,7 +4561,37 @@ impl DaemonSessionClient {
     /// active project after re-opening the working set. Recording `None`
     /// means home is active again.
     pub(crate) fn record_active_root(&self, root: PathBuf) {
+        let root_key = physical_root_key(&root);
         *self.active_root.lock() = Some(root);
+        *self.active_root_key.lock() = root_key;
+        self.active_unrestored.store(false, Ordering::Release);
+    }
+
+    /// An additive `index_folder` opened the folder now at `root`. If `root` is
+    /// the active one, a reconnect must accept that folder.
+    pub(crate) fn refresh_active_root_key(&self, root: &Path) {
+        if self.activated_root().as_deref() == Some(root) {
+            *self.active_root_key.lock() = physical_root_key(root);
+        }
+    }
+
+    /// The caller chose its active project itself: a default `index_folder`
+    /// succeeded.
+    pub(crate) fn clear_lost_active(&self) {
+        *self.lost_active.lock() = None;
+    }
+
+    /// The answer to a call without `project` that can edit while the active
+    /// project is not the caller's own choice. `None` while this client still
+    /// targets the lost project: the daemon then checks whether it is active.
+    pub(crate) fn lost_active_refusal(&self) -> Option<String> {
+        let state = self.lost_active.lock();
+        let state = state.as_ref()?;
+        (state.current.project_id == self.active_project_id()).then(|| state.refusal())
+    }
+
+    pub(crate) fn active_unrestored(&self) -> bool {
+        self.active_unrestored.load(Ordering::Acquire)
     }
 
     /// One connection-scoped lane for an `index_folder` daemon round trip and
@@ -4382,33 +4771,40 @@ impl DaemonSessionClient {
             self.project_name
         );
         let deadline = tokio::time::Instant::now() + DAEMON_RECOVERY_TOTAL_TIMEOUT;
-        let open_timeout = DAEMON_RECOVERY_SESSION_OPEN_TIMEOUT
-            .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
-        if open_timeout.is_zero() {
-            anyhow::bail!(
-                "daemon recovery exceeded its {} ms budget",
-                DAEMON_RECOVERY_TOTAL_TIMEOUT.as_millis()
-            );
-        }
-        let connect = connect_or_spawn_session_with_open_timeout_at(
+        // The daemon decides what it can restore. If it keeps the session on home,
+        // the new client still expects the previous active project, so a call
+        // without `project` is refused instead of moving to home.
+        //
+        // Home is always listed: the daemon then knows this is a reconnect and
+        // opens a session even if home was deleted.
+        let previous = PreviousProjects {
+            known_roots: std::iter::once(project_root)
+                .chain(self.opened_roots.lock().iter().map(PathBuf::as_path))
+                .map(|root| root.display().to_string())
+                .collect(),
+            active_root: self.activated_root().map(|root| root.display().to_string()),
+            active_root_key: *self.active_root_key.lock(),
+        };
+        let connect = connect_or_spawn_session_with_timeouts_at(
             project_root,
             "mcp-stdio",
             Some(std::process::id()),
             &self.control_state_dir,
-            open_timeout,
+            DAEMON_RECOVERY_TOTAL_TIMEOUT,
+            DAEMON_RECOVERY_TOTAL_TIMEOUT,
+            previous,
         );
-        let new_client = match tokio::time::timeout_at(deadline, connect).await {
-            Ok(Ok(client)) => client,
+        let (new_client, restored) = match tokio::time::timeout_at(deadline, connect).await {
+            Ok(Ok(opened)) => opened,
             Ok(Err(error)) => return Err(error),
             Err(_) => anyhow::bail!("daemon recovery timed out opening a fresh session"),
         };
         let mut new_client = new_client.with_project_root(project_root.to_path_buf());
         new_client.activation_lane = std::sync::Arc::clone(&self.activation_lane);
-        let verify_deadline =
-            deadline.min(tokio::time::Instant::now() + DAEMON_RECOVERY_RESTORE_TIMEOUT);
+        new_client.lost_active = std::sync::Arc::clone(&self.lost_active);
         match tokio::time::timeout_at(
-            verify_deadline,
-            self.verify_reconnected_session(project_root, &new_client),
+            deadline,
+            self.verify_reconnected_session(project_root, &new_client, restored.as_deref()),
         )
         .await
         {
@@ -4423,6 +4819,17 @@ impl DaemonSessionClient {
                 spawn_close_session(new_client);
                 anyhow::bail!("daemon recovery timed out restoring open projects")
             }
+        }
+    }
+
+    /// How long a read waits for recovery. While this client's own daemon is the
+    /// recorded one it is only stalled, and the wait is short. Otherwise that
+    /// daemon is gone, and the wait covers starting or joining the next one and
+    /// restoring the projects.
+    pub(crate) fn recovery_read_wait(&self) -> Duration {
+        match read_daemon_port_file_at(&self.control_state_dir) {
+            Ok(port) if Some(port) == self.port() => DAEMON_RECOVERY_WAIT_BUDGET,
+            _ => DAEMON_RECOVERY_WRITE_WAIT_BUDGET,
         }
     }
 
@@ -4456,6 +4863,7 @@ impl DaemonSessionClient {
         &self,
         project_root: &Path,
         new_client: &DaemonSessionClient,
+        restored: Option<&str>,
     ) -> anyhow::Result<()> {
         // Task 8: home is immutable across reconnects — the fresh session
         // must resolve to the SAME deterministic project id, or something
@@ -4470,6 +4878,31 @@ impl DaemonSessionClient {
             );
         }
 
+        if let Some(restored) = restored {
+            let home = new_client.project_id.as_str();
+            let expected = self.activated_root().map_or_else(
+                || home.to_string(),
+                |root| project_key(&canonical_project_root(&root).unwrap_or(root)),
+            );
+            anyhow::ensure!(
+                restored == expected || restored == home,
+                "reconnect restored active project {restored} instead of {expected}; refusing to serve"
+            );
+            for root in self.opened_roots.lock().iter() {
+                new_client.record_opened_root(root.clone());
+            }
+            if let Some(active) = self.activated_root() {
+                new_client.record_opened_root(active.clone());
+                new_client.record_active_root(active);
+                *new_client.active_root_key.lock() = *self.active_root_key.lock();
+            }
+            new_client
+                .active_unrestored
+                .store(restored != expected, Ordering::Release);
+            return Ok(());
+        }
+
+        // The daemon does not restore on open (an older build).
         // Reopen every additively-opened sibling and verify each restores
         // with its deterministic id. A sibling that fails to reopen or
         // verifies to a different id fails the whole reconnect (fail closed:
@@ -4624,7 +5057,9 @@ impl DaemonSessionClient {
         } else {
             response
         };
-        let response = response
+        let response = refuse_stopping_daemon(response)
+            .await
+            .with_context(|| format!("daemon rejected tool '{tool_name}'"))?
             .error_for_status()
             .with_context(|| format!("daemon rejected tool '{tool_name}'"))?;
 
@@ -4712,55 +5147,106 @@ impl DaemonSessionClient {
         Ok(body)
     }
 
-    /// The refusal for a script that would run on `expected` while the daemon
-    /// session has another ACTIVE project, or while the daemon is too slow to
-    /// say. A daemon that cannot be reached is left to the script's own recovery,
-    /// which restores the project on the new session.
-    pub(crate) async fn active_project_refusal(
+    /// Ask the daemon before a script starts. `expected` is the project a script
+    /// without a selector would run on: it is refused while the daemon session
+    /// has another ACTIVE project, or while the daemon is too slow to say.
+    /// `may_edit` is as in [`Self::follow_active_project`].
+    pub(crate) async fn check_before_script(
         &self,
-        expected: &str,
+        expected: Option<&str>,
         wait: Duration,
-    ) -> Option<String> {
-        let request = self
-            .http_client
-            .post(format!(
-                "{}/v1/sessions/{}/heartbeat",
-                self.base_url, self.session_id
-            ))
-            .header(EXPECTED_ACTIVE_PROJECT_HEADER, expected);
+        may_edit: bool,
+    ) -> ScriptStart {
+        if may_edit
+            && expected.is_some()
+            && let Some(refusal) = self.lost_active_refusal()
+        {
+            return ScriptStart::Refused(refusal);
+        }
+        let request = self.http_client.post(format!(
+            "{}/v1/sessions/{}/heartbeat",
+            self.base_url, self.session_id
+        ));
+        let request = match expected {
+            Some(expected) => request.header(EXPECTED_ACTIVE_PROJECT_HEADER, expected),
+            None => request,
+        };
         let answer = apply_daemon_auth_header(request, self.auth_token.as_deref())
             .timeout(wait)
             .send()
             .await;
-        match answer {
-            Ok(response) => refuse_moved_active_project(response)
-                .await
-                .err()?
-                .downcast_ref()
-                .map(|moved| self.follow_active_project(moved)),
-            Err(error) if error.is_timeout() && !error.is_connect() => Some(format!(
-                "Error: project_routing: the daemon did not confirm within {} s that project \
-                 '{expected}' is still active. Nothing was run. Retry, or pass \
-                 project='{expected}' to run on it in any case.",
-                wait.as_secs()
-            )),
-            Err(_) => None,
+        let response = match answer {
+            Ok(response) => response,
+            Err(error) if error.is_timeout() && !error.is_connect() => {
+                return match expected {
+                    Some(expected) => ScriptStart::Refused(format!(
+                        "Error: project_routing: the daemon did not confirm within {} s that project \
+                         '{expected}' is still active. Nothing was run. Retry, or pass \
+                         project='{expected}' to run on it in any case.",
+                        wait.as_secs()
+                    )),
+                    None => ScriptStart::Ready,
+                };
+            }
+            Err(error) => return ScriptStart::Unreachable(error.to_string()),
+        };
+        let checked = match refuse_stopping_daemon(response).await {
+            Ok(response) => refuse_moved_active_project(response).await,
+            Err(error) => Err(error),
+        };
+        match checked {
+            Err(error) if error.is::<DaemonStopping>() => {
+                ScriptStart::Unreachable(error.to_string())
+            }
+            Err(error) => match error.downcast_ref() {
+                Some(moved) => ScriptStart::Refused(self.follow_active_project(moved, may_edit)),
+                None => ScriptStart::Ready,
+            },
+            Ok(_) => ScriptStart::Ready,
         }
     }
 
-    /// Follow the daemon to its ACTIVE project and word the refusal of the call
-    /// that found out.
-    pub(crate) fn follow_active_project(&self, moved: &ActiveProjectMoved) -> String {
+    /// Word the refusal of a call that found another ACTIVE project on the daemon.
+    /// Only a read follows the daemon there, and that never lets a call that can
+    /// edit run in a project its caller did not name.
+    pub(crate) fn follow_active_project(
+        &self,
+        moved: &ActiveProjectMoved,
+        may_edit: bool,
+    ) -> String {
+        let id = &moved.project_id;
         let previous = self.active_project_id();
-        self.record_opened_root(moved.root.clone());
-        self.record_active_root(moved.root.clone());
-        format!(
-            "Error: project_routing: the active project changed to '{}' (project '{}') without \
-             this connection seeing it. Nothing was run. Repeat the call to use that project, or \
-             pass project='{previous}' to use the previous one.",
-            moved.root.display(),
-            moved.project_id
-        )
+        let refusal = if previous != *id {
+            let root = self.activated_root().or_else(|| self.project_root.clone());
+            let lost = match root {
+                Some(root) => format!("'{previous}' ({})", root.display()),
+                None => format!("'{previous}'"),
+            };
+            // Set before the read below follows: an edit must never see the new
+            // active project without it.
+            let state = LostActive {
+                lost,
+                current: moved.clone(),
+            };
+            let refusal = state.refusal();
+            *self.lost_active.lock() = Some(state);
+            Some(refusal)
+        } else {
+            self.lost_active_refusal()
+        };
+        if !may_edit {
+            self.record_opened_root(moved.root.clone());
+            self.record_active_root(moved.root.clone());
+        }
+        match refusal {
+            Some(refusal) if may_edit => refusal,
+            Some(refusal) => format!("{refusal} Repeat a read to use project '{id}'."),
+            None => format!(
+                "Error: project_routing: the active project changed to '{id}' ({}) while this \
+                 call was sent. Nothing was run. Repeat the call to use that project.",
+                moved.root.display()
+            ),
+        }
     }
 
     pub async fn heartbeat(&self) -> anyhow::Result<HeartbeatResponse> {
@@ -4902,16 +5388,17 @@ impl Drop for DaemonStartLock {
 const DAEMON_SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// Recovery ceilings. A reader waits at most `DAEMON_RECOVERY_WAIT_BUDGET`
-/// for shared recovery before receiving a retryable not-run result, while the
-/// single-flight recovery task continues in the background. Session open and
-/// working-set restore each have their own bound, and old-session close is
-/// detached behind `SESSION_CLOSE_TIMEOUT` so it can never delay the retry.
+/// for shared recovery from a stalled daemon before receiving a retryable
+/// not-run result, while the single-flight recovery task continues in the
+/// background. Starting a daemon, session open and restore share one total
+/// bound, and old-session close is detached behind `SESSION_CLOSE_TIMEOUT` so it
+/// can never delay the retry.
 pub(crate) const DAEMON_RECOVERY_WAIT_BUDGET: Duration = Duration::from_millis(2500);
 pub(crate) const DAEMON_RECOVERY_WRITE_WAIT_BUDGET: Duration = Duration::from_secs(30);
 pub(crate) const DAEMON_RECOVERY_LOCK_WAIT: Duration = Duration::from_secs(5);
-const DAEMON_RECOVERY_SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
-const DAEMON_RECOVERY_RESTORE_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_RECOVERY_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a new daemon may take to answer when nobody waits on a recovery.
+const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The shared slot a daemon-proxy server keeps its CURRENT session in (a
 /// reconnect swaps the client inside it).
@@ -4994,7 +5481,7 @@ pub async fn connect_or_spawn_session(
 /// skipped; the daemon runtime itself is not.
 pub(crate) async fn ensure_daemon_running_for_unbound_connector() -> anyhow::Result<()> {
     let control_state_dir = process_control_state_dir()?;
-    let _ = ensure_daemon_running_at(control_state_dir).await?;
+    let _ = ensure_daemon_running_at(control_state_dir, DAEMON_READY_TIMEOUT).await?;
     Ok(())
 }
 
@@ -5059,7 +5546,8 @@ pub async fn connect_existing_session_at(
         },
         Err(_) => return Ok(None),
     };
-    let (opened, revision) = decode_daemon_session_open(response).await?;
+    let (OpenSessionResponse { opened, .. }, revision) =
+        decode_daemon_session_open(response).await?;
     if revision.is_err() || opened.project_id != expected_project_id {
         close_current_session(
             DaemonSessionClient::new_with_auth_token(
@@ -5100,65 +5588,114 @@ async fn connect_or_spawn_session_at(
     pid: Option<u32>,
     control_state_dir: &ControlStateDir,
 ) -> anyhow::Result<DaemonSessionClient> {
-    connect_or_spawn_session_with_open_timeout_at(
+    connect_or_spawn_session_with_timeouts_at(
         project_root,
         client_name,
         pid,
         control_state_dir,
+        DAEMON_READY_TIMEOUT,
         DAEMON_SESSION_OPEN_TIMEOUT,
+        PreviousProjects::default(),
     )
     .await
+    .map(|(client, _)| client)
 }
 
-async fn connect_or_spawn_session_with_open_timeout_at(
+/// Also returns the active project the daemon restored from `previous`, `None`
+/// from a daemon that cannot.
+async fn connect_or_spawn_session_with_timeouts_at(
     project_root: &Path,
     client_name: &str,
     pid: Option<u32>,
     control_state_dir: &ControlStateDir,
+    ready_timeout: Duration,
     open_timeout: Duration,
-) -> anyhow::Result<DaemonSessionClient> {
+    previous: PreviousProjects,
+) -> anyhow::Result<(DaemonSessionClient, Option<String>)> {
     // JSON carries project roots as UTF-8 strings. A lossy display string is
     // not an identity: on Unix two real roots can differ only by invalid bytes
     // that both render as U+FFFD. Refuse before daemon discovery/spawn rather
     // than opening one root remotely while retaining another for fallback.
-    let canonical_project_root = project_root
-        .canonicalize()
-        .context("canonicalizing the project root before daemon session open")?;
+    let has_previous = previous.active_root.is_some() || !previous.known_roots.is_empty();
+    let canonical_project_root = match project_root.canonicalize() {
+        Ok(root) => root,
+        // A reconnect: the stored root is canonical already, and the daemon can
+        // still open the client's other projects.
+        Err(_) if has_previous => project_root.to_path_buf(),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "the project folder {} cannot be opened",
+                    project_root.display()
+                )
+            });
+        }
+    };
     let project_root_text = canonical_project_root.to_str().ok_or_else(|| {
         anyhow::anyhow!(
             "the canonical project root is not valid UTF-8 and cannot be sent to the daemon without losing identity"
         )
     })?;
     let expected_project_id = project_key(&canonical_project_root);
-    let (port, peer) = ensure_daemon_running_at(control_state_dir).await?;
-    let base_url = format!("http://127.0.0.1:{port}");
-    // Compatibility is checked after discovery: a stale Code Mode revision
-    // on a same-identity daemon is never grounds for process replacement.
-    check_daemon_code_query_revision(&peer.headers, &base_url)?;
     let http_client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(60))
         .build()
         .context("building reqwest client for connect_or_spawn_session")?;
-    // Resolve the token AFTER `ensure_daemon_running` so a freshly spawned
-    // daemon's persisted token file is already present (it is written before the
-    // port file). Env pin takes precedence; otherwise we read the token file.
-    let auth_token = resolve_daemon_auth_token_at(control_state_dir);
-    let open_request = http_client
-        .post(format!("{base_url}/v1/sessions/open"))
-        .timeout(open_timeout)
-        .json(&OpenProjectRequest {
+    let request = OpenSessionRequest {
+        open: OpenProjectRequest {
             project_root: project_root_text.to_string(),
             client_name: client_name.to_string(),
             pid,
-        });
-    let response = apply_daemon_auth_header(open_request, auth_token.as_deref())
-        .send()
-        .await
-        .context("opening daemon session")?
-        .error_for_status()
-        .context("daemon session open status")?;
-    let (opened, revision) = decode_daemon_session_open(response).await?;
+        },
+        previous,
+    };
+    let mut retried = false;
+    let (port, base_url, auth_token, response) = loop {
+        let (port, peer) = ensure_daemon_running_at(control_state_dir, ready_timeout).await?;
+        let base_url = format!("http://127.0.0.1:{port}");
+        // Compatibility is checked after discovery: a stale Code Mode revision
+        // on a same-identity daemon is never grounds for process replacement.
+        check_daemon_code_query_revision(&peer.headers, &base_url)?;
+        // Resolve the token AFTER `ensure_daemon_running` so a freshly spawned
+        // daemon's persisted token file is already present (it is written before the
+        // port file). Env pin takes precedence; otherwise we read the token file.
+        let auth_token = resolve_daemon_auth_token_at(control_state_dir);
+        let open_request = http_client
+            .post(format!("{base_url}/v1/sessions/open"))
+            .timeout(open_timeout)
+            .json(&request);
+        let answer = match apply_daemon_auth_header(open_request, auth_token.as_deref())
+            .send()
+            .await
+        {
+            Ok(response) => refuse_stopping_daemon(response).await,
+            Err(error) => Err(error).context("opening daemon session"),
+        };
+        match answer {
+            // The daemon refused while stopping, or is gone already.
+            Err(error) if !retried && session_open_may_be_repeated(&error) => {
+                retried = true;
+                wait_for_daemon_unrecorded_at(control_state_dir, port).await;
+            }
+            answer => {
+                let response = answer?;
+                let status = response.status();
+                if status.is_client_error() || status.is_server_error() {
+                    let reason = response.text().await.unwrap_or_default();
+                    anyhow::bail!("daemon session open failed ({status}): {reason}");
+                }
+                break (port, base_url, auth_token, response);
+            }
+        }
+    };
+    let (
+        OpenSessionResponse {
+            opened,
+            active_project_id,
+        },
+        revision,
+    ) = decode_daemon_session_open(response).await?;
     if revision.is_err() || opened.project_id != expected_project_id {
         // The daemon already holds this session; close it before refusing so
         // it is not left to the reaper.
@@ -5188,7 +5725,7 @@ async fn connect_or_spawn_session_with_open_timeout_at(
         .await
         .and_then(|h| h.started_at_unix_secs);
 
-    Ok(DaemonSessionClient::new_with_auth_token(
+    let client = DaemonSessionClient::new_with_auth_token(
         base_url,
         opened.project_id,
         opened.session_id,
@@ -5197,12 +5734,35 @@ async fn connect_or_spawn_session_with_open_timeout_at(
         control_state_dir.clone(),
     )
     .with_project_root(canonical_project_root)
-    .with_daemon_started_at(daemon_started_at))
+    .with_daemon_started_at(daemon_started_at);
+    Ok((client, active_project_id))
+}
+
+/// Only for the open request: running it twice leaves at most a session that the
+/// reaper closes.
+fn session_open_may_be_repeated(error: &anyhow::Error) -> bool {
+    crate::protocol::daemon_error_definitely_not_sent(error)
+        || error.chain().any(|cause| {
+            cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(|error| !error.is_timeout())
+        })
+}
+
+/// A stopping daemon removes its record right after it starts to refuse. Give up
+/// after a few seconds; the next open then reports the refusal.
+async fn wait_for_daemon_unrecorded_at(control_state_dir: &ControlStateDir, port: u16) {
+    let deadline = tokio::time::Instant::now() + DAEMON_READY_TIMEOUT;
+    while read_daemon_port_file_at(control_state_dir).is_ok_and(|recorded| recorded == port)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 async fn decode_daemon_session_open(
     response: reqwest::Response,
-) -> anyhow::Result<(OpenProjectResponse, anyhow::Result<()>)> {
+) -> anyhow::Result<(OpenSessionResponse, anyhow::Result<()>)> {
     // Discovery and session open are separate requests. Recheck the peer that
     // actually opened the session. Return a decodable receipt even on mismatch
     // so the caller can close only the session it just opened.
@@ -5218,8 +5778,10 @@ async fn decode_daemon_session_open(
 
 async fn ensure_daemon_running_at(
     control_state_dir: &ControlStateDir,
+    ready_timeout: Duration,
 ) -> anyhow::Result<(u16, DaemonHealthProbe)> {
-    ensure_daemon_running_as(control_state_dir, &current_daemon_identity(), None).await
+    let identity = current_daemon_identity();
+    ensure_daemon_running_as(control_state_dir, &identity, None, ready_timeout).await
 }
 
 /// `symforge update`: make sure a daemon of `version`, running from the freshly
@@ -5260,8 +5822,13 @@ async fn ensure_installed_daemon_running_at(
             "a newer daemon ({newer}) owns this SymForge home"
         )));
     }
-    let (port, _) =
-        ensure_daemon_running_as(control_state_dir, &identity, Some(executable)).await?;
+    let (port, _) = ensure_daemon_running_as(
+        control_state_dir,
+        &identity,
+        Some(executable),
+        DAEMON_READY_TIMEOUT,
+    )
+    .await?;
     Ok(InstalledDaemon::Running {
         port,
         started: true,
@@ -5279,11 +5846,13 @@ pub(crate) enum InstalledDaemon {
 }
 
 /// Ensure a daemon matching `identity` is running, spawning `executable`
-/// (this process's own binary when `None`) if not.
+/// (this process's own binary when `None`) if not. A daemon being started gets
+/// `ready_timeout` to answer.
 async fn ensure_daemon_running_as(
     control_state_dir: &ControlStateDir,
     identity: &DaemonIdentity,
     executable: Option<&Path>,
+    ready_timeout: Duration,
 ) -> anyhow::Result<(u16, DaemonHealthProbe)> {
     if let Some((port, peer)) = daemon_peer_if_compatible_at(control_state_dir, identity).await? {
         tracing::debug!("daemon already running on port {port}");
@@ -5335,10 +5904,10 @@ async fn ensure_daemon_running_as(
         // deadlock parent (waiting for the child's port file) against child
         // (waiting for the lock).
         drop(lock);
-        wait_for_daemon_ready_at(control_state_dir, identity).await
+        wait_for_daemon_ready_at(control_state_dir, identity, ready_timeout).await
     } else {
         tracing::info!("start lock held by another process, waiting for daemon");
-        wait_for_daemon_ready_at(control_state_dir, identity).await
+        wait_for_daemon_ready_at(control_state_dir, identity, ready_timeout).await
     }
 }
 
@@ -5452,8 +6021,9 @@ async fn newer_recorded_daemon_version_at(
 async fn wait_for_daemon_ready_at(
     control_state_dir: &ControlStateDir,
     identity: &DaemonIdentity,
+    ready_timeout: Duration,
 ) -> anyhow::Result<(u16, DaemonHealthProbe)> {
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + ready_timeout;
     loop {
         if let Some(peer) = daemon_peer_if_compatible_at(control_state_dir, identity).await? {
             return Ok(peer);
@@ -6290,10 +6860,6 @@ impl ProjectInstance {
         Self::load_bound_within(&binding, state_placement, cold_index_budget)
     }
 
-    fn load_bound(binding: &RootBinding, state_placement: StatePlacement) -> anyhow::Result<Self> {
-        Self::load_bound_within(binding, state_placement, None)
-    }
-
     fn load_bound_within(
         binding: &RootBinding,
         state_placement: StatePlacement,
@@ -6614,7 +7180,7 @@ impl ProjectSlot {
         abort_watcher_task(&mut watcher_task, &stop_token);
         // V11 bootstrap (C4b): retire the project's admission slot. A
         // refusal here means the registry never held this project live
-        // (possible only for instances minted outside `load_bound`);
+        // (possible only for instances minted outside `load_bound_within`);
         // surfaced at debug so an orphaned slot is observable, not silent.
         if let Err(refusal) = live_index::index_lifecycle::activation::process_project_registry()
             .stop(&live_index::index_lifecycle::registry::ProjectKey::new(
@@ -7573,6 +8139,7 @@ pub async fn spawn_daemon_at(
 
     let owned_token = state.auth_token_for_cleanup();
     let cleanup_control_state_dir = control_state_dir.clone();
+    let cleanup_state = Arc::clone(&state);
     let server_task = tokio::spawn(async move {
         let shutdown_signal = async move {
             let _ = shutdown_rx.await;
@@ -7585,6 +8152,15 @@ pub async fn spawn_daemon_at(
             tracing::error!("daemon server error: {error}");
         }
 
+        // An idle stop has already removed the files. A successor may own them by
+        // now, with the same token when it is pinned.
+        if cleanup_state
+            .active_authenticated_requests
+            .load(Ordering::Acquire)
+            >= DAEMON_STOPPING
+        {
+            return;
+        }
         // Owner-checked: never delete a successor daemon's fresh runtime files.
         cleanup_daemon_runtime_files_if_owner_at(
             &cleanup_control_state_dir,
@@ -7633,6 +8209,13 @@ pub async fn spawn_daemon_at(
                 tracing::info!(dead, "session reaper closed sessions whose process exited");
             }
             if let Some(idle) = idle_shutdown_after {
+                // Counted as use, so the window restarts when the work ends and
+                // the snapshot write that follows a first build is not cut off.
+                if state.has_running_project_work() {
+                    state
+                        .last_activity_at
+                        .store(now_epoch_millis(), Ordering::Relaxed);
+                }
                 // An idle project's grace outlives the idle window: shutting
                 // down inside it would drop the index the grace keeps for reuse.
                 if state.active_authenticated_requests.load(Ordering::Relaxed) > 0
@@ -7648,7 +8231,7 @@ pub async fn spawn_daemon_at(
                         idle_fired = true;
                         tracing::info!(
                             idle_secs = idle_ms / 1000,
-                            "no authenticated activity within the idle window; requesting daemon shutdown"
+                            "no request but heartbeats within the idle window; requesting daemon shutdown"
                         );
                         state.idle_shutdown.notify_one();
                     }
@@ -7734,7 +8317,7 @@ pub async fn run_daemon_until_shutdown(bind_host: &str) -> anyhow::Result<()> {
                 tracing::info!("received SIGTERM, shutting down");
                 "sigterm"
             },
-            _ = idle_state.idle_shutdown.notified() => {
+            _ = idle_state.idle_stop_begun() => {
                 tracing::info!("idle-shutdown window elapsed, shutting down");
                 "idle_exit"
             },
@@ -7752,7 +8335,7 @@ pub async fn run_daemon_until_shutdown(bind_host: &str) -> anyhow::Result<()> {
                 tracing::info!("received Ctrl+C, shutting down");
                 "ctrl_c"
             },
-            _ = idle_state.idle_shutdown.notified() => {
+            _ = idle_state.idle_stop_begun() => {
                 tracing::info!("idle-shutdown window elapsed, shutting down");
                 "idle_exit"
             },
@@ -7762,6 +8345,18 @@ pub async fn run_daemon_until_shutdown(bind_host: &str) -> anyhow::Result<()> {
             },
         }
     };
+    // First, so that a client this daemon now refuses finds no record of it and
+    // starts a new one.
+    if shutdown_reason == "idle_exit"
+        && let Some(control_state_dir) = idle_state.control_state_dir.as_ref()
+    {
+        cleanup_daemon_runtime_files_if_owner_at(
+            control_state_dir,
+            handle.port,
+            std::process::id(),
+            &idle_state.auth_token_for_cleanup(),
+        );
+    }
     crate::observability::write_daemon_lifecycle(&format!(
         "daemon shutdown reason={shutdown_reason}"
     ));
@@ -7838,15 +8433,17 @@ async fn list_sessions_handler(
 async fn open_project_session_handler(
     State(state): State<SharedDaemonState>,
     headers: HeaderMap,
-    Json(request): Json<OpenProjectRequest>,
+    Json(request): Json<OpenSessionRequest>,
 ) -> Result<impl axum::response::IntoResponse, (StatusCode, String)> {
-    let _activity = authorize_daemon_request(&state, &headers).map_err(daemon_auth_error)?;
-    let state_for_load = Arc::clone(&state);
-    let response =
-        tokio::task::spawn_blocking(move || state_for_load.open_project_session(request))
-            .await
-            .map_err(internal_error)?
-            .map_err(bad_request)?;
+    let activity = authorize_daemon_request(&state, &headers).map_err(daemon_auth_error)?;
+    let response = tokio::task::spawn_blocking(move || {
+        // The load outlives a client that disconnects, and counts as use.
+        let _activity = activity;
+        state.open_session_with_projects(request)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(bad_request)?;
     Ok((code_query_revision_headers(), Json(response)))
 }
 
@@ -8166,10 +8763,45 @@ async fn call_tool_handler(
     State(state): State<SharedDaemonState>,
     headers: HeaderMap,
     AxumPath((session_id, tool_name)): AxumPath<(String, String)>,
-    Json(mut params): Json<serde_json::Value>,
+    Json(params): Json<serde_json::Value>,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    let activity = authorize_daemon_request(&state, &headers).map_err(daemon_auth_error)?;
+    // Dropped with this handler, which ends when the client disconnects.
+    let (caller, _waiting) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        // A started call outlives a client that disconnects, and counts as use.
+        let _activity = activity;
+        run_tool_call(state, headers, session_id, tool_name, params, caller).await
+    })
+    .await
+    .map_err(internal_error)?
+}
+
+/// The last check before a call runs, after every load and governor wait. A client
+/// that gave up may already have repeated the call, so it must not start now.
+fn refuse_abandoned_call(
+    caller: &tokio::sync::oneshot::Sender<()>,
+    tool_name: &str,
+) -> anyhow::Result<()> {
+    if caller.is_closed() {
+        tracing::warn!(
+            tool = tool_name,
+            "the client disconnected before this call started; it was not run"
+        );
+        anyhow::bail!("the client disconnected before this call started; it was not run");
+    }
+    Ok(())
+}
+
+async fn run_tool_call(
+    state: SharedDaemonState,
+    headers: HeaderMap,
+    session_id: String,
+    tool_name: String,
+    mut params: serde_json::Value,
+    caller: tokio::sync::oneshot::Sender<()>,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
     use axum::response::IntoResponse;
-    let _activity = authorize_daemon_request(&state, &headers).map_err(daemon_auth_error)?;
     let accepts_evidence_set = headers
         .get(axum::http::header::ACCEPT)
         .is_some_and(|value| value == DAEMON_TOOL_EVIDENCE_TYPE);
@@ -8241,6 +8873,7 @@ async fn call_tool_handler(
             .governor
             .execute_non_abortable("index_folder", async move {
                 tokio::task::spawn_blocking(move || {
+                    refuse_abandoned_call(&caller, "index_folder")?;
                     state_for_index.index_folder_for_session_scoped(
                         &session_id_owned,
                         input,
@@ -8700,6 +9333,9 @@ async fn call_tool_handler(
             let handle = tokio::runtime::Handle::current();
             match tokio::task::spawn_blocking(move || {
                 let _named_in_flight = named_in_flight;
+                if let Err(abandoned) = refuse_abandoned_call(&caller, &tool_name_owned) {
+                    return (Err(abandoned), (None, Vec::new(), None));
+                }
                 // B2/D12: on the CROSS-PROJECT read path ONLY, lazily refresh each
                 // targeted working-set base if the project's published index has
                 // advanced since intern, BEFORE the search. The gate is shared with
@@ -9251,8 +9887,11 @@ async fn heartbeat_handler(
     State(state): State<SharedDaemonState>,
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
-) -> Result<Json<HeartbeatResponse>, StatusCode> {
-    let _activity = authorize_daemon_request(&state, &headers)?;
+) -> Result<Json<HeartbeatResponse>, (StatusCode, String)> {
+    check_daemon_token(&state, &headers).map_err(daemon_auth_error)?;
+    if state.active_authenticated_requests.load(Ordering::Acquire) >= DAEMON_STOPPING {
+        return Err(daemon_auth_error(StatusCode::SERVICE_UNAVAILABLE));
+    }
     Ok(Json(state.heartbeat(&session_id)))
 }
 
@@ -13054,6 +13693,982 @@ mod tests {
         handle.server_task.await.expect("daemon server task");
     }
 
+    /// #1115: a client that only sends heartbeats, or only asks which project
+    /// is active, does not use the daemon; a real request does.
+    #[tokio::test]
+    async fn daemon_idle_clock_ignores_heartbeats_and_counts_real_requests() {
+        let daemon_home = TempDir::new().expect("daemon home");
+        let project = project_dir("symforge-idle-heartbeat");
+        let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let state = Arc::clone(&handle.state);
+        let opened = state
+            .open_project_session(OpenProjectRequest {
+                project_root: project.path().display().to_string(),
+                client_name: "idle-heartbeat".to_string(),
+                pid: None,
+            })
+            .expect("open project");
+        let client = authed_client(&handle);
+        let base = format!("http://127.0.0.1:{}", handle.port);
+        state.last_activity_at.store(1, Ordering::Relaxed);
+
+        for expected in [None, Some(opened.project_id.as_str())] {
+            let mut beat = client.post(format!(
+                "{base}/v1/sessions/{}/heartbeat",
+                opened.session_id
+            ));
+            if let Some(expected) = expected {
+                beat = beat.header(EXPECTED_ACTIVE_PROJECT_HEADER, expected);
+            }
+            let beat: HeartbeatResponse = beat
+                .send()
+                .await
+                .expect("heartbeat")
+                .error_for_status()
+                .expect("heartbeat status")
+                .json()
+                .await
+                .expect("heartbeat body");
+            assert!(beat.known_session);
+            assert_eq!(state.last_activity_at.load(Ordering::Relaxed), 1);
+        }
+
+        client
+            .get(format!("{base}/v1/projects"))
+            .send()
+            .await
+            .expect("real request")
+            .error_for_status()
+            .expect("real request status");
+        assert!(state.last_activity_at.load(Ordering::Relaxed) > 1);
+
+        handle.reaper_task.abort();
+        let _ = handle.shutdown_tx.send(());
+        handle.server_task.await.expect("daemon server task");
+    }
+
+    /// #1115: a load that outlives its request keeps the daemon up, and the
+    /// idle window starts again when it ends.
+    #[tokio::test(start_paused = true)]
+    async fn daemon_idle_shutdown_waits_for_a_background_load() {
+        let _guard = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let _home = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+        let _idle = EnvVarGuard::set_str(DAEMON_IDLE_SHUTDOWN_ENV, "60");
+        let project = project_dir("symforge-idle-loading");
+
+        let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let state = Arc::clone(&handle.state);
+        let opened = state
+            .open_project_session(OpenProjectRequest {
+                project_root: project.path().display().to_string(),
+                client_name: "idle-loading".to_string(),
+                pid: None,
+            })
+            .expect("open project");
+        let slot = state.projects.read()[&opened.project_id].clone();
+        let bind = crate::live_index::index_lifecycle::activation::ProjectRuntimeHandle::bind;
+        let loading = LiveIndex::empty();
+        loading.mark_bootstrap_loading();
+        slot.metadata.write().index = bind(loading);
+        assert!(state.has_running_project_work());
+        let stale = || {
+            state
+                .last_activity_at
+                .store(now_epoch_millis().saturating_sub(60_001), Ordering::Relaxed)
+        };
+
+        stale();
+        tokio::time::advance(Duration::from_secs(15)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), state.idle_shutdown.notified())
+                .await
+                .is_err(),
+            "idle shutdown must wait for a running load"
+        );
+        assert!(
+            now_epoch_millis().saturating_sub(state.last_activity_at.load(Ordering::Relaxed))
+                < 60_000,
+            "a running load must restart the idle window"
+        );
+
+        slot.metadata.write().index = bind(LiveIndex::empty());
+        assert!(!state.has_running_project_work());
+        {
+            let _mutation = slot.mutation.lock();
+            assert!(state.has_running_project_work());
+        }
+        let background = Arc::clone(&slot.metadata.read().background_load);
+        background.retry_queued.store(true, Ordering::Release);
+        assert!(state.has_running_project_work(), "a queued retry is work");
+        background.retry_queued.store(false, Ordering::Release);
+        assert!(!state.has_running_project_work());
+        stale();
+        tokio::time::advance(Duration::from_secs(15)).await;
+        state.idle_shutdown.notified().await;
+
+        handle.reaper_task.abort();
+        let _ = handle.shutdown_tx.send(());
+        handle.server_task.await.expect("daemon server task");
+    }
+
+    /// #1115: the decision to stop loses to a request in flight, and a request
+    /// after it is refused unrun, which a client may safely send again. Files a
+    /// successor wrote with the same pinned token stay.
+    #[tokio::test]
+    async fn a_stopping_daemon_refuses_requests_as_not_run() {
+        let daemon_home = TempDir::new().expect("daemon home");
+        let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let state = Arc::clone(&handle.state);
+        let headers = bearer_headers(&state.auth_token);
+
+        let running = authorize_daemon_request(&state, &headers).expect("request in flight");
+        assert!(!state.begin_idle_stop());
+        drop(running);
+        assert!(state.begin_idle_stop());
+
+        let client = DaemonSessionClient::new_with_auth_token(
+            format!("http://127.0.0.1:{}", handle.port),
+            "project".to_string(),
+            "session".to_string(),
+            "project".to_string(),
+            Some(state.auth_token.clone()),
+            test_control_state(daemon_home.path()),
+        );
+        let error = client
+            .call_tool_value("status", serde_json::json!({}))
+            .await
+            .expect_err("a stopping daemon runs nothing");
+        assert!(
+            crate::protocol::daemon_error_definitely_not_sent(&error),
+            "{error:#}"
+        );
+        let start = client
+            .check_before_script(None, Duration::from_secs(10), false)
+            .await;
+        assert!(matches!(start, ScriptStart::Unreachable(_)), "{start:?}");
+        assert_eq!(client.recovery_read_wait(), DAEMON_RECOVERY_WAIT_BUDGET);
+
+        handle.reaper_task.abort();
+        let _ = handle.shutdown_tx.send(());
+        handle.server_task.await.expect("daemon server task");
+        assert!(test_daemon_path(daemon_home.path(), daemon_token_file_name()).exists());
+        cleanup_daemon_runtime_files_at(&test_control_state(daemon_home.path()));
+        assert_eq!(
+            client.recovery_read_wait(),
+            DAEMON_RECOVERY_WRITE_WAIT_BUDGET
+        );
+        // Another client already recorded the next daemon.
+        std::fs::write(
+            test_daemon_path(daemon_home.path(), daemon_port_file_name()),
+            "1",
+        )
+        .expect("record another daemon");
+        assert_eq!(
+            client.recovery_read_wait(),
+            DAEMON_RECOVERY_WRITE_WAIT_BUDGET
+        );
+    }
+
+    /// #1115: a load that outlives its disconnected client still keeps the idle
+    /// daemon from stopping.
+    #[tokio::test]
+    async fn an_open_counts_as_use_after_its_client_disconnected() {
+        let daemon_home = TempDir::new().expect("daemon home");
+        let project = project_dir("symforge-open-disconnected");
+        let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let state = Arc::clone(&handle.state);
+        let root = canonical_project_root(project.path()).expect("canonical root");
+        let gate = state.project_open_gate(&project_key(&root));
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _opening = gate.write();
+            held.send(()).expect("report the held gate");
+            let _ = released.recv();
+        });
+        is_held.recv().expect("gate held");
+
+        let in_flight = || state.active_authenticated_requests.load(Ordering::Acquire);
+        let request = authed_client(&handle)
+            .post(format!("http://127.0.0.1:{}/v1/sessions/open", handle.port))
+            .json(&OpenProjectRequest {
+                project_root: root.display().to_string(),
+                client_name: "disconnected".to_string(),
+                pid: None,
+            })
+            .send();
+        let client = tokio::spawn(request);
+        while in_flight() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        client.abort();
+        let _ = client.await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(in_flight(), 1, "the running load must count as use");
+        assert!(!state.begin_idle_stop());
+
+        drop(release);
+        holder.join().expect("gate holder");
+        while in_flight() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = handle.shutdown_tx.send(());
+    }
+
+    /// #1115: a client that meets the stopping daemon first opens its session on
+    /// the next one instead of giving up on daemons.
+    #[tokio::test]
+    async fn a_session_open_refused_by_a_stopping_daemon_finds_the_next_one() {
+        let _env_lock = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let project = project_dir("symforge-open-while-stopping");
+        let next = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn the next daemon");
+        let port_file = test_daemon_path(daemon_home.path(), daemon_port_file_name());
+        let next_port = next.port.to_string();
+        let health = serde_json::to_value(next.state.health()).expect("health");
+        let opens = Arc::new(AtomicU64::new(0));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the stopping daemon");
+        std::fs::write(
+            &port_file,
+            listener.local_addr().expect("address").port().to_string(),
+        )
+        .expect("record the stopping daemon");
+        let refused = Arc::clone(&opens);
+        let stopping = Router::new()
+            .route(
+                "/health",
+                get(move || async move { (code_query_revision_headers(), Json(health)) }),
+            )
+            .route(
+                "/v1/sessions/open",
+                post(move || async move {
+                    refused.fetch_add(1, Ordering::Relaxed);
+                    std::fs::write(&port_file, next_port).expect("record the next daemon");
+                    daemon_auth_error(StatusCode::SERVICE_UNAVAILABLE)
+                }),
+            );
+        let stopping = tokio::spawn(async move { axum::serve(listener, stopping).await });
+
+        let session = match connect_or_spawn_session_at(
+            project.path(),
+            "open-while-stopping",
+            Some(std::process::id()),
+            &test_control_state(daemon_home.path()),
+        )
+        .await
+        {
+            Ok(session) => session,
+            Err(error) => panic!("open on the next daemon: {error:#}"),
+        };
+        assert_eq!(session.port(), Some(next.port));
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+        assert_eq!(next.state.health().session_count, 1);
+        stopping.abort();
+        let _ = next.shutdown_tx.send(());
+    }
+
+    /// #1115: the same, when the stopping daemon closes its listener between the
+    /// health answer and the open.
+    #[tokio::test]
+    async fn a_session_open_refused_by_a_closed_listener_finds_the_next_daemon() {
+        open_on_the_next_daemon_after_the_listener_went(false).await;
+    }
+
+    /// #1115: the same, when it accepts the open and drops the connection.
+    #[tokio::test]
+    async fn a_session_open_on_a_dropped_connection_finds_the_next_daemon() {
+        open_on_the_next_daemon_after_the_listener_went(true).await;
+    }
+
+    async fn open_on_the_next_daemon_after_the_listener_went(accepts_the_open: bool) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let _env_lock = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let project = project_dir("symforge-open-after-close");
+        let next = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn the next daemon");
+        let port_file = test_daemon_path(daemon_home.path(), daemon_port_file_name());
+        let next_port = next.port.to_string();
+        let health = serde_json::to_string(&next.state.health()).expect("health");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the stopping daemon");
+        std::fs::write(
+            &port_file,
+            listener.local_addr().expect("address").port().to_string(),
+        )
+        .expect("record the stopping daemon");
+        let stopping = tokio::spawn(async move {
+            let (mut connection, _) = listener.accept().await.expect("health request");
+            let listener = accepts_the_open.then_some(listener);
+            let mut request = [0; 4096];
+            let _ = connection.read(&mut request).await.expect("read request");
+            std::fs::write(&port_file, next_port).expect("record the next daemon");
+            let [(name, revision)] = code_query_revision_headers();
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\
+                 {name}: {revision}\r\nContent-Length: {}\r\n\r\n{health}",
+                health.len()
+            );
+            connection
+                .write_all(answer.as_bytes())
+                .await
+                .expect("answer health");
+            let _ = connection.shutdown().await;
+            if let Some(listener) = listener {
+                let (mut open, _) = listener.accept().await.expect("open request");
+                let _ = open.read(&mut request).await.expect("read the open");
+            }
+        });
+
+        let session = match connect_or_spawn_session_at(
+            project.path(),
+            "open-after-close",
+            Some(std::process::id()),
+            &test_control_state(daemon_home.path()),
+        )
+        .await
+        {
+            Ok(session) => session,
+            Err(error) => panic!("open on the next daemon: {error:#}"),
+        };
+        stopping.await.expect("the stopping daemon answered once");
+        assert_eq!(session.port(), Some(next.port));
+        assert_eq!(next.state.health().session_count, 1);
+        let _ = next.shutdown_tx.send(());
+    }
+
+    /// #1115: an edit or `index_folder` still queued when its client gives up is
+    /// never run, so only the client's repeat has an effect.
+    #[tokio::test]
+    async fn a_queued_edit_whose_client_disconnected_is_not_run() {
+        for tool in ["insert_symbol", "index_folder"] {
+            a_queued_call_whose_client_disconnected_is_not_run(tool).await;
+        }
+    }
+
+    async fn a_queued_call_whose_client_disconnected_is_not_run(tool: &str) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let daemon_home = TempDir::new().expect("daemon home");
+        let project = project_dir("symforge-abandoned-edit");
+        let other = project_dir("symforge-abandoned-open");
+        let other_id = project_key(&canonical_project_root(other.path()).expect("canonical root"));
+        let file = project.path().join("src").join("lib.rs");
+        std::fs::write(&file, "pub fn anchor() {}\n").expect("source");
+        let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let state = Arc::clone(&handle.state);
+        let base_url = format!("http://127.0.0.1:{}", handle.port);
+        let http = authed_client(&handle);
+        let opened = http
+            .post(format!("{base_url}/v1/sessions/open"))
+            .json(&OpenProjectRequest {
+                project_root: project.path().display().to_string(),
+                client_name: "abandoned-edit".to_string(),
+                pid: None,
+            })
+            .send()
+            .await
+            .expect("open request")
+            .error_for_status()
+            .expect("open status")
+            .json::<OpenProjectResponse>()
+            .await
+            .expect("open body");
+
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let (held, is_held) = tokio::sync::oneshot::channel();
+        let gate_state = Arc::clone(&state);
+        let holder = tokio::spawn(async move {
+            gate_state
+                .governor
+                .execute_non_abortable("batch_edit", async move {
+                    held.send(()).expect("report the held write gate");
+                    let _ = released.await;
+                })
+                .await
+        });
+        is_held.await.expect("write gate held");
+
+        let edit = if tool == "index_folder" {
+            serde_json::json!({ "path": other.path().display().to_string() })
+        } else {
+            serde_json::json!({
+                "path": "src/lib.rs",
+                "name": "anchor",
+                "content": "pub fn inserted_once() {}",
+                "position": "after",
+            })
+        };
+        let path = format!("/v1/sessions/{}/tools/{tool}", opened.session_id);
+        let body = edit.to_string();
+        let mut abandoned = tokio::net::TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .expect("connect");
+        abandoned
+            .write_all(
+                format!(
+                    "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\n\
+                     Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    state.auth_token,
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("send the edit");
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !state
+                .governor
+                .snapshot()
+                .in_flight
+                .iter()
+                .any(|request| request.tool == tool)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the edit waits for the write gate");
+        // The daemon closes the connection once it has seen the client leave.
+        abandoned.shutdown().await.expect("leave");
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(60), abandoned.read_to_end(&mut answer))
+            .await
+            .expect("the daemon notices the disconnect");
+        assert!(answer.is_empty(), "the edit must still be queued");
+
+        drop(release);
+        holder.await.expect("gate holder").expect("gate released");
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while state.active_authenticated_requests.load(Ordering::Acquire) != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the abandoned call ends");
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read"),
+            "pub fn anchor() {}\n"
+        );
+        let active = || {
+            state.sessions.read()[&opened.session_id]
+                .active_project_id
+                .clone()
+        };
+        assert_eq!(active(), opened.project_id);
+        assert!(!state.projects.read().contains_key(&other_id));
+
+        let repeated = http
+            .post(format!("{base_url}{path}"))
+            .json(&edit)
+            .send()
+            .await
+            .expect("repeat request")
+            .text()
+            .await
+            .expect("repeat body");
+        if tool == "index_folder" {
+            assert_eq!(active(), other_id, "{repeated}");
+        } else {
+            let edited = std::fs::read_to_string(&file).expect("read");
+            assert_eq!(edited.matches("inserted_once").count(), 1, "{repeated}");
+        }
+        let _ = handle.shutdown_tx.send(());
+    }
+
+    /// #1115: an active project that cannot be opened again (a removed worktree, or
+    /// a folder inside a project another client opened) must not break every
+    /// recovery, nor move an edit that expected it to home. A read follows the
+    /// daemon to home; an edit without `project` waits for `index_folder`.
+    #[tokio::test]
+    async fn recovery_without_the_active_project_refuses_edits_until_index_folder() {
+        let _env_lock = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let _env_guard = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+        let home = project_dir("symforge-lost-active-home");
+        let source = home.path().join("src").join("home.rs");
+        std::fs::write(&source, "fn home_fn() {}\n").expect("source");
+        let home_id = project_key(&canonical_project_root(home.path()).expect("canonical home"));
+        let opened = project_dir("symforge-lost-active-opened");
+        let opened_source = opened.path().join("src").join("home.rs");
+        std::fs::write(&opened_source, "fn home_fn() {}\n").expect("source");
+        let deleted = project_dir("symforge-lost-active-deleted");
+        let deleted_root = canonical_project_root(deleted.path()).expect("canonical active");
+        deleted.close().expect("delete the active project");
+        let outer = project_dir("symforge-lost-active-outer");
+        let nested_root =
+            canonical_project_root(&outer.path().join("src")).expect("canonical nested");
+
+        let daemon = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        idle_open(&daemon.state, outer.path());
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("reserve a port");
+        let stopped_url = format!("http://{}", closed.local_addr().expect("address"));
+        drop(closed);
+        let stale_server = |lost: &Path| {
+            let client = DaemonSessionClient::new_for_test_at(
+                stopped_url.clone(),
+                home_id.clone(),
+                "session-gone".to_string(),
+                "home".to_string(),
+                test_control_state(daemon_home.path()),
+            )
+            .with_project_root(home.path().to_path_buf());
+            client.record_opened_root(lost.to_path_buf());
+            client.record_active_root(lost.to_path_buf());
+            crate::protocol::SymForgeServer::new_daemon_proxy(client)
+        };
+        let map = serde_json::json!({ "detail": "full", "project": null });
+        let named_map = serde_json::json!({ "detail": "full", "project": home_id });
+
+        for (lost, body) in [
+            (&deleted_root, "fn home_fn() { first(); }"),
+            (&nested_root, "fn home_fn() { second(); }"),
+        ] {
+            let edit = |project: Option<&str>| {
+                serde_json::json!({
+                    "path": "src/home.rs",
+                    "name": "home_fn",
+                    "new_body": body,
+                    "project": project,
+                })
+            };
+            let read_source = || std::fs::read_to_string(&source).expect("read");
+            let before = read_source();
+
+            let server = stale_server(lost);
+            let named = server.proxy_tool_call("get_repo_map", &named_map).await;
+            let named = named.expect("daemon answer");
+            assert!(named.contains("home.rs"), "{named}");
+
+            // `status` and `health` answer, also as the call that recovers.
+            for tool in ["status", "health", "health_compact"] {
+                let server = stale_server(lost);
+                for _ in 0..2 {
+                    let report = server.proxy_tool_call(tool, &serde_json::json!({})).await;
+                    let report = report.expect("daemon answer");
+                    assert!(!report.contains("project_routing"), "{tool}: {report}");
+                }
+            }
+
+            // No edit without `project` runs, however often it is sent.
+            let server = stale_server(lost);
+            for _ in 0..2 {
+                let refused = server
+                    .proxy_tool_call("replace_symbol_body", &edit(None))
+                    .await
+                    .expect("daemon answer");
+                assert!(refused.contains("Nothing was run"), "{refused}");
+                assert!(
+                    refused.contains(&format!("project='{home_id}'")),
+                    "{refused}"
+                );
+                assert_eq!(read_source(), before);
+            }
+            let client = server.daemon_client_slot().expect("client");
+            let client = client.read().await.clone();
+            for _ in 0..2 {
+                let start = client
+                    .check_before_script(Some(&project_key(lost)), Duration::from_secs(60), true)
+                    .await;
+                assert!(matches!(start, ScriptStart::Refused(_)), "{start:?}");
+                assert_eq!(client.active_project_id(), project_key(lost));
+            }
+
+            // A read names the change, runs nothing and follows it.
+            let told = server.proxy_tool_call("get_repo_map", &map).await;
+            let told = told.expect("daemon answer");
+            assert!(
+                told.contains("Nothing was run") && told.contains(&home_id),
+                "{told}"
+            );
+            assert!(!told.contains("home.rs"), "{told}");
+            let followed = server.proxy_tool_call("get_repo_map", &map).await;
+            let followed = followed.expect("daemon answer");
+            assert!(followed.contains("home.rs"), "{followed}");
+
+            // Reads go on there. Edits still do not, nor after a failed or an
+            // additive `index_folder`.
+            let open = async |root: &Path, add: Option<bool>| {
+                server
+                    .index_folder(Parameters(IndexFolderInput {
+                        path: root.display().to_string(),
+                        idempotency_key: None,
+                        add,
+                        allow_protected_root: None,
+                    }))
+                    .await
+            };
+            let failed = open(&deleted_root, None).await;
+            assert!(!failed.starts_with("Indexed "), "{failed}");
+            let added = open(opened.path(), Some(true)).await;
+            assert!(added.starts_with("Indexed "), "{added}");
+            let refused = server
+                .proxy_tool_call("replace_symbol_body", &edit(None))
+                .await
+                .expect("answer");
+            assert!(
+                refused.contains("Nothing was run")
+                    && refused.contains(&format!("project='{home_id}'"))
+                    && refused.contains(&project_key(lost)),
+                "{refused}"
+            );
+            assert_eq!(read_source(), before);
+
+            let applied = server
+                .proxy_tool_call("replace_symbol_body", &edit(Some(&home_id)))
+                .await;
+            let edited = read_source();
+            assert!(edited.contains(body), "{applied:?}");
+
+            let activated = open(opened.path(), None).await;
+            assert!(activated.starts_with("Indexed "), "{activated}");
+            let applied = server
+                .proxy_tool_call("replace_symbol_body", &edit(None))
+                .await;
+            let opened_now = std::fs::read_to_string(&opened_source).expect("read");
+            assert!(opened_now.contains(body), "{applied:?}");
+            assert_eq!(read_source(), edited);
+        }
+        let _ = daemon.shutdown_tx.send(());
+    }
+
+    /// A proxy whose daemon is gone and whose session had `known` open besides
+    /// `home`; the last one is active when `activated`.
+    async fn proxy_without_a_daemon(
+        daemon_home: &Path,
+        home: &Path,
+        known: &Path,
+        activated: bool,
+    ) -> crate::protocol::SymForgeServer {
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("reserve a port");
+        let client = DaemonSessionClient::new_for_test_at(
+            format!("http://{}", closed.local_addr().expect("address")),
+            project_key(home),
+            "session-gone".to_string(),
+            "home".to_string(),
+            test_control_state(daemon_home),
+        )
+        .with_project_root(home.to_path_buf());
+        client.record_opened_root(known.to_path_buf());
+        if activated {
+            client.record_active_root(known.to_path_buf());
+        }
+        crate::protocol::SymForgeServer::new_daemon_proxy(client)
+    }
+
+    /// Points the proxy at an address where no daemon answers.
+    async fn lose_the_daemon(server: &crate::protocol::SymForgeServer) {
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("reserve a port");
+        let client = server.daemon_client_slot().expect("client");
+        client.write().await.base_url = format!("http://{}", closed.local_addr().expect("address"));
+    }
+
+    fn additive_index_folder(root: &Path) -> Parameters<IndexFolderInput> {
+        let mut input = default_index_folder(root);
+        input.0.add = Some(true);
+        input
+    }
+
+    fn default_index_folder(root: &Path) -> Parameters<IndexFolderInput> {
+        Parameters(IndexFolderInput {
+            path: root.display().to_string(),
+            idempotency_key: None,
+            add: None,
+            allow_protected_root: None,
+        })
+    }
+
+    /// #1115: a client whose home folder was deleted keeps its other projects
+    /// after an idle stop, and home stays home.
+    #[tokio::test]
+    async fn a_deleted_home_does_not_stop_the_recovery_of_the_other_projects() {
+        let _env_lock = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let _env_guard = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+        let home = project_dir("symforge-deleted-home");
+        let home_root = canonical_project_root(home.path()).expect("canonical home");
+        let home_id = project_key(&home_root);
+        home.close().expect("delete home");
+        let sibling = project_dir("symforge-deleted-home-sibling");
+        let sibling_source = sibling.path().join("src").join("sibling.rs");
+        std::fs::write(&sibling_source, "fn target() {}\n").expect("source");
+        let sibling_root = canonical_project_root(sibling.path()).expect("canonical sibling");
+        let opened = project_dir("symforge-deleted-home-opened");
+        let opened_source = opened.path().join("src").join("sibling.rs");
+        std::fs::write(&opened_source, "fn target() {}\n").expect("source");
+        let daemon = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let edit = serde_json::json!({
+            "path": "src/sibling.rs",
+            "name": "target",
+            "new_body": "fn target() { edited(); }",
+            "project": null,
+        });
+
+        for activated in [true, false] {
+            let server =
+                proxy_without_a_daemon(daemon_home.path(), &home_root, &sibling_root, activated)
+                    .await;
+            let project = (!activated).then(|| project_key(&sibling_root));
+            let map = serde_json::json!({ "detail": "full", "project": project });
+            let served = server.proxy_tool_call("get_repo_map", &map).await;
+            let served = served.expect("daemon answer");
+            assert!(served.contains("sibling.rs"), "{served}");
+            {
+                let client = server.daemon_client_slot().expect("client");
+                let client = client.read().await;
+                assert_eq!(client.project_id(), home_id);
+                assert_eq!(client.project_root(), Some(home_root.as_path()));
+            }
+
+            if !activated {
+                // Home was active, so nothing says where this edit belongs.
+                let refused = server
+                    .proxy_tool_call("replace_symbol_body", &edit)
+                    .await
+                    .expect("daemon answer");
+                assert!(
+                    refused.contains("Nothing was run") && refused.contains(&home_id),
+                    "{refused}"
+                );
+            }
+            let indexed = server
+                .index_folder(default_index_folder(opened.path()))
+                .await;
+            assert!(indexed.starts_with("Indexed "), "{indexed}");
+        }
+        let server =
+            proxy_without_a_daemon(daemon_home.path(), &home_root, &sibling_root, false).await;
+        let indexed = server
+            .index_folder(default_index_folder(opened.path()))
+            .await;
+        assert!(indexed.starts_with("Indexed "), "{indexed}");
+        let applied = server.proxy_tool_call("replace_symbol_body", &edit).await;
+        let edited = std::fs::read_to_string(&opened_source).expect("read");
+        assert!(edited.contains("edited()"), "{applied:?}");
+        assert_eq!(
+            std::fs::read_to_string(&sibling_source).expect("read"),
+            "fn target() {}\n"
+        );
+
+        // With nothing left to open there is still a session, which says why.
+        let reopened = daemon
+            .state
+            .open_session_with_projects(OpenSessionRequest {
+                open: OpenProjectRequest {
+                    project_root: home_root.display().to_string(),
+                    client_name: "nothing-left".to_string(),
+                    pid: None,
+                },
+                previous: PreviousProjects {
+                    known_roots: vec![home_root.join("inside").display().to_string()],
+                    ..Default::default()
+                },
+            })
+            .expect("the session opens");
+        assert_eq!(reopened.active_project_id, Some(home_id));
+        let refused = daemon
+            .state
+            .runtime_for_target(&reopened.opened.session_id, None)
+            .err()
+            .expect("home is gone");
+        assert!(refused.contains("no longer exists"), "{refused}");
+        let _ = daemon.shutdown_tx.send(());
+    }
+
+    /// #1115: a client that only ever had its home folder can go on elsewhere
+    /// after that folder was deleted while no daemon ran.
+    #[tokio::test]
+    async fn a_client_with_only_a_deleted_home_can_open_another_folder() {
+        let _env_lock = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let _env_guard = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+        let home = project_dir("symforge-only-home");
+        let home_root = canonical_project_root(home.path()).expect("canonical home");
+        home.close().expect("delete home");
+        let other = project_dir("symforge-only-home-other");
+        let other_source = other.path().join("src").join("other.rs");
+        std::fs::write(&other_source, "fn target() {}\n").expect("source");
+        let other_id = project_key(&canonical_project_root(other.path()).expect("canonical"));
+        let daemon = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        // Home is never recorded as an opened root.
+        let server =
+            proxy_without_a_daemon(daemon_home.path(), &home_root, &home_root, false).await;
+        let map =
+            |project: Option<&str>| serde_json::json!({ "detail": "full", "project": project });
+
+        let told = server.proxy_tool_call("get_repo_map", &map(None)).await;
+        let told = told.expect("daemon answer");
+        assert!(
+            told.contains("no longer exists") && told.contains(&normalized_path_string(&home_root)),
+            "{told}"
+        );
+
+        let added = server
+            .index_folder(additive_index_folder(other.path()))
+            .await;
+        assert!(added.starts_with("Indexed "), "{added}");
+        let served = server
+            .proxy_tool_call("get_repo_map", &map(Some(&other_id)))
+            .await
+            .expect("daemon answer");
+        assert!(served.contains("other.rs"), "{served}");
+
+        let edit = serde_json::json!({
+            "path": "src/other.rs",
+            "name": "target",
+            "new_body": "fn target() { edited(); }",
+            "project": null,
+        });
+        let refused = server
+            .proxy_tool_call("replace_symbol_body", &edit)
+            .await
+            .expect("daemon answer");
+        assert!(refused.contains("Nothing was run"), "{refused}");
+        assert_eq!(
+            std::fs::read_to_string(&other_source).expect("read"),
+            "fn target() {}\n"
+        );
+        let _ = daemon.shutdown_tx.send(());
+    }
+
+    /// #1115: once a reconnect restores the lost project, edits run there again.
+    #[tokio::test]
+    async fn a_restored_active_project_is_no_longer_reported_lost() {
+        let _env_lock = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let _env_guard = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+        let home = project_dir("symforge-restored-active-home");
+        let home_root = canonical_project_root(home.path()).expect("canonical home");
+        let parent = TempDir::with_prefix("symforge-restored-active").expect("parent");
+        let active = parent.path().join("active");
+        let source = active.join("src").join("a.rs");
+        std::fs::create_dir_all(active.join("src")).expect("active dir");
+        std::fs::write(&source, "fn target() {}\n").expect("source");
+        let active_root = canonical_project_root(&active).expect("canonical active");
+        let daemon = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let server =
+            proxy_without_a_daemon(daemon_home.path(), &home_root, &active_root, true).await;
+        let away = parent.path().join("away");
+        std::fs::rename(&active, &away).expect("move the folder away");
+
+        let edit = serde_json::json!({
+            "path": "src/a.rs",
+            "name": "target",
+            "new_body": "fn target() { edited(); }",
+            "project": null,
+        });
+        let refused = server
+            .proxy_tool_call("replace_symbol_body", &edit)
+            .await
+            .expect("daemon answer");
+        assert!(
+            refused.contains("is no longer the active project"),
+            "{refused}"
+        );
+
+        std::fs::rename(&away, &active).expect("move the folder back");
+        lose_the_daemon(&server).await;
+        let applied = server.proxy_tool_call("replace_symbol_body", &edit).await;
+        let edited = std::fs::read_to_string(&source).expect("read");
+        assert!(edited.contains("edited()"), "{applied:?}");
+        let client = server.daemon_client_slot().expect("client");
+        let client = client.read().await.clone();
+        let start = client
+            .check_before_script(
+                Some(&project_key(&active_root)),
+                Duration::from_secs(60),
+                true,
+            )
+            .await;
+        assert!(matches!(start, ScriptStart::Ready), "{start:?}");
+        let _ = daemon.shutdown_tx.send(());
+    }
+
+    /// #1115: a folder that replaced the active project's root while no daemon ran
+    /// is not taken for that project.
+    #[tokio::test]
+    async fn an_active_root_replaced_while_no_daemon_ran_needs_index_folder() {
+        let _env_lock = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let _env_guard = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+        let home = project_dir("symforge-replaced-active-home");
+        let home_root = canonical_project_root(home.path()).expect("canonical home");
+        let daemon = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        for open in [default_index_folder, additive_index_folder] {
+            let parent = TempDir::with_prefix("symforge-replaced-active").expect("parent");
+            let active = parent.path().join("active");
+            let write_active = || {
+                std::fs::create_dir_all(active.join("src")).expect("active dir");
+                std::fs::write(active.join("src").join("a.rs"), "fn target() {}\n")
+                    .expect("source");
+            };
+            write_active();
+            let active_root = canonical_project_root(&active).expect("canonical active");
+            let server =
+                proxy_without_a_daemon(daemon_home.path(), &home_root, &active_root, true).await;
+            std::fs::rename(&active, parent.path().join("before")).expect("move the old folder");
+            write_active();
+
+            let edit = serde_json::json!({
+                "path": "src/a.rs",
+                "name": "target",
+                "new_body": "fn target() { edited(); }",
+                "project": null,
+            });
+            let source = || std::fs::read_to_string(active.join("src").join("a.rs")).expect("read");
+            let refused = server
+                .proxy_tool_call("replace_symbol_body", &edit)
+                .await
+                .expect("daemon answer");
+            assert!(refused.contains("replaced by another folder"), "{refused}");
+            assert_eq!(source(), "fn target() {}\n");
+
+            let indexed = server.index_folder(open(&active)).await;
+            assert!(indexed.starts_with("Indexed "), "{indexed}");
+            // The next recovery takes the folder that was opened.
+            lose_the_daemon(&server).await;
+            let applied = server.proxy_tool_call("replace_symbol_body", &edit).await;
+            assert!(source().contains("edited()"), "{applied:?}");
+        }
+        let _ = daemon.shutdown_tx.send(());
+    }
+
     #[test]
     fn project_instance_load_consumes_exported_team_artifact() {
         // A teammate who just `git clone`d has `.symforge/index.bin.zst` (the
@@ -14188,6 +15803,136 @@ mod tests {
             .project_name
             .clone();
         (id, name)
+    }
+
+    /// #1115: a new session gets the previous one's projects without loading any
+    /// but the active one, which is joined as it is when another session has it.
+    #[test]
+    fn a_reopened_session_restores_the_active_project_and_only_records_the_others() {
+        let state = DaemonState::new();
+        let home = project_dir("symforge-restore-home");
+        let active = project_dir("symforge-restore-active");
+        let sibling = project_dir("symforge-restore-sibling");
+        std::fs::write(sibling.path().join("src").join("s.rs"), "fn s() {}\n").expect("source");
+        let other = idle_open(&state, active.path());
+        let generation = idle_generation(&state, &other.project_id);
+
+        let request = |active_root: Option<&Path>| {
+            serde_json::from_value::<OpenSessionRequest>(serde_json::json!({
+                "project_root": home.path().display().to_string(),
+                "client_name": "restore",
+                "pid": null,
+                "known_roots": [
+                    home.path().display().to_string(),
+                    active.path().display().to_string(),
+                    sibling.path().display().to_string(),
+                    home.path().join("missing").display().to_string(),
+                ],
+                "active_root": active_root.map(|root| root.display().to_string()),
+            }))
+            .expect("request")
+        };
+        let reopened = state
+            .open_session_with_projects(request(Some(active.path())))
+            .expect("reopen");
+        let session_id = reopened.opened.session_id.as_str();
+        assert_eq!(
+            reopened.active_project_id.as_deref(),
+            Some(other.project_id.as_str())
+        );
+        assert_eq!(
+            state.sessions.read()[session_id].active_project_id,
+            other.project_id
+        );
+        assert!(idle_is_open(&state, session_id, &other.project_id));
+        assert_eq!(idle_generation(&state, &other.project_id), generation);
+
+        let sibling_root = canonical_project_root(sibling.path()).expect("canonical sibling");
+        let sibling_id = project_key(&sibling_root);
+        assert!(!idle_is_open(&state, session_id, &sibling_id));
+        assert_eq!(state.sessions.read()[session_id].unbound_projects.len(), 1);
+        assert!(!state.projects.read().contains_key(&sibling_id));
+        let name = sibling_root.file_name().and_then(|name| name.to_str());
+        let runtime = state
+            .runtime_for_target(session_id, name)
+            .expect("the sibling opens by name");
+        assert_eq!(runtime.project_id, sibling_id);
+
+        // No active project, a deleted one, and one inside an open project.
+        let nested = active.path().join("src");
+        for lost in [None, Some(home.path().join("missing")), Some(nested)] {
+            let at_home = state
+                .open_session_with_projects(request(lost.as_deref()))
+                .expect("the session opens on home");
+            assert_eq!(
+                state.sessions.read()[&at_home.opened.session_id].active_project_id,
+                at_home.opened.project_id
+            );
+            assert_eq!(at_home.active_project_id, Some(at_home.opened.project_id));
+        }
+    }
+
+    /// #1115: restoring a large active project must not hold the session open. The
+    /// only blocking thread is the caller's, so the load cannot finish in time.
+    #[test]
+    fn a_reopened_session_does_not_wait_for_a_long_load_of_its_active_project() {
+        let state = Arc::new(DaemonState::new());
+        let home = project_dir("symforge-restore-budget-home");
+        let active = project_dir("symforge-restore-budget-active");
+        std::fs::write(active.path().join("src").join("a.rs"), "fn a() {}\n").expect("source");
+        idle_open(&state, home.path());
+        let request: OpenSessionRequest = serde_json::from_value(serde_json::json!({
+            "project_root": home.path().display().to_string(),
+            "client_name": "restore-budget",
+            "pid": null,
+            "active_root": active.path().display().to_string(),
+        }))
+        .expect("request");
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let reopening = Arc::clone(&state);
+        let loading = runtime
+            .block_on(runtime.spawn_blocking(move || {
+                let reopened = reopening
+                    .open_session_with_projects(request)
+                    .expect("reopen");
+                let id = reopened.active_project_id.expect("active project");
+                let slot = reopening.projects.read()[&id].clone();
+                slot.metadata.read().index_loading()
+            }))
+            .expect("reopening task");
+        assert!(
+            loading,
+            "the open must answer while the project still loads"
+        );
+        runtime.shutdown_background();
+    }
+
+    /// The restore fields are optional on both sides of the wire.
+    #[test]
+    fn session_open_messages_stay_compatible_with_older_builds() {
+        let old_request = serde_json::json!({
+            "project_root": "/p", "client_name": "old", "pid": 7
+        });
+        let request: OpenSessionRequest =
+            serde_json::from_value(old_request.clone()).expect("an older client's request");
+        assert_eq!(serde_json::to_value(&request).unwrap(), old_request);
+
+        let old_response = serde_json::json!({
+            "project_id": "p", "session_id": "s", "project_name": "n",
+            "canonical_root": "/p", "session_count": 1
+        });
+        let mut response: OpenSessionResponse =
+            serde_json::from_value(old_response).expect("an older daemon's answer");
+        assert_eq!(response.active_project_id, None);
+        response.active_project_id = Some("p".to_string());
+        let sent = serde_json::to_value(&response).unwrap();
+        serde_json::from_value::<OpenProjectResponse>(sent).expect("read by an older client");
     }
 
     fn idle_backdate(state: &DaemonState, session_id: &str, project_id: &str) {
@@ -15835,7 +17580,7 @@ mod tests {
             .err()
             .expect("the root was replaced");
         assert!(
-            refused.contains("was replaced") && refused.contains("index_folder(path="),
+            refused.contains("was replaced") && refused.contains(", add=True). Otherwise"),
             "{refused}"
         );
 
@@ -16226,7 +17971,7 @@ mod tests {
             assert!(
                 answer.starts_with("Error: project_routing: ")
                     && answer.contains("no longer exists")
-                    && answer.contains("index_folder(path="),
+                    && answer.contains(", add=True). Otherwise"),
                 "{tool}: {answer}"
             );
         }
@@ -16246,7 +17991,11 @@ mod tests {
             );
         }
         let inventory = call("status", serde_json::json!({ "detail": "projects" })).await;
-        assert!(inventory.contains("state=root-gone"), "{inventory}");
+        assert!(
+            inventory.contains("state=root-gone")
+                && inventory.contains(", add=True) opens it again"),
+            "{inventory}"
+        );
 
         let moved = state
             .active_project_other_than(session_id, &opened.project_id)
@@ -23587,9 +25336,10 @@ mod tests {
         let _env_lock = env_lock().await;
         let empty_home = TempDir::new().expect("empty home");
         let _env_guard = EnvVarGuard::set("SYMFORGE_HOME", empty_home.path());
-        let error = ensure_daemon_running_at(&test_control_state(empty_home.path()))
-            .await
-            .expect_err("no daemon + no spawn must error");
+        let error =
+            ensure_daemon_running_at(&test_control_state(empty_home.path()), DAEMON_READY_TIMEOUT)
+                .await
+                .expect_err("no daemon + no spawn must error");
         assert!(
             error.to_string().contains("auto-spawn is disabled"),
             "ensure_daemon_running must fail fast without spawning: {error}"
@@ -23611,9 +25361,14 @@ mod tests {
             executable_path: current_daemon_identity().executable_path,
         };
 
-        let error = ensure_daemon_running_as(&test_control_state(daemon_home.path()), &older, None)
-            .await
-            .expect_err("an older identity must not take over");
+        let error = ensure_daemon_running_as(
+            &test_control_state(daemon_home.path()),
+            &older,
+            None,
+            DAEMON_READY_TIMEOUT,
+        )
+        .await
+        .expect_err("an older identity must not take over");
 
         assert!(
             error.to_string().contains("newer symforge daemon"),
@@ -23835,13 +25590,21 @@ mod tests {
 
         // A routed read through the stale proxy: the first attempt fails, the
         // reconnect discovers the replacement, reopens home + B, verifies ids,
-        // and the retry serves B.
-        let map_b_input = serde_json::from_value(serde_json::json!({
-            "detail": "full",
-            "project": project_b_id,
-        }))
-        .expect("map input");
-        let map_b = server.get_repo_map(Parameters(map_b_input)).await;
+        // and the retry serves B. B loads on this first use, so the first answers
+        // may say that it is loading.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let map_b = loop {
+            let map_b_input = serde_json::from_value(serde_json::json!({
+                "detail": "full",
+                "project": project_b_id,
+            }))
+            .expect("map input");
+            let answer = server.get_repo_map(Parameters(map_b_input)).await;
+            if !answer.starts_with("Index is loading") || Instant::now() >= deadline {
+                break answer;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
         assert!(
             map_b.contains("new.rs") && !map_b.contains("old.rs"),
             "explicit B must remain routable after reconnect: {map_b}"
@@ -24030,18 +25793,20 @@ mod tests {
                 "a".to_string(),
             )
         };
-        let refusal = client(address.port())
-            .active_project_refusal("project-a", Duration::from_millis(500))
-            .await
-            .expect("a silent daemon must be refused");
-        assert!(refusal.contains("Nothing was run"), "{refusal}");
-        drop(listener);
-        assert_eq!(
-            client(address.port())
-                .active_project_refusal("project-a", Duration::from_secs(5))
-                .await,
-            None
+        let start = client(address.port())
+            .check_before_script(Some("project-a"), Duration::from_millis(500), false)
+            .await;
+        assert!(
+            matches!(&start, ScriptStart::Refused(refusal) if refusal.contains("Nothing was run")),
+            "{start:?}"
         );
+        drop(listener);
+        for expected in [Some("project-a"), None] {
+            let start = client(address.port())
+                .check_before_script(expected, Duration::from_secs(5), false)
+                .await;
+            assert!(matches!(start, ScriptStart::Unreachable(_)), "{start:?}");
+        }
     }
 
     /// Carried Slice 3 residual (T037 / 020:T072, frozen 028 edge case): a
@@ -28743,6 +30508,16 @@ mod tests {
     /// the daemon restarted.
     #[test]
     fn a_failed_background_load_is_retried_by_the_next_open() {
+        retry_a_failed_background_load(false);
+    }
+
+    /// The same for a session that gets the project back as its active one.
+    #[test]
+    fn a_failed_background_load_is_retried_by_a_restore() {
+        retry_a_failed_background_load(true);
+    }
+
+    fn retry_a_failed_background_load(restored: bool) {
         let project = project_dir("symforge-daemon-retry");
         std::fs::write(project.path().join("src").join("a.rs"), "pub fn a() {}\n")
             .expect("write source");
@@ -28779,16 +30554,31 @@ mod tests {
         runtime.block_on(async {
             let opener = Arc::clone(&state);
             let root = project.path().display().to_string();
-            tokio::task::spawn_blocking(move || {
-                opener.open_project_session(OpenProjectRequest {
-                    project_root: root,
-                    client_name: "codex".to_string(),
-                    pid: Some(200),
+            let home = project_dir("symforge-daemon-retry-home");
+            let home_root = home.path().display().to_string();
+            let reopened = tokio::task::spawn_blocking(move || {
+                let (project_root, active_root) = if restored {
+                    (home_root, Some(root))
+                } else {
+                    (root, None)
+                };
+                opener.open_session_with_projects(OpenSessionRequest {
+                    open: OpenProjectRequest {
+                        project_root,
+                        client_name: "codex".to_string(),
+                        pid: Some(200),
+                    },
+                    previous: PreviousProjects {
+                        known_roots: Vec::new(),
+                        active_root,
+                        active_root_key: None,
+                    },
                 })
             })
             .await
             .expect("join")
             .expect("second open");
+            assert_eq!(reopened.active_project_id.as_ref(), Some(&first.project_id));
             let published = wait_until_published(&index, |published| {
                 published.file_count == 2 && published.local_empty_reason.is_none()
             })

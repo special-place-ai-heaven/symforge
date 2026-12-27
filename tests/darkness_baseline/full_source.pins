@@ -62,7 +62,7 @@ cc79c99d32aae0b565f0e3afe276405f86711fa4369f27886ad5b9b82e26c1be  codemode/runne
 
 371981b6ba6e25774abae058deec8ea039b3b01f067d08a83bea8c3879c06489  codemode/value.rs
 
-f09eb08a0a0a402a2383aba8a7511a313c53971aeca8cb8b63306ef6832c454f  daemon.rs
+f3fbb77bc19f1be653e6d54a5780a963009770998fd14668ba5c59b9f24022cb  daemon.rs
 
 30a0dc7038a6a194b2937adc667bf223f06f52779b2e49a28f8c111218bccb55  discovery/mod.rs
 
@@ -538,11 +538,11 @@ b3a33c9e3fe095810aaa6ffb6ba477dbe68811593ae687c28219078d1e2de0ff  protocol/ccr.r
 
 0f188f34cfe1bd81085893403ba646b994c1e29e5c3c514b737a33bd7c8aa3b2  protocol/claim_provenance.rs
 
-1bd0b69263522f512444076e7f5e602276b0623d2aa20aee6c79a3462c4c6ca5  protocol/code_mode_tools.rs
+f0fd96704e5f20b98c2b9c226fa75c63af096e3f14960d59eb521acfdfbb4890  protocol/code_mode_tools.rs
 
 c0e9d9801b08df63b39366eb24fb8d0c69ee329f796c7a8c2c468b088b8785cd  protocol/conventions.rs
 
-834ffe50aa2d498786f843211f2bdb1bfc7f0742bdbb4fb3f5fa85848487e45a  protocol/deferred_stdio.rs
+811ffedc70a64ba7e15f4a00e6e999d2fe46bf07609bad96eeef340529df962b  protocol/deferred_stdio.rs
 
 4f378c4c190c6f96c6b88537171c223b7806fc89d81087bb2d94f497c62f2bdf  protocol/edit.rs
 
@@ -572,7 +572,7 @@ d0d7c6f216f3019eb748be589506fe132e876774e1a36499e92c54c68e436bb2  protocol/knowl
 
 fb8d3001da482e94e2232328d2319dfe03ca5862ba3f0ee52777d9ba7c364e5c  protocol/knowledge_search.rs
 
-4a0a5870ca456ec334158c363175cd897e6ca475e82c8b2788d84931f6ed1cd8  protocol/mod.rs
+3b1ea6ad1b41dc78c91acb8dfa2bb237ea7636a90cccce4e1fcbef166da14028  protocol/mod.rs
 
 82d82bb30549478ff48a6efd671cf6e2a6abdf9f5bfb7a490fc38f232bf9654e  protocol/prompts.rs
 
@@ -604,7 +604,7 @@ f2a81ae06d5917fc2efc8545d3bffc289370092ea77cc4f93cbdf685c866d274  protocol/sessi
 
 ea8af001eb43ac3050dac1b976cfe2046206f862f17c70decb3ce600e77c0ba1  protocol/tool_contract.rs
 
-2d8d6e71e2d9a2152fc3ab64b109f2e5482eb9338ff68a7879deedf4f0a71db3  protocol/tools.rs
+c804694dfdc55ac19282da165d5c3ffa0773934479c211927ccaed42f32d210f  protocol/tools.rs
 
 0eb7dcca3abac8755b17029b1c5330405770e49b5535c7e5bba1947cd277b853  protocol/tools/tests/find_references.rs
 

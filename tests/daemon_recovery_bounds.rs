@@ -964,12 +964,6 @@ async fn run_stall_case(code_mode: bool, stall: &'static str) -> Result<(), Stri
             RuleAction::Delay(STALL_DELAY),
             1,
         ),
-        "sibling_restore" => harness.relay.add_rule(
-            "POST",
-            PathMatch::EndsWith("/tools/index_folder".to_string()),
-            RuleAction::Delay(STALL_DELAY),
-            1,
-        ),
         "stale_close" => harness.relay.add_rule(
             "DELETE",
             PathMatch::StartsWith("/v1/sessions/".to_string()),
@@ -1022,7 +1016,8 @@ async fn slow_recovery_phases_return_bounded_retryable_results_and_later_read_re
     let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
 
     let mut failures = Vec::new();
-    for stall in ["session_open", "sibling_restore", "stale_close"] {
+    // The session open also restores the previous projects.
+    for stall in ["session_open", "stale_close"] {
         for code_mode in [false, true] {
             if let Err(error) = run_stall_case(code_mode, stall).await {
                 failures.push(error);
@@ -1100,8 +1095,8 @@ async fn concurrent_callers_share_one_recovery_and_both_answer_truthfully() {
             "concurrent callers must share one recovery session open; entries={entries:?}"
         );
         assert_eq!(
-            restores, 1,
-            "concurrent callers must share one sibling restore; entries={entries:?}"
+            restores, 0,
+            "recovery must not index the sibling again; entries={entries:?}"
         );
         let _ = count_session_closes(&entries);
     }
@@ -1228,7 +1223,8 @@ async fn run_keyless_index_folder_joining_recovery(force_slow_recovery: bool) {
     let _autospawn = stel_surface_env::EnvVarGuard::set("SYMFORGE_DAEMON_AUTOSPAWN", "on");
     // Default run has the recovery delay seam OFF and exercises the normal
     // dead-endpoint recovery path. Only the explicitly forced variant below
-    // holds shared recovery past the reader's 2500 ms budget; keyless
+    // holds shared recovery past the 2500 ms a reader gives a stalled daemon.
+    // The replacement has another port, so the readers wait it out; keyless
     // index_folder joins that recovery by design (30 s write budget).
     let _recovery_delay = if force_slow_recovery {
         stel_surface_env::EnvVarGuard::set(
@@ -1304,6 +1300,7 @@ async fn run_keyless_index_folder_joining_recovery(force_slow_recovery: bool) {
         ));
     }
     let mut bounded_timeouts = Vec::new();
+    let mut still_loading = Vec::new();
     for (index, (read, elapsed)) in replies.iter().take(7).enumerate() {
         let direct_ok = read.text.contains("sibling_target")
             && read.text.contains("src/lib.rs")
@@ -1316,6 +1313,12 @@ async fn run_keyless_index_folder_joining_recovery(force_slow_recovery: bool) {
                     "sibling read {index} took {elapsed:?}, limit {recovery_bound:?}"
                 ));
             }
+        } else if read.text.contains("Index is loading")
+            && !read.text.contains("home_target")
+            && *elapsed <= recovery_bound
+        {
+            // The sibling loads on its first use after the recovery.
+            still_loading.push(index);
         } else if let Some(problem) =
             bounded_retryable_problem(read, &b_id, *elapsed, recovery_bound)
         {
@@ -1326,15 +1329,23 @@ async fn run_keyless_index_folder_joining_recovery(force_slow_recovery: bool) {
             bounded_timeouts.push(index);
         }
     }
-    if force_slow_recovery && bounded_timeouts.is_empty() {
-        failures
-            .push("forced recovery delay did not exercise a bounded retryable refusal".to_string());
+    if force_slow_recovery && !bounded_timeouts.is_empty() {
+        failures.push(format!(
+            "sibling reads {bounded_timeouts:?} gave up although another daemon was recorded"
+        ));
     }
+    bounded_timeouts.extend(still_loading);
     let recovery_retry = if bounded_timeouts.is_empty() {
         None
     } else {
         let started = Instant::now();
-        let later = harness.read_direct(Some(b_id.clone())).await;
+        let later = loop {
+            let reply = harness.read_direct(Some(b_id.clone())).await;
+            if !reply.text.contains("Index is loading") || started.elapsed() >= recovery_bound {
+                break reply;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
         Some((later, started.elapsed(), bounded_timeouts))
     };
     let projects = harness
@@ -1389,7 +1400,7 @@ async fn keyless_index_folder_joining_recovery_has_no_lock_inversion_and_complet
 }
 
 #[tokio::test]
-async fn keyless_index_folder_forced_slow_recovery_keeps_truthful_refusal_and_completes() {
+async fn keyless_index_folder_forced_slow_recovery_is_waited_for_and_completes() {
     run_keyless_index_folder_joining_recovery(true).await;
 }
 
@@ -1428,7 +1439,16 @@ async fn run_active_project_after_replacement(extra_b_files: usize) {
     harness.daemon = Some(replacement);
 
     let started = std::time::Instant::now();
-    let after = harness.read_direct(None).await;
+    // The replacement restores B in the background, so a read may first be told
+    // that B is loading. The answer that ends the load decides.
+    let after = loop {
+        let reply = harness.read_direct(None).await;
+        let loading = reply.is_error && reply.text.starts_with("Index is loading");
+        if !loading || started.elapsed() > Duration::from_secs(60) {
+            break reply;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
     let elapsed = started.elapsed();
     let status_after = harness.mcp.call("status", json!({})).await;
     eprintln!(
@@ -1489,41 +1509,60 @@ async fn harness_with_unseen_activation() -> Harness {
 }
 
 /// #1114: after an unseen project switch, the first call without `project` runs
-/// nothing and names the new project. The next one uses the project that
-/// `status` reports as active, also after the daemon is replaced.
+/// nothing and names the new project. Once a read was refused, the next call uses
+/// the project that `status` reports as active, also after the daemon is
+/// replaced. #1115: a refused edit does not switch, so its repeat is refused too.
 #[tokio::test]
-async fn an_unseen_project_switch_is_refused_once_before_anything_runs() {
+async fn an_unseen_project_switch_is_refused_before_anything_runs() {
     let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
     let _surface = stel_surface_env::set_symforge_surface("full");
     let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
     let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
 
-    for (tool, arguments) in [
-        ("find_references", json!({"name": "home_target"})),
+    for (tool, arguments, writes) in [
+        ("find_references", json!({"name": "home_target"}), false),
         (
             "insert_symbol",
             json!({"path": "src/home.rs", "name": "home_target", "content": "pub fn added() {}"}),
+            true,
         ),
         (
             "code_execute",
             json!({"code": "find_references(name=\"home_target\")"}),
+            false,
+        ),
+        (
+            "code_execute",
+            json!({"code": "batch_insert(content=\"pub fn added() {}\", position=\"after\", targets=[])"}),
+            true,
         ),
     ] {
         let mut harness = harness_with_unseen_activation().await;
         let home_file = harness.a_dir.join("src/home.rs");
         let before = std::fs::read_to_string(&home_file).expect("home source");
 
-        let first = harness.mcp.call(tool, arguments).await;
-        assert!(
-            first.is_error && first.text.contains("Nothing was run"),
-            "{tool} must refuse: {}",
-            first.text
-        );
-        assert!(
-            first.text.contains("b_sibling"),
-            "{tool} must name the new project: {}",
-            first.text
-        );
+        let attempts = if writes { 2 } else { 1 };
+        for _ in 0..attempts {
+            let refused = harness.mcp.call(tool, arguments.clone()).await;
+            assert!(
+                refused.is_error && refused.text.contains("Nothing was run"),
+                "{tool} must refuse: {}",
+                refused.text
+            );
+            assert!(
+                refused.text.contains("b_sibling"),
+                "{tool} must name the new project: {}",
+                refused.text
+            );
+        }
+        if writes {
+            let read = harness.read_direct(None).await;
+            assert!(
+                read.is_error && read.text.contains("Nothing was run"),
+                "a read after {tool} must name the switch: {}",
+                read.text
+            );
+        }
         assert_eq!(
             std::fs::read_to_string(&home_file).expect("home source"),
             before,
@@ -1562,6 +1601,72 @@ async fn an_unseen_project_switch_is_refused_once_before_anything_runs() {
             tokio::time::sleep(Duration::from_millis(200)).await;
         };
         assert_b_references(&after, "a read after the daemon was replaced");
+        harness.finish().await;
+    }
+}
+
+/// #1115: after a lost active project a script that only runs `index_folder` works,
+/// as the first call or after a read followed the daemon, and edits without
+/// `project` work again only after it.
+#[tokio::test]
+async fn an_index_folder_script_ends_the_refusal_of_edits() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::set(
+        "SYMFORGE_TOOLS",
+        "code_execute,index_folder,insert_symbol,batch_insert,find_references",
+    );
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+
+    for read_first in [false, true] {
+        let mut harness = harness_with_unseen_activation().await;
+        let opened = TempDir::new().expect("opened project");
+        write_fixture(opened.path(), "src/lib.rs", "pub fn sibling_target() {}\n");
+        let insert = json!({
+            "path": "src/lib.rs",
+            "name": "sibling_target",
+            "content": "pub fn added() {}",
+        });
+        let sibling_file = harness.b_dir.join("src/lib.rs");
+        let before = std::fs::read_to_string(&sibling_file).expect("sibling source");
+
+        if read_first {
+            let told = harness.read_direct(None).await;
+            assert!(told.text.contains("Nothing was run"), "{}", told.text);
+            let followed = harness.read_direct(None).await;
+            assert_b_references(&followed, "the read after the refusal");
+            let script = "batch_insert(content=\"pub fn added() {}\", position=\"after\", targets=[{\"path\": \"src/lib.rs\", \"name\": \"sibling_target\"}])";
+            for (tool, arguments) in [
+                ("insert_symbol", insert.clone()),
+                ("code_execute", json!({ "code": script })),
+            ] {
+                let refused = harness.mcp.call(tool, arguments).await;
+                assert!(
+                    refused.is_error && refused.text.contains("Nothing was run"),
+                    "{tool} must stay refused: {}",
+                    refused.text
+                );
+            }
+        }
+
+        let path = json!(opened.path().display().to_string());
+        let code = format!("index_folder(path={path})");
+        let indexed = harness
+            .mcp
+            .call("code_execute", json!({ "code": code }))
+            .await;
+        assert!(
+            !indexed.is_error && indexed.text.contains("Indexed "),
+            "{}",
+            indexed.text
+        );
+        let applied = harness.mcp.call("insert_symbol", insert).await;
+        let edited = std::fs::read_to_string(opened.path().join("src/lib.rs")).expect("read");
+        assert!(edited.contains("added"), "{}", applied.text);
+        assert_eq!(
+            std::fs::read_to_string(&sibling_file).expect("sibling source"),
+            before
+        );
         harness.finish().await;
     }
 }

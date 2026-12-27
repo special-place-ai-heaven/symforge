@@ -120,7 +120,7 @@ threads-required = "num-test-threads"
 # so CI never showed the margin. Show it immediately for the three bounded
 # tests, so each windows-native run records its own timing margin.
 [[profile.default.overrides]]
-filter = "binary(daemon_recovery_bounds) and (test(=keyless_index_folder_joining_recovery_has_no_lock_inversion_and_completes_within_bound) or test(=keyless_index_folder_forced_slow_recovery_keeps_truthful_refusal_and_completes) or test(=keyed_index_folder_first_has_no_lock_inversion_and_completes_within_bound))"
+filter = "binary(daemon_recovery_bounds) and (test(=keyless_index_folder_joining_recovery_has_no_lock_inversion_and_completes_within_bound) or test(=keyless_index_folder_forced_slow_recovery_is_waited_for_and_completes) or test(=keyed_index_folder_first_has_no_lock_inversion_and_completes_within_bound))"
 success-output = "immediate"
 
 # Concurrent writer wait (#1109): these two lib tests print one line per writer

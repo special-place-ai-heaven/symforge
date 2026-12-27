@@ -5941,6 +5941,9 @@ impl SymForgeServer {
                     client.record_opened_root(root.clone());
                     if input.add != Some(true) {
                         client.record_active_root(root);
+                        client.clear_lost_active();
+                    } else {
+                        client.refresh_active_root_key(&root);
                     }
                 }
             } else if result.starts_with("Index is loading")

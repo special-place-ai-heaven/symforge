@@ -565,6 +565,14 @@ async fn drive_nested_tool_calls(
     }
 }
 
+/// Whether a script names an operation that can edit. Naming one anywhere counts.
+/// `index_folder` names its own path, so it needs no active project.
+fn script_may_edit(code: &str) -> bool {
+    crate::codemode::CODE_TOOL_OPS.iter().any(|tool| {
+        tool.op.is_mutating() && tool.op != CodeToolOp::IndexFolder && code.contains(tool.name)
+    })
+}
+
 async fn run_against_daemon(
     server: &SymForgeServer,
     session: crate::daemon::DaemonSessionClient,
@@ -986,41 +994,56 @@ impl SymForgeServer {
                 };
 
             let first_session = daemon_lock.read().await.clone();
-            if selector.is_none()
-                && let Some(expected) = pinned_project_id.as_deref()
-                && let Some(refusal) = first_session
-                    .active_project_refusal(expected, crate::daemon::ACTIVE_PROJECT_CHECK_TIMEOUT)
-                    .await
-            {
-                return Ok(
-                    ResultStatus::new(OutcomeClass::InvalidRequest).into_call_tool_result(refusal)
-                );
-            }
+            let may_edit = script_may_edit(&exec_req.code);
+            // A script that only opens a project is the way out of a lost one. Its
+            // reads stay pinned to the project this client expects.
+            let expected = pinned_project_id.as_deref().filter(|_| {
+                selector.is_none() && (may_edit || !exec_req.code.contains("index_folder"))
+            });
             let context = request_context.clone();
             let operator_tools = current_operator_tools();
-            let (first_outcome, first_mutation_started) = run_against_daemon(
-                self,
-                first_session.clone(),
-                exec_req.clone(),
-                pinned_project_id.clone(),
-                selector.clone(),
-                context.clone(),
-                operator_tools.clone(),
-            )
-            .await?;
-            if input_required_pending(&request_context) {
-                return Ok(confirmation_pending_result());
-            }
+            let transport_err = match first_session
+                .check_before_script(
+                    expected,
+                    crate::daemon::ACTIVE_PROJECT_CHECK_TIMEOUT,
+                    may_edit,
+                )
+                .await
+            {
+                crate::daemon::ScriptStart::Refused(refusal) => {
+                    return Ok(ResultStatus::new(OutcomeClass::InvalidRequest)
+                        .into_call_tool_result(refusal));
+                }
+                // The script starts once, on the recovered session below: a nested
+                // call cannot recover for the calls around it.
+                crate::daemon::ScriptStart::Unreachable(error) => error,
+                crate::daemon::ScriptStart::Ready => {
+                    let (first_outcome, first_mutation_started) = run_against_daemon(
+                        self,
+                        first_session.clone(),
+                        exec_req.clone(),
+                        pinned_project_id.clone(),
+                        selector.clone(),
+                        context.clone(),
+                        operator_tools.clone(),
+                    )
+                    .await?;
+                    if input_required_pending(&request_context) {
+                        return Ok(confirmation_pending_result());
+                    }
 
-            let Some(transport_err) = is_transport_failure(&first_outcome) else {
-                self.note_daemon_recovered();
-                return render_execute_call_result(first_outcome);
+                    let Some(transport_err) = is_transport_failure(&first_outcome) else {
+                        self.note_daemon_recovered();
+                        return render_execute_call_result(first_outcome);
+                    };
+
+                    if first_mutation_started {
+                        self.note_daemon_failure(first_session.base_url(), transport_err);
+                        return render_execute_call_result(first_outcome);
+                    }
+                    transport_err
+                }
             };
-
-            if first_mutation_started {
-                self.note_daemon_failure(first_session.base_url(), transport_err);
-                return render_execute_call_result(first_outcome);
-            }
 
             self.note_daemon_failure(first_session.base_url(), transport_err);
 
@@ -1051,8 +1074,8 @@ impl SymForgeServer {
                 self.ensure_local_index().await;
                 self.restore_local_project_evidence();
             } else {
-                let recovery = self
-                    .wait_for_daemon_recovery(false, crate::daemon::DAEMON_RECOVERY_WAIT_BUDGET)
+                let (recovery, recovery_budget) = self
+                    .wait_for_daemon_read_recovery(false, &first_session)
                     .await;
                 match recovery {
                     Ok(super::DaemonRecoveryOutcome::Reconnected) => {
@@ -1118,6 +1141,7 @@ impl SymForgeServer {
                             &recovery_project.1,
                             &recovery_project.0,
                             "code_execute read",
+                            recovery_budget,
                         );
                         return render_daemon_recovery_error("daemon_recovery_timeout", message);
                     }
@@ -1329,6 +1353,14 @@ fn render_execute_call_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_script_that_names_an_editing_operation_may_edit() {
+        assert!(script_may_edit("rename = batch_rename\nrename(name=\"a\")"));
+        assert!(script_may_edit("index_folder(path=\"/p\")\nbatch_edit()"));
+        assert!(!script_may_edit("index_folder(path=\"/p\")"));
+        assert!(!script_may_edit("search_symbols(query=\"a\")"));
+    }
 
     fn outcome_with_failures(
         calls: usize,

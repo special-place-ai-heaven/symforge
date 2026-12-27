@@ -241,6 +241,7 @@ impl DeferredStdioServer {
         let progress_token = context.meta.get_progress_token();
         let mut next_progress = started;
         let mut startup = self.startup.clone();
+        let mut refusal = None;
         loop {
             let phase = startup.borrow_and_update().clone();
             match phase {
@@ -285,16 +286,19 @@ impl DeferredStdioServer {
                         // A plain guard refusal after the index was seen ready: a
                         // later load, such as a retry, is in flight. Such tools
                         // record nothing, so retrying through dispatch is safe.
+                        // The refusal is kept: it can be about another project
+                        // than the one this front opened.
                         if !is_loading_refusal(&response) {
                             return Ok(response);
                         }
+                        refusal = Some(response);
                     }
                 }
             }
 
             let waited = started.elapsed();
             if waited >= self.readiness_wait {
-                return Ok(self.not_ready_result(waited));
+                return Ok(refusal.unwrap_or_else(|| self.not_ready_result(waited)));
             }
             if let Some(token) = &progress_token
                 && Instant::now() >= next_progress
@@ -1220,6 +1224,31 @@ mod tests {
             "{status}"
         );
         assert!(!status.to_string().contains("initial indexing"), "{status}");
+    }
+
+    /// Once the opened project was seen ready, a loading refusal is about a later
+    /// load, often of another project: the front must not blame its own project
+    /// or count from its own start.
+    #[tokio::test]
+    async fn a_later_load_is_reported_by_the_runtime_not_as_the_opened_project() {
+        let _surface = crate::protocol::surface_probe::SurfaceEnvVarGuard::set(
+            "SYMFORGE_SURFACE",
+            Some("full"),
+        ); // these tests exercise the granular tools
+        let (front, startup) = DeferredStdioServer::new(Path::new("/work/large-repo"));
+        startup.send_replace(StdioStartup::Ready(loading_server()));
+        front.index_seen_ready.store(true, Ordering::Release);
+        let mut client = connect(front);
+        client.initialize().await;
+
+        let reply = client.call(2, "get_repo_map", None).await;
+        assert_eq!(outcome_class(&reply), &json!("internal_failure"), "{reply}");
+        let text = tool_text(&reply);
+        assert!(text.starts_with("Index is loading"), "{text}");
+        assert!(
+            !text.contains("large-repo") && !text.contains("began opening it"),
+            "{text}"
+        );
     }
 
     /// A startup task that stopped because the client left reports nothing.

@@ -417,6 +417,16 @@ fn proxy_call_is_write(tool_name: &str, value: &serde_json::Value) -> bool {
     }
 }
 
+/// Whether a tool can edit, whatever its preview flags say. `index_folder` names
+/// its own path, so it needs no active project.
+fn proxy_tool_may_edit(tool_name: &str) -> bool {
+    tool_name != "index_folder"
+        && proxy_call_is_write(
+            tool_name,
+            &serde_json::json!({ "apply": true, "preview": false }),
+        )
+}
+
 /// Whether the daemon's existing idempotency-key replay guard covers this
 /// write as sent. Keyless writes have no replay guard and must not be resent
 /// after an ambiguous transport failure.
@@ -450,12 +460,34 @@ fn proxy_call_has_replay_key(tool_name: &str, value: &serde_json::Value) -> bool
 /// `index_folder` handler failure after opening/checkpointing a project).
 /// Resets, EOF, timeouts, and every HTTP status remain ambiguous and must
 /// never license a blind resend.
-fn daemon_error_definitely_not_sent(error: &anyhow::Error) -> bool {
+/// The one exception is [`crate::daemon::DaemonStopping`], the daemon's own
+/// statement that it refused the call before running it.
+pub(crate) fn daemon_error_definitely_not_sent(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
-        cause
-            .downcast_ref::<reqwest::Error>()
-            .is_some_and(reqwest::Error::is_connect)
+        cause.is::<crate::daemon::DaemonStopping>()
+            || cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_connect)
     })
+}
+
+/// `status` and `health` report the daemon session's own active project while the
+/// one this client expects could not be restored: pinned to that they would fail.
+fn unpin_unrestored_report(
+    client: &crate::daemon::DaemonSessionClient,
+    tool_name: &str,
+    value: &mut serde_json::Value,
+    expected_project_id: &mut Option<String>,
+) {
+    if matches!(tool_name, "status" | "health" | "health_compact")
+        && client.active_unrestored()
+        && let Some(object) = value.as_object_mut()
+        && object
+            .remove(crate::daemon::PRIVATE_PROJECT_ROUTE_PIN)
+            .is_some()
+    {
+        *expected_project_id = None;
+    }
 }
 
 fn write_outcome_unknown_error(tool_name: &str, retried: bool) -> String {
@@ -480,10 +512,11 @@ pub(crate) fn daemon_recovery_timeout_read_error(
     project_name: &str,
     project_id: &str,
     operation: &str,
+    waited: Duration,
 ) -> String {
     format!(
         "Error: daemon_recovery_timeout: project '{project_name}' ({project_id}) {operation} did not run: daemon recovery did not finish within {} ms. Retryable: retry after recovery completes; no HOME fallback was used.",
-        crate::daemon::DAEMON_RECOVERY_WAIT_BUDGET.as_millis()
+        waited.as_millis()
     )
 }
 
@@ -1572,6 +1605,28 @@ impl SymForgeServer {
         tokio::time::timeout(budget, wait).await.map_err(|_| ())
     }
 
+    /// Wait as a read does, and return the wait it was allowed. The bound is read
+    /// again when it runs out: a daemon can take back its record while it stops.
+    async fn wait_for_daemon_read_recovery(
+        &self,
+        skip_activation_lane: bool,
+        client: &crate::daemon::DaemonSessionClient,
+    ) -> (Result<DaemonRecoveryOutcome, ()>, Duration) {
+        let started = tokio::time::Instant::now();
+        let mut budget = client.recovery_read_wait();
+        loop {
+            let left = budget.saturating_sub(started.elapsed());
+            let recovery = self
+                .wait_for_daemon_recovery(skip_activation_lane, left)
+                .await;
+            let allowed = client.recovery_read_wait();
+            if recovery.is_ok() || allowed <= budget {
+                return (recovery, budget);
+            }
+            budget = allowed;
+        }
+    }
+
     /// Forward a tool call to the daemon. Returns:
     /// - `Some(result)` on success
     /// - `None` on connection failure (after one reconnect attempt), signalling
@@ -1620,7 +1675,7 @@ impl SymForgeServer {
         // or mutate the wrong repository. Precompute the safe fallback policy
         // from the exact serialized selector and the client's pinned working
         // set; a successful initial/retry daemon call is unaffected.
-        let (local_fallback_refusal, expected_daemon_project_id, known_daemon_project) = {
+        let (local_fallback_refusal, mut expected_daemon_project_id, known_daemon_project) = {
             let client = daemon_lock.read().await;
             let has_project_topology =
                 client.project_root().is_some() || client.activated_root().is_some();
@@ -1748,6 +1803,7 @@ impl SymForgeServer {
         .then(|| expected_daemon_project_id.clone())
         .flatten();
         let write_call = proxy_call_is_write(tool_name, &value);
+        let may_edit = proxy_tool_may_edit(tool_name);
         let replay_guarded_write = write_call && proxy_call_has_replay_key(tool_name, &value);
         let in_code_execute_attempt = CODE_EXECUTE_NO_PROXY_RETRY
             .try_with(|enabled| *enabled)
@@ -1757,6 +1813,13 @@ impl SymForgeServer {
         // a successful proxy result. Clear HOME up front; explicit local
         // fallback paths restore a fresh local capture below.
         result_status::clear_project_evidence();
+        if project_omitted && may_edit {
+            let refusal = daemon_lock.read().await.lost_active_refusal();
+            if let Some(refusal) = refusal {
+                result_status::record_read_outcome(result_status::ReadOutcome::InvalidRequest);
+                return Some(refusal);
+            }
+        }
 
         let first_definitely_not_sent;
         // First attempt.
@@ -1773,6 +1836,12 @@ impl SymForgeServer {
         // still fails fast (connect refused), so this costs nothing there.
         {
             let client = daemon_lock.read().await;
+            unpin_unrestored_report(
+                &client,
+                tool_name,
+                &mut value,
+                &mut expected_daemon_project_id,
+            );
             match tokio::time::timeout(
                 std::time::Duration::from_secs(30),
                 client.call_tool_value_expecting(
@@ -1804,7 +1873,9 @@ impl SymForgeServer {
                         .expect("checked by the guard");
                     self.note_daemon_recovered();
                     result_status::record_read_outcome(result_status::ReadOutcome::InvalidRequest);
-                    return Some(client.follow_active_project(moved));
+                    return Some(
+                        client.follow_active_project(moved, may_edit || in_code_execute_attempt),
+                    );
                 }
                 Ok(Err(error)) => {
                     first_definitely_not_sent = daemon_error_definitely_not_sent(&error);
@@ -1829,7 +1900,12 @@ impl SymForgeServer {
         }
 
         let write_may_have_run = write_call && !first_definitely_not_sent;
-        if in_code_execute_attempt && (!write_call || !first_definitely_not_sent) {
+        if in_code_execute_attempt && !write_call && first_definitely_not_sent {
+            return Some(format!(
+                "Error: daemon_transport: {tool_name} was not run: the daemon connection was lost during code_execute. It is safe to call it again."
+            ));
+        }
+        if in_code_execute_attempt && !first_definitely_not_sent {
             return Some(format!(
                 "Error: daemon_transport: {tool_name} failed during its single code_execute attempt; outcome unknown (the operation may have run). Check repository state before attempting it again."
             ));
@@ -1918,14 +1994,17 @@ impl SymForgeServer {
         // only skips recovery's wait on the activation lane it already holds.
         let skip_recovery_activation_lane = tool_name == "index_folder"
             || (in_code_execute_attempt && tool_name == "checkpoint_now");
-        let recovery_budget = if write_call {
-            crate::daemon::DAEMON_RECOVERY_WRITE_WAIT_BUDGET
+        let (recovery, recovery_budget) = if write_call {
+            let budget = crate::daemon::DAEMON_RECOVERY_WRITE_WAIT_BUDGET;
+            let recovery = self
+                .wait_for_daemon_recovery(skip_recovery_activation_lane, budget)
+                .await;
+            (recovery, budget)
         } else {
-            crate::daemon::DAEMON_RECOVERY_WAIT_BUDGET
+            let client = daemon_lock.read().await.clone();
+            self.wait_for_daemon_read_recovery(skip_recovery_activation_lane, &client)
+                .await
         };
-        let recovery = self
-            .wait_for_daemon_recovery(skip_recovery_activation_lane, recovery_budget)
-            .await;
         match recovery {
             Ok(DaemonRecoveryOutcome::Reconnected) => {}
             Ok(DaemonRecoveryOutcome::Failed(reconnect_error)) => {
@@ -1988,6 +2067,7 @@ impl SymForgeServer {
                     &recovery_project.1,
                     &recovery_project.0,
                     &format!("read '{tool_name}'"),
+                    recovery_budget,
                 ));
             }
         }
@@ -1995,6 +2075,12 @@ impl SymForgeServer {
         // Retry with the fresh client.
         {
             let client = daemon_lock.read().await;
+            unpin_unrestored_report(
+                &client,
+                tool_name,
+                &mut value,
+                &mut expected_daemon_project_id,
+            );
             match tokio::time::timeout(
                 std::time::Duration::from_secs(30),
                 client.call_tool_value_expecting(
@@ -2026,7 +2112,8 @@ impl SymForgeServer {
                         .expect("checked by the guard");
                     self.note_daemon_recovered();
                     result_status::record_read_outcome(result_status::ReadOutcome::InvalidRequest);
-                    let refusal = client.follow_active_project(moved);
+                    let refusal =
+                        client.follow_active_project(moved, may_edit || in_code_execute_attempt);
                     // This request ran nothing, but the attempt before it may have.
                     Some(if write_may_have_run {
                         write_outcome_unknown_error(tool_name, true)
