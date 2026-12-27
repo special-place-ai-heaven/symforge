@@ -14011,8 +14011,18 @@ mod tests {
                 "reporting must not load the project"
             );
 
-            let answer = call(tool, params).await;
-            assert!(answer.contains("idle_http_marker"), "{answer}");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let answer = call(tool, params.clone()).await;
+                if answer.contains("idle_http_marker") {
+                    break;
+                }
+                assert!(
+                    answer.contains("loading") && Instant::now() < deadline,
+                    "{answer}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             assert!(idle_is_open(state, session_id, &b));
         }
 
