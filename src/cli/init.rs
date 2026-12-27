@@ -1076,6 +1076,8 @@ pub(crate) fn run_init_with_options_scoped(
     let paths = InitPaths::from_current_environment(&home, &working_dir);
 
     let _pick = SurfacePickGuard::set(resolve_surface_pick(surface));
+    // Refuse a disposable binary before the skill below could name it.
+    binary_path_for_registration(&binary_path, &home)?;
     let configured =
         run_init_with_paths(client, paths, &home, &working_dir, &binary_path, user_scope);
     if code_skill && (configured.is_ok() || client == InitClient::All) {
@@ -1973,9 +1975,7 @@ fn run_init_with_paths(
     // file is the registration above. User-scope init (update's re-registration
     // child) never touches project scope, not even when cwd happens to be home.
     if !user_scope {
-        attempt(client, &mut failures, "project config", || {
-            repair_project_launch_pairs(client, working_dir, &binary_path_str)
-        })?;
+        repair_project_launch_pairs(client, &mut failures, working_dir, &binary_path_str)?;
 
         let gitignore_hygiene = match crate::discovery::resolve_root_candidate(
             working_dir,
@@ -2807,99 +2807,104 @@ fn repair_if_symforge_present(
 
 fn repair_project_launch_pairs(
     client: InitClient,
+    failures: &mut Vec<String>,
     working_dir: &std::path::Path,
     binary_path: &str,
 ) -> anyhow::Result<()> {
-    let selected = |this: InitClient| client == this || client == InitClient::All;
-    if selected(InitClient::Claude) {
-        repair_if_symforge_present(&working_dir.join(".mcp.json"), json_has_symforge, |path| {
-            register_mcp_server(path, binary_path)
-        })?;
-    }
-    if selected(InitClient::Codex) {
-        repair_if_symforge_present(
-            &working_dir.join(".codex").join("config.toml"),
+    type Register = fn(&std::path::Path, &str) -> anyhow::Result<()>;
+    let project = |relative: &str| working_dir.join(relative);
+    let files: [(InitClient, PathBuf, fn(&str) -> bool, Register); 13] = [
+        (
+            InitClient::Claude,
+            project(".mcp.json"),
+            json_has_symforge,
+            register_mcp_server,
+        ),
+        (
+            InitClient::Codex,
+            project(".codex/config.toml"),
             toml_has_symforge,
-            |path| register_codex_mcp_server(path, binary_path),
-        )?;
-    }
-    if selected(InitClient::Grok) {
-        repair_if_symforge_present(
-            &working_dir.join(".grok").join("config.toml"),
+            register_codex_mcp_server,
+        ),
+        (
+            InitClient::Grok,
+            project(".grok/config.toml"),
             toml_has_symforge,
-            |path| register_grok_mcp_server(path, binary_path),
-        )?;
-    }
-    if selected(InitClient::Gemini) {
-        repair_if_symforge_present(
-            &working_dir.join(".gemini").join("settings.json"),
+            register_grok_mcp_server,
+        ),
+        (
+            InitClient::Gemini,
+            project(".gemini/settings.json"),
             json_has_symforge,
-            |path| register_gemini_mcp_server(path, binary_path),
-        )?;
-    }
-    if selected(InitClient::Cursor) {
-        repair_if_symforge_present(
-            &working_dir.join(".cursor").join("mcp.json"),
+            register_gemini_mcp_server,
+        ),
+        (
+            InitClient::Cursor,
+            project(".cursor/mcp.json"),
             json_has_symforge,
-            |path| register_cursor_mcp_server(path, binary_path),
-        )?;
-    }
-    if selected(InitClient::Omp) {
-        repair_if_symforge_present(
-            &working_dir.join(".omp").join("mcp.json"),
+            register_cursor_mcp_server,
+        ),
+        (
+            InitClient::Omp,
+            project(".omp/mcp.json"),
             json_has_symforge,
-            |path| register_omp_mcp_server(path, binary_path),
-        )?;
-        repair_if_symforge_present(
-            &working_dir.join(".omp").join(".mcp.json"),
+            register_omp_mcp_server,
+        ),
+        (
+            InitClient::Omp,
+            project(".omp/.mcp.json"),
             json_has_symforge,
-            |path| register_omp_mcp_server(path, binary_path),
-        )?;
-    }
-    if selected(InitClient::KiloCode) {
-        repair_if_symforge_present(
-            &kilo_project_config_path(working_dir),
+            register_omp_mcp_server,
+        ),
+        (
+            InitClient::KiloCode,
+            kilo_project_config_path(working_dir),
             mcp_map_has_symforge,
-            |path| register_kilo_mcp_server(path, binary_path),
-        )?;
+            register_kilo_mcp_server,
+        ),
         // Legacy `.kilocode/mcp.json` is still the HTTP-attach registry path.
         // Repair its launch pair in place. Do not convert it to `mcp` and do
         // not create it: residual `mcpServers` acceptance is UNVERIFIED.
-        repair_if_symforge_present(
-            &working_dir.join(".kilocode").join("mcp.json"),
+        (
+            InitClient::KiloCode,
+            project(".kilocode/mcp.json"),
             json_has_symforge,
-            |path| register_classic_mcp_servers(path, binary_path),
-        )?;
-    }
-    if selected(InitClient::OpenCode) {
-        repair_if_symforge_present(
-            &opencode_project_config_path(working_dir),
+            register_classic_mcp_servers,
+        ),
+        (
+            InitClient::OpenCode,
+            opencode_project_config_path(working_dir),
             mcp_map_has_symforge,
-            |path| register_kilo_mcp_server(path, binary_path),
-        )?;
-    }
-    if selected(InitClient::Roo) {
-        repair_if_symforge_present(
-            &working_dir.join(".roo").join("mcp.json"),
+            register_kilo_mcp_server,
+        ),
+        (
+            InitClient::Roo,
+            project(".roo/mcp.json"),
             json_has_symforge,
-            |path| register_classic_mcp_servers(path, binary_path),
-        )?;
-    }
-    if selected(InitClient::VsCode) {
-        repair_if_symforge_present(
-            &working_dir.join(".vscode").join("mcp.json"),
+            register_classic_mcp_servers,
+        ),
+        (
+            InitClient::VsCode,
+            project(".vscode/mcp.json"),
             json_has_symforge,
-            |path| register_vscode_mcp_server(path, binary_path),
-        )?;
-    }
-    if selected(InitClient::Continue) {
-        repair_if_symforge_present(
-            &working_dir
-                .join(".continue")
-                .join("mcpServers")
-                .join("symforge.json"),
+            register_vscode_mcp_server,
+        ),
+        (
+            InitClient::Continue,
+            project(".continue/mcpServers/symforge.json"),
             json_has_symforge,
-            |path| register_classic_mcp_servers(path, binary_path),
+            register_classic_mcp_servers,
+        ),
+    ];
+    for (owner, path, present, register) in files {
+        if client != owner && client != InitClient::All {
+            continue;
+        }
+        attempt(
+            client,
+            failures,
+            &format!("project config {}", path.display()),
+            || repair_if_symforge_present(&path, present, |path| register(path, binary_path)),
         )?;
     }
     Ok(())

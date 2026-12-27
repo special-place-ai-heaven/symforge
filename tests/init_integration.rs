@@ -1420,6 +1420,33 @@ fn a_broken_client_config_does_not_skip_the_requested_skill() {
     assert!(!stderr.contains("skill written"), "{stderr}");
 }
 
+/// A throwaway binary is refused before anything is written, the skill included.
+#[test]
+fn a_refused_binary_installs_no_skill() {
+    let home = TempDir::new().unwrap();
+    std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+    let copy = home.path().join("symforge-smoke-test/symforge.exe");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_symforge"), &copy).unwrap();
+    let template = init_command(home.path(), &["--code-skill"]);
+    let mut command = symforge::process_util::hidden_command(&copy);
+    command
+        .args(template.get_args())
+        .current_dir(home.path())
+        .env_clear()
+        .stdin(std::process::Stdio::null());
+    for (key, value) in template.get_envs() {
+        if let Some(value) = value {
+            command.env(key, value);
+        }
+    }
+    let output = command.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("refusing to register"), "{stderr}");
+    assert!(!home.path().join(".claude/skills").exists(), "{stderr}");
+}
+
 /// A project file that cannot be written does not stop the steps after it.
 #[cfg(windows)]
 #[test]
@@ -1435,6 +1462,9 @@ fn an_unwritable_project_config_does_not_stop_init() {
         serde_json::json!({ "mcpServers": { "symforge": entry } }).to_string(),
     )
     .unwrap();
+    let cursor = project.join(".cursor/mcp.json");
+    std::fs::create_dir_all(cursor.parent().unwrap()).unwrap();
+    std::fs::copy(&config, &cursor).unwrap();
     let writable = std::fs::metadata(&config).unwrap().permissions();
     let mut locked = writable.clone();
     locked.set_readonly(true);
@@ -1447,9 +1477,10 @@ fn an_unwritable_project_config_does_not_stop_init() {
     std::fs::set_permissions(&config, writable).unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains(".mcp.json was not configured"), "{stderr}");
     assert!(
-        stderr.contains("project config was not configured"),
-        "{stderr}"
+        !read_text(&cursor).contains("old"),
+        "one locked file must not stop the next: {stderr}"
     );
     assert!(stderr.contains("gitignore_hygiene="), "{stderr}");
 }
