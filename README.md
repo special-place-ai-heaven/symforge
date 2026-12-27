@@ -227,7 +227,7 @@ Workspace state lives under `.symforge/`: `index.bin` and `quarantine/`, pre-wri
 | `SYMFORGE_TOOLS` | Per-process allow-list of tool names or topic groups (`read`, `edit`, `knowledge`, `impact`, `service`). `serve --tools <list>` overrides it. An explicit allow-list advertises the chosen tools and takes precedence over `SYMFORGE_SURFACE`. Authorizing writes inside `code_execute` requires naming both `code_execute` and the operation. Hooks, the CLI, and `embed` have their own entry points |
 | `SYMFORGE_NO_DAEMON` | Any value other than empty, `0`, or `false` forces local in-process mode (`symforge init` sets `1` for Codex on Linux) |
 | `SYMFORGE_DAEMON_AUTH_TOKEN` | Bearer token required by the daemon on every route except `/health` (generated at daemon start when unset) |
-| `SYMFORGE_DAEMON_MEMORY_CEILING_MB` | Daemon process memory in MB (default `2048`) above which each reaper sweep unloads the least recently used project that is not active, home, or in use. A call that names an unloaded project opens it again. `0` turns the ceiling off |
+| `SYMFORGE_DAEMON_MEMORY_CEILING_MB` | Daemon process memory in MB (default `2048`) above which each reaper sweep unloads the least recently used project that is not active, home, in use, or used in the last five minutes. A call that names an unloaded project opens it again. `0` turns the ceiling off. Works on Windows and Linux only |
 | `SYMFORGE_INDEXING_THREADS` | Worker count for each of the two rayon pools (indexing and query, up to 2× workers total); useful on tight-RAM hosts and PID-1 containers |
 | `SYMFORGE_WORKTREE_AWARE` | Controls `working_directory` edit routing; enabled when unset, disabled by any value other than empty, `1`, `true`, `yes`, `on`, or `explicit` |
 

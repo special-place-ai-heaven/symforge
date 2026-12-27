@@ -108,6 +108,17 @@ fn daemon_log_records_start_shutdown_and_never_the_token() {
 }
 
 #[test]
+fn daemon_log_records_the_configured_memory_ceiling() {
+    let home = tempfile::tempdir().expect("temp home");
+    let (guard, _) =
+        spawn_logged_daemon(home.path(), &[("SYMFORGE_DAEMON_MEMORY_CEILING_MB", "1")]);
+    let status = wait_exit(guard, SHUTDOWN_BOUND);
+    assert!(status.success(), "isolated daemon exited with {status}");
+    let log = std::fs::read_to_string(log_path(home.path())).expect("read daemon.log");
+    assert!(log.contains("memory_ceiling_bytes=1048576"), "{log}");
+}
+
+#[test]
 fn lifecycle_lines_survive_rust_log_error() {
     let home = tempfile::tempdir().expect("temp home");
     let (guard, pid) = spawn_logged_daemon(home.path(), &[("RUST_LOG", "error")]);
