@@ -5944,7 +5944,9 @@ impl SymForgeServer {
                         client.clear_lost_active();
                     }
                 }
-            } else if result.starts_with("Index is loading") {
+            } else if result.starts_with("Index is loading")
+                || result.starts_with("Error: root_replaced:")
+            {
                 record_read_outcome(ReadOutcome::Unavailable { retryable: true });
             } else if result.starts_with("Error: daemon_transport:")
                 || result.starts_with("Error in ")

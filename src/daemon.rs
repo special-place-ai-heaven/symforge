@@ -3060,11 +3060,17 @@ impl DaemonState {
         (idle >= MEMORY_CEILING_MIN_IDLE).then_some(last_used)
     }
 
-    /// The loaded slot, if another folder is at its root's path now. Reads the
-    /// filesystem with no daemon-map lock held.
+    /// The loaded slot, if the folder at its root's path is not the one it
+    /// loaded. For an explicit open only, so any other folder counts, also one
+    /// on another volume; the unattended sweep uses [`ProjectSlot::root_is_replaced`].
+    /// Reads the filesystem with no daemon-map lock held.
     fn replaced_slot(&self, project_id: &str) -> Option<Arc<ProjectSlot>> {
         let slot = self.projects.read().get(project_id).cloned()?;
-        slot.root_is_replaced().then_some(slot)
+        let root = slot.metadata.read().canonical_root.clone();
+        slot.root_key
+            .zip(physical_root_key(&root))
+            .is_some_and(|(loaded, current)| loaded != current)
+            .then_some(slot)
     }
 
     /// Drop the project's slot if its root was replaced: it can never serve the
@@ -3624,7 +3630,9 @@ impl DaemonState {
         // the post-reload watcher. activate()-then-reload used to start a
         // watcher only to hard-abort it under spawn_blocking, which raced the
         // cooperative WatcherUnavailable latch (see abort_watcher_task).
-        let (file_count, symbol_count) = target_slot.reload_for_binding(binding, created)?;
+        let (file_count, symbol_count) = target_slot
+            .reload_for_binding(binding, created)
+            .inspect_err(|_| self.detach_project_membership(session_id, target_project_id))?;
         target_slot.activate();
 
         let (index, source_access_mode, state_placement, persistence_health) = {
@@ -17471,6 +17479,39 @@ mod tests {
             .index
             .with_admitted_replay_source(|_, _, source| source.physical_root_stable_key());
         assert_eq!(served.ok().flatten().flatten(), physical_root_key(&root));
+    }
+
+    #[test]
+    fn replaced_root_on_another_volume_is_dropped_only_by_an_explicit_open() {
+        let fixture = TempDir::new().unwrap();
+        let root = fixture.path().join("worktree");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let state = DaemonState::new();
+        let opened = idle_open(&state, &root);
+        // Make the loaded copy look like it came from another volume.
+        let mut slot = state.projects.write().remove(&opened.project_id).unwrap();
+        Arc::get_mut(&mut slot)
+            .expect("the registry holds the only reference")
+            .root_key
+            .as_mut()
+            .expect("a loaded root has a key")[0] ^= 1;
+        state
+            .projects
+            .write()
+            .insert(opened.project_id.clone(), Arc::clone(&slot));
+
+        assert_eq!(state.drop_deleted_root_projects(), 0);
+        assert_eq!(state.drop_deleted_root_projects(), 0);
+        assert!(Arc::ptr_eq(
+            &slot,
+            &state.projects.read()[&opened.project_id]
+        ));
+
+        idle_open(&state, &root);
+        assert!(
+            !Arc::ptr_eq(&slot, &state.projects.read()[&opened.project_id]),
+            "an explicit open loads the folder that is there now"
+        );
     }
 
     #[test]
