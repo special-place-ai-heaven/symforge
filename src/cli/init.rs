@@ -4170,7 +4170,7 @@ refs = find_references(name="parse_config")
 
 `timeout_ms` defaults to 10,000 ms and caps at 30,000. Split scripts at 64 host calls. Results above 32,000 characters are cut with notes. Local stdio JSON can also provide `spill_path`. Set `search_text` `max_per_file` (default 5) and `limit` to control search rows. Check host-call completeness after the result or in `_meta["symforge/code_execute"].notices` for omitted rows and gaps in coverage.
 
-Preview edits with `apply=false` (the default), then commit the reviewed edit with `apply=true`. On `replace`, use the exact original symbol source as `if_match` to guard against concurrent edits.
+Preview edits with `apply=false` (the default), then commit the reviewed edit with `apply=true`. Pass the symbol source you read as `if_match` to guard against concurrent edits.
 
 Raw reads (`file_content`/Read) remain correct for docs/configs where literal wording matters, unindexed files, and SymForge errors — say so when falling back."##;
 

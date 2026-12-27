@@ -949,6 +949,7 @@ pub(crate) static TOOL_ARGUMENTS: &[(&str, &[&str])] = &[
         &[
             "dry_run",
             "idempotency_key",
+            "if_match",
             "kind",
             "name",
             "near_line",
@@ -1106,6 +1107,7 @@ pub(crate) static TOOL_ARGUMENTS: &[(&str, &[&str])] = &[
             "content",
             "dry_run",
             "idempotency_key",
+            "if_match",
             "kind",
             "name",
             "path",

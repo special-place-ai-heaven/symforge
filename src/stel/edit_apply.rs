@@ -46,6 +46,44 @@ fn normalize_for_match(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+pub(crate) const IF_MATCH_MISMATCH: &str = "if_match does not match current symbol body; \
+     nothing was written. Read the symbol again and retry, with a new idempotency_key if you \
+     passed one.";
+
+/// The one `if_match` comparison every edit route uses. The guard may be the
+/// symbol's own span or the source `get_symbol` shows, which includes its
+/// attached docs and masks secrets. Line endings, a BOM and surrounding
+/// whitespace do not count.
+pub(crate) fn if_match_accepts(
+    if_match: Option<&str>,
+    root: Option<&Path>,
+    path: &str,
+    file: &IndexedFile,
+    sym: &crate::domain::SymbolRecord,
+) -> bool {
+    let Some(if_match) = if_match else {
+        return true;
+    };
+    let expected = normalize_for_match(if_match.as_bytes());
+    let spans = [
+        (sym.byte_range.0 as usize, sym.byte_range.1 as usize),
+        sym.display_span(Some(file.language)),
+    ];
+    let holds = |content: &[u8]| {
+        spans.iter().any(|&(start, end)| {
+            content
+                .get(start..end)
+                .is_some_and(|body| normalize_for_match(body).trim_ascii() == expected.trim_ascii())
+        })
+    };
+    holds(&file.content)
+        || holds(&crate::knowledge::masking::mask_text(
+            root,
+            path,
+            file.content.to_vec(),
+        ))
+}
+
 /// Resolved symbol span used for apply metadata and pre-flight gates.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedEditSymbol {
@@ -123,41 +161,25 @@ pub fn run_pre_apply_gates_on_ready(
 
     verify_index_matches_disk(&file, abs_path)?;
 
-    let resolved = resolve_symbol_in_file(&file, path, name)?;
+    let resolved = resolve_symbol_in_file(
+        &file,
+        path,
+        name,
+        guard.indexed_root.as_deref(),
+        request.if_match.as_deref(),
+    )?;
 
-    // The `if_match` value guard and the body-equality "already applied"
-    // short-circuit are REPLACE-specific: they compare against the resolved
-    // symbol's current body, which is the thing replace rewrites. For inserts the
-    // resolved symbol is only the anchor (a new symbol is added beside it, not
-    // rewritten), and for within-edits `body` is unused (the change is keyed on
-    // `old_text`/`new_text`). The internal `insert_symbol` / `edit_within_symbol`
-    // tools also expose no `if_match` field, so honoring it here would be a guard
-    // the write path cannot enforce. Apply these checks for `Replace` only; the
-    // splice-integrity guard (`base == disk` at write time) still protects every
-    // op, and within-edits remain naturally idempotent (a missing `old_text` is a
-    // no-op the internal tool reports).
-    if super::edit_planner::effective_op(request) == super::types::StelEditOp::Replace {
-        // Pre-flight compare is NORMALIZED (CRLF/LF + optional BOM) so an
-        // `if_match` that matches the current body apart from line endings or a
-        // BOM is not falsely rejected. The byte-exact write-time splice guard is
-        // unaffected (it re-reads and compares raw bytes).
-        if let Some(if_match) = request.if_match.as_deref()
-            && normalize_for_match(if_match.as_bytes())
-                != normalize_for_match(resolved.current_body.as_bytes())
-        {
-            return Err(EditValidationError::new(
-                "if_match does not match current symbol body",
-            ));
-        }
-
-        if request.idempotency_key.is_none()
-            && request
-                .body
-                .as_deref()
-                .is_some_and(|body| body == resolved.current_body || body == resolved.shown_body)
-        {
-            return Ok(PreApplyOutcome::AlreadyApplied(resolved));
-        }
+    // "Already applied" is REPLACE-specific: it compares the new body with the
+    // resolved symbol, which an insert does not rewrite and a within-edit
+    // addresses through `old_text`.
+    if super::edit_planner::effective_op(request) == super::types::StelEditOp::Replace
+        && request.idempotency_key.is_none()
+        && request
+            .body
+            .as_deref()
+            .is_some_and(|body| body == resolved.current_body || body == resolved.shown_body)
+    {
+        return Ok(PreApplyOutcome::AlreadyApplied(resolved));
     }
 
     Ok(PreApplyOutcome::Ready(resolved))
@@ -227,6 +249,8 @@ fn resolve_symbol_in_file(
     file: &Arc<IndexedFile>,
     path: &str,
     name: &str,
+    root: Option<&Path>,
+    if_match: Option<&str>,
 ) -> Result<ResolvedEditSymbol, EditValidationError> {
     match resolve_symbol_selector(file, name, None, None) {
         SymbolSelectorMatch::NotFound => Err(EditValidationError::new(format!(
@@ -236,6 +260,9 @@ fn resolve_symbol_in_file(
             "ambiguous symbol `{name}` in {path}; candidates at lines {lines:?}"
         ))),
         SymbolSelectorMatch::Selected(_, sym) => {
+            if !if_match_accepts(if_match, root, path, file, sym) {
+                return Err(EditValidationError::new(IF_MATCH_MISMATCH));
+            }
             let start = sym.byte_range.0 as usize;
             let end = sym.byte_range.1 as usize;
             let body_bytes = file
@@ -376,7 +403,7 @@ mod tests {
         let current_body = {
             let guard = shared.read();
             let file = guard.capture_shared_file("src/lib.rs").unwrap();
-            resolve_symbol_in_file(&file, "src/lib.rs", "foo")
+            resolve_symbol_in_file(&file, "src/lib.rs", "foo", None, None)
                 .unwrap()
                 .current_body
         };

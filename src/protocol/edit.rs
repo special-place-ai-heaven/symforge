@@ -41,7 +41,7 @@ pub(crate) use crate::edit_safety::structural::{
 #[cfg(test)]
 pub(crate) use crate::edit_safety::atomic_write::install_write_interleave_hook;
 pub(crate) use crate::edit_safety::atomic_write::{
-    AtomicWriteReport, GuardedWriteOutcome, atomic_write_file_expected, format_tee_snapshot_suffix,
+    AtomicWriteReport, GuardedWriteOutcome, format_tee_snapshot_suffix,
     guarded_atomic_write_file_expected,
 };
 #[cfg(test)]
@@ -134,17 +134,20 @@ pub(crate) fn reindex_after_write(
         }
     };
 
-    debug_assert!(
-        written == on_disk.as_slice()
-            || crate::knowledge::masking::masked_image_eq(
-                index.read().indexed_root.as_deref(),
-                relative_path,
-                &on_disk,
-                written,
-            ),
-        "reindex_after_write: disk content differs from written buffer for {}",
-        abs_path.display()
-    );
+    // Another process may write the file right after this edit did.
+    if written != on_disk.as_slice()
+        && !crate::knowledge::masking::masked_image_eq(
+            index.read().indexed_root.as_deref(),
+            relative_path,
+            &on_disk,
+            written,
+        )
+    {
+        tracing::info!(
+            "reindex_after_write: {} changed again after this edit; indexing what is on disk",
+            abs_path.display()
+        );
+    }
 
     // The publication boundary, on the SAME allocation that is published below:
     // `on_disk` is classified here and then moved into `IndexedFile`, so no lane
@@ -403,12 +406,8 @@ pub struct ReplaceSymbolBodyInput {
     /// Optional replay guard for committed mutations. Dry runs do not reserve or replay.
     #[serde(default)]
     pub idempotency_key: Option<String>,
-    /// Optimistic-concurrency guard (TR-06/FR-009), forwarded from
-    /// `StelEditRequest.if_match`. Presence enables a write-time whole-file check:
-    /// compare the bytes used to plan the splice with current disk bytes; reject
-    /// without writing if they differ. This string is not compared here; STEL
-    /// preflight checks it against the current symbol body. The whole-file check
-    /// prevents clobbering changes made after the caller's read.
+    /// The symbol's source as last read, as `get_symbol` shows it. A different
+    /// current source refuses the edit and nothing is written.
     #[serde(default)]
     pub if_match: Option<String>,
     /// Caller's working directory (absolute path). Consumed by the
@@ -447,6 +446,12 @@ pub struct InsertSymbolInput {
     /// Optional replay guard for committed mutations. Dry runs do not reserve or replay.
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    /// The symbol's source as last read, as `get_symbol` shows it. A different
+    /// current source refuses the edit and nothing is written.
+    // Left out when unset: the replay key hashes the serialized request, and a
+    // retry must still match a record an earlier version stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_match: Option<String>,
     /// Caller's working directory (absolute path). Consumed by the
     /// `worktree-awareness` feature hook to redirect the write into the
     /// matching git worktree.
@@ -524,6 +529,12 @@ pub struct EditWithinSymbolInput {
     /// Optional replay guard for committed mutations. Dry runs do not reserve or replay.
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    /// The symbol's source as last read, as `get_symbol` shows it. A different
+    /// current source refuses the edit and nothing is written.
+    // Left out when unset: the replay key hashes the serialized request, and a
+    // retry must still match a record an earlier version stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_match: Option<String>,
     /// Caller's working directory (absolute path). Consumed by the
     /// `worktree-awareness` feature hook to redirect the write into the
     /// matching git worktree.
@@ -5529,14 +5540,7 @@ fn uses_it() { Widget::default(); }
                     // Align both threads immediately before entering the guarded
                     // write so the re-read/rename windows overlap maximally.
                     barrier.wait();
-                    match guarded_atomic_write_file(
-                        &repo_root,
-                        None,
-                        &path,
-                        &base,
-                        &new_content,
-                        Some("guard"),
-                    ) {
+                    match guarded_atomic_write_file(&repo_root, None, &path, &base, &new_content) {
                         Ok(GuardedWriteOutcome::Written(_)) => WriterResult::Committed,
                         Ok(GuardedWriteOutcome::Rejected) => WriterResult::Rejected,
                         Err(_) => WriterResult::WriteErr,
@@ -5648,8 +5652,7 @@ fn uses_it() { Widget::default(); }
                 barrier.wait();
                 let label = path.file_name().unwrap().to_string_lossy().into_owned();
                 let started = std::time::Instant::now();
-                let result =
-                    guarded_atomic_write_file(&repo_root, None, &path, &base, &body, Some("guard"));
+                let result = guarded_atomic_write_file(&repo_root, None, &path, &base, &body);
                 report_writer_wait(&label, started, &result);
                 result.expect("guarded write must not error")
             })

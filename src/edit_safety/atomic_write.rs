@@ -329,34 +329,55 @@ pub(crate) fn lock_for_path(key: &Path) -> std::sync::Arc<std::sync::Mutex<()>> 
     )
 }
 
-/// Atomic write with a write-time `if_match` optimistic-concurrency guard
-/// (TR-06 / FR-009, design D1).
+/// Hold the project's write lock against other SymForge processes until the
+/// returned handle drops. Processes that share a daemon never contend here; it
+/// covers clients that edit one project without a daemon. `None` means there is
+/// no usable state directory, and the caller's compare is the only protection.
+pub(crate) fn lock_project_writes(
+    project_state_dir: Option<&crate::domain::ProjectStateDir>,
+) -> std::io::Result<Option<std::fs::File>> {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+    let Some(state_dir) = project_state_dir.map(crate::domain::ProjectStateDir::as_path) else {
+        return Ok(None);
+    };
+    let Ok(file) = std::fs::create_dir_all(state_dir).and_then(|()| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(state_dir.join("edit.lock"))
+    }) else {
+        return Ok(None);
+    };
+    let started = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(std::fs::TryLockError::Error(_)) => return Ok(None),
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < WAIT => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "another SymForge process is still writing to this project; nothing was written",
+                ));
+            }
+        }
+    }
+}
+
+/// Atomic write that refuses when the file no longer holds `base`.
 ///
 /// `base` is the exact byte image the splice in `new_content` was computed
-/// against (the index snapshot, or the rebased worktree target). The entire
-/// re-read → rename critical section runs under a process-global per-path
-/// mutex ([`lock_for_path`], keyed by the canonical path), so two in-process
-/// writers targeting the SAME file are serialized: the second blocks until the
-/// first's rename commits, then — if it supplied `if_match` — its re-read sees
-/// the first's committed bytes (`on_disk != base`) and the apply is REJECTED
-/// with no write, preserving the concurrent change (US3 AC-1).
+/// against (the index snapshot, or the rebased worktree target). The re-read,
+/// the compare and the rename run under a process-global per-path mutex
+/// ([`lock_for_path`], keyed by the canonical path) and the project's write
+/// lock ([`lock_project_writes`]), so of two SymForge writers planned from the
+/// same bytes the second is rejected with no write (#1156).
 ///
-/// The per-path lock is taken for EVERY write through this function, including
-/// the `if_match: None` case. That is intentional: if an unguarded write could
-/// slip between a guarded writer's re-read and its rename, the guarded writer
-/// would still clobber it. The re-read/compare itself stays gated on
-/// `if_match.is_some()` (an unguarded write keeps today's last-writer-wins
-/// semantics), but the LOCK is unconditional so the critical section is never
-/// interleaved by another in-process write to the same path.
-///
-/// HONESTY / SCOPE: the per-path mutex serializes ALL in-process writes to a
-/// given path, so two concurrent same-file applies through SymForge cannot
-/// clobber each other. It is NOT an OS-level file lock: a truly external,
-/// non-SymForge process writing the file between the re-read and the rename is
-/// outside this lock and is not serialized by it. For SymForge's own
-/// multi-agent workflow — every writer funnels through the same in-process
-/// server — the clobber is closed on every surface (in-process facade, daemon,
-/// serve). The residual is the external-editor case only.
+/// A program other than SymForge can still write between the re-read and the
+/// rename; neither lock covers it.
 #[cfg(test)]
 pub(crate) fn guarded_atomic_write_file(
     repo_root: &Path,
@@ -364,7 +385,6 @@ pub(crate) fn guarded_atomic_write_file(
     path: &Path,
     base: &[u8],
     new_content: &[u8],
-    if_match: Option<&str>,
 ) -> std::io::Result<GuardedWriteOutcome> {
     guarded_atomic_write_file_expected(
         repo_root,
@@ -373,7 +393,6 @@ pub(crate) fn guarded_atomic_write_file(
         None,
         base,
         new_content,
-        if_match,
         None,
     )
 }
@@ -386,7 +405,6 @@ pub(crate) fn guarded_atomic_write_file_expected(
     relative: Option<&Path>,
     base: &[u8],
     new_content: &[u8],
-    if_match: Option<&str>,
     expected_publication: Option<crate::lifecycle_identity::PublicationIdentity>,
 ) -> std::io::Result<GuardedWriteOutcome> {
     // Pin the path once: canonicalize so symlink / relative variants resolve to
@@ -414,16 +432,12 @@ pub(crate) fn guarded_atomic_write_file_expected(
     #[cfg(test)]
     write_interleave::fire();
 
-    if if_match.is_some() {
-        // Re-read the bytes actually on disk right now and compare to the
-        // base image the splice was computed against. Divergence => a writer
-        // changed the file after the caller's read; reject without writing.
-        // Re-read via the pinned (canonical) path so we compare the same file
-        // we are about to write.
-        let on_disk = std::fs::read(&pinned)?;
-        if !base_matches_disk(repo_root, path, relative, &on_disk, base) {
-            return Ok(GuardedWriteOutcome::Rejected);
-        }
+    let _project_lock = lock_project_writes(project_state_dir)?;
+    // Re-read via the pinned (canonical) path so we compare the same file we
+    // are about to write.
+    let on_disk = std::fs::read(&pinned)?;
+    if !base_matches_disk(repo_root, path, relative, &on_disk, base) {
+        return Ok(GuardedWriteOutcome::Rejected);
     }
 
     atomic_write_file_expected(
