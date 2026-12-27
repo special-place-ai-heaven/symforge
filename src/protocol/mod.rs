@@ -417,6 +417,16 @@ fn proxy_call_is_write(tool_name: &str, value: &serde_json::Value) -> bool {
     }
 }
 
+/// Whether a tool can edit, whatever its preview flags say. `index_folder` names
+/// its own path, so it needs no active project.
+fn proxy_tool_may_edit(tool_name: &str) -> bool {
+    tool_name != "index_folder"
+        && proxy_call_is_write(
+            tool_name,
+            &serde_json::json!({ "apply": true, "preview": false }),
+        )
+}
+
 /// Whether the daemon's existing idempotency-key replay guard covers this
 /// write as sent. Keyless writes have no replay guard and must not be resent
 /// after an ambiguous transport failure.
@@ -1793,6 +1803,7 @@ impl SymForgeServer {
         .then(|| expected_daemon_project_id.clone())
         .flatten();
         let write_call = proxy_call_is_write(tool_name, &value);
+        let may_edit = proxy_tool_may_edit(tool_name);
         let replay_guarded_write = write_call && proxy_call_has_replay_key(tool_name, &value);
         let in_code_execute_attempt = CODE_EXECUTE_NO_PROXY_RETRY
             .try_with(|enabled| *enabled)
@@ -1802,6 +1813,13 @@ impl SymForgeServer {
         // a successful proxy result. Clear HOME up front; explicit local
         // fallback paths restore a fresh local capture below.
         result_status::clear_project_evidence();
+        if project_omitted && may_edit {
+            let refusal = daemon_lock.read().await.lost_active_refusal();
+            if let Some(refusal) = refusal {
+                result_status::record_read_outcome(result_status::ReadOutcome::InvalidRequest);
+                return Some(refusal);
+            }
+        }
 
         let first_definitely_not_sent;
         // First attempt.
@@ -1856,7 +1874,7 @@ impl SymForgeServer {
                     self.note_daemon_recovered();
                     result_status::record_read_outcome(result_status::ReadOutcome::InvalidRequest);
                     return Some(
-                        client.follow_active_project(moved, write_call || in_code_execute_attempt),
+                        client.follow_active_project(moved, may_edit || in_code_execute_attempt),
                     );
                 }
                 Ok(Err(error)) => {
@@ -2095,7 +2113,7 @@ impl SymForgeServer {
                     self.note_daemon_recovered();
                     result_status::record_read_outcome(result_status::ReadOutcome::InvalidRequest);
                     let refusal =
-                        client.follow_active_project(moved, write_call || in_code_execute_attempt);
+                        client.follow_active_project(moved, may_edit || in_code_execute_attempt);
                     // This request ran nothing, but the attempt before it may have.
                     Some(if write_may_have_run {
                         write_outcome_unknown_error(tool_name, true)

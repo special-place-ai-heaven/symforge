@@ -368,6 +368,13 @@ pub struct DaemonSessionClient {
     active_root: std::sync::Arc<parking_lot::Mutex<Option<PathBuf>>>,
     /// The daemon could not restore `active_root`, so its session is on home.
     active_unrestored: std::sync::Arc<AtomicBool>,
+    /// The folder `active_root` named when it was recorded, as
+    /// [`physical_root_key`] saw it.
+    active_root_key: std::sync::Arc<parking_lot::Mutex<Option<[u8; 16]>>>,
+    /// Set once the active project was lost or moved without this client doing
+    /// it. Calls that can edit then need `project`, until a default
+    /// `index_folder` succeeds. One state for all successors of a reconnect.
+    lost_active: std::sync::Arc<parking_lot::Mutex<Option<LostActive>>>,
     /// Serializes daemon-backed `index_folder` calls through the matching
     /// adapter ACTIVE-mirror update. Without one shared lane, two overlapping
     /// default opens can activate in daemon order B -> C but record their
@@ -385,6 +392,12 @@ pub struct DaemonSessionClient {
     control_state_dir: ControlStateDir,
     /// Stored so reconnection can re-open a session at the same project root.
     project_root: Option<PathBuf>,
+}
+
+/// The active project a client lost and the one its daemon named instead.
+struct LostActive {
+    lost: String,
+    current: ActiveProjectMoved,
 }
 
 /// Single-flight gate: concurrent first opens of one project id join one cold load.
@@ -657,6 +670,13 @@ impl UnboundProject {
             self.project_name, self.binding.root_id.0,
         )
     }
+}
+
+fn root_folder_name(root: &Path) -> String {
+    root.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("project")
+        .to_string()
 }
 
 fn path_missing(path: &Path) -> bool {
@@ -1464,6 +1484,9 @@ struct PreviousProjects {
     /// Opened and made active; home when absent or not openable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active_root: Option<String>,
+    /// The folder `active_root` named, as [`physical_root_key`] saw it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_root_key: Option<[u8; 16]>,
 }
 
 /// The `/v1/sessions/open` body: [`OpenProjectRequest`] and what to restore.
@@ -2301,8 +2324,27 @@ impl DaemonState {
         &self,
         request: OpenSessionRequest,
     ) -> anyhow::Result<OpenSessionResponse> {
-        let opened = self.open_project_session(request.open)?;
-        match self.restore_projects(&opened, &request.previous) {
+        let previous = &request.previous;
+        let home = PathBuf::from(&request.open.project_root);
+        let home_gone = (previous.active_root.is_some() || !previous.known_roots.is_empty())
+            && path_missing(&home);
+        let opened = if home_gone {
+            self.open_session_without_home(&request.open, &home)
+        } else {
+            self.open_project_session(request.open)?
+        };
+        let restored = self
+            .restore_projects(&opened, &request.previous)
+            .and_then(|active| {
+                anyhow::ensure!(
+                    !home_gone || self.has_openable_project(&opened.session_id),
+                    "the project folder {} no longer exists, and no other project of this \
+                     session can be opened",
+                    home.display()
+                );
+                Ok(active)
+            });
+        match restored {
             Ok(active) => Ok(OpenSessionResponse {
                 opened,
                 active_project_id: Some(active),
@@ -2312,6 +2354,65 @@ impl DaemonState {
                 Err(error)
             }
         }
+    }
+
+    /// The session of a client whose home folder was deleted while no daemon ran.
+    /// Home is its active project, as a record that only `index_folder` opens.
+    fn open_session_without_home(
+        &self,
+        request: &OpenProjectRequest,
+        home: &Path,
+    ) -> OpenProjectResponse {
+        let project_id = project_key(home);
+        let project_name = root_folder_name(home);
+        let session_id = format!(
+            "session-{}",
+            self.next_session_id.fetch_add(1, Ordering::Relaxed)
+        );
+        let gone = UnboundProject {
+            project_name: project_name.clone(),
+            binding: RootBinding {
+                source: RootCandidateSource::McpClientRoot,
+                canonical_root: home.to_path_buf(),
+                root_id: crate::domain::ProjectId(project_id.clone()),
+                access_mode: SourceAccessMode::NormalProject,
+            },
+            root_gone: true,
+            root_replaced: false,
+        };
+        let session = SessionRecord {
+            session_id: session_id.clone(),
+            active_project_id: project_id.clone(),
+            home_project_id: project_id.clone(),
+            working_set: Arc::new(RwLock::new(WorkingSet::new())),
+            servers: HashMap::new(),
+            read_path_servers: HashMap::new(),
+            client_name: request.client_name.clone(),
+            pid: request.pid,
+            opened_at: SystemTime::now(),
+            last_seen_at: AtomicU64::new(now_epoch_millis()),
+            project_last_used: Default::default(),
+            unbound_projects: HashMap::from([(project_id.clone(), gone)]),
+            impact_follow_ups: Default::default(),
+        };
+        self.sessions.write().insert(session_id.clone(), session);
+        OpenProjectResponse {
+            project_id,
+            session_id,
+            project_name,
+            canonical_root: normalized_path_string(home),
+            session_count: 0,
+        }
+    }
+
+    fn has_openable_project(&self, session_id: &str) -> bool {
+        self.sessions.read().get(session_id).is_some_and(|session| {
+            !session.servers.is_empty()
+                || session
+                    .unbound_projects
+                    .values()
+                    .any(|project| !project.root_gone)
+        })
     }
 
     /// Hand the new session its previous projects and return its active one, which
@@ -2342,16 +2443,10 @@ impl DaemonState {
                 if session.working_set.read().get(&id).is_some() {
                     continue;
                 }
-                let project_name = binding
-                    .canonical_root
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("project")
-                    .to_string();
                 session.unbound_projects.insert(
                     id,
                     UnboundProject {
-                        project_name,
+                        project_name: root_folder_name(&binding.canonical_root),
                         binding,
                         root_gone: false,
                         root_replaced: false,
@@ -2361,7 +2456,8 @@ impl DaemonState {
         }
 
         if let Some(active_root) = previous.active_root.as_deref()
-            && let Err(error) = self.restore_active_project(opened, active_root)
+            && let Err(error) =
+                self.restore_active_project(opened, active_root, previous.active_root_key)
         {
             tracing::warn!(
                 root = active_root,
@@ -2381,6 +2477,7 @@ impl DaemonState {
         &self,
         opened: &OpenProjectResponse,
         active_root: &str,
+        active_root_key: Option<[u8; 16]>,
     ) -> anyhow::Result<()> {
         let session_id = opened.session_id.as_str();
         let RootResolution::Bound(binding) =
@@ -2390,6 +2487,28 @@ impl DaemonState {
         };
         let project_id = &binding.root_id.0;
         if *project_id != opened.project_id {
+            // Another folder is at the path now. As in a running session, only
+            // `index_folder` opens it.
+            if let (Some(before), Some(now)) =
+                (active_root_key, physical_root_key(&binding.canonical_root))
+                && before != now
+            {
+                let mut sessions = self.sessions.write();
+                let session = sessions
+                    .get_mut(session_id)
+                    .with_context(|| format!("session '{session_id}' closed meanwhile"))?;
+                session.unbound_projects.insert(
+                    project_id.clone(),
+                    UnboundProject {
+                        project_name: root_folder_name(&binding.canonical_root),
+                        binding: binding.clone(),
+                        root_gone: true,
+                        root_replaced: true,
+                    },
+                );
+                session.active_project_id = project_id.clone();
+                return Ok(());
+            }
             let gate = self.project_open_gate(project_id);
             let opening = gate.read();
             let (slot, _) = self.ensure_project_slot_for_binding(
@@ -2949,7 +3068,7 @@ impl DaemonState {
         self.projects
             .read()
             .values()
-            .any(|slot| slot.mutation.is_locked() || slot.metadata.read().index_loading())
+            .any(|slot| slot.mutation.is_locked() || slot.metadata.read().load_in_flight())
     }
 
     /// Refuse new requests from here on, unless one is in flight.
@@ -4347,6 +4466,8 @@ impl DaemonSessionClient {
             opened_roots: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
             active_root: std::sync::Arc::new(parking_lot::Mutex::new(None)),
             active_unrestored: Default::default(),
+            active_root_key: Default::default(),
+            lost_active: Default::default(),
             activation_lane: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             daemon_started_at: None,
         }
@@ -4386,8 +4507,31 @@ impl DaemonSessionClient {
     /// active project after re-opening the working set. Recording `None`
     /// means home is active again.
     pub(crate) fn record_active_root(&self, root: PathBuf) {
+        let root_key = physical_root_key(&root);
         *self.active_root.lock() = Some(root);
+        *self.active_root_key.lock() = root_key;
         self.active_unrestored.store(false, Ordering::Release);
+    }
+
+    /// The caller chose its active project itself: a default `index_folder`
+    /// succeeded.
+    pub(crate) fn clear_lost_active(&self) {
+        *self.lost_active.lock() = None;
+    }
+
+    /// The answer to a call without `project` that can edit while the active
+    /// project is not the caller's own choice.
+    pub(crate) fn lost_active_refusal(&self) -> Option<String> {
+        let state = self.lost_active.lock();
+        let LostActive { lost, current } = state.as_ref()?;
+        let id = &current.project_id;
+        Some(format!(
+            "Error: project_routing: project {lost} is no longer the active project of this \
+             connection; project '{id}' ({}) is. Nothing was run. Pass project='{id}', or run \
+             index_folder(path=...) in its own call without `project`. Until that index_folder \
+             has succeeded (add=True does not count), calls that can edit need `project`.",
+            current.root.display(),
+        ))
     }
 
     pub(crate) fn active_unrestored(&self) -> bool {
@@ -4582,6 +4726,7 @@ impl DaemonSessionClient {
                 .map(|root| root.display().to_string())
                 .collect(),
             active_root: self.activated_root().map(|root| root.display().to_string()),
+            active_root_key: *self.active_root_key.lock(),
         };
         let connect = connect_or_spawn_session_with_timeouts_at(
             project_root,
@@ -4599,6 +4744,7 @@ impl DaemonSessionClient {
         };
         let mut new_client = new_client.with_project_root(project_root.to_path_buf());
         new_client.activation_lane = std::sync::Arc::clone(&self.activation_lane);
+        new_client.lost_active = std::sync::Arc::clone(&self.lost_active);
         match tokio::time::timeout_at(
             deadline,
             self.verify_reconnected_session(project_root, &new_client, restored.as_deref()),
@@ -4691,6 +4837,7 @@ impl DaemonSessionClient {
             if let Some(active) = self.activated_root() {
                 new_client.record_opened_root(active.clone());
                 new_client.record_active_root(active);
+                *new_client.active_root_key.lock() = *self.active_root_key.lock();
             }
             new_client
                 .active_unrestored
@@ -4946,13 +5093,19 @@ impl DaemonSessionClient {
     /// Ask the daemon before a script starts. `expected` is the project a script
     /// without a selector would run on: it is refused while the daemon session
     /// has another ACTIVE project, or while the daemon is too slow to say.
-    /// `may_write` is as in [`Self::follow_active_project`].
+    /// `may_edit` is as in [`Self::follow_active_project`].
     pub(crate) async fn check_before_script(
         &self,
         expected: Option<&str>,
         wait: Duration,
-        may_write: bool,
+        may_edit: bool,
     ) -> ScriptStart {
+        if may_edit
+            && expected.is_some()
+            && let Some(refusal) = self.lost_active_refusal()
+        {
+            return ScriptStart::Refused(refusal);
+        }
         let request = self.http_client.post(format!(
             "{}/v1/sessions/{}/heartbeat",
             self.base_url, self.session_id
@@ -4989,7 +5142,7 @@ impl DaemonSessionClient {
                 ScriptStart::Unreachable(error.to_string())
             }
             Err(error) => match error.downcast_ref() {
-                Some(moved) => ScriptStart::Refused(self.follow_active_project(moved, may_write)),
+                Some(moved) => ScriptStart::Refused(self.follow_active_project(moved, may_edit)),
                 None => ScriptStart::Ready,
             },
             Ok(_) => ScriptStart::Ready,
@@ -4997,36 +5150,41 @@ impl DaemonSessionClient {
     }
 
     /// Word the refusal of a call that found another ACTIVE project on the daemon.
-    /// Only a read follows the daemon there: an edit queued behind a refused one
-    /// must not run in a project its caller never named.
+    /// Only a read follows the daemon there, and that never lets a call that can
+    /// edit run in a project its caller did not name.
     pub(crate) fn follow_active_project(
         &self,
         moved: &ActiveProjectMoved,
-        may_write: bool,
+        may_edit: bool,
     ) -> String {
-        let previous = self.active_project_id();
-        let previous = if self.active_unrestored() {
-            format!("Project '{previous}', active before, could not be opened again.")
-        } else {
-            format!("Pass project='{previous}' to use the one that was active before.")
-        };
         let id = &moved.project_id;
-        let next = if may_write {
-            format!(
-                "Without `project`, calls that can edit stay refused. Pass project='{id}' to use \
-                 the active project, or first run a read without `project`: it is refused once \
-                 and switches this connection to that project."
-            )
-        } else {
+        let previous = self.active_project_id();
+        if previous != *id {
+            let root = self.activated_root().or_else(|| self.project_root.clone());
+            let lost = match root {
+                Some(root) => format!("'{previous}' ({})", root.display()),
+                None => format!("'{previous}'"),
+            };
+            // Set before the read below follows: an edit must never see the new
+            // active project without it.
+            *self.lost_active.lock() = Some(LostActive {
+                lost,
+                current: moved.clone(),
+            });
+        }
+        if !may_edit {
             self.record_opened_root(moved.root.clone());
             self.record_active_root(moved.root.clone());
-            "Repeat the call to use that project.".to_string()
-        };
-        format!(
-            "Error: project_routing: the active project changed to '{}' (project '{id}') without \
-             this connection seeing it. Nothing was run. {next} {previous}",
-            moved.root.display(),
-        )
+        }
+        match self.lost_active_refusal() {
+            Some(refusal) if may_edit => refusal,
+            Some(refusal) => format!("{refusal} Repeat a read to use project '{id}'."),
+            None => format!(
+                "Error: project_routing: the active project changed to '{id}' ({}) while this \
+                 call was sent. Nothing was run. Repeat the call to use that project.",
+                moved.root.display()
+            ),
+        }
     }
 
     pub async fn heartbeat(&self) -> anyhow::Result<HeartbeatResponse> {
@@ -5396,9 +5554,21 @@ async fn connect_or_spawn_session_with_timeouts_at(
     // not an identity: on Unix two real roots can differ only by invalid bytes
     // that both render as U+FFFD. Refuse before daemon discovery/spawn rather
     // than opening one root remotely while retaining another for fallback.
-    let canonical_project_root = project_root
-        .canonicalize()
-        .context("canonicalizing the project root before daemon session open")?;
+    let has_previous = previous.active_root.is_some() || !previous.known_roots.is_empty();
+    let canonical_project_root = match project_root.canonicalize() {
+        Ok(root) => root,
+        // A reconnect: the stored root is canonical already, and the daemon can
+        // still open the client's other projects.
+        Err(_) if has_previous => project_root.to_path_buf(),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "the project folder {} cannot be opened",
+                    project_root.display()
+                )
+            });
+        }
+    };
     let project_root_text = canonical_project_root.to_str().ok_or_else(|| {
         anyhow::anyhow!(
             "the canonical project root is not valid UTF-8 and cannot be sent to the daemon without losing identity"
@@ -13563,6 +13733,11 @@ mod tests {
             let _mutation = slot.mutation.lock();
             assert!(state.has_running_project_work());
         }
+        let background = Arc::clone(&slot.metadata.read().background_load);
+        background.retry_queued.store(true, Ordering::Release);
+        assert!(state.has_running_project_work(), "a queued retry is work");
+        background.retry_queued.store(false, Ordering::Release);
+        assert!(!state.has_running_project_work());
         stale();
         tokio::time::advance(Duration::from_secs(15)).await;
         state.idle_shutdown.notified().await;
@@ -13954,9 +14129,10 @@ mod tests {
 
     /// #1115: an active project that cannot be opened again (a removed worktree, or
     /// a folder inside a project another client opened) must not break every
-    /// recovery, nor move an edit that expected it to home.
+    /// recovery, nor move an edit that expected it to home. A read follows the
+    /// daemon to home; an edit without `project` waits for `index_folder`.
     #[tokio::test]
-    async fn recovery_without_the_active_project_refuses_edits_until_a_read_follows() {
+    async fn recovery_without_the_active_project_refuses_edits_until_index_folder() {
         let _env_lock = env_lock().await;
         let daemon_home = TempDir::new().expect("daemon home");
         let _env_guard = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
@@ -13964,6 +14140,9 @@ mod tests {
         let source = home.path().join("src").join("home.rs");
         std::fs::write(&source, "fn home_fn() {}\n").expect("source");
         let home_id = project_key(&canonical_project_root(home.path()).expect("canonical home"));
+        let opened = project_dir("symforge-lost-active-opened");
+        let opened_source = opened.path().join("src").join("home.rs");
+        std::fs::write(&opened_source, "fn home_fn() {}\n").expect("source");
         let deleted = project_dir("symforge-lost-active-deleted");
         let deleted_root = canonical_project_root(deleted.path()).expect("canonical active");
         deleted.close().expect("delete the active project");
@@ -14061,12 +14240,227 @@ mod tests {
             let followed = server.proxy_tool_call("get_repo_map", &map).await;
             let followed = followed.expect("daemon answer");
             assert!(followed.contains("home.rs"), "{followed}");
+
+            // Reads go on there. Edits still do not, nor after a failed or an
+            // additive `index_folder`.
+            let open = async |root: &Path, add: Option<bool>| {
+                server
+                    .index_folder(Parameters(IndexFolderInput {
+                        path: root.display().to_string(),
+                        idempotency_key: None,
+                        add,
+                        allow_protected_root: None,
+                    }))
+                    .await
+            };
+            let failed = open(&deleted_root, None).await;
+            assert!(!failed.starts_with("Indexed "), "{failed}");
+            let added = open(opened.path(), Some(true)).await;
+            assert!(added.starts_with("Indexed "), "{added}");
+            let refused = server
+                .proxy_tool_call("replace_symbol_body", &edit(None))
+                .await
+                .expect("answer");
+            assert!(
+                refused.contains("Nothing was run")
+                    && refused.contains(&format!("project='{home_id}'"))
+                    && refused.contains(&project_key(lost)),
+                "{refused}"
+            );
             assert_eq!(read_source(), before);
+
             let applied = server
                 .proxy_tool_call("replace_symbol_body", &edit(Some(&home_id)))
                 .await;
-            assert!(read_source().contains(body), "{applied:?}");
+            let edited = read_source();
+            assert!(edited.contains(body), "{applied:?}");
+
+            let activated = open(opened.path(), None).await;
+            assert!(activated.starts_with("Indexed "), "{activated}");
+            let applied = server
+                .proxy_tool_call("replace_symbol_body", &edit(None))
+                .await;
+            let opened_now = std::fs::read_to_string(&opened_source).expect("read");
+            assert!(opened_now.contains(body), "{applied:?}");
+            assert_eq!(read_source(), edited);
         }
+        let _ = daemon.shutdown_tx.send(());
+    }
+
+    /// A proxy whose daemon is gone and whose session had `known` open besides
+    /// `home`; the last one is active when `activated`.
+    async fn proxy_without_a_daemon(
+        daemon_home: &Path,
+        home: &Path,
+        known: &Path,
+        activated: bool,
+    ) -> crate::protocol::SymForgeServer {
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("reserve a port");
+        let client = DaemonSessionClient::new_for_test_at(
+            format!("http://{}", closed.local_addr().expect("address")),
+            project_key(home),
+            "session-gone".to_string(),
+            "home".to_string(),
+            test_control_state(daemon_home),
+        )
+        .with_project_root(home.to_path_buf());
+        client.record_opened_root(known.to_path_buf());
+        if activated {
+            client.record_active_root(known.to_path_buf());
+        }
+        crate::protocol::SymForgeServer::new_daemon_proxy(client)
+    }
+
+    fn default_index_folder(root: &Path) -> Parameters<IndexFolderInput> {
+        Parameters(IndexFolderInput {
+            path: root.display().to_string(),
+            idempotency_key: None,
+            add: None,
+            allow_protected_root: None,
+        })
+    }
+
+    /// #1115: a client whose home folder was deleted keeps its other projects
+    /// after an idle stop, and home stays home.
+    #[tokio::test]
+    async fn a_deleted_home_does_not_stop_the_recovery_of_the_other_projects() {
+        let _env_lock = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let _env_guard = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+        let home = project_dir("symforge-deleted-home");
+        let home_root = canonical_project_root(home.path()).expect("canonical home");
+        let home_id = project_key(&home_root);
+        home.close().expect("delete home");
+        let sibling = project_dir("symforge-deleted-home-sibling");
+        let sibling_source = sibling.path().join("src").join("sibling.rs");
+        std::fs::write(&sibling_source, "fn target() {}\n").expect("source");
+        let sibling_root = canonical_project_root(sibling.path()).expect("canonical sibling");
+        let opened = project_dir("symforge-deleted-home-opened");
+        let opened_source = opened.path().join("src").join("sibling.rs");
+        std::fs::write(&opened_source, "fn target() {}\n").expect("source");
+        let daemon = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let edit = serde_json::json!({
+            "path": "src/sibling.rs",
+            "name": "target",
+            "new_body": "fn target() { edited(); }",
+            "project": null,
+        });
+
+        for activated in [true, false] {
+            let server =
+                proxy_without_a_daemon(daemon_home.path(), &home_root, &sibling_root, activated)
+                    .await;
+            let project = (!activated).then(|| project_key(&sibling_root));
+            let map = serde_json::json!({ "detail": "full", "project": project });
+            let served = server.proxy_tool_call("get_repo_map", &map).await;
+            let served = served.expect("daemon answer");
+            assert!(served.contains("sibling.rs"), "{served}");
+            {
+                let client = server.daemon_client_slot().expect("client");
+                let client = client.read().await;
+                assert_eq!(client.project_id(), home_id);
+                assert_eq!(client.project_root(), Some(home_root.as_path()));
+            }
+
+            if !activated {
+                // Home was active, so nothing says where this edit belongs.
+                let refused = server
+                    .proxy_tool_call("replace_symbol_body", &edit)
+                    .await
+                    .expect("daemon answer");
+                assert!(
+                    refused.contains("Nothing was run") && refused.contains(&home_id),
+                    "{refused}"
+                );
+            }
+            let indexed = server
+                .index_folder(default_index_folder(opened.path()))
+                .await;
+            assert!(indexed.starts_with("Indexed "), "{indexed}");
+        }
+        let server =
+            proxy_without_a_daemon(daemon_home.path(), &home_root, &sibling_root, false).await;
+        let indexed = server
+            .index_folder(default_index_folder(opened.path()))
+            .await;
+        assert!(indexed.starts_with("Indexed "), "{indexed}");
+        let applied = server.proxy_tool_call("replace_symbol_body", &edit).await;
+        let edited = std::fs::read_to_string(&opened_source).expect("read");
+        assert!(edited.contains("edited()"), "{applied:?}");
+        assert_eq!(
+            std::fs::read_to_string(&sibling_source).expect("read"),
+            "fn target() {}\n"
+        );
+
+        // With nothing left to open, the reason is said and no session stays.
+        let sessions = daemon.state.health().session_count;
+        let error = daemon
+            .state
+            .open_session_with_projects(OpenSessionRequest {
+                open: OpenProjectRequest {
+                    project_root: home_root.display().to_string(),
+                    client_name: "nothing-left".to_string(),
+                    pid: None,
+                },
+                previous: PreviousProjects {
+                    known_roots: vec![home_root.join("inside").display().to_string()],
+                    ..Default::default()
+                },
+            })
+            .err()
+            .expect("nothing opens");
+        assert!(error.to_string().contains("no longer exists"), "{error:#}");
+        assert_eq!(daemon.state.health().session_count, sessions);
+        let _ = daemon.shutdown_tx.send(());
+    }
+
+    /// #1115: a folder that replaced the active project's root while no daemon ran
+    /// is not taken for that project.
+    #[tokio::test]
+    async fn an_active_root_replaced_while_no_daemon_ran_needs_index_folder() {
+        let _env_lock = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let _env_guard = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+        let home = project_dir("symforge-replaced-active-home");
+        let home_root = canonical_project_root(home.path()).expect("canonical home");
+        let parent = TempDir::with_prefix("symforge-replaced-active").expect("parent");
+        let active = parent.path().join("active");
+        let write_active = || {
+            std::fs::create_dir_all(active.join("src")).expect("active dir");
+            std::fs::write(active.join("src").join("a.rs"), "fn target() {}\n").expect("source");
+        };
+        write_active();
+        let active_root = canonical_project_root(&active).expect("canonical active");
+        let daemon = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let server =
+            proxy_without_a_daemon(daemon_home.path(), &home_root, &active_root, true).await;
+        std::fs::rename(&active, parent.path().join("before")).expect("move the old folder");
+        write_active();
+
+        let edit = serde_json::json!({
+            "path": "src/a.rs",
+            "name": "target",
+            "new_body": "fn target() { edited(); }",
+            "project": null,
+        });
+        let source = || std::fs::read_to_string(active.join("src").join("a.rs")).expect("read");
+        let refused = server
+            .proxy_tool_call("replace_symbol_body", &edit)
+            .await
+            .expect("daemon answer");
+        assert!(refused.contains("replaced by another folder"), "{refused}");
+        assert_eq!(source(), "fn target() {}\n");
+
+        let indexed = server.index_folder(default_index_folder(&active)).await;
+        assert!(indexed.starts_with("Indexed "), "{indexed}");
+        let applied = server.proxy_tool_call("replace_symbol_body", &edit).await;
+        assert!(source().contains("edited()"), "{applied:?}");
         let _ = daemon.shutdown_tx.send(());
     }
 
@@ -29692,6 +30086,7 @@ mod tests {
                     previous: PreviousProjects {
                         known_roots: Vec::new(),
                         active_root,
+                        active_root_key: None,
                     },
                 })
             })

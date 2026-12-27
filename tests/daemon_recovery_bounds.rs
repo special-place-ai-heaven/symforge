@@ -1570,3 +1570,69 @@ async fn an_unseen_project_switch_is_refused_before_anything_runs() {
         harness.finish().await;
     }
 }
+
+/// #1115: after a lost active project a script that only runs `index_folder` works,
+/// as the first call or after a read followed the daemon, and edits without
+/// `project` work again only after it.
+#[tokio::test]
+async fn an_index_folder_script_ends_the_refusal_of_edits() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::set(
+        "SYMFORGE_TOOLS",
+        "code_execute,index_folder,insert_symbol,batch_insert,find_references",
+    );
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+
+    for read_first in [false, true] {
+        let mut harness = harness_with_unseen_activation().await;
+        let opened = TempDir::new().expect("opened project");
+        write_fixture(opened.path(), "src/lib.rs", "pub fn sibling_target() {}\n");
+        let insert = json!({
+            "path": "src/lib.rs",
+            "name": "sibling_target",
+            "content": "pub fn added() {}",
+        });
+        let sibling_file = harness.b_dir.join("src/lib.rs");
+        let before = std::fs::read_to_string(&sibling_file).expect("sibling source");
+
+        if read_first {
+            let told = harness.read_direct(None).await;
+            assert!(told.text.contains("Nothing was run"), "{}", told.text);
+            let followed = harness.read_direct(None).await;
+            assert_b_references(&followed, "the read after the refusal");
+            let script = "batch_insert(content=\"pub fn added() {}\", position=\"after\", targets=[{\"path\": \"src/lib.rs\", \"name\": \"sibling_target\"}])";
+            for (tool, arguments) in [
+                ("insert_symbol", insert.clone()),
+                ("code_execute", json!({ "code": script })),
+            ] {
+                let refused = harness.mcp.call(tool, arguments).await;
+                assert!(
+                    refused.is_error && refused.text.contains("Nothing was run"),
+                    "{tool} must stay refused: {}",
+                    refused.text
+                );
+            }
+        }
+
+        let path = json!(opened.path().display().to_string());
+        let code = format!("index_folder(path={path})");
+        let indexed = harness
+            .mcp
+            .call("code_execute", json!({ "code": code }))
+            .await;
+        assert!(
+            !indexed.is_error && indexed.text.contains("Indexed "),
+            "{}",
+            indexed.text
+        );
+        let applied = harness.mcp.call("insert_symbol", insert).await;
+        let edited = std::fs::read_to_string(opened.path().join("src/lib.rs")).expect("read");
+        assert!(edited.contains("added"), "{}", applied.text);
+        assert_eq!(
+            std::fs::read_to_string(&sibling_file).expect("sibling source"),
+            before
+        );
+        harness.finish().await;
+    }
+}
