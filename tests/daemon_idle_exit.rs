@@ -332,7 +332,7 @@ fn a_daemon_with_only_heartbeats_stops_and_every_next_call_works_on_one_new_one(
             "search_symbols",
             json!({ "query": "sibling_marker", "project": "sibling" }),
         );
-        if !answer.starts_with("Index is loading") || Instant::now() >= deadline {
+        if !answer.contains("Index is loading") || Instant::now() >= deadline {
             break answer;
         }
         assert!(!answer.contains("symforge: first:"), "{answer}");
