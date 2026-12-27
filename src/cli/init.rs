@@ -2811,9 +2811,10 @@ fn repair_project_launch_pairs(
     working_dir: &std::path::Path,
     binary_path: &str,
 ) -> anyhow::Result<()> {
+    type Present = fn(&str) -> bool;
     type Register = fn(&std::path::Path, &str) -> anyhow::Result<()>;
     let project = |relative: &str| working_dir.join(relative);
-    let files: [(InitClient, PathBuf, fn(&str) -> bool, Register); 13] = [
+    let files: [(InitClient, PathBuf, Present, Register); 13] = [
         (
             InitClient::Claude,
             project(".mcp.json"),
