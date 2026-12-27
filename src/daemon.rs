@@ -540,6 +540,23 @@ struct UnboundProject {
     binding: RootBinding,
 }
 
+/// Write to a session's working set without queueing behind a cross-project
+/// read: a queued writer blocks new readers, and some of those hold daemon-map
+/// locks. After [`SESSION_ATTACH_WAIT`] of overlapping reads it queues after
+/// all, so the write always happens.
+fn write_working_set(
+    working_set: &RwLock<WorkingSet>,
+) -> parking_lot::RwLockWriteGuard<'_, WorkingSet> {
+    let deadline = Instant::now() + SESSION_ATTACH_WAIT;
+    while Instant::now() < deadline {
+        if let Some(guard) = working_set.try_write() {
+            return guard;
+        }
+        std::thread::sleep(SESSION_ATTACH_RETRY);
+    }
+    working_set.write()
+}
+
 impl Clone for SessionRecord {
     fn clone(&self) -> Self {
         Self {
@@ -574,12 +591,12 @@ impl SessionRecord {
             .insert(project_id.to_string(), now_epoch_millis());
     }
 
-    // `read_recursive`: callers hold daemon-map locks, and a cross-project
-    // search can hold this lock for its whole run with a base refresh queued
-    // behind it. A plain `read` would queue too and stall every session.
+    // Callers hold daemon-map locks, and a cross-project search can hold this
+    // lock for its whole run. `read` gets through beside it because writers
+    // retry instead of queueing (`write_working_set`).
     fn open_project_ids(&self) -> Vec<String> {
         self.working_set
-            .read_recursive()
+            .read()
             .iter()
             .map(|entry| entry.project_id.clone())
             .collect()
@@ -592,7 +609,7 @@ impl SessionRecord {
             .iter()
             .map(|(id, project)| (id.clone(), project.binding.canonical_root.clone()));
         self.working_set
-            .read_recursive()
+            .read()
             .iter()
             .map(|entry| {
                 (
@@ -1669,7 +1686,7 @@ impl DaemonState {
             .map(|(project_id, candidate)| (project_id, self.intern_base_refresh(candidate)))
             .collect();
 
-        let mut ws = working_set.write();
+        let mut ws = write_working_set(working_set);
         for (project_id, base) in fresh {
             if let Some(entry) = ws.get_mut(&project_id) {
                 entry.base = base;
@@ -2895,11 +2912,7 @@ impl DaemonState {
     fn set_active_project(&self, session_id: &str, project_id: &str) -> bool {
         match self.sessions.write().get_mut(session_id) {
             Some(session) => {
-                let is_open = session
-                    .working_set
-                    .read_recursive()
-                    .get(project_id)
-                    .is_some();
+                let is_open = session.working_set.read().get(project_id).is_some();
                 if !is_open {
                     return false;
                 }
@@ -13648,6 +13661,44 @@ mod tests {
                 .expect("the reopen finishes once the read ends");
         });
         assert!(idle_is_open(&state, session_id, &b));
+    }
+
+    #[test]
+    fn idle_base_refresh_waiting_for_a_cross_project_read_does_not_block_readers() {
+        let project_a = project_dir("symforge-idle-refresh-a");
+        let project_b = project_dir("symforge-idle-refresh-b");
+        let state = DaemonState::new();
+        let opened = idle_open(&state, project_a.path());
+        let session_id = opened.session_id.as_str();
+        let (b, _) = idle_add(&state, session_id, project_b.path());
+        let working_set = Arc::clone(&state.sessions.read()[session_id].working_set);
+        let stale = {
+            let mut entries = working_set.write();
+            let other = Arc::clone(&entries.get(&opened.project_id).unwrap().base);
+            entries.get_mut(&b).unwrap().base = Arc::clone(&other);
+            other
+        };
+
+        std::thread::scope(|scope| {
+            let reading = working_set.read();
+            let refresh =
+                scope.spawn(|| state.refresh_working_set_bases(&working_set, &Targets::All));
+            let observe_until = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < observe_until {
+                assert!(
+                    working_set.try_read().is_some(),
+                    "a waiting refresh must not block other readers"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!refresh.is_finished(), "the read still holds the lock");
+            drop(reading);
+            refresh.join().unwrap();
+        });
+        assert!(
+            !Arc::ptr_eq(&working_set.read().get(&b).unwrap().base, &stale),
+            "the refresh lands once the read ends"
+        );
     }
 
     #[tokio::test]
