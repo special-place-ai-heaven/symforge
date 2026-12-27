@@ -2790,11 +2790,10 @@ fn escape_glob(name: &str) -> String {
 ///
 /// Some launchers cannot give the server a useful working directory: Claude
 /// Desktop on Windows launches MCP servers with CWD = `C:\WINDOWS\System32`
-/// (forbidden), so the wrapper historically `cd`'d to `%USERPROFILE%` — also
-/// forbidden — leaving `find_project_root` with no discoverable root and binding
-/// an empty index (TR-03). `symforge init` discovers the operator's workspace at
-/// install time and writes it into the registered MCP `env` under this key, so
-/// cold start indexes the real workspace instead of the home directory.
+/// (forbidden), so the wrapper `cd`s to `%USERPROFILE%`, which is also forbidden
+/// and leaves `find_project_root` with no root. An operator can name one under
+/// this key in the client's MCP `env`. `symforge init` never writes it: these
+/// configs are global, and it outranks every session's own folder.
 pub const WORKSPACE_ROOT_ENV: &str = "SYMFORGE_WORKSPACE_ROOT";
 
 /// The project directory Claude Code exports into every MCP server it launches.
@@ -2844,8 +2843,8 @@ enum WorkspaceRootEnvResolution {
 /// Returns `None` if no git root is found and the cwd is a forbidden directory.
 ///
 /// A non-empty `SYMFORGE_WORKSPACE_ROOT` env var takes priority over CWD-based
-/// discovery (TR-03): it is the workspace `symforge init` resolved at install
-/// time, threaded through to a launcher whose CWD is otherwise useless. It is
+/// discovery (TR-03): it names the workspace for a launcher whose CWD is
+/// otherwise useless. It is
 /// still validated through the SAME `is_forbidden_root` guard as CWD discovery,
 /// so the override can never widen the trust boundary. Missing, non-directory,
 /// or sensitive/broad paths remain recoverable and fall back to CWD. A present
@@ -2857,33 +2856,23 @@ enum WorkspaceRootEnvResolution {
 /// by Claude Code) when it names an existing directory, else at the process CWD.
 /// A start that yields no usable root falls through to the CWD walk.
 pub fn find_project_root() -> Option<PathBuf> {
-    find_project_root_with(true)
-}
-
-/// [`find_project_root`] for a caller whose answer is written into a persistent
-/// config (Claude Desktop registration in `symforge init`): it resolves from the
-/// explicit override and the process CWD only. `CLAUDE_PROJECT_DIR` names
-/// whichever session happened to spawn the process, e.g. a hook that ran `init`,
-/// and must not be frozen into a config that outlives it.
-pub fn find_project_root_from_cwd() -> Option<PathBuf> {
-    find_project_root_with(false)
-}
-
-fn find_project_root_with(consult_claude_project_dir: bool) -> Option<PathBuf> {
     match workspace_root_env_resolution() {
         WorkspaceRootEnvResolution::Resolved(root) => return Some(root),
         WorkspaceRootEnvResolution::UnsupportedEncoding => return None,
         WorkspaceRootEnvResolution::AbsentOrRecoverable => {}
     }
-    if consult_claude_project_dir
-        && let Some(start) = claude_project_dir_start()
-        && let Some(root) = root_from_walk(&start, RootCandidateSource::ClaudeProjectDir)
+    if let Some(start) = claude_project_dir_start()
+        && let Some(root) = root_from_walk(&start, RootCandidateSource::ClaudeProjectDir, true)
     {
         return Some(root);
     }
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    root_from_walk(&cwd, RootCandidateSource::LaunchCwd)
+    // #1118: an auto-bound launch cwd must be (inside) a git checkout root.
+    // A plain folder is not indexed/hidden-pinned just because a connector
+    // started there; explicit index_folder and SYMFORGE_WORKSPACE_ROOT still
+    // bind plain folders.
+    root_from_walk(&cwd, RootCandidateSource::LaunchCwd, false)
 }
 
 /// Blank an inherited `CLAUDE_PROJECT_DIR` once under the test door.
@@ -2930,15 +2919,20 @@ fn claude_project_dir_start() -> Option<PathBuf> {
     path.is_dir().then_some(path)
 }
 
-/// Walk upward from `start` for a `.git` directory, falling back to `start`
-/// itself (labelled `fallback_source`) when there is none.
+/// Walk upward from `start` for a `.git` directory. When none is found,
+/// fall back to `start` itself (labelled `fallback_source`) only if
+/// `allow_plain_fallback` is true; launch-CWD discovery passes false (#1118).
 ///
 /// Try to find a git root first (scoped by repo boundary), BUT run the same
 /// sensitive/forbidden guard on the discovered `.git` root that the fallback
 /// uses. A `.git` planted at a sensitive ancestor (e.g. `git init` in
 /// `C:\Users\<name>` or a malicious `/etc/.git`) must NOT be selected and
 /// indexed unguarded: it is refused, not indexed.
-fn root_from_walk(start: &Path, fallback_source: RootCandidateSource) -> Option<PathBuf> {
+fn root_from_walk(
+    start: &Path,
+    fallback_source: RootCandidateSource,
+    allow_plain_fallback: bool,
+) -> Option<PathBuf> {
     let mut current = start.to_path_buf();
     loop {
         if current.join(".git").exists() {
@@ -2954,8 +2948,13 @@ fn root_from_walk(start: &Path, fallback_source: RootCandidateSource) -> Option<
         }
     }
 
-    // No git root found: use `start` if it is not a forbidden directory.
-    validate_workspace_candidate(start, "walk start", fallback_source)
+    // No git root found: launch-CWD discovery refuses plain folders (#1118);
+    // an explicit CLAUDE_PROJECT_DIR hint keeps its documented self fallback.
+    if allow_plain_fallback {
+        validate_workspace_candidate(start, "walk start", fallback_source)
+    } else {
+        None
+    }
 }
 
 /// Walk up from `start` looking for a `.git`-bearing ancestor STRICTLY ABOVE
@@ -7756,6 +7755,23 @@ mod tests {
         }
 
         #[test]
+        fn cwd_walk_requires_a_git_checkout_root() {
+            let plain = TempDir::new().unwrap();
+            assert_eq!(
+                root_from_walk(plain.path(), RootCandidateSource::LaunchCwd, false),
+                None,
+                "a plain folder (no .git) must not be auto-bound as launch cwd"
+            );
+
+            let (_tmp, repo) = repo_with_src();
+            assert_eq!(
+                root_from_walk(&repo.join("src"), RootCandidateSource::LaunchCwd, false),
+                Some(repo.canonicalize().unwrap()),
+                "a nested cwd inside a git checkout still binds the checkout root"
+            );
+        }
+
+        #[test]
         fn claude_project_dir_starts_the_git_walk() {
             let _lock = ENV_LOCK.lock().unwrap();
             let (_tmp, repo) = repo_with_src();
@@ -7914,26 +7930,6 @@ mod tests {
             assert_eq!(
                 entries_before, entries_after,
                 "canary directory entries must be unchanged"
-            );
-        }
-
-        #[test]
-        fn cwd_only_discovery_ignores_claude_project_dir() {
-            let _lock = ENV_LOCK.lock().unwrap();
-            let baseline = cwd_only_root();
-            let (_tmp, repo) = repo_with_src();
-            let _ws = RootEnvGuard::set(None);
-            let _claude = ClaudeDirGuard::set(Some(&repo.display().to_string()));
-
-            assert_eq!(
-                find_project_root_from_cwd(),
-                baseline,
-                "init's Claude Desktop registration must not freeze a session's project"
-            );
-            assert_ne!(
-                find_project_root(),
-                baseline,
-                "anti-vacuity: the env is honored elsewhere"
             );
         }
 

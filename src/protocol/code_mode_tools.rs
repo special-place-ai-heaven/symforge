@@ -986,6 +986,16 @@ impl SymForgeServer {
                 };
 
             let first_session = daemon_lock.read().await.clone();
+            if selector.is_none()
+                && let Some(expected) = pinned_project_id.as_deref()
+                && let Some(refusal) = first_session
+                    .active_project_refusal(expected, crate::daemon::ACTIVE_PROJECT_CHECK_TIMEOUT)
+                    .await
+            {
+                return Ok(
+                    ResultStatus::new(OutcomeClass::InvalidRequest).into_call_tool_result(refusal)
+                );
+            }
             let context = request_context.clone();
             let operator_tools = current_operator_tools();
             let (first_outcome, first_mutation_started) = run_against_daemon(

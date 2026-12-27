@@ -2773,7 +2773,10 @@ fn reader_arriving_while_older_scan_is_held_never_uses_that_flight_result() {
         dunce::canonicalize(&fx.secondary).expect("canonical secondary checkout");
     let mut failures = Vec::new();
 
-    let holds: Vec<_> = (0..2)
+    // Holds 0 and 1 pause the older flight's two scans. Hold 2 pauses the
+    // newer flight's first scan, so its in-place reload of the shared index
+    // cannot start until the older leader's read has returned (#1107).
+    let holds: Vec<_> = (0..3)
         .map(|_| arm_hold_next_checkout_scan_for_test(&canonical_secondary))
         .collect();
     let leader_home = fx.home.clone();
@@ -2828,7 +2831,7 @@ fn reader_arriving_while_older_scan_is_held_never_uses_that_flight_result() {
         failures.push("older flight did not reach its post-load scan hold".to_string());
         holds[1].release();
     }
-    for hold in &holds {
+    for hold in &holds[..2] {
         hold.release();
     }
 
@@ -2848,6 +2851,7 @@ fn reader_arriving_while_older_scan_is_held_never_uses_that_flight_result() {
         Err(error) => failures.push(error),
     }
     let _ = leader_handle.join();
+    holds[2].release();
 
     if let Some(handle) = second_handle {
         match recv_bounded_result(

@@ -18,12 +18,20 @@
 //! probe (`<shadow> --version`) that can never hang. Server-only — wired into
 //! `cli::init`, `cli::update`, and `protocol` health.
 
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use windows::Win32::Foundation::HANDLE;
 
 /// Bound on the best-effort `<shadow> --version` probe. A foreign binary on PATH
 /// is untrusted: it could block forever. We spawn it on a worker thread and give
 /// up after this window, so detection can never hang a session, init, or update.
+/// The worker then stops it with everything it started.
 const SHADOW_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// How a PATH-first `symforge` that is NOT our install is shadowing us.
@@ -348,28 +356,127 @@ fn running_under_wsl() -> bool {
 /// spawn failure, timeout, non-zero/empty output, or unparseable output. Never
 /// hangs: the (untrusted) child runs on a worker thread we stop waiting on.
 fn probe_version(path: &Path) -> Option<String> {
-    use std::sync::mpsc;
+    // The child would hold our caller's output pipes for as long as it lives.
+    #[cfg(windows)]
+    crate::process_util::stop_std_handle_inheritance();
 
     let path = path.to_path_buf();
+    let deadline = Instant::now() + SHADOW_PROBE_TIMEOUT;
     let (tx, rx) = mpsc::channel();
 
-    // Detached worker: if the child outlives the timeout, the thread parks in
-    // `output()` until the child exits, then sends to a dropped receiver (a
-    // harmless no-op). We never join it, so a hung child cannot block us.
+    // Detached worker: after the deadline it still has to stop the child, then
+    // sends to a dropped receiver (a harmless no-op). We never join it, so
+    // neither a hung child nor the stop can block us.
     std::thread::spawn(move || {
-        // hidden_command: health/update run these probes from console-less
-        // contexts (the daemon); a plain spawn flashes a conhost window.
-        let result = crate::process_util::hidden_command(&path)
-            .arg("--version")
-            .stdin(std::process::Stdio::null())
-            .output();
-        let _ = tx.send(result);
+        let _ = tx.send(version_output(&path, deadline));
     });
 
-    match rx.recv_timeout(SHADOW_PROBE_TIMEOUT) {
-        Ok(Ok(output)) => parse_version(&String::from_utf8_lossy(&output.stdout)),
-        Ok(Err(_)) | Err(_) => None,
+    let output = rx.recv_timeout(SHADOW_PROBE_TIMEOUT).ok()??;
+    parse_version(&String::from_utf8_lossy(&output))
+}
+
+/// The stdout of `<path> --version`. `None` when it cannot start or fails, or when
+/// it has not ended by `deadline`; then it is stopped before this returns.
+fn version_output(path: &Path, deadline: Instant) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    // hidden_command: health/update run these probes from console-less
+    // contexts (the daemon); a plain spawn flashes a conhost window.
+    let mut command = crate::process_util::hidden_command(path);
+    command
+        .arg("--version")
+        .env(crate::cli::version::VERSION_CHECK_ENV, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut tree = ProbeTree::start(&mut command).ok()?;
+
+    let mut stdout = tree.child.stdout.take()?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let _ = stdout.read_to_end(&mut output);
+        let _ = tx.send(output);
+    });
+    let output = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    if let Ok(output) = output {
+        // Its output has ended, so the child is about to end as well.
+        loop {
+            match tree.child.try_wait() {
+                Ok(Some(status)) => return status.success().then_some(output),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                _ => break,
+            }
+        }
     }
+    tree.stop();
+    None
+}
+
+/// A started child with everything it starts itself, to be stopped as one: in a
+/// job object on Windows, as a process group elsewhere. Never by process ID on
+/// Windows, where a parent ID on record can belong to a program long gone.
+struct ProbeTree {
+    child: Child,
+    #[cfg(windows)]
+    job: Option<OwnedHandle>,
+}
+
+impl ProbeTree {
+    fn start(command: &mut Command) -> std::io::Result<Self> {
+        #[cfg(not(windows))]
+        std::os::unix::process::CommandExt::process_group(command, 0);
+        let child = command.spawn()?;
+        Ok(Self {
+            #[cfg(windows)]
+            job: job_of(&child).ok(),
+            child,
+        })
+    }
+
+    /// Without a job this stops the child alone, by its handle. The child is
+    /// collected last: until then the ID of its group cannot become another's.
+    #[allow(unsafe_code)] // Neither a job nor a process group has a safe call.
+    fn stop(&mut self) {
+        #[cfg(windows)]
+        {
+            use windows::Win32::System::JobObjects::TerminateJobObject;
+
+            if let Some(job) = &self.job {
+                // SAFETY: `self` owns the job handle for the whole call.
+                let _ = unsafe { TerminateJobObject(HANDLE(job.as_raw_handle()), 1) };
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            // SAFETY: a signal touches no memory of ours. `start` made the child
+            // the leader of its own group, so the negative ID names that group.
+            unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) };
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A new job with `child` in it. Windows adds what the child starts from then on,
+/// and nothing else. Closing the job ends none of them: a check that ended in time
+/// leaves alone what its program left running.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn job_of(child: &Child) -> windows::core::Result<OwnedHandle> {
+    use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+    use windows::core::PCWSTR;
+
+    // SAFETY: no attributes and no name, so the call reads no memory of ours and
+    // the handle is not inheritable. It is new and has no other owner.
+    let job = unsafe { OwnedHandle::from_raw_handle(CreateJobObjectW(None, PCWSTR::null())?.0) };
+    // SAFETY: both handles stay open for the whole call.
+    unsafe {
+        AssignProcessToJobObject(HANDLE(job.as_raw_handle()), HANDLE(child.as_raw_handle()))?;
+    }
+    Ok(job)
 }
 
 /// Parse a `symforge --version` semver out of arbitrary launcher output.

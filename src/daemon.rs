@@ -81,6 +81,14 @@ fn daemon_token_file_name() -> String {
     crate::paths::os_tagged_runtime_file_name("daemon", "token")
 }
 
+/// Rotating daemon log under the daemon state directory (1 MiB per file,
+/// 3 backups: daemon.log plus daemon.log.1..3). Test seams are off unless set.
+const DAEMON_LOG_FILE_NAME: &str = "daemon.log";
+#[cfg(any(test, feature = "__test-internals"))]
+const TEST_DAEMON_LOG_MAX_BYTES_ENV: &str = "SYMFORGE_TEST_DAEMON_LOG_MAX_BYTES";
+#[cfg(any(test, feature = "__test-internals"))]
+const TEST_DAEMON_SHUTDOWN_AFTER_MS_ENV: &str = "SYMFORGE_TEST_DAEMON_SHUTDOWN_AFTER_MS";
+
 /// Read a daemon runtime file under `dir`, OS-tagged name first then legacy.
 fn read_daemon_runtime(dir: &std::path::Path, tagged: &str, legacy: &str) -> io::Result<String> {
     match std::fs::read_to_string(dir.join(tagged)) {
@@ -1162,6 +1170,66 @@ pub struct CloseSessionResponse {
     pub project_removed: bool,
 }
 
+/// The id of the project a call without `project` was pinned to. The daemon
+/// refuses the request before it runs when its session has another ACTIVE one.
+const EXPECTED_ACTIVE_PROJECT_HEADER: &str = "x-symforge-expected-active-project";
+
+/// How long a script waits for the daemon to confirm the ACTIVE project.
+pub(crate) const ACTIVE_PROJECT_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// That refusal: the session's real ACTIVE project.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct ActiveProjectMoved {
+    project_id: String,
+    root: PathBuf,
+}
+
+impl std::fmt::Display for ActiveProjectMoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the active project is now {}", self.root.display())
+    }
+}
+
+impl std::error::Error for ActiveProjectMoved {}
+
+async fn refuse_unexpected_active_project(
+    State(state): State<SharedDaemonState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let expected = request
+        .headers()
+        .get(EXPECTED_ACTIVE_PROJECT_HEADER)
+        .and_then(|value| value.to_str().ok());
+    let session_id = request
+        .uri()
+        .path()
+        .strip_prefix("/v1/sessions/")
+        .and_then(|rest| rest.split('/').next());
+    if let (Some(expected), Some(session_id)) = (expected, session_id)
+        && authorize_daemon_request(&state, request.headers()).is_ok()
+        && let Some(moved) = state.active_project_other_than(session_id, expected)
+    {
+        return (StatusCode::CONFLICT, Json(moved)).into_response();
+    }
+    next.run(request).await
+}
+
+/// Turn the daemon's "another project is active" answer into a typed error.
+async fn refuse_moved_active_project(
+    response: reqwest::Response,
+) -> anyhow::Result<reqwest::Response> {
+    if response.status() == reqwest::StatusCode::CONFLICT {
+        let moved = response
+            .json::<ActiveProjectMoved>()
+            .await
+            .context("decoding the daemon's active project")?;
+        return Err(anyhow::Error::new(moved));
+    }
+    Ok(response)
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct HeartbeatResponse {
     pub session_id: String,
@@ -1604,6 +1672,50 @@ impl DaemonState {
         Ok(slot)
     }
 
+    /// #1118: a root nested inside (or containing) an already-open project
+    /// would index the same files twice. Return a clear refusal naming the
+    /// open project; equal roots keep their existing same-project reuse path.
+    fn nested_project_root_conflict(&self, target_id: &str, target_root: &Path) -> Option<String> {
+        let projects = self.projects.read();
+        Self::nested_project_root_conflict_in(&projects, target_id, target_root)
+    }
+
+    fn nested_project_root_conflict_in(
+        projects: &HashMap<String, Arc<ProjectSlot>>,
+        target_id: &str,
+        target_root: &Path,
+    ) -> Option<String> {
+        for (existing_id, slot) in projects {
+            if existing_id == target_id {
+                continue;
+            }
+            let existing = slot.metadata.read();
+            let existing_root = existing.canonical_root.as_path();
+            if existing_root == target_root {
+                continue;
+            }
+            if target_root.starts_with(existing_root) {
+                return Some(format!(
+                    "Error: nested_project_root: root {} is inside already-open project '{}' ({}) at {}; use the outer project instead of opening a nested root.",
+                    normalized_path_string(target_root),
+                    existing.project_name,
+                    existing_id,
+                    normalized_path_string(existing_root),
+                ));
+            }
+            if existing_root.starts_with(target_root) {
+                return Some(format!(
+                    "Error: nested_project_root: already-open project '{}' ({}) at {} is inside root {}; open a root that does not contain an open project.",
+                    existing.project_name,
+                    existing_id,
+                    normalized_path_string(existing_root),
+                    normalized_path_string(target_root),
+                ));
+            }
+        }
+        None
+    }
+
     fn project_open_gate(&self, project_id: &str) -> Arc<RwLock<()>> {
         let mut gates = self.open_gates.lock();
         if let Some(gate) = gates.get(project_id).and_then(std::sync::Weak::upgrade) {
@@ -1620,6 +1732,11 @@ impl DaemonState {
         session_id: &str,
         binding: &RootBinding,
     ) -> anyhow::Result<(Arc<ProjectSlot>, bool)> {
+        if let Some(refusal) =
+            self.nested_project_root_conflict(&binding.root_id.0, &binding.canonical_root)
+        {
+            anyhow::bail!("{refusal}");
+        }
         let loaded = std::cell::Cell::new(None);
         let slot =
             self.ensure_project_slot_for_session_with(session_id, &binding.root_id.0, || {
@@ -1686,6 +1803,14 @@ impl DaemonState {
                     let instance = load_project()?;
                     let candidate = Arc::new(ProjectSlot::new(instance));
                     let mut projects = self.projects.write();
+                    let candidate_root = candidate.metadata.read().canonical_root.clone();
+                    if let Some(refusal) = Self::nested_project_root_conflict_in(
+                        &projects,
+                        project_id,
+                        &candidate_root,
+                    ) {
+                        anyhow::bail!("{refusal}");
+                    }
                     let slot =
                         Arc::clone(projects.entry(project_id.to_string()).or_insert(candidate));
                     slot.metadata
@@ -1723,6 +1848,9 @@ impl DaemonState {
         request: &OpenProjectRequest,
         canonical_root: &Path,
     ) -> anyhow::Result<OpenProjectResponse> {
+        if let Some(refusal) = self.nested_project_root_conflict(project_id, canonical_root) {
+            anyhow::bail!("{refusal}");
+        }
         let session_id = format!(
             "session-{}",
             self.next_session_id.fetch_add(1, Ordering::Relaxed)
@@ -1815,6 +1943,22 @@ impl DaemonState {
             &request,
             &binding.canonical_root,
         )
+    }
+
+    fn active_project_other_than(
+        &self,
+        session_id: &str,
+        expected: &str,
+    ) -> Option<ActiveProjectMoved> {
+        let project_id = self
+            .sessions
+            .read()
+            .get(session_id)
+            .map(|session| session.active_project_id.clone())
+            .filter(|active| active != expected)?;
+        let slot = self.projects.read().get(&project_id).cloned()?;
+        let root = slot.metadata.read().canonical_root.clone();
+        Some(ActiveProjectMoved { project_id, root })
     }
 
     pub fn heartbeat(&self, session_id: &str) -> HeartbeatResponse {
@@ -2404,6 +2548,11 @@ impl DaemonState {
         if checkout_only
             && let Some(refusal) =
                 checkout_only_refusal(&input, self.loopback_read_admission_enabled)
+        {
+            return Ok(refusal);
+        }
+        if let Some(refusal) =
+            self.nested_project_root_conflict(&binding.root_id.0, &binding.canonical_root)
         {
             return Ok(refusal);
         }
@@ -3779,6 +3928,19 @@ impl DaemonSessionClient {
         tool_name: &str,
         params: serde_json::Value,
     ) -> anyhow::Result<String> {
+        self.call_tool_value_expecting(tool_name, params, None)
+            .await
+    }
+
+    /// `expected_active` is set for a call without `project`: the daemon then
+    /// fails it with [`ActiveProjectMoved`] before it runs when another project
+    /// is active.
+    pub(crate) async fn call_tool_value_expecting(
+        &self,
+        tool_name: &str,
+        params: serde_json::Value,
+        expected_active: Option<&str>,
+    ) -> anyhow::Result<String> {
         let accepts_evidence_set = params.get("projects").is_some_and(|value| !value.is_null());
         let request = self
             .http_client
@@ -3813,10 +3975,20 @@ impl DaemonSessionClient {
             ),
             None => request,
         };
+        let request = match expected_active {
+            Some(project_id) => request.header(EXPECTED_ACTIVE_PROJECT_HEADER, project_id),
+            None => request,
+        };
         let response = request
             .send()
             .await
-            .with_context(|| format!("calling daemon tool '{tool_name}'"))?
+            .with_context(|| format!("calling daemon tool '{tool_name}'"))?;
+        let response = if expected_active.is_some() {
+            refuse_moved_active_project(response).await?
+        } else {
+            response
+        };
+        let response = response
             .error_for_status()
             .with_context(|| format!("daemon rejected tool '{tool_name}'"))?;
 
@@ -3902,6 +4074,57 @@ impl DaemonSessionClient {
             crate::protocol::result_status::record_read_outcome(outcome);
         }
         Ok(body)
+    }
+
+    /// The refusal for a script that would run on `expected` while the daemon
+    /// session has another ACTIVE project, or while the daemon is too slow to
+    /// say. A daemon that cannot be reached is left to the script's own recovery,
+    /// which restores the project on the new session.
+    pub(crate) async fn active_project_refusal(
+        &self,
+        expected: &str,
+        wait: Duration,
+    ) -> Option<String> {
+        let request = self
+            .http_client
+            .post(format!(
+                "{}/v1/sessions/{}/heartbeat",
+                self.base_url, self.session_id
+            ))
+            .header(EXPECTED_ACTIVE_PROJECT_HEADER, expected);
+        let answer = apply_daemon_auth_header(request, self.auth_token.as_deref())
+            .timeout(wait)
+            .send()
+            .await;
+        match answer {
+            Ok(response) => refuse_moved_active_project(response)
+                .await
+                .err()?
+                .downcast_ref()
+                .map(|moved| self.follow_active_project(moved)),
+            Err(error) if error.is_timeout() && !error.is_connect() => Some(format!(
+                "Error: project_routing: the daemon did not confirm within {} s that project \
+                 '{expected}' is still active. Nothing was run. Retry, or pass \
+                 project='{expected}' to run on it in any case.",
+                wait.as_secs()
+            )),
+            Err(_) => None,
+        }
+    }
+
+    /// Follow the daemon to its ACTIVE project and word the refusal of the call
+    /// that found out.
+    pub(crate) fn follow_active_project(&self, moved: &ActiveProjectMoved) -> String {
+        let previous = self.active_project_id();
+        self.record_opened_root(moved.root.clone());
+        self.record_active_root(moved.root.clone());
+        format!(
+            "Error: project_routing: the active project changed to '{}' (project '{}') without \
+             this connection seeing it. Nothing was run. Repeat the call to use that project, or \
+             pass project='{previous}' to use the previous one.",
+            moved.root.display(),
+            moved.project_id
+        )
     }
 
     pub async fn heartbeat(&self) -> anyhow::Result<HeartbeatResponse> {
@@ -4128,6 +4351,15 @@ pub async fn connect_or_spawn_session(
 ) -> anyhow::Result<DaemonSessionClient> {
     let control_state_dir = process_control_state_dir()?;
     connect_or_spawn_session_at(project_root, client_name, pid, control_state_dir).await
+}
+
+/// #1118 follow-up: an unbound connector (no safe project root to auto-bind)
+/// still starts or attaches to the shared daemon. Only the project session is
+/// skipped; the daemon runtime itself is not.
+pub(crate) async fn ensure_daemon_running_for_unbound_connector() -> anyhow::Result<()> {
+    let control_state_dir = process_control_state_dir()?;
+    let _ = ensure_daemon_running_at(control_state_dir).await?;
+    Ok(())
 }
 
 /// Attach to an ALREADY-RUNNING compatible local daemon without spawning one.
@@ -4954,6 +5186,171 @@ fn daemon_autospawn_disabled() -> bool {
         .unwrap_or(false)
 }
 
+/// Windows-only environment marker for the short-lived spawn relay (#1115).
+#[cfg(windows)]
+pub(crate) const DAEMON_SPAWN_RELAY_ENV: &str = "SYMFORGE_DAEMON_SPAWN_RELAY";
+
+fn daemon_child_command(current_exe: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(current_exe);
+    if std::env::var_os(DAEMON_IDLE_SHUTDOWN_ENV).is_none() {
+        command.env(
+            DAEMON_IDLE_SHUTDOWN_ENV,
+            DEFAULT_DAEMON_IDLE_SHUTDOWN_SECS.to_string(),
+        );
+    }
+    command
+        .arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+#[cfg(windows)]
+fn configure_windows_detached_no_window_flags(
+    command: &mut std::process::Command,
+    breakaway: bool,
+) {
+    use std::os::windows::process::CommandExt;
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    let flags = DETACHED_PROCESS
+        | CREATE_NO_WINDOW
+        | if breakaway {
+            CREATE_BREAKAWAY_FROM_JOB
+        } else {
+            0
+        };
+    command.creation_flags(flags);
+    crate::process_util::stop_std_handle_inheritance();
+}
+
+/// Spawn the relay outside the connector's Job object when the job allows
+/// breakaway. A job without BREAKAWAY_OK rejects CREATE_BREAKAWAY_FROM_JOB with
+/// ERROR_ACCESS_DENIED (5); retry once with the previous no-window flags so the
+/// fallback still starts the daemon.
+#[cfg(windows)]
+fn spawn_windows_relay(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    configure_windows_detached_no_window_flags(command, true);
+    match command.spawn() {
+        Ok(child) => Ok(child),
+        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+            configure_windows_detached_no_window_flags(command, false);
+            command.spawn()
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// `exe` as a program path that `Command` can start. `Command` passes a plain
+/// path over `MAX_PATH`, 260 units with the NUL, on as it is, and Windows then
+/// refuses it unless it has the `\\?\` prefix. A shorter path and one that has
+/// a prefix are unchanged.
+#[cfg(windows)]
+fn long_program_path(exe: &Path) -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Component, Prefix};
+
+    /// The limit of a new directory, 12 units below `MAX_PATH`; it counts the NUL.
+    const LEGACY_MAX_PATH: usize = 248;
+
+    let absolute = std::path::absolute(exe)?;
+    let mut wide: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    if wide.len() + 1 >= LEGACY_MAX_PATH
+        && let Some(Component::Prefix(prefix)) = absolute.components().next()
+    {
+        let (replaced, verbatim) = match prefix.kind() {
+            Prefix::Disk(_) => (0, r"\\?\"),
+            Prefix::UNC(..) => (2, r"\\?\UNC\"),
+            _ => return Ok(exe.to_path_buf()),
+        };
+        wide.splice(..replaced, verbatim.encode_utf16());
+        return Ok(std::ffi::OsString::from_wide(&wide).into());
+    }
+    Ok(exe.to_path_buf())
+}
+
+/// Runs in the short-lived relay process spawned by [`spawn_daemon_process`]
+/// on Windows: spawn the real daemon and exit at once so its parent pid dies.
+///
+/// The relay inherited every inheritable handle of the client, so the daemon
+/// must inherit none: it would hold them open for its whole life. `Command`
+/// cannot say that on stable Rust (`inherit_handles`, rust-lang/rust#146407).
+/// The daemon takes over the relay's environment, which `daemon_child_command`
+/// prepared, and starts without standard handles.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) fn spawn_daemon_from_relay() -> anyhow::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    let current_exe = std::env::current_exe().context("locating current symforge executable")?;
+    // A Windows path cannot contain a quote, so quoting it whole is enough.
+    let mut command_line = std::ffi::OsString::from("\"");
+    command_line.push(&current_exe);
+    command_line.push("\" daemon");
+    let mut command_line: Vec<u16> = command_line
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let application: Vec<u16> = current_exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut daemon = PROCESS_INFORMATION::default();
+    // SAFETY: `remove_var` is always sound on Windows.
+    unsafe { std::env::remove_var(DAEMON_SPAWN_RELAY_ENV) };
+    // SAFETY: both strings are NUL-terminated and, like the two structs, live
+    // across the call; `command_line` is writable, as CreateProcessW requires.
+    unsafe {
+        CreateProcessW(
+            PCWSTR(application.as_ptr()),
+            Some(PWSTR(command_line.as_mut_ptr())),
+            None,
+            None,
+            false,
+            DETACHED_PROCESS | CREATE_NO_WINDOW,
+            None,
+            PCWSTR::null(),
+            &raw const startup,
+            &raw mut daemon,
+        )
+    }
+    .context("spawning detached symforge daemon from spawn relay")?;
+    // Close without waiting: the daemon outlives this relay, and the relay
+    // must exit immediately to leave the spawner's process tree.
+    // SAFETY: CreateProcessW succeeded, so this process owns both handles.
+    unsafe {
+        let _ = CloseHandle(daemon.hThread);
+        let _ = CloseHandle(daemon.hProcess);
+    }
+    Ok(())
+}
+
+/// The relay that starts the daemon of `executable` and exits. A program sees
+/// itself under the path it was started with, so the relay finds a long path
+/// already with its prefix and passes it to `CreateProcessW` as it is.
+#[cfg(windows)]
+fn relay_command(executable: &Path) -> std::io::Result<std::process::Command> {
+    let mut relay = daemon_child_command(&long_program_path(executable)?);
+    relay.env(DAEMON_SPAWN_RELAY_ENV, "1");
+    Ok(relay)
+}
+
 /// Spawn `executable daemon` detached; `None` spawns this process's own binary.
 fn spawn_daemon_process(executable: Option<&Path>) -> anyhow::Result<()> {
     let current_exe = match executable {
@@ -4989,70 +5386,29 @@ fn spawn_daemon_process(executable: Option<&Path>) -> anyhow::Result<()> {
             "daemon auto-spawn disabled by {DAEMON_AUTOSPAWN_ENV}; start `symforge daemon` explicitly"
         );
     }
-    let mut command = std::process::Command::new(current_exe);
-    if std::env::var_os(DAEMON_IDLE_SHUTDOWN_ENV).is_none() {
-        command.env(
-            DAEMON_IDLE_SHUTDOWN_ENV,
-            DEFAULT_DAEMON_IDLE_SHUTDOWN_SECS.to_string(),
-        );
-    }
-    command
-        .arg("daemon")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
-        stop_std_handle_inheritance();
+        // #1115: taskkill /T walks parent-pid links. Spawn a short-lived relay
+        // (this same binary) that spawns the daemon and exits at once, so the
+        // daemon's parent pid is dead and a tree kill of the connector cannot
+        // reach it.
+        let mut relay =
+            relay_command(&current_exe).context("preparing the symforge executable path")?;
+        let child = spawn_windows_relay(&mut relay).context("spawning detached symforge daemon")?;
+        crate::process_util::reap_in_background(child);
+        Ok(())
     }
 
-    let child = command
-        .spawn()
-        .context("spawning detached symforge daemon")?;
-    // A spawned daemon that loses the bind race (another daemon already owns
-    // this home) exits at once; collect it so it is not left a zombie (#877).
-    crate::process_util::reap_in_background(child);
-    Ok(())
-}
-
-/// A Windows child inherits EVERY inheritable handle of its parent, not just
-/// the three it is given, so the detached daemon would otherwise hold this
-/// process's own stdio: a harness pipe when a stdio session spawns it, or the
-/// caller's pipe when `symforge update | tee` restarts it. A daemon holding a
-/// write end keeps that reader from ever seeing EOF (measured: a piped
-/// `symforge update` hung until the daemon exited). Clearing the inherit flag
-/// is safe for later children: `Stdio::inherit` duplicates the std handles
-/// into a fresh inheritable copy.
-#[cfg(windows)]
-#[allow(unsafe_code)]
-fn stop_std_handle_inheritance() {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::{
-        HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
-    };
-
-    for (name, raw) in [
-        ("stdin", std::io::stdin().as_raw_handle()),
-        ("stdout", std::io::stdout().as_raw_handle()),
-        ("stderr", std::io::stderr().as_raw_handle()),
-    ] {
-        if raw.is_null() {
-            continue; // no such handle, nothing to inherit
-        }
-        // SAFETY: `raw` is this process's live std handle, borrowed for the
-        // call only; SetHandleInformation changes its inherit flag and touches
-        // no memory we own.
-        if let Err(error) =
-            unsafe { SetHandleInformation(HANDLE(raw), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }
-        {
-            tracing::warn!("could not stop the daemon inheriting {name}: {error}");
-        }
+    #[cfg(not(windows))]
+    {
+        let mut command = daemon_child_command(&current_exe);
+        let child = command
+            .spawn()
+            .context("spawning detached symforge daemon")?;
+        // A spawned daemon that loses the bind race (another daemon already owns
+        // this home) exits at once; collect it so it is not left a zombie (#877).
+        crate::process_util::reap_in_background(child);
+        Ok(())
     }
 }
 
@@ -6458,6 +6814,10 @@ pub fn build_router(state: SharedDaemonState) -> Router {
             post(heartbeat_handler),
         )
         .route("/v1/sessions/{session_id}", delete(close_session_handler))
+        .layer(axum::middleware::from_fn_with_state(
+            std::sync::Arc::clone(&state),
+            refuse_unexpected_active_project,
+        ))
         .with_state(state)
 }
 
@@ -6487,6 +6847,7 @@ pub async fn spawn_daemon_at(
     // writing the token first guarantees a client that observes the port can
     // always read a valid token (no open-then-tokenless window).
     let auth_token = establish_daemon_auth_token();
+    crate::observability::register_daemon_log_secret(&auth_token);
     write_daemon_token_file_at(control_state_dir, &auth_token)?;
     write_daemon_port_file_at(control_state_dir, port)?;
     write_daemon_pid_file_at(control_state_dir, std::process::id())?;
@@ -6604,49 +6965,103 @@ pub async fn spawn_daemon_at(
     })
 }
 
+#[cfg(any(test, feature = "__test-internals"))]
+async fn test_daemon_shutdown_deadline() -> &'static str {
+    let delay = std::env::var(TEST_DAEMON_SHUTDOWN_AFTER_MS_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|millis| *millis > 0);
+    match delay {
+        Some(millis) => {
+            tokio::time::sleep(Duration::from_millis(millis.min(60_000))).await;
+            "test_shutdown"
+        }
+        None => std::future::pending::<&'static str>().await,
+    }
+}
+
+#[cfg(not(any(test, feature = "__test-internals")))]
+async fn test_daemon_shutdown_deadline() -> &'static str {
+    std::future::pending::<&'static str>().await
+}
+
 pub async fn run_daemon_until_shutdown(bind_host: &str) -> anyhow::Result<()> {
+    let parent_pid = current_parent_pid()
+        .map(|pid| pid.to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+    crate::observability::write_daemon_lifecycle(&format!(
+        "daemon start version={} pid={} parent_pid={parent_pid}",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id()
+    ));
     // Task 9: foreground/service starts go through the guarded seam so they
     // can never clobber a live daemon's runtime record.
-    let handle = match guarded_daemon_start(bind_host).await? {
-        GuardedStart::Started(handle) => handle,
-        GuardedStart::AlreadyRunning { port } => {
+    let handle = match guarded_daemon_start(bind_host).await {
+        Ok(GuardedStart::Started(handle)) => handle,
+        Ok(GuardedStart::AlreadyRunning { port }) => {
+            crate::observability::write_daemon_lifecycle(&format!(
+                "daemon shutdown reason=already_running port={port}"
+            ));
             anyhow::bail!(
                 "a compatible symforge daemon is already running on port {port}; not starting a second one"
             );
         }
+        Err(error) => {
+            crate::observability::write_daemon_lifecycle(&format!(
+                "daemon shutdown reason=start_failed error={error:#}"
+            ));
+            return Err(error);
+        }
     };
     tracing::info!(port = handle.port, "shared daemon started");
-    // Wait for SIGINT (Ctrl+C), SIGTERM (kill, systemd, containers), or the
-    // reaper's idle-shutdown notification. All trigger the same graceful path.
+    // Wait for SIGINT (Ctrl+C), SIGTERM (kill, systemd, containers),
+    // the reaper's idle-shutdown notification, or the test-only deadline.
+    // All trigger the same graceful path.
     let idle_state = Arc::clone(&handle.state);
     #[cfg(unix)]
-    {
+    let shutdown_reason = {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate())?;
+        let mut sigterm = signal(SignalKind::terminate()).inspect_err(log_signal_failure)?;
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 tracing::info!("received SIGINT, shutting down");
+                "sigint"
             },
             _ = sigterm.recv() => {
                 tracing::info!("received SIGTERM, shutting down");
+                "sigterm"
             },
             _ = idle_state.idle_shutdown.notified() => {
                 tracing::info!("idle-shutdown window elapsed, shutting down");
+                "idle_exit"
+            },
+            reason = test_daemon_shutdown_deadline() => {
+                tracing::info!(reason, "test shutdown deadline reached");
+                reason
             },
         }
-    }
+    };
     #[cfg(not(unix))]
-    {
+    let shutdown_reason = {
         tokio::select! {
             result = tokio::signal::ctrl_c() => {
-                result?;
+                result.inspect_err(log_signal_failure)?;
                 tracing::info!("received Ctrl+C, shutting down");
+                "ctrl_c"
             },
             _ = idle_state.idle_shutdown.notified() => {
                 tracing::info!("idle-shutdown window elapsed, shutting down");
+                "idle_exit"
+            },
+            reason = test_daemon_shutdown_deadline() => {
+                tracing::info!(reason, "test shutdown deadline reached");
+                reason
             },
         }
-    }
+    };
+    crate::observability::write_daemon_lifecycle(&format!(
+        "daemon shutdown reason={shutdown_reason}"
+    ));
     let DaemonHandle {
         shutdown_tx,
         server_task,
@@ -6656,11 +7071,27 @@ pub async fn run_daemon_until_shutdown(bind_host: &str) -> anyhow::Result<()> {
     reaper_task.abort();
     let _ = shutdown_tx.send(());
     match tokio::time::timeout(tokio::time::Duration::from_secs(5), server_task).await {
-        Ok(Ok(())) => {}
-        Ok(Err(join_err)) => tracing::warn!("daemon server task ended with join error: {join_err}"),
-        Err(_) => tracing::warn!("timed out waiting for daemon server task to shut down"),
+        Ok(Ok(())) => crate::observability::write_daemon_lifecycle("daemon stopped"),
+        Ok(Err(join_err)) => {
+            tracing::warn!("daemon server task ended with join error: {join_err}");
+            crate::observability::write_daemon_lifecycle(&format!(
+                "daemon server task failed while stopping: {join_err}"
+            ));
+        }
+        Err(_) => {
+            tracing::warn!("timed out waiting for daemon server task to shut down");
+            crate::observability::write_daemon_lifecycle(
+                "daemon exits with its server task still running after 5 s",
+            );
+        }
     }
     Ok(())
+}
+
+fn log_signal_failure(error: &io::Error) {
+    crate::observability::write_daemon_lifecycle(&format!(
+        "daemon shutdown reason=signal_handler_failed error={error}"
+    ));
 }
 
 async fn daemon_health_handler(
@@ -9425,6 +9856,84 @@ fn daemon_dir_for(control_state_dir: &ControlStateDir) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
+fn daemon_log_max_bytes() -> u64 {
+    #[cfg(any(test, feature = "__test-internals"))]
+    if let Ok(raw) = std::env::var(TEST_DAEMON_LOG_MAX_BYTES_ENV)
+        && let Ok(bytes) = raw.trim().parse::<u64>()
+        && bytes >= 64
+    {
+        return bytes;
+    }
+    crate::observability::DAEMON_LOG_MAX_BYTES
+}
+
+/// Open the daemon log under `daemon_dir_for(control_state_dir)`. A logging
+/// problem never prevents the daemon from serving; it falls back to stderr.
+pub(crate) fn open_daemon_log() -> Option<Arc<crate::observability::RotatingLog>> {
+    let dir = match process_control_state_dir().and_then(daemon_dir_for) {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("symforge daemon log unavailable: {error}");
+            return None;
+        }
+    };
+    match crate::observability::RotatingLog::open(
+        dir.join(DAEMON_LOG_FILE_NAME),
+        daemon_log_max_bytes(),
+        crate::observability::DAEMON_LOG_ROTATIONS,
+    ) {
+        Ok(log) => Some(log),
+        Err(error) => {
+            eprintln!("symforge daemon log unavailable: {error}");
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+fn current_parent_pid() -> Option<u32> {
+    Some(std::os::unix::process::parent_id())
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn current_parent_pid() -> Option<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32, Process32First, Process32Next, TH32CS_SNAPPROCESS,
+    };
+
+    let pid = std::process::id();
+    // SAFETY: the snapshot handle is checked and closed on every return path;
+    // PROCESSENTRY32 is initialized with its required dwSize before the call.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        if snapshot.is_invalid() {
+            return None;
+        }
+        let mut entry = PROCESSENTRY32 {
+            dwSize: std::mem::size_of::<PROCESSENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut parent = None;
+        let mut has_entry = Process32First(snapshot, &mut entry).is_ok();
+        while has_entry {
+            if entry.th32ProcessID == pid {
+                parent = Some(entry.th32ParentProcessID);
+                break;
+            }
+            has_entry = Process32Next(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+        parent
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn current_parent_pid() -> Option<u32> {
+    None
+}
+
 fn write_daemon_port_file_at(control_state_dir: &ControlStateDir, port: u16) -> io::Result<()> {
     let path = daemon_dir_for(control_state_dir)?.join(daemon_port_file_name());
     std::fs::write(&path, port.to_string()).map_err(|e| {
@@ -10022,6 +10531,55 @@ mod tests {
             stable_path_identity_for_platform(nested, true),
             "Windows separator compatibility must remain intact"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn long_program_path_adds_the_prefix_from_248_units() {
+        let path = |root: &str, len: usize| format!("{root}{}", "a".repeat(len - root.len()));
+        let drive = |len| path(r"C:\", len);
+        let share = |len| path(r"\\server\share\", len);
+        let unchanged = |given: String| (given.clone(), given);
+        for (given, expected) in [
+            unchanged(r"C:\bin\symforge.exe".to_owned()),
+            unchanged(r"\\?\C:\bin\symforge.exe".to_owned()),
+            // 246 characters and the NUL are one below the limit of 248.
+            unchanged(drive(246)),
+            (drive(247), format!(r"\\?\{}", drive(247))),
+            (drive(300), format!(r"\\?\{}", drive(300))),
+            unchanged(share(246)),
+            (share(247), format!(r"\\?\UNC\{}", &share(247)[2..])),
+            (share(300), format!(r"\\?\UNC\{}", &share(300)[2..])),
+            unchanged(path(r"\\?\C:\", 300)),
+            unchanged(path(r"\\?\UNC\server\share\", 300)),
+        ] {
+            let path = long_program_path(Path::new(&given)).expect("convert the path");
+            assert_eq!(
+                path.to_str(),
+                Some(expected.as_str()),
+                "{} characters: {given}",
+                given.len()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_relay_gets_the_prefix_for_a_program_path_beyond_max_path() {
+        let long = format!(r"C:\{}symforge.exe", r"a-long-install-folder\".repeat(12));
+        assert!(long.len() > 260);
+        let short = r"C:\bin\symforge.exe";
+        for (given, expected) in [
+            (long.as_str(), format!(r"\\?\{long}")),
+            (short, short.to_owned()),
+        ] {
+            let relay = relay_command(Path::new(given)).expect("the relay command");
+            assert_eq!(
+                relay.get_program(),
+                expected.as_str(),
+                "Windows refuses to start a relay through a plain path of over 260 characters"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -12993,6 +13551,119 @@ mod tests {
     }
 
     #[test]
+    fn nested_project_roots_are_refused_without_a_second_index() {
+        let outer = project_dir("symforge-nested-root-outer");
+        std::fs::write(outer.path().join("src/lib.rs"), "pub fn outer() {}\n").unwrap();
+        let inner_path = outer.path().join("nested");
+        std::fs::create_dir_all(inner_path.join("src")).unwrap();
+        std::fs::write(inner_path.join("src/inner.rs"), "pub fn inner() {}\n").unwrap();
+        let other = project_dir("symforge-nested-root-other");
+        std::fs::write(other.path().join("src/other.rs"), "pub fn other() {}\n").unwrap();
+        let inner_id = project_key(&canonical_project_root(&inner_path).unwrap());
+        let outer_id = project_key(&canonical_project_root(outer.path()).unwrap());
+
+        // Direction 1: outer root A is open, then A/sub is requested.
+        let state = DaemonState::new();
+        let outer_session = state
+            .open_project_session(OpenProjectRequest {
+                project_root: outer.path().display().to_string(),
+                client_name: "nested-outer".to_string(),
+                pid: None,
+            })
+            .expect("open outer root");
+        assert_eq!(outer_session.project_id, outer_id);
+
+        let refused_inner = state
+            .index_folder_for_session(
+                &outer_session.session_id,
+                IndexFolderInput {
+                    path: inner_path.display().to_string(),
+                    idempotency_key: None,
+                    add: Some(true),
+                    allow_protected_root: None,
+                },
+            )
+            .expect("nested refusal is a clean response");
+        assert!(
+            refused_inner.contains("nested_project_root") && refused_inner.contains(&outer_id),
+            "opening A/sub inside already-open A must refuse clearly: {refused_inner}"
+        );
+        assert!(
+            !state.projects.read().contains_key(&inner_id),
+            "A/sub must not be indexed as a second project"
+        );
+        {
+            let sessions = state.sessions.read();
+            let ws = sessions
+                .get(&outer_session.session_id)
+                .expect("outer session")
+                .working_set
+                .read();
+            assert_eq!(ws.len(), 1, "working set must still contain only outer A");
+        }
+
+        // Cross-session open of the nested root is refused as well.
+        let cross_session = state
+            .open_project_session(OpenProjectRequest {
+                project_root: inner_path.display().to_string(),
+                client_name: "nested-cross".to_string(),
+                pid: None,
+            })
+            .expect_err("nested root must not open as another session home");
+        assert!(
+            format!("{cross_session:#}").contains("nested_project_root"),
+            "cross-session nested refusal must name nested_project_root: {cross_session:#}"
+        );
+        assert!(!state.projects.read().contains_key(&inner_id));
+
+        // A non-nested explicit plain folder still opens/activates normally.
+        let other_out = state
+            .index_folder_for_session(
+                &outer_session.session_id,
+                IndexFolderInput {
+                    path: other.path().display().to_string(),
+                    idempotency_key: None,
+                    add: Some(true),
+                    allow_protected_root: None,
+                },
+            )
+            .expect("non-nested plain folder still opens");
+        assert!(other_out.contains("Indexed "), "{other_out}");
+        assert_eq!(state.projects.read().len(), 2);
+
+        // Direction 2: inner root A/sub is open, then the outer root A is requested.
+        let reverse = DaemonState::new();
+        let inner_session = reverse
+            .open_project_session(OpenProjectRequest {
+                project_root: inner_path.display().to_string(),
+                client_name: "nested-inner".to_string(),
+                pid: None,
+            })
+            .expect("open inner root first");
+        assert_eq!(inner_session.project_id, inner_id);
+        let refused_outer = reverse
+            .index_folder_for_session(
+                &inner_session.session_id,
+                IndexFolderInput {
+                    path: outer.path().display().to_string(),
+                    idempotency_key: None,
+                    add: Some(true),
+                    allow_protected_root: None,
+                },
+            )
+            .expect("outer refusal is a clean response");
+        assert!(
+            refused_outer.contains("nested_project_root") && refused_outer.contains(&inner_id),
+            "opening A while A/sub is open must refuse clearly: {refused_outer}"
+        );
+        assert!(
+            !reverse.projects.read().contains_key(&outer_id),
+            "outer A must not be indexed while its nested child is open"
+        );
+        assert_eq!(reverse.projects.read().len(), 1);
+    }
+
+    #[test]
     fn refresh_does_not_race_the_same_projects_cold_load() {
         let dir = project_dir("symforge-refresh-loading");
         assert!(
@@ -13178,7 +13849,7 @@ mod tests {
     }
 
     #[test]
-    fn test_read_paths_choose_deepest_open_root_and_linked_worktree() {
+    fn test_read_paths_resolve_linked_worktree_and_refuse_nested_open_root() {
         use crate::codemode::CodeReadOp;
         let fixture = TempDir::new().unwrap();
         let home = fixture.path().join("repo");
@@ -13240,27 +13911,50 @@ mod tests {
             Ok::<_, crate::codemode::CodeBackendError>((runtime, args))
         };
         assert!(read(&nested.join("lib.rs")).is_err());
-        for root in [&nested, &linked] {
-            state
-                .index_folder_for_session(
-                    &session.session_id,
-                    IndexFolderInput {
-                        path: root.display().to_string(),
-                        idempotency_key: None,
-                        add: Some(true),
-                        allow_protected_root: None,
-                    },
-                )
-                .unwrap();
-        }
-        for (root, marker) in [(&nested, "nested_route"), (&linked, "dirty_linked_route")] {
-            let (runtime, args) = read(&root.join("lib.rs")).unwrap();
-            assert_eq!(runtime.canonical_root, root.canonicalize().unwrap());
-            assert_eq!(args["path"], "lib.rs");
-            let generation = runtime.index.data_plane().published_generation();
-            let file = generation.live.get_file("lib.rs").unwrap();
-            assert!(std::str::from_utf8(&file.content).unwrap().contains(marker));
-        }
+        let nested_open = state
+            .index_folder_for_session(
+                &session.session_id,
+                IndexFolderInput {
+                    path: nested.display().to_string(),
+                    idempotency_key: None,
+                    add: Some(true),
+                    allow_protected_root: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            nested_open.starts_with("Error: nested_project_root:"),
+            "a nested checkout must not be indexed a second time under its outer root: {nested_open}"
+        );
+        assert!(
+            !state
+                .projects
+                .read()
+                .contains_key(&project_key(&nested.canonicalize().unwrap()))
+        );
+        let linked_open = state
+            .index_folder_for_session(
+                &session.session_id,
+                IndexFolderInput {
+                    path: linked.display().to_string(),
+                    idempotency_key: None,
+                    add: Some(true),
+                    allow_protected_root: None,
+                },
+            )
+            .unwrap();
+        assert!(linked_open.starts_with("Indexed "), "{linked_open}");
+        assert!(read(&nested.join("lib.rs")).is_err());
+        let (runtime, args) = read(&linked.join("lib.rs")).unwrap();
+        assert_eq!(runtime.canonical_root, linked.canonicalize().unwrap());
+        assert_eq!(args["path"], "lib.rs");
+        let generation = runtime.index.data_plane().published_generation();
+        let file = generation.live.get_file("lib.rs").unwrap();
+        assert!(
+            std::str::from_utf8(&file.content)
+                .unwrap()
+                .contains("dirty_linked_route")
+        );
         assert!(read(&fixture.path().join("repo-linked-other/lib.rs")).is_err());
         assert_eq!(
             read(Path::new("lib.rs")).unwrap().0.project_id,
@@ -20460,15 +21154,45 @@ mod tests {
         .await;
     }
 
+    /// A daemon that takes the question and never answers must not let a script
+    /// run on a project nobody confirmed. A closed port is left to recovery.
+    #[tokio::test]
+    async fn an_unconfirmed_active_project_refuses_a_script() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let client = |port: u16| {
+            DaemonSessionClient::new_for_test(
+                format!("http://127.0.0.1:{port}"),
+                "project-a".to_string(),
+                "session".to_string(),
+                "a".to_string(),
+            )
+        };
+        let refusal = client(address.port())
+            .active_project_refusal("project-a", Duration::from_millis(500))
+            .await
+            .expect("a silent daemon must be refused");
+        assert!(refusal.contains("Nothing was run"), "{refusal}");
+        drop(listener);
+        assert_eq!(
+            client(address.port())
+                .active_project_refusal("project-a", Duration::from_secs(5))
+                .await,
+            None
+        );
+    }
+
     /// Carried Slice 3 residual (T037 / 020:T072, frozen 028 edge case): a
     /// caller that cancels a non-abortable `index_folder` after the daemon
     /// began activation leaves the distributed outcome unknown — the daemon
     /// session's ACTIVE moved while the adapter mirror kept the last OBSERVED
     /// activation. The required resolution: an authoritative ACTIVE re-sync,
     /// never a half-published root. Concretely: (1) the unobserved activation
-    /// never governs the adapter's unqualified reads — every read stays
-    /// pinned to the last observed project, body and receipt agreeing on it —
-    /// and (2) the caller's OBSERVED retry of the cancelled call is the
+    /// never governs an unqualified read silently — the first one runs nothing
+    /// and names the new project (#1114), which makes it observed — and (2) the
+    /// caller's OBSERVED retry of the cancelled call is the
     /// authoritative re-sync after which both sides agree on the new ACTIVE.
     #[tokio::test]
     async fn a_cancelled_activation_never_governs_until_an_observed_resync() {
@@ -20570,28 +21294,15 @@ mod tests {
             "control: the daemon session ACTIVE must have moved to B: {daemon_view}"
         );
 
-        // THE FENCE, half 1 — the unobserved activation must not govern: an
-        // unqualified read through the adapter serves the last OBSERVED
-        // project (home A), body and receipt agreeing on A. Serving B here
-        // would report an activation nobody observed; pairing A's body with
-        // B's receipt (or vice versa) would be the half-published root.
-        let (map_home, home_receipt) =
-            crate::protocol::result_status::with_project_evidence_scope(None, async {
-                let input = serde_json::from_value(serde_json::json!({"detail": "full"}))
-                    .expect("map input");
-                let map = server.get_repo_map(Parameters(input)).await;
-                let receipt = crate::protocol::result_status::current_project_evidence();
-                (map, receipt)
-            })
-            .await;
+        // THE FENCE, half 1: the first unqualified read serves neither project.
+        // It refuses, and the refusal is where the switch becomes observed.
+        let input = serde_json::from_value(serde_json::json!({"detail": "full"})).expect("input");
+        let refused = server.get_repo_map(Parameters(input)).await;
         assert!(
-            map_home.contains("old.rs") && !map_home.contains("new.rs"),
-            "an unqualified read must stay on the last OBSERVED activation: {map_home}"
-        );
-        let home_receipt = home_receipt.expect("a proxied read must carry a daemon receipt");
-        assert_eq!(
-            home_receipt.project_id, opened.project_id,
-            "the receipt must name the same project that served the body"
+            refused.contains("Nothing was run")
+                && !refused.contains("old.rs")
+                && !refused.contains("new.rs"),
+            "an unobserved activation must be refused, not served: {refused}"
         );
 
         // THE FENCE, half 2 — the authoritative re-sync: the caller's natural
@@ -22045,6 +22756,152 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn if_match_is_checked_through_the_daemon_for_every_edit_that_takes_it() {
+        use crate::stel::{StelEditOp, StelEditRequest};
+
+        let _env_lock = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let _home_guard = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+        let _surface_guard = EnvVarGuard::set_str("SYMFORGE_SURFACE", "full");
+
+        let project = project_dir("symforge-edit-guard");
+        let file_path = project.path().join("src").join("lib.rs");
+        let shown = "/// Explains the value.\npub fn guarded() -> u32 { 1 }";
+        let original = format!("{shown}\n\npub fn other() -> u32 {{ 5 }}\n");
+        std::fs::write(&file_path, &original).expect("write source");
+
+        let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let base_url = format!("http://127.0.0.1:{}", handle.port);
+        let opened = authed_client(&handle)
+            .post(format!("{base_url}/v1/sessions/open"))
+            .json(&OpenProjectRequest {
+                project_root: project.path().display().to_string(),
+                client_name: "edit-guard".to_string(),
+                pid: Some(std::process::id()),
+            })
+            .send()
+            .await
+            .expect("open request")
+            .error_for_status()
+            .expect("open status")
+            .json::<OpenProjectResponse>()
+            .await
+            .expect("open body");
+        let client = DaemonSessionClient::new_for_test_at(
+            base_url,
+            opened.project_id.clone(),
+            opened.session_id.clone(),
+            opened.project_name.clone(),
+            test_control_state(daemon_home.path()),
+        )
+        .with_project_root(project.path().to_path_buf());
+        let server = crate::protocol::SymForgeServer::new_daemon_proxy(client);
+        let indexed = server
+            .index_folder(Parameters(IndexFolderInput {
+                path: project.path().display().to_string(),
+                idempotency_key: None,
+                add: None,
+                allow_protected_root: None,
+            }))
+            .await;
+        assert!(indexed.starts_with("Indexed "), "{indexed}");
+
+        let request = |op: StelEditOp, guard: &str| StelEditRequest {
+            path: "src/lib.rs".to_string(),
+            symbol: Some("guarded".to_string()),
+            op: Some(op),
+            body: (op != StelEditOp::EditWithin).then(|| match op {
+                StelEditOp::Replace => "pub fn guarded() -> u32 { 2 }".to_string(),
+                _ => "pub fn added() {}".to_string(),
+            }),
+            old_text: (op == StelEditOp::EditWithin).then(|| "u32 {".to_string()),
+            new_text: (op == StelEditOp::EditWithin).then(|| "u32 { 1 +".to_string()),
+            if_match: Some(guard.to_string()),
+            apply: Some(true),
+            ..Default::default()
+        };
+        let ops = [
+            StelEditOp::Replace,
+            StelEditOp::InsertBefore,
+            StelEditOp::InsertAfter,
+            StelEditOp::EditWithin,
+        ];
+
+        let read = server
+            .get_symbol(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "path": "src/lib.rs",
+                    "name": "guarded",
+                }))
+                .expect("get_symbol input"),
+            ))
+            .await;
+        assert!(read.contains(shown), "get_symbol shows:\n{read}");
+
+        let newer = original.replace("{ 1 }", "{ 7 }");
+        for op in ops {
+            for (case, on_disk, guard) in [
+                ("wrong", &original, "pub fn guarded() -> u32 { 3 }"),
+                ("outdated", &newer, shown),
+            ] {
+                std::fs::write(&file_path, on_disk).expect("another writer");
+                let result = server
+                    .symforge_edit_facade_tool(Parameters(request(op, guard)))
+                    .await
+                    .expect("dispatch");
+                let body = serde_json::to_string(&result).expect("serialize");
+                assert_eq!(
+                    &std::fs::read_to_string(&file_path).expect("read"),
+                    on_disk,
+                    "{op:?} with a {case} guard was written:\n{body}"
+                );
+                assert!(
+                    body.contains("if_match does not match current symbol body"),
+                    "{op:?} {case}: {body}"
+                );
+            }
+            std::fs::write(&file_path, &original).expect("reset");
+            let result = server
+                .symforge_edit_facade_tool(Parameters(request(op, shown)))
+                .await
+                .expect("dispatch");
+            assert_ne!(
+                std::fs::read_to_string(&file_path).expect("read"),
+                original,
+                "{op:?} must accept what get_symbol shows: {}",
+                serde_json::to_string(&result).expect("serialize")
+            );
+        }
+
+        std::fs::write(&file_path, &newer).expect("another writer");
+        let direct = server
+            .replace_symbol_body(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "path": "src/lib.rs",
+                    "name": "guarded",
+                    "new_body": "pub fn guarded() -> u32 { 2 }",
+                    "if_match": shown,
+                }))
+                .expect("replace input"),
+            ))
+            .await;
+        assert_eq!(
+            std::fs::read_to_string(&file_path).expect("read"),
+            newer,
+            "direct replace: {direct}"
+        );
+
+        let _ = handle.shutdown_tx.send(());
+        wait_for_path_absent(&test_daemon_path(
+            daemon_home.path(),
+            LEGACY_DAEMON_PORT_FILE,
+        ))
+        .await;
+    }
+
+    #[tokio::test]
     async fn test_symforge_edit_project_field_routes_to_an_additively_opened_checkout() {
         let _env_lock = env_lock().await;
         let daemon_home = TempDir::new().expect("daemon home");
@@ -22429,8 +23286,8 @@ mod tests {
         assert!(root.starts_with("Indexed "), "{root}");
         let unmarked = open(subfolder).await;
         assert!(
-            unmarked.starts_with("Indexed "),
-            "an operator add-open without the marker is unchanged: {unmarked}"
+            unmarked.starts_with("Error: nested_project_root:"),
+            "an operator add-open of a nested root is refused without a second index: {unmarked}"
         );
 
         let _ = handle.shutdown_tx.send(());

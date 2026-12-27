@@ -568,14 +568,13 @@ fn render_source_header(
         CoverageStatus::Degraded => "degraded",
     };
     format!(
-        "Review knowledge | source_id={} repository_id={} location={} branch={} commit={} working_tree={} publication_generation={} content_generation={} project_generation={} freshness={} manifest_digest={} policy_digest={} manifest_coverage={} bridge_coverage={} authority_coverage={}",
+        "Review knowledge | source_id={} repository_id={} location={} branch={} commit={} working_tree={} content_generation={} project_generation={} freshness={} manifest_digest={} policy_digest={} manifest_coverage={} bridge_coverage={} authority_coverage={}",
         envelope.source.source_id.as_str(),
         envelope.source.repository_id.as_str(),
         source_location_label(&envelope.source.location),
         envelope.source_version.branch.as_deref().unwrap_or("none"),
         envelope.source_version.commit.as_deref().unwrap_or("none"),
         snake_debug(envelope.source_version.working_tree),
-        envelope.publication_generation,
         envelope.content_generation,
         generation.project_generation,
         snake_debug(&envelope.freshness),
@@ -1382,10 +1381,61 @@ fn snake_debug(value: impl std::fmt::Debug) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use crate::domain::{CoverageStatus, FreshnessStatus};
     use crate::knowledge::review_contract::{
         KnowledgeSourceScope, ReviewKnowledgeInput, ReviewKnowledgeMode,
     };
-    use crate::live_index::LiveIndex;
+    use crate::live_index::knowledge_authority::{TimeEvidence, TimeProvenance};
+    use crate::live_index::{LiveIndex, PublishedGeneration};
+
+    fn generation_variant(
+        base: &PublishedGeneration,
+        edit: impl FnOnce(&mut PublishedGeneration),
+    ) -> PublishedGeneration {
+        let mut variant = PublishedGeneration {
+            publication_generation: base.publication_generation,
+            content_generation: base.content_generation,
+            project_generation: base.project_generation,
+            source: base.source.clone(),
+            source_version: base.source_version.clone(),
+            freshness: Arc::clone(&base.freshness),
+            scout_plan: base.scout_plan.clone(),
+            manifest: base.manifest.clone(),
+            code_signals: Arc::clone(&base.code_signals),
+            bridge: Arc::clone(&base.bridge),
+            authority: Arc::clone(&base.authority),
+            live: Arc::clone(&base.live),
+            health: Arc::clone(&base.health),
+            outline: Arc::clone(&base.outline),
+            memory_counts: std::sync::OnceLock::new(),
+            code_mode_withheld: std::sync::OnceLock::new(),
+        };
+        edit(&mut variant);
+        variant
+    }
+
+    fn review_fixture() -> (tempfile::TempDir, Arc<PublishedGeneration>) {
+        let project = tempfile::tempdir().expect("project");
+        std::fs::create_dir_all(project.path().join("docs")).expect("docs");
+        std::fs::create_dir_all(project.path().join("src")).expect("src");
+        std::fs::write(
+            project.path().join("docs").join("architecture.md"),
+            "# Architecture\nCurrent implementation links `src/lib.rs`.\n",
+        )
+        .expect("document");
+        std::fs::write(project.path().join("src/lib.rs"), "pub fn anchor() {}\n").expect("code");
+        let shared = LiveIndex::load(project.path()).expect("index");
+        let generation = shared.published_source_set().current_generation();
+        (project, generation)
+    }
+
+    fn review_hash(generation: &PublishedGeneration) -> (String, String) {
+        let output = super::review_current(generation, &input(ReviewKnowledgeMode::Remediation))
+            .expect("review");
+        (output.review_hash, output.rendered)
+    }
 
     fn input(mode: ReviewKnowledgeMode) -> ReviewKnowledgeInput {
         ReviewKnowledgeInput {
@@ -1473,14 +1523,168 @@ mod tests {
         assert_eq!(old_before.rendered, old_after.rendered);
         assert_eq!(old_before.review_hash, old_after.review_hash);
         assert_ne!(old_before.review_hash, new_review.review_hash);
-        assert!(old_after.rendered.contains(&format!(
-            "publication_generation={}",
-            captured.publication_generation
-        )));
-        assert!(new_review.rendered.contains(&format!(
-            "publication_generation={}",
-            next.publication_generation
-        )));
+        assert!(!old_after.rendered.contains("publication_generation="));
+        assert!(!new_review.rendered.contains("publication_generation="));
+    }
+
+    #[test]
+    fn publication_generation_only_change_keeps_the_review_hash() {
+        let (_project, base) = review_fixture();
+        let before = review_hash(&base);
+        let bumped = generation_variant(&base, |generation| {
+            generation.publication_generation += 1;
+        });
+        assert_ne!(base.publication_generation, bumped.publication_generation);
+        let after = review_hash(&bumped);
+        assert_eq!(before.0, after.0);
+    }
+
+    #[test]
+    fn content_edit_changes_the_review_hash() {
+        let (_project, base) = review_fixture();
+        let before = review_hash(&base);
+        let changed_hash = "e".repeat(64);
+        let edited = generation_variant(&base, |generation| {
+            let mut authority = (*generation.authority).clone();
+            authority.records[0].unit.content_hash = changed_hash.clone();
+            generation.authority = Arc::new(authority);
+        });
+        let after = review_hash(&edited);
+        assert_ne!(before.0, after.0);
+        assert!(after.1.contains(&format!("content_hash={changed_hash}")));
+    }
+
+    #[test]
+    fn commit_or_branch_move_changes_the_review_hash() {
+        let (_project, base) = review_fixture();
+        let before = review_hash(&base);
+        let branch_moved = generation_variant(&base, |generation| {
+            let mut version = generation
+                .source_version
+                .as_ref()
+                .expect("source version")
+                .as_ref()
+                .clone();
+            version.branch = Some("feature/moved".to_string());
+            generation.source_version = Some(Arc::new(version));
+        });
+        let commit_moved = generation_variant(&base, |generation| {
+            let mut version = generation
+                .source_version
+                .as_ref()
+                .expect("source version")
+                .as_ref()
+                .clone();
+            version.commit = Some("1".repeat(40));
+            generation.source_version = Some(Arc::new(version));
+        });
+        let branch_hash = review_hash(&branch_moved);
+        let commit_hash = review_hash(&commit_moved);
+        assert_ne!(before.0, branch_hash.0);
+        assert!(branch_hash.1.contains("branch=feature/moved"));
+        assert_ne!(before.0, commit_hash.0);
+        assert!(
+            commit_hash
+                .1
+                .contains(&format!("commit={}", "1".repeat(40)))
+        );
+    }
+
+    #[test]
+    fn git_temporal_timeline_change_changes_the_review_hash() {
+        let (_project, base) = review_fixture();
+        let before = review_hash(&base);
+        let shifted = generation_variant(&base, |generation| {
+            let mut authority = (*generation.authority).clone();
+            let timeline = &mut authority.records[0].timeline;
+            let coverage = crate::domain::HistoryCoverage {
+                complete_to_root: false,
+                limitations: vec![crate::domain::HistoryLimit::Shallow],
+            };
+            timeline.coverage = coverage.clone();
+            timeline.filesystem_modified = Some(TimeEvidence {
+                unix_seconds: Some(1_700_000_000),
+                provenance: TimeProvenance::FilesystemModified,
+                coverage,
+            });
+            generation.authority = Arc::new(authority);
+        });
+        let after = review_hash(&shifted);
+        assert_ne!(before.0, after.0);
+        assert!(
+            after
+                .1
+                .contains("timeline.coverage=complete_to_root:false;limitations:[shallow]")
+        );
+        assert!(
+            after
+                .1
+                .contains("timeline.filesystem_modified=unix_seconds=1700000000")
+        );
+    }
+
+    #[test]
+    fn freshness_or_coverage_change_changes_the_review_hash() {
+        let (_project, base) = review_fixture();
+        let before = review_hash(&base);
+        let verifying = generation_variant(&base, |generation| {
+            generation.freshness = Arc::new(FreshnessStatus::Verifying);
+        });
+        let degraded_manifest = generation_variant(&base, |generation| {
+            let mut manifest = generation
+                .manifest
+                .as_ref()
+                .expect("manifest")
+                .as_ref()
+                .clone();
+            manifest.coverage = CoverageStatus::Degraded;
+            generation.manifest = Some(Arc::new(manifest));
+        });
+        let freshness_hash = review_hash(&verifying);
+        let coverage_hash = review_hash(&degraded_manifest);
+        assert_ne!(before.0, freshness_hash.0);
+        assert!(freshness_hash.1.contains("freshness=verifying"));
+        assert_ne!(before.0, coverage_hash.0);
+        assert!(coverage_hash.1.contains("manifest_coverage=degraded"));
+    }
+
+    #[test]
+    fn policy_change_changes_the_review_hash() {
+        let (_project, base) = review_fixture();
+        let before = review_hash(&base);
+        let changed_digest = "b".repeat(64);
+        let policy_changed = generation_variant(&base, |generation| {
+            let mut authority = (*generation.authority).clone();
+            authority.policy_digest = changed_digest.clone();
+            generation.authority = Arc::new(authority);
+        });
+        let after = review_hash(&policy_changed);
+        assert_ne!(before.0, after.0);
+        assert!(after.1.contains(&format!("policy_digest={changed_digest}")));
+    }
+
+    #[test]
+    fn manifest_change_changes_the_review_hash() {
+        let (_project, base) = review_fixture();
+        let before = review_hash(&base);
+        let changed_digest = "c".repeat(64);
+        let manifest_changed = generation_variant(&base, |generation| {
+            let mut manifest = generation
+                .manifest
+                .as_ref()
+                .expect("manifest")
+                .as_ref()
+                .clone();
+            manifest.digest = changed_digest.clone();
+            generation.manifest = Some(Arc::new(manifest));
+        });
+        let after = review_hash(&manifest_changed);
+        assert_ne!(before.0, after.0);
+        assert!(
+            after
+                .1
+                .contains(&format!("manifest_digest={changed_digest}"))
+        );
     }
 
     #[test]

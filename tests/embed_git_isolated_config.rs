@@ -68,6 +68,16 @@ fn child_isolated_git_config() {
         check_local_config_preserved(&root);
         return;
     }
+    if let Ok(mode) = std::env::var("SYMFORGE_ISOLATED_GIT_BLOCKED") {
+        match mode.as_str() {
+            "startup" => check_blocked_at_startup(&root),
+            "serving" => check_broken_while_serving(&root),
+            "exclude" => check_unusable_exclude_path(&root),
+            "other" => check_blocked_for_another_reason(&root),
+            _ => panic!("unknown blocked check {mode}"),
+        }
+        return;
+    }
     let regular = git2::Repository::open_ext(
         root.join(".git"),
         git2::RepositoryOpenFlags::NO_SEARCH | git2::RepositoryOpenFlags::NO_DOTGIT,
@@ -246,16 +256,12 @@ name = ambient
     );
 }
 
-// Proven libgit2 1.9.4 limit, not a symforge gap: every public repository open
-// (git_repository_open_ext/open_bare/open_from_worktree) runs
-// obtain_config_and_set_oid_type -> git_repository_config__weakptr ->
-// load_config, which parses the global/XDG/system files located through the
-// process-global sysdir search path before the caller can call set_config. A
-// malformed ambient include therefore refuses the open. The only escapes are a
-// patched libgit2 (cannot reach a downstream embedder through [patch]) or
-// git_libgit2_opts search-path mutation (process-global, forbidden here).
+// libgit2 2.0.0 still loads the global/XDG/system configuration in a non-bare
+// open, before the caller can call set_config, so a malformed ambient include
+// refuses the isolated open. A source with a broken global configuration is
+// Blocked anyway; see the broken-global-config tests below.
 #[test]
-#[ignore = "libgit2 loads global config inside every public open; see comment"]
+#[ignore = "a non-bare open loads global config; a broken one blocks the source anyway"]
 fn isolated_git_open_does_not_read_global_includes() {
     let root = tempfile::tempdir().unwrap();
     let global = tempfile::tempdir().unwrap();
@@ -282,4 +288,224 @@ fn isolated_git_open_does_not_read_global_includes() {
         "isolated-config child failed: {}",
         String::from_utf8_lossy(&child.stderr)
     );
+}
+
+const CONFIG_UNREADABLE: &str = "global Git configuration could not be read or parsed";
+const EXCLUDE_UNUSABLE: &str = "the global Git exclude path could not be parsed";
+/// libgit2 refuses a `~name` path (`git_config__parse_path`), on every system.
+const UNUSABLE_EXCLUDE_GITCONFIG: &str = "[core]\nexcludesFile = ~nobody/ignore\n";
+const BROKEN_GITCONFIG: &str = "[include]\npath = broken-config\n";
+
+/// The first view in one of `wanted`, within the wait `prepared_source` uses.
+fn wait_for_phase(
+    source: &symforge::embed::EmbeddedSourceHandle,
+    wanted: &[symforge::embed::SourceRuntimePhase],
+) -> symforge::embed::SourceRuntimeView {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let view = source.runtime_view();
+        if wanted.contains(&view.phase) {
+            return view;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "source never settled: {view:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn open_source(
+    root: &Path,
+) -> (
+    symforge::embed::ProcessIndexRuntime,
+    symforge::embed::EmbeddedSourceHandle,
+) {
+    let runtime = symforge::embed::ProcessIndexRuntime::acquire().unwrap();
+    let source = runtime
+        .open_embedded_source_with_options(
+            symforge::embed::EmbeddedSourceSpec::current_worktree(root.to_path_buf()),
+            symforge::embed::parity::source_options::EmbeddedOpenOptions {
+                state: symforge::embed::parity::source_options::EmbeddedStateSelection::MemoryOnly,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    (runtime, source)
+}
+
+fn symbols(
+    source: &symforge::embed::EmbeddedSourceHandle,
+) -> Result<Vec<String>, symforge::embed::SourceRefusal> {
+    let claim = source.search_symbols(&symforge::embed::SymbolSearchRequest {
+        query: None,
+        path_prefix: None,
+        limit: u32::MAX,
+    })?;
+    Ok(claim
+        .value()
+        .matches
+        .iter()
+        .map(|found| found.name.clone())
+        .collect())
+}
+
+/// A plain query on a blocked source is refused at once with the kind, retry
+/// advice and (absent) message every blocked source gives; only `detail` differs.
+fn assert_query_refused(source: &symforge::embed::EmbeddedSourceHandle, detail: Option<&str>) {
+    let request = symforge::embed::parity::QueryRequest::TextSearch(
+        serde_json::from_value(serde_json::json!({ "query": "original" })).unwrap(),
+    );
+    let Err(refusal) = source.query(&request, symforge::embed::parity::QueryLimits::default())
+    else {
+        panic!("a blocked source served a query");
+    };
+    assert_eq!(
+        refusal.kind(),
+        symforge::embed::parity::QueryRefusalKind::SourceUnavailable
+    );
+    assert_eq!(refusal.retry(), symforge::embed::RetryAdvice::OnEvent);
+    assert_eq!(refusal.message(), None);
+    assert_eq!(refusal.detail(), detail);
+}
+
+/// Every query is refused, with the unchanged kind and retry advice and the
+/// `reason` the global Git configuration gave.
+fn assert_refused(source: &symforge::embed::EmbeddedSourceHandle, reason: &str) {
+    assert_query_refused(source, Some(reason));
+    let text = source
+        .search_text(&symforge::embed::TextSearchRequest {
+            query: "original".to_string(),
+            path_prefix: None,
+            limit: u32::MAX,
+            case_sensitive: true,
+        })
+        .expect_err("no text is served");
+    for refusal in [symbols(source).expect_err("no symbol is served"), text] {
+        assert_eq!(
+            refusal.kind(),
+            symforge::embed::SourceRefusalKind::SourceUnavailable
+        );
+        assert_eq!(refusal.retry(), symforge::embed::RetryAdvice::Operator);
+        assert_eq!(refusal.detail(), Some(reason));
+        assert!(refusal.to_string().contains(reason), "{refusal}");
+    }
+}
+
+/// Repair the included file and require the same handle to serve again.
+fn repair_and_recover(source: &symforge::embed::EmbeddedSourceHandle) {
+    let global = PathBuf::from(std::env::var_os("HOME").expect("isolated HOME"));
+    std::fs::write(global.join("broken-config"), "").unwrap();
+    wait_for_phase(source, &[symforge::embed::SourceRuntimePhase::Current]);
+    assert!(
+        symbols(source)
+            .expect("the repaired source serves")
+            .contains(&"original".to_string())
+    );
+}
+
+fn check_blocked_at_startup(root: &Path) {
+    use symforge::embed::SourceRuntimePhase::{Blocked, Current};
+    let (_runtime, source) = open_source(root);
+    let view = wait_for_phase(&source, &[Blocked, Current]);
+    assert_eq!(
+        view.phase, Blocked,
+        "unknown exclude rules are never served"
+    );
+    assert_eq!(view.source_version, 0);
+    assert!(view.current_publication_identity.is_none());
+    assert_refused(&source, CONFIG_UNREADABLE);
+    repair_and_recover(&source);
+}
+
+fn check_unusable_exclude_path(root: &Path) {
+    use symforge::embed::SourceRuntimePhase::{Blocked, Current};
+    let (_runtime, source) = open_source(root);
+    let view = wait_for_phase(&source, &[Blocked, Current]);
+    assert_eq!(
+        view.phase, Blocked,
+        "unknown exclude rules are never served"
+    );
+    assert_eq!(view.source_version, 0);
+    assert_refused(&source, EXCLUDE_UNUSABLE);
+}
+
+fn check_broken_while_serving(root: &Path) {
+    use symforge::embed::SourceRuntimePhase::{Blocked, Current};
+    let (_runtime, source) = open_source(root);
+    wait_for_phase(&source, &[Current]);
+    assert!(symbols(&source).is_ok());
+    let global = PathBuf::from(std::env::var_os("HOME").expect("isolated HOME"));
+    std::fs::write(global.join(".gitconfig"), BROKEN_GITCONFIG).unwrap();
+    wait_for_phase(&source, &[Blocked]);
+    assert_refused(&source, CONFIG_UNREADABLE);
+    repair_and_recover(&source);
+}
+
+fn check_blocked_for_another_reason(root: &Path) {
+    use symforge::embed::SourceRuntimePhase::{Blocked, Current};
+    let (_runtime, source) = open_source(root);
+    wait_for_phase(&source, &[Current]);
+    let _unreadable = symforge::discovery::force_unreadable_for_test(&root.join("other"));
+    wait_for_phase(&source, &[Blocked]);
+    assert_query_refused(&source, None);
+    let refusal = symbols(&source).expect_err("a lost directory blocks the source");
+    assert_eq!(
+        refusal.kind(),
+        symforge::embed::SourceRefusalKind::SourceUnavailable
+    );
+    assert_eq!(refusal.detail(), None);
+    assert!(
+        !refusal.to_string().contains(CONFIG_UNREADABLE),
+        "{refusal}"
+    );
+}
+
+/// Run one blocked-source check in a child whose global Git configuration is
+/// `gitconfig` in an otherwise empty home.
+fn blocked_child(mode: &str, gitconfig: &str) {
+    let root = tempfile::tempdir().unwrap();
+    let global = tempfile::tempdir().unwrap();
+    committed_repository(root.path());
+    std::fs::create_dir(root.path().join("other")).unwrap();
+    std::fs::write(root.path().join("other/extra.rs"), "pub fn extra() {}\n").unwrap();
+    std::fs::write(global.path().join(".gitconfig"), gitconfig).unwrap();
+    std::fs::write(global.path().join("broken-config"), "[unfinished\n").unwrap();
+    let child = symforge::process_util::hidden_command(std::env::current_exe().unwrap())
+        .args(["--exact", "child_isolated_git_config", "--nocapture"])
+        .env("SYMFORGE_ISOLATED_GIT_CHILD", root.path())
+        .env("SYMFORGE_ISOLATED_GIT_BLOCKED", mode)
+        .env("HOME", global.path())
+        .env("USERPROFILE", global.path())
+        .env("XDG_CONFIG_HOME", global.path())
+        .env("GIT_CONFIG_GLOBAL", global.path().join(".gitconfig"))
+        .env_remove("GIT_CONFIG_COUNT")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&child.stdout).contains("running 1 test"));
+    assert!(
+        child.status.success(),
+        "{mode} child failed: {}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
+#[test]
+fn a_broken_global_git_config_at_startup_blocks_with_its_reason_and_recovers() {
+    blocked_child("startup", BROKEN_GITCONFIG);
+}
+
+#[test]
+fn a_global_git_config_broken_while_serving_blocks_with_its_reason_and_recovers() {
+    blocked_child("serving", "[user]\nname = clean\n");
+}
+
+#[test]
+fn an_unusable_global_exclude_path_blocks_with_its_own_reason() {
+    blocked_child("exclude", UNUSABLE_EXCLUDE_GITCONFIG);
+}
+
+#[test]
+fn a_source_blocked_for_another_reason_gives_no_config_detail() {
+    blocked_child("other", "[user]\nname = clean\n");
 }

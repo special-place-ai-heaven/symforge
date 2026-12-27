@@ -235,17 +235,22 @@ pub struct QueryRefusal {
     operation: QueryOperationKind,
     operation_identity: String,
     retry: RetryAdvice,
-    withheld: Option<crate::embed::parity::read::WithheldMeta>,
+    withheld: Option<Box<crate::embed::parity::read::WithheldMeta>>,
     message: Option<String>,
+    detail: Option<String>,
 }
 
 impl QueryRefusal {
+    /// The configuration problem that blocks the source, when it is known.
+    pub fn detail(&self) -> Option<&str> {
+        self.detail.as_deref()
+    }
     /// The text the MCP lane prints for the same call, byte for byte, when it has one.
     pub fn message(&self) -> Option<&str> {
         self.message.as_deref()
     }
     pub fn withheld(&self) -> Option<&crate::embed::parity::read::WithheldMeta> {
-        self.withheld.as_ref()
+        self.withheld.as_deref()
     }
     pub fn kind(&self) -> QueryRefusalKind {
         self.kind
@@ -287,7 +292,7 @@ pub(super) fn validate_syntax_from_disk(
         serde_json::to_vec(&("symforge.embed.syntax-disk", API_VERSION, &request, limits))
             .expect("syntax request fields serialize");
     let identity = crate::hash::digest_hex(&normalized);
-    let refuse = |kind, withheld| QueryRefusal {
+    let refuse = |kind, withheld: Option<_>| QueryRefusal {
         kind,
         operation: QueryOperationKind::Syntax,
         operation_identity: identity.clone(),
@@ -296,8 +301,9 @@ pub(super) fn validate_syntax_from_disk(
         } else {
             RetryAdvice::Never
         },
-        withheld,
+        withheld: withheld.map(Box::new),
         message: None,
+        detail: None,
     };
     let mut budget = Budget::new(limits, None).map_err(|kind| refuse(kind, None))?;
     validate_request(&request).map_err(|kind| refuse(kind, None))?;
@@ -487,6 +493,7 @@ fn execute_inner(
         retry,
         withheld: None,
         message: None,
+        detail: None,
     };
     let mut budget =
         Budget::new(limits, control).map_err(|kind| refuse(kind, RetryAdvice::Never))?;
@@ -602,20 +609,26 @@ fn execute_inner(
         budget.file_impact = Some(admission);
     }
     let mut capture = || match &snapshot_mode {
-        SnapshotMode::Strict => handle.capture_query_snapshot(&normalized).map_err(|error| {
-            refuse(
-                if error.kind() == SourceRefusalKind::AdmissionUnavailable {
-                    QueryRefusalKind::AdmissionUnavailable
-                } else {
-                    QueryRefusalKind::SourceUnavailable
-                },
-                error.retry(),
-            )
-        }),
+        SnapshotMode::Strict => {
+            handle
+                .capture_query_snapshot(&normalized)
+                .map_err(|error| QueryRefusal {
+                    detail: error.detail().map(str::to_owned),
+                    ..refuse(
+                        if error.kind() == SourceRefusalKind::AdmissionUnavailable {
+                            QueryRefusalKind::AdmissionUnavailable
+                        } else {
+                            QueryRefusalKind::SourceUnavailable
+                        },
+                        error.retry(),
+                    )
+                })
+        }
         SnapshotMode::AllowRefreshing => handle
             .capture_query_snapshot_allowing_refresh(&normalized)
-            .map_err(|error| {
-                refuse(
+            .map_err(|error| QueryRefusal {
+                detail: error.detail().map(str::to_owned),
+                ..refuse(
                     if error.kind() == SourceRefusalKind::AdmissionUnavailable {
                         QueryRefusalKind::AdmissionUnavailable
                     } else {
@@ -779,7 +792,7 @@ fn execute_inner(
                 RetryAdvice::Never
             },
         );
-        refusal.withheld = budget.withheld.clone();
+        refusal.withheld = budget.withheld.clone().map(Box::new);
         refusal.message = budget.refusal_text.take();
         refusal
     })?;
@@ -908,7 +921,10 @@ fn execute_inner(
         SnapshotMode::Strict => {
             let current = handle
                 .capture_query_snapshot(&normalized)
-                .map_err(|_| refuse(QueryRefusalKind::SourceUnavailable, RetryAdvice::OnEvent))?;
+                .map_err(|error| QueryRefusal {
+                    detail: error.detail().map(str::to_owned),
+                    ..refuse(QueryRefusalKind::SourceUnavailable, RetryAdvice::OnEvent)
+                })?;
             if current.serving_publication_identity != snapshot.serving_publication_identity {
                 return Err(refuse(
                     QueryRefusalKind::StalePublication,
@@ -918,8 +934,9 @@ fn execute_inner(
         }
         SnapshotMode::AllowRefreshing => handle
             .validate_refresh_snapshot(snapshot.lifecycle_epoch, &normalized)
-            .map_err(|error| {
-                refuse(
+            .map_err(|error| QueryRefusal {
+                detail: error.detail().map(str::to_owned),
+                ..refuse(
                     if error.kind() == SourceRefusalKind::AdmissionUnavailable {
                         QueryRefusalKind::AdmissionUnavailable
                     } else {

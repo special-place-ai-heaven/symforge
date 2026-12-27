@@ -1879,8 +1879,9 @@ fn full_source_set_matches_reviewed_darkness_baseline() {
 // three in, none a doctest lane; census still 91/53/2.
 const WORKFLOW_FINGERPRINTS: &[(&str, &str)] = &[
     // Refreshed 2026-12-19 for the #1081 nextest serial-group show-config steps
-    // on Linux test-build and Windows test shards; census 100/49/2, no doctests.
-    ("ci.yml", "19ef3ec4fe5869bb:53745"),
+    // on Linux test-build and Windows test shards plus the fail-fast cancel
+    // steps naming the failing job before gh run cancel; census 100/49/2, no doctests.
+    ("ci.yml", "84267f840460932e:56891"),
     // Refreshed 2026-11-30 for release.yml runner-plan, ci_prepare, zccache 1.15.6,
     // nextest, and verified release-please version-bump skip; census 100/50/2, no doctests.
     ("release.yml", "2da9ba39961353e8:126888"),

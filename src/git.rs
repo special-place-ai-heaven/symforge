@@ -784,6 +784,30 @@ mod tests {
     }
 
     #[test]
+    fn test_file_at_ref_reads_text_and_skips_binary() {
+        let (dir, _) = make_test_repo();
+        // Valid UTF-8 with a NUL, so that only the binary check can refuse it.
+        fs::write(dir.path().join("text.rs"), "fn kept() {}").unwrap();
+        fs::write(dir.path().join("blob.bin"), "fn hidden() {}\0").unwrap();
+        for args in [&["add", "."][..], &["commit", "-m", "text and binary"]] {
+            let done = crate::process_util::hidden_command("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .expect("git command");
+            assert!(done.status.success(), "git {args:?}: {done:?}");
+        }
+
+        let repo = GitRepo::open(dir.path()).expect("open repo");
+        let text = repo.file_at_ref("HEAD", "text.rs").unwrap();
+        assert_eq!(text.as_deref(), Some("fn kept() {}"));
+        assert_eq!(repo.file_at_ref("HEAD", "blob.bin").unwrap(), None);
+        let mut changed = repo.changed_paths_between_refs("HEAD~1", "HEAD").unwrap();
+        changed.sort();
+        assert_eq!(changed, ["blob.bin", "text.rs"]);
+    }
+
+    #[test]
     fn test_file_at_ref_missing_file() {
         let (_dir, repo) = make_test_repo();
         let content = repo.file_at_ref("HEAD", "nonexistent.rs").unwrap();

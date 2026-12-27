@@ -182,6 +182,30 @@ async fn raw_http_get(port: u16, path: &str, query: &str) -> anyhow::Result<Stri
         .map(|(_, body)| body)
 }
 
+/// `/impact` answers 202 when its budget ends and goes on indexing, so ask
+/// again. The limit is the server's own `HOOK_IMPACT_MAX_BUDGET`.
+async fn raw_http_get_settled(port: u16, path: &str, query: &str) -> anyhow::Result<String> {
+    use anyhow::Context as _;
+
+    let started = std::time::Instant::now();
+    let mut asked = 0;
+    loop {
+        asked += 1;
+        let (status, body) = raw_http_get_with_status(port, path, query)
+            .await
+            .with_context(|| format!("GET {path} request {asked} after {:?}", started.elapsed()))?;
+        if status.contains(" 200 ") {
+            return Ok(body);
+        }
+        anyhow::ensure!(
+            status.contains(" 202 ") && started.elapsed() < Duration::from_secs(10),
+            "GET {path} last answered {status} after {asked} requests in {:?}",
+            started.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn loading_sidecar_refuses_all_content_routes_without_mutation() {
     let tmp = TempDir::new().expect("tempdir creation");
@@ -475,9 +499,14 @@ async fn test_edit_hook_impact_diff() {
 
     tokio::time::sleep(Duration::from_millis(20)).await;
 
-    let body = raw_http_get(handle.port, "/impact", "path=src/edit_test.rs")
+    let body = raw_http_get_settled(handle.port, "/impact", "path=src/edit_test.rs")
         .await
         .expect("GET /impact must succeed");
+
+    assert!(
+        !body.contains("indexed and unchanged"),
+        "the edit must be compared with the pre-edit symbols; body: {body}"
+    );
 
     // The diff must show that the old symbol was removed and/or new was added.
     let has_diff_label = body.contains("Added")
@@ -537,7 +566,7 @@ async fn test_edit_hook_shows_callers() {
 
     // Trigger impact for a.rs — helper_func is in its pre-state.
     // The handler will re-read a.rs from disk and compare.
-    let body = raw_http_get(handle.port, "/impact", "path=src/a.rs")
+    let body = raw_http_get_settled(handle.port, "/impact", "path=src/a.rs")
         .await
         .expect("GET /impact must succeed");
 
@@ -605,7 +634,7 @@ async fn test_write_hook_confirms_index() {
 
     tokio::time::sleep(Duration::from_millis(20)).await;
 
-    let body = raw_http_get(
+    let body = raw_http_get_settled(
         handle.port,
         "/impact",
         "path=src/new_module.rs&new_file=true",
@@ -630,14 +659,9 @@ async fn test_write_hook_confirms_index() {
         b"pub fn create_thing() { println!(\"changed\"); }\npub struct Config {}\npub fn destroy_thing() {}",
     )
     .unwrap();
-    let (edited_status, edited) =
-        raw_http_get_with_status(handle.port, "/impact", "path=src/new_module.rs")
-            .await
-            .expect("the first edit after new-file admission must succeed");
-    assert!(
-        edited_status.contains(" 200 "),
-        "the first edit must be accepted; status={edited_status}, body={edited}"
-    );
+    let edited = raw_http_get_settled(handle.port, "/impact", "path=src/new_module.rs")
+        .await
+        .expect("the first edit after new-file admission must succeed");
     assert!(
         !edited.is_empty(),
         "the accepted edit must render impact text"
@@ -937,7 +961,7 @@ async fn test_token_stats_after_hooks() {
         .expect("GET /outline for stats test must succeed");
 
     // Fire /impact (Edit hook).
-    let _ = raw_http_get(handle.port, "/impact", "path=src/stats_test.rs")
+    let _ = raw_http_get_settled(handle.port, "/impact", "path=src/stats_test.rs")
         .await
         .expect("GET /impact for stats test must succeed");
 

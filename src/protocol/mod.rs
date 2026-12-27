@@ -1606,6 +1606,8 @@ impl SymForgeServer {
                 return Some(format!("Daemon proxy serialization failed: {error}"));
             }
         };
+        let project_omitted = value.get("project").is_none_or(serde_json::Value::is_null)
+            && value.get("projects").is_none_or(serde_json::Value::is_null);
         let follows_absolute_path = value.get("project").is_none_or(serde_json::Value::is_null)
             && crate::codemode::read_routes::compatibility_read_op(tool_name)
                 .zip(value.as_object())
@@ -1732,6 +1734,19 @@ impl SymForgeServer {
                 );
             }
         }
+        // `status` and `health` report the daemon's own view, so they are the
+        // way to look at a switch and never refused for one.
+        let expected_active = (project_omitted
+            && !follows_absolute_path
+            && !matches!(tool_name, "status" | "health" | "health_compact")
+            && value.as_object().is_some_and(|object| {
+                object
+                    .get("project")
+                    .is_some_and(|project| project.is_string())
+                    || object.contains_key(crate::daemon::PRIVATE_PROJECT_ROUTE_PIN)
+            }))
+        .then(|| expected_daemon_project_id.clone())
+        .flatten();
         let write_call = proxy_call_is_write(tool_name, &value);
         let replay_guarded_write = write_call && proxy_call_has_replay_key(tool_name, &value);
         let in_code_execute_attempt = CODE_EXECUTE_NO_PROXY_RETRY
@@ -1760,7 +1775,11 @@ impl SymForgeServer {
             let client = daemon_lock.read().await;
             match tokio::time::timeout(
                 std::time::Duration::from_secs(30),
-                client.call_tool_value(tool_name, value.clone()),
+                client.call_tool_value_expecting(
+                    tool_name,
+                    value.clone(),
+                    expected_active.as_deref(),
+                ),
             )
             .await
             {
@@ -1778,6 +1797,14 @@ impl SymForgeServer {
                     );
                     self.note_daemon_recovered();
                     return Some(result);
+                }
+                Ok(Err(error)) if error.is::<crate::daemon::ActiveProjectMoved>() => {
+                    let moved = error
+                        .downcast_ref::<crate::daemon::ActiveProjectMoved>()
+                        .expect("checked by the guard");
+                    self.note_daemon_recovered();
+                    result_status::record_read_outcome(result_status::ReadOutcome::InvalidRequest);
+                    return Some(client.follow_active_project(moved));
                 }
                 Ok(Err(error)) => {
                     first_definitely_not_sent = daemon_error_definitely_not_sent(&error);
@@ -1970,7 +1997,11 @@ impl SymForgeServer {
             let client = daemon_lock.read().await;
             match tokio::time::timeout(
                 std::time::Duration::from_secs(30),
-                client.call_tool_value(tool_name, value.clone()),
+                client.call_tool_value_expecting(
+                    tool_name,
+                    value.clone(),
+                    expected_active.as_deref(),
+                ),
             )
             .await
             {
@@ -1988,6 +2019,20 @@ impl SymForgeServer {
                     );
                     self.note_daemon_recovered();
                     Some(result)
+                }
+                Ok(Err(error)) if error.is::<crate::daemon::ActiveProjectMoved>() => {
+                    let moved = error
+                        .downcast_ref::<crate::daemon::ActiveProjectMoved>()
+                        .expect("checked by the guard");
+                    self.note_daemon_recovered();
+                    result_status::record_read_outcome(result_status::ReadOutcome::InvalidRequest);
+                    let refusal = client.follow_active_project(moved);
+                    // This request ran nothing, but the attempt before it may have.
+                    Some(if write_may_have_run {
+                        write_outcome_unknown_error(tool_name, true)
+                    } else {
+                        refusal
+                    })
                 }
                 Ok(Err(error)) => {
                     let retry_definitely_not_sent = daemon_error_definitely_not_sent(&error);

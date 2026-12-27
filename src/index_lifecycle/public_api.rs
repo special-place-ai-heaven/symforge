@@ -105,6 +105,7 @@ pub struct EmbedSourceRefusal {
     operation: EmbedOperationReceipt,
     retry: RetryAdvice,
     evidence_identity: String,
+    detail: Option<String>,
 }
 
 impl EmbedSourceRefusal {
@@ -117,7 +118,17 @@ impl EmbedSourceRefusal {
                 Some(identity) => format!("auth-{}", identity.raw_for_render()),
                 None => EVIDENCE_ABSENT.to_string(),
             },
+            detail: None,
         }
+    }
+
+    pub(crate) fn with_detail(self, detail: Option<String>) -> Self {
+        Self { detail, ..self }
+    }
+
+    /// The configuration problem that blocks the source, when it is known.
+    pub fn detail(&self) -> Option<&str> {
+        self.detail.as_deref()
     }
 
     pub fn kind(&self) -> SourceRefusalKind {
@@ -155,7 +166,11 @@ impl fmt::Display for EmbedSourceRefusal {
             self.kind_name(),
             self.operation.identity(),
             self.evidence_identity
-        )
+        )?;
+        match &self.detail {
+            Some(detail) => write!(f, ": {detail}"),
+            None => Ok(()),
+        }
     }
 }
 

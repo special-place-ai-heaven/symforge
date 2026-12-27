@@ -6363,7 +6363,7 @@ impl SymForgeServer {
             }
             let attach = match crate::protocol::surface_probe::connection_surface_or_env() {
                 crate::protocol::surface_probe::SurfaceProfile::Compact => {
-                    "set SYMFORGE_WORKSPACE_ROOT (or run `symforge init`) and reconnect"
+                    "set SYMFORGE_WORKSPACE_ROOT and reconnect"
                 }
                 crate::protocol::surface_probe::SurfaceProfile::Code => {
                     "use code_search(query=\"reindex\") to find the local indexing call"
@@ -13847,6 +13847,7 @@ mod tests {
                 near_line: None,
                 dry_run: None,
                 idempotency_key: None,
+                if_match: None,
                 working_directory: None,
             }))
             .await;
@@ -30235,6 +30236,184 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn simultaneous_edits_of_one_file_are_both_kept() {
+        let (_dir, server, file_path) =
+            setup_edit_test(b"fn left() -> u32 { 0 }\n\nfn right() -> u32 { 0 }\n");
+        for round in 1..=40 {
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let left = tokio::spawn({
+                let (server, barrier) = (server.clone(), barrier.clone());
+                async move {
+                    let input = replace_symbol_body_input_from_json(serde_json::json!({
+                        "path": "src/lib.rs",
+                        "name": "left",
+                        "new_body": format!("fn left() -> u32 {{ {round} }}"),
+                    }));
+                    barrier.wait().await;
+                    server.replace_symbol_body(Parameters(input)).await
+                }
+            });
+            let right = tokio::spawn({
+                let server = server.clone();
+                async move {
+                    let input: crate::protocol::edit::EditWithinSymbolInput =
+                        serde_json::from_value(serde_json::json!({
+                            "path": "src/lib.rs",
+                            "name": "right",
+                            "old_text": format!("{{ {} }}", round - 1),
+                            "new_text": format!("{{ {round} }}"),
+                        }))
+                        .unwrap();
+                    barrier.wait().await;
+                    server.edit_within_symbol(Parameters(input)).await
+                }
+            });
+            let (left, right) = (left.await.unwrap(), right.await.unwrap());
+            assert_eq!(
+                std::fs::read_to_string(&file_path).unwrap(),
+                format!("fn left() -> u32 {{ {round} }}\n\nfn right() -> u32 {{ {round} }}\n"),
+                "round {round}\nleft: {left}\nright: {right}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_write_waits_for_another_process_that_holds_the_project_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("lib.rs");
+        std::fs::write(&path, "old").unwrap();
+        let state = crate::domain::ProjectStateDir::new(root.path().join("state"));
+        let held = crate::edit_safety::atomic_write::lock_project_writes(Some(&state))
+            .unwrap()
+            .expect("the lock is free");
+        let writer = std::thread::spawn({
+            let (root, path) = (root.path().to_path_buf(), path.clone());
+            move || {
+                crate::protocol::edit::guarded_atomic_write_file(
+                    &root,
+                    Some(&state),
+                    &path,
+                    b"old",
+                    b"new",
+                )
+                .unwrap()
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        std::fs::write(&path, "from the other process").unwrap();
+        drop(held);
+        assert!(matches!(
+            writer.join().unwrap(),
+            crate::protocol::edit::GuardedWriteOutcome::Rejected
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "from the other process"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_masked_source_from_get_symbol_is_accepted_as_the_guard() {
+        let token = crate::knowledge::masking_tests::github_token(1154);
+        let source =
+            format!("fn login() -> &'static str {{\n    let value = \"{token}\";\n    value\n}}\n");
+        let (_dir, server, file_path) = setup_edit_test(source.as_bytes());
+        let masked = crate::knowledge::masking::mask_text(
+            None,
+            "src/lib.rs",
+            source.trim_end().as_bytes().to_vec(),
+        );
+        let masked = String::from_utf8(masked).unwrap();
+        assert!(!masked.contains(&token));
+        let shown = server
+            .get_symbol(Parameters(get_symbol_input("src/lib.rs", "login")))
+            .await;
+        assert!(shown.contains(&masked), "{shown}");
+
+        let edit = |guard: &str| {
+            Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "path": "src/lib.rs",
+                    "name": "login",
+                    "old_text": "    value\n}",
+                    "new_text": "    value.trim()\n}",
+                    "if_match": guard,
+                }))
+                .unwrap(),
+            )
+        };
+        let refused = server
+            .edit_within_symbol(edit(&masked.replace("login", "other")))
+            .await;
+        assert!(refused.contains("if_match does not match"), "{refused}");
+        let written = server.edit_within_symbol(edit(&masked)).await;
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            source.replace("    value\n}", "    value.trim()\n}"),
+            "{written}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edit_without_a_guard_keeps_a_change_made_after_its_read() {
+        let original = "fn target() -> u32 { 1 }\n\nfn other() -> u32 { 1 }\n";
+        let changed = "fn target() -> u32 { 1 }\n\nfn other() -> u32 { 9 }\n";
+        for op in ["replace", "insert", "delete", "within"] {
+            let (_dir, server, file_path) = setup_edit_test(original.as_bytes());
+            let hook_path = file_path.clone();
+            let _hook = crate::protocol::edit::install_write_interleave_hook(move || {
+                std::fs::write(&hook_path, changed).unwrap();
+            });
+            let result = match op {
+                "replace" => {
+                    let input = replace_symbol_body_input_from_json(serde_json::json!({
+                        "path": "src/lib.rs",
+                        "name": "target",
+                        "new_body": "fn target() -> u32 { 2 }",
+                    }));
+                    server.replace_symbol_body_tool(Parameters(input)).await
+                }
+                "insert" => {
+                    let input = serde_json::from_value(serde_json::json!({
+                        "path": "src/lib.rs",
+                        "name": "target",
+                        "content": "fn added() {}",
+                    }))
+                    .unwrap();
+                    server.insert_symbol_tool(Parameters(input)).await
+                }
+                "delete" => {
+                    let input = delete_symbol_input_from_json(serde_json::json!({
+                        "path": "src/lib.rs",
+                        "name": "target",
+                    }));
+                    server.delete_symbol_tool(Parameters(input)).await
+                }
+                _ => {
+                    let input = serde_json::from_value(serde_json::json!({
+                        "path": "src/lib.rs",
+                        "name": "target",
+                        "old_text": "{ 1 }",
+                        "new_text": "{ 2 }",
+                    }))
+                    .unwrap();
+                    server.edit_within_symbol_tool(Parameters(input)).await
+                }
+            };
+            let result = serde_json::to_value(result.unwrap()).unwrap();
+            assert_eq!(result["isError"], true, "{op}: {result}");
+            let result = result["content"][0]["text"].as_str().unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&file_path).unwrap(),
+                changed,
+                "{op}: {result}"
+            );
+            assert!(result.contains("nothing was written"), "{op}: {result}");
+        }
+    }
+
     #[tokio::test]
     async fn test_insert_symbol_after_works() {
         let original = b"fn hello() {\n    println!(\"hello\");\n}\n";
@@ -30250,6 +30429,7 @@ mod tests {
             position: None, // defaults to "after"
             dry_run: None,
             idempotency_key: None,
+            if_match: None,
             working_directory: None,
         };
         let result = server.insert_symbol(Parameters(input)).await;
@@ -30283,6 +30463,7 @@ mod tests {
             position: Some("before".to_string()),
             dry_run: None,
             idempotency_key: None,
+            if_match: None,
             working_directory: None,
         };
         let result = server.insert_symbol(Parameters(input)).await;
@@ -30385,6 +30566,7 @@ mod tests {
             near_line: None,
             dry_run: None,
             idempotency_key: None,
+            if_match: None,
             working_directory: None,
         };
         let result = server.edit_within_symbol(Parameters(input)).await;
@@ -30416,6 +30598,7 @@ mod tests {
             near_line: None,
             dry_run: None,
             idempotency_key: None,
+            if_match: None,
             working_directory: None,
         }
     }
@@ -30559,6 +30742,7 @@ mod tests {
             near_line: None,
             dry_run: None,
             idempotency_key: None,
+            if_match: None,
             working_directory: None,
         };
         let result = server.edit_within_symbol(Parameters(input)).await;
@@ -30614,6 +30798,7 @@ mod tests {
                 position: Some("after".to_string()),
                 dry_run: Some(true),
                 idempotency_key: None,
+                if_match: None,
                 working_directory: None,
             }))
             .await;
@@ -30681,6 +30866,7 @@ mod tests {
                 near_line: None,
                 dry_run: Some(true),
                 idempotency_key: None,
+                if_match: None,
                 working_directory: None,
             }))
             .await;

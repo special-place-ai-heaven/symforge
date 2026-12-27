@@ -127,7 +127,7 @@ fn startup_index_log_view(
 }
 
 pub(crate) const NO_SAFE_ROOT_REASON: &str =
-    "no safe project root found — starting with empty index";
+    "no safe project root found: launch cwd is not a git checkout root — starting with empty index";
 
 fn local_empty_reason(should_auto_index: bool) -> &'static str {
     if !should_auto_index {
@@ -310,6 +310,10 @@ async fn run_periodic_checkpoint(server: &protocol::SymForgeServer, interval: st
 }
 
 fn run_daemon() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    if std::env::var_os(daemon::DAEMON_SPAWN_RELAY_ENV).is_some() {
+        return daemon::spawn_daemon_from_relay();
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         // Default worker_threads = num_cpus. Tool handlers that acquire
@@ -318,7 +322,8 @@ fn run_daemon() -> anyhow::Result<()> {
         // (up to 512 threads) and don't starve async workers.
         .build()?
         .block_on(async {
-            observability::init_tracing()?;
+            let daemon_log = daemon::open_daemon_log();
+            observability::init_daemon_tracing(daemon_log)?;
             daemon::run_daemon_until_shutdown("127.0.0.1").await
         })
 }
@@ -434,6 +439,17 @@ async fn run_mcp_server_async() -> anyhow::Result<()> {
             run_deferred_mcp_server_async(root, false, should_auto_index).await
         }
         StartupPlan::LocalEmpty { .. } => {
+            if use_daemon {
+                tokio::spawn(async {
+                    if let Err(error) = daemon::ensure_daemon_running_for_unbound_connector().await
+                    {
+                        tracing::warn!(
+                            %error,
+                            "daemon startup from an unbound connector failed"
+                        );
+                    }
+                });
+            }
             run_local_mcp_server_async(should_auto_index, None, StdioServe::Direct).await
         }
     }

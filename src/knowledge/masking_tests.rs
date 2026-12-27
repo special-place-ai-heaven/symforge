@@ -41,7 +41,7 @@ fn checksummed(prefix: &str, seed: u64) -> String {
     format!("{prefix}{body}{}", String::from_utf8(sum.to_vec()).unwrap())
 }
 
-fn github_token(seed: u64) -> String {
+pub(crate) fn github_token(seed: u64) -> String {
     checksummed(&["g", "hp_"].concat(), seed)
 }
 
@@ -376,7 +376,6 @@ fn guarded_write_accepts_the_masked_image_as_its_base() {
         &path,
         image(1).as_bytes(),
         image(2).as_bytes(),
-        Some("guard"),
     )
     .unwrap();
     assert!(
@@ -393,7 +392,6 @@ fn guarded_write_accepts_the_masked_image_as_its_base() {
         &path,
         image(1).as_bytes(),
         image(3).as_bytes(),
-        Some("guard"),
     )
     .unwrap();
     assert!(matches!(outcome, GuardedWriteOutcome::Rejected));
@@ -524,7 +522,6 @@ fn dismissed_value_served_masked_survives_an_unrelated_edit() {
         &path,
         image.replace("x = 1", "x = 2").as_bytes(),
         image.replace("x = 1", "x = 3").as_bytes(),
-        Some("guard"),
     )
     .unwrap();
     assert!(matches!(outcome, GuardedWriteOutcome::Written(_)));
@@ -1140,7 +1137,6 @@ fn guarded_rerouted(
         Some(std::path::Path::new("src/app.py")),
         base.as_bytes(),
         text.as_bytes(),
-        Some("guard"),
         None,
     )
     .unwrap()
