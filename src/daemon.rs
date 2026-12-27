@@ -132,6 +132,41 @@ const MIN_PROJECT_IDLE_GRACE_SECS: u64 = 60;
 /// working set before it refuses, and how often it looks.
 const SESSION_ATTACH_WAIT: Duration = Duration::from_secs(10);
 const SESSION_ATTACH_RETRY: Duration = Duration::from_millis(10);
+/// #1120: the process memory above which each reaper sweep unloads one project.
+/// Measured 2026-12-19: about 410-460 MB private per symforge-sized checkout, so
+/// 2 GiB holds about four of them. `SYMFORGE_DAEMON_MEMORY_CEILING_MB` overrides
+/// it; 0 turns the ceiling off.
+const DEFAULT_MEMORY_CEILING_MB: u64 = 2048;
+const MEMORY_CEILING_MB_ENV: &str = "SYMFORGE_DAEMON_MEMORY_CEILING_MB";
+
+/// The ceiling in bytes, `None` when it is off. A value that is not a whole
+/// number is refused with a warning, never read as "off".
+fn memory_ceiling_bytes(raw: Option<&std::ffi::OsStr>) -> Option<u64> {
+    let mb = match raw {
+        None => DEFAULT_MEMORY_CEILING_MB,
+        Some(raw) => raw
+            .to_str()
+            .and_then(|text| text.trim().parse().ok())
+            .unwrap_or_else(|| {
+                tracing::warn!(
+                    env = MEMORY_CEILING_MB_ENV,
+                    default_mb = DEFAULT_MEMORY_CEILING_MB,
+                    "memory ceiling rejected: not a whole number of MB; default in force"
+                );
+                DEFAULT_MEMORY_CEILING_MB
+            }),
+    };
+    (mb > 0).then(|| mb.saturating_mul(1024 * 1024))
+}
+
+/// What one memory-ceiling check did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemoryCeilingOutcome {
+    WithinCeiling,
+    Evicted,
+    NothingEligible,
+    Unmeasured,
+}
 
 /// The idle grace the daemon runs with, plus why an operator value was not
 /// taken as given (refused or raised to the minimum), so health and the log
@@ -432,6 +467,12 @@ pub struct DaemonState {
     /// Resolved once from `SYMFORGE_PROJECT_IDLE_GRACE_SECS`; the sweep and
     /// the idle-projects render read this one value.
     project_idle_grace: ProjectIdleGrace,
+    /// #1120: resolved once from `SYMFORGE_DAEMON_MEMORY_CEILING_MB`; `None` is off.
+    memory_ceiling_bytes: Option<u64>,
+    /// Reads this process's real memory. A field so tests can inject readings.
+    read_process_memory: fn() -> Result<u64, &'static str>,
+    /// The last sweep's outcome, so a lasting condition is logged once.
+    last_memory_ceiling_outcome: Mutex<MemoryCeilingOutcome>,
 }
 
 struct AuthenticatedActivityGuard {
@@ -502,6 +543,11 @@ struct ProjectSlot {
     /// #1119: the last sweep found the root deleted. A session that joins the
     /// slot clears it, under the `projects` write lock.
     root_missing: AtomicBool,
+    /// #1120: epoch millis of the last use by any session; orders evictions.
+    last_used_at: AtomicU64,
+    /// #1120: every call using the project holds a clone, so a count above one
+    /// means a call is in flight.
+    in_flight: Arc<()>,
 }
 
 struct SessionRecord {
@@ -618,6 +664,23 @@ impl SessionRecord {
         self.project_last_used
             .write()
             .insert(project_id.to_string(), now_epoch_millis());
+    }
+
+    /// Take `project` out of this session, leaving a record to reopen it from.
+    /// Returns `false`, changing nothing, while a cross-project read holds the
+    /// working set. The caller holds the `sessions` write lock.
+    fn unbind_project(&mut self, project_id: &str, project: &ProjectInstance) -> bool {
+        let Some(mut working_set) = self.working_set.try_write() else {
+            return false;
+        };
+        if working_set.remove(project_id).is_some() {
+            self.unbound_projects
+                .insert(project_id.to_string(), project.unbound(false));
+        }
+        self.servers.remove(project_id);
+        self.read_path_servers.remove(project_id);
+        self.project_last_used.write().remove(project_id);
+        true
     }
 
     // `read_recursive`: callers hold daemon-map locks, and a cross-project
@@ -1502,6 +1565,8 @@ struct SessionRuntime {
     project_indexes:
         HashMap<String, crate::live_index::index_lifecycle::activation::ProjectRuntimeHandle>,
     impact_follow_ups: Arc<crate::sidecar::ImpactFollowUps>,
+    /// Keeps the project loaded until the call ends (`ProjectSlot::in_flight`).
+    in_flight: Arc<()>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1567,6 +1632,11 @@ impl DaemonState {
             active_authenticated_requests: AtomicU64::new(0),
             idle_shutdown: tokio::sync::Notify::new(),
             project_idle_grace: ProjectIdleGrace::from_env(),
+            memory_ceiling_bytes: memory_ceiling_bytes(
+                std::env::var_os(MEMORY_CEILING_MB_ENV).as_deref(),
+            ),
+            read_process_memory: crate::index_lifecycle::guidance::health::process_private_bytes,
+            last_memory_ceiling_outcome: Mutex::new(MemoryCeilingOutcome::WithinCeiling),
         }
     }
 
@@ -2253,24 +2323,16 @@ impl DaemonState {
                     })
                     .map(|(id, _)| id.clone())
                     .collect();
-                // A held working set is a cross-project read in flight. Waiting
-                // for it here would block the daemon; the next sweep retries.
-                let Some(mut working_set) = session.working_set.try_write() else {
-                    continue;
-                };
                 for project_id in idle {
                     let Some(slot) = projects.get(&project_id) else {
                         continue;
                     };
                     let mut project = slot.metadata.write();
-                    if working_set.remove(&project_id).is_some() {
-                        session
-                            .unbound_projects
-                            .insert(project_id.clone(), project.unbound(false));
+                    // A held working set is a cross-project read in flight. Waiting
+                    // for it here would block the daemon; the next sweep retries.
+                    if !session.unbind_project(&project_id, &project) {
+                        break;
                     }
-                    session.servers.remove(&project_id);
-                    session.read_path_servers.remove(&project_id);
-                    session.project_last_used.write().remove(&project_id);
                     if project.session_ids.remove(session_id) {
                         unbound += 1;
                         if project.session_ids.is_empty() {
@@ -2357,6 +2419,117 @@ impl DaemonState {
         }
         drop(project);
         projects.remove(project_id).is_some()
+    }
+
+    /// #1120: when this process's real memory is above the ceiling, unload the
+    /// least recently used project that nothing is using. One project per call:
+    /// the next sweep measures again before another goes.
+    fn enforce_memory_ceiling(&self) -> MemoryCeilingOutcome {
+        use MemoryCeilingOutcome::{Evicted, NothingEligible, Unmeasured, WithinCeiling};
+        let Some(ceiling_bytes) = self.memory_ceiling_bytes else {
+            return WithinCeiling;
+        };
+        let mut last = self.last_memory_ceiling_outcome.lock();
+        let outcome = match (self.read_process_memory)() {
+            Err(reason) => {
+                if *last != Unmeasured {
+                    tracing::warn!(
+                        ceiling_bytes,
+                        reason,
+                        "daemon memory could not be measured; the memory ceiling unloads nothing"
+                    );
+                }
+                Unmeasured
+            }
+            Ok(real_bytes) if real_bytes <= ceiling_bytes => WithinCeiling,
+            Ok(real_bytes) => match self.detach_least_recently_used_project() {
+                Some((project_id, slot)) => {
+                    let estimated_bytes = slot.estimated_memory_bytes();
+                    let root = slot.metadata.read().canonical_root.clone();
+                    slot.stop();
+                    self.gc_orphaned_bases();
+                    release_freed_heap();
+                    tracing::info!(
+                        project_id,
+                        root = %root.display(),
+                        real_bytes,
+                        estimated_bytes,
+                        ceiling_bytes,
+                        "unloaded the least recently used project: daemon memory was above the ceiling"
+                    );
+                    Evicted
+                }
+                None => {
+                    if *last != NothingEligible {
+                        tracing::warn!(
+                            real_bytes,
+                            ceiling_bytes,
+                            "daemon memory is above the ceiling, but every loaded project is active, home or in use; keeping all"
+                        );
+                    }
+                    NothingEligible
+                }
+            },
+        };
+        *last = outcome;
+        outcome
+    }
+
+    /// Take the least recently used evictable project out of its sessions and
+    /// the registry in one critical section. The caller stops the slot.
+    fn detach_least_recently_used_project(&self) -> Option<(String, Arc<ProjectSlot>)> {
+        let mut projects = self.projects.write();
+        let mut sessions = self.sessions.write();
+        let (_, project_id) = projects
+            .iter()
+            .filter(|(id, slot)| self.is_evictable(id, slot, &sessions))
+            .map(|(id, slot)| (slot.last_used_at.load(Ordering::Relaxed), id.clone()))
+            .min()?;
+        let slot = Arc::clone(projects.get(&project_id)?);
+        {
+            let mut project = slot.metadata.write();
+            for (session_id, session) in sessions.iter_mut() {
+                if project.session_ids.contains(session_id)
+                    && session.unbind_project(&project_id, &project)
+                {
+                    project.session_ids.remove(session_id);
+                }
+            }
+            if !project.session_ids.is_empty() {
+                return None;
+            }
+        }
+        projects.remove(&project_id);
+        Some((project_id, slot))
+    }
+
+    /// Whether no session has the project active or as home, and no call, load,
+    /// mutation or cross-project read is using it.
+    fn is_evictable(
+        &self,
+        project_id: &str,
+        slot: &ProjectSlot,
+        sessions: &HashMap<String, SessionRecord>,
+    ) -> bool {
+        if Arc::strong_count(&slot.in_flight) > 1
+            || slot.mutation.is_locked()
+            || self.project_open_gate(project_id).is_locked()
+            || sessions.values().any(|session| {
+                session.active_project_id == project_id || session.home_project_id == project_id
+            })
+        {
+            return false;
+        }
+        let project = slot.metadata.read();
+        // A member session without a server for the project is still opening it.
+        !project.load_in_flight()
+            && project.session_ids.iter().all(|session_id| {
+                sessions.get(session_id).is_some_and(|session| {
+                    !session.working_set.is_locked()
+                        && (session.servers.contains_key(project_id)
+                            || session.read_path_servers.contains_key(project_id))
+                })
+            })
     }
 
     /// The answer for a call without `project` whose active project was dropped
@@ -2729,12 +2902,7 @@ impl DaemonState {
             .projects
             .read()
             .get(&binding.root_id.0)
-            .is_some_and(|slot| {
-                let project = slot.metadata.read();
-                project.index_loading()
-                    || project.background_load.retry_queued.load(Ordering::Acquire)
-                    || project.background_load.reload.is_locked()
-            })
+            .is_some_and(|slot| slot.metadata.read().load_in_flight())
         {
             return Ok(INDEX_FOLDER_LOADING.to_string());
         }
@@ -2993,6 +3161,7 @@ impl DaemonState {
                     working_set.add(project_id.to_string(), base);
                     session.unbound_projects.remove(project_id);
                     session.touch_project(project_id);
+                    slot.touch();
                     return Ok(true);
                 }
             }
@@ -3140,8 +3309,9 @@ impl DaemonState {
     ) -> Result<SessionRuntime, String> {
         // The use is recorded under the lock that resolves the target, so an
         // idle sweep runs before this call (and leaves a record to reopen from)
-        // or finds the project in use.
-        let (session, target_id) = {
+        // or finds the project in use. The in-flight clone is taken under it too,
+        // so the memory ceiling cannot unload the target before the call has it.
+        let (session, target_id, _in_flight) = {
             let projects = self.projects.read();
             let sessions = self.sessions.read();
             let session = sessions
@@ -3149,12 +3319,18 @@ impl DaemonState {
                 .ok_or_else(|| format!("unknown session '{session_id}'"))?;
             let target_id = session.resolve_project(project, &projects)?;
             session.touch_project(&target_id);
-            (session.clone(), target_id)
+            let in_flight = projects
+                .get(&target_id)
+                .map(|slot| Arc::clone(&slot.in_flight));
+            (session.clone(), target_id, in_flight)
         };
-        let session = match session.unbound_projects.get(&target_id) {
+        let (session, _reopened) = match session.unbound_projects.get(&target_id) {
             Some(unbound) if unbound.root_gone => return Err(unbound.root_gone_message()),
-            Some(unbound) => self.reopen_unbound_project(session_id, unbound)?,
-            None => session,
+            Some(unbound) => {
+                let (session, in_flight) = self.reopen_unbound_project(session_id, unbound)?;
+                (session, Some(in_flight))
+            }
+            None => (session, None),
         };
 
         let server = session.servers.get(&target_id).cloned().ok_or_else(|| {
@@ -3168,12 +3344,13 @@ impl DaemonState {
 
     /// #1117: put a project the idle sweep unbound back into the session. Joins
     /// the slot if it is still loaded and loads it otherwise; never re-indexes.
-    /// Can block on a load.
+    /// Can block on a load. The returned in-flight clone keeps the project loaded
+    /// until the caller has its runtime.
     fn reopen_unbound_project(
         &self,
         session_id: &str,
         unbound: &UnboundProject,
-    ) -> Result<SessionRecord, String> {
+    ) -> Result<(SessionRecord, Arc<()>), String> {
         let binding = &unbound.binding;
         if path_missing(&binding.canonical_root) {
             return Err(format!(
@@ -3196,11 +3373,13 @@ impl DaemonState {
                     normalized_path_string(&binding.canonical_root),
                 )
             })?;
+        let in_flight = Arc::clone(&slot.in_flight);
         slot.activate();
         // The membership pins the slot, so `false` means the session closed.
         self.add_project_to_session(session_id, &binding.root_id.0)?
             .then(|| self.sessions.read().get(session_id).cloned())
             .flatten()
+            .map(|session| (session, in_flight))
             .ok_or_else(|| format!("unknown session '{session_id}'"))
     }
 
@@ -3221,12 +3400,24 @@ impl DaemonState {
         })
     }
 
-    fn touch_open_projects(&self, session_id: &str) {
-        if let Some(session) = self.sessions.read().get(session_id) {
-            for project_id in session.open_project_ids() {
-                session.touch_project(&project_id);
-            }
-        }
+    /// Record a use of every open project. The returned in-flight clones keep
+    /// them loaded while the caller holds them.
+    fn touch_open_projects(&self, session_id: &str) -> Vec<Arc<()>> {
+        let projects = self.projects.read();
+        let sessions = self.sessions.read();
+        let Some(session) = sessions.get(session_id) else {
+            return Vec::new();
+        };
+        session
+            .open_project_ids()
+            .iter()
+            .filter_map(|project_id| {
+                session.touch_project(project_id);
+                let slot = projects.get(project_id)?;
+                slot.touch();
+                Some(Arc::clone(&slot.in_flight))
+            })
+            .collect()
     }
 
     fn runtime_from_session(
@@ -3241,6 +3432,7 @@ impl DaemonState {
             .get(target_id)
             .cloned()
             .ok_or_else(|| format!("project '{target_id}' is not loaded in the daemon"))?;
+        slot.touch();
         let project_meta = slot.metadata.read();
         // C4c typed acquisition: dispatch requires the project's admission
         // slot to still be the live occupancy of its key. A project the
@@ -3269,6 +3461,7 @@ impl DaemonState {
             working_set: Arc::clone(&session.working_set),
             project_indexes,
             impact_follow_ups: Arc::clone(&session.impact_follow_ups),
+            in_flight: Arc::clone(&slot.in_flight),
         })
     }
 
@@ -3404,6 +3597,7 @@ impl DaemonState {
         let relative = read_routes::admit_relative_read(root, &authority, &relative)?;
         let project_id = &binding.root_id.0;
         let slot = self.admit_checkout_slot(session_id, binding, &authority)?;
+        let _in_flight = Arc::clone(&slot.in_flight);
         let session = self.attach_path_read_server(session_id, project_id, &slot)?;
         slot.activate();
         let server = session
@@ -5266,8 +5460,8 @@ async fn stop_running_daemon_for_update_at(
     }
 }
 
-/// One reaper sweep, TTL rule then pid rule, then the idle-project unload and
-/// the deleted-root drop, run on the blocking pool: the drop reads the
+/// One reaper sweep, TTL rule then pid rule, then the idle-project unload,
+/// the deleted-root drop and the memory ceiling, run on the blocking pool: the drop reads the
 /// filesystem, and unloading a project stops its slot, which takes the
 /// mutation lock that a long `index_folder` reload holds, and that must not
 /// park a tokio worker. Returns `(ttl_reaped, dead_pid_reaped)`; a panicked
@@ -5300,6 +5494,7 @@ async fn sweep_sessions_off_thread(
             );
         }
         state.drop_deleted_root_projects();
+        state.enforce_memory_ceiling();
         reaped
     });
     match sweep.await {
@@ -5973,6 +6168,13 @@ impl ProjectInstance {
         })
     }
 
+    /// Whether a background load or its retry is running or queued.
+    fn load_in_flight(&self) -> bool {
+        self.index_loading()
+            || self.background_load.retry_queued.load(Ordering::Acquire)
+            || self.background_load.reload.is_locked()
+    }
+
     /// The record a session keeps when a sweep takes this project out of it.
     fn unbound(&self, root_gone: bool) -> UnboundProject {
         UnboundProject {
@@ -6054,7 +6256,23 @@ impl ProjectSlot {
             root_missing: AtomicBool::new(false),
             metadata: RwLock::new(project),
             mutation: Mutex::new(()),
+            last_used_at: AtomicU64::new(now_epoch_millis()),
+            in_flight: Arc::new(()),
         }
+    }
+
+    fn touch(&self) {
+        self.last_used_at
+            .store(now_epoch_millis(), Ordering::Relaxed);
+    }
+
+    /// Rough size of the project's index, for the eviction log only: content,
+    /// 48 bytes per reference and 16 per trigram entry. It misses symbols,
+    /// caches and allocator overhead, so the ceiling never compares against it.
+    fn estimated_memory_bytes(&self) -> u64 {
+        let index = self.metadata.read().index.shared();
+        let counts = index.published_generation().memory_counts();
+        (counts.content_bytes + counts.references * 48 + counts.trigram_entries * 16) as u64
     }
 
     fn activate(&self) {
@@ -7101,6 +7319,7 @@ pub async fn spawn_daemon_at(
     tracing::info!(
         session_ttl_secs = ttl.as_secs(),
         project_idle_grace = %state.project_idle_grace.render(),
+        memory_ceiling_bytes = state.memory_ceiling_bytes.unwrap_or(0),
         "session reaper configuration"
     );
     let reaper_state = Arc::downgrade(&state);
@@ -7794,9 +8013,13 @@ async fn call_tool_handler(
     let all_projects = raw_projects
         .as_deref()
         .is_some_and(|selectors| selectors.len() == 1 && selectors[0] == "*");
-    if all_projects {
-        state.touch_open_projects(&session_id);
-    }
+    // Keeps every project this call names loaded until its work ends, even when
+    // the governor stops waiting for that work.
+    let mut named_in_flight = if all_projects {
+        state.touch_open_projects(&session_id)
+    } else {
+        Vec::new()
+    };
     let mut scalar_target_runtime: Option<SessionRuntime> = None;
     let mut named_runtime: Option<SessionRuntime> = None;
     let mut has_explicit_project_set = false;
@@ -7863,6 +8086,7 @@ async fn call_tool_handler(
                     }
                 };
             let project_id = target_runtime.project_id.clone();
+            named_in_flight.push(Arc::clone(&target_runtime.in_flight));
             named_runtime = Some(target_runtime.clone());
             scalar_target_runtime = Some(target_runtime);
             if let Some(object) = params.as_object_mut() {
@@ -7875,7 +8099,10 @@ async fn call_tool_handler(
             for selector in selectors {
                 let project_id =
                     match runtime_for_selector(&state, &session_id, Some(selector)).await {
-                        Ok(runtime) => named_runtime.insert(runtime).project_id.clone(),
+                        Ok(runtime) => {
+                            named_in_flight.push(Arc::clone(&runtime.in_flight));
+                            named_runtime.insert(runtime).project_id.clone()
+                        }
                         Err(message) if message.starts_with("unknown session") => {
                             return Err((StatusCode::NOT_FOUND, message));
                         }
@@ -8137,6 +8364,7 @@ async fn call_tool_handler(
         .execute_non_abortable(&tool_name, async move {
             let handle = tokio::runtime::Handle::current();
             match tokio::task::spawn_blocking(move || {
+                let _named_in_flight = named_in_flight;
                 // B2/D12: on the CROSS-PROJECT read path ONLY, lazily refresh each
                 // targeted working-set base if the project's published index has
                 // advanced since intern, BEFORE the search. The gate is shared with
@@ -8498,11 +8726,13 @@ where
 {
     use axum::response::IntoResponse;
     let sidecar = sidecar_state_for_runtime(&runtime);
+    let in_flight = runtime.in_flight;
     let (text, published) = state
         .governor
         .execute(label, async move {
             let handle = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
+                let _in_flight = in_flight;
                 handle.block_on(crate::sidecar::handlers::with_hook_read_capture(render(
                     sidecar,
                 )))
@@ -13954,6 +14184,205 @@ mod tests {
         state
             .runtime_for_target(session_id, Some(&b))
             .expect("a late touch must not lose the reopen record");
+    }
+
+    // ── #1120 — the daemon memory ceiling ────────────────────────────────────────
+    fn ceiling_state() -> DaemonState {
+        let mut state = DaemonState::new();
+        state.memory_ceiling_bytes = Some(100);
+        state.read_process_memory = || Ok(101);
+        state
+    }
+
+    fn ceiling_last_used(state: &DaemonState, project_id: &str, millis: u64) {
+        state.projects.read()[project_id]
+            .last_used_at
+            .store(millis, Ordering::Relaxed);
+    }
+
+    #[tokio::test]
+    async fn idle_memory_ceiling_evicts_one_lru_project_per_sweep_and_measures_again() {
+        let project_a = project_dir("symforge-ceiling-home");
+        let project_b = project_dir("symforge-ceiling-recent");
+        let project_c = project_dir("symforge-ceiling-oldest");
+        std::fs::write(project_c.path().join("src/c.rs"), "pub fn c() {}\n").unwrap();
+        let mut state = Arc::new(ceiling_state());
+        let opened = idle_open(&state, project_a.path());
+        let session_id = opened.session_id.as_str();
+        let (b, _) = idle_add(&state, session_id, project_b.path());
+        let (c, c_name) = idle_add(&state, session_id, project_c.path());
+        ceiling_last_used(&state, &opened.project_id, 0);
+        ceiling_last_used(&state, &b, 2);
+        ceiling_last_used(&state, &c, 1);
+
+        sweep_sessions_off_thread(Arc::clone(&state), session_ttl_from_env()).await;
+        assert!(!state.projects.read().contains_key(&c), "the LRU project");
+        assert!(!idle_is_open(&state, session_id, &c));
+        assert!(idle_is_open(&state, session_id, &b), "one per sweep");
+
+        Arc::get_mut(&mut state).unwrap().read_process_memory = || Ok(100);
+        sweep_sessions_off_thread(Arc::clone(&state), session_ttl_from_env()).await;
+        assert!(state.projects.read().contains_key(&b), "at the ceiling");
+
+        for selector in [&c, &c_name] {
+            let runtime = state
+                .runtime_for_target(session_id, Some(selector))
+                .expect("an evicted project reopens");
+            assert_eq!(runtime.project_id, c);
+            let answer = execute_tool_call(
+                runtime,
+                "search_files",
+                serde_json::json!({ "query": "c.rs" }),
+            )
+            .await
+            .expect("read after reopen");
+            assert!(answer.contains("c.rs"), "{answer}");
+            assert!(idle_is_open(&state, session_id, &c));
+
+            Arc::get_mut(&mut state).unwrap().read_process_memory = || Ok(101);
+            ceiling_last_used(&state, &c, 1);
+            sweep_sessions_off_thread(Arc::clone(&state), session_ttl_from_env()).await;
+            assert!(!state.projects.read().contains_key(&c), "still above it");
+            assert!(state.projects.read().contains_key(&b));
+        }
+
+        sweep_sessions_off_thread(Arc::clone(&state), session_ttl_from_env()).await;
+        assert!(!state.projects.read().contains_key(&b), "next in line");
+        assert!(idle_is_open(&state, session_id, &opened.project_id));
+    }
+
+    #[test]
+    fn idle_memory_ceiling_evicts_a_project_no_session_holds() {
+        let project_a = project_dir("symforge-ceiling-closed-a");
+        let project_b = project_dir("symforge-ceiling-closed-b");
+        let state = ceiling_state();
+        let opened = idle_open(&state, project_a.path());
+        let closed = idle_open(&state, project_b.path());
+        state.close_session(&closed.session_id);
+
+        assert_eq!(
+            state.enforce_memory_ceiling(),
+            MemoryCeilingOutcome::Evicted
+        );
+        let projects = state.projects.read();
+        assert!(!projects.contains_key(&closed.project_id));
+        assert!(projects.contains_key(&opened.project_id));
+    }
+
+    #[test]
+    fn idle_memory_ceiling_keeps_active_and_home_projects() {
+        let project_a = project_dir("symforge-ceiling-keep-home");
+        let project_b = project_dir("symforge-ceiling-keep-active");
+        let state = ceiling_state();
+        let opened = idle_open(&state, project_a.path());
+        let session_id = opened.session_id.as_str();
+        let (b, _) = idle_add(&state, session_id, project_b.path());
+        assert!(state.set_active_project(session_id, &b));
+
+        assert_eq!(
+            state.enforce_memory_ceiling(),
+            MemoryCeilingOutcome::NothingEligible
+        );
+        assert!(idle_is_open(&state, session_id, &opened.project_id));
+        assert!(idle_is_open(&state, session_id, &b));
+    }
+
+    #[test]
+    fn idle_memory_ceiling_keeps_a_busy_project_until_it_is_free() {
+        let project_a = project_dir("symforge-ceiling-busy-a");
+        let project_b = project_dir("symforge-ceiling-busy-b");
+        let state = ceiling_state();
+        let opened = idle_open(&state, project_a.path());
+        let session_id = opened.session_id.as_str();
+        let (b, _) = idle_add(&state, session_id, project_b.path());
+        let slot = Arc::clone(&state.projects.read()[&b]);
+        let kept = |why: &str| {
+            assert_eq!(
+                state.enforce_memory_ceiling(),
+                MemoryCeilingOutcome::NothingEligible,
+                "{why}"
+            );
+            assert!(idle_is_open(&state, session_id, &b), "{why}");
+        };
+
+        let call = state.runtime_for_target(session_id, Some(&b)).unwrap();
+        kept("a call in flight");
+        drop(call);
+
+        let all_projects_call = state.touch_open_projects(session_id);
+        kept("a call over all projects in flight");
+        drop(all_projects_call);
+
+        let working_set = Arc::clone(&state.sessions.read()[session_id].working_set);
+        let cross_project_read = working_set.read();
+        assert_eq!(
+            state.enforce_memory_ceiling(),
+            MemoryCeilingOutcome::NothingEligible,
+            "a cross-project read in flight"
+        );
+        drop(cross_project_read);
+
+        let mutation = slot.mutation.lock();
+        kept("a mutation in flight");
+        drop(mutation);
+
+        let gate = state.project_open_gate(&b);
+        let indexing = gate.write();
+        kept("an index_folder in flight");
+        drop(indexing);
+
+        let background = Arc::clone(&slot.metadata.read().background_load);
+        let loading = background.reload.lock();
+        kept("a background load in flight");
+        drop(loading);
+
+        slot.metadata
+            .write()
+            .session_ids
+            .insert("opening".to_string());
+        kept("a session still opening the project");
+        slot.metadata.write().session_ids.remove("opening");
+
+        assert_eq!(
+            state.enforce_memory_ceiling(),
+            MemoryCeilingOutcome::Evicted
+        );
+        assert!(!state.projects.read().contains_key(&b));
+    }
+
+    #[test]
+    fn idle_memory_ceiling_evicts_nothing_when_memory_cannot_be_measured() {
+        let project_a = project_dir("symforge-ceiling-blind-a");
+        let project_b = project_dir("symforge-ceiling-blind-b");
+        let mut state = ceiling_state();
+        state.read_process_memory = || Err("no reader");
+        let opened = idle_open(&state, project_a.path());
+        let (b, _) = idle_add(&state, &opened.session_id, project_b.path());
+
+        assert_eq!(
+            state.enforce_memory_ceiling(),
+            MemoryCeilingOutcome::Unmeasured
+        );
+        assert!(idle_is_open(&state, &opened.session_id, &b));
+    }
+
+    #[test]
+    fn idle_memory_ceiling_value_is_parsed_and_zero_turns_it_off() {
+        let parse = |raw: &str| memory_ceiling_bytes(Some(std::ffi::OsStr::new(raw)));
+        let default = Some(2048 * 1024 * 1024);
+        assert_eq!(memory_ceiling_bytes(None), default);
+        assert_eq!(parse(" 512 "), Some(512 * 1024 * 1024));
+        assert_eq!(parse("0"), None);
+        assert_eq!(parse("2GB"), default);
+        assert_eq!(parse(""), default);
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn idle_memory_ceiling_reads_real_process_memory() {
+        const MIB: u64 = 1024 * 1024;
+        let bytes = (DaemonState::new().read_process_memory)().expect("a memory reading");
+        assert!((MIB..1024 * 1024 * MIB).contains(&bytes), "{bytes}");
     }
 
     #[test]
