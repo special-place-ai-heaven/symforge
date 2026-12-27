@@ -9309,13 +9309,68 @@ pub(crate) fn execute_cross_project_read(
     params: serde_json::Value,
     targets: Targets,
     working_set: &WorkingSet,
-) -> anyhow::Result<(String, bool)> {
+) -> anyhow::Result<(String, crate::protocol::result_status::ReadOutcome)> {
+    use crate::protocol::result_status::ReadOutcome;
     ensure_targets_open(&targets, working_set).map_err(|message| anyhow::anyhow!("{message}"))?;
 
     // Honest refusal of the DEFERRED per-project derived-index scoping when
     // combined with cross-project targeting (rather than silently dropping it).
     reject_unsupported_cross_project_scoping(tool_name, &params)?;
 
+    // A project that is still loading, or whose restored files are not verified
+    // yet, cannot be searched: name it instead of reporting no matches in it.
+    let mut ready = working_set.clone();
+    let mut not_searched = Vec::new();
+    let mut retryable = false;
+    for entry in working_set
+        .iter()
+        .filter(|entry| targets_selects(&targets, &entry.project_id))
+    {
+        let live = &entry.base.index;
+        if let Some(reason) = crate::protocol::tools::loading_guard_text(live) {
+            retryable |= live.index_state() == live_index::store::IndexState::Loading;
+            not_searched.push(format!(
+                "Not searched: project '{}': {reason}",
+                entry.project_id
+            ));
+            ready.remove(&entry.project_id);
+        }
+    }
+    let unavailable = ReadOutcome::Unavailable { retryable };
+    if !not_searched.is_empty()
+        && !ready
+            .iter()
+            .any(|entry| targets_selects(&targets, &entry.project_id))
+    {
+        return Ok((not_searched.join("\n"), unavailable));
+    }
+    let (mut text, found) = search_ready_projects(tool_name, params, targets, &ready)?;
+    if not_searched.is_empty() {
+        let outcome = if found {
+            ReadOutcome::Found
+        } else {
+            ReadOutcome::Empty
+        };
+        return Ok((text, outcome));
+    }
+    text.push_str("\n\n");
+    text.push_str(&not_searched.join("\n"));
+    Ok((
+        text,
+        if found {
+            ReadOutcome::Found
+        } else {
+            unavailable
+        },
+    ))
+}
+
+fn search_ready_projects(
+    tool_name: &str,
+    params: serde_json::Value,
+    targets: Targets,
+    working_set: &WorkingSet,
+) -> anyhow::Result<(String, bool)> {
     // Whether to render per-project section headers: a single targeted project
     // renders flat (one project's hits, no header); 2+ get headers.
     let multi = match &targets {
@@ -10050,13 +10105,9 @@ async fn execute_tool_call_decoded(
                 let evidence = cross_project_evidence(&targets, &working_set);
                 let is_set = !matches!(targets, Targets::One(_));
                 execute_cross_project_read(tool_name, params, targets, &working_set).map(
-                    |(text, found)| {
+                    |(text, outcome)| {
                         record_cross_project_evidence(evidence, is_set);
-                        crate::protocol::result_status::record_read_outcome(if found {
-                            crate::protocol::result_status::ReadOutcome::Found
-                        } else {
-                            crate::protocol::result_status::ReadOutcome::Empty
-                        });
+                        crate::protocol::result_status::record_read_outcome(outcome);
                         text
                     },
                 )
@@ -14034,6 +14085,57 @@ mod tests {
             .err()
             .expect("the outer project now owns this folder");
         assert!(refused.contains("nested_project_root"), "{refused}");
+    }
+
+    #[test]
+    fn idle_reopened_project_still_verifying_is_named_in_a_cross_project_search() {
+        use crate::live_index::store::{IndexLoadSource, SnapshotVerifyState};
+        use crate::live_index::view::{BaseKey, CommitId, IndexBase};
+        use crate::protocol::result_status::ReadOutcome;
+        let project_a = project_dir("symforge-idle-verify-a");
+        let project_b = project_dir("symforge-idle-verify-b");
+        for root in [project_a.path(), project_b.path()] {
+            std::fs::write(root.join("src/marker.rs"), "pub fn verify_marker() {}\n").unwrap();
+        }
+        let state = DaemonState::new();
+        let opened = idle_open(&state, project_a.path());
+        let session_id = opened.session_id.as_str();
+        let (b, _) = idle_add(&state, session_id, project_b.path());
+        let mut working_set = state.sessions.read()[session_id].working_set.read().clone();
+        let mut restored = (*working_set.get(&b).unwrap().base.index).clone();
+        restored.load_source = IndexLoadSource::SnapshotRestore;
+        restored.snapshot_verify_state = SnapshotVerifyState::Pending;
+        working_set.get_mut(&b).unwrap().base = Arc::new(IndexBase::new(
+            BaseKey::new(project_b.path(), CommitId::Dirtyless),
+            Arc::new(restored),
+            1,
+        ));
+
+        for (tool, query) in [
+            ("search_symbols", "verify_marker"),
+            ("search_text", "verify_marker"),
+            ("search_files", "marker.rs"),
+        ] {
+            let search = |targets| {
+                execute_cross_project_read(
+                    tool,
+                    serde_json::json!({ "query": query }),
+                    targets,
+                    &working_set,
+                )
+                .unwrap_or_else(|error| panic!("{tool}: {error}"))
+            };
+            let not_searched = format!("Not searched: project '{b}': Index is loading");
+            let (text, outcome) = search(Targets::Subset(vec![b.clone()]));
+            assert!(text.contains(&not_searched), "{tool}: {text}");
+            assert_eq!(outcome, ReadOutcome::Unavailable { retryable: true });
+            let (text, outcome) = search(Targets::All);
+            assert!(
+                text.contains("marker") && text.contains(&not_searched),
+                "{tool}: {text}"
+            );
+            assert_eq!(outcome, ReadOutcome::Found, "{tool}: {text}");
+        }
     }
 
     #[test]

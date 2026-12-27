@@ -1839,7 +1839,7 @@ macro_rules! loading_guard {
 }
 
 /// [`loading_guard!`] as a value, for code inside an [`answer_checked`] render.
-fn loading_guard_text(live: &LiveIndex) -> Option<String> {
+pub(crate) fn loading_guard_text(live: &LiveIndex) -> Option<String> {
     let guarded = || -> String {
         loading_guard!(live);
         String::new()

@@ -238,14 +238,9 @@ impl ServeProjects {
         })
         .await;
         match outcome {
-            Ok(Ok((text, found))) => {
+            Ok(Ok((text, outcome))) => {
                 let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
-                let class = if found {
-                    OutcomeClass::Found
-                } else {
-                    OutcomeClass::EmptyResult
-                };
-                attach_status(&mut result, class);
+                attach_status(&mut result, outcome.class());
                 super::result_status::attach_project_evidence_set_meta(&mut result.meta, &evidence);
                 tool_contract::append_selection_note(&mut result, &selected_modes);
                 tool_contract::append_value_notes(&mut result, &value_notes);
