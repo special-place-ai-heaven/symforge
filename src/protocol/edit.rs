@@ -448,7 +448,9 @@ pub struct InsertSymbolInput {
     pub idempotency_key: Option<String>,
     /// The symbol's source as last read, as `get_symbol` shows it. A different
     /// current source refuses the edit and nothing is written.
-    #[serde(default)]
+    // Left out when unset: the replay key hashes the serialized request, and a
+    // retry must still match a record an earlier version stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub if_match: Option<String>,
     /// Caller's working directory (absolute path). Consumed by the
     /// `worktree-awareness` feature hook to redirect the write into the
@@ -529,7 +531,9 @@ pub struct EditWithinSymbolInput {
     pub idempotency_key: Option<String>,
     /// The symbol's source as last read, as `get_symbol` shows it. A different
     /// current source refuses the edit and nothing is written.
-    #[serde(default)]
+    // Left out when unset: the replay key hashes the serialized request, and a
+    // retry must still match a record an earlier version stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub if_match: Option<String>,
     /// Caller's working directory (absolute path). Consumed by the
     /// `worktree-awareness` feature hook to redirect the write into the

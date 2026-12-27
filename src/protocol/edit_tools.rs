@@ -102,6 +102,20 @@ mod tests {
     /// (or the rename header) proves the apply path was reached and must win
     /// over prose matching, or a successful write reports `isError:true`.
     #[test]
+    fn refusals_that_wrote_nothing_are_never_a_success() {
+        for text in [
+            "Idempotency conflict: existing request a, incoming request b",
+            "Write conflict for src/lib.rs; on-disk bytes changed after staging. No batch edit was applied.",
+            &super::write_conflict_message("target", "src/lib.rs"),
+        ] {
+            assert!(
+                super::classify_edit_output(text, false).is_terminal_failure(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn echoed_refusal_phrases_never_downgrade_a_reached_apply_path() {
         use super::{EditResultStatus as S, classify_edit_output as c};
         let rename = "Renamed `old` -> `new` - 2 site(s) across 1 file(s)\n\n                      -- Uncertain matches (NOT applied - review manually) - 1 site(s) --\n                        src/lib.rs\n    L3: let m = \"symbol not found: {name} in {path}\";\n";
@@ -422,6 +436,7 @@ fn classify_edit_output(text: &str, dry_run: bool) -> EditResultStatus {
         EditResultStatus::InternalFailure
     } else if is_error_output(text)
         || text.starts_with("ProjectConfigTrustEnforced:")
+        || text.starts_with("Idempotency conflict:")
         || text.starts_with("Overlapping edits")
         || text.contains("path escapes repo root")
         || text.contains("Path containment error")
