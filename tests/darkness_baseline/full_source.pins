@@ -62,7 +62,7 @@ cc79c99d32aae0b565f0e3afe276405f86711fa4369f27886ad5b9b82e26c1be  codemode/runne
 
 371981b6ba6e25774abae058deec8ea039b3b01f067d08a83bea8c3879c06489  codemode/value.rs
 
-0442ec152eeb2045fb2443a2e7a0f3874dc80f0711a784248dd76759923e8dd6  daemon.rs
+f09eb08a0a0a402a2383aba8a7511a313c53971aeca8cb8b63306ef6832c454f  daemon.rs
 
 30a0dc7038a6a194b2937adc667bf223f06f52779b2e49a28f8c111218bccb55  discovery/mod.rs
 
@@ -258,7 +258,7 @@ cc524edf33b8bf7cc82cd2412b8d3dbd11c8804822608ce431daafba2df78841  index_lifecycl
 
 760ba3e891c2abc42b79dbd08e06e2708f283099b61162a5eee4807ecd67bab2  index_lifecycle/guidance/freshen.rs
 
-f63abef6ce509f6fcb2f90375bb30ed8b2690fee645ed5783459c61ec1d9e089  index_lifecycle/guidance/health.rs
+271875cd448ac7a6d301bff0dd6f09a206c566a738e87850d6b58c9bd256cda3  index_lifecycle/guidance/health.rs
 
 533ef78b2afad4f386d30c4b1a0cf60c1cd054288a756d100b8484c77330f682  index_lifecycle/guidance/impact.rs
 

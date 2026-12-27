@@ -2552,7 +2552,9 @@ fn process_resident_bytes() -> Result<u64, &'static str> {
     }
     #[cfg(windows)]
     {
-        windows_working_set_bytes().ok_or("GetProcessMemoryInfo failed")
+        windows_memory_counters()
+            .and_then(|counters| u64::try_from(counters.WorkingSetSize).ok())
+            .ok_or("GetProcessMemoryInfo failed")
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
@@ -2560,9 +2562,27 @@ fn process_resident_bytes() -> Result<u64, &'static str> {
     }
 }
 
+/// This process's own memory in bytes, for the daemon memory ceiling: Windows
+/// private bytes (the commit charge, which a trimmed working set does not
+/// shrink), elsewhere [`process_resident_bytes`].
+pub(crate) fn process_private_bytes() -> Result<u64, &'static str> {
+    #[cfg(windows)]
+    {
+        windows_memory_counters()
+            .and_then(|counters| u64::try_from(counters.PagefileUsage).ok())
+            .filter(|bytes| *bytes > 0)
+            .ok_or("GetProcessMemoryInfo gave no private bytes")
+    }
+    #[cfg(not(windows))]
+    {
+        process_resident_bytes()
+    }
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn windows_working_set_bytes() -> Option<u64> {
+fn windows_memory_counters()
+-> Option<windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS> {
     use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows::Win32::System::Threading::GetCurrentProcess;
 
@@ -2572,7 +2592,7 @@ fn windows_working_set_bytes() -> Option<u64> {
     // `counters` is a live, writable PROCESS_MEMORY_COUNTERS of exactly `size`
     // bytes for the duration of the call.
     unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) }.ok()?;
-    u64::try_from(counters.WorkingSetSize).ok()
+    Some(counters)
 }
 
 /// The full `health` report. Section order is the MCP contract.
