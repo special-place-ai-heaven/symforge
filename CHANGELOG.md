@@ -48,6 +48,27 @@ AAP S14-S16 add opt-in refresh-safe snapshot reads for Graph, File, SymbolSearch
 
 `SourceRefusal::detail` and `parity::QueryRefusal::detail` return the global Git configuration problem that blocks a source, when it is known, and `None` otherwise. The `Display` text of `SourceRefusal` ends with that detail when there is one. `QueryRefusal::message`, its `Display` text, the refusal kinds and the retry advice are unchanged. `parity::API_VERSION` stays 1.
 
+## [13.2.5](https://github.com/special-place-ai-heaven/symforge/compare/v13.2.4...v13.2.5) (2026-12-27)
+
+
+### Bug Fixes
+
+* **daemon:** drop projects whose folder was deleted ([#1174](https://github.com/special-place-ai-heaven/symforge/issues/1174)) ([6f81d68](https://github.com/special-place-ai-heaven/symforge/commit/6f81d680f087d2b57ab6731fd0b0e46b4c301e6d))
+
+## [13.2.4](https://github.com/special-place-ai-heaven/symforge/compare/v13.2.3...v13.2.4) (2026-12-27)
+
+
+### Bug Fixes
+
+* **daemon:** unload projects a live session no longer uses ([#1172](https://github.com/special-place-ai-heaven/symforge/issues/1172)) ([3563570](https://github.com/special-place-ai-heaven/symforge/commit/35635703d3abf0caed36d925dfa180ef8c7a8c02))
+
+## [13.2.3](https://github.com/special-place-ai-heaven/symforge/compare/v13.2.2...v13.2.3) (2026-12-27)
+
+
+### Bug Fixes
+
+* **daemon:** refuse a call pinned to a project that is no longer active ([#1167](https://github.com/special-place-ai-heaven/symforge/issues/1167)) ([53266e9](https://github.com/special-place-ai-heaven/symforge/commit/53266e9e6fa48e751ed55222a972f54dddce4e0d))
+
 ## [13.2.2](https://github.com/special-place-ai-heaven/symforge/compare/v13.2.1...v13.2.2) (2026-12-27)
 
 
