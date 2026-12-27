@@ -341,7 +341,7 @@ impl ColdLoadFlight {
         }
         match guard.as_ref().expect("notified with outcome") {
             Ok(slot) => Ok(Arc::clone(slot)),
-            Err(err) => Err(anyhow::anyhow!("{err}")),
+            Err(err) => Err(anyhow::anyhow!("{err:#}")),
         }
     }
 
@@ -3335,6 +3335,9 @@ impl DaemonState {
                     "project_routing",
                     INDEX_FOLDER_LOADING,
                 ));
+            }
+            if let Some(reason) = index.shared().published_state().local_empty_reason.clone() {
+                return Err(CodeBackendError::refusal("project_routing", reason));
             }
             return Err(CodeBackendError::refusal(
                 "invalid_path",
@@ -9684,7 +9687,9 @@ async fn execute_tool_call_decoded(
                     )
                 })
             } else {
-                let working_set = runtime.working_set.read();
+                // A copy of ids and `Arc`s, so the lock is not held for the whole
+                // search: calls that hold daemon-map locks wait for it.
+                let working_set = runtime.working_set.read().clone();
                 let evidence = cross_project_evidence(&targets, &working_set);
                 let is_set = !matches!(targets, Targets::One(_));
                 execute_cross_project_read(tool_name, params, targets, &working_set).map(
@@ -13602,6 +13607,76 @@ mod tests {
             runtime.index.acquire().is_ok(),
             "the reopened project must not be retired by the old slot"
         );
+    }
+
+    #[tokio::test]
+    async fn idle_sweep_uses_the_configured_idle_time() {
+        let project_a = project_dir("symforge-idle-config-a");
+        let project_b = project_dir("symforge-idle-config-b");
+        let mut state = DaemonState::new();
+        state.project_idle_grace.grace = PROJECT_IDLE_GRACE * 4;
+        let state = Arc::new(state);
+        let opened = idle_open(&state, project_a.path());
+        let session_id = opened.session_id.as_str();
+        let (b, _) = idle_add(&state, session_id, project_b.path());
+        idle_backdate(&state, session_id, &b);
+        sweep_sessions_off_thread(Arc::clone(&state), session_ttl_from_env()).await;
+        assert!(
+            idle_is_open(&state, session_id, &b),
+            "idle for longer than the default but less than the configured time"
+        );
+    }
+
+    #[test]
+    fn idle_sweep_cannot_land_between_joining_and_attaching_a_path_read() {
+        let project_a = project_dir("symforge-idle-attach-a");
+        let project_b = project_dir("symforge-idle-attach-b");
+        let state = DaemonState::new();
+        let opened = idle_open(&state, project_a.path());
+        let session_id = opened.session_id.as_str();
+        let (b, _) = idle_add(&state, session_id, project_b.path());
+        let slot = Arc::clone(&state.projects.read()[&b]);
+        slot.metadata.write().session_ids.remove(session_id);
+
+        std::thread::scope(|scope| {
+            let sessions = state.sessions.read();
+            let attach =
+                scope.spawn(|| state.attach_path_read_server(session_id, &b, &slot).is_ok());
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !slot.metadata.read().session_ids.contains(session_id) {
+                assert!(Instant::now() < deadline, "the attach never joined");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(
+                state.projects.try_write().is_none(),
+                "a sweep must wait until the server is attached"
+            );
+            drop(sessions);
+            assert!(attach.join().unwrap());
+        });
+    }
+
+    #[test]
+    fn idle_reopen_reports_why_the_project_cannot_load() {
+        let project_a = project_dir("symforge-idle-cause-a");
+        let outer = project_dir("symforge-idle-cause-outer");
+        let inner = outer.path().join("inner");
+        std::fs::create_dir_all(inner.join("src")).unwrap();
+        std::fs::write(inner.join("src/inner.rs"), "pub fn inner() {}\n").unwrap();
+        let state = DaemonState::new();
+        let opened = idle_open(&state, project_a.path());
+        let session_id = opened.session_id.as_str();
+        let (b, _) = idle_add(&state, session_id, &inner);
+        idle_sweep(&state, session_id, &b);
+        assert_eq!(state.unload_idle_projects(Duration::ZERO), 1);
+        idle_open(&state, outer.path());
+
+        let refused = state
+            .runtime_for_target(session_id, Some(&b))
+            .err()
+            .expect("the outer project now owns this folder");
+        assert!(refused.contains("nested_project_root"), "{refused}");
     }
 
     #[test]
