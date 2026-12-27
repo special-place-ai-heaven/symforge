@@ -1392,3 +1392,165 @@ async fn keyless_index_folder_joining_recovery_has_no_lock_inversion_and_complet
 async fn keyless_index_folder_forced_slow_recovery_keeps_truthful_refusal_and_completes() {
     run_keyless_index_folder_joining_recovery(true).await;
 }
+
+/// #1114: after the daemon is replaced, a read without `project` must keep
+/// answering from the connector's ACTIVE project (B), or fail loudly. It must
+/// never answer silently from another root (here the adapter HOME, A).
+async fn run_active_project_after_replacement(extra_b_files: usize) {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+
+    // HOME is A; B is opened and ACTIVATED (no `add`), so an omitted selector
+    // targets B on this session.
+    let mut harness = Harness::start_direct(true).await;
+    let warm = harness.read_direct(None).await;
+    assert_b_references(&warm, "warm read without project (active project is B)");
+    let status_before = harness.mcp.call("status", json!({})).await;
+    // Grow B past the 1,000-file open threshold before the replacement, so the
+    // reconnect's restore of the ACTIVE project re-opens a large checkout.
+    for index in 0..extra_b_files {
+        write_fixture(
+            &harness.b_dir,
+            &format!("src/gen/file_{index:04}.rs"),
+            &format!("pub fn generated_{index}() -> usize {{ {index} }}\n"),
+        );
+    }
+
+    let old_port = harness.session.port().expect("session port");
+    harness.stop_daemon();
+    wait_for_port_closed(old_port).await;
+    let control_state = ControlStateDir::new(harness.daemon_home.path().to_path_buf());
+    let replacement = spawn_daemon_at("127.0.0.1", &control_state)
+        .await
+        .expect("spawn replacement daemon");
+    harness.daemon = Some(replacement);
+
+    let started = std::time::Instant::now();
+    let after = harness.read_direct(None).await;
+    let elapsed = started.elapsed();
+    let status_after = harness.mcp.call("status", json!({})).await;
+    eprintln!(
+        "1114 extra_b_files={extra_b_files} read after replacement took {elapsed:?} (is_error={})\n1114 status before replacement: {}\n1114 read after replacement: {}\n1114 status after replacement: {}",
+        after.is_error, status_before.text, after.text, status_after.text
+    );
+
+    let lower = after.text.to_ascii_lowercase();
+    let answers_from_b = lower.contains("sibling_target")
+        && lower.contains("src/lib.rs")
+        && !lower.contains("home_target")
+        && !lower.contains("src/home.rs");
+    let fails_loudly = after.is_error && is_recovery_timeout_or_refusal(&after.text);
+    assert!(
+        answers_from_b || fails_loudly,
+        "after the daemon was replaced a read without project must answer from the active project B or fail loudly; it answered silently from another root (is_error={}): {}\nstatus after: {}",
+        after.is_error,
+        after.text,
+        status_after.text
+    );
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn read_without_project_after_daemon_replacement_never_answers_from_another_root() {
+    run_active_project_after_replacement(0).await;
+}
+
+#[tokio::test]
+async fn read_without_project_after_replacement_with_large_active_project_never_answers_from_another_root()
+ {
+    run_active_project_after_replacement(1100).await;
+}
+
+fn status_active_project_name(status_text: &str) -> Option<String> {
+    status_text
+        .lines()
+        .find(|line| line.contains(" active=yes "))
+        .and_then(|line| line.split(" name=").nth(1))
+        .and_then(|rest| rest.split_whitespace().next())
+        .map(str::to_string)
+}
+
+/// The daemon session's ACTIVE project moves to B through a call this connector
+/// never sees, so the connector still believes A is active (#1114).
+async fn harness_with_unseen_activation() -> Harness {
+    let harness = Harness::start_direct(false).await;
+    let activated = harness
+        .session
+        .call_tool_value(
+            "index_folder",
+            json!({"path": harness.b_dir.display().to_string()}),
+        )
+        .await
+        .expect("direct default index_folder on the same session");
+    assert!(activated.starts_with("Indexed "), "{activated}");
+    harness
+}
+
+/// #1114: after an unseen project switch, the first call without `project` runs
+/// nothing and names the new project. The next one uses the project that
+/// `status` reports as active, also after the daemon is replaced.
+#[tokio::test]
+async fn an_unseen_project_switch_is_refused_once_before_anything_runs() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("full");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+
+    for (tool, arguments) in [
+        ("find_references", json!({"name": "home_target"})),
+        (
+            "insert_symbol",
+            json!({"path": "src/home.rs", "name": "home_target", "content": "pub fn added() {}"}),
+        ),
+        (
+            "code_execute",
+            json!({"code": "find_references(name=\"home_target\")"}),
+        ),
+    ] {
+        let mut harness = harness_with_unseen_activation().await;
+        let home_file = harness.a_dir.join("src/home.rs");
+        let before = std::fs::read_to_string(&home_file).expect("home source");
+
+        let first = harness.mcp.call(tool, arguments).await;
+        assert!(
+            first.is_error && first.text.contains("Nothing was run"),
+            "{tool} must refuse: {}",
+            first.text
+        );
+        assert!(
+            first.text.contains("b_sibling"),
+            "{tool} must name the new project: {}",
+            first.text
+        );
+        assert_eq!(
+            std::fs::read_to_string(&home_file).expect("home source"),
+            before,
+            "{tool} wrote to the project that is no longer active"
+        );
+
+        let next = harness.read_direct(None).await;
+        assert_b_references(&next, "the call after the refusal");
+        let status = harness.mcp.call("status", json!({})).await;
+        assert_eq!(
+            status_active_project_name(&status.text).as_deref(),
+            Some("b_sibling"),
+            "{}",
+            status.text
+        );
+
+        let old_port = harness.session.port().expect("session port");
+        harness.stop_daemon();
+        wait_for_port_closed(old_port).await;
+        let control_state = ControlStateDir::new(harness.daemon_home.path().to_path_buf());
+        harness.daemon = Some(
+            spawn_daemon_at("127.0.0.1", &control_state)
+                .await
+                .expect("spawn replacement daemon"),
+        );
+        let after = harness.read_direct(None).await;
+        assert_b_references(&after, "a read after the daemon was replaced");
+        harness.finish().await;
+    }
+}

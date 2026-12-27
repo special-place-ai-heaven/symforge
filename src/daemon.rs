@@ -1116,6 +1116,66 @@ pub struct CloseSessionResponse {
     pub project_removed: bool,
 }
 
+/// The id of the project a call without `project` was pinned to. The daemon
+/// refuses the request before it runs when its session has another ACTIVE one.
+const EXPECTED_ACTIVE_PROJECT_HEADER: &str = "x-symforge-expected-active-project";
+
+/// How long a script waits for the daemon to confirm the ACTIVE project.
+pub(crate) const ACTIVE_PROJECT_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// That refusal: the session's real ACTIVE project.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct ActiveProjectMoved {
+    project_id: String,
+    root: PathBuf,
+}
+
+impl std::fmt::Display for ActiveProjectMoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the active project is now {}", self.root.display())
+    }
+}
+
+impl std::error::Error for ActiveProjectMoved {}
+
+async fn refuse_unexpected_active_project(
+    State(state): State<SharedDaemonState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let expected = request
+        .headers()
+        .get(EXPECTED_ACTIVE_PROJECT_HEADER)
+        .and_then(|value| value.to_str().ok());
+    let session_id = request
+        .uri()
+        .path()
+        .strip_prefix("/v1/sessions/")
+        .and_then(|rest| rest.split('/').next());
+    if let (Some(expected), Some(session_id)) = (expected, session_id)
+        && authorize_daemon_request(&state, request.headers()).is_ok()
+        && let Some(moved) = state.active_project_other_than(session_id, expected)
+    {
+        return (StatusCode::CONFLICT, Json(moved)).into_response();
+    }
+    next.run(request).await
+}
+
+/// Turn the daemon's "another project is active" answer into a typed error.
+async fn refuse_moved_active_project(
+    response: reqwest::Response,
+) -> anyhow::Result<reqwest::Response> {
+    if response.status() == reqwest::StatusCode::CONFLICT {
+        let moved = response
+            .json::<ActiveProjectMoved>()
+            .await
+            .context("decoding the daemon's active project")?;
+        return Err(anyhow::Error::new(moved));
+    }
+    Ok(response)
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct HeartbeatResponse {
     pub session_id: String,
@@ -1822,6 +1882,22 @@ impl DaemonState {
             &request,
             &binding.canonical_root,
         )
+    }
+
+    fn active_project_other_than(
+        &self,
+        session_id: &str,
+        expected: &str,
+    ) -> Option<ActiveProjectMoved> {
+        let project_id = self
+            .sessions
+            .read()
+            .get(session_id)
+            .map(|session| session.active_project_id.clone())
+            .filter(|active| active != expected)?;
+        let slot = self.projects.read().get(&project_id).cloned()?;
+        let root = slot.metadata.read().canonical_root.clone();
+        Some(ActiveProjectMoved { project_id, root })
     }
 
     pub fn heartbeat(&self, session_id: &str) -> HeartbeatResponse {
@@ -3615,6 +3691,19 @@ impl DaemonSessionClient {
         tool_name: &str,
         params: serde_json::Value,
     ) -> anyhow::Result<String> {
+        self.call_tool_value_expecting(tool_name, params, None)
+            .await
+    }
+
+    /// `expected_active` is set for a call without `project`: the daemon then
+    /// fails it with [`ActiveProjectMoved`] before it runs when another project
+    /// is active.
+    pub(crate) async fn call_tool_value_expecting(
+        &self,
+        tool_name: &str,
+        params: serde_json::Value,
+        expected_active: Option<&str>,
+    ) -> anyhow::Result<String> {
         let accepts_evidence_set = params.get("projects").is_some_and(|value| !value.is_null());
         let request = self
             .http_client
@@ -3649,10 +3738,20 @@ impl DaemonSessionClient {
             ),
             None => request,
         };
+        let request = match expected_active {
+            Some(project_id) => request.header(EXPECTED_ACTIVE_PROJECT_HEADER, project_id),
+            None => request,
+        };
         let response = request
             .send()
             .await
-            .with_context(|| format!("calling daemon tool '{tool_name}'"))?
+            .with_context(|| format!("calling daemon tool '{tool_name}'"))?;
+        let response = if expected_active.is_some() {
+            refuse_moved_active_project(response).await?
+        } else {
+            response
+        };
+        let response = response
             .error_for_status()
             .with_context(|| format!("daemon rejected tool '{tool_name}'"))?;
 
@@ -3738,6 +3837,57 @@ impl DaemonSessionClient {
             crate::protocol::result_status::record_read_outcome(outcome);
         }
         Ok(body)
+    }
+
+    /// The refusal for a script that would run on `expected` while the daemon
+    /// session has another ACTIVE project, or while the daemon is too slow to
+    /// say. A daemon that cannot be reached is left to the script's own recovery,
+    /// which restores the project on the new session.
+    pub(crate) async fn active_project_refusal(
+        &self,
+        expected: &str,
+        wait: Duration,
+    ) -> Option<String> {
+        let request = self
+            .http_client
+            .post(format!(
+                "{}/v1/sessions/{}/heartbeat",
+                self.base_url, self.session_id
+            ))
+            .header(EXPECTED_ACTIVE_PROJECT_HEADER, expected);
+        let answer = apply_daemon_auth_header(request, self.auth_token.as_deref())
+            .timeout(wait)
+            .send()
+            .await;
+        match answer {
+            Ok(response) => refuse_moved_active_project(response)
+                .await
+                .err()?
+                .downcast_ref()
+                .map(|moved| self.follow_active_project(moved)),
+            Err(error) if error.is_timeout() && !error.is_connect() => Some(format!(
+                "Error: project_routing: the daemon did not confirm within {} s that project \
+                 '{expected}' is still active. Nothing was run. Retry, or pass \
+                 project='{expected}' to run on it in any case.",
+                wait.as_secs()
+            )),
+            Err(_) => None,
+        }
+    }
+
+    /// Follow the daemon to its ACTIVE project and word the refusal of the call
+    /// that found out.
+    pub(crate) fn follow_active_project(&self, moved: &ActiveProjectMoved) -> String {
+        let previous = self.active_project_id();
+        self.record_opened_root(moved.root.clone());
+        self.record_active_root(moved.root.clone());
+        format!(
+            "Error: project_routing: the active project changed to '{}' (project '{}') without \
+             this connection seeing it. Nothing was run. Repeat the call to use that project, or \
+             pass project='{previous}' to use the previous one.",
+            moved.root.display(),
+            moved.project_id
+        )
     }
 
     pub async fn heartbeat(&self) -> anyhow::Result<HeartbeatResponse> {
@@ -6417,6 +6567,10 @@ pub fn build_router(state: SharedDaemonState) -> Router {
             post(heartbeat_handler),
         )
         .route("/v1/sessions/{session_id}", delete(close_session_handler))
+        .layer(axum::middleware::from_fn_with_state(
+            std::sync::Arc::clone(&state),
+            refuse_unexpected_active_project,
+        ))
         .with_state(state)
 }
 
@@ -20539,15 +20693,45 @@ mod tests {
         .await;
     }
 
+    /// A daemon that takes the question and never answers must not let a script
+    /// run on a project nobody confirmed. A closed port is left to recovery.
+    #[tokio::test]
+    async fn an_unconfirmed_active_project_refuses_a_script() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let client = |port: u16| {
+            DaemonSessionClient::new_for_test(
+                format!("http://127.0.0.1:{port}"),
+                "project-a".to_string(),
+                "session".to_string(),
+                "a".to_string(),
+            )
+        };
+        let refusal = client(address.port())
+            .active_project_refusal("project-a", Duration::from_millis(500))
+            .await
+            .expect("a silent daemon must be refused");
+        assert!(refusal.contains("Nothing was run"), "{refusal}");
+        drop(listener);
+        assert_eq!(
+            client(address.port())
+                .active_project_refusal("project-a", Duration::from_secs(5))
+                .await,
+            None
+        );
+    }
+
     /// Carried Slice 3 residual (T037 / 020:T072, frozen 028 edge case): a
     /// caller that cancels a non-abortable `index_folder` after the daemon
     /// began activation leaves the distributed outcome unknown — the daemon
     /// session's ACTIVE moved while the adapter mirror kept the last OBSERVED
     /// activation. The required resolution: an authoritative ACTIVE re-sync,
     /// never a half-published root. Concretely: (1) the unobserved activation
-    /// never governs the adapter's unqualified reads — every read stays
-    /// pinned to the last observed project, body and receipt agreeing on it —
-    /// and (2) the caller's OBSERVED retry of the cancelled call is the
+    /// never governs an unqualified read silently — the first one runs nothing
+    /// and names the new project (#1114), which makes it observed — and (2) the
+    /// caller's OBSERVED retry of the cancelled call is the
     /// authoritative re-sync after which both sides agree on the new ACTIVE.
     #[tokio::test]
     async fn a_cancelled_activation_never_governs_until_an_observed_resync() {
@@ -20649,28 +20833,15 @@ mod tests {
             "control: the daemon session ACTIVE must have moved to B: {daemon_view}"
         );
 
-        // THE FENCE, half 1 — the unobserved activation must not govern: an
-        // unqualified read through the adapter serves the last OBSERVED
-        // project (home A), body and receipt agreeing on A. Serving B here
-        // would report an activation nobody observed; pairing A's body with
-        // B's receipt (or vice versa) would be the half-published root.
-        let (map_home, home_receipt) =
-            crate::protocol::result_status::with_project_evidence_scope(None, async {
-                let input = serde_json::from_value(serde_json::json!({"detail": "full"}))
-                    .expect("map input");
-                let map = server.get_repo_map(Parameters(input)).await;
-                let receipt = crate::protocol::result_status::current_project_evidence();
-                (map, receipt)
-            })
-            .await;
+        // THE FENCE, half 1: the first unqualified read serves neither project.
+        // It refuses, and the refusal is where the switch becomes observed.
+        let input = serde_json::from_value(serde_json::json!({"detail": "full"})).expect("input");
+        let refused = server.get_repo_map(Parameters(input)).await;
         assert!(
-            map_home.contains("old.rs") && !map_home.contains("new.rs"),
-            "an unqualified read must stay on the last OBSERVED activation: {map_home}"
-        );
-        let home_receipt = home_receipt.expect("a proxied read must carry a daemon receipt");
-        assert_eq!(
-            home_receipt.project_id, opened.project_id,
-            "the receipt must name the same project that served the body"
+            refused.contains("Nothing was run")
+                && !refused.contains("old.rs")
+                && !refused.contains("new.rs"),
+            "an unobserved activation must be refused, not served: {refused}"
         );
 
         // THE FENCE, half 2 — the authoritative re-sync: the caller's natural
