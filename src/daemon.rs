@@ -497,6 +497,11 @@ struct ProjectSlot {
     /// Serializes project mutation without blocking registry lookup or reads of
     /// the currently published SharedIndex generation.
     mutation: Mutex<()>,
+    /// The volume the root was on when the project loaded.
+    root_volume: Option<[u8; 8]>,
+    /// #1119: the last sweep found the root deleted. A session that joins the
+    /// slot clears it, under the `projects` write lock.
+    root_missing: AtomicBool,
 }
 
 struct SessionRecord {
@@ -526,7 +531,8 @@ struct SessionRecord {
     /// #1117: epoch millis of each project's last use in this session. Shared
     /// with request clones, so a use needs only the `sessions` read lock.
     project_last_used: Arc<RwLock<HashMap<String, u64>>>,
-    /// #1117: working-set projects the idle sweep took out of this session. A
+    /// #1117: working-set projects the idle sweep took out of this session, and
+    /// #1119: projects dropped because their root was deleted (`root_gone`). A
     /// project is here or in `working_set`, never both: both change only under
     /// the `sessions` write lock, and only `add_project_to_session` clears an
     /// entry.
@@ -538,6 +544,46 @@ struct SessionRecord {
 struct UnboundProject {
     project_name: String,
     binding: RootBinding,
+    /// #1119: only `index_folder` opens it again, so a call without `project`
+    /// can meet this record (the active project keeps it) and never loads.
+    root_gone: bool,
+}
+
+impl UnboundProject {
+    fn root_gone_message(&self) -> String {
+        let root = normalized_path_string(&self.binding.canonical_root);
+        format!(
+            "project '{}' ({}) was closed because its root folder no longer exists: {root}. \
+             Nothing was run. If the folder is back, open it again with \
+             index_folder(path={root}). Otherwise pass `project` with an open project, or open \
+             another folder with index_folder(path=...).",
+            self.project_name, self.binding.root_id.0,
+        )
+    }
+}
+
+fn path_missing(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
+fn path_volume(path: &Path) -> Option<[u8; 8]> {
+    crate::index_lifecycle::physical_root::PhysicalRootAnchor::observe(path)?
+        .stable_key()
+        .first_chunk()
+        .copied()
+}
+
+/// Whether `root` was deleted, not just unreachable. An unplugged drive or an
+/// unmounted path is "not found" too, so the nearest folder that still exists
+/// must be on the volume the root was on.
+fn root_is_gone(root: &Path, root_volume: Option<[u8; 8]>) -> bool {
+    root_volume.is_some()
+        && path_missing(root)
+        && root
+            .ancestors()
+            .skip(1)
+            .find(|ancestor| !path_missing(ancestor))
+            .is_some_and(|ancestor| path_volume(ancestor) == root_volume)
 }
 
 impl Clone for SessionRecord {
@@ -609,10 +655,21 @@ impl SessionRecord {
             .unbound_projects
             .iter()
             .map(|(id, project)| {
+                let root = normalized_path_string(&project.binding.canonical_root);
+                if project.root_gone {
+                    let active = if *id == self.active_project_id {
+                        " active=yes"
+                    } else {
+                        ""
+                    };
+                    return format!(
+                        "{id}{active} name={} root={root} state=root-gone (its root folder no longer exists; if it is back, index_folder(path={root}) opens it again)",
+                        project.project_name,
+                    );
+                }
                 format!(
-                    "{id} name={} root={} state=unbound (idle in this session; a call with project={id} opens it again)",
+                    "{id} name={} root={root} state=unbound (idle in this session; a call with project={id} opens it again)",
                     project.project_name,
-                    normalized_path_string(&project.binding.canonical_root),
                 )
             })
             .collect();
@@ -1835,6 +1892,7 @@ impl DaemonState {
                     .get(project_id)
                     .is_some_and(|current| Arc::ptr_eq(current, &slot))
                 {
+                    slot.root_missing.store(false, Ordering::Release);
                     slot.metadata
                         .write()
                         .session_ids
@@ -2014,14 +2072,26 @@ impl DaemonState {
         session_id: &str,
         expected: &str,
     ) -> Option<ActiveProjectMoved> {
-        let project_id = self
-            .sessions
-            .read()
-            .get(session_id)
-            .map(|session| session.active_project_id.clone())
-            .filter(|active| active != expected)?;
-        let slot = self.projects.read().get(&project_id).cloned()?;
-        let root = slot.metadata.read().canonical_root.clone();
+        let (project_id, dropped_root) = {
+            let sessions = self.sessions.read();
+            let session = sessions.get(session_id)?;
+            let active = &session.active_project_id;
+            if active == expected {
+                return None;
+            }
+            let dropped = session.unbound_projects.get(active);
+            (
+                active.clone(),
+                dropped.map(|project| project.binding.canonical_root.clone()),
+            )
+        };
+        let root = match dropped_root {
+            Some(root) => root,
+            None => {
+                let slot = self.projects.read().get(&project_id).cloned()?;
+                slot.metadata.read().canonical_root.clone()
+            }
+        };
         Some(ActiveProjectMoved { project_id, root })
     }
 
@@ -2194,18 +2264,9 @@ impl DaemonState {
                     };
                     let mut project = slot.metadata.write();
                     if working_set.remove(&project_id).is_some() {
-                        session.unbound_projects.insert(
-                            project_id.clone(),
-                            UnboundProject {
-                                project_name: project.project_name.clone(),
-                                binding: RootBinding {
-                                    source: RootCandidateSource::InitCwd,
-                                    canonical_root: project.canonical_root.clone(),
-                                    root_id: crate::domain::ProjectId(project_id.clone()),
-                                    access_mode: project.source_access_mode,
-                                },
-                            },
-                        );
+                        session
+                            .unbound_projects
+                            .insert(project_id.clone(), project.unbound(false));
                     }
                     session.servers.remove(&project_id);
                     session.read_path_servers.remove(&project_id);
@@ -2223,6 +2284,91 @@ impl DaemonState {
             self.gc_orphaned_bases();
         }
         unbound
+    }
+
+    /// #1119: drop every project whose root folder was deleted, also while
+    /// sessions hold it or have it active, and return how many it dropped. The
+    /// folder must be gone on two sweeps in a row. No lock is held while the
+    /// filesystem is checked.
+    fn drop_deleted_root_projects(&self) -> usize {
+        let slots: Vec<(String, Arc<ProjectSlot>)> = self
+            .projects
+            .read()
+            .iter()
+            .map(|(id, slot)| (id.clone(), Arc::clone(slot)))
+            .collect();
+        let mut dropped = 0;
+        for (project_id, slot) in slots {
+            let root = slot.metadata.read().canonical_root.clone();
+            let gone = root_is_gone(&root, slot.root_volume);
+            let was_missing = slot.root_missing.swap(gone, Ordering::AcqRel);
+            if gone && was_missing && self.detach_deleted_root(&project_id, &slot) {
+                slot.stop();
+                dropped += 1;
+                tracing::info!(
+                    project_id,
+                    root = %root.display(),
+                    "dropped a project whose root folder no longer exists"
+                );
+            }
+        }
+        if dropped > 0 {
+            self.gc_orphaned_bases();
+            release_freed_heap();
+        }
+        dropped
+    }
+
+    /// Take a project whose root was deleted out of its sessions and the
+    /// registry; each session keeps a `root_gone` record. Returns `false` when
+    /// the project stays for now: a session joined it since the check, has a
+    /// cross-project read in flight, or is still opening. The next sweep retries.
+    fn detach_deleted_root(&self, project_id: &str, slot: &Arc<ProjectSlot>) -> bool {
+        let mut projects = self.projects.write();
+        let current = projects
+            .get(project_id)
+            .is_some_and(|current| Arc::ptr_eq(current, slot));
+        if !current || !slot.root_missing.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut sessions = self.sessions.write();
+        let mut project = slot.metadata.write();
+        for (session_id, session) in sessions.iter_mut() {
+            if let Some(unbound) = session.unbound_projects.get_mut(project_id) {
+                unbound.root_gone = true;
+            }
+            if !project.session_ids.contains(session_id) {
+                continue;
+            }
+            let Some(mut working_set) = session.working_set.try_write() else {
+                continue;
+            };
+            working_set.remove(project_id);
+            session
+                .unbound_projects
+                .insert(project_id.to_string(), project.unbound(true));
+            session.servers.remove(project_id);
+            session.read_path_servers.remove(project_id);
+            session.project_last_used.write().remove(project_id);
+            project.session_ids.remove(session_id);
+        }
+        if !project.session_ids.is_empty() {
+            return false;
+        }
+        drop(project);
+        projects.remove(project_id).is_some()
+    }
+
+    /// The answer for a call without `project` whose active project was dropped
+    /// because its root was deleted.
+    fn active_root_gone(&self, session_id: &str) -> Option<String> {
+        let sessions = self.sessions.read();
+        let session = sessions.get(session_id)?;
+        session
+            .unbound_projects
+            .get(&session.active_project_id)
+            .filter(|project| project.root_gone)
+            .map(UnboundProject::root_gone_message)
     }
 
     /// Whether a loaded project has no session: it is inside its idle grace,
@@ -3006,6 +3152,7 @@ impl DaemonState {
             (session.clone(), target_id)
         };
         let session = match session.unbound_projects.get(&target_id) {
+            Some(unbound) if unbound.root_gone => return Err(unbound.root_gone_message()),
             Some(unbound) => self.reopen_unbound_project(session_id, unbound)?,
             None => session,
         };
@@ -3028,6 +3175,14 @@ impl DaemonState {
         unbound: &UnboundProject,
     ) -> Result<SessionRecord, String> {
         let binding = &unbound.binding;
+        if path_missing(&binding.canonical_root) {
+            return Err(format!(
+                "project '{}' ({}) was unbound from this session while idle and could not be opened again: its root folder was not found: {}. Nothing was run. Retry when the folder is back.",
+                unbound.project_name,
+                binding.root_id.0,
+                normalized_path_string(&binding.canonical_root),
+            ));
+        }
         let authority =
             crate::index_lifecycle::activation::project_source_authority(&binding.canonical_root);
         let slot = self
@@ -3057,7 +3212,11 @@ impl DaemonState {
             session
                 .resolve_project(Some(selector), &projects)
                 .is_ok_and(|id| {
-                    session.unbound_projects.contains_key(&id) && !projects.contains_key(&id)
+                    session
+                        .unbound_projects
+                        .get(&id)
+                        .is_some_and(|project| !project.root_gone)
+                        && !projects.contains_key(&id)
                 })
         })
     }
@@ -5107,8 +5266,9 @@ async fn stop_running_daemon_for_update_at(
     }
 }
 
-/// One reaper sweep, TTL rule then pid rule, then the idle-project unload, run
-/// on the blocking pool: unloading a project stops its slot, which takes the
+/// One reaper sweep, TTL rule then pid rule, then the idle-project unload and
+/// the deleted-root drop, run on the blocking pool: the drop reads the
+/// filesystem, and unloading a project stops its slot, which takes the
 /// mutation lock that a long `index_folder` reload holds, and that must not
 /// park a tokio worker. Returns `(ttl_reaped, dead_pid_reaped)`; a panicked
 /// sweep is logged and counts as zero rather than being reported as a clean
@@ -5139,6 +5299,7 @@ async fn sweep_sessions_off_thread(
                 "unloaded projects that had no session for the idle grace"
             );
         }
+        state.drop_deleted_root_projects();
         reaped
     });
     match sweep.await {
@@ -5812,6 +5973,20 @@ impl ProjectInstance {
         })
     }
 
+    /// The record a session keeps when a sweep takes this project out of it.
+    fn unbound(&self, root_gone: bool) -> UnboundProject {
+        UnboundProject {
+            project_name: self.project_name.clone(),
+            binding: RootBinding {
+                source: RootCandidateSource::InitCwd,
+                canonical_root: self.canonical_root.clone(),
+                root_id: crate::domain::ProjectId(self.project_id.clone()),
+                access_mode: self.source_access_mode,
+            },
+            root_gone,
+        }
+    }
+
     /// Activate background tasks (watcher + git temporal) for this project.
     /// Must only be called once, on an `Inactive` instance, after the caller
     /// has committed the instance into the project map under write-lock.
@@ -5875,6 +6050,8 @@ fn cleanup_failed_daemon_admission(
 impl ProjectSlot {
     fn new(project: ProjectInstance) -> Self {
         Self {
+            root_volume: path_volume(&project.canonical_root),
+            root_missing: AtomicBool::new(false),
             metadata: RwLock::new(project),
             mutation: Mutex::new(()),
         }
@@ -7621,6 +7798,7 @@ async fn call_tool_handler(
         state.touch_open_projects(&session_id);
     }
     let mut scalar_target_runtime: Option<SessionRuntime> = None;
+    let mut named_runtime: Option<SessionRuntime> = None;
     let mut has_explicit_project_set = false;
     if cross_project_selector_tool {
         let (project, projects) = match tool_name.as_str() {
@@ -7685,6 +7863,7 @@ async fn call_tool_handler(
                     }
                 };
             let project_id = target_runtime.project_id.clone();
+            named_runtime = Some(target_runtime.clone());
             scalar_target_runtime = Some(target_runtime);
             if let Some(object) = params.as_object_mut() {
                 object.insert("project".to_string(), serde_json::Value::String(project_id));
@@ -7696,7 +7875,7 @@ async fn call_tool_handler(
             for selector in selectors {
                 let project_id =
                     match runtime_for_selector(&state, &session_id, Some(selector)).await {
-                        Ok(runtime) => runtime.project_id,
+                        Ok(runtime) => named_runtime.insert(runtime).project_id.clone(),
                         Err(message) if message.starts_with("unknown session") => {
                             return Err((StatusCode::NOT_FOUND, message));
                         }
@@ -7824,12 +8003,25 @@ async fn call_tool_handler(
             }
         }
     } else {
-        state.session_runtime(&session_id).ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                format!("unknown session '{session_id}'"),
-            )
-        })?
+        match state.session_runtime(&session_id) {
+            Some(runtime) => runtime,
+            // A dropped active project must not fail a call that names others.
+            None => match (state.active_root_gone(&session_id), named_runtime) {
+                (Some(_), Some(runtime)) => runtime,
+                (Some(message), None) => {
+                    return Ok(project_routing_response(
+                        &tool_name,
+                        format!("Error: project_routing: {message}").into_response(),
+                    ));
+                }
+                (None, _) => {
+                    return Err((
+                        StatusCode::NOT_FOUND,
+                        format!("unknown session '{session_id}'"),
+                    ));
+                }
+            },
+        }
     };
 
     // Tool handlers acquire parking_lot::RwLock on the shared index, which
@@ -13882,6 +14074,246 @@ mod tests {
             LEGACY_DAEMON_PORT_FILE,
         ))
         .await;
+    }
+
+    // ── #1119 — projects whose root folder was deleted ──────────────────────────
+    #[test]
+    fn deleted_root_is_dropped_while_a_session_holds_it() {
+        let project_a = project_dir("symforge-gone-held-a");
+        let project_b = project_dir("symforge-gone-held-b");
+        let state = DaemonState::new();
+        let opened = idle_open(&state, project_a.path());
+        let session_id = opened.session_id.as_str();
+        let (b, _) = idle_add(&state, session_id, project_b.path());
+        let other = idle_open(&state, project_b.path());
+        let slot = Arc::downgrade(&state.projects.read()[&b]);
+        let working_set = Arc::clone(&state.sessions.read()[session_id].working_set);
+        assert_eq!(state.bases.read().len(), 2);
+
+        std::fs::remove_dir_all(project_b.path()).expect("delete the root");
+        assert_eq!(
+            state.drop_deleted_root_projects(),
+            0,
+            "one miss is no proof"
+        );
+        assert!(idle_is_open(&state, session_id, &b));
+
+        let reading = working_set.read();
+        assert_eq!(
+            state.drop_deleted_root_projects(),
+            0,
+            "a cross-project read in flight keeps the project"
+        );
+        assert!(slot.upgrade().is_some());
+        drop(reading);
+
+        assert_eq!(state.drop_deleted_root_projects(), 1);
+        assert!(!idle_is_open(&state, session_id, &b));
+        assert!(!idle_is_open(&state, &other.session_id, &b));
+        assert!(slot.upgrade().is_none(), "the project's memory is released");
+        assert_eq!(state.bases.read().len(), 1);
+
+        let refused = state
+            .runtime_for_target(session_id, Some(&b))
+            .err()
+            .expect("the root is gone");
+        assert!(refused.contains("no longer exists"), "{refused}");
+        let active = state.runtime_for_target(session_id, None).expect("A stays");
+        assert_eq!(active.project_id, opened.project_id);
+    }
+
+    #[tokio::test]
+    async fn deleted_active_root_answers_clearly_and_never_from_another_project() {
+        let _env_lock = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let _env_guard = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+        let project_a = project_dir("symforge-gone-active-a");
+        let project_b = project_dir("symforge-gone-active-b");
+        let source = "pub fn gone_marker() {}\n";
+        for project in [&project_a, &project_b] {
+            std::fs::write(project.path().join("src/lib.rs"), source).unwrap();
+        }
+        let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let client = authed_client(&handle);
+        let state = &handle.state;
+        let opened = idle_open(state, project_a.path());
+        let session_id = opened.session_id.as_str();
+        let (b, _) = idle_add(state, session_id, project_b.path());
+        assert!(state.set_active_project(session_id, &b));
+        let call = |tool: &str, params: serde_json::Value| {
+            let request = client
+                .post(format!(
+                    "http://127.0.0.1:{}/v1/sessions/{session_id}/tools/{tool}",
+                    handle.port
+                ))
+                .json(&params);
+            async move {
+                request
+                    .send()
+                    .await
+                    .expect("request")
+                    .error_for_status()
+                    .expect("status")
+                    .text()
+                    .await
+                    .expect("body")
+            }
+        };
+
+        let (root, volume) = {
+            let slot = Arc::clone(&state.projects.read()[&b]);
+            let root = slot.metadata.read().canonical_root.clone();
+            (root, slot.root_volume)
+        };
+        // On Windows a handle the watcher holds for a moment can delay this.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !root_is_gone(&root, volume) {
+            assert!(Instant::now() < deadline, "the root is still there");
+            let _ = std::fs::remove_dir_all(project_b.path());
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        state.drop_deleted_root_projects();
+        state.drop_deleted_root_projects();
+        assert!(!state.projects.read().contains_key(&b));
+
+        for (tool, params) in [
+            (
+                "get_file_content",
+                serde_json::json!({ "path": "src/lib.rs" }),
+            ),
+            (
+                "get_file_content",
+                serde_json::json!({ "path": "src/lib.rs", "project": b }),
+            ),
+            (
+                "search_symbols",
+                serde_json::json!({ "query": "gone_marker" }),
+            ),
+            (
+                "replace_symbol_body",
+                serde_json::json!({
+                    "path": "src/lib.rs",
+                    "name": "gone_marker",
+                    "new_body": "pub fn gone_marker() { panic!() }"
+                }),
+            ),
+        ] {
+            let answer = call(tool, params).await;
+            assert!(
+                answer.starts_with("Error: project_routing: ")
+                    && answer.contains("no longer exists")
+                    && answer.contains("index_folder(path="),
+                "{tool}: {answer}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(project_a.path().join("src/lib.rs")).unwrap(),
+            source,
+            "the edit must not reach another project"
+        );
+        for params in [
+            serde_json::json!({ "query": "gone_marker", "project": opened.project_id }),
+            serde_json::json!({ "query": "gone_marker", "projects": [opened.project_id] }),
+        ] {
+            let answer = call("search_symbols", params).await;
+            assert!(
+                answer.contains("src/lib.rs") && !answer.contains("no longer exists"),
+                "a call that names an open project still works: {answer}"
+            );
+        }
+        let inventory = call("status", serde_json::json!({ "detail": "projects" })).await;
+        assert!(inventory.contains("state=root-gone"), "{inventory}");
+
+        let moved = state
+            .active_project_other_than(session_id, &opened.project_id)
+            .expect("a call pinned to A must see that A is not active");
+        assert_eq!(moved.project_id, b);
+        assert_eq!(
+            runtime_for_sidecar_read(state, session_id, None).err(),
+            Some(StatusCode::NOT_FOUND)
+        );
+        let query = format!("caller_root={}", project_b.path().display());
+        assert_eq!(
+            runtime_for_sidecar_read(state, session_id, Some(&query)).err(),
+            Some(StatusCode::CONFLICT)
+        );
+
+        let _ = handle.shutdown_tx.send(());
+        wait_for_path_absent(&test_daemon_path(
+            daemon_home.path(),
+            LEGACY_DAEMON_PORT_FILE,
+        ))
+        .await;
+    }
+
+    #[test]
+    fn unreachable_or_briefly_missing_root_is_not_dropped() {
+        let project = project_dir("symforge-gone-brief");
+        let state = DaemonState::new();
+        let opened = idle_open(&state, project.path());
+        let slot = Arc::clone(&state.projects.read()[&opened.project_id]);
+
+        for _ in 0..2 {
+            std::fs::remove_dir_all(project.path()).expect("delete the root");
+            assert_eq!(state.drop_deleted_root_projects(), 0);
+            std::fs::create_dir_all(project.path()).expect("the root is back");
+            assert_eq!(state.drop_deleted_root_projects(), 0);
+        }
+
+        // An error other than "not found" on every sweep.
+        let root = slot.metadata.read().canonical_root.clone();
+        let unreadable = root.join("nul\0byte");
+        assert_ne!(
+            std::fs::symlink_metadata(&unreadable).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        slot.metadata.write().canonical_root = unreadable;
+        for _ in 0..3 {
+            assert_eq!(state.drop_deleted_root_projects(), 0);
+        }
+        assert!(idle_is_open(&state, &opened.session_id, &opened.project_id));
+
+        // An unmounted volume: "not found", but what is left is another volume.
+        let missing = root.join("missing");
+        assert!(root_is_gone(&missing, slot.root_volume));
+        assert!(!root_is_gone(&missing, Some([0xAB; 8])));
+        assert!(!root_is_gone(&missing, None));
+    }
+
+    #[test]
+    fn deleted_root_that_returns_opens_again() {
+        let project = project_dir("symforge-gone-returns");
+        let state = DaemonState::new();
+        let opened = idle_open(&state, project.path());
+        let session_id = opened.session_id.as_str();
+        std::fs::remove_dir_all(project.path()).expect("delete the root");
+        assert_eq!(state.drop_deleted_root_projects(), 0);
+        assert_eq!(state.drop_deleted_root_projects(), 1);
+        assert!(state.heartbeat(session_id).known_session);
+        assert!(state.runtime_for_target(session_id, None).is_err());
+
+        std::fs::create_dir_all(project.path().join("src")).expect("the root is back");
+        std::fs::write(project.path().join("src/new.rs"), "pub fn back() {}\n").unwrap();
+        let (id, _) = idle_add(&state, session_id, project.path());
+
+        assert_eq!(id, opened.project_id);
+        assert!(idle_is_open(&state, session_id, &id));
+        let runtime = state
+            .runtime_for_target(session_id, None)
+            .expect("the active project is open again");
+        assert!(
+            runtime
+                .index
+                .data_plane()
+                .read()
+                .get_file("src/new.rs")
+                .is_some()
+        );
+        for _ in 0..2 {
+            assert_eq!(state.drop_deleted_root_projects(), 0);
+        }
     }
 
     // ── Feature 012 Phase 2 — additive open keeps active project + adds to WS ────
