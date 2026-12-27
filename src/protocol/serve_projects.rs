@@ -238,14 +238,9 @@ impl ServeProjects {
         })
         .await;
         match outcome {
-            Ok(Ok((text, found))) => {
+            Ok(Ok((text, outcome))) => {
                 let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
-                let class = if found {
-                    OutcomeClass::Found
-                } else {
-                    OutcomeClass::EmptyResult
-                };
-                attach_status(&mut result, class);
+                attach_status(&mut result, outcome.class());
                 super::result_status::attach_project_evidence_set_meta(&mut result.meta, &evidence);
                 tool_contract::append_selection_note(&mut result, &selected_modes);
                 tool_contract::append_value_notes(&mut result, &value_notes);
@@ -462,6 +457,9 @@ fn attach_status(result: &mut CallToolResult, class: OutcomeClass) {
         serde_json::to_value(ResultStatus::new(class))
             .expect("ResultStatus must serialize to JSON"),
     );
+    if class.is_error() {
+        result.is_error = Some(true);
+    }
 }
 
 /// A typed `isError: true` refusal that names no repository (it judged none).
@@ -764,6 +762,23 @@ mod tests {
         drop(writer);
         drop(lines);
         server_task.await.unwrap();
+    }
+
+    #[test]
+    fn a_fan_out_that_could_not_read_a_repository_is_an_error() {
+        let status = |outcome: super::super::result_status::ReadOutcome| {
+            let mut result = CallToolResult::success(Vec::new());
+            attach_status(&mut result, outcome.class());
+            result.is_error
+        };
+        use super::super::result_status::ReadOutcome;
+        assert_eq!(
+            status(ReadOutcome::Unavailable { retryable: true }),
+            Some(true)
+        );
+        for answered in [ReadOutcome::Found, ReadOutcome::Empty] {
+            assert_ne!(status(answered), Some(true));
+        }
     }
 
     #[test]
