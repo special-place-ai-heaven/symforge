@@ -9319,6 +9319,11 @@ pub(crate) fn execute_cross_project_read(
 
     // A project that is still loading, or whose restored files are not verified
     // yet, cannot be searched: name it instead of reporting no matches in it.
+    let multi = match &targets {
+        Targets::One(_) => false,
+        Targets::Subset(ids) => ids.len() > 1,
+        Targets::All => working_set.len() > 1,
+    };
     let mut ready = working_set.clone();
     let mut not_searched = Vec::new();
     let mut retryable = false;
@@ -9327,7 +9332,12 @@ pub(crate) fn execute_cross_project_read(
         .filter(|entry| targets_selects(&targets, &entry.project_id))
     {
         let live = &entry.base.index;
-        if let Some(reason) = crate::protocol::tools::loading_guard_text(live) {
+        if let Some(guard) = crate::protocol::tools::loading_guard_text(live) {
+            // An index that failed to load says why; otherwise the usual answer.
+            let reason = live
+                .local_empty_reason()
+                .filter(|_| live.index_state() == live_index::store::IndexState::Empty)
+                .unwrap_or(guard);
             retryable |= live.index_state() == live_index::store::IndexState::Loading;
             not_searched.push(format!(
                 "Not searched: project '{}': {reason}",
@@ -9344,7 +9354,7 @@ pub(crate) fn execute_cross_project_read(
     {
         return Ok((not_searched.join("\n"), unavailable));
     }
-    let (mut text, found) = search_ready_projects(tool_name, params, targets, &ready)?;
+    let (mut text, found) = search_ready_projects(tool_name, params, targets, &ready, multi)?;
     if not_searched.is_empty() {
         let outcome = if found {
             ReadOutcome::Found
@@ -9370,15 +9380,10 @@ fn search_ready_projects(
     params: serde_json::Value,
     targets: Targets,
     working_set: &WorkingSet,
-) -> anyhow::Result<(String, bool)> {
     // Whether to render per-project section headers: a single targeted project
     // renders flat (one project's hits, no header); 2+ get headers.
-    let multi = match &targets {
-        Targets::One(_) => false,
-        Targets::Subset(ids) => ids.len() > 1,
-        Targets::All => working_set.len() > 1,
-    };
-
+    multi: bool,
+) -> anyhow::Result<(String, bool)> {
     match tool_name {
         "search_symbols" => {
             let input: SearchSymbolsInput = decode_params(params)?;
@@ -14066,6 +14071,19 @@ mod tests {
     }
 
     #[test]
+    fn idle_reopen_joining_a_failed_load_keeps_the_whole_cause() {
+        let flight = ColdLoadFlight::new();
+        flight.complete(Err(
+            anyhow::anyhow!("disk unplugged").context("project load")
+        ));
+        let error = flight.wait().err().expect("the load failed").to_string();
+        assert!(
+            error.contains("project load") && error.contains("disk unplugged"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn idle_reopen_reports_why_the_project_cannot_load() {
         let project_a = project_dir("symforge-idle-cause-a");
         let outer = project_dir("symforge-idle-cause-outer");
@@ -14133,6 +14151,10 @@ mod tests {
             assert!(
                 text.contains("marker") && text.contains(&not_searched),
                 "{tool}: {text}"
+            );
+            assert!(
+                text.contains(&format!("── project: {}", opened.project_id)),
+                "hits stay attributed when only one project is ready: {tool}: {text}"
             );
             assert_eq!(outcome, ReadOutcome::Found, "{tool}: {text}");
         }
