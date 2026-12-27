@@ -4576,9 +4576,10 @@ impl DaemonSessionClient {
         let id = &current.project_id;
         Some(format!(
             "Error: project_routing: project {lost} is no longer the active project of this \
-             connection; project '{id}' ({}) is. Nothing was run. Pass project='{id}', or run \
-             index_folder(path=...) in its own call without `project`. Until that index_folder \
-             has succeeded (add=True does not count), calls that can edit need `project`.",
+             connection; project '{id}' ({}) is. Nothing was run. Pass project='{id}'. For \
+             another folder, run index_folder(path=..., add=True) and pass the project_id it \
+             returns. An index_folder without `project` or add=True, where allowed, ends this \
+             once it succeeds.",
             current.root.display(),
         ))
     }
