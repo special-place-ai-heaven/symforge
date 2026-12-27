@@ -92,6 +92,10 @@ fn daemon_log_records_start_shutdown_and_never_the_token() {
         log.contains("daemon shutdown reason=test_shutdown"),
         "missing shutdown reason line in:\n{log}"
     );
+    assert!(
+        log.contains("daemon stopped"),
+        "missing end line in:\n{log}"
+    );
 
     assert!(
         !log.contains(TOKEN),

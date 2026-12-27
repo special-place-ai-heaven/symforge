@@ -6613,7 +6613,7 @@ pub async fn run_daemon_until_shutdown(bind_host: &str) -> anyhow::Result<()> {
     #[cfg(unix)]
     let shutdown_reason = {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate())?;
+        let mut sigterm = signal(SignalKind::terminate()).inspect_err(log_signal_failure)?;
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 tracing::info!("received SIGINT, shutting down");
@@ -6637,7 +6637,7 @@ pub async fn run_daemon_until_shutdown(bind_host: &str) -> anyhow::Result<()> {
     let shutdown_reason = {
         tokio::select! {
             result = tokio::signal::ctrl_c() => {
-                result?;
+                result.inspect_err(log_signal_failure)?;
                 tracing::info!("received Ctrl+C, shutting down");
                 "ctrl_c"
             },
@@ -6667,7 +6667,14 @@ pub async fn run_daemon_until_shutdown(bind_host: &str) -> anyhow::Result<()> {
         Ok(Err(join_err)) => tracing::warn!("daemon server task ended with join error: {join_err}"),
         Err(_) => tracing::warn!("timed out waiting for daemon server task to shut down"),
     }
+    crate::observability::write_daemon_lifecycle("daemon stopped");
     Ok(())
+}
+
+fn log_signal_failure(error: &io::Error) {
+    crate::observability::write_daemon_lifecycle(&format!(
+        "daemon shutdown reason=signal_handler_failed error={error}"
+    ));
 }
 
 async fn daemon_health_handler(

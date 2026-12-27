@@ -17,18 +17,14 @@ static DAEMON_LOG: OnceLock<Arc<RotatingLog>> = OnceLock::new();
 
 /// Small size-capped rotating log shared by the daemon's tracing layer and its
 /// panic hook. Every write redacts registered secrets (the daemon auth token)
-/// before touching the file; environment values are never logged.
+/// before touching the file. Panic and error text is otherwise written as is,
+/// so on Unix only the owner can read the file.
 pub(crate) struct RotatingLog {
     path: PathBuf,
     max_bytes: u64,
     rotations: usize,
-    state: Mutex<LogState>,
+    file: Mutex<Option<File>>,
     secrets: Mutex<Vec<Vec<u8>>>,
-}
-
-struct LogState {
-    file: Option<File>,
-    size: u64,
 }
 
 impl RotatingLog {
@@ -36,16 +32,12 @@ impl RotatingLog {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
-        let size = file.metadata()?.len();
+        let file = open_for_append(&path)?;
         Ok(Arc::new(Self {
             path,
             max_bytes: max_bytes.max(1),
             rotations,
-            state: Mutex::new(LogState {
-                file: Some(file),
-                size,
-            }),
+            file: Mutex::new(Some(file)),
             secrets: Mutex::new(Vec::new()),
         }))
     }
@@ -74,17 +66,18 @@ impl RotatingLog {
         if data.is_empty() {
             return Ok(());
         }
-        let mut state = self.state.lock();
-        if state.size.saturating_add(data.len() as u64) > self.max_bytes {
-            self.rotate_locked(&mut state)?;
+        let mut slot = self.file.lock();
+        let mut file = match slot.take() {
+            Some(file) => file,
+            None => open_for_append(&self.path)?,
+        };
+        if file.metadata()?.len().saturating_add(data.len() as u64) > self.max_bytes {
+            // Windows cannot rename a file while a handle is open.
+            drop(file);
+            self.rotate();
+            file = open_for_append(&self.path)?;
         }
-        let file = state
-            .file
-            .as_mut()
-            .ok_or_else(|| io::Error::other("daemon log file is not open after rotation"))?;
-        file.write_all(&data)?;
-        state.size = state.size.saturating_add(data.len() as u64);
-        Ok(())
+        slot.insert(file).write_all(&data)
     }
 
     fn redact(&self, bytes: &[u8]) -> Vec<u8> {
@@ -96,32 +89,29 @@ impl RotatingLog {
         data
     }
 
-    fn rotate_locked(&self, state: &mut LogState) -> io::Result<()> {
-        // Windows cannot rename a file while a handle is open, so close the
-        // current log before rotating.
-        state.file.take();
-        if self.rotations > 0 {
-            let oldest = rotated_path(&self.path, self.rotations);
-            let _ = std::fs::remove_file(oldest);
-            for index in (1..self.rotations).rev() {
-                let from = rotated_path(&self.path, index);
-                let to = rotated_path(&self.path, index + 1);
-                if from.exists() {
-                    std::fs::rename(from, to)?;
-                }
-            }
-            if self.path.exists() {
-                std::fs::rename(&self.path, rotated_path(&self.path, 1))?;
-            }
+    /// Set the current file aside before touching a backup. While another
+    /// program holds the log open that first rename fails, nothing moves, and
+    /// the daemon keeps appending until a later write can rotate.
+    fn rotate(&self) {
+        let aside = rotated_path(&self.path, 0);
+        if std::fs::rename(&self.path, &aside).is_err() {
+            return;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        state.size = file.metadata()?.len();
-        state.file = Some(file);
-        Ok(())
+        for index in (0..self.rotations).rev() {
+            let _ = std::fs::rename(
+                rotated_path(&self.path, index),
+                rotated_path(&self.path, index + 1),
+            );
+        }
     }
+}
+
+fn open_for_append(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
 }
 
 fn rotated_path(path: &Path, index: usize) -> PathBuf {
@@ -261,7 +251,11 @@ fn now_millis() -> u128 {
 /// written to the rotating file directly instead of through the global filter.
 pub(crate) fn write_daemon_lifecycle(line: &str) {
     if let Some(log) = DAEMON_LOG.get() {
-        let _ = log.write_line(&format!("{} {line}\n", now_millis()));
+        let _ = log.write_line(&format!(
+            "{} [{}] {line}\n",
+            now_millis(),
+            std::process::id()
+        ));
     } else {
         tracing::info!("{line}");
     }
@@ -300,11 +294,49 @@ mod tests {
         ["secret-hook-", "token-", "54321"].concat()
     }
 
+    /// A viewer that holds the log open delays rotation. It must not cost a
+    /// line or a backup.
+    #[cfg(windows)]
+    #[test]
+    fn a_log_held_open_by_a_viewer_loses_nothing() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const SHARE_READ_AND_WRITE: u32 = 0x1 | 0x2;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("daemon.log");
+        let log = RotatingLog::open(path.clone(), 16, 3).expect("open log");
+        for line in [
+            "one-------\n",
+            "two-------\n",
+            "three-----\n",
+            "four------\n",
+        ] {
+            log.write_line(line).expect("fill");
+        }
+        let viewer = OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ_AND_WRITE)
+            .open(&path)
+            .expect("viewer");
+        for line in ["five------\n", "six-------\n"] {
+            log.write_line(line).expect("a held log still takes lines");
+        }
+        drop(viewer);
+        log.write_line("seven-----\n").expect("rotates again");
+        let all: String = std::iter::once(path.clone())
+            .chain((1..=3).map(|index| rotated_path(&path, index)))
+            .map(|file| std::fs::read_to_string(file).unwrap_or_default())
+            .collect();
+        for line in ["two", "three", "four", "five", "six", "seven"] {
+            assert!(all.contains(line), "{line} is lost:\n{all}");
+        }
+    }
+
     #[test]
     fn a_rotated_log_keeps_lines_another_daemon_appends() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("daemon.log");
-        let first = RotatingLog::open(path.clone(), 32, 3).expect("open log");
+        let first = RotatingLog::open(path.clone(), 40, 3).expect("open log");
         first
             .write_line(&format!("{}\n", "a".repeat(20)))
             .expect("fill");
