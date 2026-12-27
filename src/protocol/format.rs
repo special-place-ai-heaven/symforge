@@ -587,7 +587,7 @@ pub fn empty_index_recovery_hint(profile: SurfaceProfile) -> String {
     match profile {
         SurfaceProfile::Compact => "Index not loaded. SymForge has no resolvable project \
              root. To recover, set SYMFORGE_WORKSPACE_ROOT to the project path in this client's \
-             MCP config, or run `symforge init` for this harness, then reconnect. \
+             MCP config, then reconnect. \
              Switch to SYMFORGE_SURFACE=code for manual indexing."
             .to_string(),
         SurfaceProfile::Code => {
