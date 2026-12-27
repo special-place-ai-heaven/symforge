@@ -116,11 +116,10 @@ impl RotatingLog {
         }
         let file = OpenOptions::new()
             .create(true)
-            .write(true)
-            .truncate(true)
+            .append(true)
             .open(&self.path)?;
+        state.size = file.metadata()?.len();
         state.file = Some(file);
-        state.size = 0;
         Ok(())
     }
 }
@@ -299,6 +298,26 @@ mod tests {
 
     fn fake_hook_token() -> String {
         ["secret-hook-", "token-", "54321"].concat()
+    }
+
+    #[test]
+    fn a_rotated_log_keeps_lines_another_daemon_appends() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("daemon.log");
+        let first = RotatingLog::open(path.clone(), 32, 3).expect("open log");
+        first
+            .write_line(&format!("{}\n", "a".repeat(20)))
+            .expect("fill");
+        first
+            .write_line(&format!("{}\n", "b".repeat(20)))
+            .expect("rotate");
+        let second = RotatingLog::open(path.clone(), 4096, 3).expect("second daemon");
+        second.write_line("second\n").expect("second line");
+        first.write_line("first\n").expect("first line");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read log"),
+            format!("{}\nsecond\nfirst\n", "b".repeat(20))
+        );
     }
 
     #[test]
