@@ -1486,41 +1486,60 @@ async fn harness_with_unseen_activation() -> Harness {
 }
 
 /// #1114: after an unseen project switch, the first call without `project` runs
-/// nothing and names the new project. The next one uses the project that
-/// `status` reports as active, also after the daemon is replaced.
+/// nothing and names the new project. Once a read was refused, the next call uses
+/// the project that `status` reports as active, also after the daemon is
+/// replaced. #1115: a refused edit does not switch, so its repeat is refused too.
 #[tokio::test]
-async fn an_unseen_project_switch_is_refused_once_before_anything_runs() {
+async fn an_unseen_project_switch_is_refused_before_anything_runs() {
     let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
     let _surface = stel_surface_env::set_symforge_surface("full");
     let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
     let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
 
-    for (tool, arguments) in [
-        ("find_references", json!({"name": "home_target"})),
+    for (tool, arguments, writes) in [
+        ("find_references", json!({"name": "home_target"}), false),
         (
             "insert_symbol",
             json!({"path": "src/home.rs", "name": "home_target", "content": "pub fn added() {}"}),
+            true,
         ),
         (
             "code_execute",
             json!({"code": "find_references(name=\"home_target\")"}),
+            false,
+        ),
+        (
+            "code_execute",
+            json!({"code": "batch_insert(content=\"pub fn added() {}\", position=\"after\", targets=[])"}),
+            true,
         ),
     ] {
         let mut harness = harness_with_unseen_activation().await;
         let home_file = harness.a_dir.join("src/home.rs");
         let before = std::fs::read_to_string(&home_file).expect("home source");
 
-        let first = harness.mcp.call(tool, arguments).await;
-        assert!(
-            first.is_error && first.text.contains("Nothing was run"),
-            "{tool} must refuse: {}",
-            first.text
-        );
-        assert!(
-            first.text.contains("b_sibling"),
-            "{tool} must name the new project: {}",
-            first.text
-        );
+        let attempts = if writes { 2 } else { 1 };
+        for _ in 0..attempts {
+            let refused = harness.mcp.call(tool, arguments.clone()).await;
+            assert!(
+                refused.is_error && refused.text.contains("Nothing was run"),
+                "{tool} must refuse: {}",
+                refused.text
+            );
+            assert!(
+                refused.text.contains("b_sibling"),
+                "{tool} must name the new project: {}",
+                refused.text
+            );
+        }
+        if writes {
+            let read = harness.read_direct(None).await;
+            assert!(
+                read.is_error && read.text.contains("Nothing was run"),
+                "a read after {tool} must name the switch: {}",
+                read.text
+            );
+        }
         assert_eq!(
             std::fs::read_to_string(&home_file).expect("home source"),
             before,

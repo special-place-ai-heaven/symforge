@@ -524,6 +524,11 @@ fn cached_store_for(
     if let Some(existing) = guard.get(&key) {
         return Some(Arc::clone(existing));
     }
+    // Opening creates missing parents, which would bring a deleted project root
+    // back as an almost empty folder.
+    if !repo_root.is_dir() {
+        return None;
+    }
     let store = Arc::new(FrecencyStore::open(&key).ok()?);
     // Apply HEAD-change reset on first open per repo per process. Errors are
     // silently dropped: a transient git failure must not break the bump path.
@@ -933,6 +938,18 @@ mod tests {
         store.bump(std::slice::from_ref(&unix), 1_000).unwrap();
         assert_eq!(store.score(&unix, 1_000).unwrap(), 2.0);
         assert_eq!(store.last_10_bumps().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn deleted_root_is_not_recreated_by_a_persistent_bump() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("deleted");
+        let state = ProjectStateDir::new(root.join(".symforge"));
+        assert!(cached_store_for(&root, &state).is_none());
+        assert!(!root.exists());
+
+        std::fs::create_dir(&root).unwrap();
+        assert!(cached_store_for(&root, &state).is_some());
     }
 
     #[test]

@@ -62,7 +62,7 @@ cc79c99d32aae0b565f0e3afe276405f86711fa4369f27886ad5b9b82e26c1be  codemode/runne
 
 371981b6ba6e25774abae058deec8ea039b3b01f067d08a83bea8c3879c06489  codemode/value.rs
 
-69669376fe455ec5470e04bfd3d284ba3eadde9a346efffeae923345522c6605  daemon.rs
+23f8518b73fbf7ae7e257f42b3e1f50795628d54af817e6f20fcd21b7eeb9b9c  daemon.rs
 
 30a0dc7038a6a194b2937adc667bf223f06f52779b2e49a28f8c111218bccb55  discovery/mod.rs
 
@@ -404,7 +404,7 @@ c59e1323c8939295f6c15d8b874785362673ae5576b564a3c31e09aa92ba1e74  live_index/cou
 
 1be418458dd39470ad9ecd886151702d4b291f341191a4118bf879eae6d35d93  live_index/disambiguation.rs
 
-73caebe540f86b6116041b7c2d1671a89040afcee85ac5cdf8ea53fad125921e  live_index/frecency.rs
+c1c9b75798b9e788d1eb82424e5f2df5a94082da0fff49f07f4b72a4a3691f0d  live_index/frecency.rs
 
 5ac96e83224cd48ae17cec269006d13d1e98e361b2ca18e3ed48f8229de66bae  live_index/git_temporal.rs
 
@@ -538,7 +538,7 @@ b3a33c9e3fe095810aaa6ffb6ba477dbe68811593ae687c28219078d1e2de0ff  protocol/ccr.r
 
 0f188f34cfe1bd81085893403ba646b994c1e29e5c3c514b737a33bd7c8aa3b2  protocol/claim_provenance.rs
 
-a1fb2bfa55fa0a56ed906090852ca67b660ea9089a7f16e50bcd1f1cd847958a  protocol/code_mode_tools.rs
+744ca5ee546c9d1bac5ab1e9b048e60dd12f26dd2a1070e7bf590c4c010c4d30  protocol/code_mode_tools.rs
 
 c0e9d9801b08df63b39366eb24fb8d0c69ee329f796c7a8c2c468b088b8785cd  protocol/conventions.rs
 
@@ -572,7 +572,7 @@ d0d7c6f216f3019eb748be589506fe132e876774e1a36499e92c54c68e436bb2  protocol/knowl
 
 fb8d3001da482e94e2232328d2319dfe03ca5862ba3f0ee52777d9ba7c364e5c  protocol/knowledge_search.rs
 
-25d19fc54540de72e1954908203f6920532838c8e887e92a0f21b039f5130f1a  protocol/mod.rs
+7a501f73a49e392d0e02860d89aeac33937afeb2bd3dbbc297871e99eb49c425  protocol/mod.rs
 
 82d82bb30549478ff48a6efd671cf6e2a6abdf9f5bfb7a490fc38f232bf9654e  protocol/prompts.rs
 
@@ -592,7 +592,7 @@ c042f180c47c6427359bd160a86edcfae56e00b5d81ba49963b9711154bb30cc  protocol/resou
 
 f4bf1e122b718ceec95cbe9832eba500e8e22a7d0dc49139ac59dbf6a7ed5e26  protocol/secret_remediate.rs
 
-40c65c9cc14abb49536782caf402e9a6ae379a39833169778960baaafa84f81f  protocol/serve_projects.rs
+b081c8f469941b979a117290f5a43d9cc37de7b0b5b853d15b151d5611156f85  protocol/serve_projects.rs
 
 f2a81ae06d5917fc2efc8545d3bffc289370092ea77cc4f93cbdf685c866d274  protocol/session.rs
 
@@ -604,7 +604,7 @@ f2a81ae06d5917fc2efc8545d3bffc289370092ea77cc4f93cbdf685c866d274  protocol/sessi
 
 ea8af001eb43ac3050dac1b976cfe2046206f862f17c70decb3ce600e77c0ba1  protocol/tool_contract.rs
 
-73e3b7b4fbf559b52a14640b2bc8f3e5a8541aea1a77e40419d2d7681c5711cb  protocol/tools.rs
+44ca741771fe6ec36a2d170d8d4e18dada576d7ae94ef79bd9ac7b0336c04a88  protocol/tools.rs
 
 0eb7dcca3abac8755b17029b1c5330405770e49b5535c7e5bba1947cd277b853  protocol/tools/tests/find_references.rs
 

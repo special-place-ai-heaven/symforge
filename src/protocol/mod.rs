@@ -461,6 +461,25 @@ pub(crate) fn daemon_error_definitely_not_sent(error: &anyhow::Error) -> bool {
     })
 }
 
+/// `status` and `health` report the daemon session's own active project while the
+/// one this client expects could not be restored: pinned to that they would fail.
+fn unpin_unrestored_report(
+    client: &crate::daemon::DaemonSessionClient,
+    tool_name: &str,
+    value: &mut serde_json::Value,
+    expected_project_id: &mut Option<String>,
+) {
+    if matches!(tool_name, "status" | "health" | "health_compact")
+        && client.active_unrestored()
+        && let Some(object) = value.as_object_mut()
+        && object
+            .remove(crate::daemon::PRIVATE_PROJECT_ROUTE_PIN)
+            .is_some()
+    {
+        *expected_project_id = None;
+    }
+}
+
 fn write_outcome_unknown_error(tool_name: &str, retried: bool) -> String {
     let resolution = if retried {
         "The replay retry also failed; the write may still have run once."
@@ -1646,7 +1665,7 @@ impl SymForgeServer {
         // or mutate the wrong repository. Precompute the safe fallback policy
         // from the exact serialized selector and the client's pinned working
         // set; a successful initial/retry daemon call is unaffected.
-        let (local_fallback_refusal, expected_daemon_project_id, known_daemon_project) = {
+        let (local_fallback_refusal, mut expected_daemon_project_id, known_daemon_project) = {
             let client = daemon_lock.read().await;
             let has_project_topology =
                 client.project_root().is_some() || client.activated_root().is_some();
@@ -1799,6 +1818,12 @@ impl SymForgeServer {
         // still fails fast (connect refused), so this costs nothing there.
         {
             let client = daemon_lock.read().await;
+            unpin_unrestored_report(
+                &client,
+                tool_name,
+                &mut value,
+                &mut expected_daemon_project_id,
+            );
             match tokio::time::timeout(
                 std::time::Duration::from_secs(30),
                 client.call_tool_value_expecting(
@@ -1830,7 +1855,9 @@ impl SymForgeServer {
                         .expect("checked by the guard");
                     self.note_daemon_recovered();
                     result_status::record_read_outcome(result_status::ReadOutcome::InvalidRequest);
-                    return Some(client.follow_active_project(moved));
+                    return Some(
+                        client.follow_active_project(moved, write_call || in_code_execute_attempt),
+                    );
                 }
                 Ok(Err(error)) => {
                     first_definitely_not_sent = daemon_error_definitely_not_sent(&error);
@@ -2030,6 +2057,12 @@ impl SymForgeServer {
         // Retry with the fresh client.
         {
             let client = daemon_lock.read().await;
+            unpin_unrestored_report(
+                &client,
+                tool_name,
+                &mut value,
+                &mut expected_daemon_project_id,
+            );
             match tokio::time::timeout(
                 std::time::Duration::from_secs(30),
                 client.call_tool_value_expecting(
@@ -2061,7 +2094,8 @@ impl SymForgeServer {
                         .expect("checked by the guard");
                     self.note_daemon_recovered();
                     result_status::record_read_outcome(result_status::ReadOutcome::InvalidRequest);
-                    let refusal = client.follow_active_project(moved);
+                    let refusal =
+                        client.follow_active_project(moved, write_call || in_code_execute_attempt);
                     // This request ran nothing, but the attempt before it may have.
                     Some(if write_may_have_run {
                         write_outcome_unknown_error(tool_name, true)

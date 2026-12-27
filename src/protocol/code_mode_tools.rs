@@ -565,6 +565,13 @@ async fn drive_nested_tool_calls(
     }
 }
 
+/// Whether a script names an operation that can write. Naming one anywhere counts.
+fn script_may_write(code: &str) -> bool {
+    crate::codemode::CODE_TOOL_OPS
+        .iter()
+        .any(|tool| tool.op.is_mutating() && code.contains(tool.name))
+}
+
 async fn run_against_daemon(
     server: &SymForgeServer,
     session: crate::daemon::DaemonSessionClient,
@@ -990,7 +997,11 @@ impl SymForgeServer {
             let context = request_context.clone();
             let operator_tools = current_operator_tools();
             let transport_err = match first_session
-                .check_before_script(expected, crate::daemon::ACTIVE_PROJECT_CHECK_TIMEOUT)
+                .check_before_script(
+                    expected,
+                    crate::daemon::ACTIVE_PROJECT_CHECK_TIMEOUT,
+                    script_may_write(&exec_req.code),
+                )
                 .await
             {
                 crate::daemon::ScriptStart::Refused(refusal) => {
@@ -1336,6 +1347,15 @@ fn render_execute_call_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_script_that_names_a_writing_operation_may_write() {
+        assert!(script_may_write(
+            "rename = batch_rename\nrename(name=\"a\")"
+        ));
+        assert!(script_may_write("index_folder(path=\"/p\")"));
+        assert!(!script_may_write("search_symbols(query=\"a\")"));
+    }
 
     fn outcome_with_failures(
         calls: usize,
