@@ -2663,7 +2663,8 @@ impl DaemonState {
 
     /// When the project was last used, or `None` while it must stay: it is active
     /// or home in a session, a call, load or mutation is using it, a session is
-    /// still opening it, or it was used within [`MEMORY_CEILING_MIN_IDLE`].
+    /// still opening it, its index is loading or verifying a restored snapshot, or
+    /// it was used within [`MEMORY_CEILING_MIN_IDLE`].
     fn evictable_last_use(
         project_id: &str,
         slot: &ProjectSlot,
@@ -2680,6 +2681,13 @@ impl DaemonState {
         let project = slot.metadata.read();
         // A member session without a server for the project is still opening it.
         if project.load_in_flight()
+            || project
+                .index
+                .data_plane()
+                .published_generation()
+                .health
+                .status
+                == live_index::PublishedIndexStatus::Loading
             || !project.session_ids.iter().all(|session_id| {
                 sessions.get(session_id).is_some_and(|session| {
                     session.servers.contains_key(project_id)
@@ -2750,6 +2758,8 @@ impl DaemonState {
                     .div_ceil(60);
                 let unloads = if minutes_left == 0 {
                     "unloads at the next reaper sweep".to_string()
+                } else if self.memory_ceiling_bytes.is_some() {
+                    format!("unloads in at most {minutes_left}m")
                 } else {
                     format!("unloads in {minutes_left}m")
                 };
@@ -3073,7 +3083,7 @@ impl DaemonState {
         }
         let gate = self.project_open_gate(&binding.root_id.0);
         let Some(_opening) = gate.try_write() else {
-            return Ok(INDEX_FOLDER_LOADING.to_string());
+            return Ok(PROJECT_GATE_BUSY.to_string());
         };
         if self
             .projects
@@ -3605,13 +3615,12 @@ impl DaemonState {
         target_id: &str,
         server: SymForgeServer,
     ) -> Result<SessionRuntime, String> {
-        let slot = self
+        let (slot, in_flight) = self
             .projects
             .read()
             .get(target_id)
-            .cloned()
+            .map(|slot| (Arc::clone(slot), slot.begin_use()))
             .ok_or_else(|| format!("project '{target_id}' is not loaded in the daemon"))?;
-        let in_flight = slot.begin_use();
         let project_meta = slot.metadata.read();
         // C4c typed acquisition: dispatch requires the project's admission
         // slot to still be the live occupancy of its key. A project the
@@ -3815,7 +3824,7 @@ impl DaemonState {
         let gate = self.project_open_gate(project_id);
         let opening = gate
             .try_read_for(PROJECT_GATE_WAIT)
-            .ok_or_else(|| CodeBackendError::refusal("project_routing", INDEX_FOLDER_LOADING))?;
+            .ok_or_else(|| CodeBackendError::refusal("project_routing", PROJECT_GATE_BUSY))?;
         let (slot, _) = self
             .ensure_project_slot_for_binding(session_id, binding)
             .map_err(|error| {
@@ -4490,7 +4499,7 @@ impl DaemonSessionClient {
         let deadline = tokio::time::Instant::now() + SESSION_OPEN_COLD_INDEX_BUDGET;
         loop {
             let response = self.call_tool_value("index_folder", params.clone()).await?;
-            if response != INDEX_FOLDER_LOADING {
+            if response != INDEX_FOLDER_LOADING && response != PROJECT_GATE_BUSY {
                 return Ok(response);
             }
             let next = tokio::time::Instant::now() + Duration::from_millis(200);
@@ -6863,6 +6872,10 @@ fn bootstrap_project_index(
 const SESSION_OPEN_COLD_INDEX_BUDGET: Duration = Duration::from_secs(5);
 
 const INDEX_FOLDER_LOADING: &str = "Index is loading... This checkout is already being indexed. No second build was started. Check status and retry the same call shortly.";
+
+/// The project's open gate is held: an open, reload or unload is running. The
+/// `Index is loading` start marks the answer as retryable for every caller.
+const PROJECT_GATE_BUSY: &str = "Index is loading... This project is being opened or unloaded. Nothing was run. Retry the same call shortly.";
 
 /// Whether the index handed back by a bootstrap has been loaded, or is a
 /// placeholder a background task is still filling.
@@ -10977,7 +10990,7 @@ mod code_query_revision_tests {
     }
 
     #[tokio::test]
-    async fn reconnect_retries_only_the_exact_loading_reply() {
+    async fn reconnect_retries_only_the_exact_loading_replies() {
         let home = TempDir::new().unwrap();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = Arc::clone(&calls);
@@ -10988,7 +11001,8 @@ mod code_query_revision_tests {
                 async move {
                     match attempt {
                         0 => INDEX_FOLDER_LOADING,
-                        1 => "Indexed 1 files\nproject_id=sibling",
+                        1 => PROJECT_GATE_BUSY,
+                        2 => "Indexed 1 files\nproject_id=sibling",
                         _ => "Index is loading... different response",
                     }
                 }
@@ -11013,7 +11027,7 @@ mod code_query_revision_tests {
             .await
             .unwrap();
         assert_eq!(other, "Index is loading... different response");
-        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 4);
         server.abort();
     }
 
@@ -14268,7 +14282,7 @@ mod tests {
                 .runtime_for_target(session_id, Some(selector))
                 .err()
                 .expect("an index_folder in flight owns the project");
-            assert!(refused.contains(INDEX_FOLDER_LOADING), "{refused}");
+            assert!(refused.contains(PROJECT_GATE_BUSY), "{refused}");
             drop(indexing);
 
             idle_parallel_runtimes(&state, session_id, selector);
@@ -14308,7 +14322,7 @@ mod tests {
             drop(stopping);
             assert_eq!(unload.join().unwrap(), 1);
             assert!(
-                early.is_some_and(|error| error.contains(INDEX_FOLDER_LOADING)),
+                early.is_some_and(|error| error.contains(PROJECT_GATE_BUSY)),
                 "a call during the unload is told to retry"
             );
         });
@@ -14801,18 +14815,28 @@ mod tests {
         assert!(state.projects.read().contains_key(&b), "at the ceiling");
 
         for selector in [&c, &c_name] {
-            let runtime = state
-                .runtime_for_target(session_id, Some(selector))
-                .expect("an evicted project reopens");
-            assert_eq!(runtime.project_id, c);
-            let answer = execute_tool_call(
-                runtime,
-                "search_files",
-                serde_json::json!({ "query": "c.rs" }),
-            )
-            .await
-            .expect("read after reopen");
-            assert!(answer.contains("c.rs"), "{answer}");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let runtime = state
+                    .runtime_for_target(session_id, Some(selector))
+                    .expect("an evicted project reopens");
+                assert_eq!(runtime.project_id, c);
+                let answer = execute_tool_call(
+                    runtime,
+                    "search_files",
+                    serde_json::json!({ "query": "c.rs" }),
+                )
+                .await
+                .expect("read after reopen");
+                if answer.contains("c.rs") {
+                    break;
+                }
+                assert!(
+                    answer.contains("Index is loading") && Instant::now() < deadline,
+                    "{answer}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             assert!(idle_is_open(&state, session_id, &c));
 
             Arc::get_mut(&mut state).unwrap().read_process_memory = || Ok(101);
@@ -14831,10 +14855,19 @@ mod tests {
     fn idle_memory_ceiling_evicts_a_project_no_session_holds() {
         let project_a = project_dir("symforge-ceiling-closed-a");
         let project_b = project_dir("symforge-ceiling-closed-b");
-        let state = ceiling_state();
+        let mut state = ceiling_state();
         let opened = idle_open(&state, project_a.path());
         let closed = idle_open(&state, project_b.path());
         state.close_session(&closed.session_id);
+        let idle = state.render_idle_projects().expect("an idle project");
+        assert!(idle.contains("unloads in at most "), "{idle}");
+        let ceiling = state.memory_ceiling_bytes.take();
+        let idle = state.render_idle_projects().expect("an idle project");
+        assert!(
+            idle.contains("unloads in ") && !idle.contains("at most"),
+            "{idle}"
+        );
+        state.memory_ceiling_bytes = ceiling;
         ceiling_last_used(&state, &closed.project_id, 1);
 
         assert_eq!(
@@ -14917,6 +14950,17 @@ mod tests {
         kept("a background load in flight");
         drop(loading);
 
+        let verified = slot.metadata.read().index.clone();
+        let mut restored = (*verified.data_plane().published_generation().live).clone();
+        restored.load_source = crate::live_index::store::IndexLoadSource::SnapshotRestore;
+        restored.snapshot_verify_state = crate::live_index::store::SnapshotVerifyState::Pending;
+        slot.metadata.write().index =
+            crate::live_index::index_lifecycle::activation::ProjectRuntimeHandle::bind(
+                live_index::SharedIndexHandle::shared(restored),
+            );
+        kept("a restored snapshot still being verified");
+        slot.metadata.write().index = verified;
+
         slot.metadata
             .write()
             .session_ids
@@ -14962,7 +15006,7 @@ mod tests {
             drop(stopping);
             assert_eq!(evict.join().unwrap(), MemoryCeilingOutcome::Evicted);
             assert!(
-                early.is_some_and(|error| error.contains(INDEX_FOLDER_LOADING)),
+                early.is_some_and(|error| error.contains(PROJECT_GATE_BUSY)),
                 "a call during the eviction is told to retry"
             );
         });
@@ -15074,10 +15118,12 @@ mod tests {
     async fn idle_memory_ceiling_keeps_the_project_of_a_tool_call_in_flight() {
         let project_a = project_dir("symforge-ceiling-handler-a");
         let project_b = project_dir("symforge-ceiling-handler-b");
+        let project_c = project_dir("symforge-ceiling-handler-c");
         let state = Arc::new(ceiling_state());
         let opened = idle_open(&state, project_a.path());
         let session_id = opened.session_id.as_str();
         let (b, _) = idle_add(&state, session_id, project_b.path());
+        let (c, _) = idle_add(&state, session_id, project_c.path());
 
         let mut permits = Vec::new();
         for _ in 0..state.governor.max_concurrency() {
@@ -15093,7 +15139,7 @@ mod tests {
             State(Arc::clone(&state)),
             headers,
             AxumPath((session_id.to_string(), "search_symbols".to_string())),
-            Json(serde_json::json!({ "query": "main", "project": b })),
+            Json(serde_json::json!({ "query": "main", "projects": [b, c] })),
         ));
         tokio::time::timeout(Duration::from_secs(10), async {
             while state.governor.snapshot().total_submitted == submitted {
@@ -15109,6 +15155,7 @@ mod tests {
             MemoryCeilingOutcome::NothingEligible,
             "the call is in flight"
         );
+        assert!(idle_is_open(&state, session_id, &b));
         drop(permits);
         let response = call.await.unwrap().expect("the call finishes");
         assert!(response.status().is_success());
@@ -15123,6 +15170,7 @@ mod tests {
             state.enforce_memory_ceiling(),
             MemoryCeilingOutcome::Evicted
         );
+        assert!(!state.projects.read().contains_key(&b));
     }
 
     #[test]
@@ -16240,7 +16288,7 @@ mod tests {
         let keyed = || refresh(true, Some("loading-replay".into()));
         let gate = state.project_open_gate(&opened.project_id);
         let opening = gate.read();
-        assert_eq!(keyed(), INDEX_FOLDER_LOADING);
+        assert_eq!(keyed(), PROJECT_GATE_BUSY);
         drop(opening);
         let background = Arc::clone(&slot.metadata.read().background_load);
         background.retry_queued.store(true, Ordering::Release);
@@ -18895,7 +18943,7 @@ mod tests {
                 .find(|line| line.starts_with(&expected))
                 .unwrap_or_else(|| panic!("{tool} must list the idle project: {body}"));
             assert!(
-                line.ends_with("idle, no sessions, unloads in 15m"),
+                line.ends_with("idle, no sessions, unloads in at most 15m"),
                 "{tool} idle line: {line}"
             );
         }
