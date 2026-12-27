@@ -22,9 +22,9 @@
 //! run on the same profile-aware logic.
 //!
 //! T029 — cold-start root discovery resolves the workspace, not the home dir:
-//! the `SYMFORGE_WORKSPACE_ROOT` override threaded by `symforge init` is honored
+//! the `SYMFORGE_WORKSPACE_ROOT` override is honored
 //! by `find_project_root` and validated through the same trust-boundary guard, so
-//! a forbidden (home / broad) override is ignored. Live-verify gap noted below.
+//! a forbidden (home / broad) override is ignored.
 
 #[path = "support/stel_surface_env.rs"]
 mod stel_surface_env;
@@ -136,7 +136,7 @@ async fn full_surface_recovery_may_name_index_folder() {
 // ---------------------------------------------------------------------------
 
 /// A real workspace handed to `find_project_root` via `SYMFORGE_WORKSPACE_ROOT`
-/// (the env `symforge init` writes) is honored — cold start indexes that
+/// is honored — cold start indexes that
 /// workspace instead of falling back to the (forbidden) home dir.
 #[tokio::test]
 async fn workspace_root_env_override_resolves_the_workspace() {
@@ -189,11 +189,5 @@ async fn workspace_root_env_override_rejects_forbidden_home_dir() {
     }
 }
 
-// LIVE-VERIFY GAP (honest disclosure):
-// These tests prove the *mechanism* — `find_project_root` honors a validated
-// workspace override, and `symforge init` writes that override + a non-`%USERPROFILE%`
-// wrapper CWD (asserted in `src/cli/init.rs` unit tests). They do NOT drive the real
-// Claude Desktop launch (CWD = System32 on Windows), which cannot be reproduced in a
-// unit/integration test without the Desktop process. The end-to-end "cold start under
-// Claude Desktop now binds a populated index" claim must be confirmed by a live dogfood
-// (install via `symforge init --client claude-desktop`, launch Desktop, read `status`).
+// These tests prove that `find_project_root` honors a validated workspace override.
+// They do not drive a real Claude Desktop launch (CWD = System32 on Windows).

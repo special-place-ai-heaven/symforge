@@ -3215,7 +3215,7 @@ fn test_empty_index_recovery_hint_is_surface_aware() {
     // Compact (TR-02 / FR-012): index_folder is dispatch-gated, so the hint must
     // NOT name it, and it must NOT tell an LLM to "re-launch" (it cannot). It
     // names only operator-actionable recovery that works from a cold / home-cwd
-    // start — SYMFORGE_WORKSPACE_ROOT or `symforge init` — plus the documented
+    // start — SYMFORGE_WORKSPACE_ROOT — plus the documented
     // full-surface opt-out.
     let compact = empty_index_recovery_hint(SurfaceProfile::Compact);
     assert!(
@@ -3231,8 +3231,8 @@ fn test_empty_index_recovery_hint_is_surface_aware() {
         "compact hint must name the workspace-root env recovery: {compact}"
     );
     assert!(
-        compact.contains("symforge init"),
-        "compact hint must name the `symforge init` recovery: {compact}"
+        !compact.contains("symforge init"),
+        "init writes no workspace root, so it cannot recover this: {compact}"
     );
     assert!(
         !compact.to_lowercase().contains("re-launch"),

@@ -2438,7 +2438,7 @@ fn execute_value_on_generation(
                 "index_empty",
                 match generation.live.local_empty_reason() {
                     Some(reason) if reason == crate::cli::entry::NO_SAFE_ROOT_REASON => format!(
-                        "{reason}. To set a default for future sessions, set SYMFORGE_WORKSPACE_ROOT to the project path in this client's MCP config."
+                        "{reason}. To set a default for future sessions, set SYMFORGE_WORKSPACE_ROOT to the project path in this client's MCP config. It applies to every session that uses that config."
                     ),
                     Some(reason) => format!("the index is empty: {reason}"),
                     None => "the index holds no files".to_owned(),
@@ -6441,6 +6441,9 @@ mod refusal_predicate_tests {
                 .message
                 .contains(crate::cli::entry::NO_SAFE_ROOT_REASON)
                 && failure.message.contains("SYMFORGE_WORKSPACE_ROOT")
+                && failure
+                    .message
+                    .contains("applies to every session that uses that config")
                 && !failure.message.contains("then reconnect"),
             "{}",
             failure.message
