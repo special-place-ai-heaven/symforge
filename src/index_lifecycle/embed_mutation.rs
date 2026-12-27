@@ -969,7 +969,6 @@ impl EmbeddedSourceHandle {
             Some(Path::new(&guard.path)),
             original,
             &prepared.new_content,
-            Some(&guard.content_hash),
             Some(guard.authority_publication),
         );
         match write {

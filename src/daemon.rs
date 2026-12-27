@@ -21967,6 +21967,152 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn if_match_is_checked_through_the_daemon_for_every_edit_that_takes_it() {
+        use crate::stel::{StelEditOp, StelEditRequest};
+
+        let _env_lock = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let _home_guard = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+        let _surface_guard = EnvVarGuard::set_str("SYMFORGE_SURFACE", "full");
+
+        let project = project_dir("symforge-edit-guard");
+        let file_path = project.path().join("src").join("lib.rs");
+        let shown = "/// Explains the value.\npub fn guarded() -> u32 { 1 }";
+        let original = format!("{shown}\n\npub fn other() -> u32 {{ 5 }}\n");
+        std::fs::write(&file_path, &original).expect("write source");
+
+        let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let base_url = format!("http://127.0.0.1:{}", handle.port);
+        let opened = authed_client(&handle)
+            .post(format!("{base_url}/v1/sessions/open"))
+            .json(&OpenProjectRequest {
+                project_root: project.path().display().to_string(),
+                client_name: "edit-guard".to_string(),
+                pid: Some(std::process::id()),
+            })
+            .send()
+            .await
+            .expect("open request")
+            .error_for_status()
+            .expect("open status")
+            .json::<OpenProjectResponse>()
+            .await
+            .expect("open body");
+        let client = DaemonSessionClient::new_for_test_at(
+            base_url,
+            opened.project_id.clone(),
+            opened.session_id.clone(),
+            opened.project_name.clone(),
+            test_control_state(daemon_home.path()),
+        )
+        .with_project_root(project.path().to_path_buf());
+        let server = crate::protocol::SymForgeServer::new_daemon_proxy(client);
+        let indexed = server
+            .index_folder(Parameters(IndexFolderInput {
+                path: project.path().display().to_string(),
+                idempotency_key: None,
+                add: None,
+                allow_protected_root: None,
+            }))
+            .await;
+        assert!(indexed.starts_with("Indexed "), "{indexed}");
+
+        let request = |op: StelEditOp, guard: &str| StelEditRequest {
+            path: "src/lib.rs".to_string(),
+            symbol: Some("guarded".to_string()),
+            op: Some(op),
+            body: (op != StelEditOp::EditWithin).then(|| match op {
+                StelEditOp::Replace => "pub fn guarded() -> u32 { 2 }".to_string(),
+                _ => "pub fn added() {}".to_string(),
+            }),
+            old_text: (op == StelEditOp::EditWithin).then(|| "u32 {".to_string()),
+            new_text: (op == StelEditOp::EditWithin).then(|| "u32 { 1 +".to_string()),
+            if_match: Some(guard.to_string()),
+            apply: Some(true),
+            ..Default::default()
+        };
+        let ops = [
+            StelEditOp::Replace,
+            StelEditOp::InsertBefore,
+            StelEditOp::InsertAfter,
+            StelEditOp::EditWithin,
+        ];
+
+        let read = server
+            .get_symbol(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "path": "src/lib.rs",
+                    "name": "guarded",
+                }))
+                .expect("get_symbol input"),
+            ))
+            .await;
+        assert!(read.contains(shown), "get_symbol shows:\n{read}");
+
+        let newer = original.replace("{ 1 }", "{ 7 }");
+        for op in ops {
+            for (case, on_disk, guard) in [
+                ("wrong", &original, "pub fn guarded() -> u32 { 3 }"),
+                ("outdated", &newer, shown),
+            ] {
+                std::fs::write(&file_path, on_disk).expect("another writer");
+                let result = server
+                    .symforge_edit_facade_tool(Parameters(request(op, guard)))
+                    .await
+                    .expect("dispatch");
+                let body = serde_json::to_string(&result).expect("serialize");
+                assert_eq!(
+                    &std::fs::read_to_string(&file_path).expect("read"),
+                    on_disk,
+                    "{op:?} with a {case} guard was written:\n{body}"
+                );
+                assert!(
+                    body.contains("if_match does not match current symbol body"),
+                    "{op:?} {case}: {body}"
+                );
+            }
+            std::fs::write(&file_path, &original).expect("reset");
+            let result = server
+                .symforge_edit_facade_tool(Parameters(request(op, shown)))
+                .await
+                .expect("dispatch");
+            assert_ne!(
+                std::fs::read_to_string(&file_path).expect("read"),
+                original,
+                "{op:?} must accept what get_symbol shows: {}",
+                serde_json::to_string(&result).expect("serialize")
+            );
+        }
+
+        std::fs::write(&file_path, &newer).expect("another writer");
+        let direct = server
+            .replace_symbol_body(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "path": "src/lib.rs",
+                    "name": "guarded",
+                    "new_body": "pub fn guarded() -> u32 { 2 }",
+                    "if_match": shown,
+                }))
+                .expect("replace input"),
+            ))
+            .await;
+        assert_eq!(
+            std::fs::read_to_string(&file_path).expect("read"),
+            newer,
+            "direct replace: {direct}"
+        );
+
+        let _ = handle.shutdown_tx.send(());
+        wait_for_path_absent(&test_daemon_path(
+            daemon_home.path(),
+            LEGACY_DAEMON_PORT_FILE,
+        ))
+        .await;
+    }
+
+    #[tokio::test]
     async fn test_symforge_edit_project_field_routes_to_an_additively_opened_checkout() {
         let _env_lock = env_lock().await;
         let daemon_home = TempDir::new().expect("daemon home");

@@ -133,22 +133,12 @@ pub fn build_edit_plan(request: &StelEditRequest) -> Result<StelPlan, EditValida
     let (tool, mut args, new_content_len) = match op {
         StelEditOp::Replace => {
             let body = request.body.as_deref().unwrap_or("").trim();
-            let mut args = serde_json::json!({
+            let args = serde_json::json!({
                 "path": path,
                 "name": symbol,
                 "new_body": body,
                 "dry_run": dry_run,
             });
-            // TR-06 / FR-009: forward the optimistic-concurrency guard so it reaches
-            // the write path. Dropping it here was the bug — the pre-flight checked it
-            // but the actual write never saw it, leaving a TOCTOU window. The write
-            // path (`replace_symbol_body` -> `guarded_atomic_write_file`) re-verifies
-            // it against the bytes actually being written. Only `replace_symbol_body`
-            // accepts `if_match`; the insert/within internal tools have no such
-            // field, so the guard is replace-only (see the apply pre-flight).
-            if let Some(if_match) = &request.if_match {
-                args["if_match"] = serde_json::json!(if_match);
-            }
             ("replace_symbol_body", args, body.len() as u64)
         }
         StelEditOp::InsertBefore | StelEditOp::InsertAfter => {
@@ -181,6 +171,12 @@ pub fn build_edit_plan(request: &StelEditRequest) -> Result<StelPlan, EditValida
             ("edit_within_symbol", args, new_text.len() as u64)
         }
     };
+
+    // All three internal tools compare `if_match` with the symbol before they
+    // write, on every route.
+    if let Some(if_match) = &request.if_match {
+        args["if_match"] = serde_json::json!(if_match);
+    }
 
     // The replay guard is supported uniformly by all three internal tools.
     if let Some(key) = &request.idempotency_key {
