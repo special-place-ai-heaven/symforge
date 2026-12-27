@@ -75,6 +75,14 @@ impl RotatingLog {
             // Windows cannot rename a file while a handle is open.
             drop(file);
             self.rotate();
+            // Rotation can stay blocked for as long as another program holds the
+            // log. Past the space all files may use together, start over.
+            let limit = self.max_bytes.saturating_mul(self.rotations as u64 + 1);
+            if std::fs::metadata(&self.path)
+                .is_ok_and(|log| log.len().saturating_add(data.len() as u64) > limit)
+            {
+                let _ = File::create(&self.path);
+            }
             file = open_for_append(&self.path)?;
         }
         slot.insert(file).write_all(&data)
@@ -94,9 +102,16 @@ impl RotatingLog {
     /// the daemon keeps appending until a later write can rotate.
     fn rotate(&self) {
         let aside = rotated_path(&self.path, 0);
-        if std::fs::rename(&self.path, &aside).is_err() {
-            return;
+        if aside.exists() {
+            // An older file was held open last time, so this segment still waits.
+            self.shift_backups();
         }
+        if !aside.exists() && std::fs::rename(&self.path, &aside).is_ok() {
+            self.shift_backups();
+        }
+    }
+
+    fn shift_backups(&self) {
         for index in (0..self.rotations).rev() {
             let _ = std::fs::rename(
                 rotated_path(&self.path, index),
@@ -279,8 +294,9 @@ fn install_daemon_panic_hook(log: Arc<RotatingLog>) {
         };
         let message = message.replace(['\n', '\r'], " ");
         let millis = now_millis();
+        let pid = std::process::id();
         let _ = log.write_line(&format!(
-            "{millis} PANIC thread={name} location={location} message={message}\n"
+            "{millis} [{pid}] PANIC thread={name} location={location} message={message}\n"
         ));
         previous(info);
     }));
@@ -328,6 +344,61 @@ mod tests {
             .map(|file| std::fs::read_to_string(file).unwrap_or_default())
             .collect();
         for line in ["two", "three", "four", "five", "six", "seven"] {
+            assert!(all.contains(line), "{line} is lost:\n{all}");
+        }
+    }
+
+    /// A program that never lets go of the log cannot make it grow for ever.
+    #[cfg(windows)]
+    #[test]
+    fn a_log_that_stays_held_open_stays_bounded() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("daemon.log");
+        let log = RotatingLog::open(path.clone(), 16, 3).expect("open log");
+        let _tail = OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&path)
+            .expect("viewer");
+        for index in 0..50 {
+            log.write_line(&format!("line-{index:04}\n"))
+                .expect("write");
+            let size = std::fs::metadata(&path).expect("size").len();
+            assert!(size <= 16 * 4, "line {index}: {size} bytes");
+        }
+        let kept = std::fs::read_to_string(&path).expect("read log");
+        assert!(kept.ends_with("line-0049\n"), "{kept}");
+    }
+
+    /// A viewer on an older file must not cost the segment that rotates next.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_older_log_does_not_lose_the_next_segment() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("daemon.log");
+        let log = RotatingLog::open(path.clone(), 16, 3).expect("open log");
+        for line in ["one-------\n", "two-------\n"] {
+            log.write_line(line).expect("fill");
+        }
+        let viewer = OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(rotated_path(&path, 1))
+            .expect("viewer");
+        for line in ["three-----\n", "four------\n"] {
+            log.write_line(line).expect("write");
+        }
+        drop(viewer);
+        log.write_line("five------\n").expect("write");
+        let all: String = std::iter::once(path.clone())
+            .chain((0..=3).map(|index| rotated_path(&path, index)))
+            .map(|file| std::fs::read_to_string(file).unwrap_or_default())
+            .collect();
+        for line in ["one", "two", "three", "four", "five"] {
             assert!(all.contains(line), "{line} is lost:\n{all}");
         }
     }

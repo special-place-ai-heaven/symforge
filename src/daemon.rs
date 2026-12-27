@@ -6663,11 +6663,20 @@ pub async fn run_daemon_until_shutdown(bind_host: &str) -> anyhow::Result<()> {
     reaper_task.abort();
     let _ = shutdown_tx.send(());
     match tokio::time::timeout(tokio::time::Duration::from_secs(5), server_task).await {
-        Ok(Ok(())) => {}
-        Ok(Err(join_err)) => tracing::warn!("daemon server task ended with join error: {join_err}"),
-        Err(_) => tracing::warn!("timed out waiting for daemon server task to shut down"),
+        Ok(Ok(())) => crate::observability::write_daemon_lifecycle("daemon stopped"),
+        Ok(Err(join_err)) => {
+            tracing::warn!("daemon server task ended with join error: {join_err}");
+            crate::observability::write_daemon_lifecycle(&format!(
+                "daemon server task failed while stopping: {join_err}"
+            ));
+        }
+        Err(_) => {
+            tracing::warn!("timed out waiting for daemon server task to shut down");
+            crate::observability::write_daemon_lifecycle(
+                "daemon exits with its server task still running after 5 s",
+            );
+        }
     }
-    crate::observability::write_daemon_lifecycle("daemon stopped");
     Ok(())
 }
 
