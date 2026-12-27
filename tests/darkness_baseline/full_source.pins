@@ -62,7 +62,7 @@ cc79c99d32aae0b565f0e3afe276405f86711fa4369f27886ad5b9b82e26c1be  codemode/runne
 
 371981b6ba6e25774abae058deec8ea039b3b01f067d08a83bea8c3879c06489  codemode/value.rs
 
-a27055a40526013c0b56d25ffdaa3df40f19435b81409a4edce44ad4d30233c4  daemon.rs
+ee8620a0bae3a5ba6f7c6ea7bd21a93fefa963b7d186f45d8872f75b4237acb6  daemon.rs
 
 30a0dc7038a6a194b2937adc667bf223f06f52779b2e49a28f8c111218bccb55  discovery/mod.rs
 
@@ -542,7 +542,7 @@ f0fd96704e5f20b98c2b9c226fa75c63af096e3f14960d59eb521acfdfbb4890  protocol/code_
 
 c0e9d9801b08df63b39366eb24fb8d0c69ee329f796c7a8c2c468b088b8785cd  protocol/conventions.rs
 
-834ffe50aa2d498786f843211f2bdb1bfc7f0742bdbb4fb3f5fa85848487e45a  protocol/deferred_stdio.rs
+811ffedc70a64ba7e15f4a00e6e999d2fe46bf07609bad96eeef340529df962b  protocol/deferred_stdio.rs
 
 4f378c4c190c6f96c6b88537171c223b7806fc89d81087bb2d94f497c62f2bdf  protocol/edit.rs
 

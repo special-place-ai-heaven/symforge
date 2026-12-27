@@ -324,9 +324,19 @@ fn a_daemon_with_only_heartbeats_stops_and_every_next_call_works_on_one_new_one(
         running_daemons(&home) == 1
     });
 
-    let by_name = client.call(
-        "search_symbols",
-        json!({ "query": "sibling_marker", "project": "sibling" }),
-    );
+    // The new daemon loads this project on its first use, so the first answers
+    // may say that it is loading. They must not name the client's own project.
+    let deadline = Instant::now() + REPLY_BOUND;
+    let by_name = loop {
+        let answer = client.call(
+            "search_symbols",
+            json!({ "query": "sibling_marker", "project": "sibling" }),
+        );
+        if !answer.starts_with("Index is loading") || Instant::now() >= deadline {
+            break answer;
+        }
+        assert!(!answer.contains("symforge: first:"), "{answer}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
     assert!(by_name.contains("main.rs"), "{by_name}");
 }

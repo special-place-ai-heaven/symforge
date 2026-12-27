@@ -1425,7 +1425,16 @@ async fn run_active_project_after_replacement(extra_b_files: usize) {
     harness.daemon = Some(replacement);
 
     let started = std::time::Instant::now();
-    let after = harness.read_direct(None).await;
+    // The replacement restores B in the background, so a read may first be told
+    // that B is loading. The answer that ends the load decides.
+    let after = loop {
+        let reply = harness.read_direct(None).await;
+        let loading = reply.is_error && reply.text.starts_with("Index is loading");
+        if !loading || started.elapsed() > Duration::from_secs(60) {
+            break reply;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
     let elapsed = started.elapsed();
     let status_after = harness.mcp.call("status", json!({})).await;
     eprintln!(

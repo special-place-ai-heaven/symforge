@@ -25446,13 +25446,21 @@ mod tests {
 
         // A routed read through the stale proxy: the first attempt fails, the
         // reconnect discovers the replacement, reopens home + B, verifies ids,
-        // and the retry serves B.
-        let map_b_input = serde_json::from_value(serde_json::json!({
-            "detail": "full",
-            "project": project_b_id,
-        }))
-        .expect("map input");
-        let map_b = server.get_repo_map(Parameters(map_b_input)).await;
+        // and the retry serves B. B loads on this first use, so the first answers
+        // may say that it is loading.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let map_b = loop {
+            let map_b_input = serde_json::from_value(serde_json::json!({
+                "detail": "full",
+                "project": project_b_id,
+            }))
+            .expect("map input");
+            let answer = server.get_repo_map(Parameters(map_b_input)).await;
+            if !answer.starts_with("Index is loading") || Instant::now() >= deadline {
+                break answer;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
         assert!(
             map_b.contains("new.rs") && !map_b.contains("old.rs"),
             "explicit B must remain routable after reconnect: {map_b}"
