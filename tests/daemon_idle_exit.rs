@@ -54,6 +54,7 @@ fn running_daemons(home: &Path) -> i64 {
         - count("daemon shutdown reason=already_running")
         - count("daemon shutdown reason=start_failed")
         - count("daemon stopped")
+        - count("daemon exits with its server task still running")
 }
 
 /// The pid and port of this home's daemon, if it answers.
