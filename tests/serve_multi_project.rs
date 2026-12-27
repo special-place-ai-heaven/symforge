@@ -858,7 +858,7 @@ async fn simultaneous_edits_of_one_file_lose_nothing_that_was_reported_as_writte
     .expect("seed");
     let project = spec("pair", repo.path());
     let served = start(args(vec![project.clone()], false)).await;
-    let (_other, other_url) = start_other_process(&project).await;
+    let mut other = None;
 
     let edit = |url: String, name: &'static str, value: u32| async move {
         let body = format!("pub fn {name}() -> u32 {{ {value} }}");
@@ -867,8 +867,13 @@ async fn simultaneous_edits_of_one_file_lose_nothing_that_was_reported_as_writte
         (body, text, refused)
     };
     for value in 1..=60 {
-        let one_server = value % 2 == 0;
-        let right_url = if one_server { &served.url } else { &other_url };
+        // The second process starts after the one-server rounds, so none of
+        // its writes can get one of those refused.
+        let one_server = value <= 30;
+        if !one_server && other.is_none() {
+            other = Some(start_other_process(&project).await);
+        }
+        let right_url = other.as_ref().map_or(&served.url, |(_, url)| url);
         let answers = tokio::join!(
             edit(served.url.clone(), "left", value),
             edit(right_url.clone(), "right", value)
