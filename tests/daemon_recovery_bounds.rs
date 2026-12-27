@@ -964,12 +964,6 @@ async fn run_stall_case(code_mode: bool, stall: &'static str) -> Result<(), Stri
             RuleAction::Delay(STALL_DELAY),
             1,
         ),
-        "sibling_restore" => harness.relay.add_rule(
-            "POST",
-            PathMatch::EndsWith("/tools/index_folder".to_string()),
-            RuleAction::Delay(STALL_DELAY),
-            1,
-        ),
         "stale_close" => harness.relay.add_rule(
             "DELETE",
             PathMatch::StartsWith("/v1/sessions/".to_string()),
@@ -1022,7 +1016,8 @@ async fn slow_recovery_phases_return_bounded_retryable_results_and_later_read_re
     let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
 
     let mut failures = Vec::new();
-    for stall in ["session_open", "sibling_restore", "stale_close"] {
+    // The session open also restores the previous projects.
+    for stall in ["session_open", "stale_close"] {
         for code_mode in [false, true] {
             if let Err(error) = run_stall_case(code_mode, stall).await {
                 failures.push(error);
@@ -1100,8 +1095,8 @@ async fn concurrent_callers_share_one_recovery_and_both_answer_truthfully() {
             "concurrent callers must share one recovery session open; entries={entries:?}"
         );
         assert_eq!(
-            restores, 1,
-            "concurrent callers must share one sibling restore; entries={entries:?}"
+            restores, 0,
+            "recovery must not index the sibling again; entries={entries:?}"
         );
         let _ = count_session_closes(&entries);
     }
@@ -1228,7 +1223,8 @@ async fn run_keyless_index_folder_joining_recovery(force_slow_recovery: bool) {
     let _autospawn = stel_surface_env::EnvVarGuard::set("SYMFORGE_DAEMON_AUTOSPAWN", "on");
     // Default run has the recovery delay seam OFF and exercises the normal
     // dead-endpoint recovery path. Only the explicitly forced variant below
-    // holds shared recovery past the reader's 2500 ms budget; keyless
+    // holds shared recovery past the 2500 ms a reader gives a stalled daemon.
+    // The replacement has another port, so the readers wait it out; keyless
     // index_folder joins that recovery by design (30 s write budget).
     let _recovery_delay = if force_slow_recovery {
         stel_surface_env::EnvVarGuard::set(
@@ -1326,9 +1322,10 @@ async fn run_keyless_index_folder_joining_recovery(force_slow_recovery: bool) {
             bounded_timeouts.push(index);
         }
     }
-    if force_slow_recovery && bounded_timeouts.is_empty() {
-        failures
-            .push("forced recovery delay did not exercise a bounded retryable refusal".to_string());
+    if force_slow_recovery && !bounded_timeouts.is_empty() {
+        failures.push(format!(
+            "sibling reads {bounded_timeouts:?} gave up although another daemon was recorded"
+        ));
     }
     let recovery_retry = if bounded_timeouts.is_empty() {
         None
@@ -1389,7 +1386,7 @@ async fn keyless_index_folder_joining_recovery_has_no_lock_inversion_and_complet
 }
 
 #[tokio::test]
-async fn keyless_index_folder_forced_slow_recovery_keeps_truthful_refusal_and_completes() {
+async fn keyless_index_folder_forced_slow_recovery_is_waited_for_and_completes() {
     run_keyless_index_folder_joining_recovery(true).await;
 }
 

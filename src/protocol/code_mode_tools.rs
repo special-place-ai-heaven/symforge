@@ -986,41 +986,47 @@ impl SymForgeServer {
                 };
 
             let first_session = daemon_lock.read().await.clone();
-            if selector.is_none()
-                && let Some(expected) = pinned_project_id.as_deref()
-                && let Some(refusal) = first_session
-                    .active_project_refusal(expected, crate::daemon::ACTIVE_PROJECT_CHECK_TIMEOUT)
-                    .await
-            {
-                return Ok(
-                    ResultStatus::new(OutcomeClass::InvalidRequest).into_call_tool_result(refusal)
-                );
-            }
+            let expected = pinned_project_id.as_deref().filter(|_| selector.is_none());
             let context = request_context.clone();
             let operator_tools = current_operator_tools();
-            let (first_outcome, first_mutation_started) = run_against_daemon(
-                self,
-                first_session.clone(),
-                exec_req.clone(),
-                pinned_project_id.clone(),
-                selector.clone(),
-                context.clone(),
-                operator_tools.clone(),
-            )
-            .await?;
-            if input_required_pending(&request_context) {
-                return Ok(confirmation_pending_result());
-            }
+            let transport_err = match first_session
+                .check_before_script(expected, crate::daemon::ACTIVE_PROJECT_CHECK_TIMEOUT)
+                .await
+            {
+                crate::daemon::ScriptStart::Refused(refusal) => {
+                    return Ok(ResultStatus::new(OutcomeClass::InvalidRequest)
+                        .into_call_tool_result(refusal));
+                }
+                // The script starts once, on the recovered session below: a nested
+                // call cannot recover for the calls around it.
+                crate::daemon::ScriptStart::Unreachable(error) => error,
+                crate::daemon::ScriptStart::Ready => {
+                    let (first_outcome, first_mutation_started) = run_against_daemon(
+                        self,
+                        first_session.clone(),
+                        exec_req.clone(),
+                        pinned_project_id.clone(),
+                        selector.clone(),
+                        context.clone(),
+                        operator_tools.clone(),
+                    )
+                    .await?;
+                    if input_required_pending(&request_context) {
+                        return Ok(confirmation_pending_result());
+                    }
 
-            let Some(transport_err) = is_transport_failure(&first_outcome) else {
-                self.note_daemon_recovered();
-                return render_execute_call_result(first_outcome);
+                    let Some(transport_err) = is_transport_failure(&first_outcome) else {
+                        self.note_daemon_recovered();
+                        return render_execute_call_result(first_outcome);
+                    };
+
+                    if first_mutation_started {
+                        self.note_daemon_failure(first_session.base_url(), transport_err);
+                        return render_execute_call_result(first_outcome);
+                    }
+                    transport_err
+                }
             };
-
-            if first_mutation_started {
-                self.note_daemon_failure(first_session.base_url(), transport_err);
-                return render_execute_call_result(first_outcome);
-            }
 
             self.note_daemon_failure(first_session.base_url(), transport_err);
 
@@ -1051,8 +1057,9 @@ impl SymForgeServer {
                 self.ensure_local_index().await;
                 self.restore_local_project_evidence();
             } else {
-                let recovery_budget = daemon_lock.read().await.recovery_read_wait();
-                let recovery = self.wait_for_daemon_recovery(false, recovery_budget).await;
+                let (recovery, recovery_budget) = self
+                    .wait_for_daemon_read_recovery(false, &first_session)
+                    .await;
                 match recovery {
                     Ok(super::DaemonRecoveryOutcome::Reconnected) => {
                         self.note_daemon_recovered();

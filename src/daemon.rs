@@ -1261,6 +1261,17 @@ impl std::fmt::Display for DaemonStopping {
 
 impl std::error::Error for DaemonStopping {}
 
+/// Turn the stopping daemon's refusal into the typed [`DaemonStopping`].
+async fn refuse_stopping_daemon(response: reqwest::Response) -> anyhow::Result<reqwest::Response> {
+    if response.status() != StatusCode::SERVICE_UNAVAILABLE {
+        return Ok(response);
+    }
+    if response.text().await.unwrap_or_default() == DAEMON_STOPPING_BODY {
+        return Err(DaemonStopping.into());
+    }
+    anyhow::bail!("503 Service Unavailable")
+}
+
 fn daemon_auth_error(status: StatusCode) -> (StatusCode, String) {
     let message = if status == StatusCode::SERVICE_UNAVAILABLE {
         DAEMON_STOPPING_BODY
@@ -1275,6 +1286,36 @@ pub struct OpenProjectRequest {
     pub project_root: String,
     pub client_name: String,
     pub pid: Option<u32>,
+}
+
+/// What a reconnecting client had open in its last session.
+#[derive(Default, Deserialize, Serialize)]
+struct PreviousProjects {
+    /// Become #1117 unbound records: nothing loads until a call names one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    known_roots: Vec<String>,
+    /// Opened and made active; home when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_root: Option<String>,
+}
+
+/// The `/v1/sessions/open` body: [`OpenProjectRequest`] and what to restore.
+#[derive(Deserialize, Serialize)]
+struct OpenSessionRequest {
+    #[serde(flatten)]
+    open: OpenProjectRequest,
+    #[serde(flatten)]
+    previous: PreviousProjects,
+}
+
+#[derive(Deserialize, Serialize)]
+struct OpenSessionResponse {
+    #[serde(flatten)]
+    opened: OpenProjectResponse,
+    /// The session's active project once `previous` is restored. A daemon that
+    /// does not know that field leaves this out.
+    #[serde(default)]
+    active_project_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -1315,6 +1356,16 @@ impl std::fmt::Display for ActiveProjectMoved {
 }
 
 impl std::error::Error for ActiveProjectMoved {}
+
+/// What the daemon said before a script starts.
+#[derive(Debug)]
+pub(crate) enum ScriptStart {
+    Ready,
+    /// The text to answer with; nothing was run.
+    Refused(String),
+    /// The daemon is gone or stopping: recover before the script starts.
+    Unreachable(String),
+}
 
 async fn refuse_unexpected_active_project(
     State(state): State<SharedDaemonState>,
@@ -2063,6 +2114,92 @@ impl DaemonState {
             &request,
             &binding.canonical_root,
         )
+    }
+
+    /// [`Self::open_project_session`] for a client that had other projects open.
+    fn open_session_with_projects(
+        &self,
+        request: OpenSessionRequest,
+    ) -> anyhow::Result<OpenSessionResponse> {
+        let opened = self.open_project_session(request.open)?;
+        match self.restore_projects(&opened, &request.previous) {
+            Ok(active) => Ok(OpenSessionResponse {
+                opened,
+                active_project_id: Some(active),
+            }),
+            Err(error) => {
+                self.close_session(&opened.session_id);
+                Err(error)
+            }
+        }
+    }
+
+    /// Hand the new session its previous projects and return its active one. A
+    /// project that is already loaded is joined, never reloaded.
+    fn restore_projects(
+        &self,
+        opened: &OpenProjectResponse,
+        previous: &PreviousProjects,
+    ) -> anyhow::Result<String> {
+        let session_id = opened.session_id.as_str();
+        let bindings: Vec<RootBinding> = previous
+            .known_roots
+            .iter()
+            .filter_map(|root| {
+                match crate::protocol::tools::resolve_explicit_index_folder_root(Path::new(root)) {
+                    RootResolution::Bound(binding) => Some(binding),
+                    RootResolution::Unbound { .. } => {
+                        tracing::warn!(root, "a project of the previous session is not openable");
+                        None
+                    }
+                }
+            })
+            .collect();
+        if let Some(session) = self.sessions.write().get_mut(session_id) {
+            for binding in bindings {
+                let id = binding.root_id.0.clone();
+                if session.working_set.read().get(&id).is_some() {
+                    continue;
+                }
+                let project_name = binding
+                    .canonical_root
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("project")
+                    .to_string();
+                session.unbound_projects.insert(
+                    id,
+                    UnboundProject {
+                        project_name,
+                        binding,
+                    },
+                );
+            }
+        }
+
+        let Some(active_root) = previous.active_root.as_deref() else {
+            return Ok(opened.project_id.clone());
+        };
+        let RootResolution::Bound(binding) =
+            crate::protocol::tools::resolve_explicit_index_folder_root(Path::new(active_root))
+        else {
+            anyhow::bail!("the active project {active_root} cannot be opened again");
+        };
+        let project_id = &binding.root_id.0;
+        if *project_id != opened.project_id {
+            let gate = self.project_open_gate(project_id);
+            let opening = gate.read();
+            let (slot, _) = self.ensure_project_slot_for_binding(session_id, &binding)?;
+            drop(opening);
+            slot.activate();
+            anyhow::ensure!(
+                self.add_project_to_session(session_id, project_id)
+                    .map_err(anyhow::Error::msg)?
+                    && self.set_active_project(session_id, project_id),
+                "session '{session_id}' closed before its active project was restored"
+            );
+        }
+        Ok(project_id.clone())
     }
 
     fn active_project_other_than(
@@ -3856,33 +3993,38 @@ impl DaemonSessionClient {
             self.project_name
         );
         let deadline = tokio::time::Instant::now() + DAEMON_RECOVERY_TOTAL_TIMEOUT;
-        let open_timeout = DAEMON_RECOVERY_SESSION_OPEN_TIMEOUT
-            .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
-        if open_timeout.is_zero() {
-            anyhow::bail!(
-                "daemon recovery exceeded its {} ms budget",
-                DAEMON_RECOVERY_TOTAL_TIMEOUT.as_millis()
-            );
-        }
-        let connect = connect_or_spawn_session_with_open_timeout_at(
+        let previous = PreviousProjects {
+            known_roots: self
+                .opened_roots
+                .lock()
+                .iter()
+                .map(|root| root.display().to_string())
+                .collect(),
+            active_root: self
+                .active_root
+                .lock()
+                .as_ref()
+                .map(|root| root.display().to_string()),
+        };
+        let connect = connect_or_spawn_session_with_timeouts_at(
             project_root,
             "mcp-stdio",
             Some(std::process::id()),
             &self.control_state_dir,
-            open_timeout,
+            DAEMON_RECOVERY_TOTAL_TIMEOUT,
+            DAEMON_RECOVERY_TOTAL_TIMEOUT,
+            previous,
         );
-        let new_client = match tokio::time::timeout_at(deadline, connect).await {
-            Ok(Ok(client)) => client,
+        let (new_client, restored) = match tokio::time::timeout_at(deadline, connect).await {
+            Ok(Ok(opened)) => opened,
             Ok(Err(error)) => return Err(error),
             Err(_) => anyhow::bail!("daemon recovery timed out opening a fresh session"),
         };
         let mut new_client = new_client.with_project_root(project_root.to_path_buf());
         new_client.activation_lane = std::sync::Arc::clone(&self.activation_lane);
-        let verify_deadline =
-            deadline.min(tokio::time::Instant::now() + DAEMON_RECOVERY_RESTORE_TIMEOUT);
         match tokio::time::timeout_at(
-            verify_deadline,
-            self.verify_reconnected_session(project_root, &new_client),
+            deadline,
+            self.verify_reconnected_session(project_root, &new_client, restored.as_deref()),
         )
         .await
         {
@@ -3900,15 +4042,14 @@ impl DaemonSessionClient {
         }
     }
 
-    /// How long a read waits for recovery. A daemon that stopped on purpose
-    /// removed its port file, so the wait then covers starting a new daemon and
-    /// restoring the projects instead of the short bound for a stalled one.
+    /// How long a read waits for recovery. While this client's own daemon is the
+    /// recorded one it is only stalled, and the wait is short. Otherwise that
+    /// daemon is gone, and the wait covers starting or joining the next one and
+    /// restoring the projects.
     pub(crate) fn recovery_read_wait(&self) -> Duration {
         match read_daemon_port_file_at(&self.control_state_dir) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                DAEMON_RECOVERY_WRITE_WAIT_BUDGET
-            }
-            _ => DAEMON_RECOVERY_WAIT_BUDGET,
+            Ok(port) if Some(port) == self.port() => DAEMON_RECOVERY_WAIT_BUDGET,
+            _ => DAEMON_RECOVERY_WRITE_WAIT_BUDGET,
         }
     }
 
@@ -3942,6 +4083,7 @@ impl DaemonSessionClient {
         &self,
         project_root: &Path,
         new_client: &DaemonSessionClient,
+        restored: Option<&str>,
     ) -> anyhow::Result<()> {
         // Task 8: home is immutable across reconnects — the fresh session
         // must resolve to the SAME deterministic project id, or something
@@ -3956,6 +4098,27 @@ impl DaemonSessionClient {
             );
         }
 
+        if let Some(restored) = restored {
+            let active = self.active_root.lock().clone();
+            let expected = match &active {
+                Some(root) => project_key(&canonical_project_root(root)?),
+                None => new_client.project_id.clone(),
+            };
+            anyhow::ensure!(
+                restored == expected,
+                "reconnect restored active project {restored} instead of {expected}; refusing to serve"
+            );
+            for root in self.opened_roots.lock().iter() {
+                new_client.record_opened_root(root.clone());
+            }
+            if let Some(active) = active {
+                new_client.record_opened_root(active.clone());
+                new_client.record_active_root(active);
+            }
+            return Ok(());
+        }
+
+        // The daemon does not restore on open (an older build).
         // Reopen every additively-opened sibling and verify each restores
         // with its deterministic id. A sibling that fails to reopen or
         // verifies to a different id fails the whole reconnect (fail closed:
@@ -4110,14 +4273,9 @@ impl DaemonSessionClient {
         } else {
             response
         };
-        if response.status() == StatusCode::SERVICE_UNAVAILABLE {
-            let body = response.text().await.unwrap_or_default();
-            if body == DAEMON_STOPPING_BODY {
-                return Err(DaemonStopping.into());
-            }
-            anyhow::bail!("daemon rejected tool '{tool_name}': 503 Service Unavailable");
-        }
-        let response = response
+        let response = refuse_stopping_daemon(response)
+            .await
+            .with_context(|| format!("daemon rejected tool '{tool_name}'"))?
             .error_for_status()
             .with_context(|| format!("daemon rejected tool '{tool_name}'"))?;
 
@@ -4205,39 +4363,54 @@ impl DaemonSessionClient {
         Ok(body)
     }
 
-    /// The refusal for a script that would run on `expected` while the daemon
-    /// session has another ACTIVE project, or while the daemon is too slow to
-    /// say. A daemon that cannot be reached is left to the script's own recovery,
-    /// which restores the project on the new session.
-    pub(crate) async fn active_project_refusal(
+    /// Ask the daemon before a script starts. `expected` is the project a script
+    /// without a selector would run on: it is refused while the daemon session
+    /// has another ACTIVE project, or while the daemon is too slow to say.
+    pub(crate) async fn check_before_script(
         &self,
-        expected: &str,
+        expected: Option<&str>,
         wait: Duration,
-    ) -> Option<String> {
-        let request = self
-            .http_client
-            .post(format!(
-                "{}/v1/sessions/{}/heartbeat",
-                self.base_url, self.session_id
-            ))
-            .header(EXPECTED_ACTIVE_PROJECT_HEADER, expected);
+    ) -> ScriptStart {
+        let request = self.http_client.post(format!(
+            "{}/v1/sessions/{}/heartbeat",
+            self.base_url, self.session_id
+        ));
+        let request = match expected {
+            Some(expected) => request.header(EXPECTED_ACTIVE_PROJECT_HEADER, expected),
+            None => request,
+        };
         let answer = apply_daemon_auth_header(request, self.auth_token.as_deref())
             .timeout(wait)
             .send()
             .await;
-        match answer {
-            Ok(response) => refuse_moved_active_project(response)
-                .await
-                .err()?
-                .downcast_ref()
-                .map(|moved| self.follow_active_project(moved)),
-            Err(error) if error.is_timeout() && !error.is_connect() => Some(format!(
-                "Error: project_routing: the daemon did not confirm within {} s that project \
-                 '{expected}' is still active. Nothing was run. Retry, or pass \
-                 project='{expected}' to run on it in any case.",
-                wait.as_secs()
-            )),
-            Err(_) => None,
+        let response = match answer {
+            Ok(response) => response,
+            Err(error) if error.is_timeout() && !error.is_connect() => {
+                return match expected {
+                    Some(expected) => ScriptStart::Refused(format!(
+                        "Error: project_routing: the daemon did not confirm within {} s that project \
+                         '{expected}' is still active. Nothing was run. Retry, or pass \
+                         project='{expected}' to run on it in any case.",
+                        wait.as_secs()
+                    )),
+                    None => ScriptStart::Ready,
+                };
+            }
+            Err(error) => return ScriptStart::Unreachable(error.to_string()),
+        };
+        let checked = match refuse_stopping_daemon(response).await {
+            Ok(response) => refuse_moved_active_project(response).await,
+            Err(error) => Err(error),
+        };
+        match checked {
+            Err(error) if error.is::<DaemonStopping>() => {
+                ScriptStart::Unreachable(error.to_string())
+            }
+            Err(error) => match error.downcast_ref() {
+                Some(moved) => ScriptStart::Refused(self.follow_active_project(moved)),
+                None => ScriptStart::Ready,
+            },
+            Ok(_) => ScriptStart::Ready,
         }
     }
 
@@ -4395,16 +4568,17 @@ impl Drop for DaemonStartLock {
 const DAEMON_SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// Recovery ceilings. A reader waits at most `DAEMON_RECOVERY_WAIT_BUDGET`
-/// for shared recovery before receiving a retryable not-run result, while the
-/// single-flight recovery task continues in the background. Session open and
-/// working-set restore each have their own bound, and old-session close is
-/// detached behind `SESSION_CLOSE_TIMEOUT` so it can never delay the retry.
+/// for shared recovery from a stalled daemon before receiving a retryable
+/// not-run result, while the single-flight recovery task continues in the
+/// background. Starting a daemon, session open and restore share one total
+/// bound, and old-session close is detached behind `SESSION_CLOSE_TIMEOUT` so it
+/// can never delay the retry.
 pub(crate) const DAEMON_RECOVERY_WAIT_BUDGET: Duration = Duration::from_millis(2500);
 pub(crate) const DAEMON_RECOVERY_WRITE_WAIT_BUDGET: Duration = Duration::from_secs(30);
 pub(crate) const DAEMON_RECOVERY_LOCK_WAIT: Duration = Duration::from_secs(5);
-const DAEMON_RECOVERY_SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
-const DAEMON_RECOVERY_RESTORE_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_RECOVERY_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a new daemon may take to answer when nobody waits on a recovery.
+const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The shared slot a daemon-proxy server keeps its CURRENT session in (a
 /// reconnect swaps the client inside it).
@@ -4487,7 +4661,7 @@ pub async fn connect_or_spawn_session(
 /// skipped; the daemon runtime itself is not.
 pub(crate) async fn ensure_daemon_running_for_unbound_connector() -> anyhow::Result<()> {
     let control_state_dir = process_control_state_dir()?;
-    let _ = ensure_daemon_running_at(control_state_dir).await?;
+    let _ = ensure_daemon_running_at(control_state_dir, DAEMON_READY_TIMEOUT).await?;
     Ok(())
 }
 
@@ -4552,7 +4726,8 @@ pub async fn connect_existing_session_at(
         },
         Err(_) => return Ok(None),
     };
-    let (opened, revision) = decode_daemon_session_open(response).await?;
+    let (OpenSessionResponse { opened, .. }, revision) =
+        decode_daemon_session_open(response).await?;
     if revision.is_err() || opened.project_id != expected_project_id {
         close_current_session(
             DaemonSessionClient::new_with_auth_token(
@@ -4593,23 +4768,30 @@ async fn connect_or_spawn_session_at(
     pid: Option<u32>,
     control_state_dir: &ControlStateDir,
 ) -> anyhow::Result<DaemonSessionClient> {
-    connect_or_spawn_session_with_open_timeout_at(
+    connect_or_spawn_session_with_timeouts_at(
         project_root,
         client_name,
         pid,
         control_state_dir,
+        DAEMON_READY_TIMEOUT,
         DAEMON_SESSION_OPEN_TIMEOUT,
+        PreviousProjects::default(),
     )
     .await
+    .map(|(client, _)| client)
 }
 
-async fn connect_or_spawn_session_with_open_timeout_at(
+/// Also returns the active project the daemon restored from `previous`, `None`
+/// from a daemon that cannot.
+async fn connect_or_spawn_session_with_timeouts_at(
     project_root: &Path,
     client_name: &str,
     pid: Option<u32>,
     control_state_dir: &ControlStateDir,
+    ready_timeout: Duration,
     open_timeout: Duration,
-) -> anyhow::Result<DaemonSessionClient> {
+    previous: PreviousProjects,
+) -> anyhow::Result<(DaemonSessionClient, Option<String>)> {
     // JSON carries project roots as UTF-8 strings. A lossy display string is
     // not an identity: on Unix two real roots can differ only by invalid bytes
     // that both render as U+FFFD. Refuse before daemon discovery/spawn rather
@@ -4623,35 +4805,58 @@ async fn connect_or_spawn_session_with_open_timeout_at(
         )
     })?;
     let expected_project_id = project_key(&canonical_project_root);
-    let (port, peer) = ensure_daemon_running_at(control_state_dir).await?;
-    let base_url = format!("http://127.0.0.1:{port}");
-    // Compatibility is checked after discovery: a stale Code Mode revision
-    // on a same-identity daemon is never grounds for process replacement.
-    check_daemon_code_query_revision(&peer.headers, &base_url)?;
     let http_client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(60))
         .build()
         .context("building reqwest client for connect_or_spawn_session")?;
-    // Resolve the token AFTER `ensure_daemon_running` so a freshly spawned
-    // daemon's persisted token file is already present (it is written before the
-    // port file). Env pin takes precedence; otherwise we read the token file.
-    let auth_token = resolve_daemon_auth_token_at(control_state_dir);
-    let open_request = http_client
-        .post(format!("{base_url}/v1/sessions/open"))
-        .timeout(open_timeout)
-        .json(&OpenProjectRequest {
+    let request = OpenSessionRequest {
+        open: OpenProjectRequest {
             project_root: project_root_text.to_string(),
             client_name: client_name.to_string(),
             pid,
-        });
-    let response = apply_daemon_auth_header(open_request, auth_token.as_deref())
-        .send()
-        .await
-        .context("opening daemon session")?
-        .error_for_status()
-        .context("daemon session open status")?;
-    let (opened, revision) = decode_daemon_session_open(response).await?;
+        },
+        previous,
+    };
+    let mut retried = false;
+    let (port, base_url, auth_token, response) = loop {
+        let (port, peer) = ensure_daemon_running_at(control_state_dir, ready_timeout).await?;
+        let base_url = format!("http://127.0.0.1:{port}");
+        // Compatibility is checked after discovery: a stale Code Mode revision
+        // on a same-identity daemon is never grounds for process replacement.
+        check_daemon_code_query_revision(&peer.headers, &base_url)?;
+        // Resolve the token AFTER `ensure_daemon_running` so a freshly spawned
+        // daemon's persisted token file is already present (it is written before the
+        // port file). Env pin takes precedence; otherwise we read the token file.
+        let auth_token = resolve_daemon_auth_token_at(control_state_dir);
+        let open_request = http_client
+            .post(format!("{base_url}/v1/sessions/open"))
+            .timeout(open_timeout)
+            .json(&request);
+        let response = apply_daemon_auth_header(open_request, auth_token.as_deref())
+            .send()
+            .await
+            .context("opening daemon session")?;
+        match refuse_stopping_daemon(response).await {
+            Err(error) if error.is::<DaemonStopping>() && !retried => {
+                retried = true;
+                wait_for_daemon_unrecorded_at(control_state_dir, port).await;
+            }
+            answer => {
+                let response = answer
+                    .and_then(|response| Ok(response.error_for_status()?))
+                    .context("daemon session open status")?;
+                break (port, base_url, auth_token, response);
+            }
+        }
+    };
+    let (
+        OpenSessionResponse {
+            opened,
+            active_project_id,
+        },
+        revision,
+    ) = decode_daemon_session_open(response).await?;
     if revision.is_err() || opened.project_id != expected_project_id {
         // The daemon already holds this session; close it before refusing so
         // it is not left to the reaper.
@@ -4681,7 +4886,7 @@ async fn connect_or_spawn_session_with_open_timeout_at(
         .await
         .and_then(|h| h.started_at_unix_secs);
 
-    Ok(DaemonSessionClient::new_with_auth_token(
+    let client = DaemonSessionClient::new_with_auth_token(
         base_url,
         opened.project_id,
         opened.session_id,
@@ -4690,12 +4895,24 @@ async fn connect_or_spawn_session_with_open_timeout_at(
         control_state_dir.clone(),
     )
     .with_project_root(canonical_project_root)
-    .with_daemon_started_at(daemon_started_at))
+    .with_daemon_started_at(daemon_started_at);
+    Ok((client, active_project_id))
+}
+
+/// A stopping daemon removes its record right after it starts to refuse. Give up
+/// after a few seconds; the next open then reports the refusal.
+async fn wait_for_daemon_unrecorded_at(control_state_dir: &ControlStateDir, port: u16) {
+    let deadline = tokio::time::Instant::now() + DAEMON_READY_TIMEOUT;
+    while read_daemon_port_file_at(control_state_dir).is_ok_and(|recorded| recorded == port)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 async fn decode_daemon_session_open(
     response: reqwest::Response,
-) -> anyhow::Result<(OpenProjectResponse, anyhow::Result<()>)> {
+) -> anyhow::Result<(OpenSessionResponse, anyhow::Result<()>)> {
     // Discovery and session open are separate requests. Recheck the peer that
     // actually opened the session. Return a decodable receipt even on mismatch
     // so the caller can close only the session it just opened.
@@ -4711,8 +4928,10 @@ async fn decode_daemon_session_open(
 
 async fn ensure_daemon_running_at(
     control_state_dir: &ControlStateDir,
+    ready_timeout: Duration,
 ) -> anyhow::Result<(u16, DaemonHealthProbe)> {
-    ensure_daemon_running_as(control_state_dir, &current_daemon_identity(), None).await
+    let identity = current_daemon_identity();
+    ensure_daemon_running_as(control_state_dir, &identity, None, ready_timeout).await
 }
 
 /// `symforge update`: make sure a daemon of `version`, running from the freshly
@@ -4753,8 +4972,13 @@ async fn ensure_installed_daemon_running_at(
             "a newer daemon ({newer}) owns this SymForge home"
         )));
     }
-    let (port, _) =
-        ensure_daemon_running_as(control_state_dir, &identity, Some(executable)).await?;
+    let (port, _) = ensure_daemon_running_as(
+        control_state_dir,
+        &identity,
+        Some(executable),
+        DAEMON_READY_TIMEOUT,
+    )
+    .await?;
     Ok(InstalledDaemon::Running {
         port,
         started: true,
@@ -4772,11 +4996,13 @@ pub(crate) enum InstalledDaemon {
 }
 
 /// Ensure a daemon matching `identity` is running, spawning `executable`
-/// (this process's own binary when `None`) if not.
+/// (this process's own binary when `None`) if not. A daemon being started gets
+/// `ready_timeout` to answer.
 async fn ensure_daemon_running_as(
     control_state_dir: &ControlStateDir,
     identity: &DaemonIdentity,
     executable: Option<&Path>,
+    ready_timeout: Duration,
 ) -> anyhow::Result<(u16, DaemonHealthProbe)> {
     if let Some((port, peer)) = daemon_peer_if_compatible_at(control_state_dir, identity).await? {
         tracing::debug!("daemon already running on port {port}");
@@ -4828,10 +5054,10 @@ async fn ensure_daemon_running_as(
         // deadlock parent (waiting for the child's port file) against child
         // (waiting for the lock).
         drop(lock);
-        wait_for_daemon_ready_at(control_state_dir, identity).await
+        wait_for_daemon_ready_at(control_state_dir, identity, ready_timeout).await
     } else {
         tracing::info!("start lock held by another process, waiting for daemon");
-        wait_for_daemon_ready_at(control_state_dir, identity).await
+        wait_for_daemon_ready_at(control_state_dir, identity, ready_timeout).await
     }
 }
 
@@ -4945,8 +5171,9 @@ async fn newer_recorded_daemon_version_at(
 async fn wait_for_daemon_ready_at(
     control_state_dir: &ControlStateDir,
     identity: &DaemonIdentity,
+    ready_timeout: Duration,
 ) -> anyhow::Result<(u16, DaemonHealthProbe)> {
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + ready_timeout;
     loop {
         if let Some(peer) = daemon_peer_if_compatible_at(control_state_dir, identity).await? {
             return Ok(peer);
@@ -7284,15 +7511,17 @@ async fn list_sessions_handler(
 async fn open_project_session_handler(
     State(state): State<SharedDaemonState>,
     headers: HeaderMap,
-    Json(request): Json<OpenProjectRequest>,
+    Json(request): Json<OpenSessionRequest>,
 ) -> Result<impl axum::response::IntoResponse, (StatusCode, String)> {
-    let _activity = authorize_daemon_request(&state, &headers).map_err(daemon_auth_error)?;
-    let state_for_load = Arc::clone(&state);
-    let response =
-        tokio::task::spawn_blocking(move || state_for_load.open_project_session(request))
-            .await
-            .map_err(internal_error)?
-            .map_err(bad_request)?;
+    let activity = authorize_daemon_request(&state, &headers).map_err(daemon_auth_error)?;
+    let response = tokio::task::spawn_blocking(move || {
+        // The load outlives a client that disconnects, and counts as use.
+        let _activity = activity;
+        state.open_session_with_projects(request)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(bad_request)?;
     Ok((code_query_revision_headers(), Json(response)))
 }
 
@@ -7578,10 +7807,26 @@ async fn call_tool_handler(
     State(state): State<SharedDaemonState>,
     headers: HeaderMap,
     AxumPath((session_id, tool_name)): AxumPath<(String, String)>,
-    Json(mut params): Json<serde_json::Value>,
+    Json(params): Json<serde_json::Value>,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    let activity = authorize_daemon_request(&state, &headers).map_err(daemon_auth_error)?;
+    tokio::spawn(async move {
+        // The call outlives a client that disconnects, and counts as use.
+        let _activity = activity;
+        run_tool_call(state, headers, session_id, tool_name, params).await
+    })
+    .await
+    .map_err(internal_error)?
+}
+
+async fn run_tool_call(
+    state: SharedDaemonState,
+    headers: HeaderMap,
+    session_id: String,
+    tool_name: String,
+    mut params: serde_json::Value,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
     use axum::response::IntoResponse;
-    let _activity = authorize_daemon_request(&state, &headers).map_err(daemon_auth_error)?;
     let accepts_evidence_set = headers
         .get(axum::http::header::ACCEPT)
         .is_some_and(|value| value == DAEMON_TOOL_EVIDENCE_TYPE);
@@ -8620,8 +8865,11 @@ async fn heartbeat_handler(
     State(state): State<SharedDaemonState>,
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
-) -> Result<Json<HeartbeatResponse>, StatusCode> {
-    check_daemon_token(&state, &headers)?;
+) -> Result<Json<HeartbeatResponse>, (StatusCode, String)> {
+    check_daemon_token(&state, &headers).map_err(daemon_auth_error)?;
+    if state.active_authenticated_requests.load(Ordering::Acquire) >= DAEMON_STOPPING {
+        return Err(daemon_auth_error(StatusCode::SERVICE_UNAVAILABLE));
+    }
     Ok(Json(state.heartbeat(&session_id)))
 }
 
@@ -12515,6 +12763,10 @@ mod tests {
             crate::protocol::daemon_error_definitely_not_sent(&error),
             "{error:#}"
         );
+        let start = client
+            .check_before_script(None, Duration::from_secs(10))
+            .await;
+        assert!(matches!(start, ScriptStart::Unreachable(_)), "{start:?}");
         assert_eq!(client.recovery_read_wait(), DAEMON_RECOVERY_WAIT_BUDGET);
 
         handle.reaper_task.abort();
@@ -12526,6 +12778,121 @@ mod tests {
             client.recovery_read_wait(),
             DAEMON_RECOVERY_WRITE_WAIT_BUDGET
         );
+        // Another client already recorded the next daemon.
+        std::fs::write(
+            test_daemon_path(daemon_home.path(), daemon_port_file_name()),
+            "1",
+        )
+        .expect("record another daemon");
+        assert_eq!(
+            client.recovery_read_wait(),
+            DAEMON_RECOVERY_WRITE_WAIT_BUDGET
+        );
+    }
+
+    /// #1115: a load that outlives its disconnected client still keeps the idle
+    /// daemon from stopping.
+    #[tokio::test]
+    async fn an_open_counts_as_use_after_its_client_disconnected() {
+        let daemon_home = TempDir::new().expect("daemon home");
+        let project = project_dir("symforge-open-disconnected");
+        let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let state = Arc::clone(&handle.state);
+        let root = canonical_project_root(project.path()).expect("canonical root");
+        let gate = state.project_open_gate(&project_key(&root));
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _opening = gate.write();
+            held.send(()).expect("report the held gate");
+            let _ = released.recv();
+        });
+        is_held.recv().expect("gate held");
+
+        let in_flight = || state.active_authenticated_requests.load(Ordering::Acquire);
+        let request = authed_client(&handle)
+            .post(format!("http://127.0.0.1:{}/v1/sessions/open", handle.port))
+            .json(&OpenProjectRequest {
+                project_root: root.display().to_string(),
+                client_name: "disconnected".to_string(),
+                pid: None,
+            })
+            .send();
+        let client = tokio::spawn(request);
+        while in_flight() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        client.abort();
+        let _ = client.await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(in_flight(), 1, "the running load must count as use");
+        assert!(!state.begin_idle_stop());
+
+        drop(release);
+        holder.join().expect("gate holder");
+        while in_flight() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = handle.shutdown_tx.send(());
+    }
+
+    /// #1115: a client that meets the stopping daemon first opens its session on
+    /// the next one instead of giving up on daemons.
+    #[tokio::test]
+    async fn a_session_open_refused_by_a_stopping_daemon_finds_the_next_one() {
+        let _env_lock = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let project = project_dir("symforge-open-while-stopping");
+        let next = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn the next daemon");
+        let port_file = test_daemon_path(daemon_home.path(), daemon_port_file_name());
+        let next_port = next.port.to_string();
+        let health = serde_json::to_value(next.state.health()).expect("health");
+        let opens = Arc::new(AtomicU64::new(0));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the stopping daemon");
+        std::fs::write(
+            &port_file,
+            listener.local_addr().expect("address").port().to_string(),
+        )
+        .expect("record the stopping daemon");
+        let refused = Arc::clone(&opens);
+        let stopping = Router::new()
+            .route(
+                "/health",
+                get(move || async move { (code_query_revision_headers(), Json(health)) }),
+            )
+            .route(
+                "/v1/sessions/open",
+                post(move || async move {
+                    refused.fetch_add(1, Ordering::Relaxed);
+                    std::fs::write(&port_file, next_port).expect("record the next daemon");
+                    daemon_auth_error(StatusCode::SERVICE_UNAVAILABLE)
+                }),
+            );
+        let stopping = tokio::spawn(async move { axum::serve(listener, stopping).await });
+
+        let session = match connect_or_spawn_session_at(
+            project.path(),
+            "open-while-stopping",
+            Some(std::process::id()),
+            &test_control_state(daemon_home.path()),
+        )
+        .await
+        {
+            Ok(session) => session,
+            Err(error) => panic!("open on the next daemon: {error:#}"),
+        };
+        assert_eq!(session.port(), Some(next.port));
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+        assert_eq!(next.state.health().session_count, 1);
+        stopping.abort();
+        let _ = next.shutdown_tx.send(());
     }
 
     #[test]
@@ -13662,6 +14029,94 @@ mod tests {
             .project_name
             .clone();
         (id, name)
+    }
+
+    /// #1115: a new session gets the previous one's projects without loading any
+    /// but the active one, which is joined as it is when another session has it.
+    #[test]
+    fn a_reopened_session_restores_the_active_project_and_only_records_the_others() {
+        let state = DaemonState::new();
+        let home = project_dir("symforge-restore-home");
+        let active = project_dir("symforge-restore-active");
+        let sibling = project_dir("symforge-restore-sibling");
+        std::fs::write(sibling.path().join("src").join("s.rs"), "fn s() {}\n").expect("source");
+        let other = idle_open(&state, active.path());
+        let generation = idle_generation(&state, &other.project_id);
+
+        let request = |active_root: &Path| {
+            serde_json::from_value::<OpenSessionRequest>(serde_json::json!({
+                "project_root": home.path().display().to_string(),
+                "client_name": "restore",
+                "pid": null,
+                "known_roots": [
+                    home.path().display().to_string(),
+                    active.path().display().to_string(),
+                    sibling.path().display().to_string(),
+                    home.path().join("missing").display().to_string(),
+                ],
+                "active_root": active_root.display().to_string(),
+            }))
+            .expect("request")
+        };
+        let reopened = state
+            .open_session_with_projects(request(active.path()))
+            .expect("reopen");
+        let session_id = reopened.opened.session_id.as_str();
+        assert_eq!(
+            reopened.active_project_id.as_deref(),
+            Some(other.project_id.as_str())
+        );
+        assert_eq!(
+            state.sessions.read()[session_id].active_project_id,
+            other.project_id
+        );
+        assert!(idle_is_open(&state, session_id, &other.project_id));
+        assert_eq!(idle_generation(&state, &other.project_id), generation);
+
+        let sibling_root = canonical_project_root(sibling.path()).expect("canonical sibling");
+        let sibling_id = project_key(&sibling_root);
+        assert!(!idle_is_open(&state, session_id, &sibling_id));
+        assert_eq!(state.sessions.read()[session_id].unbound_projects.len(), 1);
+        assert!(!state.projects.read().contains_key(&sibling_id));
+        let name = sibling_root.file_name().and_then(|name| name.to_str());
+        let runtime = state
+            .runtime_for_target(session_id, name)
+            .expect("the sibling opens by name");
+        assert_eq!(runtime.project_id, sibling_id);
+
+        let sessions = state.sessions.read().len();
+        assert!(
+            state
+                .open_session_with_projects(request(&home.path().join("missing")))
+                .is_err()
+        );
+        assert_eq!(
+            state.sessions.read().len(),
+            sessions,
+            "a session whose active project is gone must not stay"
+        );
+    }
+
+    /// The restore fields are optional on both sides of the wire.
+    #[test]
+    fn session_open_messages_stay_compatible_with_older_builds() {
+        let old_request = serde_json::json!({
+            "project_root": "/p", "client_name": "old", "pid": 7
+        });
+        let request: OpenSessionRequest =
+            serde_json::from_value(old_request.clone()).expect("an older client's request");
+        assert_eq!(serde_json::to_value(&request).unwrap(), old_request);
+
+        let old_response = serde_json::json!({
+            "project_id": "p", "session_id": "s", "project_name": "n",
+            "canonical_root": "/p", "session_count": 1
+        });
+        let mut response: OpenSessionResponse =
+            serde_json::from_value(old_response).expect("an older daemon's answer");
+        assert_eq!(response.active_project_id, None);
+        response.active_project_id = Some("p".to_string());
+        let sent = serde_json::to_value(&response).unwrap();
+        serde_json::from_value::<OpenProjectResponse>(sent).expect("read by an older client");
     }
 
     fn idle_backdate(state: &DaemonState, session_id: &str, project_id: &str) {
@@ -21461,9 +21916,10 @@ mod tests {
         let _env_lock = env_lock().await;
         let empty_home = TempDir::new().expect("empty home");
         let _env_guard = EnvVarGuard::set("SYMFORGE_HOME", empty_home.path());
-        let error = ensure_daemon_running_at(&test_control_state(empty_home.path()))
-            .await
-            .expect_err("no daemon + no spawn must error");
+        let error =
+            ensure_daemon_running_at(&test_control_state(empty_home.path()), DAEMON_READY_TIMEOUT)
+                .await
+                .expect_err("no daemon + no spawn must error");
         assert!(
             error.to_string().contains("auto-spawn is disabled"),
             "ensure_daemon_running must fail fast without spawning: {error}"
@@ -21485,9 +21941,14 @@ mod tests {
             executable_path: current_daemon_identity().executable_path,
         };
 
-        let error = ensure_daemon_running_as(&test_control_state(daemon_home.path()), &older, None)
-            .await
-            .expect_err("an older identity must not take over");
+        let error = ensure_daemon_running_as(
+            &test_control_state(daemon_home.path()),
+            &older,
+            None,
+            DAEMON_READY_TIMEOUT,
+        )
+        .await
+        .expect_err("an older identity must not take over");
 
         assert!(
             error.to_string().contains("newer symforge daemon"),
@@ -21904,18 +22365,20 @@ mod tests {
                 "a".to_string(),
             )
         };
-        let refusal = client(address.port())
-            .active_project_refusal("project-a", Duration::from_millis(500))
-            .await
-            .expect("a silent daemon must be refused");
-        assert!(refusal.contains("Nothing was run"), "{refusal}");
-        drop(listener);
-        assert_eq!(
-            client(address.port())
-                .active_project_refusal("project-a", Duration::from_secs(5))
-                .await,
-            None
+        let start = client(address.port())
+            .check_before_script(Some("project-a"), Duration::from_millis(500))
+            .await;
+        assert!(
+            matches!(&start, ScriptStart::Refused(refusal) if refusal.contains("Nothing was run")),
+            "{start:?}"
         );
+        drop(listener);
+        for expected in [Some("project-a"), None] {
+            let start = client(address.port())
+                .check_before_script(expected, Duration::from_secs(5))
+                .await;
+            assert!(matches!(start, ScriptStart::Unreachable(_)), "{start:?}");
+        }
     }
 
     /// Carried Slice 3 residual (T037 / 020:T072, frozen 028 edge case): a

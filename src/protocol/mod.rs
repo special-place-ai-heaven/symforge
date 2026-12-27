@@ -1576,6 +1576,28 @@ impl SymForgeServer {
         tokio::time::timeout(budget, wait).await.map_err(|_| ())
     }
 
+    /// Wait as a read does, and return the wait it was allowed. The bound is read
+    /// again when it runs out: a daemon can take back its record while it stops.
+    async fn wait_for_daemon_read_recovery(
+        &self,
+        skip_activation_lane: bool,
+        client: &crate::daemon::DaemonSessionClient,
+    ) -> (Result<DaemonRecoveryOutcome, ()>, Duration) {
+        let started = tokio::time::Instant::now();
+        let mut budget = client.recovery_read_wait();
+        loop {
+            let left = budget.saturating_sub(started.elapsed());
+            let recovery = self
+                .wait_for_daemon_recovery(skip_activation_lane, left)
+                .await;
+            let allowed = client.recovery_read_wait();
+            if recovery.is_ok() || allowed <= budget {
+                return (recovery, budget);
+            }
+            budget = allowed;
+        }
+    }
+
     /// Forward a tool call to the daemon. Returns:
     /// - `Some(result)` on success
     /// - `None` on connection failure (after one reconnect attempt), signalling
@@ -1833,7 +1855,12 @@ impl SymForgeServer {
         }
 
         let write_may_have_run = write_call && !first_definitely_not_sent;
-        if in_code_execute_attempt && (!write_call || !first_definitely_not_sent) {
+        if in_code_execute_attempt && !write_call && first_definitely_not_sent {
+            return Some(format!(
+                "Error: daemon_transport: {tool_name} was not run: the daemon connection was lost during code_execute. It is safe to call it again."
+            ));
+        }
+        if in_code_execute_attempt && !first_definitely_not_sent {
             return Some(format!(
                 "Error: daemon_transport: {tool_name} failed during its single code_execute attempt; outcome unknown (the operation may have run). Check repository state before attempting it again."
             ));
@@ -1922,14 +1949,17 @@ impl SymForgeServer {
         // only skips recovery's wait on the activation lane it already holds.
         let skip_recovery_activation_lane = tool_name == "index_folder"
             || (in_code_execute_attempt && tool_name == "checkpoint_now");
-        let recovery_budget = if write_call {
-            crate::daemon::DAEMON_RECOVERY_WRITE_WAIT_BUDGET
+        let (recovery, recovery_budget) = if write_call {
+            let budget = crate::daemon::DAEMON_RECOVERY_WRITE_WAIT_BUDGET;
+            let recovery = self
+                .wait_for_daemon_recovery(skip_recovery_activation_lane, budget)
+                .await;
+            (recovery, budget)
         } else {
-            daemon_lock.read().await.recovery_read_wait()
+            let client = daemon_lock.read().await.clone();
+            self.wait_for_daemon_read_recovery(skip_recovery_activation_lane, &client)
+                .await
         };
-        let recovery = self
-            .wait_for_daemon_recovery(skip_recovery_activation_lane, recovery_budget)
-            .await;
         match recovery {
             Ok(DaemonRecoveryOutcome::Reconnected) => {}
             Ok(DaemonRecoveryOutcome::Failed(reconnect_error)) => {

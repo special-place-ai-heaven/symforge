@@ -62,7 +62,7 @@ cc79c99d32aae0b565f0e3afe276405f86711fa4369f27886ad5b9b82e26c1be  codemode/runne
 
 371981b6ba6e25774abae058deec8ea039b3b01f067d08a83bea8c3879c06489  codemode/value.rs
 
-5146a8bb1bf52500fa99b015749c8a05f2e43bffd8602cecc6be18bb7f22b954  daemon.rs
+a1cf0d1b060921a0e27d3945c207ef83aef834fe43302f08ac261c089bb57bd4  daemon.rs
 
 30a0dc7038a6a194b2937adc667bf223f06f52779b2e49a28f8c111218bccb55  discovery/mod.rs
 
@@ -538,7 +538,7 @@ b3a33c9e3fe095810aaa6ffb6ba477dbe68811593ae687c28219078d1e2de0ff  protocol/ccr.r
 
 0f188f34cfe1bd81085893403ba646b994c1e29e5c3c514b737a33bd7c8aa3b2  protocol/claim_provenance.rs
 
-f7774a2f0c71bafcf9f8f2fb374e4d5634708ba96f19b1c8b9448ef5b84c9dcb  protocol/code_mode_tools.rs
+a1fb2bfa55fa0a56ed906090852ca67b660ea9089a7f16e50bcd1f1cd847958a  protocol/code_mode_tools.rs
 
 c0e9d9801b08df63b39366eb24fb8d0c69ee329f796c7a8c2c468b088b8785cd  protocol/conventions.rs
 
@@ -572,7 +572,7 @@ d0d7c6f216f3019eb748be589506fe132e876774e1a36499e92c54c68e436bb2  protocol/knowl
 
 fb8d3001da482e94e2232328d2319dfe03ca5862ba3f0ee52777d9ba7c364e5c  protocol/knowledge_search.rs
 
-86b5aa8dcfb317088fbafd870598976fd02eaae0d068de3d9d215d7992c4db2b  protocol/mod.rs
+25d19fc54540de72e1954908203f6920532838c8e887e92a0f21b039f5130f1a  protocol/mod.rs
 
 82d82bb30549478ff48a6efd671cf6e2a6abdf9f5bfb7a490fc38f232bf9654e  protocol/prompts.rs
 

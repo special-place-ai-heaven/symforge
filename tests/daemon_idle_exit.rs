@@ -1,6 +1,6 @@
-//! Issue #1115: a shared daemon whose client only sends heartbeats stops itself,
-//! and that client's next call works on a new daemon with the same active
-//! project. Everything runs in an isolated SYMFORGE_HOME.
+//! Issue #1115: a shared daemon whose clients only send heartbeats stops itself,
+//! and each client's next call works, whatever tool it uses, on one new daemon
+//! with the same active project. Everything runs in an isolated SYMFORGE_HOME.
 #![cfg(feature = "server")]
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -30,17 +30,30 @@ fn read_number(path: &Path) -> Option<u32> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-fn health_ok(port: u32) -> bool {
-    let Ok(mut stream) = TcpStream::connect(format!("127.0.0.1:{port}")) else {
-        return false;
-    };
+fn health(port: u32) -> Option<Value> {
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let request =
         format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     let mut response = String::new();
-    stream.write_all(request.as_bytes()).is_ok()
-        && stream.read_to_string(&mut response).is_ok()
-        && response.contains("\"daemon_version\"")
+    stream.write_all(request.as_bytes()).ok()?;
+    stream.read_to_string(&mut response).ok()?;
+    let health: Value = serde_json::from_str(response.split_once("\r\n\r\n")?.1).ok()?;
+    health["daemon_version"].is_string().then_some(health)
+}
+
+fn health_ok(port: u32) -> bool {
+    health(port).is_some()
+}
+
+/// Daemons of this home that started and have not ended, by its lifecycle log.
+fn running_daemons(home: &Path) -> i64 {
+    let log = std::fs::read_to_string(home.join("daemon").join("daemon.log")).unwrap_or_default();
+    let count = |text: &str| i64::try_from(log.matches(text).count()).expect("small count");
+    count("daemon start version=")
+        - count("daemon shutdown reason=already_running")
+        - count("daemon shutdown reason=start_failed")
+        - count("daemon stopped")
 }
 
 /// The pid and port of this home's daemon, if it answers.
@@ -74,7 +87,6 @@ struct Client {
     child: Child,
     stdin: ChildStdin,
     replies: Receiver<Value>,
-    home: PathBuf,
     next_id: u64,
 }
 
@@ -82,10 +94,18 @@ impl Drop for Client {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        // A daemon this client started may still be on its way up.
+    }
+}
+
+/// Ends this home's daemon. Declare it before the clients, so it drops last.
+struct DaemonGuard(PathBuf);
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        // A daemon a client started may still be on its way up.
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(5) {
-            if let Some((pid, port)) = live_daemon(&self.home) {
+            if let Some((pid, port)) = live_daemon(&self.0) {
                 kill(pid);
                 while health_ok(port) && started.elapsed() < Duration::from_secs(10) {
                     std::thread::sleep(Duration::from_millis(50));
@@ -130,7 +150,6 @@ impl Client {
             child,
             stdin,
             replies,
-            home: home.to_path_buf(),
             next_id: 0,
         };
         client.request(
@@ -174,6 +193,14 @@ impl Client {
             .unwrap_or_default()
             .to_string()
     }
+
+    /// Repeat a read until the daemon has the client's project ready.
+    fn warm(&mut self, symbol: &str) {
+        wait_until(REPLY_BOUND, symbol, || {
+            self.call("search_symbols", json!({ "query": symbol }))
+                .contains("main.rs")
+        });
+    }
 }
 
 fn checkout(root: &Path, name: &str, source: &str) -> PathBuf {
@@ -190,19 +217,36 @@ fn checkout(root: &Path, name: &str, source: &str) -> PathBuf {
 }
 
 #[test]
-fn a_daemon_with_only_heartbeats_stops_and_the_next_call_works_on_a_new_one() {
+fn a_daemon_with_only_heartbeats_stops_and_every_next_call_works_on_one_new_one() {
     let root = tempfile::tempdir().expect("temp root");
     let home = root.path().join("home");
     std::fs::create_dir_all(&home).expect("home");
     let first = checkout(root.path(), "first", "pub fn only_in_first() {}\n");
     let second = checkout(root.path(), "second", "pub fn beta_marker_function() {}\n");
+    let sibling = checkout(root.path(), "sibling", "pub fn sibling_marker() {}\n");
+    let read = checkout(root.path(), "read", "pub fn read_marker() {}\n");
+    let nested = checkout(root.path(), "nested", "pub fn nested_marker() {}\n");
+    let written = checkout(root.path(), "written", "pub fn anchor() {}\n");
     let files = ["pid", "port", "token"].map(|suffix| runtime_path(&home, suffix));
+    let _daemon = DaemonGuard(home.clone());
 
     let mut client = Client::start(&first, &home);
     wait_until(REPLY_BOUND, "a running daemon", || {
         live_daemon(&home).is_some()
     });
     let (old_pid, old_port) = live_daemon(&home).expect("running daemon");
+    let mut reader = Client::start(&read, &home);
+    reader.warm("read_marker");
+    let mut nester = Client::start(&nested, &home);
+    nester.warm("nested_marker");
+    let mut writer = Client::start(&written, &home);
+    writer.warm("anchor");
+    let sibling_path = sibling.display().to_string();
+    wait_until(REPLY_BOUND, "the sibling project", || {
+        client
+            .call("index_folder", json!({ "path": sibling_path, "add": true }))
+            .contains("Indexed")
+    });
     let second_path = second.display().to_string();
     wait_until(REPLY_BOUND, "the second project active", || {
         client
@@ -212,6 +256,8 @@ fn a_daemon_with_only_heartbeats_stops_and_the_next_call_works_on_a_new_one() {
     let search = json!({ "query": "beta_marker" });
     let before = client.call("search_symbols", search.clone());
     assert!(before.contains("beta_marker_function"), "{before}");
+    let sessions = health(old_port).expect("daemon health")["session_count"].clone();
+    assert_eq!(sessions, 4, "every client must use the shared daemon");
 
     wait_until(EXIT_BOUND, "the idle exit", || !health_ok(old_port));
     let log_path = home.join("daemon").join("daemon.log");
@@ -229,8 +275,57 @@ fn a_daemon_with_only_heartbeats_stops_and_the_next_call_works_on_a_new_one() {
         std::thread::sleep(Duration::from_millis(200));
     }
 
-    let after = client.call("search_symbols", search);
+    let (after, direct, plan, write) = std::thread::scope(|scope| {
+        let after = scope.spawn(|| client.call("search_symbols", search));
+        let direct = scope.spawn(|| {
+            let code = "search_symbols(query='read_marker')";
+            reader.call("code_execute", json!({ "code": code }))
+        });
+        let plan = scope.spawn(|| {
+            let code = "edit_plan(target='nested_marker')";
+            nester.call("code_execute", json!({ "code": code }))
+        });
+        let write = scope.spawn(|| {
+            writer.call(
+                "insert_symbol",
+                json!({
+                    "path": "main.rs",
+                    "name": "anchor",
+                    "content": "pub fn inserted_once() {}",
+                    "position": "after"
+                }),
+            )
+        });
+        (
+            after.join().expect("search"),
+            direct.join().expect("direct read in a script"),
+            plan.join().expect("nested tool in a script"),
+            write.join().expect("write"),
+        )
+    });
     assert!(after.contains("beta_marker_function"), "{after}");
-    let (new_pid, _) = live_daemon(&home).expect("a new daemon serves the call");
+    assert!(direct.contains("main.rs"), "{direct}");
+    assert!(
+        plan.contains("main.rs") && !plan.contains("daemon_transport"),
+        "{plan}"
+    );
+    let source = std::fs::read_to_string(written.join("main.rs")).expect("written source");
+    assert_eq!(source.matches("inserted_once").count(), 1, "{write}");
+
+    let (new_pid, new_port) = live_daemon(&home).expect("a new daemon serves the calls");
     assert_ne!(new_pid, old_pid);
+    let sessions = health(new_port).expect("daemon health")["session_count"].as_u64();
+    assert!(
+        sessions >= Some(4),
+        "a client recovered without the shared daemon: {sessions:?}"
+    );
+    wait_until(REPLY_BOUND, "exactly one daemon", || {
+        running_daemons(&home) == 1
+    });
+
+    let by_name = client.call(
+        "search_symbols",
+        json!({ "query": "sibling_marker", "project": "sibling" }),
+    );
+    assert!(by_name.contains("main.rs"), "{by_name}");
 }
