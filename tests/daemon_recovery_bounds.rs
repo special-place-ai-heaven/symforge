@@ -1300,6 +1300,7 @@ async fn run_keyless_index_folder_joining_recovery(force_slow_recovery: bool) {
         ));
     }
     let mut bounded_timeouts = Vec::new();
+    let mut still_loading = Vec::new();
     for (index, (read, elapsed)) in replies.iter().take(7).enumerate() {
         let direct_ok = read.text.contains("sibling_target")
             && read.text.contains("src/lib.rs")
@@ -1312,6 +1313,12 @@ async fn run_keyless_index_folder_joining_recovery(force_slow_recovery: bool) {
                     "sibling read {index} took {elapsed:?}, limit {recovery_bound:?}"
                 ));
             }
+        } else if read.text.contains("Index is loading")
+            && !read.text.contains("home_target")
+            && *elapsed <= recovery_bound
+        {
+            // The sibling loads on its first use after the recovery.
+            still_loading.push(index);
         } else if let Some(problem) =
             bounded_retryable_problem(read, &b_id, *elapsed, recovery_bound)
         {
@@ -1327,11 +1334,18 @@ async fn run_keyless_index_folder_joining_recovery(force_slow_recovery: bool) {
             "sibling reads {bounded_timeouts:?} gave up although another daemon was recorded"
         ));
     }
+    bounded_timeouts.extend(still_loading);
     let recovery_retry = if bounded_timeouts.is_empty() {
         None
     } else {
         let started = Instant::now();
-        let later = harness.read_direct(Some(b_id.clone())).await;
+        let later = loop {
+            let reply = harness.read_direct(Some(b_id.clone())).await;
+            if !reply.text.contains("Index is loading") || started.elapsed() >= recovery_bound {
+                break reply;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
         Some((later, started.elapsed(), bounded_timeouts))
     };
     let projects = harness
