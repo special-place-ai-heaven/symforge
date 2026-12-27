@@ -217,13 +217,19 @@ fn session_ttl_from_env() -> std::time::Duration {
 }
 
 /// Zombie-daemon guard: seconds without any AUTHENTICATED request before the
-/// daemon shuts itself down. Detached auto-spawn defaults to 600 seconds;
-/// an explicitly managed `symforge daemon` remains persistent unless this
-/// variable is set. Values are clamped to at least 60 seconds; `0` disables.
+/// daemon shuts itself down. Heartbeats do not count: they prove that a client
+/// process is alive, not that anyone uses the daemon (#1115). Detached
+/// auto-spawn defaults to 600 seconds; an explicitly managed `symforge daemon`
+/// remains persistent unless this variable is set. Values are clamped to at
+/// least 60 seconds; `0` disables.
 const DAEMON_IDLE_SHUTDOWN_ENV: &str = "SYMFORGE_DAEMON_IDLE_SHUTDOWN_SECS";
 // Snapshot-backed respawn costs milliseconds, so a short window is cheap:
 // zombies die within ~10 minutes of the last client's death.
 const DEFAULT_DAEMON_IDLE_SHUTDOWN_SECS: u64 = 600;
+/// Set in `active_authenticated_requests` once an idle daemon has decided to
+/// stop. One atomic holds both facts, so a request either counts before the
+/// decision and prevents it, or sees the bit and is refused before it runs.
+const DAEMON_STOPPING: u64 = 1 << 63;
 
 fn daemon_idle_shutdown_from_env() -> Option<std::time::Duration> {
     let value = std::env::var(DAEMON_IDLE_SHUTDOWN_ENV).ok()?;
@@ -421,10 +427,12 @@ pub struct DaemonState {
     /// Concurrency governor — limits parallel tool calls and enforces timeouts.
     governor: crate::sidecar::governor::RequestGovernor,
     hook_impact_governor: crate::sidecar::governor::RequestGovernor,
-    /// Epoch millis of the last completed AUTHENTICATED request — the idle-shutdown signal.
+    /// Epoch millis of the last AUTHENTICATED request other than a heartbeat —
+    /// the idle-shutdown signal.
     last_activity_at: AtomicU64,
     /// Authenticated handlers currently in flight. Idle shutdown must not cut
-    /// off active writes or long indexing requests.
+    /// off active writes or long indexing requests. [`DAEMON_STOPPING`] is the
+    /// top bit.
     active_authenticated_requests: AtomicU64,
     /// Notified by the reaper once the idle-shutdown window elapses;
     /// `run_daemon_until_shutdown` treats it like a shutdown signal.
@@ -1162,10 +1170,31 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     acc == 0
 }
 
+/// Authorize a request that counts as use of the daemon. A daemon that is
+/// already stopping answers 503: nothing ran, and the client finds or starts
+/// another one.
 fn authorize_daemon_request(
     state: &SharedDaemonState,
     headers: &HeaderMap,
 ) -> Result<AuthenticatedActivityGuard, StatusCode> {
+    check_daemon_token(state, headers)?;
+    state
+        .last_activity_at
+        .store(now_epoch_millis(), Ordering::Relaxed);
+    let before = state
+        .active_authenticated_requests
+        .fetch_add(1, Ordering::AcqRel);
+    let activity = AuthenticatedActivityGuard {
+        state: Arc::clone(state),
+    };
+    if before >= DAEMON_STOPPING {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(activity)
+}
+
+/// The token check alone, for heartbeats and the active-project check.
+fn check_daemon_token(state: &DaemonState, headers: &HeaderMap) -> Result<(), StatusCode> {
     // Fail-closed: the daemon always holds a token (see `DaemonState.auth_token`),
     // so there is no unauthenticated-allow path. A local process that cannot read
     // the 0o600 token file (and has no env pin) can no longer drive the daemon.
@@ -1194,24 +1223,34 @@ fn authorize_daemon_request(
     let expected_digest = crate::hash::digest(expected_token.as_bytes());
     let provided_digest = crate::hash::digest(provided_token.as_bytes());
     if constant_time_eq(&expected_digest, &provided_digest) {
-        // Idle-shutdown signal: only AUTHENTICATED traffic counts as activity,
-        // so unauthenticated probes cannot keep a zombie daemon alive.
-        state
-            .last_activity_at
-            .store(now_epoch_millis(), Ordering::Relaxed);
-        state
-            .active_authenticated_requests
-            .fetch_add(1, Ordering::Relaxed);
-        Ok(AuthenticatedActivityGuard {
-            state: Arc::clone(state),
-        })
+        Ok(())
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
 }
 
+/// The daemon refused a tool call because it is stopping: nothing ran. The body
+/// proves it, a bare 503 could come from anything between client and daemon.
+#[derive(Debug)]
+pub(crate) struct DaemonStopping;
+
+const DAEMON_STOPPING_BODY: &str = "symforge daemon is stopping; nothing was run";
+
+impl std::fmt::Display for DaemonStopping {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(DAEMON_STOPPING_BODY)
+    }
+}
+
+impl std::error::Error for DaemonStopping {}
+
 fn daemon_auth_error(status: StatusCode) -> (StatusCode, String) {
-    (status, "daemon authentication required".to_string())
+    let message = if status == StatusCode::SERVICE_UNAVAILABLE {
+        DAEMON_STOPPING_BODY
+    } else {
+        "daemon authentication required"
+    };
+    (status, message.to_string())
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1276,7 +1315,7 @@ async fn refuse_unexpected_active_project(
         .strip_prefix("/v1/sessions/")
         .and_then(|rest| rest.split('/').next());
     if let (Some(expected), Some(session_id)) = (expected, session_id)
-        && authorize_daemon_request(&state, request.headers()).is_ok()
+        && check_daemon_token(&state, request.headers()).is_ok()
         && let Some(moved) = state.active_project_other_than(session_id, expected)
     {
         return (StatusCode::CONFLICT, Json(moved)).into_response();
@@ -2232,6 +2271,32 @@ impl DaemonState {
             .read()
             .values()
             .any(|slot| slot.metadata.read().session_ids.is_empty())
+    }
+
+    /// Whether a project is loading or being changed. Such work can outlive the
+    /// request that started it.
+    fn has_running_project_work(&self) -> bool {
+        self.projects
+            .read()
+            .values()
+            .any(|slot| slot.mutation.is_locked() || slot.metadata.read().index_loading())
+    }
+
+    /// Refuse new requests from here on, unless one is in flight.
+    fn begin_idle_stop(&self) -> bool {
+        self.active_authenticated_requests
+            .compare_exchange(0, DAEMON_STOPPING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Resolves once the idle window has elapsed and new requests are refused.
+    async fn idle_stop_begun(&self) {
+        loop {
+            self.idle_shutdown.notified().await;
+            if self.begin_idle_stop() {
+                return;
+            }
+        }
     }
 
     /// Loaded projects that no session holds, with the time left before the
@@ -3822,6 +3887,18 @@ impl DaemonSessionClient {
         }
     }
 
+    /// How long a read waits for recovery. A daemon that stopped on purpose
+    /// removed its port file, so the wait then covers starting a new daemon and
+    /// restoring the projects instead of the short bound for a stalled one.
+    pub(crate) fn recovery_read_wait(&self) -> Duration {
+        match read_daemon_port_file_at(&self.control_state_dir) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                DAEMON_RECOVERY_WRITE_WAIT_BUDGET
+            }
+            _ => DAEMON_RECOVERY_WAIT_BUDGET,
+        }
+    }
+
     /// Human-readable project name for a known project id on this connection.
     pub(crate) fn project_name_for_id(&self, project_id: &str) -> String {
         if self.project_id == project_id {
@@ -4020,6 +4097,13 @@ impl DaemonSessionClient {
         } else {
             response
         };
+        if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+            let body = response.text().await.unwrap_or_default();
+            if body == DAEMON_STOPPING_BODY {
+                return Err(DaemonStopping.into());
+            }
+            anyhow::bail!("daemon rejected tool '{tool_name}': 503 Service Unavailable");
+        }
         let response = response
             .error_for_status()
             .with_context(|| format!("daemon rejected tool '{tool_name}'"))?;
@@ -6894,6 +6978,7 @@ pub async fn spawn_daemon_at(
 
     let owned_token = state.auth_token_for_cleanup();
     let cleanup_control_state_dir = control_state_dir.clone();
+    let cleanup_state = Arc::clone(&state);
     let server_task = tokio::spawn(async move {
         let shutdown_signal = async move {
             let _ = shutdown_rx.await;
@@ -6906,6 +6991,15 @@ pub async fn spawn_daemon_at(
             tracing::error!("daemon server error: {error}");
         }
 
+        // An idle stop has already removed the files. A successor may own them by
+        // now, with the same token when it is pinned.
+        if cleanup_state
+            .active_authenticated_requests
+            .load(Ordering::Acquire)
+            >= DAEMON_STOPPING
+        {
+            return;
+        }
         // Owner-checked: never delete a successor daemon's fresh runtime files.
         cleanup_daemon_runtime_files_if_owner_at(
             &cleanup_control_state_dir,
@@ -6953,6 +7047,13 @@ pub async fn spawn_daemon_at(
                 tracing::info!(dead, "session reaper closed sessions whose process exited");
             }
             if let Some(idle) = idle_shutdown_after {
+                // Counted as use, so the window restarts when the work ends and
+                // the snapshot write that follows a first build is not cut off.
+                if state.has_running_project_work() {
+                    state
+                        .last_activity_at
+                        .store(now_epoch_millis(), Ordering::Relaxed);
+                }
                 // An idle project's grace outlives the idle window: shutting
                 // down inside it would drop the index the grace keeps for reuse.
                 if state.active_authenticated_requests.load(Ordering::Relaxed) > 0
@@ -6968,7 +7069,7 @@ pub async fn spawn_daemon_at(
                         idle_fired = true;
                         tracing::info!(
                             idle_secs = idle_ms / 1000,
-                            "no authenticated activity within the idle window; requesting daemon shutdown"
+                            "no request but heartbeats within the idle window; requesting daemon shutdown"
                         );
                         state.idle_shutdown.notify_one();
                     }
@@ -7054,7 +7155,7 @@ pub async fn run_daemon_until_shutdown(bind_host: &str) -> anyhow::Result<()> {
                 tracing::info!("received SIGTERM, shutting down");
                 "sigterm"
             },
-            _ = idle_state.idle_shutdown.notified() => {
+            _ = idle_state.idle_stop_begun() => {
                 tracing::info!("idle-shutdown window elapsed, shutting down");
                 "idle_exit"
             },
@@ -7072,7 +7173,7 @@ pub async fn run_daemon_until_shutdown(bind_host: &str) -> anyhow::Result<()> {
                 tracing::info!("received Ctrl+C, shutting down");
                 "ctrl_c"
             },
-            _ = idle_state.idle_shutdown.notified() => {
+            _ = idle_state.idle_stop_begun() => {
                 tracing::info!("idle-shutdown window elapsed, shutting down");
                 "idle_exit"
             },
@@ -7082,6 +7183,18 @@ pub async fn run_daemon_until_shutdown(bind_host: &str) -> anyhow::Result<()> {
             },
         }
     };
+    // First, so that a client this daemon now refuses finds no record of it and
+    // starts a new one.
+    if shutdown_reason == "idle_exit"
+        && let Some(control_state_dir) = idle_state.control_state_dir.as_ref()
+    {
+        cleanup_daemon_runtime_files_if_owner_at(
+            control_state_dir,
+            handle.port,
+            std::process::id(),
+            &idle_state.auth_token_for_cleanup(),
+        );
+    }
     crate::observability::write_daemon_lifecycle(&format!(
         "daemon shutdown reason={shutdown_reason}"
     ));
@@ -8495,7 +8608,7 @@ async fn heartbeat_handler(
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
 ) -> Result<Json<HeartbeatResponse>, StatusCode> {
-    let _activity = authorize_daemon_request(&state, &headers)?;
+    check_daemon_token(&state, &headers)?;
     Ok(Json(state.heartbeat(&session_id)))
 }
 
@@ -12236,6 +12349,170 @@ mod tests {
         handle.reaper_task.abort();
         let _ = handle.shutdown_tx.send(());
         handle.server_task.await.expect("daemon server task");
+    }
+
+    /// #1115: a client that only sends heartbeats, or only asks which project
+    /// is active, does not use the daemon; a real request does.
+    #[tokio::test]
+    async fn daemon_idle_clock_ignores_heartbeats_and_counts_real_requests() {
+        let daemon_home = TempDir::new().expect("daemon home");
+        let project = project_dir("symforge-idle-heartbeat");
+        let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let state = Arc::clone(&handle.state);
+        let opened = state
+            .open_project_session(OpenProjectRequest {
+                project_root: project.path().display().to_string(),
+                client_name: "idle-heartbeat".to_string(),
+                pid: None,
+            })
+            .expect("open project");
+        let client = authed_client(&handle);
+        let base = format!("http://127.0.0.1:{}", handle.port);
+        state.last_activity_at.store(1, Ordering::Relaxed);
+
+        for expected in [None, Some(opened.project_id.as_str())] {
+            let mut beat = client.post(format!(
+                "{base}/v1/sessions/{}/heartbeat",
+                opened.session_id
+            ));
+            if let Some(expected) = expected {
+                beat = beat.header(EXPECTED_ACTIVE_PROJECT_HEADER, expected);
+            }
+            let beat: HeartbeatResponse = beat
+                .send()
+                .await
+                .expect("heartbeat")
+                .error_for_status()
+                .expect("heartbeat status")
+                .json()
+                .await
+                .expect("heartbeat body");
+            assert!(beat.known_session);
+            assert_eq!(state.last_activity_at.load(Ordering::Relaxed), 1);
+        }
+
+        client
+            .get(format!("{base}/v1/projects"))
+            .send()
+            .await
+            .expect("real request")
+            .error_for_status()
+            .expect("real request status");
+        assert!(state.last_activity_at.load(Ordering::Relaxed) > 1);
+
+        handle.reaper_task.abort();
+        let _ = handle.shutdown_tx.send(());
+        handle.server_task.await.expect("daemon server task");
+    }
+
+    /// #1115: a load that outlives its request keeps the daemon up, and the
+    /// idle window starts again when it ends.
+    #[tokio::test(start_paused = true)]
+    async fn daemon_idle_shutdown_waits_for_a_background_load() {
+        let _guard = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let _home = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+        let _idle = EnvVarGuard::set_str(DAEMON_IDLE_SHUTDOWN_ENV, "60");
+        let project = project_dir("symforge-idle-loading");
+
+        let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let state = Arc::clone(&handle.state);
+        let opened = state
+            .open_project_session(OpenProjectRequest {
+                project_root: project.path().display().to_string(),
+                client_name: "idle-loading".to_string(),
+                pid: None,
+            })
+            .expect("open project");
+        let slot = state.projects.read()[&opened.project_id].clone();
+        let bind = crate::live_index::index_lifecycle::activation::ProjectRuntimeHandle::bind;
+        let loading = LiveIndex::empty();
+        loading.mark_bootstrap_loading();
+        slot.metadata.write().index = bind(loading);
+        assert!(state.has_running_project_work());
+        let stale = || {
+            state
+                .last_activity_at
+                .store(now_epoch_millis().saturating_sub(60_001), Ordering::Relaxed)
+        };
+
+        stale();
+        tokio::time::advance(Duration::from_secs(15)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), state.idle_shutdown.notified())
+                .await
+                .is_err(),
+            "idle shutdown must wait for a running load"
+        );
+        assert!(
+            now_epoch_millis().saturating_sub(state.last_activity_at.load(Ordering::Relaxed))
+                < 60_000,
+            "a running load must restart the idle window"
+        );
+
+        slot.metadata.write().index = bind(LiveIndex::empty());
+        assert!(!state.has_running_project_work());
+        {
+            let _mutation = slot.mutation.lock();
+            assert!(state.has_running_project_work());
+        }
+        stale();
+        tokio::time::advance(Duration::from_secs(15)).await;
+        state.idle_shutdown.notified().await;
+
+        handle.reaper_task.abort();
+        let _ = handle.shutdown_tx.send(());
+        handle.server_task.await.expect("daemon server task");
+    }
+
+    /// #1115: the decision to stop loses to a request in flight, and a request
+    /// after it is refused unrun, which a client may safely send again. Files a
+    /// successor wrote with the same pinned token stay.
+    #[tokio::test]
+    async fn a_stopping_daemon_refuses_requests_as_not_run() {
+        let daemon_home = TempDir::new().expect("daemon home");
+        let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let state = Arc::clone(&handle.state);
+        let headers = bearer_headers(&state.auth_token);
+
+        let running = authorize_daemon_request(&state, &headers).expect("request in flight");
+        assert!(!state.begin_idle_stop());
+        drop(running);
+        assert!(state.begin_idle_stop());
+
+        let client = DaemonSessionClient::new_with_auth_token(
+            format!("http://127.0.0.1:{}", handle.port),
+            "project".to_string(),
+            "session".to_string(),
+            "project".to_string(),
+            Some(state.auth_token.clone()),
+            test_control_state(daemon_home.path()),
+        );
+        let error = client
+            .call_tool_value("status", serde_json::json!({}))
+            .await
+            .expect_err("a stopping daemon runs nothing");
+        assert!(
+            crate::protocol::daemon_error_definitely_not_sent(&error),
+            "{error:#}"
+        );
+        assert_eq!(client.recovery_read_wait(), DAEMON_RECOVERY_WAIT_BUDGET);
+
+        handle.reaper_task.abort();
+        let _ = handle.shutdown_tx.send(());
+        handle.server_task.await.expect("daemon server task");
+        assert!(test_daemon_path(daemon_home.path(), daemon_token_file_name()).exists());
+        cleanup_daemon_runtime_files_at(&test_control_state(daemon_home.path()));
+        assert_eq!(
+            client.recovery_read_wait(),
+            DAEMON_RECOVERY_WRITE_WAIT_BUDGET
+        );
     }
 
     #[test]

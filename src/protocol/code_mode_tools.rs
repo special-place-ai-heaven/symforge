@@ -1051,9 +1051,8 @@ impl SymForgeServer {
                 self.ensure_local_index().await;
                 self.restore_local_project_evidence();
             } else {
-                let recovery = self
-                    .wait_for_daemon_recovery(false, crate::daemon::DAEMON_RECOVERY_WAIT_BUDGET)
-                    .await;
+                let recovery_budget = daemon_lock.read().await.recovery_read_wait();
+                let recovery = self.wait_for_daemon_recovery(false, recovery_budget).await;
                 match recovery {
                     Ok(super::DaemonRecoveryOutcome::Reconnected) => {
                         self.note_daemon_recovered();
@@ -1118,6 +1117,7 @@ impl SymForgeServer {
                             &recovery_project.1,
                             &recovery_project.0,
                             "code_execute read",
+                            recovery_budget,
                         );
                         return render_daemon_recovery_error("daemon_recovery_timeout", message);
                     }

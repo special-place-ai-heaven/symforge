@@ -450,11 +450,14 @@ fn proxy_call_has_replay_key(tool_name: &str, value: &serde_json::Value) -> bool
 /// `index_folder` handler failure after opening/checkpointing a project).
 /// Resets, EOF, timeouts, and every HTTP status remain ambiguous and must
 /// never license a blind resend.
-fn daemon_error_definitely_not_sent(error: &anyhow::Error) -> bool {
+/// The one exception is [`crate::daemon::DaemonStopping`], the daemon's own
+/// statement that it refused the call before running it.
+pub(crate) fn daemon_error_definitely_not_sent(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
-        cause
-            .downcast_ref::<reqwest::Error>()
-            .is_some_and(reqwest::Error::is_connect)
+        cause.is::<crate::daemon::DaemonStopping>()
+            || cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_connect)
     })
 }
 
@@ -480,10 +483,11 @@ pub(crate) fn daemon_recovery_timeout_read_error(
     project_name: &str,
     project_id: &str,
     operation: &str,
+    waited: Duration,
 ) -> String {
     format!(
         "Error: daemon_recovery_timeout: project '{project_name}' ({project_id}) {operation} did not run: daemon recovery did not finish within {} ms. Retryable: retry after recovery completes; no HOME fallback was used.",
-        crate::daemon::DAEMON_RECOVERY_WAIT_BUDGET.as_millis()
+        waited.as_millis()
     )
 }
 
@@ -1921,7 +1925,7 @@ impl SymForgeServer {
         let recovery_budget = if write_call {
             crate::daemon::DAEMON_RECOVERY_WRITE_WAIT_BUDGET
         } else {
-            crate::daemon::DAEMON_RECOVERY_WAIT_BUDGET
+            daemon_lock.read().await.recovery_read_wait()
         };
         let recovery = self
             .wait_for_daemon_recovery(skip_recovery_activation_lane, recovery_budget)
@@ -1988,6 +1992,7 @@ impl SymForgeServer {
                     &recovery_project.1,
                     &recovery_project.0,
                     &format!("read '{tool_name}'"),
+                    recovery_budget,
                 ));
             }
         }
