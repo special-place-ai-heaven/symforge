@@ -691,6 +691,12 @@ fn path_volume(path: &Path) -> Option<[u8; 8]> {
     physical_root_key(path)?.first_chunk().copied()
 }
 
+/// Whether two [`physical_root_key`]s name different folders on one volume. Another
+/// volume at the path is a mount or unmount, not a replacement.
+fn root_keys_show_replacement(loaded: [u8; 16], current: [u8; 16]) -> bool {
+    loaded[..8] == current[..8] && loaded != current
+}
+
 /// Whether `root` was deleted, not just unreachable. An unplugged drive or an
 /// unmounted path is "not found" too, so the nearest folder that still exists
 /// must be on the volume the root was on.
@@ -802,12 +808,12 @@ impl SessionRecord {
                     };
                     if project.root_replaced {
                         return format!(
-                            "{id}{active} name={} root={root} state=root-replaced (another folder is at its root path; index_folder(path={root}) opens it)",
+                            "{id}{active} name={} root={root} state=root-replaced (another folder was at its root path when it was closed; index_folder(path={root}) opens the folder there now)",
                             project.project_name,
                         );
                     }
                     return format!(
-                        "{id}{active} name={} root={root} state=root-gone (its root folder no longer exists; if it is back, index_folder(path={root}) opens it again)",
+                        "{id}{active} name={} root={root} state=root-gone (its root folder was missing when it was closed; if it is back, index_folder(path={root}) opens it again)",
                         project.project_name,
                     );
                 }
@@ -850,8 +856,14 @@ impl SessionRecord {
                 .map(|(id, project)| (project.project_name.clone(), id.clone())),
         );
         known.sort();
+        let root_gone = |id: &str| {
+            self.unbound_projects
+                .get(id)
+                .is_some_and(|project| project.root_gone)
+        };
         let candidates = known
             .iter()
+            .filter(|(_, id)| !root_gone(id))
             .map(|(name, id)| format!("{name} ({id})"))
             .collect::<Vec<_>>()
             .join(", ");
@@ -859,11 +871,7 @@ impl SessionRecord {
             .into_iter()
             .filter(|(name, _)| name == selector)
             .map(|(_, id)| id)
-            .partition(|id| {
-                self.unbound_projects
-                    .get(id)
-                    .is_none_or(|project| !project.root_gone)
-            });
+            .partition(|id| !root_gone(id));
         if matches.is_empty() {
             matches.extend(gone.into_iter().next());
         }
@@ -2233,6 +2241,14 @@ impl DaemonState {
             self.next_session_id.fetch_add(1, Ordering::Relaxed)
         );
         let now = SystemTime::now();
+        // Only a replaced slot needs the write gate; other opens never wait for it.
+        if self.replaced_slot(project_id).is_some() {
+            let gate = self.project_open_gate(project_id);
+            let _closing = gate.write();
+            if !self.drop_replaced_slot(project_id) {
+                anyhow::bail!(REPLACED_ROOT_IN_USE);
+            }
+        }
         let slot = self.ensure_project_slot_for_session(&session_id, project_id, canonical_root)?;
 
         // The session id pins the winning slot before activation begins, so close
@@ -2810,7 +2826,9 @@ impl DaemonState {
     }
 
     /// Take a project whose root was deleted or `replaced` out of its sessions
-    /// and the registry; each session keeps a `root_gone` record. Returns `false`
+    /// and the registry; each session that had it open keeps a `root_gone` record.
+    /// One that only read it by path keeps none, so the next path read can load
+    /// the folder that is there then. Returns `false`
     /// and changes nothing when the project stays for now: a session joined it
     /// since the check, has its working set locked, or is still opening.
     /// The next sweep retries. The caller holds the project's open gate.
@@ -2851,17 +2869,19 @@ impl DaemonState {
             }
         }
         for (session_id, working_set) in &mut working_sets {
-            working_set.remove(project_id);
+            let was_open = working_set.remove(project_id).is_some();
             let Some(session) = sessions.get_mut(*session_id) else {
                 continue;
             };
-            session.unbound_projects.insert(
-                project_id.to_string(),
-                UnboundProject {
-                    root_replaced: replaced,
-                    ..project.unbound(true)
-                },
-            );
+            if was_open {
+                session.unbound_projects.insert(
+                    project_id.to_string(),
+                    UnboundProject {
+                        root_replaced: replaced,
+                        ..project.unbound(true)
+                    },
+                );
+            }
             session.servers.remove(project_id);
             session.read_path_servers.remove(project_id);
             session.project_last_used.write().remove(project_id);
@@ -2995,7 +3015,8 @@ impl DaemonState {
 
     /// When the project was last used, or `None` while it must stay: it is active
     /// or home in a session, a call, load or mutation is using it, a session is
-    /// still opening it, or it was used within [`MEMORY_CEILING_MIN_IDLE`].
+    /// still opening it, its index is loading or verifying a restored snapshot, or
+    /// it was used within [`MEMORY_CEILING_MIN_IDLE`].
     fn evictable_last_use(
         project_id: &str,
         slot: &ProjectSlot,
@@ -3012,6 +3033,13 @@ impl DaemonState {
         let project = slot.metadata.read();
         // A member session without a server for the project is still opening it.
         if project.load_in_flight()
+            || project
+                .index
+                .data_plane()
+                .published_generation()
+                .health
+                .status
+                == live_index::PublishedIndexStatus::Loading
             || !project.session_ids.iter().all(|session_id| {
                 sessions.get(session_id).is_some_and(|session| {
                     session.servers.contains_key(project_id)
@@ -3030,6 +3058,32 @@ impl DaemonState {
             .max(project.background_load.finished_at.load(Ordering::Relaxed));
         let idle = Duration::from_millis(now_epoch_millis().saturating_sub(last_used));
         (idle >= MEMORY_CEILING_MIN_IDLE).then_some(last_used)
+    }
+
+    /// The loaded slot, if another folder is at its root's path now. Reads the
+    /// filesystem with no daemon-map lock held.
+    fn replaced_slot(&self, project_id: &str) -> Option<Arc<ProjectSlot>> {
+        let slot = self.projects.read().get(project_id).cloned()?;
+        slot.root_is_replaced().then_some(slot)
+    }
+
+    /// Drop the project's slot if its root was replaced: it can never serve the
+    /// new folder. Returns `false` when that slot has to stay for now. The caller
+    /// holds the project's open gate for writing.
+    fn drop_replaced_slot(&self, project_id: &str) -> bool {
+        let Some(slot) = self.replaced_slot(project_id) else {
+            return true;
+        };
+        if !self.detach_deleted_root(project_id, &slot, true) {
+            return !self
+                .projects
+                .read()
+                .get(project_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &slot));
+        }
+        slot.stop();
+        self.gc_orphaned_bases();
+        true
     }
 
     /// The answer for a call without `project` whose active project was dropped
@@ -3108,6 +3162,8 @@ impl DaemonState {
                     .div_ceil(60);
                 let unloads = if minutes_left == 0 {
                     "unloads at the next reaper sweep".to_string()
+                } else if self.memory_ceiling_bytes.is_some() {
+                    format!("unloads in at most {minutes_left}m")
                 } else {
                     format!("unloads in {minutes_left}m")
                 };
@@ -3431,7 +3487,7 @@ impl DaemonState {
         }
         let gate = self.project_open_gate(&binding.root_id.0);
         let Some(_opening) = gate.try_write() else {
-            return Ok(INDEX_FOLDER_LOADING.to_string());
+            return Ok(PROJECT_GATE_BUSY.to_string());
         };
         if self
             .projects
@@ -3440,6 +3496,10 @@ impl DaemonState {
             .is_some_and(|slot| slot.metadata.read().load_in_flight())
         {
             return Ok(INDEX_FOLDER_LOADING.to_string());
+        }
+        // Before the idempotency record: a retry with the same key must run.
+        if !self.drop_replaced_slot(&binding.root_id.0) {
+            return Ok(REPLACED_ROOT_IN_USE.to_string());
         }
         let target_root = &binding.canonical_root;
 
@@ -3490,16 +3550,6 @@ impl DaemonState {
             }
             None => (None, None),
         };
-
-        // A slot that loaded another folder at this path cannot take the new one.
-        let loaded = self.projects.read().get(&binding.root_id.0).cloned();
-        if let Some(slot) = loaded
-            && slot.root_is_replaced()
-            && self.detach_deleted_root(&binding.root_id.0, &slot, true)
-        {
-            slot.stop();
-            self.gc_orphaned_bases();
-        }
 
         match self.open_project_for_session(session_id, &binding) {
             Ok(mut output) => {
@@ -3964,13 +4014,12 @@ impl DaemonState {
         target_id: &str,
         server: SymForgeServer,
     ) -> Result<SessionRuntime, String> {
-        let slot = self
+        let (slot, in_flight) = self
             .projects
             .read()
             .get(target_id)
-            .cloned()
+            .map(|slot| (Arc::clone(slot), slot.begin_use()))
             .ok_or_else(|| format!("project '{target_id}' is not loaded in the daemon"))?;
-        let in_flight = slot.begin_use();
         let project_meta = slot.metadata.read();
         // C4c typed acquisition: dispatch requires the project's admission
         // slot to still be the live occupancy of its key. A project the
@@ -4174,7 +4223,7 @@ impl DaemonState {
         let gate = self.project_open_gate(project_id);
         let opening = gate
             .try_read_for(PROJECT_GATE_WAIT)
-            .ok_or_else(|| CodeBackendError::refusal("project_routing", INDEX_FOLDER_LOADING))?;
+            .ok_or_else(|| CodeBackendError::refusal("project_routing", PROJECT_GATE_BUSY))?;
         let (slot, _) = self
             .ensure_project_slot_for_binding(session_id, binding, None)
             .map_err(|error| {
@@ -4923,7 +4972,7 @@ impl DaemonSessionClient {
         let deadline = tokio::time::Instant::now() + SESSION_OPEN_COLD_INDEX_BUDGET;
         loop {
             let response = self.call_tool_value("index_folder", params.clone()).await?;
-            if response != INDEX_FOLDER_LOADING {
+            if response != INDEX_FOLDER_LOADING && response != PROJECT_GATE_BUSY {
                 return Ok(response);
             }
             let next = tokio::time::Instant::now() + Duration::from_millis(200);
@@ -7039,13 +7088,13 @@ impl ProjectSlot {
         (counts.content_bytes + counts.references * 48 + counts.trigram_entries * 16) as u64
     }
 
-    /// Whether another folder is at the root's path now. A failed observation
-    /// is not a difference.
+    /// Whether another folder on the same volume is at the root's path now. A
+    /// failed observation is not a difference.
     fn root_is_replaced(&self) -> bool {
         let root = self.metadata.read().canonical_root.clone();
         self.root_key
             .zip(physical_root_key(&root))
-            .is_some_and(|(loaded, current)| loaded != current)
+            .is_some_and(|(loaded, current)| root_keys_show_replacement(loaded, current))
     }
 
     fn activate(&self) {
@@ -7423,7 +7472,13 @@ fn bootstrap_project_index(
 /// inside it and open exactly as before; a large one opens `Loading`.
 const SESSION_OPEN_COLD_INDEX_BUDGET: Duration = Duration::from_secs(5);
 
+const REPLACED_ROOT_IN_USE: &str = "Error: root_replaced: the root folder was replaced by another folder at the same path, and the old copy is still in use. Nothing was indexed. Retry the same call shortly.";
+
 const INDEX_FOLDER_LOADING: &str = "Index is loading... This checkout is already being indexed. No second build was started. Check status and retry the same call shortly.";
+
+/// The project's open gate is held: an open, reload or unload is running. The
+/// `Index is loading` start marks the answer as retryable for every caller.
+const PROJECT_GATE_BUSY: &str = "Index is loading... This project is being opened or unloaded. Nothing was run. Retry the same call shortly.";
 
 /// Whether the index handed back by a bootstrap has been loaded, or is a
 /// placeholder a background task is still filling.
@@ -11611,7 +11666,7 @@ mod code_query_revision_tests {
     }
 
     #[tokio::test]
-    async fn reconnect_retries_only_the_exact_loading_reply() {
+    async fn reconnect_retries_only_the_exact_loading_replies() {
         let home = TempDir::new().unwrap();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = Arc::clone(&calls);
@@ -11622,7 +11677,8 @@ mod code_query_revision_tests {
                 async move {
                     match attempt {
                         0 => INDEX_FOLDER_LOADING,
-                        1 => "Indexed 1 files\nproject_id=sibling",
+                        1 => PROJECT_GATE_BUSY,
+                        2 => "Indexed 1 files\nproject_id=sibling",
                         _ => "Index is loading... different response",
                     }
                 }
@@ -11647,7 +11703,7 @@ mod code_query_revision_tests {
             .await
             .unwrap();
         assert_eq!(other, "Index is loading... different response");
-        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 4);
         server.abort();
     }
 
@@ -15872,7 +15928,7 @@ mod tests {
                 .runtime_for_target(session_id, Some(selector))
                 .err()
                 .expect("an index_folder in flight owns the project");
-            assert!(refused.contains(INDEX_FOLDER_LOADING), "{refused}");
+            assert!(refused.contains(PROJECT_GATE_BUSY), "{refused}");
             drop(indexing);
 
             idle_parallel_runtimes(&state, session_id, selector);
@@ -15912,7 +15968,7 @@ mod tests {
             drop(stopping);
             assert_eq!(unload.join().unwrap(), 1);
             assert!(
-                early.is_some_and(|error| error.contains(INDEX_FOLDER_LOADING)),
+                early.is_some_and(|error| error.contains(PROJECT_GATE_BUSY)),
                 "a call during the unload is told to retry"
             );
         });
@@ -16405,18 +16461,28 @@ mod tests {
         assert!(state.projects.read().contains_key(&b), "at the ceiling");
 
         for selector in [&c, &c_name] {
-            let runtime = state
-                .runtime_for_target(session_id, Some(selector))
-                .expect("an evicted project reopens");
-            assert_eq!(runtime.project_id, c);
-            let answer = execute_tool_call(
-                runtime,
-                "search_files",
-                serde_json::json!({ "query": "c.rs" }),
-            )
-            .await
-            .expect("read after reopen");
-            assert!(answer.contains("c.rs"), "{answer}");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let runtime = state
+                    .runtime_for_target(session_id, Some(selector))
+                    .expect("an evicted project reopens");
+                assert_eq!(runtime.project_id, c);
+                let answer = execute_tool_call(
+                    runtime,
+                    "search_files",
+                    serde_json::json!({ "query": "c.rs" }),
+                )
+                .await
+                .expect("read after reopen");
+                if answer.contains("c.rs") {
+                    break;
+                }
+                assert!(
+                    answer.contains("Index is loading") && Instant::now() < deadline,
+                    "{answer}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             assert!(idle_is_open(&state, session_id, &c));
 
             Arc::get_mut(&mut state).unwrap().read_process_memory = || Ok(101);
@@ -16435,10 +16501,19 @@ mod tests {
     fn idle_memory_ceiling_evicts_a_project_no_session_holds() {
         let project_a = project_dir("symforge-ceiling-closed-a");
         let project_b = project_dir("symforge-ceiling-closed-b");
-        let state = ceiling_state();
+        let mut state = ceiling_state();
         let opened = idle_open(&state, project_a.path());
         let closed = idle_open(&state, project_b.path());
         state.close_session(&closed.session_id);
+        let idle = state.render_idle_projects().expect("an idle project");
+        assert!(idle.contains("unloads in at most "), "{idle}");
+        let ceiling = state.memory_ceiling_bytes.take();
+        let idle = state.render_idle_projects().expect("an idle project");
+        assert!(
+            idle.contains("unloads in ") && !idle.contains("at most"),
+            "{idle}"
+        );
+        state.memory_ceiling_bytes = ceiling;
         ceiling_last_used(&state, &closed.project_id, 1);
 
         assert_eq!(
@@ -16521,6 +16596,17 @@ mod tests {
         kept("a background load in flight");
         drop(loading);
 
+        let verified = slot.metadata.read().index.clone();
+        let mut restored = (*verified.data_plane().published_generation().live).clone();
+        restored.load_source = crate::live_index::store::IndexLoadSource::SnapshotRestore;
+        restored.snapshot_verify_state = crate::live_index::store::SnapshotVerifyState::Pending;
+        slot.metadata.write().index =
+            crate::live_index::index_lifecycle::activation::ProjectRuntimeHandle::bind(
+                live_index::SharedIndexHandle::shared(restored),
+            );
+        kept("a restored snapshot still being verified");
+        slot.metadata.write().index = verified;
+
         slot.metadata
             .write()
             .session_ids
@@ -16566,7 +16652,7 @@ mod tests {
             drop(stopping);
             assert_eq!(evict.join().unwrap(), MemoryCeilingOutcome::Evicted);
             assert!(
-                early.is_some_and(|error| error.contains(INDEX_FOLDER_LOADING)),
+                early.is_some_and(|error| error.contains(PROJECT_GATE_BUSY)),
                 "a call during the eviction is told to retry"
             );
         });
@@ -16678,10 +16764,12 @@ mod tests {
     async fn idle_memory_ceiling_keeps_the_project_of_a_tool_call_in_flight() {
         let project_a = project_dir("symforge-ceiling-handler-a");
         let project_b = project_dir("symforge-ceiling-handler-b");
+        let project_c = project_dir("symforge-ceiling-handler-c");
         let state = Arc::new(ceiling_state());
         let opened = idle_open(&state, project_a.path());
         let session_id = opened.session_id.as_str();
         let (b, _) = idle_add(&state, session_id, project_b.path());
+        let (c, _) = idle_add(&state, session_id, project_c.path());
 
         let mut permits = Vec::new();
         for _ in 0..state.governor.max_concurrency() {
@@ -16697,7 +16785,7 @@ mod tests {
             State(Arc::clone(&state)),
             headers,
             AxumPath((session_id.to_string(), "search_symbols".to_string())),
-            Json(serde_json::json!({ "query": "main", "project": b })),
+            Json(serde_json::json!({ "query": "main", "projects": [b, c] })),
         ));
         tokio::time::timeout(Duration::from_secs(10), async {
             while state.governor.snapshot().total_submitted == submitted {
@@ -16713,6 +16801,7 @@ mod tests {
             MemoryCeilingOutcome::NothingEligible,
             "the call is in flight"
         );
+        assert!(idle_is_open(&state, session_id, &b));
         drop(permits);
         let response = call.await.unwrap().expect("the call finishes");
         assert!(response.status().is_success());
@@ -16727,6 +16816,7 @@ mod tests {
             state.enforce_memory_ceiling(),
             MemoryCeilingOutcome::Evicted
         );
+        assert!(!state.projects.read().contains_key(&b));
     }
 
     #[test]
@@ -17179,6 +17269,104 @@ mod tests {
     }
 
     #[test]
+    fn closed_roots_are_not_offered_as_open_and_their_rows_tell_the_past() {
+        let home = project_dir("symforge-gone-texts-home");
+        let fixture = TempDir::new().unwrap();
+        let roots = ["one", "two", "three", "four"]
+            .map(|parent| fixture.path().join(parent).join("same-name"));
+        let state = DaemonState::new();
+        let opened = idle_open(&state, home.path());
+        let session_id = opened.session_id.as_str();
+        let ids = roots.each_ref().map(|root| {
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            idle_add(&state, session_id, root).0
+        });
+        std::fs::remove_dir_all(&roots[0]).expect("delete the first root");
+        replace_root(&roots[1]);
+        assert_eq!(state.drop_deleted_root_projects(), 0);
+        assert_eq!(state.drop_deleted_root_projects(), 2);
+
+        for (selector, expected) in [("same-name", "is ambiguous"), ("other", "is not open")] {
+            let refused = state
+                .runtime_for_target(session_id, Some(selector))
+                .err()
+                .expect("no single project has this name");
+            assert!(refused.contains(expected), "{refused}");
+            for (index, id) in ids.iter().enumerate() {
+                assert_eq!(refused.contains(id.as_str()), index >= 2, "{refused}");
+            }
+        }
+        let rows = state.sessions.read()[session_id].unbound_project_rows();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for (id, text) in [
+            (&ids[0], "was missing when it was closed"),
+            (&ids[1], "was at its root path when it was closed"),
+        ] {
+            assert!(
+                rows.iter()
+                    .any(|row| row.starts_with(id.as_str()) && row.contains(text)),
+                "{rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deleted_root_read_only_by_path_is_read_again_when_it_returns() {
+        let home = project_dir("symforge-gone-path-home");
+        let other = project_dir("symforge-gone-path-other");
+        let file = other.path().join("src/lib.rs");
+        let create = |source: &str| {
+            std::fs::create_dir_all(other.path().join("src")).unwrap();
+            std::fs::write(&file, source).unwrap();
+            assert!(
+                crate::process_util::hidden_command("git")
+                    .args(["init", "--quiet"])
+                    .current_dir(other.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        create("pub fn before() {}\n");
+        let mut state = DaemonState::new();
+        state.loopback_read_admission_enabled = true;
+        let opened = idle_open(&state, home.path());
+        let session_id = opened.session_id.as_str();
+        let read = || {
+            let mut args = serde_json::json!({ "path": file })
+                .as_object()
+                .unwrap()
+                .clone();
+            state
+                .runtime_for_read_paths(
+                    session_id,
+                    crate::codemode::CodeReadOp::FileContent,
+                    &mut args,
+                    None,
+                    None,
+                )
+                .unwrap_or_else(|error| panic!("path read: {}", error.message))
+        };
+        let id = read().project_id;
+        assert!(
+            state.sessions.read()[session_id]
+                .read_path_servers
+                .contains_key(&id)
+        );
+
+        std::fs::remove_dir_all(other.path()).expect("delete the root");
+        assert_eq!(state.drop_deleted_root_projects(), 0);
+        assert_eq!(state.drop_deleted_root_projects(), 1);
+        create("pub fn after() {}\n");
+
+        let runtime = read();
+        assert_eq!(runtime.project_id, id);
+        let published = runtime.index.data_plane().read();
+        let served = published.get_file("src/lib.rs").expect("the new file");
+        assert!(served.symbols.iter().any(|symbol| symbol.name == "after"));
+    }
+
+    #[test]
     fn deleted_root_does_not_hide_an_open_project_that_contains_it() {
         let home = project_dir("symforge-gone-nested-home");
         let fixture = TempDir::new().unwrap();
@@ -17282,6 +17470,109 @@ mod tests {
             .index
             .with_admitted_replay_source(|_, _, source| source.physical_root_stable_key());
         assert_eq!(served.ok().flatten().flatten(), physical_root_key(&root));
+    }
+
+    #[test]
+    fn replaced_root_in_use_is_not_indexed_until_the_old_copy_is_free() {
+        let control_home = TempDir::new().unwrap();
+        let fixture = TempDir::new().unwrap();
+        let root = fixture.path().join("worktree");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let mut state = DaemonState::new();
+        state.control_state_dir = Some(test_control_state(control_home.path()));
+        let opened = idle_open(&state, &root);
+        let session_id = opened.session_id.as_str();
+        let index = || {
+            state
+                .index_folder_for_session(
+                    session_id,
+                    IndexFolderInput {
+                        path: root.display().to_string(),
+                        idempotency_key: Some("replaced-root".to_string()),
+                        add: Some(true),
+                        allow_protected_root: None,
+                    },
+                )
+                .expect("index_folder answers")
+        };
+        let loaded_slot = || Arc::as_ptr(&state.projects.read()[&opened.project_id]);
+        let old = loaded_slot();
+        replace_root(&root);
+        std::fs::write(root.join("src/new.rs"), "pub fn new() {}\n").unwrap();
+
+        let working_set = Arc::clone(&state.sessions.read()[session_id].working_set);
+        let reading = working_set.read();
+        assert_eq!(index(), REPLACED_ROOT_IN_USE);
+        assert_eq!(loaded_slot(), old);
+        drop(reading);
+
+        let output = index();
+        assert!(output.starts_with("Indexed "), "{output}");
+        for _ in 0..2 {
+            assert_eq!(state.drop_deleted_root_projects(), 0);
+        }
+        let runtime = state
+            .runtime_for_target(session_id, None)
+            .expect("the new folder stays open");
+        assert!(
+            runtime
+                .index
+                .data_plane()
+                .read()
+                .get_file("src/new.rs")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn replaced_root_is_never_served_to_a_new_session() {
+        let fixture = TempDir::new().unwrap();
+        let root = fixture.path().join("worktree");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/old.rs"), "pub fn old() {}\n").unwrap();
+        let state = DaemonState::new();
+        let first = idle_open(&state, &root);
+        replace_root(&root);
+        std::fs::write(root.join("src/new.rs"), "pub fn new() {}\n").unwrap();
+
+        let working_set = Arc::clone(&state.sessions.read()[&first.session_id].working_set);
+        let reading = working_set.read();
+        let refused = state
+            .open_project_session(OpenProjectRequest {
+                project_root: root.display().to_string(),
+                client_name: "replaced-root".to_string(),
+                pid: None,
+            })
+            .expect_err("the old copy is in use")
+            .to_string();
+        assert_eq!(refused, REPLACED_ROOT_IN_USE);
+        assert_eq!(state.sessions.read().len(), 1);
+        drop(reading);
+
+        let second = idle_open(&state, &root);
+        let runtime = state
+            .runtime_for_target(&second.session_id, None)
+            .expect("the new session's home");
+        let published = runtime.index.data_plane().read();
+        assert!(published.get_file("src/new.rs").is_some());
+        assert!(published.get_file("src/old.rs").is_none());
+        let told = state
+            .runtime_for_target(&first.session_id, None)
+            .err()
+            .expect("the first session had the old folder");
+        assert!(told.contains("was replaced"), "{told}");
+    }
+
+    #[test]
+    fn replaced_root_needs_another_folder_on_the_same_volume() {
+        let loaded = [1_u8; 16];
+        let mut other_folder = loaded;
+        other_folder[15] = 2;
+        let mut other_volume = other_folder;
+        other_volume[0] = 2;
+        assert!(root_keys_show_replacement(loaded, other_folder));
+        assert!(!root_keys_show_replacement(loaded, loaded));
+        assert!(!root_keys_show_replacement(loaded, other_volume));
     }
 
     #[tokio::test]
@@ -17844,7 +18135,7 @@ mod tests {
         let keyed = || refresh(true, Some("loading-replay".into()));
         let gate = state.project_open_gate(&opened.project_id);
         let opening = gate.read();
-        assert_eq!(keyed(), INDEX_FOLDER_LOADING);
+        assert_eq!(keyed(), PROJECT_GATE_BUSY);
         drop(opening);
         let background = Arc::clone(&slot.metadata.read().background_load);
         background.retry_queued.store(true, Ordering::Release);
@@ -20499,7 +20790,7 @@ mod tests {
                 .find(|line| line.starts_with(&expected))
                 .unwrap_or_else(|| panic!("{tool} must list the idle project: {body}"));
             assert!(
-                line.ends_with("idle, no sessions, unloads in 15m"),
+                line.ends_with("idle, no sessions, unloads in at most 15m"),
                 "{tool} idle line: {line}"
             );
         }
