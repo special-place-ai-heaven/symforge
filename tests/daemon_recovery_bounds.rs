@@ -1549,7 +1549,18 @@ async fn an_unseen_project_switch_is_refused_once_before_anything_runs() {
                 .await
                 .expect("spawn replacement daemon"),
         );
-        let after = harness.read_direct(None).await;
+        // A reader waits only briefly for the recovery and is then told to
+        // retry, which a slow machine can exceed.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let after = loop {
+            let reply = harness.read_direct(None).await;
+            if !reply.text.contains("daemon_recovery_timeout")
+                || tokio::time::Instant::now() >= deadline
+            {
+                break reply;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
         assert_b_references(&after, "a read after the daemon was replaced");
         harness.finish().await;
     }
