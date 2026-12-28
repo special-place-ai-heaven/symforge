@@ -1024,8 +1024,8 @@ const CONNECTOR_EXIT_WAIT: Duration = Duration::from_secs(5);
 
 /// The candidates are the connectors recorded in this state home. One is
 /// stopped only when the OS says its program is a symforge binary under
-/// `installation` that is no longer one of `live_binaries`, and its recorded
-/// version is older (records before #1175 name none, and are older).
+/// `installation` and not one of `live_binaries`, and its recorded version is
+/// older (records before #1175 name none, and are older).
 fn stop_old_connectors_at(
     control_state_dir: &crate::domain::ControlStateDir,
     installation: &[&Path],
@@ -1034,9 +1034,11 @@ fn stop_old_connectors_at(
 ) -> Vec<String> {
     let mut stopped = 0;
     let mut notes = Vec::new();
-    for (pid, connector_version) in crate::sidecar::port_file::live_connectors(control_state_dir) {
+    for connector in crate::sidecar::port_file::live_connectors(control_state_dir) {
+        let pid = connector.pid;
         if pid == std::process::id()
-            || connector_version
+            || connector
+                .version
                 .as_deref()
                 .is_some_and(|old| !crate::cli::version::is_newer_version(version, old))
         {
@@ -1056,10 +1058,18 @@ fn stop_old_connectors_at(
             && program
                 .file_name()
                 .is_some_and(|name| name.to_string_lossy().starts_with("symforge"));
-        if !ours || runs_a_live_binary(pid, &program, live_binaries) {
+        if !ours {
             continue;
         }
-        let failure = crate::daemon::terminate_process(pid).err();
+        if may_run_a_live_binary(&connector, &program, live_binaries) {
+            notes.push(format!(
+                "skipped: stopping the session process {pid} (recorded as {}, but it may already run \
+                 the installed program); if that session still uses the old version, reconnect it",
+                connector.version.as_deref().unwrap_or("an unnamed older version")
+            ));
+            continue;
+        }
+        let failure = stop_only(pid).err();
         let deadline = Instant::now() + CONNECTOR_EXIT_WAIT;
         while crate::sidecar::port_file::process_may_be_alive(pid) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
@@ -1086,22 +1096,64 @@ fn stop_old_connectors_at(
     notes
 }
 
-/// Whether `pid` runs a file that is installed right now. Linux keeps the path
-/// of a replaced program, so there the file itself is compared.
+/// Stop `pid` and none of its children: an old connector may have started the
+/// daemon that serves everyone now.
+fn stop_only(pid: u32) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let status = crate::process_util::hidden_command("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!("taskkill: {status}")))
+        }
+    }
+    #[cfg(not(windows))]
+    crate::daemon::terminate_process(pid)
+}
+
+/// Whether `connector` may run a file that is installed right now: its pid went
+/// to a newer process. Linux compares the file itself.
 #[cfg(target_os = "linux")]
-fn runs_a_live_binary(pid: u32, _program: &Path, live_binaries: &[PathBuf]) -> bool {
+fn may_run_a_live_binary(
+    connector: &crate::sidecar::port_file::SessionDescriptor,
+    _program: &Path,
+    live_binaries: &[PathBuf],
+) -> bool {
     use std::os::unix::fs::MetadataExt;
     let file = |path: &Path| {
         std::fs::metadata(path)
             .ok()
             .map(|meta| (meta.dev(), meta.ino()))
     };
-    let running = file(Path::new(&format!("/proc/{pid}/exe")));
+    let running = file(Path::new(&format!("/proc/{}/exe", connector.pid)));
     running.is_none() || live_binaries.iter().any(|live| file(live) == running)
 }
 
-#[cfg(not(target_os = "linux"))]
-fn runs_a_live_binary(_pid: u32, program: &Path, live_binaries: &[PathBuf]) -> bool {
+/// Windows names the installed path for a program that was replaced there, so
+/// the start time decides: a process older than its record wrote it.
+#[cfg(windows)]
+fn may_run_a_live_binary(
+    connector: &crate::sidecar::port_file::SessionDescriptor,
+    _program: &Path,
+    _live_binaries: &[PathBuf],
+) -> bool {
+    crate::daemon::process_started_at_unix_secs(connector.pid)
+        .is_none_or(|started| started > connector.updated_at_unix_secs)
+}
+
+/// macOS may name the installed path for a program that was replaced there.
+#[cfg(not(any(target_os = "linux", windows)))]
+fn may_run_a_live_binary(
+    _connector: &crate::sidecar::port_file::SessionDescriptor,
+    program: &Path,
+    live_binaries: &[PathBuf],
+) -> bool {
     live_binaries
         .iter()
         .any(|live| canonical_or_as_is(live) == program)
@@ -3467,11 +3519,6 @@ mod tests {
                 let _ = self.0.wait();
             }
         }
-        let (source, args): (&str, &[&str]) = if cfg!(windows) {
-            (r"C:\Windows\System32\ping.exe", &["-n", "120", "127.0.0.1"])
-        } else {
-            ("/bin/sleep", &["120"])
-        };
         let tmp = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(tmp.path()).unwrap();
         let modules = root.join("node_modules");
@@ -3484,17 +3531,8 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
         }
         let home = crate::domain::ControlStateDir::new(root.join("home"));
-        let start = |program: &Path, version: Option<&str>| {
-            if !program.exists() {
-                std::fs::copy(source, program).unwrap();
-            }
-            let child = crate::process_util::hidden_command(program)
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
+        let start = |program: &Path, version: Option<&str>, recorded_before_it: bool| {
+            let child = spawn_holder(program);
             let dir = crate::sidecar::port_file::ensure_symforge_dir(&home).unwrap();
             crate::sidecar::port_file::write_descriptor_for_pid_at(
                 &dir,
@@ -3516,18 +3554,30 @@ mod tests {
             let mut value: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
             value["version"] = version.into();
+            if recorded_before_it {
+                value["updated_at_unix_secs"] = 1.into();
+            }
             std::fs::write(&record, value.to_string()).unwrap();
             Running(child)
         };
         let alive =
             |running: &Running| crate::sidecar::port_file::process_may_be_alive(running.0.id());
 
-        let old = start(&live, Some("1.0.0"));
-        let unversioned = start(&live, None);
-        let newer = start(&live, Some("3.0.0"));
-        std::fs::rename(&live, aside.join("symforge.exe.old-1")).unwrap();
-        let reused_pid = start(&live, None);
-        let foreign = start(&other.join("symforge.exe"), Some("1.0.0"));
+        let staged = root.join("staged");
+        let foreign_program = other.join("symforge.exe");
+        for program in [&live, &staged, &foreign_program] {
+            std::fs::copy(HOLDER.0, program).unwrap();
+        }
+        let old = start(&live, Some("1.0.0"), false);
+        let unversioned = start(&live, None, false);
+        let newer = start(&live, Some("3.0.0"), false);
+        replace_file(&staged, &live, &aside, &mut Vec::new(), |src, dst| {
+            std::fs::rename(src, dst)
+        })
+        .unwrap();
+        let reused_pid = start(&live, Some("1.0.0"), true);
+        let reused_pid_unversioned = start(&live, None, true);
+        let foreign = start(&foreign_program, Some("1.0.0"), false);
 
         let notes = stop_old_connectors_at(
             &home,
@@ -3536,16 +3586,89 @@ mod tests {
             "2.0.0",
         );
 
-        assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(notes[0].starts_with("stopped 2 "), "{notes:?}");
-        assert!(notes[0].contains("reconnect"), "{notes:?}");
-        assert!(!alive(&old) && !alive(&unversioned));
-        assert!(alive(&newer) && alive(&reused_pid) && alive(&foreign));
+        let skipped = |running: &Running| {
+            notes.iter().any(|note| {
+                note.starts_with("skipped") && note.contains(&format!(" {} ", running.0.id()))
+            })
+        };
+        for left in [&reused_pid, &reused_pid_unversioned] {
+            assert!(alive(left) && skipped(left), "{notes:?}");
+        }
+        assert!(alive(&newer) && alive(&foreign));
+        assert!(!skipped(&newer) && !skipped(&foreign), "{notes:?}");
+        // macOS may not tell a replaced program from the installed one; such a
+        // connector is left running and named.
+        let stopped = [&old, &unversioned]
+            .iter()
+            .filter(|running| !alive(running))
+            .count();
+        for running in [&old, &unversioned] {
+            assert_ne!(alive(running), !skipped(running), "{notes:?}");
+        }
+        if !cfg!(target_os = "macos") {
+            assert_eq!(stopped, 2, "{notes:?}");
+        }
+        if stopped > 0 {
+            assert!(
+                notes[0].starts_with(&format!("stopped {stopped} "))
+                    && notes[0].contains("reconnect"),
+                "{notes:?}"
+            );
+        }
         assert_eq!(
             crate::sidecar::port_file::live_connectors(&home).len(),
-            3,
+            6 - stopped,
             "only the stopped connectors lose their record"
         );
+    }
+
+    /// The child holds the pipe, so end-of-file means it is gone too. It ends
+    /// by itself after its last ping.
+    #[cfg(windows)]
+    #[test]
+    fn stopping_an_old_connector_leaves_its_child_running() {
+        use std::io::Read;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let program = root.join("symforge.exe");
+        std::fs::copy(r"C:\Windows\System32\cmd.exe", &program).unwrap();
+        let mut connector = crate::process_util::hidden_command(&program)
+            .args(["/d", "/c", r"C:\Windows\System32\ping.exe -n 15 127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut output = connector.stdout.take().unwrap();
+        output
+            .read_exact(&mut [0u8; 8])
+            .expect("the child is running");
+        let (ended, child_ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut output, &mut std::io::sink());
+            let _ = ended.send(());
+        });
+        let home = crate::domain::ControlStateDir::new(root.join("home"));
+        let dir = crate::sidecar::port_file::ensure_symforge_dir(&home).unwrap();
+        crate::sidecar::port_file::write_descriptor_for_pid_at(
+            &dir,
+            connector.id(),
+            1,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let notes = stop_old_connectors_at(&home, &[&root], &[], "99.0.0");
+
+        assert!(notes[0].starts_with("stopped 1 "), "{notes:?}");
+        connector.wait().unwrap();
+        assert!(
+            child_ended.recv_timeout(Duration::from_secs(2)).is_err(),
+            "the connector's child was stopped with it"
+        );
+        let _ = child_ended.recv_timeout(Duration::from_secs(30));
     }
 
     #[test]
@@ -3591,21 +3714,34 @@ mod tests {
         assert!(sweep_stale_dir(&dir.join("nope")).is_empty());
     }
 
-    /// Copy a benign long-lived system binary to `path` and run it, standing in
-    /// for a live harness session executing the installed symforge binary.
+    /// A benign long-lived system binary and its arguments.
+    #[cfg(windows)]
+    const HOLDER: (&str, &[&str]) = (r"C:\Windows\System32\PING.EXE", &["-n", "60", "127.0.0.1"]);
+    // Not /bin/sleep: on Ubuntu 26.04 it is rust-coreutils, a multicall
+    // binary that dispatches on its file name, so a copy named `symforge`
+    // exits at once ("unknown program"). The shell blocks on `read` from
+    // the piped stdin, which its Child holds open until it is killed.
+    #[cfg(not(windows))]
+    const HOLDER: (&str, &[&str]) = (
+        // On macOS /bin/sh is a stub that runs another program.
+        if cfg!(target_os = "macos") {
+            "/bin/bash"
+        } else {
+            "/bin/sh"
+        },
+        &["-c", "read x"],
+    );
+
+    /// Copy the holder binary to `path` and run it, standing in for a live
+    /// harness session executing the installed symforge binary.
     fn spawn_holder_at(path: &Path) -> std::process::Child {
-        #[cfg(windows)]
-        let (source, args): (&str, &[&str]) =
-            (r"C:\Windows\System32\PING.EXE", &["-n", "60", "127.0.0.1"]);
-        // Not /bin/sleep: on Ubuntu 26.04 it is rust-coreutils, a multicall
-        // binary that dispatches on its file name, so a copy named `symforge`
-        // exits at once ("unknown program"). The shell blocks on `read` from
-        // the piped stdin, which this Child holds open until it is killed.
-        #[cfg(not(windows))]
-        let (source, args): (&str, &[&str]) = ("/bin/sh", &["-c", "read x"]);
-        std::fs::copy(source, path).expect("copy holder binary");
+        std::fs::copy(HOLDER.0, path).expect("copy holder binary");
+        spawn_holder(path)
+    }
+
+    fn spawn_holder(path: &Path) -> std::process::Child {
         crate::process_util::hidden_command(path)
-            .args(args)
+            .args(HOLDER.1)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

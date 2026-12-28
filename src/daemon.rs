@@ -5992,19 +5992,16 @@ async fn daemon_peer_if_compatible_at(
     }
 }
 
-/// The recorded daemon's version when it is newer than this process. `connected`
-/// is the port of the daemon this process already has a session with: while
-/// that one is recorded, it is not asked again.
-pub(crate) async fn newer_recorded_daemon_version(connected: Option<u16>) -> Option<String> {
+/// The port and pid of the recorded daemon, unless its process is gone. Reads
+/// only the record; the daemon is not asked.
+pub(crate) fn recorded_daemon() -> Option<(u16, Option<u32>)> {
     let control_state_dir = process_control_state_dir().ok()?;
     let port = read_daemon_port_file_at(control_state_dir).ok()?;
-    if connected == Some(port)
-        || read_daemon_pid_file_at(control_state_dir)
-            .is_ok_and(|pid| !crate::sidecar::port_file::process_may_be_alive(pid))
-    {
+    let pid = read_daemon_pid_file_at(control_state_dir).ok();
+    if pid.is_some_and(|pid| !crate::sidecar::port_file::process_may_be_alive(pid)) {
         return None;
     }
-    newer_recorded_daemon_version_at(control_state_dir, &current_daemon_identity()).await
+    Some((port, pid))
 }
 
 async fn refuse_newer_recorded_daemon_at(
@@ -6059,7 +6056,7 @@ async fn wait_for_daemon_ready_at(
     }
 }
 
-async fn daemon_health(port: u16) -> Option<DaemonHealth> {
+pub(crate) async fn daemon_health(port: u16) -> Option<DaemonHealth> {
     daemon_health_probe(port).await.map(|peer| peer.health)
 }
 
@@ -6818,6 +6815,33 @@ pub(crate) fn recorded_pid_executable_path(pid: u32) -> Option<PathBuf> {
     queried.ok()?;
     buffer.truncate(len as usize);
     Some(PathBuf::from(std::ffi::OsString::from_wide(&buffer)))
+}
+
+/// When `pid` started, in unix seconds.
+#[cfg(windows)]
+#[allow(unsafe_code)] // Asking Windows for another process's start time needs Win32 FFI.
+pub(crate) fn process_started_at_unix_secs(pid: u32) -> Option<u64> {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const UNIX_EPOCH_IN_FILETIME_SECS: u64 = 11_644_473_600;
+
+    // SAFETY: OpenProcess takes a plain pid and requests query-only access;
+    // failure (no such pid, access denied) is reported as unobservable.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut created = FILETIME::default();
+    let mut unused = [FILETIME::default(); 3];
+    let [exited, kernel, user] = &mut unused;
+    // SAFETY: `handle` is open with query access and every pointer is a live FILETIME.
+    let queried = unsafe { GetProcessTimes(handle, &raw mut created, exited, kernel, user) };
+    // SAFETY: the single paired close for the handle opened above.
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    queried.ok()?;
+    let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    (ticks / 10_000_000).checked_sub(UNIX_EPOCH_IN_FILETIME_SECS)
 }
 
 #[cfg(target_os = "macos")]

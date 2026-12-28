@@ -252,13 +252,11 @@ pub fn write_session_descriptor(
     )
 }
 
-/// The connectors of this state home whose process may still run, as
-/// `(pid, version)`.
-pub(crate) fn live_connectors(control_state_dir: &ControlStateDir) -> Vec<(u32, Option<String>)> {
+/// The connectors of this state home whose process may still run.
+pub(crate) fn live_connectors(control_state_dir: &ControlStateDir) -> Vec<SessionDescriptor> {
     read_descriptors_at(&resolve_symforge_dir(control_state_dir))
         .into_iter()
         .filter(|descriptor| process_may_be_alive(descriptor.pid))
-        .map(|descriptor| (descriptor.pid, descriptor.version))
         .collect()
 }
 

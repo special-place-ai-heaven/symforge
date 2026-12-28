@@ -1,16 +1,101 @@
-//! #1175: a stdio connector that finds a daemon newer than itself is stale. It
-//! answers every further tool call with a refusal, before anything runs, and
-//! ends once the last open call is answered, so the harness starts the new
-//! version.
+//! #1175: a stdio connector is stale when a daemon newer than itself STARTED
+//! AFTER it: SymForge was upgraded under a running session. It answers every
+//! further tool call with a refusal, before anything runs, and ends once the
+//! last open call is answered, so the harness starts the new version. An older
+//! SymForge started while a newer daemon already ran is there on purpose (a
+//! pinned version, a rollback, a development build) and keeps serving.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[derive(Default)]
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+type RecordedDaemon = (u16, Option<u32>);
+
+/// How long calls wait for a newly recorded daemon to say what it is. The
+/// question itself continues behind them.
+const FIRST_ANSWER_WAIT: Duration = Duration::from_secs(2);
+const ASK_AGAIN_AFTER: Duration = Duration::from_secs(5);
+
+/// One recorded daemon, asked once however many calls arrive.
+#[derive(Clone)]
+struct Inquiry {
+    daemon: RecordedDaemon,
+    wait_until: Instant,
+    /// The version that took over. Closed without one when none did.
+    newer: watch::Receiver<Option<String>>,
+}
+
 struct Connector {
+    started_at_unix_secs: u64,
+    inquiry: Mutex<Option<Inquiry>>,
     open_calls: AtomicUsize,
     newer: OnceLock<String>,
     leave: tokio::sync::Notify,
+}
+
+impl Connector {
+    fn starting_now() -> Self {
+        Self {
+            started_at_unix_secs: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            inquiry: Mutex::default(),
+            open_calls: AtomicUsize::default(),
+            newer: OnceLock::new(),
+            leave: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn inquire(&'static self, daemon: RecordedDaemon) -> Inquiry {
+        let mut current = self
+            .inquiry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(inquiry) = current.as_ref().filter(|i| i.daemon == daemon) {
+            return inquiry.clone();
+        }
+        let (answer, newer) = watch::channel(None);
+        let started = self.started_at_unix_secs;
+        tokio::spawn(async move {
+            if let Some(version) = version_that_took_over(daemon, started).await {
+                let _ = answer.send(Some(version));
+            }
+        });
+        let inquiry = Inquiry {
+            daemon,
+            wait_until: Instant::now() + FIRST_ANSWER_WAIT,
+            newer,
+        };
+        *current = Some(inquiry.clone());
+        inquiry
+    }
+}
+
+/// Asks until the daemon answers or is no longer the recorded one.
+async fn version_that_took_over(daemon: RecordedDaemon, connector_started: u64) -> Option<String> {
+    loop {
+        if let Some(health) = crate::daemon::daemon_health(daemon.0).await {
+            return took_over(
+                &health.daemon_version,
+                health.started_at_unix_secs,
+                connector_started,
+            )
+            .then_some(health.daemon_version);
+        }
+        tokio::time::sleep(ASK_AGAIN_AFTER).await;
+        if crate::daemon::recorded_daemon() != Some(daemon) {
+            return None;
+        }
+    }
+}
+
+fn took_over(daemon_version: &str, daemon_started: Option<u64>, connector_started: u64) -> bool {
+    daemon_started.is_some_and(|started| started > connector_started)
+        && crate::cli::version::is_newer_version(daemon_version, env!("CARGO_PKG_VERSION"))
 }
 
 static CONNECTOR: OnceLock<Connector> = OnceLock::new();
@@ -18,7 +103,7 @@ static CONNECTOR: OnceLock<Connector> = OnceLock::new();
 /// Called once by a stdio connector that uses the shared daemon. No other
 /// process is ever stale.
 pub(crate) fn watch() {
-    CONNECTOR.get_or_init(Connector::default);
+    CONNECTOR.get_or_init(Connector::starting_now);
 }
 
 pub(crate) fn is_watching() -> bool {
@@ -35,7 +120,17 @@ pub(crate) fn is_stale() -> bool {
 pub(crate) async fn refusal(connected: Option<u16>) -> Option<String> {
     let connector = CONNECTOR.get()?;
     if connector.newer.get().is_none() {
-        let newer = crate::daemon::newer_recorded_daemon_version(connected).await?;
+        let daemon = crate::daemon::recorded_daemon()?;
+        if connected == Some(daemon.0) {
+            return None;
+        }
+        let mut inquiry = connector.inquire(daemon);
+        let newer =
+            tokio::time::timeout_at(inquiry.wait_until, inquiry.newer.wait_for(Option::is_some))
+                .await
+                .ok()?
+                .ok()?
+                .clone()?;
         tracing::warn!(newer = %newer, "this connector is older than the running daemon; stopping");
         let _ = connector.newer.set(newer);
     }
@@ -89,9 +184,19 @@ impl Drop for OpenCall<'_> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_a_newer_daemon_started_after_this_connector_takes_over() {
+        assert!(took_over("99.0.0", Some(101), 100));
+        assert!(!took_over("99.0.0", Some(100), 100));
+        assert!(!took_over("99.0.0", Some(99), 100));
+        assert!(!took_over("99.0.0", None, 100));
+        assert!(!took_over("0.0.1", Some(101), 100));
+        assert!(!took_over(env!("CARGO_PKG_VERSION"), Some(101), 100));
+    }
+
     #[tokio::test]
     async fn a_stale_connector_ends_only_after_its_last_open_call() {
-        let connector = Connector::default();
+        let connector = Connector::starting_now();
         let running = OpenCall::begin_on(Some(&connector));
         let refused = OpenCall::begin_on(Some(&connector));
         connector.newer.set("99.0.0".to_string()).unwrap();

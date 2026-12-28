@@ -1,14 +1,16 @@
-//! #1175: a connector older than the daemon that owns its SymForge home refuses
-//! the next tool call, runs nothing, and ends, while the client still holds
-//! its stdin open.
+//! #1175: when a daemon newer than a connector starts after it, the connector
+//! refuses the next tool call, runs nothing, and ends, while the client still
+//! holds its stdin open. One started beside a newer daemon keeps serving.
 #![cfg(feature = "server")]
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use symforge::process_util::hidden_command;
@@ -32,22 +34,41 @@ fn project() -> (tempfile::TempDir, PathBuf, PathBuf) {
     (root, workspace, home)
 }
 
-/// Answers `/health` as a newer daemon and nothing else.
-fn serve_newer_daemon(listener: TcpListener, home: &Path) {
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// Answers `/health` as a newer daemon, after `delay`, and nothing else.
+/// Returns how often it was asked.
+fn serve_newer_daemon(
+    listener: TcpListener,
+    home: &Path,
+    started_at: u64,
+    delay: Duration,
+) -> Arc<AtomicUsize> {
     let port = listener.local_addr().unwrap().port();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
+            let count = Arc::clone(&count);
             std::thread::spawn(move || {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let mut request = [0u8; 65536];
                 let read = stream.read(&mut request).unwrap_or(0);
                 let (status, body) = if request[..read].starts_with(b"GET /health") {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(delay);
                     let health = json!({
                         "project_count": 0,
                         "session_count": 0,
                         "daemon_version": NEWER,
                         "executable_path": SYMFORGE,
                         "pid": std::process::id(),
+                        "started_at_unix_secs": started_at,
                     });
                     ("200 OK", health.to_string())
                 } else {
@@ -63,6 +84,7 @@ fn serve_newer_daemon(listener: TcpListener, home: &Path) {
     });
     std::fs::write(record(home, "pid"), std::process::id().to_string()).unwrap();
     std::fs::write(record(home, "port"), port.to_string()).unwrap();
+    asked
 }
 
 struct Process(Child);
@@ -188,6 +210,18 @@ impl Session {
         )
     }
 
+    fn wait_until_serving(&mut self) {
+        let started = Instant::now();
+        loop {
+            let reply = self.call("code_execute").to_string();
+            if reply.contains("fixture") && !reply.contains("\"isError\":true") {
+                return;
+            }
+            assert!(started.elapsed() < BOUND, "{reply}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
     fn expect_refusal_and_exit(&mut self, tool: &str) {
         let reply = self.call(tool);
         let text = reply.to_string();
@@ -212,28 +246,68 @@ impl Session {
 }
 
 #[test]
-fn a_connector_started_against_a_newer_daemon_refuses_and_ends() {
-    for (tool, env) in [
-        ("status", &[][..]),
-        ("code_execute", &[]),
-        ("code_execute", &[("SYMFORGE_AUTO_INDEX", "false")]),
-    ] {
-        let (_root, workspace, home) = project();
-        serve_newer_daemon(TcpListener::bind("127.0.0.1:0").unwrap(), &home);
-        let recorded = std::fs::read(record(&home, "port")).unwrap();
+fn a_connector_started_against_a_newer_daemon_keeps_serving() {
+    let (_root, workspace, home) = project();
+    let asked = serve_newer_daemon(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        &home,
+        now() - 1,
+        Duration::ZERO,
+    );
+    let recorded = std::fs::read(record(&home, "port")).unwrap();
 
-        Session::start(&workspace, &home, env).expect_refusal_and_exit(tool);
-
-        assert_eq!(
-            std::fs::read(record(&home, "port")).unwrap(),
-            recorded,
-            "the newer daemon keeps its record"
-        );
-        assert!(
-            !workspace.join(".symforge/index.bin").exists(),
-            "a stale connector writes no snapshot"
-        );
+    let mut session = Session::start(&workspace, &home, &[]);
+    session.wait_until_serving();
+    let asked_at_startup = asked.load(Ordering::SeqCst);
+    for tool in ["code_execute", "status", "code_execute", "status"] {
+        let text = session.call(tool).to_string();
+        assert!(!text.contains("nothing was run"), "{tool}: {text}");
     }
+
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        asked_at_startup,
+        "a daemon already judged is not asked again on every call"
+    );
+    assert!(session.process.0.try_wait().unwrap().is_none());
+    assert_eq!(
+        std::fs::read(record(&home, "port")).unwrap(),
+        recorded,
+        "the newer daemon keeps its record"
+    );
+}
+
+/// A connector without a daemon session: a daemon that does not answer yet
+/// holds up no call, and its answer still counts when it comes.
+#[test]
+fn a_slow_newer_daemon_stalls_no_call_and_is_still_noticed() {
+    let (_root, workspace, home) = project();
+    let mut session = Session::start(&workspace, &home, &[]);
+    session.wait_until_serving();
+    serve_newer_daemon(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        &home,
+        now() + 1,
+        Duration::from_secs(8),
+    );
+
+    let started = Instant::now();
+    for _ in 0..3 {
+        let text = session.call("code_execute").to_string();
+        assert!(!text.contains("nothing was run"), "{text}");
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(7),
+        "three calls took {:?}",
+        started.elapsed()
+    );
+
+    std::thread::sleep(Duration::from_secs(10).saturating_sub(started.elapsed()));
+    session.expect_refusal_and_exit("code_execute");
+    assert!(
+        !workspace.join(".symforge/index.bin").exists(),
+        "a stale connector writes no snapshot"
+    );
 }
 
 /// An upgrade under a live session, once with the new daemon on another port
@@ -245,17 +319,10 @@ fn an_upgrade_under_a_live_session_refuses_the_next_call_and_ends() {
             let (_root, workspace, home) = project();
             let (daemon, port) = start_daemon(&home);
             let mut session = Session::start(&workspace, &home, &[]);
-            let started = Instant::now();
-            loop {
-                let reply = session.call("code_execute").to_string();
-                if reply.contains("fixture") && !reply.contains("\"isError\":true") {
-                    break;
-                }
-                assert!(started.elapsed() < BOUND, "{reply}");
-                std::thread::sleep(Duration::from_millis(200));
-            }
+            session.wait_until_serving();
 
             drop(daemon);
+            let started = Instant::now();
             let listener = if same_port {
                 loop {
                     match TcpListener::bind(("127.0.0.1", port)) {
@@ -267,7 +334,7 @@ fn an_upgrade_under_a_live_session_refuses_the_next_call_and_ends() {
             } else {
                 TcpListener::bind("127.0.0.1:0").unwrap()
             };
-            serve_newer_daemon(listener, &home);
+            serve_newer_daemon(listener, &home, now() + 1, Duration::ZERO);
 
             session.expect_refusal_and_exit(tool);
         }
