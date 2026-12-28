@@ -543,22 +543,6 @@ pub fn resolve_index_snapshot_quarantine_dir(base: &Path) -> PathBuf {
     base.join(SYMFORGE_INDEX_SNAPSHOT_QUARANTINE_DIR_PATH)
 }
 
-/// Ensure the canonical index-snapshot quarantine directory exists under `base`.
-pub fn ensure_index_snapshot_quarantine_dir(base: &Path) -> io::Result<PathBuf> {
-    let dir = resolve_index_snapshot_quarantine_dir(base);
-    std::fs::create_dir_all(&dir).map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!(
-                "ensuring index snapshot quarantine dir at {}: {}",
-                dir.display(),
-                e
-            ),
-        )
-    })?;
-    Ok(dir)
-}
-
 /// Resolve the canonical team-artifact quarantine directory under `base`
 /// (contracts/team-artifact.md § Integrity failure).
 pub fn resolve_artifact_quarantine_dir(base: &Path) -> PathBuf {

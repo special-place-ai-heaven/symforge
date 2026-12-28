@@ -296,7 +296,7 @@ fn value_use_from(sites: &[Site], path: &str, line: u32) -> bool {
 }
 
 #[test]
-fn prior_callback_snapshots_are_preserved_and_never_restored() {
+fn prior_callback_snapshots_are_deleted_and_never_restored() {
     let (dir, placement) = fixture();
     let fresh = LiveIndex::load(dir.path()).unwrap();
     persist::checkpoint_shared_index(&fresh, dir.path(), &placement).expect("checkpoint");
@@ -329,10 +329,9 @@ fn prior_callback_snapshots_are_preserved_and_never_restored() {
             persist::load_snapshot(dir.path(), &placement).is_none(),
             "a format-{version} snapshot must not restore under format 14"
         );
-        assert_eq!(
-            fs::read(&snapshot_path).ok().as_deref(),
-            Some(prior_label.as_slice()),
-            "the format-{version} original stays in place for rollback"
+        assert!(
+            !snapshot_path.exists(),
+            "the format-{version} snapshot must not stay on disk"
         );
     }
 }

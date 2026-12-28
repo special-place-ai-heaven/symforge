@@ -78,13 +78,13 @@ symforge init --code-skill               # also install the shell-only symforge-
 symforge init --code-skill --skill-only  # zero-MCP setup: write SKILL.md only, touch no MCP config
 ```
 
-npm installs a thin launcher plus the OS-native binary inside npm's global prefix (`~/.symforge/bin` is retired), with no postinstall hook and no config edits until `symforge init`. Run `symforge update` to upgrade safely while MCP sessions remain open (cleaning retired `~/.symforge/bin` leftovers only after confirmed client re-registration):
+npm installs a thin launcher plus the OS-native binary inside npm's global prefix (`~/.symforge/bin` is retired), with no postinstall hook and no config edits until `symforge init`. Run `symforge update` to upgrade (cleaning retired `~/.symforge/bin` leftovers only after confirmed client re-registration). Once the new version is verified, it restarts the daemon and stops the MCP sessions of this installation that still run an older version, then says how many. Reconnect the server in those sessions (in Claude Code: `/mcp`) or restart them. Updating from 13.3.1 or earlier still runs the old update code, which stops no sessions: run `symforge update` a second time, or restart the apps that use SymForge. After any other upgrade, a session that was already running when the newer daemon started refuses its next tool call, says so, and ends; it never stops the newer daemon. An older SymForge started while a newer daemon runs (a pinned version, a rollback, a development build) keeps working on its own local index:
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/diagrams/symforge-update-flow-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="./docs/diagrams/symforge-update-flow-light.svg">
-    <img alt="Live Zero-Downtime symforge update Flow" src="./docs/diagrams/symforge-update-flow-dark.svg" width="100%">
+    <img alt="Staged symforge update Flow" src="./docs/diagrams/symforge-update-flow-dark.svg" width="100%">
   </picture>
 </p>
 
@@ -202,9 +202,9 @@ Details: [Embedding the Engine, Build and dependency](https://github.com/special
   </picture>
 </p>
 
-Under V11's **preventive index lifecycle**, incomplete observations never publish as current and unverified answers declare their state. **Snapshot format 11** (`SNAPSHOT_FORMAT_VERSION = 11`) binds the secret-dismissal store digest (format 10) plus a full-payload SHA-256 checksum; snapshots below format 11 are refused before decode (V10 format-7 seeds keep rollback copies under `.symforge/v11/quarantine/index-snapshots/`). Files holding secret values stay indexed and searchable: every answer shows each value as `*` of the same length, edits write the real value back, `secret_findings()` lists path, line, rule and shape, and `status` leads with a warning while any likely-real (provider or likely tier) values are present.
+Under V11's **preventive index lifecycle**, incomplete observations never publish as current and unverified answers declare their state. **Snapshot format 11** (`SNAPSHOT_FORMAT_VERSION = 11`) binds the secret-dismissal store digest (format 10) plus a full-payload SHA-256 checksum; snapshots below format 11 are refused before decode and deleted. Files holding secret values stay indexed and searchable: every answer shows each value as `*` of the same length, edits write the real value back, `secret_findings()` lists path, line, rule and shape, and `status` leads with a warning while any likely-real (provider or likely tier) values are present.
 
-**Recovery:** `checkpoint_now(verify_after_write=true)` writes and verifies byte-for-byte; `health` or `health_compact` report load source, verification state, and mismatch paths; corrupt or incompatible snapshots move to `.symforge/quarantine/index-snapshots/`, where only the two newest of each reason are kept. A new commit, a branch switch, or a clean tree turning dirty in the same checkout keeps the snapshot: it is rebound to the current source, every indexed file is hashed against disk and the background verify re-reads each one that differs, withheld and skipped files are re-checked for size and presence, and git history signals restart as pending after a commit change. To force a cold rebuild from source, start the server with `SYMFORGE_INDEX_FOLDER_RESET=1`, call `index_folder`, and unset the variable afterwards; use `index_folder` reset when health, verification, or quarantine evidence shows the snapshot is not a valid recovery source. `repair_index` is intentionally retired; `get_index_run` and `cancel_index_run` remain retired. No durable run IDs are exposed: recovery is a sequence you drive, not a job you poll.
+**Recovery:** `checkpoint_now(verify_after_write=true)` writes and verifies byte-for-byte; `health` or `health_compact` report load source, verification state, and mismatch paths; a corrupt, incompatible or superseded snapshot is deleted and the reason goes to the log. No copy is kept: the copies earlier releases left in `.symforge/quarantine/index-snapshots/` and `.symforge/v11/` are removed when the project is loaded or its snapshot written. A new commit, a branch switch, or a clean tree turning dirty in the same checkout keeps the snapshot: it is rebound to the current source, every indexed file is hashed against disk and the background verify re-reads each one that differs, withheld and skipped files are re-checked for size and presence, and git history signals restart as pending after a commit change. To force a cold rebuild from source, start the server with `SYMFORGE_INDEX_FOLDER_RESET=1`, call `index_folder`, and unset the variable afterwards; use `index_folder` reset when health or verification shows the snapshot is not a valid recovery source. `repair_index` is intentionally retired; `get_index_run` and `cancel_index_run` remain retired. No durable run IDs are exposed: recovery is a sequence you drive, not a job you poll.
 
 Details: [Runtime Model, Index lifecycle (V11)](https://github.com/special-place-ai-heaven/symforge/wiki/Runtime-Model#index-lifecycle-v11) and [Recovery](https://github.com/special-place-ai-heaven/symforge/wiki/Runtime-Model#recovery).
 
@@ -218,7 +218,7 @@ Details: [Runtime Model, Index lifecycle (V11)](https://github.com/special-place
   </picture>
 </p>
 
-Workspace state lives under `.symforge/`: `index.bin` and `quarantine/`, pre-write `tee/` copies, `idempotency/` records, and optional `frecency.db` and `coupling.db` stores. The 12.0.0 server records no analytics and creates no `analytics.db`. Nothing leaves the machine.
+Workspace state lives under `.symforge/`: `index.bin`, `quarantine/` for rejected team artifacts, pre-write `tee/` copies, `idempotency/` records, and optional `frecency.db` and `coupling.db` stores. The 12.0.0 server records no analytics and creates no `analytics.db`. Nothing leaves the machine.
 
 | Variable | Effect |
 |---|---|

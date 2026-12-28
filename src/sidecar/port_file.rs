@@ -175,6 +175,9 @@ pub struct SessionDescriptor {
     pub port: u16,
     /// Heartbeat/update time; refreshed on every write.
     pub updated_at_unix_secs: u64,
+    /// The writer's SymForge version; absent before #1175.
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 /// Write THIS process's descriptor atomically (temp + rename) under
@@ -213,6 +216,7 @@ pub(crate) fn write_descriptor_for_pid_at(
         pid,
         port,
         updated_at_unix_secs: now_unix_secs(),
+        version: Some(env!("CARGO_PKG_VERSION").to_string()),
     };
     let bytes = serde_json::to_vec_pretty(&descriptor)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -246,6 +250,18 @@ pub fn write_session_descriptor(
         project_root,
         daemon_started_at,
     )
+}
+
+/// The connectors of this state home whose process may still run.
+pub(crate) fn live_connectors(control_state_dir: &ControlStateDir) -> Vec<SessionDescriptor> {
+    read_descriptors_at(&resolve_symforge_dir(control_state_dir))
+        .into_iter()
+        .filter(|descriptor| process_may_be_alive(descriptor.pid))
+        .collect()
+}
+
+pub(crate) fn cleanup_descriptor_for_pid(control_state_dir: &ControlStateDir, pid: u32) {
+    cleanup_descriptor_for_pid_at(&resolve_symforge_dir(control_state_dir), pid);
 }
 
 /// Remove exactly one pid's descriptor. Never touches siblings.
@@ -1156,6 +1172,7 @@ mod tests {
             pid: std::process::id(),
             port: 31337,
             updated_at_unix_secs: now_unix_secs(),
+            version: None,
         };
         std::fs::write(
             sessions.join(descriptor_file_name(descriptor.pid)),

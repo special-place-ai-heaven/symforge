@@ -169,10 +169,22 @@ impl DeferredStdioServer {
         )
     }
 
+    /// Checked here only until the real server exists; it then checks itself,
+    /// knowing which daemon it is connected to.
+    async fn stale_connector_refusal(&self) -> Option<String> {
+        if matches!(*self.startup.borrow(), StdioStartup::Ready(_)) {
+            return None;
+        }
+        super::stale_connector::refusal(None).await
+    }
+
     /// The real server for a resource read or prompt, waiting for it as a
     /// tool call does. Still starting after the wait is an explicit,
     /// retryable not-ready error.
     async fn ready_server(&self) -> Result<Arc<SymForgeServer>, ErrorData> {
+        if let Some(refusal) = self.stale_connector_refusal().await {
+            return Err(ErrorData::internal_error(refusal, None));
+        }
         let started = Instant::now();
         let mut startup = self.startup.clone();
         let _ = tokio::time::timeout(
@@ -448,6 +460,10 @@ impl ServerHandler for DeferredStdioServer {
     ) -> Result<CallToolResponse, ErrorData> {
         // Front answers (`status` while starting) get the same structured
         // output a runtime answer gets; the helper leaves a runtime answer as is.
+        let _open_call = super::stale_connector::OpenCall::begin();
+        if let Some(refusal) = self.stale_connector_refusal().await {
+            return Ok(super::stale_connector_answer(refusal));
+        }
         let tool = request.name.clone();
         let version = context.protocol_version();
         let mut response = self.answer_tool_call(request, context).await?;

@@ -641,24 +641,6 @@ fn state_placement(root: &Path) -> symforge::domain::StatePlacement {
     symforge::discovery::resolve_state_placement(&binding)
 }
 
-/// Reasons recorded by every quarantined index snapshot under `root`.
-fn snapshot_quarantine_reasons(root: &Path) -> Vec<String> {
-    let dir = root.join(".symforge/quarantine/index-snapshots");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
-        .map(|path| {
-            let meta: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-            meta["reason"].as_str().unwrap_or_default().to_string()
-        })
-        .collect()
-}
-
 /// Dismissal clears the file for the index, not only for raw reads.
 #[tokio::test]
 async fn dismissed_file_becomes_indexed_and_searchable() {
@@ -749,9 +731,8 @@ async fn changed_dismissal_store_discards_snapshot() {
         "a snapshot classified under another dismissal store must not restore"
     );
     assert!(
-        snapshot_quarantine_reasons(dir.path()).contains(&"secret-dismissals-mismatch".to_string()),
-        "{:?}",
-        snapshot_quarantine_reasons(dir.path())
+        !dir.path().join(".symforge/index.bin").exists(),
+        "the rejected snapshot must not stay on disk"
     );
     let restored = server_for_repo(dir.path());
     assert!(

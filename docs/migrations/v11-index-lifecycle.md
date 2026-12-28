@@ -116,10 +116,9 @@ Design (frozen 020:T065; semantics oracle-pinned in
 > **as_of 2026-08-20 — narrowed during T038 round 1**: the on-disk
 > `CURRENT_VERSION` bump (7 → 8) and the format-version seed-preservation
 > gate are now LIVE in `src/live_index/persist.rs`: a prior-format (V10)
-> snapshot never restores, its original bytes stay in place for rollback,
-> and a copy is quarantined under `.symforge/v11/quarantine/
-> index-snapshots/` (oracle `a_v10_format_snapshot_is_a_preserved_seed_
-> never_authority`, `src/live_index/persist.rs`). What remains UNWIRED:
+> snapshot never restores (oracle `a_v10_format_snapshot_never_restores_
+> and_is_deleted`, `src/live_index/persist.rs`). Since #1175 (as_of
+> 2026-12-28) it is deleted instead of kept for rollback. What remains UNWIRED:
 > the richer per-entry proof machinery in `src/index_lifecycle/
 > snapshot.rs` (`SnapshotStore` — pre-decode capacity rejection,
 > entry-by-entry re-proof, the FR-051 four-state git-visibility export

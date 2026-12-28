@@ -375,10 +375,16 @@ fn run_serve(args: cli::serve::ServeCliArgs) -> anyhow::Result<MainExit> {
 }
 
 fn run_mcp_server() -> anyhow::Result<()> {
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(async { run_mcp_server_async().await })
+        .build()?;
+    let served = runtime.block_on(async { run_mcp_server_async().await });
+    if protocol::stale_connector::is_stale() {
+        // The client still holds stdin open, and dropping the runtime would wait
+        // for that read.
+        runtime.shutdown_background();
+    }
+    served
 }
 
 async fn run_mcp_server_async() -> anyhow::Result<()> {
@@ -413,6 +419,9 @@ async fn run_mcp_server_async() -> anyhow::Result<()> {
     let use_daemon = std::env::var("SYMFORGE_NO_DAEMON")
         .map(|v| v == "0" || v.is_empty())
         .unwrap_or(true);
+    if use_daemon {
+        protocol::stale_connector::watch();
+    }
 
     // 012 D4-B (defer launch pin): the launch-CWD bind fires ONLY when
     // `find_project_root()` resolved a usable root (env override or a safe CWD
@@ -467,10 +476,20 @@ enum StdioServe {
     },
 }
 
+/// End the stdio service once a stale connector has answered its last open call.
+/// The service sends the answers still in progress before it closes.
+fn end_when_stale(service: rmcp::service::RunningServiceCancellationToken) {
+    tokio::spawn(async move {
+        protocol::stale_connector::leave().await;
+        service.cancel();
+    });
+}
+
 async fn serve_stdio(server: protocol::SymForgeServer, serve: StdioServe) -> anyhow::Result<()> {
     match serve {
         StdioServe::Direct => {
             let service = serve_server(server, transport::stdio()).await?;
+            end_when_stale(service.cancellation_token());
             // Wait for either MCP server shutdown (stdin EOF) or Ctrl+C/SIGTERM.
             tokio::select! {
                 result = service.waiting() => { result?; }
@@ -530,6 +549,7 @@ async fn run_deferred_mcp_server_async(
                     })
                     .await
                 }
+                Err(_) if protocol::stale_connector::refusal(None).await.is_some() => Ok(()),
                 Err(error) => {
                     tracing::warn!(
                         root = %root.display(),
@@ -567,6 +587,7 @@ async fn run_deferred_mcp_server_async(
             return Err(error.into());
         }
     };
+    end_when_stale(service.cancellation_token());
     let served = tokio::select! {
         result = service.waiting() => result.map(|_| ()).map_err(anyhow::Error::from),
         _ = tokio::signal::ctrl_c() => {
@@ -969,7 +990,12 @@ async fn run_local_mcp_server_async(
 
     // Serialize index to disk on clean shutdown.
     // Only serialize when auto-index is enabled (i.e., we have a real project root).
-    if let (Some(root), Some(placement)) = (watcher_root.as_ref(), state_placement.as_ref()) {
+    // A stale connector would replace the newer version's snapshot with an old one.
+    if let (Some(root), Some(placement), false) = (
+        watcher_root.as_ref(),
+        state_placement.as_ref(),
+        protocol::stale_connector::is_stale(),
+    ) {
         match persist::serialize_shared_index(&index, root, placement) {
             Ok(()) => tracing::info!("index serialized to .symforge/index.bin"),
             Err(e) => tracing::warn!("failed to serialize index on shutdown: {e}"),

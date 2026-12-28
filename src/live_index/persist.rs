@@ -19,8 +19,7 @@ use crate::domain::{
     SourceIdentity, SourceLocation, SourceVersion, StatePlacement, SymbolRecord, WorkingTreeState,
 };
 use crate::gitignore_hygiene::{
-    GitVisibilityRefusal, RawWriteGitVisibility, refuse_git_visible_raw_write,
-    write_git_hidden_copy,
+    GitVisibilityRefusal, RawWriteGitVisibility, write_git_hidden_copy,
 };
 use crate::index_lifecycle::snapshot::{
     RestoreOutcome, SnapshotRefusal, SnapshotSeed, SnapshotStore, seed_digest,
@@ -37,10 +36,8 @@ use crate::paths;
 use crate::domain::ParseDiagnostic;
 
 // Feature 020 Slice 4 (frozen 020:T065): the V11 activation cut bumps the
-// on-disk format from the V10 value 7. A format-7 file found at the snapshot
-// path is a PRIOR-FORMAT SEED: it never restores, its original bytes are
-// preserved in place for rollback, and a copy is quarantined under the
-// `.symforge/v11/` migration namespace (see `try_quarantine_v10_seed`).
+// on-disk format from the V10 value 7. A prior-format file found at the
+// snapshot path never restores; it is deleted like every rejected snapshot.
 //
 // 8 → 9 persists the trigram index. A version below current is peeked from
 // the leading postcard varint and refused before a full decode, so a prior
@@ -1171,7 +1168,7 @@ pub fn reset_snapshot_state(
     project_root: &Path,
     state_placement: &StatePlacement,
 ) -> anyhow::Result<SnapshotResetReport> {
-    let (state_dir, expected_project_id) = resolved_snapshot_state(project_root, state_placement)?;
+    let (state_dir, _) = resolved_snapshot_state(project_root, state_placement)?;
     let (snapshot_path, snapshot_lock) = snapshot_path_and_lock(state_dir)?;
     let _reset_guard = snapshot_lock
         .write
@@ -1179,72 +1176,6 @@ pub fn reset_snapshot_state(
         .map_err(|_| anyhow::anyhow!("snapshot path lock poisoned"))?;
 
     snapshot_lock.revision.fetch_add(1, Ordering::AcqRel);
-    if let Ok(existing_bytes) = std::fs::read(&snapshot_path) {
-        let mismatch = if let Some(version) = peeked_prior_format_version(&existing_bytes) {
-            Some((
-                "version-mismatch",
-                format!("snapshot version {version}, expected {CURRENT_VERSION}"),
-            ))
-        } else {
-            match decode_snapshot(&existing_bytes) {
-                Ok(existing) if existing.version != CURRENT_VERSION => Some((
-                    "version-mismatch",
-                    format!(
-                        "snapshot version {}, expected {}",
-                        existing.version, CURRENT_VERSION
-                    ),
-                )),
-                Ok(existing)
-                    if existing.manifest.secret_policy_version
-                        != crate::knowledge::SECRET_POLICY_VERSION =>
-                {
-                    Some((
-                        "secret-policy-mismatch",
-                        format!(
-                            "snapshot secret policy {}, expected {}",
-                            existing.manifest.secret_policy_version,
-                            crate::knowledge::SECRET_POLICY_VERSION
-                        ),
-                    ))
-                }
-                Ok(existing) if existing.project_id != expected_project_id => Some((
-                    "project-id-mismatch",
-                    format!(
-                        "snapshot project {}, expected {}",
-                        existing.project_id.0, expected_project_id.0
-                    ),
-                )),
-                Ok(existing) => {
-                    let current = capture_snapshot_source_identity(
-                        project_root,
-                        expected_project_id.clone(),
-                        existing.source_identity.manifest_digest.clone(),
-                        existing.source_identity.indexed_content_digest.clone(),
-                    );
-                    match current.and_then(|current| {
-                        verify_snapshot_lineage_continuity(&existing, &current, project_root)
-                    }) {
-                        Ok(()) => None,
-                        Err(error) => Some(("source-lineage-mismatch", error.to_string())),
-                    }
-                }
-                Err(error) => Some(("deserialize-error", error.to_string())),
-            }
-        };
-        if let Some((reason, detail)) = mismatch {
-            let quarantine_path = quarantine_bad_snapshot_locked(
-                state_dir,
-                &snapshot_path,
-                &existing_bytes,
-                reason,
-                detail,
-            )?;
-            anyhow::bail!(
-                "refusing to reset foreign or invalid snapshot; preserved at {}",
-                quarantine_path.display()
-            );
-        }
-    }
     let dir = snapshot_path
         .parent()
         .expect("snapshot path must have a parent directory")
@@ -1288,6 +1219,7 @@ pub fn reset_snapshot_state(
         }
     }
     clear_rejected_snapshot_marker_locked(&snapshot_path);
+    remove_superseded_snapshots(state_dir);
     Ok(SnapshotResetReport { removed, missing })
 }
 
@@ -2153,15 +2085,7 @@ fn write_snapshot(
 
     match std::fs::read(&final_path) {
         Ok(existing_bytes) => {
-            let mismatch = if let Some(version) = peeked_prior_format_version(&existing_bytes) {
-                let preserved = quarantine_prior_format_seed_locked(
-                    state_dir,
-                    &final_path,
-                    &existing_bytes,
-                    version,
-                );
-                record_quarantine_result(state_dir.as_path(), &preserved);
-                preserved?;
+            let mismatch = if peeked_prior_format_version(&existing_bytes).is_some() {
                 None
             } else {
                 match decode_snapshot(&existing_bytes) {
@@ -2197,16 +2121,11 @@ fn write_snapshot(
             };
             if let Some((reason, detail)) = mismatch {
                 refuse_snapshot_paths(git_visibility.as_ref(), &final_path, &tmp_path)?;
-                let quarantine_path = quarantine_bad_snapshot_locked(
-                    state_dir,
-                    &final_path,
-                    &existing_bytes,
-                    reason,
-                    detail,
-                )?;
+                let rejection =
+                    reject_bad_snapshot_locked(&final_path, &existing_bytes, reason, &detail);
                 anyhow::bail!(
-                    "refusing to overwrite foreign or invalid snapshot; preserved at {}",
-                    quarantine_path.display()
+                    "refusing to overwrite foreign or invalid snapshot: {reason}: {detail}{}",
+                    rejection.describe_actions(&final_path)
                 );
             }
         }
@@ -2273,14 +2192,7 @@ fn write_snapshot(
         match verification {
             Ok(()) => Some(source_identity),
             Err((reason, detail)) => {
-                let rejection = reject_bad_snapshot_locked(
-                    state_dir,
-                    &final_path,
-                    &bytes,
-                    reason,
-                    detail.clone(),
-                );
-                record_quarantine_result(state_dir.as_path(), &rejection.quarantine);
+                let rejection = reject_bad_snapshot_locked(&final_path, &bytes, reason, &detail);
                 let message = format!(
                     "checkpoint verification failed: {reason}: {detail}{}",
                     rejection.describe_actions(&final_path)
@@ -2310,7 +2222,7 @@ fn write_snapshot(
         path = %final_path.display(),
         "index serialized to project data dir"
     );
-    prune_quarantined_snapshots(&snapshot_quarantine_dir(state_dir), None);
+    remove_superseded_snapshots(state_dir);
 
     Ok((
         SnapshotWriteReport {
@@ -2378,98 +2290,80 @@ fn verify_written_snapshot_bytes(path: &Path, expected: &[u8]) -> Result<(), Str
     Ok(())
 }
 
-#[cfg(test)]
-fn quarantine_bad_snapshot(
-    state_dir: &ProjectStateDir,
-    snapshot_path: &Path,
-    bytes: &[u8],
-    reason: &str,
-    detail: String,
-) -> anyhow::Result<PathBuf> {
-    // Recovered finding #10: quarantine removes the ACTIVE snapshot below, so
-    // it must hold the same per-path lock as `write_snapshot` /
-    // `reset_snapshot_state`; without it, a concurrent atomic publish can have
-    // its freshly renamed `index.bin` deleted out from under it. No caller
-    // holds this lock when quarantining (load/verify paths are lock-free), so
-    // this cannot self-deadlock.
-    let (_canonical_snapshot_path, write_lock) = snapshot_path_and_lock(state_dir)?;
-    let _write_guard = write_lock
-        .write
-        .lock()
-        .map_err(|_| anyhow::anyhow!("snapshot path lock poisoned"))?;
-    quarantine_bad_snapshot_locked(state_dir, snapshot_path, bytes, reason, detail)
+/// Older than any write still in progress, so an interrupted one left it.
+const SNAPSHOT_TEMP_LEFTOVER_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// Delete the rejected snapshot copies earlier releases kept, and temp files
+/// interrupted writes left. Only names SymForge itself wrote are removed.
+fn remove_superseded_snapshots(state_dir: &ProjectStateDir) {
+    let state_dir = state_dir.as_path();
+    for parent in [state_dir.to_path_buf(), state_dir.join("v11")] {
+        let quarantine = parent.join("quarantine");
+        let copies = quarantine.join("index-snapshots");
+        remove_snapshot_files(&copies, |path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_quarantined_snapshot_name)
+        });
+        // `remove_dir` refuses a directory that still holds anything.
+        let _ = std::fs::remove_dir(&copies);
+        let _ = std::fs::remove_dir(&quarantine);
+    }
+    let _ = std::fs::remove_dir(state_dir.join("v11"));
+    remove_snapshot_files(state_dir, |path| {
+        path.file_name()
+            .is_some_and(|name| name == INDEX_TMP_FILENAME || is_unique_snapshot_temp_name(name))
+            && std::fs::symlink_metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|modified| {
+                    modified
+                        .elapsed()
+                        .is_ok_and(|age| age > SNAPSHOT_TEMP_LEFTOVER_AGE)
+                })
+    });
 }
 
-const KEPT_QUARANTINED_SNAPSHOTS: usize = 2;
-
-fn snapshot_quarantine_dir(state_dir: &ProjectStateDir) -> PathBuf {
-    state_dir
-        .as_path()
-        .join("quarantine")
-        .join("index-snapshots")
-}
-
-fn quarantined_snapshot_stem(file_name: &str) -> Option<(u64, u32, &str, &str)> {
-    let stem = file_name
-        .strip_suffix(".bin")
-        .or_else(|| file_name.strip_suffix(".json"))?;
-    let mut parts = stem.splitn(4, '-');
-    let seconds = parts
-        .next()
-        .filter(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))?;
-    let nanos = parts
-        .next()
-        .filter(|part| part.len() == 9 && part.bytes().all(|byte| byte.is_ascii_digit()))?;
-    parts
-        .next()
-        .filter(|part| part.len() == 16 && part.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
-    let reason = parts.next().filter(|reason| {
-        !reason.is_empty()
-            && reason
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-    })?;
-    Some((seconds.parse().ok()?, nanos.parse().ok()?, stem, reason))
-}
-
-type QuarantinedPairs = BTreeMap<(u64, u32, String), Vec<PathBuf>>;
-
-fn prune_quarantined_snapshots(dir: &Path, just_preserved: Option<&str>) {
+fn remove_snapshot_files(dir: &Path, superseded: impl Fn(&Path) -> bool) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut by_reason: HashMap<String, (bool, QuarantinedPairs)> = HashMap::new();
     for path in entries.flatten().map(|entry| entry.path()) {
-        let Some((seconds, nanos, stem, reason)) = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(quarantined_snapshot_stem)
-        else {
-            continue;
-        };
-        let (holds_preserved, older) = by_reason.entry(reason.to_owned()).or_default();
-        if Some(stem) == just_preserved {
-            *holds_preserved = true;
+        if !superseded(&path) {
             continue;
         }
-        older
-            .entry((seconds, nanos, stem.to_owned()))
-            .or_default()
-            .push(path);
-    }
-    for (holds_preserved, older) in by_reason.into_values() {
-        let kept = KEPT_QUARANTINED_SNAPSHOTS - usize::from(holds_preserved);
-        let excess = older.len().saturating_sub(kept);
-        for path in older.into_values().take(excess).flatten() {
-            match std::fs::remove_file(&path) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => warn!(
-                    path = %path.display(),
-                    "failed to remove an older quarantined index snapshot: {error}"
-                ),
-                _ => {}
-            }
+        match std::fs::remove_file(&path) {
+            Ok(()) => info!(path = %path.display(), "removed a superseded index snapshot file"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => warn!(
+                path = %path.display(),
+                "failed to remove a superseded index snapshot file: {error}"
+            ),
         }
     }
+}
+
+fn is_quarantined_snapshot_name(file_name: &str) -> bool {
+    let Some(stem) = file_name
+        .strip_suffix(".bin")
+        .or_else(|| file_name.strip_suffix(".json"))
+    else {
+        return false;
+    };
+    let mut parts = stem.splitn(4, '-');
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    parts.next().is_some_and(digits)
+        && parts
+            .next()
+            .is_some_and(|part| part.len() == 9 && digits(part))
+        && parts.next().is_some_and(|part| {
+            part.len() == 16 && part.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+        && parts.next().is_some_and(|reason| {
+            !reason.is_empty()
+                && reason
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
 }
 
 fn rejected_snapshot_marker_path(snapshot_path: &Path) -> PathBuf {
@@ -2601,7 +2495,6 @@ enum RejectedSnapshotActiveState {
 }
 
 struct SnapshotRejectionOutcome {
-    quarantine: anyhow::Result<PathBuf>,
     marker: Option<anyhow::Result<PathBuf>>,
     active: RejectedSnapshotActiveState,
 }
@@ -2617,15 +2510,6 @@ impl SnapshotRejectionOutcome {
 
     fn describe_actions(&self, snapshot_path: &Path) -> String {
         let mut actions = String::new();
-        match &self.quarantine {
-            Ok(quarantine_path) => actions.push_str(&format!(
-                "; rejected snapshot quarantined at {}",
-                quarantine_path.display()
-            )),
-            Err(error) => actions.push_str(&format!(
-                "; quarantining rejected snapshot failed: {error:#}"
-            )),
-        }
         match &self.active {
             RejectedSnapshotActiveState::Removed => actions.push_str(&format!(
                 "; active rejected snapshot removed from {}",
@@ -2633,7 +2517,7 @@ impl SnapshotRejectionOutcome {
             )),
             RejectedSnapshotActiveState::Missing => {}
             RejectedSnapshotActiveState::PreservedNewer => actions.push_str(&format!(
-                "; active snapshot changed during quarantine and was preserved at {}",
+                "; active snapshot changed meanwhile and was kept at {}",
                 snapshot_path.display()
             )),
             RejectedSnapshotActiveState::RemoveFailed(error) => actions.push_str(&format!(
@@ -2664,21 +2548,21 @@ impl SnapshotRejectionOutcome {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_REJECTION_REASONS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn reject_bad_snapshot_locked(
-    state_dir: &ProjectStateDir,
     snapshot_path: &Path,
     bytes: &[u8],
     reason: &str,
-    detail: String,
+    detail: &str,
 ) -> SnapshotRejectionOutcome {
+    #[cfg(test)]
+    TEST_REJECTION_REASONS.with_borrow_mut(|reasons| reasons.push(reason.to_owned()));
     let rejected_hash = crate::hash::digest_hex(bytes);
-    let quarantine = quarantine_bad_snapshot_copy_locked(
-        state_dir,
-        snapshot_path,
-        bytes,
-        reason,
-        detail.clone(),
-    );
     let mut marker = None;
     let active = match std::fs::read(snapshot_path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -2689,13 +2573,13 @@ fn reject_bad_snapshot_locked(
                 snapshot_path,
                 bytes,
                 reason,
-                &detail,
+                detail,
             ));
             RejectedSnapshotActiveState::Unconfirmed(error)
         }
         Ok(current) if crate::hash::digest_hex(&current) == rejected_hash => {
             let marker_result =
-                write_rejected_snapshot_marker_locked(snapshot_path, bytes, reason, &detail);
+                write_rejected_snapshot_marker_locked(snapshot_path, bytes, reason, detail);
             match std::fs::read(snapshot_path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     if marker_result.is_ok() {
@@ -2735,197 +2619,15 @@ fn reject_bad_snapshot_locked(
         }
         Ok(_) => RejectedSnapshotActiveState::PreservedNewer,
     };
-    SnapshotRejectionOutcome {
-        quarantine,
-        marker,
-        active,
-    }
+    SnapshotRejectionOutcome { marker, active }
 }
 
-fn quarantine_bad_snapshot_copy_locked(
+fn discard_bad_snapshot(
     state_dir: &ProjectStateDir,
     snapshot_path: &Path,
     bytes: &[u8],
     reason: &str,
-    detail: String,
-) -> anyhow::Result<PathBuf> {
-    let dir = snapshot_quarantine_dir(state_dir);
-    std::fs::create_dir_all(&dir).map_err(|error| {
-        anyhow::anyhow!(
-            "creating snapshot quarantine directory {}: {}",
-            dir.display(),
-            error
-        )
-    })?;
-    let hash = crate::hash::digest_hex(bytes);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let name = format!(
-        "{}-{:09}-{}-{}",
-        now.as_secs(),
-        now.subsec_nanos(),
-        &hash[..16],
-        reason
-    );
-    let quarantine_path = dir.join(format!("{name}.bin"));
-    let metadata_path = dir.join(format!("{name}.json"));
-    write_git_hidden_copy(&quarantine_path, bytes).map_err(|error| {
-        error.context(format!(
-            "writing quarantined index snapshot at {}",
-            quarantine_path.display()
-        ))
-    })?;
-
-    let metadata = serde_json::json!({
-        "source_path": snapshot_path.to_string_lossy(),
-        "quarantine_path": quarantine_path.to_string_lossy(),
-        "reason": reason,
-        "detail": detail,
-        "sha256": hash,
-        "bytes": bytes.len(),
-        "quarantined_at_unix_seconds": now.as_secs(),
-        "quarantined_at_unix_nanos": now.subsec_nanos(),
-    });
-    let metadata_bytes = serde_json::to_vec_pretty(&metadata)?;
-    std::fs::write(&metadata_path, metadata_bytes).map_err(|e| {
-        anyhow::anyhow!(
-            "writing index snapshot quarantine metadata at {}: {}",
-            metadata_path.display(),
-            e
-        )
-    })?;
-    prune_quarantined_snapshots(&dir, Some(&name));
-    Ok(quarantine_path)
-}
-
-fn quarantine_bad_snapshot_locked(
-    state_dir: &ProjectStateDir,
-    snapshot_path: &Path,
-    bytes: &[u8],
-    reason: &str,
-    detail: String,
-) -> anyhow::Result<PathBuf> {
-    reject_bad_snapshot_locked(state_dir, snapshot_path, bytes, reason, detail).quarantine
-}
-
-/// Frozen 020:T065 (the live wiring): quarantine a PRIOR-format (V10) seed
-/// under the `.symforge/v11/` migration namespace, PRESERVING the original
-/// file — the legacy store is the rollback artifact and an 11.x process
-/// never destroys it. Dedupes by content digest so repeated starts against
-/// the same seed do not accumulate copies. Metadata carries structure only
-/// (paths, digest, reason), never file content beyond the seed copy itself.
-fn try_quarantine_v10_seed(
-    state_dir: &ProjectStateDir,
-    snapshot_path: &Path,
-    bytes: &[u8],
-    version: u32,
-) {
-    let result = (|| {
-        let (_, lock) = snapshot_path_and_lock(state_dir)?;
-        let _guard = lock
-            .write
-            .lock()
-            .map_err(|_| anyhow::anyhow!("snapshot path lock poisoned"))?;
-        quarantine_prior_format_seed_locked(state_dir, snapshot_path, bytes, version)
-    })();
-    record_quarantine_result(state_dir.as_path(), &result);
-    match result {
-        Ok(quarantine_path) => warn!(
-            path = %snapshot_path.display(),
-            quarantine_path = %quarantine_path.display(),
-            "prior-format snapshot preserved for rollback; rebuilding"
-        ),
-        Err(error) => {
-            warn!(path = %snapshot_path.display(), "prior-format snapshot quarantine failed: {error:#}")
-        }
-    }
-}
-
-fn quarantine_prior_format_seed_locked(
-    state_dir: &ProjectStateDir,
-    snapshot_path: &Path,
-    bytes: &[u8],
-    version: u32,
-) -> anyhow::Result<PathBuf> {
-    let dir = state_dir
-        .as_path()
-        .join("v11")
-        .join("quarantine")
-        .join("index-snapshots");
-    std::fs::create_dir_all(&dir)?;
-    paths::ensure_state_dir_gitignore(state_dir.as_path())?;
-    let hash = crate::hash::digest_hex(bytes);
-    let suffix = format!("-{}-v10-format-seed.bin", &hash[..16]);
-    for entry in std::fs::read_dir(&dir)? {
-        let entry = entry?;
-        if entry.file_name().to_string_lossy().ends_with(&suffix)
-            && entry.file_type()?.is_file()
-            && quarantine_copy_matches(&entry.path(), bytes)
-        {
-            let path = entry.path();
-            refuse_git_visible_raw_write(&path)?;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(&path)?
-                .sync_all()?;
-            #[cfg(unix)]
-            std::fs::File::open(&dir)?.sync_all()?;
-            return Ok(path);
-        }
-    }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let name = format!(
-        "{}-{:09}-{}-v10-format-seed",
-        now.as_secs(),
-        now.subsec_nanos(),
-        &hash[..16]
-    );
-    let quarantine_path = dir.join(format!("{name}.bin"));
-    let metadata_path = dir.join(format!("{name}.json"));
-    write_git_hidden_copy(&quarantine_path, bytes)?;
-    let metadata = serde_json::json!({
-        "source_path": snapshot_path.to_string_lossy(),
-        "quarantine_path": quarantine_path.to_string_lossy(),
-        "reason": "v10-format-seed",
-        "detail": format!("snapshot format {version}, current {CURRENT_VERSION}"),
-        "sha256": hash,
-        "bytes": bytes.len(),
-        "original_preserved": true,
-        "quarantined_at_unix_seconds": now.as_secs(),
-        "quarantined_at_unix_nanos": now.subsec_nanos(),
-    });
-    std::fs::write(metadata_path, serde_json::to_vec_pretty(&metadata)?)?;
-    Ok(quarantine_path)
-}
-
-fn quarantine_copy_matches(path: &Path, bytes: &[u8]) -> bool {
-    use std::io::Read;
-
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    if !file
-        .metadata()
-        .is_ok_and(|metadata| metadata.len() == bytes.len() as u64)
-    {
-        return false;
-    }
-    let mut buffer = [0; 8192];
-    bytes.chunks(buffer.len()).all(|expected| {
-        let observed = &mut buffer[..expected.len()];
-        file.read_exact(observed).is_ok() && observed == expected
-    })
-}
-
-fn try_quarantine_bad_snapshot(
-    state_dir: &ProjectStateDir,
-    snapshot_path: &Path,
-    bytes: &[u8],
-    reason: &str,
-    detail: String,
+    detail: &str,
 ) {
     let result = (|| -> anyhow::Result<SnapshotRejectionOutcome> {
         let (_, write_lock) = snapshot_path_and_lock(state_dir)?;
@@ -2934,7 +2636,6 @@ fn try_quarantine_bad_snapshot(
             .lock()
             .map_err(|_| anyhow::anyhow!("snapshot path lock poisoned"))?;
         Ok(reject_bad_snapshot_locked(
-            state_dir,
             snapshot_path,
             bytes,
             reason,
@@ -2942,27 +2643,16 @@ fn try_quarantine_bad_snapshot(
         ))
     })();
     match result {
-        Ok(outcome) => {
-            record_quarantine_result(state_dir.as_path(), &outcome.quarantine);
-            let actions = outcome.describe_actions(snapshot_path);
-            match &outcome.quarantine {
-                Ok(quarantine_path) => warn!(
-                    path = %snapshot_path.display(),
-                    quarantine_path = %quarantine_path.display(),
-                    reason = reason,
-                    "bad index snapshot quarantined{actions}"
-                ),
-                Err(error) => warn!(
-                    path = %snapshot_path.display(),
-                    reason = reason,
-                    "failed to quarantine bad index snapshot: {error:#}{actions}"
-                ),
-            }
-        }
+        Ok(outcome) => warn!(
+            path = %snapshot_path.display(),
+            reason = reason,
+            "bad index snapshot rejected{}",
+            outcome.describe_actions(snapshot_path)
+        ),
         Err(error) => warn!(
             path = %snapshot_path.display(),
             reason = reason,
-            "failed to quarantine bad index snapshot: {error:#}"
+            "failed to remove rejected index snapshot: {error:#}"
         ),
     }
 }
@@ -3090,6 +2780,7 @@ fn load_snapshot_with_dismissal_digest(
 ) -> Option<IndexSnapshot> {
     let (state_dir, expected_project_id) =
         resolved_snapshot_state(project_root, state_placement).ok()?;
+    remove_superseded_snapshots(state_dir);
     let path = state_dir.as_path().join(INDEX_FILENAME);
 
     let bytes = match std::fs::read(&path) {
@@ -3128,30 +2819,36 @@ fn load_snapshot_with_dismissal_digest(
             match failure {
                 SnapshotCompatibilityFailure::PriorFormat(version) => {
                     warn!(
-                        "index snapshot carries prior format {version} (current {CURRENT_VERSION}) — preserved in place, will re-index"
+                        "index snapshot carries prior format {version} (current {CURRENT_VERSION}) — will re-index"
                     );
-                    try_quarantine_v10_seed(state_dir, &path, &bytes, version);
+                    discard_bad_snapshot(
+                        state_dir,
+                        &path,
+                        &bytes,
+                        "prior-format",
+                        &format!("snapshot format {version}, current {CURRENT_VERSION}"),
+                    );
                 }
                 SnapshotCompatibilityFailure::Deserialize(error) => {
                     warn!("failed to deserialize index snapshot (corrupt?): {error}");
-                    try_quarantine_bad_snapshot(
+                    discard_bad_snapshot(
                         state_dir,
                         &path,
                         &bytes,
                         "deserialize-error",
-                        error.to_string(),
+                        &error.to_string(),
                     );
                 }
                 SnapshotCompatibilityFailure::VersionMismatch(version) => {
                     warn!(
                         "index snapshot version mismatch: got {version}, expected {CURRENT_VERSION} — will re-index"
                     );
-                    try_quarantine_bad_snapshot(
+                    discard_bad_snapshot(
                         state_dir,
                         &path,
                         &bytes,
                         "version-mismatch",
-                        format!("snapshot version {version}, expected {CURRENT_VERSION}"),
+                        &format!("snapshot version {version}, expected {CURRENT_VERSION}"),
                     );
                 }
                 SnapshotCompatibilityFailure::SecretPolicyMismatch(version) => {
@@ -3159,12 +2856,12 @@ fn load_snapshot_with_dismissal_digest(
                         "index snapshot secret policy mismatch: got {version}, expected {} — will re-scout",
                         crate::knowledge::SECRET_POLICY_VERSION
                     );
-                    try_quarantine_bad_snapshot(
+                    discard_bad_snapshot(
                         state_dir,
                         &path,
                         &bytes,
                         "secret-policy-mismatch",
-                        format!(
+                        &format!(
                             "snapshot secret policy {version}, expected {}",
                             crate::knowledge::SECRET_POLICY_VERSION
                         ),
@@ -3176,12 +2873,12 @@ fn load_snapshot_with_dismissal_digest(
                         actual_project_id = %actual.0,
                         "index snapshot project identity mismatch — refusing foreign state"
                     );
-                    try_quarantine_bad_snapshot(
+                    discard_bad_snapshot(
                         state_dir,
                         &path,
                         &bytes,
                         "project-id-mismatch",
-                        format!(
+                        &format!(
                             "snapshot project {}, expected {}",
                             actual.0, expected_project_id.0
                         ),
@@ -3192,22 +2889,22 @@ fn load_snapshot_with_dismissal_digest(
                         detail = %error,
                         "index snapshot source identity mismatch — refusing foreign or stale state"
                     );
-                    try_quarantine_bad_snapshot(
+                    discard_bad_snapshot(
                         state_dir,
                         &path,
                         &bytes,
                         "source-identity-mismatch",
-                        error.to_string(),
+                        &error.to_string(),
                     );
                 }
                 SnapshotCompatibilityFailure::DismissalMismatch => {
                     warn!("index snapshot secret dismissals changed — will re-scout");
-                    try_quarantine_bad_snapshot(
+                    discard_bad_snapshot(
                         state_dir,
                         &path,
                         &bytes,
                         "secret-dismissals-mismatch",
-                        "snapshot secret dismissals differ from the repository's".to_string(),
+                        "snapshot secret dismissals differ from the repository's",
                     );
                 }
             }
@@ -3423,7 +3120,7 @@ fn try_quarantine_snapshot_restore_wire(
     };
     let index_path = state_dir.as_path().join(INDEX_FILENAME);
     if index_path.exists() {
-        try_quarantine_bad_snapshot(state_dir, &index_path, wire_bytes, reason, detail.clone());
+        discard_bad_snapshot(state_dir, &index_path, wire_bytes, reason, &detail);
         return;
     }
     if let Some(VerifiedArtifact {
@@ -6341,7 +6038,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(std::fs::read(&active).unwrap(), legacy);
+        assert!(!active.exists());
         let rebuilt = LiveIndex::load_for_state_placement(root, &placement).unwrap();
         let server = SymForgeServer::new(
             rebuilt,
@@ -6361,15 +6058,8 @@ mod tests {
         assert!(receipt.contains("Checkpoint complete"), "{receipt}");
         let written = std::fs::read(active).unwrap();
         assert_eq!(peek_snapshot_version(&written), Some(CURRENT_VERSION));
-        let migration = state.join("v11/quarantine/index-snapshots");
-        let originals = std::fs::read_dir(migration)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "bin"))
-            .collect::<Vec<_>>();
-        assert_eq!(originals.len(), 1);
-        assert_eq!(std::fs::read(&originals[0]).unwrap(), legacy);
-        assert!(!state.join("quarantine/index-snapshots").exists());
+        assert!(!state.join("v11").exists());
+        assert!(!state.join("quarantine").exists());
         assert!(
             repository
                 .statuses(Some(git2::StatusOptions::new().include_untracked(true)))
@@ -6381,16 +6071,10 @@ mod tests {
     #[test]
     fn persist_raw_byte_destinations_require_git_ignored_and_untracked_paths() {
         type DestinationMatcher = fn(&Path) -> bool;
-        let sites: [(&str, DestinationMatcher); 11] = [
+        let sites: [(&str, DestinationMatcher); 9] = [
             ("checkpoint final", |path| path.ends_with(INDEX_FILENAME)),
             ("checkpoint temp", |path| {
                 is_unique_snapshot_temp_name(path.file_name().unwrap())
-            }),
-            ("migration", |path| {
-                path.extension().is_some_and(|ext| ext == "bin")
-            }),
-            ("snapshot quarantine", |path| {
-                path.extension().is_some_and(|ext| ext == "bin")
             }),
             ("artifact quarantine", |path| {
                 path.extension().is_some_and(|ext| ext == "zst")
@@ -6451,60 +6135,6 @@ mod tests {
                             let index = LiveIndex::load_for_state_placement(root, &placement)?;
                             checkpoint_shared_index(&index, root, &placement)
                                 .map(|report| report.path)
-                        }
-                        "migration" => {
-                            let legacy = [13];
-                            std::fs::write(&snapshot, legacy)?;
-                            if allowed {
-                                let dir = state.as_path().join("v11/quarantine/index-snapshots");
-                                std::fs::create_dir_all(&dir)?;
-                                std::fs::write(
-                                    dir.join(format!(
-                                        "1-100000000-{}-v10-format-seed.bin",
-                                        &crate::hash::digest_hex(&legacy)[..16]
-                                    )),
-                                    b"incomplete fixture",
-                                )?;
-                            }
-                            let result =
-                                quarantine_prior_format_seed_locked(state, &snapshot, &legacy, 13);
-                            assert_eq!(std::fs::read(&snapshot)?, legacy);
-                            if let Ok(path) = &result {
-                                assert_eq!(std::fs::read(path)?, legacy);
-                            }
-                            result
-                        }
-                        "snapshot quarantine" => {
-                            std::fs::write(&snapshot, bytes)?;
-                            let result = super::quarantine_bad_snapshot(
-                                state,
-                                &snapshot,
-                                bytes,
-                                "test",
-                                String::new(),
-                            );
-                            assert!(
-                                !snapshot.exists(),
-                                "rejected active snapshot is removed independently of quarantine copy outcome"
-                            );
-                            if let Ok(path) = &result {
-                                assert_eq!(std::fs::read(path)?, bytes);
-                            } else {
-                                let wrote_quarantine_bin = std::fs::read_dir(
-                                    state.as_path().join("quarantine/index-snapshots"),
-                                )
-                                .map(|entries| {
-                                    entries.filter_map(Result::ok).any(|entry| {
-                                        entry.file_name().to_string_lossy().ends_with(".bin")
-                                    })
-                                })
-                                .unwrap_or(false);
-                                assert!(
-                                    !wrote_quarantine_bin,
-                                    "refused snapshot quarantine must not write a .bin copy"
-                                );
-                            }
-                            result
                         }
                         "artifact quarantine" => {
                             std::fs::write(&artifact, bytes)?;
@@ -6625,28 +6255,14 @@ mod tests {
                         assert!(!snapshot.exists(), "{site}");
                     }
                 }
-                if matches!(
-                    site,
-                    "migration" | "snapshot quarantine" | "artifact quarantine"
-                ) && rules.is_some()
-                {
+                if site == "artifact quarantine" && rules.is_some() {
                     assert!(super::load_snapshot(root, &placement).is_none());
-                    // Direct snapshot quarantine already removed the active corrupt
-                    // snapshot above, so load_snapshot has nothing left to retry and
-                    // record a quarantine refusal; that site's Git-stageable refusal
-                    // is asserted on its returned error and absent .bin copy.
-                    if site == "snapshot quarantine" {
-                        if let Some(refusal) = snapshot_quarantine_refusal(state) {
-                            assert!(refusal.contains("Git-stageable"), "{site}: {refusal}");
-                        }
-                    } else {
-                        assert!(
-                            snapshot_quarantine_refusal(state)
-                                .unwrap()
-                                .contains("Git-stageable"),
-                            "{site}"
-                        );
-                    }
+                    assert!(
+                        snapshot_quarantine_refusal(state)
+                            .unwrap()
+                            .contains("Git-stageable"),
+                        "{site}"
+                    );
                     let rebuilt = LiveIndex::load_for_state_placement(root, &placement).unwrap();
                     assert!(rebuilt.read().files.contains_key("lib.rs"));
                 }
@@ -6670,7 +6286,7 @@ mod tests {
         std::fs::create_dir_all(state).unwrap();
         std::fs::write(root.join("lib.rs"), b"pub fn seeded() {}\n").unwrap();
         std::fs::write(state.join(".gitignore"), b"index.bin\n").unwrap();
-        std::fs::write(state.join(INDEX_FILENAME), [13]).unwrap();
+        std::fs::write(state.join(ARTIFACT_FILENAME), b"corrupt artifact").unwrap();
         assert!(super::load_snapshot(root, &placement).is_none());
         let rebuilt = LiveIndex::load_for_state_placement(root, &placement).unwrap();
         assert!(rebuilt.read().files.contains_key("lib.rs"));
@@ -6729,7 +6345,7 @@ mod tests {
         let placement = project_local_placement(root);
         let state = placement.directory().unwrap().as_path();
         std::fs::create_dir_all(state).unwrap();
-        std::fs::write(state.join(INDEX_FILENAME), [CURRENT_VERSION as u8 - 1]).unwrap();
+        std::fs::write(state.join(ARTIFACT_FILENAME), b"corrupt artifact").unwrap();
         let log = tempfile::NamedTempFile::new().unwrap();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(log.reopen().unwrap())
@@ -6740,7 +6356,7 @@ mod tests {
             assert!(super::load_snapshot(root, &placement).is_none());
         });
         let startup = std::fs::read_to_string(log.path()).unwrap();
-        assert!(startup.contains("prior-format snapshot quarantine failed"));
+        assert!(startup.contains("failed to quarantine bad team artifact"));
 
         let server = SymForgeServer::new_with_state_placement(
             LiveIndex::empty(),
@@ -6927,7 +6543,7 @@ mod tests {
 
     #[cfg(feature = "server")]
     #[tokio::test]
-    async fn checkpoint_verification_quarantines_rejected_snapshot_immediately() {
+    async fn checkpoint_verification_removes_rejected_snapshot_immediately() {
         use crate::live_index::store::IndexLoadSource;
         use crate::protocol::SymForgeServer;
         use crate::protocol::tools::CheckpointNowInput;
@@ -6980,72 +6596,10 @@ mod tests {
             "snapshot verification must fail for the changed dismissal store: {receipt}"
         );
 
-        // The rejected snapshot must be quarantined at once, not left at the
-        // active restore path for a later process to restore.
-        let quarantine_dir = active
-            .parent()
-            .unwrap()
-            .join("quarantine")
-            .join("index-snapshots");
-        let entries: Vec<PathBuf> = std::fs::read_dir(&quarantine_dir)
-            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
-            .unwrap_or_default();
-        let quarantine_bins: Vec<PathBuf> = entries
-            .iter()
-            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("bin"))
-            .cloned()
-            .collect();
-        let quarantine_meta: Vec<PathBuf> = entries
-            .iter()
-            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
-            .cloned()
-            .collect();
-        assert!(
-            !active.exists(),
-            "a snapshot rejected by checkpoint verification must not remain at the active restore path {}; quarantine entries={entries:?}",
-            active.display()
-        );
-        assert_eq!(
-            quarantine_bins.len(),
-            1,
-            "failed verification must quarantine exactly one rejected snapshot: {entries:?}"
-        );
-        assert_eq!(
-            quarantine_meta.len(),
-            1,
-            "failed verification must write matching quarantine metadata: {entries:?}"
-        );
-        let quarantined_bytes = std::fs::read(&quarantine_bins[0]).unwrap();
-        let metadata: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&quarantine_meta[0]).unwrap()).unwrap();
-        assert_eq!(
-            metadata["sha256"].as_str(),
-            Some(crate::hash::digest_hex(&quarantined_bytes).as_str()),
-            "quarantine metadata sha256 must bind the quarantined bytes"
-        );
-        assert_eq!(
-            metadata["bytes"].as_u64(),
-            Some(quarantined_bytes.len() as u64),
-            "quarantine metadata bytes must match the quarantined copy"
-        );
-        assert!(
-            metadata["source_path"]
-                .as_str()
-                .is_some_and(|path| path.ends_with("index.bin")),
-            "quarantine metadata must name the active snapshot source: {metadata}"
-        );
-        assert!(
-            metadata["reason"]
-                .as_str()
-                .is_some_and(|reason| !reason.is_empty()),
-            "quarantine metadata must record a reason: {metadata}"
-        );
-        assert!(
-            metadata["detail"]
-                .as_str()
-                .is_some_and(|detail| !detail.is_empty()),
-            "quarantine metadata must record a detail: {metadata}"
-        );
+        // The rejected snapshot must be gone at once, not left at the active
+        // restore path for a later process to restore, and no copy is kept.
+        assert!(!active.exists(), "{receipt}");
+        assert!(!active.parent().unwrap().join("quarantine").exists());
 
         // Restore the original compatible dismissal state (the store did not
         // exist before the write). A fresh load must cold-load from source and
@@ -7131,26 +6685,6 @@ mod tests {
     }
 
     #[cfg(feature = "server")]
-    fn ix25_quarantine_paths(active: &Path, extension: &str) -> Vec<PathBuf> {
-        let dir = active
-            .parent()
-            .unwrap()
-            .join("quarantine")
-            .join("index-snapshots");
-        let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .map(|entry| entry.path())
-                    .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some(extension))
-                    .collect()
-            })
-            .unwrap_or_default();
-        paths.sort();
-        paths
-    }
-
-    #[cfg(feature = "server")]
     fn ix25_drift_store_hook(path: &Path) {
         std::fs::write(
             path.parent().unwrap().join("secret-dismissals.json"),
@@ -7199,12 +6733,10 @@ mod tests {
 
     #[cfg(feature = "server")]
     #[tokio::test]
-    async fn checkpoint_rejection_removes_active_when_quarantine_copy_fails() {
+    async fn checkpoint_rejection_removes_active_and_reports_it() {
         let (tmp, placement, active, store, server) =
             ix25_server_fixture("pub fn ix25_quarantine_dir_failure() -> i32 { 1 }\n");
         let root = tmp.path();
-        let quarantine = active.parent().unwrap().join("quarantine");
-        std::fs::write(&quarantine, b"blocked quarantine directory").unwrap();
         super::TEST_MUTATE_WRITTEN_SNAPSHOT
             .lock()
             .insert(active.clone(), ix25_drift_store_hook);
@@ -7218,27 +6750,17 @@ mod tests {
         );
         assert!(
             receipt.contains("checkpoint verification failed"),
-            "quarantine failure must still report verification rejection: {receipt}"
+            "{receipt}"
         );
-        assert!(
-            receipt.contains("quarantining rejected snapshot failed"),
-            "receipt must report the failed quarantine copy: {receipt}"
-        );
+        assert!(!receipt.contains("quarantin"), "{receipt}");
         assert!(
             receipt.contains("active rejected snapshot removed"),
             "receipt must report that active removal still succeeded: {receipt}"
         );
-        assert!(
-            !active.exists(),
-            "active rejected snapshot must still be removed when quarantine copy fails: {receipt}"
-        );
+        assert!(!active.exists(), "{receipt}");
         assert!(
             !ix25_rejected_marker_path(&active).exists(),
             "no rejection marker is needed after active removal succeeds"
-        );
-        assert!(
-            quarantine.is_file(),
-            "fixture quarantine obstruction must remain"
         );
         std::fs::remove_file(&store).unwrap();
         assert!(
@@ -7270,10 +6792,6 @@ mod tests {
             "active removal failure must still report verification rejection: {receipt}"
         );
         assert!(
-            receipt.contains("rejected snapshot quarantined at"),
-            "receipt must report the successful quarantine copy: {receipt}"
-        );
-        assert!(
             receipt.contains("could not confirm active snapshot removal"),
             "receipt must report the active snapshot could not be removed: {receipt}"
         );
@@ -7282,27 +6800,7 @@ mod tests {
             "receipt must report the durable rejection marker protects future restores: {receipt}"
         );
 
-        let quarantine_bins = ix25_quarantine_paths(&active, "bin");
-        let quarantine_meta = ix25_quarantine_paths(&active, "json");
-        assert_eq!(
-            quarantine_bins.len(),
-            1,
-            "one quarantine copy expected: {quarantine_bins:?}"
-        );
-        assert_eq!(
-            quarantine_meta.len(),
-            1,
-            "one quarantine metadata expected: {quarantine_meta:?}"
-        );
-        let quarantined_bytes = std::fs::read(&quarantine_bins[0]).unwrap();
-        let metadata: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&quarantine_meta[0]).unwrap()).unwrap();
-        assert_eq!(
-            metadata["sha256"].as_str(),
-            Some(crate::hash::digest_hex(&quarantined_bytes).as_str()),
-            "quarantine metadata must bind the quarantined bytes"
-        );
-
+        let rejected = std::fs::read(active.parent().unwrap().join("rejected-active.bin")).unwrap();
         assert!(
             ix25_rejected_marker_path(&active).is_file(),
             "active removal failure must persist a rejection marker at {}",
@@ -7311,12 +6809,12 @@ mod tests {
         let marker = ix25_read_marker(&active);
         assert_eq!(
             marker["sha256"].as_str(),
-            Some(crate::hash::digest_hex(&quarantined_bytes).as_str()),
+            Some(crate::hash::digest_hex(&rejected).as_str()),
             "marker must bind the exact rejected SHA-256: {marker}"
         );
         assert_eq!(
             marker["bytes"].as_u64(),
-            Some(quarantined_bytes.len() as u64),
+            Some(rejected.len() as u64),
             "marker byte count must match the rejected bytes: {marker}"
         );
         assert!(
@@ -7339,8 +6837,7 @@ mod tests {
         );
 
         std::fs::remove_file(&store).unwrap();
-        let rejected = ix25_restore_rejected_active(&active);
-        assert_eq!(rejected, quarantined_bytes);
+        assert_eq!(ix25_restore_rejected_active(&active), rejected);
         assert!(
             super::load_snapshot(root, &placement).is_none(),
             "marker must reject the exact rejected bytes after compatibility is restored"
@@ -7354,8 +6851,6 @@ mod tests {
         let (tmp, placement, active, store, server) =
             ix25_server_fixture("pub fn ix25_both_fail_snapshot_probe() -> i32 { 3 }\n");
         let root = tmp.path();
-        let quarantine = active.parent().unwrap().join("quarantine");
-        std::fs::write(&quarantine, b"blocked quarantine directory").unwrap();
         super::TEST_MUTATE_WRITTEN_SNAPSHOT
             .lock()
             .insert(active.clone(), ix25_block_active_hook);
@@ -7369,26 +6864,16 @@ mod tests {
         );
         assert!(
             receipt.contains("checkpoint verification failed"),
-            "both-fail rejection must report verification failure: {receipt}"
-        );
-        assert!(
-            receipt.contains("quarantining rejected snapshot failed"),
-            "both-fail receipt must report the failed quarantine copy: {receipt}"
+            "rejection must report verification failure: {receipt}"
         );
         assert!(
             receipt.contains("could not confirm active snapshot removal"),
-            "both-fail receipt must report the unconfirmed active snapshot: {receipt}"
+            "receipt must report the unconfirmed active snapshot: {receipt}"
         );
         assert!(
             receipt.contains("refuses future restores of these exact bytes"),
-            "both-fail receipt must report the durable marker: {receipt}"
+            "receipt must report the durable marker: {receipt}"
         );
-        assert!(quarantine.is_file(), "quarantine obstruction must remain");
-        assert!(
-            ix25_quarantine_paths(&active, "bin").is_empty(),
-            "no quarantine copy can exist under the blocked directory"
-        );
-
         std::fs::remove_file(&store).unwrap();
         let rejected = ix25_restore_rejected_active(&active);
         let rejected_hash = crate::hash::digest_hex(&rejected);
@@ -7396,16 +6881,15 @@ mod tests {
         assert_eq!(
             marker["sha256"].as_str(),
             Some(rejected_hash.as_str()),
-            "marker must bind the exact rejected bytes even when both cleanup paths failed: {marker}"
+            "marker must bind the exact rejected bytes when removal failed: {marker}"
         );
         assert!(
             super::load_snapshot(root, &placement).is_none(),
-            "marker must enforce a cold load when both quarantine and active removal failed"
+            "marker must enforce a cold load when active removal failed"
         );
         ix25_assert_cold_load(root, &placement);
 
         // A newer good snapshot must clear the marker and restore normally.
-        std::fs::remove_file(&quarantine).unwrap();
         std::fs::write(
             root.join("lib.rs"),
             "pub fn ix25_newer_good_snapshot() -> i32 { 260 }\n",
@@ -7458,7 +6942,7 @@ mod tests {
 
     #[cfg(feature = "server")]
     #[tokio::test]
-    async fn checkpoint_rejection_reports_marker_write_failure_and_keeps_quarantine() {
+    async fn checkpoint_rejection_reports_marker_write_failure() {
         let (tmp, placement, active, store, server) =
             ix25_server_fixture("pub fn ix25_marker_blocked_probe() -> i32 { 4 }\n");
         let root = tmp.path();
@@ -7480,10 +6964,6 @@ mod tests {
             "marker-blocked rejection must report verification failure: {receipt}"
         );
         assert!(
-            receipt.contains("rejected snapshot quarantined at"),
-            "marker-blocked rejection must still report the quarantine copy: {receipt}"
-        );
-        assert!(
             receipt.contains("could not confirm active snapshot removal"),
             "marker-blocked rejection must report the active snapshot remains: {receipt}"
         );
@@ -7500,26 +6980,6 @@ mod tests {
             "receipt must not claim a marker protects restores when marker write failed: {receipt}"
         );
 
-        let quarantine_bins = ix25_quarantine_paths(&active, "bin");
-        let quarantine_meta = ix25_quarantine_paths(&active, "json");
-        assert_eq!(
-            quarantine_bins.len(),
-            1,
-            "quarantine copy should still be written: {quarantine_bins:?}"
-        );
-        assert_eq!(
-            quarantine_meta.len(),
-            1,
-            "quarantine metadata should still be written: {quarantine_meta:?}"
-        );
-        let quarantined_bytes = std::fs::read(&quarantine_bins[0]).unwrap();
-        let metadata: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&quarantine_meta[0]).unwrap()).unwrap();
-        assert_eq!(
-            metadata["sha256"].as_str(),
-            Some(crate::hash::digest_hex(&quarantined_bytes).as_str()),
-            "quarantine metadata must bind the preserved rejected bytes"
-        );
         assert!(
             marker_path.is_dir(),
             "blocked marker path must remain a directory"
@@ -7885,7 +7345,7 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_git_stageability_refuses_stageable_quarantine_path() {
+    fn a_rejected_snapshot_is_removed_when_its_old_quarantine_is_git_visible() {
         let dir = tempfile::TempDir::new().expect("fixture root");
         std::fs::write(dir.path().join("lib.rs"), "pub fn seeded() {}\n").expect("seed file");
         std::fs::create_dir_all(dir.path().join(".symforge")).expect("state directory");
@@ -7917,40 +7377,13 @@ mod tests {
         let shared = crate::live_index::LiveIndex::load_for_state_placement(dir.path(), &placement)
             .expect("rooted load");
         let snapshot = dir.path().join(".symforge/index.bin");
-        let corrupt_bytes = b"ignored corrupt snapshot";
-        std::fs::write(&snapshot, corrupt_bytes).expect("corrupt ignored snapshot");
+        std::fs::write(&snapshot, b"ignored corrupt snapshot").expect("corrupt ignored snapshot");
 
-        assert_git_stageability_refusal(super::checkpoint_shared_index(
-            &shared,
-            dir.path(),
-            &placement,
-        ));
-        let marker = dir.path().join(".symforge/index.bin.rejected");
-        assert!(
-            !snapshot.exists() || marker.is_file(),
-            "rejected active snapshot must be removed despite quarantine refusal, or protected by a rejection marker if removal fails"
-        );
-        if snapshot.exists() {
-            assert_eq!(
-                std::fs::read(&snapshot)
-                    .expect("remaining snapshot readable")
-                    .as_slice(),
-                corrupt_bytes.as_slice(),
-                "only the rejected bytes may remain when active removal fails"
-            );
-        } else {
-            assert!(
-                !marker.exists(),
-                "removed active snapshot must not leave a rejection marker"
-            );
-        }
-        let quarantine = dir.path().join(".symforge/quarantine/index-snapshots");
-        assert!(
-            !std::fs::read_dir(quarantine)
-                .expect("quarantine directory exists")
-                .filter_map(Result::ok)
-                .any(|entry| entry.file_name().to_string_lossy().ends_with(".bin"))
-        );
+        super::checkpoint_shared_index(&shared, dir.path(), &placement)
+            .expect_err("a foreign snapshot is never overwritten in place");
+        assert!(!snapshot.exists());
+        assert!(!dir.path().join(".symforge/index.bin.rejected").exists());
+        assert!(!dir.path().join(".symforge/quarantine").exists());
     }
 
     #[test]
@@ -8041,18 +7474,20 @@ mod tests {
         })
     }
 
-    fn quarantine_bad_snapshot(
-        project_root: &Path,
-        snapshot_path: &Path,
-        bytes: &[u8],
-        reason: &str,
-        detail: String,
-    ) -> anyhow::Result<PathBuf> {
+    fn discard_bad_snapshot(project_root: &Path, snapshot_path: &Path, bytes: &[u8]) {
         let placement = project_local_placement(project_root);
-        let StatePlacement::ProjectLocal { directory } = &placement else {
-            unreachable!()
-        };
-        super::quarantine_bad_snapshot(directory, snapshot_path, bytes, reason, detail)
+        let directory = placement.directory().unwrap();
+        super::discard_bad_snapshot(
+            directory,
+            snapshot_path,
+            bytes,
+            "test-reason",
+            "test detail",
+        );
+    }
+
+    fn take_rejection_reasons() -> Vec<String> {
+        super::TEST_REJECTION_REASONS.take()
     }
 
     fn build_snapshot(snapshot_input: SnapshotBuildInput, project_root: &Path) -> IndexSnapshot {
@@ -8149,19 +7584,6 @@ mod tests {
         }
     }
 
-    fn routed_quarantine_files(state_dir: &Path, extension: &str) -> Vec<PathBuf> {
-        let directory = state_dir.join("quarantine").join("index-snapshots");
-        let mut files = std::fs::read_dir(directory)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().and_then(|value| value.to_str()) == Some(extension))
-            .collect::<Vec<_>>();
-        files.sort();
-        files
-    }
-
     #[test]
     fn global_state_identity_mismatch_is_never_loaded_or_overwritten() {
         let source_a = TempDir::new().unwrap();
@@ -8188,15 +7610,8 @@ mod tests {
         );
         assert!(
             !active_snapshot.exists(),
-            "foreign state must be removed from the active slot after quarantine"
+            "foreign state must be removed from the active slot"
         );
-        assert!(
-            routed_quarantine_files(&shared_state_dir, "bin")
-                .iter()
-                .any(|path| std::fs::read(path).unwrap() == foreign_bytes),
-            "the refused foreign bytes must be preserved exactly in quarantine"
-        );
-
         std::fs::write(&active_snapshot, &foreign_bytes).unwrap();
         assert!(
             super::load_snapshot(source_b.path(), &placement_b).is_none(),
@@ -8204,16 +7619,9 @@ mod tests {
         );
         assert!(
             !active_snapshot.exists(),
-            "foreign load candidate must leave the active slot quarantined"
+            "foreign load candidate must leave the active slot"
         );
-        assert!(
-            routed_quarantine_files(&shared_state_dir, "bin")
-                .iter()
-                .filter(|path| std::fs::read(path).unwrap() == foreign_bytes)
-                .count()
-                >= 2,
-            "both the refused overwrite and refused load must preserve the foreign bytes"
-        );
+        assert!(!shared_state_dir.join("quarantine").exists());
     }
 
     #[test]
@@ -8243,12 +7651,8 @@ mod tests {
 
         std::fs::write(&routed_snapshot, b"corrupt routed snapshot").unwrap();
         assert!(super::load_snapshot(source.path(), &placement).is_none());
-        assert_eq!(routed_quarantine_files(&state_dir, "bin").len(), 1);
-        assert!(
-            !source_state.join("quarantine").exists(),
-            "quarantine must remain under the selected ProjectStateDir"
-        );
-
+        assert!(!routed_snapshot.exists());
+        assert!(!state_dir.join("quarantine").exists());
         super::checkpoint_shared_index(&shared, source.path(), &placement).unwrap();
         std::fs::write(state_dir.join(INDEX_TMP_FILENAME), b"stale temp").unwrap();
         let report = super::reset_snapshot_state(source.path(), &placement).unwrap();
@@ -12609,19 +12013,6 @@ mod tests {
 
     // ── Version mismatch / corrupt data tests ─────────────────────────────────
 
-    fn quarantine_files_with_extension(root: &Path, extension: &str) -> Vec<PathBuf> {
-        let dir = paths::resolve_index_snapshot_quarantine_dir(root);
-        let mut files = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries
-                .map(|entry| entry.unwrap().path())
-                .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some(extension))
-                .collect::<Vec<_>>(),
-            Err(_) => Vec::new(),
-        };
-        files.sort();
-        files
-    }
-
     #[test]
     fn warm_restore_uses_persisted_trigrams_instead_of_rebuilding() {
         let tmp = TempDir::new().unwrap();
@@ -12665,8 +12056,8 @@ mod tests {
     }
 
     /// Format 8 is the last schema that rebuilt trigrams on load. Its body is
-    /// not a format-9 snapshot; the leading varint alone must refuse it and
-    /// preserve the original, the same way a decodable older version is a seed.
+    /// not a format-9 snapshot; the leading varint alone must refuse it,
+    /// and like every rejected snapshot it is deleted.
     #[test]
     fn prior_format_snapshot_is_peeked_and_not_restored() {
         let tmp = TempDir::new().unwrap();
@@ -12679,33 +12070,16 @@ mod tests {
             load_snapshot(tmp.path()).is_none(),
             "a format-8 payload must not restore as format 9"
         );
-        assert_eq!(
-            std::fs::read(dir.join("index.bin")).unwrap(),
-            bytes,
-            "prior-format original must be preserved, not quarantined as corrupt"
-        );
-        let v11_quarantine = dir.join("v11").join("quarantine").join("index-snapshots");
-        let metadata: Vec<PathBuf> = std::fs::read_dir(&v11_quarantine)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
-            .collect();
-        assert_eq!(metadata.len(), 1);
-        let metadata: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&metadata[0]).unwrap()).unwrap();
-        assert_eq!(metadata["reason"], "v10-format-seed");
-        assert!(
-            metadata["detail"].as_str().unwrap().contains("format 8"),
-            "detail should name the peeked version: {}",
-            metadata["detail"]
-        );
+        assert!(!dir.join("index.bin").exists());
+        assert!(!dir.join("v11").exists());
+        assert_eq!(take_rejection_reasons(), ["prior-format"]);
     }
 
     /// A bare varint above the current format is not a snapshot. The same
     /// encoding is how arbitrary bytes begin (`b"not valid..."` peeks as 110),
-    /// so an undecodable higher varint quarantines as corrupt. A coherent
+    /// so an undecodable higher varint is rejected as corrupt. A coherent
     /// higher version still decodes and is `version-mismatch`
-    /// (`test_version_mismatch_quarantines_snapshot_and_returns_none`).
+    /// (`test_version_mismatch_removes_snapshot_and_returns_none`).
     #[test]
     fn future_truncated_varint_is_corrupt_not_a_version_mismatch() {
         let tmp = TempDir::new().unwrap();
@@ -12718,17 +12092,13 @@ mod tests {
         assert!(load_snapshot(tmp.path()).is_none());
         assert!(
             !dir.join("index.bin").exists(),
-            "undecodable bytes are quarantined and removed"
+            "undecodable bytes are removed"
         );
-        let quarantine_metadata = quarantine_files_with_extension(tmp.path(), "json");
-        assert_eq!(quarantine_metadata.len(), 1);
-        let metadata: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&quarantine_metadata[0]).unwrap()).unwrap();
-        assert_eq!(metadata["reason"], "deserialize-error");
+        assert_eq!(take_rejection_reasons(), ["deserialize-error"]);
     }
 
     #[test]
-    fn test_version_mismatch_quarantines_snapshot_and_returns_none() {
+    fn test_version_mismatch_removes_snapshot_and_returns_none() {
         let tmp = TempDir::new().unwrap();
 
         // Build a snapshot with a wrong version and serialize it manually
@@ -12746,38 +12116,18 @@ mod tests {
         let result = load_snapshot(tmp.path());
         assert!(result.is_none(), "version mismatch must return None");
 
-        let quarantine_bins = quarantine_files_with_extension(tmp.path(), "bin");
-        assert_eq!(
-            quarantine_bins.len(),
-            1,
-            "version mismatch should preserve the snapshot in quarantine"
-        );
-        assert_eq!(
-            std::fs::read(&quarantine_bins[0]).unwrap(),
-            bytes,
-            "quarantine must preserve original version-mismatched bytes"
-        );
         assert!(
             !dir.join("index.bin").exists(),
-            "version-mismatched active snapshot should be removed after quarantine"
+            "version-mismatched snapshot must be removed"
         );
-        let quarantine_metadata = quarantine_files_with_extension(tmp.path(), "json");
-        assert_eq!(quarantine_metadata.len(), 1);
-        let metadata: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&quarantine_metadata[0]).unwrap()).unwrap();
-        assert_eq!(metadata["reason"], "version-mismatch");
-        assert_eq!(metadata["sha256"], crate::hash::digest_hex(&bytes));
+        assert_eq!(take_rejection_reasons(), ["version-mismatch"]);
     }
 
-    /// Feature 020 Slice 4 (frozen 020:T065, the live wiring): a snapshot
-    /// carrying the RETIRED V10 on-disk format is an untrusted seed, never
-    /// authority. V11 must refuse to restore it, quarantine a COPY under the
-    /// `.symforge/v11/` migration namespace, and PRESERVE the original file —
-    /// the legacy store is the rollback artifact and an 11.x process never
-    /// destroys it. The rebuild fallback proceeds (load returns `None`), and
-    /// repeated starts do not accumulate duplicate quarantine copies.
+    /// Feature 020 Slice 4 (frozen 020:T065): a snapshot carrying the RETIRED
+    /// V10 on-disk format is never authority. It must not restore, and since
+    /// #1175 it is deleted, copies included.
     #[test]
-    fn a_v10_format_snapshot_is_a_preserved_seed_never_authority() {
+    fn a_v10_format_snapshot_never_restores_and_is_deleted() {
         let tmp = TempDir::new().unwrap();
         let mut snapshot = build_snapshot(
             super::capture_snapshot_build_input(&make_live_index_with_files(Vec::new())),
@@ -12797,52 +12147,8 @@ mod tests {
             "a V10-format snapshot must not restore under V11"
         );
 
-        assert_eq!(
-            std::fs::read(dir.join("index.bin")).ok().as_deref(),
-            Some(bytes.as_slice()),
-            "the V10 original must be PRESERVED for rollback, not destroyed"
-        );
-
-        let v11_quarantine = dir.join("v11").join("quarantine").join("index-snapshots");
-        let quarantined: Vec<PathBuf> = std::fs::read_dir(&v11_quarantine)
-            .map(|entries| {
-                entries
-                    .map(|entry| entry.unwrap().path())
-                    .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("bin"))
-                    .collect()
-            })
-            .unwrap_or_default();
-        assert_eq!(
-            quarantined.len(),
-            1,
-            "the seed must be quarantined (as a copy) under the v11 migration namespace"
-        );
-        assert_eq!(
-            std::fs::read(&quarantined[0]).unwrap(),
-            bytes,
-            "the quarantined copy must hold the original seed bytes"
-        );
-
-        // A second start observes the same seed: no restore, no duplicate
-        // quarantine copy, original still intact.
-        assert!(load_snapshot(tmp.path()).is_none());
-        let after_second: usize = std::fs::read_dir(&v11_quarantine)
-            .map(|entries| {
-                entries
-                    .map(|entry| entry.unwrap().path())
-                    .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("bin"))
-                    .count()
-            })
-            .unwrap_or_default();
-        assert_eq!(
-            after_second, 1,
-            "repeated starts must not accumulate duplicate seed quarantine copies"
-        );
-        assert_eq!(
-            std::fs::read(dir.join("index.bin")).ok().as_deref(),
-            Some(bytes.as_slice()),
-            "the original must survive repeated starts"
-        );
+        assert!(!dir.join("index.bin").exists());
+        assert!(!dir.join("v11").exists());
 
         // Positive control: a CURRENT-format snapshot restores.
         let current = build_snapshot(
@@ -12894,11 +12200,7 @@ mod tests {
             load_snapshot(tmp.path()).is_none(),
             "a changed detector policy must force a cold re-scout"
         );
-        let quarantine_metadata = quarantine_files_with_extension(tmp.path(), "json");
-        assert_eq!(quarantine_metadata.len(), 1);
-        let metadata: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&quarantine_metadata[0]).unwrap()).unwrap();
-        assert_eq!(metadata["reason"], "secret-policy-mismatch");
+        assert_eq!(take_rejection_reasons(), ["secret-policy-mismatch"]);
     }
 
     /// Guards the v1 → v2 BUMP itself, which the sibling test above cannot:
@@ -13314,15 +12616,15 @@ mod tests {
             result.is_err(),
             "a replacement repository must not overwrite state owned by the prior lineage"
         );
-        assert_eq!(quarantine_files_with_extension(tmp.path(), "bin").len(), 1);
+        assert!(!tmp.path().join(".symforge/quarantine").exists());
         assert!(
             !tmp.path().join(".symforge/index.bin").exists(),
-            "foreign state must be quarantined before a replacement snapshot may be written"
+            "foreign state must be removed before a replacement snapshot may be written"
         );
     }
 
     #[test]
-    fn same_path_repository_replacement_cannot_reset_foreign_snapshot() {
+    fn a_reset_removes_a_foreign_snapshot() {
         let tmp = TempDir::new().unwrap();
         init_repo_with_root_commit(tmp.path());
         let original = make_live_index_with_files(vec![("src/original.rs", b"fn original() {}\n")]);
@@ -13345,16 +12647,10 @@ mod tests {
             &[],
         );
 
-        let result = reset_snapshot_state(tmp.path());
-        assert!(
-            result.is_err(),
-            "a replacement repository must not delete state owned by the prior lineage"
-        );
-        assert_eq!(quarantine_files_with_extension(tmp.path(), "bin").len(), 1);
-        assert!(
-            !tmp.path().join(".symforge/index.bin").exists(),
-            "foreign state must be quarantined instead of reset in place"
-        );
+        let report = reset_snapshot_state(tmp.path()).unwrap();
+        assert_eq!(report.removed_count(), 1);
+        assert!(!tmp.path().join(".symforge/index.bin").exists());
+        assert!(!tmp.path().join(".symforge/quarantine").exists());
     }
 
     fn commit_source_tree(root: &Path, message: &str) -> String {
@@ -13390,17 +12686,6 @@ mod tests {
         serialize_index(&index, root).expect("serialize");
     }
 
-    fn snapshot_quarantine_reasons(root: &Path) -> Vec<String> {
-        quarantine_files_with_extension(root, "json")
-            .iter()
-            .map(|path| {
-                let metadata: serde_json::Value =
-                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-                metadata["reason"].as_str().unwrap_or_default().to_string()
-            })
-            .collect()
-    }
-
     #[test]
     fn a_new_commit_in_the_same_checkout_rebinds_the_snapshot_and_reproves_each_file() {
         use crate::index_lifecycle::snapshot::RestoreOutcome;
@@ -13414,7 +12699,7 @@ mod tests {
             .expect("a new commit in the same checkout keeps the snapshot");
 
         assert!(
-            snapshot_quarantine_reasons(tmp.path()).is_empty(),
+            take_rejection_reasons().is_empty(),
             "a rebound snapshot is not set aside"
         );
         assert_eq!(
@@ -13444,7 +12729,7 @@ mod tests {
 
         let snapshot = load_snapshot(tmp.path()).expect("a clean-to-dirty tree keeps the snapshot");
 
-        assert!(snapshot_quarantine_reasons(tmp.path()).is_empty());
+        assert!(take_rejection_reasons().is_empty());
         assert_eq!(
             snapshot.source_identity.source_version.working_tree,
             WorkingTreeState::Dirty
@@ -13468,18 +12753,12 @@ mod tests {
             load_snapshot(tmp.path()).is_none(),
             "a stored tip absent from the object database is not the same lineage"
         );
-        assert_eq!(
-            snapshot_quarantine_reasons(tmp.path()),
-            vec!["source-identity-mismatch".to_string()]
-        );
+        assert_eq!(take_rejection_reasons(), ["source-identity-mismatch"]);
         assert!(
             load_snapshot(other_checkout.path()).is_none(),
             "a snapshot from another checkout path is never loaded"
         );
-        assert_eq!(
-            snapshot_quarantine_reasons(other_checkout.path()),
-            vec!["project-id-mismatch".to_string()]
-        );
+        assert_eq!(take_rejection_reasons(), ["project-id-mismatch"]);
     }
 
     #[test]
@@ -13747,7 +13026,7 @@ mod tests {
     }
 
     #[test]
-    fn test_corrupt_bytes_quarantined_and_returns_none_no_panic() {
+    fn test_corrupt_bytes_removed_and_returns_none_no_panic() {
         let tmp = TempDir::new().unwrap();
 
         // Write random garbage. The leading byte is `n` (postcard varint 110),
@@ -13766,30 +13045,15 @@ mod tests {
             "corrupt bytes must return None, not panic"
         );
 
-        let quarantine_bins = quarantine_files_with_extension(tmp.path(), "bin");
-        assert_eq!(
-            quarantine_bins.len(),
-            1,
-            "corrupt bytes should be preserved in quarantine"
-        );
-        assert_eq!(
-            std::fs::read(&quarantine_bins[0]).unwrap(),
-            b"not valid postcard data xyzzy 12345",
-            "quarantine must preserve original corrupt bytes"
-        );
         assert!(
             !dir.join("index.bin").exists(),
-            "corrupt active snapshot should be removed after quarantine"
+            "corrupt active snapshot must be removed"
         );
-        let quarantine_metadata = quarantine_files_with_extension(tmp.path(), "json");
-        assert_eq!(quarantine_metadata.len(), 1);
-        let metadata: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&quarantine_metadata[0]).unwrap()).unwrap();
-        assert_eq!(metadata["reason"], "deserialize-error");
+        assert_eq!(take_rejection_reasons(), ["deserialize-error"]);
     }
 
     #[test]
-    fn single_bit_symbol_metadata_corruption_is_quarantined() {
+    fn single_bit_symbol_metadata_corruption_is_rejected_and_removed() {
         let tmp = TempDir::new().unwrap();
         let content = b"fn my_func() { other_func(); }";
         std::fs::write(tmp.path().join("main.rs"), content).unwrap();
@@ -13818,15 +13082,12 @@ mod tests {
             load_snapshot(tmp.path()).is_none(),
             "a one-bit symbol metadata corruption must never restore"
         );
-        let quarantined = quarantine_files_with_extension(tmp.path(), "bin");
-        assert_eq!(quarantined.len(), 1);
-        assert_eq!(std::fs::read(&quarantined[0]).unwrap(), corrupt);
         assert!(!path.exists());
         assert_eq!(std::fs::read(tmp.path().join("main.rs")).unwrap(), content);
     }
 
     #[test]
-    fn snapshot_wire_corruption_is_quarantined_before_restore() {
+    fn snapshot_wire_corruption_is_removed_before_restore() {
         for corruption in ["content", "checksum", "truncated", "missing-checksum"] {
             let tmp = TempDir::new().unwrap();
             let content = b"fn my_func() { other_func(); }";
@@ -13856,19 +13117,12 @@ mod tests {
                 load_snapshot(tmp.path()).is_none(),
                 "{corruption} must refuse restore"
             );
-            let quarantined = quarantine_files_with_extension(tmp.path(), "bin");
-            assert_eq!(quarantined.len(), 1, "{corruption}");
-            assert_eq!(
-                std::fs::read(&quarantined[0]).unwrap(),
-                corrupt,
-                "{corruption}"
-            );
             assert!(!path.exists());
         }
     }
 
     #[test]
-    fn corrupt_existing_snapshot_is_preserved_before_write_or_reset() {
+    fn corrupt_existing_snapshot_is_removed_by_write_and_reset() {
         for reset in [false, true] {
             let tmp = TempDir::new().unwrap();
             let index = make_live_index_with_files(vec![("main.rs", b"fn my_func() {}")]);
@@ -13882,19 +13136,13 @@ mod tests {
             } else {
                 serialize_index(&index, tmp.path())
             };
-            assert!(
-                result.is_err(),
-                "invalid existing snapshot must refuse mutation"
-            );
-            let quarantined = quarantine_files_with_extension(tmp.path(), "bin");
-            assert_eq!(quarantined.len(), 1);
-            assert_eq!(std::fs::read(&quarantined[0]).unwrap(), corrupt);
+            assert_eq!(result.is_err(), !reset, "only a write refuses the mutation");
             assert!(!path.exists());
         }
     }
 
     #[test]
-    fn format_ten_snapshot_is_preserved_without_checksum() {
+    fn format_ten_snapshot_without_checksum_is_removed() {
         let tmp = TempDir::new().unwrap();
         let mut snapshot = build_snapshot(
             super::capture_snapshot_build_input(&make_live_index_with_files(Vec::new())),
@@ -13906,19 +13154,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(INDEX_FILENAME), &original).unwrap();
         assert!(load_snapshot(tmp.path()).is_none());
-        assert_eq!(std::fs::read(dir.join(INDEX_FILENAME)).unwrap(), original);
-        let quarantine = dir.join("v11").join("quarantine").join("index-snapshots");
-        let copies: Vec<_> = std::fs::read_dir(quarantine)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("bin"))
-            .collect();
-        assert_eq!(copies.len(), 1);
-        assert_eq!(std::fs::read(&copies[0]).unwrap(), original);
+        assert!(!dir.join(INDEX_FILENAME).exists());
+        assert!(!dir.join("v11").exists());
     }
 
     #[test]
-    fn test_truncated_bytes_quarantined_and_returns_none_no_panic() {
+    fn test_truncated_bytes_removed_and_returns_none_no_panic() {
         let tmp = TempDir::new().unwrap();
 
         // Serialize a real snapshot, then truncate it to half
@@ -13936,13 +13177,7 @@ mod tests {
             "truncated bytes must return None, not panic"
         );
 
-        let quarantine_bins = quarantine_files_with_extension(tmp.path(), "bin");
-        assert_eq!(
-            quarantine_bins.len(),
-            1,
-            "truncated bytes should be preserved in quarantine"
-        );
-        assert_eq!(std::fs::read(&quarantine_bins[0]).unwrap(), truncated);
+        assert!(!bin_path.exists());
     }
 
     #[test]
@@ -13951,10 +13186,7 @@ mod tests {
         // No .symforge/index.bin exists
         let result = load_snapshot(tmp.path());
         assert!(result.is_none(), "missing file must return None");
-        assert!(
-            quarantine_files_with_extension(tmp.path(), "bin").is_empty(),
-            "missing first-run snapshot should not create quarantine artifacts"
-        );
+        assert!(!tmp.path().join(".symforge/quarantine").exists());
     }
 
     // ── stat_check_files_from_view tests ──────────────────────────────────────
@@ -14565,12 +13797,12 @@ mod tests {
         assert!(!snapshot_path.exists());
     }
 
-    /// Recovered finding #10: quarantine removes the ACTIVE snapshot, so it must
+    /// Recovered finding #10: a rejection removes the ACTIVE snapshot, so it must
     /// serialize on the same per-path lock as `write_snapshot` /
     /// `reset_snapshot_state` — otherwise it can delete `index.bin` in the
     /// middle of an atomic publish.
     #[test]
-    fn test_quarantine_waits_for_snapshot_path_lock() {
+    fn test_rejection_waits_for_snapshot_path_lock() {
         let tmp = TempDir::new().expect("create project");
         let symforge_dir = tmp.path().join(".symforge");
         std::fs::create_dir_all(&symforge_dir).expect("create .symforge");
@@ -14586,185 +13818,92 @@ mod tests {
         let thread_snapshot_path = snapshot_path.clone();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let quarantine_thread = std::thread::spawn(move || {
-            started_tx.send(()).expect("signal quarantine start");
-            let result = quarantine_bad_snapshot(
+        let rejection_thread = std::thread::spawn(move || {
+            started_tx.send(()).expect("signal rejection start");
+            discard_bad_snapshot(
                 &project_root,
                 &thread_snapshot_path,
                 b"corrupt snapshot bytes",
-                "test-reason",
-                "test detail".to_string(),
             );
-            let _ = done_tx.send(result);
+            let _ = done_tx.send(());
         });
 
-        started_rx.recv().expect("quarantine thread started");
+        started_rx.recv().expect("rejection thread started");
         let early_result = done_rx.recv_timeout(Duration::from_millis(200)).ok();
         let snapshot_survived_while_locked = snapshot_path.exists();
         drop(write_guard);
 
         let completed_early = early_result.is_some();
-        let result = match early_result {
-            Some(result) => result,
-            None => done_rx
+        if !completed_early {
+            done_rx
                 // Generous post-release ceiling: a slow host or scheduler
-                // can delay quarantine; a stuck quarantine still fails.
+                // can delay rejection; a stuck rejection still fails.
                 .recv_timeout(Duration::from_secs(30))
-                .expect("quarantine should finish after releasing lock"),
+                .expect("rejection should finish after releasing lock");
         }
-        .expect("quarantine bad snapshot");
-        quarantine_thread.join().expect("join quarantine thread");
+        rejection_thread.join().expect("join rejection thread");
 
         assert!(
             !completed_early,
-            "quarantine must block while a snapshot write owns the path lock"
+            "rejection must block while a snapshot write owns the path lock"
         );
         assert!(
             snapshot_survived_while_locked,
-            "quarantine must not delete the published snapshot during a write"
+            "rejection must not delete the published snapshot during a write"
         );
-        assert!(result.exists(), "quarantine artifact written");
         assert!(!snapshot_path.exists(), "bad snapshot removed after lock");
     }
 
-    fn plant_quarantined_snapshot_pairs(root: &Path, count: u64) -> PathBuf {
-        let dir = paths::resolve_index_snapshot_quarantine_dir(root);
-        std::fs::create_dir_all(&dir).expect("create snapshot quarantine");
-        for offset in 0..count {
-            let stem = format!(
-                "{}-000000007-{offset:016x}-version-mismatch",
-                1_000 + offset
-            );
-            std::fs::write(dir.join(format!("{stem}.bin")), b"old snapshot").unwrap();
-            std::fs::write(dir.join(format!("{stem}.json")), b"{}").unwrap();
+    #[test]
+    fn loading_or_writing_a_snapshot_deletes_every_older_copy_and_leftover() {
+        for write in [false, true] {
+            let tmp = TempDir::new().expect("create project");
+            let index = make_live_index_with_files(vec![("src/main.rs", b"fn main() {}\n")]);
+            serialize_index(&index, tmp.path()).expect("serialize");
+            let state = tmp.path().join(".symforge");
+            let rejected = state.join("quarantine/index-snapshots");
+            let seeds = state.join("v11/quarantine/index-snapshots");
+            for (dir, reason) in [(&rejected, "version-mismatch"), (&seeds, "v10-format-seed")] {
+                std::fs::create_dir_all(dir).unwrap();
+                for n in 0..3 {
+                    let stem = format!("100{n}-000000007-{n:016x}-{reason}");
+                    std::fs::write(dir.join(format!("{stem}.bin")), b"old snapshot").unwrap();
+                    std::fs::write(dir.join(format!("{stem}.json")), b"{}").unwrap();
+                }
+            }
+            std::fs::write(rejected.join("notes.bin"), b"operator note").unwrap();
+            let artifact = state.join("quarantine/artifacts/kept.zst");
+            std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+            std::fs::write(&artifact, b"other quarantine").unwrap();
+            let leftover = state.join("index.bin.tmp.1.0");
+            let in_progress = state.join("index.bin.tmp.2.0");
+            for path in [&leftover, &in_progress] {
+                std::fs::write(path, b"partial snapshot").unwrap();
+            }
+            std::fs::File::options()
+                .write(true)
+                .open(&leftover)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(2 * 60 * 60))
+                .unwrap();
+
+            if write {
+                serialize_index(&index, tmp.path()).expect("serialize");
+            } else {
+                assert!(load_snapshot(tmp.path()).is_some());
+            }
+
+            let left: Vec<_> = std::fs::read_dir(&rejected)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(left, ["notes.bin"], "only the foreign file stays");
+            assert!(!state.join("v11").exists());
+            assert!(artifact.exists(), "another quarantine kind is not touched");
+            assert!(!leftover.exists());
+            assert!(in_progress.exists());
+            assert!(state.join(INDEX_FILENAME).exists());
         }
-        dir
-    }
-
-    fn quarantined_snapshot_stems(dir: &Path) -> Vec<String> {
-        let mut stems: Vec<String> = std::fs::read_dir(dir)
-            .expect("read snapshot quarantine")
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| {
-                matches!(
-                    path.extension().and_then(|extension| extension.to_str()),
-                    Some("bin" | "json")
-                )
-            })
-            .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
-            .collect();
-        stems.sort();
-        stems.dedup();
-        stems
-    }
-
-    #[test]
-    fn quarantining_a_snapshot_keeps_only_the_two_newest_pairs_of_each_reason() {
-        let tmp = TempDir::new().expect("create project");
-        let dir = plant_quarantined_snapshot_pairs(tmp.path(), 5);
-        std::fs::write(dir.join("notes.bin"), b"operator note").unwrap();
-        let migration = tmp
-            .path()
-            .join(".symforge")
-            .join("v11")
-            .join("quarantine")
-            .join("index-snapshots");
-        std::fs::create_dir_all(&migration).unwrap();
-        let migration_seed = migration.join("1000-000000007-0000000000000000-version-mismatch.bin");
-        std::fs::write(&migration_seed, b"seed").unwrap();
-        let active = tmp.path().join(".symforge").join(INDEX_FILENAME);
-        std::fs::write(&active, b"corrupt snapshot bytes").unwrap();
-
-        let preserved = quarantine_bad_snapshot(
-            tmp.path(),
-            &active,
-            b"corrupt snapshot bytes",
-            "deserialize-error",
-            "test detail".to_string(),
-        )
-        .expect("quarantine bad snapshot");
-
-        let newest = preserved
-            .file_stem()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        assert_eq!(
-            quarantined_snapshot_stems(&dir),
-            vec![
-                "1003-000000007-0000000000000003-version-mismatch".to_string(),
-                "1004-000000007-0000000000000004-version-mismatch".to_string(),
-                newest,
-                "notes".to_string(),
-            ],
-            "only the two newest quarantined pairs of each reason remain and unrelated files are untouched"
-        );
-        assert!(preserved.exists());
-        assert!(preserved.with_extension("json").exists());
-        assert!(
-            migration_seed.exists(),
-            "the migration quarantine is never pruned"
-        );
-    }
-
-    #[test]
-    fn a_successful_snapshot_write_prunes_the_quarantine_to_two_pairs() {
-        let tmp = TempDir::new().expect("create project");
-        let dir = plant_quarantined_snapshot_pairs(tmp.path(), 5);
-        let index = make_live_index_with_files(vec![("src/main.rs", b"fn main() {}\n")]);
-
-        serialize_index(&index, tmp.path()).expect("serialize");
-
-        assert_eq!(
-            quarantined_snapshot_stems(&dir),
-            vec![
-                "1003-000000007-0000000000000003-version-mismatch".to_string(),
-                "1004-000000007-0000000000000004-version-mismatch".to_string(),
-            ]
-        );
-    }
-
-    fn quarantine_snapshot_bytes(root: &Path, bytes: &[u8], reason: &str) -> PathBuf {
-        let active = root.join(".symforge").join(INDEX_FILENAME);
-        std::fs::create_dir_all(active.parent().unwrap()).unwrap();
-        std::fs::write(&active, bytes).unwrap();
-        quarantine_bad_snapshot(root, &active, bytes, reason, "test detail".to_string())
-            .expect("quarantine bad snapshot")
-    }
-
-    #[test]
-    fn three_real_quarantines_of_one_reason_leave_the_two_newest() {
-        let tmp = TempDir::new().expect("create project");
-        let oldest = quarantine_snapshot_bytes(tmp.path(), b"corrupt 0", "deserialize-error");
-        let middle = quarantine_snapshot_bytes(tmp.path(), b"corrupt 1", "deserialize-error");
-        let newest = quarantine_snapshot_bytes(tmp.path(), b"corrupt 2", "deserialize-error");
-
-        assert!(!oldest.exists() && !oldest.with_extension("json").exists());
-        assert!(middle.exists() && newest.exists());
-        assert_eq!(
-            quarantined_snapshot_stems(newest.parent().unwrap()).len(),
-            2
-        );
-    }
-
-    #[test]
-    fn a_foreign_snapshot_stays_quarantined_through_later_quarantines_of_another_reason() {
-        let tmp = TempDir::new().expect("create project");
-        let foreign = quarantine_snapshot_bytes(tmp.path(), b"foreign", "project-id-mismatch");
-        for n in 0..3 {
-            quarantine_snapshot_bytes(
-                tmp.path(),
-                format!("corrupt {n}").as_bytes(),
-                "deserialize-error",
-            );
-        }
-
-        assert!(foreign.exists() && foreign.with_extension("json").exists());
-        assert_eq!(
-            quarantined_snapshot_stems(foreign.parent().unwrap()).len(),
-            3,
-            "the foreign pair and the two newest of the other reason remain"
-        );
     }
 
     #[test]
@@ -15836,7 +14975,7 @@ mod tests {
         std::fs::write(&snapshot_path, &bytes).unwrap();
 
         assert!(load_snapshot(tmp.path()).is_none(), "format 12 is stale");
-        assert_eq!(std::fs::read(&snapshot_path).unwrap(), bytes);
+        assert!(!snapshot_path.exists());
         let rebuilt = LiveIndex::load(tmp.path()).unwrap();
         let fresh = fresh.read();
         let rebuilt = rebuilt.read();
