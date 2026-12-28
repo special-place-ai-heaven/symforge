@@ -31,6 +31,7 @@ pub(crate) mod serve_projects;
 pub mod session;
 pub mod skills;
 pub mod smart_query;
+pub(crate) mod stale_connector;
 pub mod surface_probe;
 pub(crate) mod tool_contract;
 pub mod tools;
@@ -1646,7 +1647,39 @@ impl SymForgeServer {
     /// error instead, and never fall through to a local write after an ambiguous
     /// send. A write whose connection failed before any request bytes were sent
     /// still reconnects and retries once, preserving recovery.
+    ///
+    /// #1175: when the daemon that took over is newer than this connector, the
+    /// call is refused instead of falling through to the local index.
     pub(crate) async fn proxy_tool_call<T>(&self, tool_name: &str, params: &T) -> Option<String>
+    where
+        T: serde::Serialize,
+    {
+        self.daemon_client.as_ref()?;
+        let served = self.proxy_tool_call_or_fall_back(tool_name, params).await;
+        if served.is_some() {
+            return served;
+        }
+        let refusal = stale_connector::refusal(None).await?;
+        result_status::clear_project_evidence();
+        result_status::record_read_outcome(result_status::ReadOutcome::Unavailable {
+            retryable: false,
+        });
+        Some(refusal)
+    }
+
+    /// The refusal this connector answers with once a newer daemon took over.
+    async fn stale_connector_refusal(&self) -> Option<String> {
+        if !stale_connector::is_watching() {
+            return None;
+        }
+        let connected = match self.daemon_client.as_ref() {
+            Some(client) => client.read().await.port(),
+            None => None,
+        };
+        stale_connector::refusal(connected).await
+    }
+
+    async fn proxy_tool_call_or_fall_back<T>(&self, tool_name: &str, params: &T) -> Option<String>
     where
         T: serde::Serialize,
     {
@@ -2915,6 +2948,9 @@ impl ServerHandler for SymForgeServer {
             if let Some(skill_read) = skills::embedded_catalog().read_resource(&uri) {
                 return skill_read.map(rmcp::model::ReadResourceResponse::Complete);
             }
+            if let Some(refusal) = self.stale_connector_refusal().await {
+                return Err(rmcp::ErrorData::internal_error(refusal, None));
+            }
             // #875: a multi-repository serve routes the read by its `project` query.
             // The reply keeps the URI the client asked for, `?project=` included, so
             // two repositories' contents never share one URI.
@@ -2967,6 +3003,10 @@ impl ServerHandler for SymForgeServer {
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
         surface_probe::enforce_compact_surface(request.name.as_ref())?;
+        let _open_call = stale_connector::OpenCall::begin();
+        if let Some(refusal) = self.stale_connector_refusal().await {
+            return Ok(stale_connector_answer(refusal));
+        }
         let tool = request.name.clone();
         let version = context.protocol_version();
         // #875: a `symforge serve` with operator-fixed repositories routes the
@@ -3076,6 +3116,13 @@ impl ServerHandler for SymForgeServer {
         tracing::info!("client initialized");
         self.bind_workspace_from_client_roots(&context.peer).await;
     }
+}
+
+pub(crate) fn stale_connector_answer(refusal: String) -> rmcp::model::CallToolResponse {
+    let mut result = result_status::ResultStatus::new(result_status::OutcomeClass::InternalFailure)
+        .into_call_tool_result(refusal);
+    result_status::attach_project_evidence_meta(&mut result.meta);
+    rmcp::model::CallToolResponse::Complete(result)
 }
 
 fn mask_strict_secret_values(response: &mut rmcp::model::CallToolResponse) {

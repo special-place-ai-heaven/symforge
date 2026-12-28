@@ -5859,24 +5859,10 @@ async fn ensure_daemon_running_as(
         return Ok((port, peer));
     }
 
-    // `symforge update` leaves sessions of the previous release running. When
-    // one of them loses its daemon connection it lands here with an OLDER
-    // identity; replacing the newer daemon would knock every new session off it,
-    // and the replacement it spawns from its own path is the new binary, which
-    // never matches the old identity. Serve locally instead.
-    if let Some(newer) = newer_recorded_daemon_version_at(control_state_dir, identity).await {
-        anyhow::bail!(
-            "a newer symforge daemon ({newer}) owns this SymForge home; this {} process will not replace it. \
-             To run {} deliberately (a downgrade or a development build), end the newer daemon's process \
-             first: its pid is in {}",
-            identity.version,
-            identity.version,
-            control_state_dir
-                .as_path()
-                .join(daemon_pid_file_name())
-                .display()
-        );
-    }
+    // A session of the previous release that loses its daemon connection lands
+    // here with an OLDER identity. Replacing the newer daemon would knock every
+    // new session off it.
+    refuse_newer_recorded_daemon_at(control_state_dir, identity).await?;
 
     // INCIDENT GUARD (2026-07-11): when auto-spawn cannot happen (test
     // build, deps/ artifact, or operator kill-switch), fail fast HERE with a
@@ -6006,6 +5992,41 @@ async fn daemon_peer_if_compatible_at(
     }
 }
 
+/// The recorded daemon's version when it is newer than this process. `connected`
+/// is the port of the daemon this process already has a session with: while
+/// that one is recorded, it is not asked again.
+pub(crate) async fn newer_recorded_daemon_version(connected: Option<u16>) -> Option<String> {
+    let control_state_dir = process_control_state_dir().ok()?;
+    let port = read_daemon_port_file_at(control_state_dir).ok()?;
+    if connected == Some(port)
+        || read_daemon_pid_file_at(control_state_dir)
+            .is_ok_and(|pid| !crate::sidecar::port_file::process_may_be_alive(pid))
+    {
+        return None;
+    }
+    newer_recorded_daemon_version_at(control_state_dir, &current_daemon_identity()).await
+}
+
+async fn refuse_newer_recorded_daemon_at(
+    control_state_dir: &ControlStateDir,
+    identity: &DaemonIdentity,
+) -> anyhow::Result<()> {
+    let Some(newer) = newer_recorded_daemon_version_at(control_state_dir, identity).await else {
+        return Ok(());
+    };
+    anyhow::bail!(
+        "a newer symforge daemon ({newer}) owns this SymForge home; this {} process will not replace it. \
+         To run {} deliberately (a downgrade or a development build), end the newer daemon's process \
+         first: its pid is in {}",
+        identity.version,
+        identity.version,
+        control_state_dir
+            .as_path()
+            .join(daemon_pid_file_name())
+            .display()
+    )
+}
+
 /// The version of the live recorded daemon when it is NEWER than `identity`.
 /// An unreadable record or an unreachable daemon is not newer.
 async fn newer_recorded_daemon_version_at(
@@ -6028,6 +6049,7 @@ async fn wait_for_daemon_ready_at(
         if let Some(peer) = daemon_peer_if_compatible_at(control_state_dir, identity).await? {
             return Ok(peer);
         }
+        refuse_newer_recorded_daemon_at(control_state_dir, identity).await?;
 
         if tokio::time::Instant::now() >= deadline {
             anyhow::bail!("timed out waiting for symforge daemon to become ready");
@@ -6092,6 +6114,9 @@ async fn stop_incompatible_recorded_daemon_at(
     if daemon_health_matches(&health, identity) {
         return Ok(());
     }
+    // Every start path ends here, under the start lock: a newer daemon that
+    // took over since the caller looked is not stopped either.
+    refuse_newer_recorded_daemon_at(control_state_dir, identity).await?;
 
     // Whether to clear the runtime record afterwards.
     //
@@ -6751,7 +6776,7 @@ fn recorded_pid_executable_matches_current(pid: u32, identity: &DaemonIdentity) 
 }
 
 #[cfg(target_os = "linux")]
-fn recorded_pid_executable_path(pid: u32) -> Option<PathBuf> {
+pub(crate) fn recorded_pid_executable_path(pid: u32) -> Option<PathBuf> {
     let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
     // An upgrade that replaced the binary in place leaves "<path> (deleted)".
     Some(
@@ -6764,7 +6789,7 @@ fn recorded_pid_executable_path(pid: u32) -> Option<PathBuf> {
 
 #[cfg(windows)]
 #[allow(unsafe_code)] // Asking Windows for another process's image path needs Win32 FFI.
-fn recorded_pid_executable_path(pid: u32) -> Option<PathBuf> {
+pub(crate) fn recorded_pid_executable_path(pid: u32) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
@@ -6797,7 +6822,7 @@ fn recorded_pid_executable_path(pid: u32) -> Option<PathBuf> {
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)] // proc_pidpath is the libproc query for a pid's executable.
-fn recorded_pid_executable_path(pid: u32) -> Option<PathBuf> {
+pub(crate) fn recorded_pid_executable_path(pid: u32) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let pid = i32::try_from(pid).ok()?;
     let mut buffer = vec![0u8; 4096];
@@ -6808,7 +6833,7 @@ fn recorded_pid_executable_path(pid: u32) -> Option<PathBuf> {
 }
 
 #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-fn recorded_pid_executable_path(_pid: u32) -> Option<PathBuf> {
+pub(crate) fn recorded_pid_executable_path(_pid: u32) -> Option<PathBuf> {
     None
 }
 
@@ -11359,7 +11384,7 @@ pub(crate) fn project_key(root: &Path) -> String {
 
 pub(crate) use crate::paths::{normalized_path_string, normalized_path_text};
 
-fn process_control_state_dir() -> io::Result<&'static ControlStateDir> {
+pub(crate) fn process_control_state_dir() -> io::Result<&'static ControlStateDir> {
     paths::process_control_state_placement()
         .directory()
         .ok_or_else(|| {
@@ -25379,6 +25404,16 @@ mod tests {
                 .to_string()
                 .contains("end the newer daemon's process first"),
             "the refusal must say how to downgrade on purpose: {error}"
+        );
+        // The step under the start lock refuses too: the newer daemon can take
+        // over between the first look and the lock.
+        let error =
+            stop_incompatible_recorded_daemon_at(&test_control_state(daemon_home.path()), &older)
+                .await
+                .expect_err("an older identity must not stop a newer daemon");
+        assert!(
+            error.to_string().contains("newer symforge daemon"),
+            "{error}"
         );
         assert!(
             daemon_health_ok(handle.port).await,

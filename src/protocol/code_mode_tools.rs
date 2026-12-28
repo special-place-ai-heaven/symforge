@@ -1147,6 +1147,12 @@ impl SymForgeServer {
                     }
                 }
             }
+            if let Some(refusal) = super::stale_connector::refusal(None).await {
+                super::result_status::clear_project_evidence();
+                return Ok(
+                    ResultStatus::new(OutcomeClass::InternalFailure).into_call_tool_result(refusal)
+                );
+            }
         }
 
         let context = request_context.clone();

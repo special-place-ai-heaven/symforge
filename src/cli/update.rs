@@ -581,6 +581,10 @@ pub(crate) trait UpdateOps {
     /// new binary replaces, and the ownership gate that protects the stop can
     /// still identify it while its binary is in place. Returns a summary line.
     fn stop_daemon(&mut self) -> anyhow::Result<String>;
+    /// Stop the connectors of this installation and state home that still run a
+    /// version older than `version`: a harness session keeps its connector for
+    /// as long as it lives. Returns summary lines.
+    fn stop_old_connectors(&mut self, version: &str) -> Vec<String>;
     /// Install `specs` into the staging prefix with `program` (npm). The live
     /// install is not touched. A failed or timed-out install carries the tail
     /// of npm's output.
@@ -707,6 +711,28 @@ impl UpdateOps for RealUpdateOps {
                  the ownership check and it was left running)"
                 .to_string(),
         })
+    }
+
+    fn stop_old_connectors(&mut self, version: &str) -> Vec<String> {
+        let control_state_dir = match crate::daemon::process_control_state_dir() {
+            Ok(dir) => dir,
+            Err(error) => return vec![format!("skipped: stopping old sessions: {error}")],
+        };
+        let live_binaries: Vec<PathBuf> = self
+            .live_packages
+            .iter()
+            .map(|package| {
+                package
+                    .join("bin")
+                    .join(native_binary_name(std::env::consts::OS))
+            })
+            .collect();
+        stop_old_connectors_at(
+            control_state_dir,
+            &[&self.live_modules, &stale_staging_dir(&self.npm_prefix)],
+            &live_binaries,
+            version,
+        )
     }
 
     fn stage_install(&mut self, program: &str, specs: &[String]) -> anyhow::Result<StageOutcome> {
@@ -992,6 +1018,97 @@ impl UpdateOps for RealUpdateOps {
         // serves. Replay from a registered project root if that ever matters.
         verify_initialize_at(&self.live_binary, &self.home, INITIALIZE_VERIFY_TIMEOUT)
     }
+}
+
+const CONNECTOR_EXIT_WAIT: Duration = Duration::from_secs(5);
+
+/// The candidates are the connectors recorded in this state home. One is
+/// stopped only when the OS says its program is a symforge binary under
+/// `installation` that is no longer one of `live_binaries`, and its recorded
+/// version is older (records before #1175 name none, and are older).
+fn stop_old_connectors_at(
+    control_state_dir: &crate::domain::ControlStateDir,
+    installation: &[&Path],
+    live_binaries: &[PathBuf],
+    version: &str,
+) -> Vec<String> {
+    let mut stopped = 0;
+    let mut notes = Vec::new();
+    for (pid, connector_version) in crate::sidecar::port_file::live_connectors(control_state_dir) {
+        if pid == std::process::id()
+            || connector_version
+                .as_deref()
+                .is_some_and(|old| !crate::cli::version::is_newer_version(version, old))
+        {
+            continue;
+        }
+        let Some(program) = crate::daemon::recorded_pid_executable_path(pid) else {
+            notes.push(format!(
+                "skipped: stopping the old session process {pid} (the system does not say which \
+                 program it runs); it stops at its next tool call"
+            ));
+            continue;
+        };
+        let program = canonical_or_as_is(&program);
+        let ours = installation
+            .iter()
+            .any(|dir| program.starts_with(canonical_or_as_is(dir)))
+            && program
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("symforge"));
+        if !ours || runs_a_live_binary(pid, &program, live_binaries) {
+            continue;
+        }
+        let failure = crate::daemon::terminate_process(pid).err();
+        let deadline = Instant::now() + CONNECTOR_EXIT_WAIT;
+        while crate::sidecar::port_file::process_may_be_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if crate::sidecar::port_file::process_may_be_alive(pid) {
+            notes.push(format!(
+                "skipped: the old session process {pid} did not stop{}",
+                failure.map_or(String::new(), |error| format!(" ({error})"))
+            ));
+            continue;
+        }
+        crate::sidecar::port_file::cleanup_descriptor_for_pid(control_state_dir, pid);
+        stopped += 1;
+    }
+    if stopped > 0 {
+        notes.insert(
+            0,
+            format!(
+                "stopped {stopped} session process(es) still running an older version; reconnect the \
+                 symforge MCP server in those sessions (in Claude Code: /mcp) or restart them"
+            ),
+        );
+    }
+    notes
+}
+
+/// Whether `pid` runs a file that is installed right now. Linux keeps the path
+/// of a replaced program, so there the file itself is compared.
+#[cfg(target_os = "linux")]
+fn runs_a_live_binary(pid: u32, _program: &Path, live_binaries: &[PathBuf]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let file = |path: &Path| {
+        std::fs::metadata(path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()))
+    };
+    let running = file(Path::new(&format!("/proc/{pid}/exe")));
+    running.is_none() || live_binaries.iter().any(|live| file(live) == running)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn runs_a_live_binary(_pid: u32, program: &Path, live_binaries: &[PathBuf]) -> bool {
+    live_binaries
+        .iter()
+        .any(|live| canonical_or_as_is(live) == program)
+}
+
+fn canonical_or_as_is(path: &Path) -> PathBuf {
+    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Replay a harness's first exchange against `binary` over stdio: send
@@ -1641,7 +1758,7 @@ fn update_steps(
             None => format!("npm install -g {}", specs.join(" ")),
         };
         eprintln!(
-            "symforge update: installing {} into a staging directory; running sessions are not touched.",
+            "symforge update: installing {} into a staging directory; running sessions are not touched until it is verified.",
             specs.join(" ")
         );
         if let StageOutcome::Failed { output_tail } = ops.stage_install(program, &specs)? {
@@ -1709,8 +1826,8 @@ fn update_steps(
                 summary.new_version
             );
         } else {
-            // Only the daemon is stopped; stdio sessions keep running from the
-            // old binary. A failed stop is not fatal: the restart below replaces
+            // Only the daemon is stopped here; old stdio sessions are stopped once
+            // the new binary is verified. A failed stop is not fatal: the restart below replaces
             // an older daemon it finds.
             summary.notes.push(match ops.stop_daemon() {
                 Ok(line) => line,
@@ -1752,6 +1869,9 @@ fn update_steps(
         }
         return Err(roll_back(ops, summary, error));
     }
+    // Before the sweep: Windows deletes a program file only once nothing runs it.
+    let version = summary.new_version.clone();
+    summary.notes.extend(ops.stop_old_connectors(&version));
     summary.notes.extend(ops.sweep_stale_staging());
 
     // Verify the install took effect for the PATH launcher too. It is not what
@@ -2087,6 +2207,10 @@ mod tests {
             self.events.push("sweep".into());
             Vec::new()
         }
+        fn stop_old_connectors(&mut self, version: &str) -> Vec<String> {
+            self.events.push(format!("stop-connectors {version}"));
+            vec!["stopped 2 session process(es)".into()]
+        }
         fn stop_daemon(&mut self) -> anyhow::Result<String> {
             self.events.push("stop-daemon".into());
             self.stop.clone().map_err(|e| anyhow::anyhow!(e))
@@ -2339,13 +2463,17 @@ mod tests {
         );
         assert!(swap < daemon && daemon < initialize && initialize < reregister);
         assert_eq!(ops.reconciled_with, Some(true));
-        // The daemon is the only process update stops.
         let stops: Vec<_> = ops
             .events
             .iter()
             .filter(|e| e.contains("stop") || e.contains("kill"))
             .collect();
-        assert_eq!(stops, vec!["stop-daemon"], "{:?}", ops.events);
+        assert_eq!(
+            stops,
+            ["stop-daemon", "stop-connectors 7.15.4"],
+            "{:?}",
+            ops.events
+        );
     }
 
     #[test]
@@ -3303,6 +3431,121 @@ mod tests {
         .expect("a timeout is Ok(false), not an error");
         assert!(!result, "a timed-out swap must return Ok(false)");
         assert_eq!(child.kills, 1, "the hung child must be killed exactly once");
+    }
+
+    #[test]
+    fn old_connectors_are_stopped_after_verification_and_before_the_sweep() {
+        let mut swapped = FakeOps::default();
+        orchestrate_update("linux", "x64", &mut swapped).unwrap();
+        let stop = swapped.position("stop-connectors 7.15.4");
+        assert!(swapped.position("initialize") < stop);
+        assert!(stop < swapped.position("sweep"));
+
+        let mut current = FakeOps {
+            live: vec![InstalledProbe::Version("7.15.4".to_string()); 2],
+            wrapper: Some("7.15.4".to_string()),
+            ..FakeOps::default()
+        };
+        orchestrate_update("linux", "x64", &mut current).unwrap();
+        assert!(!current.happened("swap"));
+        assert!(current.happened("stop-connectors 7.15.4"));
+
+        let mut broken = FakeOps {
+            initialize: Err("no answer".to_string()),
+            ..FakeOps::default()
+        };
+        orchestrate_update("linux", "x64", &mut broken).unwrap_err();
+        assert!(!broken.happened("stop-connectors 7.15.4"));
+    }
+
+    #[test]
+    fn only_older_connectors_of_this_installation_are_stopped() {
+        struct Running(std::process::Child);
+        impl Drop for Running {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let (source, args): (&str, &[&str]) = if cfg!(windows) {
+            (r"C:\Windows\System32\ping.exe", &["-n", "120", "127.0.0.1"])
+        } else {
+            ("/bin/sleep", &["120"])
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let modules = root.join("node_modules");
+        let aside = root.join(".symforge-update-stale");
+        let other = root.join("other");
+        let live = modules
+            .join("symforge")
+            .join(native_binary_name(std::env::consts::OS));
+        for dir in [live.parent().unwrap(), &aside, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let home = crate::domain::ControlStateDir::new(root.join("home"));
+        let start = |program: &Path, version: Option<&str>| {
+            if !program.exists() {
+                std::fs::copy(source, program).unwrap();
+            }
+            let child = crate::process_util::hidden_command(program)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let dir = crate::sidecar::port_file::ensure_symforge_dir(&home).unwrap();
+            crate::sidecar::port_file::write_descriptor_for_pid_at(
+                &dir,
+                child.id(),
+                1,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let record = std::fs::read_dir(dir.join("sessions"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.to_string_lossy()
+                        .contains(&format!(".{}.", child.id()))
+                })
+                .unwrap();
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+            value["version"] = version.into();
+            std::fs::write(&record, value.to_string()).unwrap();
+            Running(child)
+        };
+        let alive =
+            |running: &Running| crate::sidecar::port_file::process_may_be_alive(running.0.id());
+
+        let old = start(&live, Some("1.0.0"));
+        let unversioned = start(&live, None);
+        let newer = start(&live, Some("3.0.0"));
+        std::fs::rename(&live, aside.join("symforge.exe.old-1")).unwrap();
+        let reused_pid = start(&live, None);
+        let foreign = start(&other.join("symforge.exe"), Some("1.0.0"));
+
+        let notes = stop_old_connectors_at(
+            &home,
+            &[&modules, &aside],
+            std::slice::from_ref(&live),
+            "2.0.0",
+        );
+
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("stopped 2 "), "{notes:?}");
+        assert!(notes[0].contains("reconnect"), "{notes:?}");
+        assert!(!alive(&old) && !alive(&unversioned));
+        assert!(alive(&newer) && alive(&reused_pid) && alive(&foreign));
+        assert_eq!(
+            crate::sidecar::port_file::live_connectors(&home).len(),
+            3,
+            "only the stopped connectors lose their record"
+        );
     }
 
     #[test]
