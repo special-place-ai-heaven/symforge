@@ -1124,11 +1124,25 @@ jobs:
         if: matrix.shard != 'lint'
         run: cargo nextest show-config test-groups --no-pager
 
+      # Same tests as `--partition slice:i/3`, regrouped by measured duration
+      # (execution/windows-shard-map.txt): the slice put four long tests that
+      # run alone into one shard. The script lists every test, checks the three
+      # shards cover the list, and prints this shard's filterset; a unit missing
+      # from the map still lands in exactly one shard.
       - name: Run Rust tests (process-per-test)
         if: matrix.shard != 'lint'
         env:
           SLICE: ${{ matrix.shard }}
-        run: cargo nextest run --no-fail-fast --partition "slice:$env:SLICE"
+        run: |
+          $list = Join-Path $env:RUNNER_TEMP 'nextest-list.json'
+          cargo nextest list --message-format json | Set-Content -LiteralPath $list -Encoding utf8
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $shard = [int]($env:SLICE -split '/')[0]
+          $filter = & ./execution/windows_shard_filter.ps1 -Shard $shard -List $list
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (-not $filter) { Write-Output '::error::empty shard filterset'; exit 1 }
+          cargo nextest run --no-fail-fast --no-tests=fail -E "$filter"
+          exit $LASTEXITCODE
 
       - name: Run server and embed parity tests
         if: matrix.shard == 'lint'
