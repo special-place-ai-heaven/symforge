@@ -242,36 +242,40 @@ jobs:
       - name: Install and start zccache 1.15.6
         run: bash execution/zccache_start.sh
 
-      - name: Check Rust formatting
-        run: cargo fmt --check
+      # fmt, the rmcp major assertion and clippy only read the checkout. Running
+      # them together lets the two short checks overlap the clippy build. The
+      # implicit wait at the end of the group fails the job if any of them fails.
+      - parallel:
+        - name: Check Rust formatting
+          run: cargo fmt --check
 
-      - name: Assert single rmcp major (spec 025 FR-A4)
-        # Two rmcp majors in one graph produce identically-named, incompatible
-        # types. `cargo tree -d` cannot distinguish this (it lists any
-        # duplicated crate's subtrees), so parse the metadata instead.
-        run: |
-          python3 - <<'EOF'
-          import json, subprocess, sys
-          md = json.loads(subprocess.run(
-              ["cargo", "metadata", "--format-version", "1"],
-              capture_output=True, text=True, check=True).stdout)
-          majors = {}
-          for p in md["packages"]:
-              if p["name"] in ("rmcp", "rmcp-macros"):
-                  majors.setdefault(p["name"], set()).add(p["version"].split(".")[0])
-          bad = {k: sorted(v) for k, v in majors.items() if v != {"3"}}
-          if bad or len(majors) < 2:
-              sys.exit(f"rmcp major-version assertion failed: {majors}")
-          print(f"rmcp majors OK: { {k: sorted(v) for k, v in majors.items()} }")
-          EOF
+        - name: Assert single rmcp major (spec 025 FR-A4)
+          # Two rmcp majors in one graph produce identically-named, incompatible
+          # types. `cargo tree -d` cannot distinguish this (it lists any
+          # duplicated crate's subtrees), so parse the metadata instead.
+          run: |
+            python3 - <<'EOF'
+            import json, subprocess, sys
+            md = json.loads(subprocess.run(
+                ["cargo", "metadata", "--format-version", "1"],
+                capture_output=True, text=True, check=True).stdout)
+            majors = {}
+            for p in md["packages"]:
+                if p["name"] in ("rmcp", "rmcp-macros"):
+                    majors.setdefault(p["name"], set()).add(p["version"].split(".")[0])
+            bad = {k: sorted(v) for k, v in majors.items() if v != {"3"}}
+            if bad or len(majors) < 2:
+                sys.exit(f"rmcp major-version assertion failed: {majors}")
+            print(f"rmcp majors OK: { {k: sorted(v) for k, v in majors.items()} }")
+            EOF
 
-      # `cargo check` used to run here as its own full dev-profile pass. Clippy
-      # cannot reuse that work (different driver => different fingerprint), and
-      # `clippy --all-targets` is a strict superset: the same rustc checks, more
-      # lints, and more targets (`cargo check` covers lib+bins only). Keeping
-      # both compiled the graph twice to learn the same thing.
-      - name: Run clippy
-        run: cargo clippy --all-targets -- -D warnings
+        # `cargo check` used to run here as its own full dev-profile pass. Clippy
+        # cannot reuse that work (different driver => different fingerprint), and
+        # `clippy --all-targets` is a strict superset: the same rustc checks, more
+        # lints, and more targets (`cargo check` covers lib+bins only). Keeping
+        # both compiled the graph twice to learn the same thing.
+        - name: Run clippy
+          run: cargo clippy --all-targets -- -D warnings
 
       - name: zccache stats and stop
         if: ${{ always() }}
