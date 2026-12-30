@@ -1881,7 +1881,10 @@ const WORKFLOW_FINGERPRINTS: &[(&str, &str)] = &[
     // Refreshed 2026-12-19 for the #1081 nextest serial-group show-config steps
     // on Linux test-build and Windows test shards plus the fail-fast cancel
     // steps naming the failing job before gh run cancel; census 100/49/2, no doctests.
-    ("ci.yml", "84267f840460932e:56891"),
+    // Refreshed 2026-12-30 for the Windows build-once job: windows-native (build)
+    // archives the test binaries once and the three test shards run their slice
+    // from that archive; census 104/50/2, no doctests.
+    ("ci.yml", "ecf3f34c1b0df3c0:64252"),
     // Refreshed 2026-11-30 for release.yml runner-plan, ci_prepare, zccache 1.15.6,
     // nextest, and verified release-please version-bump skip; census 100/50/2, no doctests.
     ("release.yml", "2da9ba39961353e8:126888"),
@@ -1957,16 +1960,16 @@ const CARGO_LINES: &[(&str, usize)] = &[
     // Environment assignments: none starts a process or names a doctest lane.
     ("echo \"CARGO_BUILD_JOBS=$jobs\" >> \"$GITHUB_ENV\"", 12),
     // PowerShell string items the Windows jobs append to GITHUB_ENV.
-    (r#""CARGO_BUILD_JOBS=$([Math]::Min($cpus, 8))""#, 2),
+    (r#""CARGO_BUILD_JOBS=$([Math]::Min($cpus, 8))""#, 3),
     // A path to the machine's rustup binary and a download URL for the
     // prebuilt nextest binary: data, not commands.
     (
         r#"$userRustup = Join-Path $env:USERPROFILE '.cargo\bin\rustup.exe'"#,
-        1,
+        2,
     ),
     (
         "NEXTEST_URL: https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${{ env.NEXTEST_VERSION }}/cargo-nextest-${{ env.NEXTEST_VERSION }}-x86_64-pc-windows-msvc.tar.gz",
-        1,
+        2,
     ),
     // taiki-e/install-action input naming a prebuilt binary to download.
     ("tool: cargo-deny", 1),
@@ -2103,8 +2106,12 @@ const CARGO_LINES: &[(&str, usize)] = &[
     // doctests, and the fmt/clippy gates cannot reach the doctest lane.
     ("run: cargo check --no-default-features --features embed", 1),
     // Sharded on hosted runners; `--partition` only selects which tests run.
+    // The windows-native test shards run their slice from the archive that
+    // windows-native (build) made once with cargo nextest archive; nextest
+    // never builds or runs doctests in either command.
+    ("cargo nextest archive --archive-file $archive", 1),
     (
-        "run: cargo nextest run --no-fail-fast --partition \"slice:$env:SLICE\"",
+        r#"run: cargo nextest run --archive-file (Join-Path $env:RUNNER_TEMP 'windows-nextest-archive/windows-nextest.tar.zst') --workspace-remap . --no-fail-fast --partition "slice:$env:SLICE""#,
         1,
     ),
     // Linux nextest suites in ci.yml (test-build) and release.yml
@@ -2972,8 +2979,8 @@ fn no_gate_builds_doctests() {
     let distinct: std::collections::BTreeSet<_> = seen.iter().collect();
     assert_eq!(
         (seen.len(), distinct.len(), files),
-        (100, 49, 2),
-        "the CI workflows hold one hundred cargo-mentioning lines, forty-nine \
+        (104, 50, 2),
+        "the CI workflows hold 104 cargo-mentioning lines, fifty \
          of them distinct, across two workflow files; this walk saw {:?}. A gate \
          added, removed, reworded, or a workflow file added — reconcile \
          CARGO_LINES with the workflows deliberately, never by loosening this \

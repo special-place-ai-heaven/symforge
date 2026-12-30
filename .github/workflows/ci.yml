@@ -1031,6 +1031,108 @@ jobs:
             printf 'Authorization: Bearer %s\n' "$GH_TOKEN" | curl --fail --silent --show-error --max-time 10 --request POST --header @- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
           fi
 
+  # Builds the Windows test binaries once and archives them for the three
+  # windows-native test shards, which used to compile the same binaries again
+  # in each shard. The archive stays inside this workflow run for one day.
+  windows-native-build:
+    name: windows-native (build)
+    needs: plan
+    if: needs.plan.outputs.code_changed != 'false'
+    runs-on: ${{ fromJSON(needs.plan.outputs.windows) }}
+    permissions:
+      actions: write
+      contents: read
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure Windows build and test environment
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'symforge-ci'
+          New-Item -ItemType Directory -Force -Path (Join-Path $root 'bin') | Out-Null
+          $cpus = [Environment]::ProcessorCount
+          $lines = @(
+            "CI_ROOT=$root"
+            "SYMFORGE_HOME=$root\symforge-test-home"
+            "CARGO_BUILD_JOBS=$([Math]::Min($cpus, 8))"
+          )
+          $lines | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rust-toolchain.toml is the single source of truth for the toolchain
+      # version; rustup resolves it natively (channel + components).
+      - name: Install Rust toolchain (rust-toolchain.toml)
+        run: |
+          $rustup = (Get-Command rustup -ErrorAction SilentlyContinue).Source
+          $userRustup = Join-Path $env:USERPROFILE '.cargo\bin\rustup.exe'
+          if (-not $rustup -and (Test-Path -LiteralPath $userRustup)) { $rustup = $userRustup }
+          if (-not $rustup) {
+            Write-Output "::error::rustup is missing from the GitHub-hosted Windows image."
+            exit 1
+          }
+          $proxies = Split-Path -Parent $rustup
+          $proxies | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $env:PATH = "$proxies;$env:PATH"
+          rustup toolchain install
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Install nextest (prebuilt, checksum-verified)
+        env:
+          NEXTEST_URL: https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${{ env.NEXTEST_VERSION }}/cargo-nextest-${{ env.NEXTEST_VERSION }}-x86_64-pc-windows-msvc.tar.gz
+          NEXTEST_SHA256: e51bdb4b5883df48f335381b287378edb244318fac65ae0adaf6b9e69298246b
+        run: |
+          $bin = Join-Path $env:CI_ROOT 'bin'
+          $archive = Join-Path $bin 'nextest.tar.gz'
+          Invoke-WebRequest -Uri $env:NEXTEST_URL -OutFile $archive -MaximumRetryCount 5 -RetryIntervalSec 2
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
+          if ($actual -ne $env:NEXTEST_SHA256) {
+            Write-Output "::error::nextest archive SHA-256 $actual does not match the pinned $env:NEXTEST_SHA256"
+            exit 1
+          }
+          # Windows' own bsdtar: a GNU tar earlier on PATH reads `C:` as a remote host.
+          & (Join-Path $env:SystemRoot 'System32\tar.exe') -xzf $archive -C $bin
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Remove-Item -LiteralPath $archive
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Show nextest serial test groups
+        run: cargo nextest show-config test-groups --no-pager
+
+      - name: Build and archive the Windows test binaries
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'windows-nextest-archive'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $archive = Join-Path $dir 'windows-nextest.tar.zst'
+          cargo nextest archive --archive-file $archive
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath (Join-Path $dir 'windows-nextest.tar.zst.sha256') -Value $hash -Encoding ascii
+          Write-Output "archive bytes: $((Get-Item -LiteralPath $archive).Length), sha256: $hash"
+
+      - name: Upload the Windows test archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-nextest-archive
+          path: ${{ runner.temp }}\windows-nextest-archive\*
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+          compression-level: 0
+
+      - name: Cancel run after failure
+        if: ${{ failure() && github.event_name != 'schedule' && !contains(github.event.pull_request.labels.*.name, 'ci-full') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $job = "${{ github.job }}"
+          Write-Output "::error title=fail-fast::$job failed; cancelling run"
+          Add-Content -Path "$env:GITHUB_STEP_SUMMARY" -Value "::error title=fail-fast::$job failed; cancelling run"
+          gh run cancel ${{ github.run_id }} --repo ${{ github.repository }}
+
   windows-native:
     name: windows-native (${{ matrix.shard }})
     needs: plan
@@ -1120,15 +1222,54 @@ jobs:
         if: matrix.shard == 'lint'
         run: cargo check --no-default-features --features embed
 
-      - name: Show nextest serial test groups
+      # The test shards start together with windows-native (build) and wait
+      # here for its archive, so their checkout and setup overlap the build.
+      # A failed or cancelled build fails the shard instead of waiting.
+      - name: Wait for the Windows test archive
         if: matrix.shard != 'lint'
-        run: cargo nextest show-config test-groups --no-pager
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $deadline = (Get-Date).AddMinutes(45)
+          while ($true) {
+            $artifacts = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/artifacts?per_page=100" | ConvertFrom-Json
+            if (@($artifacts.artifacts | Where-Object { $_.name -eq 'windows-nextest-archive' -and -not $_.expired }).Count -gt 0) { break }
+            $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/jobs?filter=latest&per_page=100" | ConvertFrom-Json
+            $build = @($jobs.jobs | Where-Object { $_.name -eq 'windows-native (build)' })
+            if ($build.Count -gt 0 -and $build[0].status -eq 'completed' -and $build[0].conclusion -ne 'success') {
+              Write-Output "::error::windows-native (build) concluded $($build[0].conclusion); no test archive to run"
+              exit 1
+            }
+            if ((Get-Date) -gt $deadline) {
+              Write-Output "::error::timed out waiting for the windows-nextest-archive artifact"
+              exit 1
+            }
+            Start-Sleep -Seconds 15
+          }
+
+      - name: Download the Windows test archive
+        if: matrix.shard != 'lint'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-nextest-archive
+          path: ${{ runner.temp }}\windows-nextest-archive
+
+      - name: Verify the Windows test archive
+        if: matrix.shard != 'lint'
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'windows-nextest-archive'
+          $expected = (Get-Content -LiteralPath (Join-Path $dir 'windows-nextest.tar.zst.sha256') -Raw).Trim().ToLowerInvariant()
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $dir 'windows-nextest.tar.zst')).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            Write-Output "::error::Windows test archive SHA-256 $actual does not match the build job's $expected"
+            exit 1
+          }
 
       - name: Run Rust tests (process-per-test)
         if: matrix.shard != 'lint'
         env:
           SLICE: ${{ matrix.shard }}
-        run: cargo nextest run --no-fail-fast --partition "slice:$env:SLICE"
+        run: cargo nextest run --archive-file (Join-Path $env:RUNNER_TEMP 'windows-nextest-archive/windows-nextest.tar.zst') --workspace-remap . --no-fail-fast --partition "slice:$env:SLICE"
 
       - name: Run server and embed parity tests
         if: matrix.shard == 'lint'
@@ -1165,6 +1306,7 @@ jobs:
       - advisories
       - npm
       - windows-native
+      - windows-native-build
     runs-on: ubuntu-latest
     permissions:
       actions: write
