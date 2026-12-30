@@ -1881,7 +1881,10 @@ const WORKFLOW_FINGERPRINTS: &[(&str, &str)] = &[
     // Refreshed 2026-12-19 for the #1081 nextest serial-group show-config steps
     // on Linux test-build and Windows test shards plus the fail-fast cancel
     // steps naming the failing job before gh run cancel; census 100/49/2, no doctests.
-    ("ci.yml", "84267f840460932e:56891"),
+    // Refreshed 2026-12-30 for the Windows shard rebalance: the slice
+    // partition became a nextest list plus a duration-balanced -E filterset;
+    // one cargo line out, two in, none a doctest lane.
+    ("ci.yml", "22185706c5388ddb:57792"),
     // Refreshed 2026-11-30 for release.yml runner-plan, ci_prepare, zccache 1.15.6,
     // nextest, and verified release-please version-bump skip; census 100/50/2, no doctests.
     ("release.yml", "2da9ba39961353e8:126888"),
@@ -2102,9 +2105,15 @@ const CARGO_LINES: &[(&str, usize)] = &[
     // Windows-native job. No test harness: nextest never builds or runs
     // doctests, and the fmt/clippy gates cannot reach the doctest lane.
     ("run: cargo check --no-default-features --features embed", 1),
-    // Sharded on hosted runners; `--partition` only selects which tests run.
+    // Sharded on hosted runners by measured duration: `cargo nextest list`
+    // only lists tests, and the run's `-E` filterset only selects which tests
+    // run. nextest never builds or runs doctests.
     (
-        "run: cargo nextest run --no-fail-fast --partition \"slice:$env:SLICE\"",
+        "cargo nextest list --message-format json | Set-Content -LiteralPath $list -Encoding utf8",
+        1,
+    ),
+    (
+        "cargo nextest run --no-fail-fast --no-tests=fail -E \"$filter\"",
         1,
     ),
     // Linux nextest suites in ci.yml (test-build) and release.yml
