@@ -11,7 +11,7 @@
 //!   CONSTANTS Projects = {P, B}      \* P = default project, B = other checkout
 //!             MaxReloads = 2, Batches = 2, Worker = 1 (batched pool)
 //!   RULES     V1314 | V1313 | CallerGivesUp | NoGateNoReload
-//!             | NeverFinishBatch | NoJoin
+//!             | NeverFinishBatch | NoJoin | BlockUntilCommit
 //!
 //!   ACTORS
 //!     DefaultLoader   P cold load: runs Batches pool batches; each batch ends
@@ -24,7 +24,7 @@
 //!     AddB            B add dispatched -> B loads in Batches batches -> answered.
 //!     ReloadP         explicit reload / add of P (index_folder on P):
 //!                     V1314 (shipped daemon.rs:2238-2253): gate.try_write +
-//!                     loading/retry_queued/reload-lock check; if P is busy the
+//!                     loading/reload-lock check; if P is busy the
 //!                     call returns INDEX_FOLDER_LOADING and the server records
 //!                     NOTHING. The request stays owed by the caller.
 //!                     NoGateNoReload / V1313: starts a second build of P.
@@ -32,17 +32,15 @@
 //!                     kept per request, at most MaxReloads requests).
 //!                     CallerGivesUp: the caller stops after one Busy answer,
 //!                     but the request is still counted as owed.
-//!     ColdRetry       shipped retry_queued (daemon.rs:5665 set, :5708 cleared):
-//!                     set only when a failed background cold load is retried,
-//!                     consumed once when that retry runs. Never set by a
-//!                     refused index_folder.
-//!     FirstAddP       add of P; joins an in-flight cold load of P and is
-//!                     answered at its commit; after a Ready fresh load it
-//!                     skips the reload and is answered from the snapshot.
-//!                     NoJoin: the add neither joins nor is answered.
-//!     ReadP           targeted read of P (gate.try_read): Busy if the gate is
-//!                     write-held, Busy if P has no complete snapshot yet,
-//!                     else the last complete snapshot. Never blocks.
+//!     FirstAddP       index_folder add of P. During a cold load it is answered
+//!                     INDEX_FOLDER_LOADING, does not join, and is not answered
+//!                     at commit. It never observes a partial publish. After a
+//!                     Ready fresh load it is answered from the snapshot.
+//!                     NoJoin: the add is dropped.
+//!                     BlockUntilCommit: the add blocks until that load commits.
+//!     ReadP           targeted read of P. It may wait until publication.
+//!                     Busy if the gate is write-held or P has no complete
+//!                     snapshot yet, else the last complete snapshot.
 //!                     LIMIT: the model has no partial-read outcome, so S4
 //!                     checks that Snapshot is returned only after a commit.
 //!     Pool            1 worker; a batch of P or B runs only while it holds it.
@@ -52,7 +50,6 @@
 //!   STATE
 //!     p_started, p_left, p_holds_pool, p_done, p_running (builds of P),
 //!     p_starts, p_done_mask (completed builds by start number),
-//!     cold_failed, retry_queued (cold-load retry path only), cold_retries,
 //!     gate_w (index_folder holds the gate for write during its inline build),
 //!     reload_waiting (a reload blocked on BackgroundLoad.reload),
 //!     b = {Idle, Held, TimedOut, Dispatched, Done}, b_left, b_holds_pool,
@@ -69,16 +66,17 @@
 //!                 INDEX_FOLDER_LOADING. Every reload request of P issued at
 //!                 start count t that is still owed is followed by a completed
 //!                 build of P whose start number is > t.
-//!                 Fairness: weak fairness on the pool, P builds, ColdRetry
-//!                 and the Caller.
-//!     S4 safety   a read of P never blocks and never returns partial data:
-//!                 read in {None, Snapshot, Busy}; Snapshot only if P has a
-//!                 committed snapshot.
-//!     FA safety   an add of P made while P's cold load is in flight is joined
-//!                 and answered, and answered only once a complete snapshot
-//!                 exists: fadd_during_load => fadd != Dropped, and
-//!                 fadd = Answered => fadd_snap.
-//!     FA liveness fadd_during_load ~> fadd = Answered (fairness: pool, P).
+//!                 Fairness: weak fairness on the pool, P builds, and the Caller.
+//!     S4 safety   the non-blocking index_folder add during cold load does not
+//!                 observe a partial publish. A targeted read is a separate
+//!                 allowance and may wait until publication. Snapshot is
+//!                 returned only after a commit.
+//!     FA safety   an index_folder add of P during cold load is answered
+//!                 INDEX_FOLDER_LOADING and never observes a partial publish.
+//!                 It does not join, and it is not answered at commit.
+//!                 fadd_during_load => fadd = Loading, and that answer has
+//!                 no snapshot.
+//!     FA liveness fadd_during_load ~> fadd = Loading (fairness: pool, P).
 //!     LB liveness b in {Dispatched, Held, TimedOut} ~> b = Done.
 //!                 Fairness: weak fairness on B's load and the pool ONLY.
 //!     LD liveness TRUE ~> P Ready. Fairness: pool + DefaultLoader.
@@ -94,7 +92,8 @@
 //!
 //!   MUTANTS   each mutant is expected to break its own property:
 //!             V1313 -> S1, NoGateNoReload -> S2, CallerGivesUp -> S3,
-//!             NeverFinishBatch -> DEADLOCK, NoJoin -> FA.
+//!             NeverFinishBatch -> DEADLOCK, NoJoin -> FA,
+//!             BlockUntilCommit -> FA.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -106,6 +105,8 @@ enum Rules {
     NoGateNoReload,
     NeverFinishBatch,
     NoJoin,
+    /// Add of P during cold load blocks until that load commits.
+    BlockUntilCommit,
 }
 
 impl Rules {
@@ -139,6 +140,8 @@ enum FAdd {
     Joined,
     Answered,
     Dropped,
+    /// index_folder add answered INDEX_FOLDER_LOADING. No snapshot.
+    Loading,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -146,6 +149,8 @@ enum Read {
     None,
     Snapshot,
     Busy,
+    /// Targeted read allowed to wait until a snapshot is published.
+    Waiting,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -166,9 +171,6 @@ struct State {
     p_running: u8,
     p_starts: u8,
     p_done_mask: u16,
-    cold_failed: bool,
-    retry_queued: bool,
-    cold_retries: u8,
     gate_w: bool,
     reload_waiting: bool,
     b: B,
@@ -191,9 +193,6 @@ impl State {
             p_running: 0,
             p_starts: 0,
             p_done_mask: 0,
-            cold_failed: false,
-            retry_queued: false,
-            cold_retries: 0,
             gate_w: false,
             reload_waiting: false,
             b: B::Idle,
@@ -254,8 +253,8 @@ impl State {
             && self.p_running == 0
             && !self.reload_waiting
             && matches!(self.b, B::Done | B::TimedOut)
-            && matches!(self.fadd, FAdd::Answered | FAdd::Dropped)
-            && self.read != Read::None
+            && matches!(self.fadd, FAdd::Answered | FAdd::Dropped | FAdd::Loading)
+            && matches!(self.read, Read::Snapshot | Read::Busy)
             && self.reloads.iter().all(|r| r.issued && !r.owed)
     }
 }
@@ -318,18 +317,6 @@ fn successors(s: &State, rules: Rules) -> Vec<(State, &'static str, Actor)> {
         let mut n = *s;
         n.p_done = true;
         push(n, "DefaultLoader: P Ready", Actor::Default);
-    }
-    if s.retry_queued && s.p_running == 0 && !s.reload_waiting {
-        let mut n = *s;
-        n.retry_queued = false;
-        n.cold_failed = false;
-        n.cold_retries += 1;
-        n.start_p_build();
-        push(
-            n,
-            "ColdRetry: retry_queued consumed, cold load of P retried",
-            Actor::Default,
-        );
     }
 
     // Front: B add arrives.
@@ -407,8 +394,7 @@ fn successors(s: &State, rules: Rules) -> Vec<(State, &'static str, Actor)> {
             at: s.p_starts,
         };
         if rules.guarded() {
-            let busy =
-                s.gate_w || s.p_loading() || s.retry_queued || s.p_building() || s.cold_failed;
+            let busy = s.gate_w || s.p_loading() || s.p_building();
             if busy {
                 // Shipped: INDEX_FOLDER_LOADING, nothing recorded server-side.
                 n.reloads[slot].owed = true;
@@ -453,8 +439,7 @@ fn successors(s: &State, rules: Rules) -> Vec<(State, &'static str, Actor)> {
                 continue;
             }
             let mut n = *s;
-            let busy =
-                s.gate_w || s.p_loading() || s.retry_queued || s.p_building() || s.cold_failed;
+            let busy = s.gate_w || s.p_loading() || s.p_building();
             if busy {
                 n.reloads[slot].tries = r.tries.saturating_add(1).min(GIVE_UP_AFTER);
                 if rules == Rules::CallerGivesUp && n.reloads[slot].tries >= GIVE_UP_AFTER {
@@ -487,7 +472,7 @@ fn successors(s: &State, rules: Rules) -> Vec<(State, &'static str, Actor)> {
     // FirstAddP.
     if s.fadd == FAdd::None && s.p_started {
         let mut n = *s;
-        if (s.p_building() || s.cold_failed) && !s.p_done {
+        if s.p_building() && !s.p_done {
             n.fadd_during_load = true;
             if rules == Rules::NoJoin {
                 n.fadd = FAdd::Dropped;
@@ -496,9 +481,17 @@ fn successors(s: &State, rules: Rules) -> Vec<(State, &'static str, Actor)> {
                     "FirstAddP(no join): add during cold load dropped",
                     Actor::Env,
                 );
-            } else {
+            } else if rules == Rules::BlockUntilCommit {
                 n.fadd = FAdd::Joined;
-                push(n, "FirstAddP: joins in-flight cold load of P", Actor::Env);
+                push(n, "FirstAddP: blocks until commit", Actor::Env);
+            } else {
+                n.fadd = FAdd::Loading;
+                n.fadd_snap = false;
+                push(
+                    n,
+                    "FirstAddP: INDEX_FOLDER_LOADING, does not join, no partial publish",
+                    Actor::Env,
+                );
             }
         } else if s.p_done {
             n.fadd = FAdd::Answered;
@@ -521,6 +514,17 @@ fn successors(s: &State, rules: Rules) -> Vec<(State, &'static str, Actor)> {
             n.read = Read::Snapshot;
             push(n, "ReadP: last complete snapshot", Actor::Env);
         }
+    }
+    // A targeted read may wait until publication instead of returning at once.
+    if s.read == Read::None && s.p_started && (s.p_done_mask & !1) == 0 {
+        let mut n = *s;
+        n.read = Read::Waiting;
+        push(n, "ReadP: waits until publication", Actor::Env);
+    }
+    if s.read == Read::Waiting && (s.p_done_mask & !1) != 0 {
+        let mut n = *s;
+        n.read = Read::Snapshot;
+        push(n, "ReadP: publication, last complete snapshot", Actor::Env);
     }
     out
 }
@@ -587,13 +591,12 @@ fn trace(g: &Graph, mut i: usize) -> String {
     for (k, &i) in path.iter().enumerate() {
         let s = &g.states[i];
         out.push_str(&format!(
-            "  {k}: {} | P started={} left={} running={} done={} retry={} gate_w={} | B {:?} | fadd {:?} read {:?} | owed {:?}\n",
+            "  {k}: {} | P started={} left={} running={} done={} gate_w={} | B {:?} | fadd {:?} read {:?} | owed {:?}\n",
             g.labels[i],
             s.p_started,
             s.p_left,
             s.p_running,
             s.p_done,
-            s.retry_queued,
             s.gate_w,
             s.b,
             s.fadd,
@@ -630,7 +633,7 @@ fn holds(s: &State, p: Live) -> bool {
         Live::Reload(k) => !s.reloads[k].issued || s.reload_satisfied(&s.reloads[k]),
         Live::BAnswered => s.b == B::Idle || s.b == B::Done,
         Live::PReady => s.p_done,
-        Live::FirstAdd => !s.fadd_during_load || s.fadd == FAdd::Answered,
+        Live::FirstAdd => !s.fadd_during_load || s.fadd == FAdd::Loading,
     }
 }
 
@@ -769,8 +772,12 @@ fn check(rules: Rules) -> Report {
             s.read == Read::Snapshot && (s.p_done_mask & !1) == 0
         }),
         fa: safety_violation(&g, |s| {
-            (s.fadd_during_load && s.fadd == FAdd::Dropped)
-                || (s.fadd == FAdd::Answered && !s.fadd_snap)
+            s.fadd_during_load && (s.fadd != FAdd::Loading || s.fadd_snap)
+        })
+        .map(|trace| {
+            format!(
+                "the add did not come back as INDEX_FOLDER_LOADING with no partial publish\n{trace}"
+            )
         }),
         fa_live: liveness_violation(&g, Live::FirstAdd, &[Actor::Pool, Actor::Default]),
         lb: liveness_violation(&g, Live::BAnswered, &[Actor::BLoad, Actor::Pool]),
@@ -857,4 +864,13 @@ fn never_finish_batch_is_reported_as_deadlock() {
 #[test]
 fn no_join_breaks_fa_first_add_during_cold_load() {
     assert_exactly("NoJoin", &check(Rules::NoJoin), &["FA", "FA-live"]);
+}
+
+#[test]
+fn block_until_commit_breaks_fa_add_answered_at_commit() {
+    assert_exactly(
+        "BlockUntilCommit",
+        &check(Rules::BlockUntilCommit),
+        &["FA", "FA-live"],
+    );
 }
