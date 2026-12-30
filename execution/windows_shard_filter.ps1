@@ -85,7 +85,9 @@ if ($libs.Count -gt 0) {
 }
 foreach ($b in @($units[$Shard].Keys | Where-Object { -not $_.StartsWith('lib:') } | Sort-Object)) {
   if ($b -notmatch '^[A-Za-z0-9_:.-]+$') { throw "unexpected binary id: $b" }
-  $terms += "binary(=$b)"
+  # binary() matches the binary name (aap_harness_preset); the id is
+  # symforge::aap_harness_preset, so match on binary_id().
+  $terms += "binary_id(=$b)"
 }
 [Console]::Error.WriteLine("shard $Shard/3: $($counts[$Shard]) of $total runnable tests; per shard $($counts[1])/$($counts[2])/$($counts[3])")
 Write-Output ($terms -join ' + ')
