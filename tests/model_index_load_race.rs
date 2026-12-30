@@ -10,7 +10,8 @@
 //!
 //!   CONSTANTS Projects = {P, B}      \* P = default project, B = other checkout
 //!             MaxReloads = 2, Batches = 2, Worker = 1 (batched pool)
-//!   RULES     V1314 | V1313 | NoRetryQueued | NoGateNoReload
+//!   RULES     V1314 | V1313 | CallerGivesUp | NoGateNoReload
+//!             | NeverFinishBatch | NoJoin
 //!
 //!   ACTORS
 //!     DefaultLoader   P cold load: runs Batches pool batches; each batch ends
@@ -22,51 +23,78 @@
 //!     Timeout         readiness_wait expiry: a held B add gets TOO_LATE.
 //!     AddB            B add dispatched -> B loads in Batches batches -> answered.
 //!     ReloadP         explicit reload / add of P (index_folder on P):
-//!                     V1314: gate.try_write + loading/retry_queued/reload-lock
-//!                     check; if P is building -> Busy, retry_queued := true.
-//!                     NoRetryQueued: same, but retry_queued is never set.
+//!                     V1314 (shipped daemon.rs:2238-2253): gate.try_write +
+//!                     loading/retry_queued/reload-lock check; if P is busy the
+//!                     call returns INDEX_FOLDER_LOADING and the server records
+//!                     NOTHING. The request stays owed by the caller.
 //!                     NoGateNoReload / V1313: starts a second build of P.
+//!     Caller          re-issues an owed reload of P (bounded: the owed flag is
+//!                     kept per request, at most MaxReloads requests).
+//!                     CallerGivesUp: the caller stops after one Busy answer,
+//!                     but the request is still counted as owed.
+//!     ColdRetry       shipped retry_queued (daemon.rs:5665 set, :5708 cleared):
+//!                     set only when a failed background cold load is retried,
+//!                     consumed once when that retry runs. Never set by a
+//!                     refused index_folder.
 //!     FirstAddP       add of P; joins an in-flight cold load of P and is
 //!                     answered at its commit; after a Ready fresh load it
 //!                     skips the reload and is answered from the snapshot.
+//!                     NoJoin: the add neither joins nor is answered.
 //!     ReadP           targeted read of P (gate.try_read): Busy if the gate is
 //!                     write-held, Busy if P has no complete snapshot yet,
 //!                     else the last complete snapshot. Never blocks.
-//!     RetryRunner     after a P build commits with retry_queued set, consumes
-//!                     it once and starts exactly one follow-up build of P.
+//!                     LIMIT: the model has no partial-read outcome, so S4
+//!                     checks that Snapshot is returned only after a commit.
 //!     Pool            1 worker; a batch of P or B runs only while it holds it.
+//!                     NeverFinishBatch: a P batch that holds the worker never
+//!                     ends (the worker is never released).
 //!
 //!   STATE
 //!     p_started, p_left, p_holds_pool, p_done, p_running (builds of P),
-//!     p_starts, p_done_mask (completed builds by start number), retry_queued,
+//!     p_starts, p_done_mask (completed builds by start number),
+//!     cold_failed, retry_queued (cold-load retry path only), cold_retries,
 //!     gate_w (index_folder holds the gate for write during its inline build),
 //!     reload_waiting (a reload blocked on BackgroundLoad.reload),
 //!     b = {Idle, Held, TimedOut, Dispatched, Done}, b_left, b_holds_pool,
-//!     fadd = {None, Joined, Answered}, read = {None, Snapshot, Busy},
-//!     reloads[<=2] = start count of P at issue time.
+//!     fadd = {None, Joined, Answered, Dropped}, fadd_during_load,
+//!     fadd_snap (a complete P snapshot existed when the first add was answered),
+//!     read = {None, Snapshot, Busy},
+//!     reloads[<=2] = {issued, owed, at = start count of P at issue time}.
 //!
 //!   PROPERTIES
-//!     S1 safety   p loading /\ b = Held is never true (front never holds a
+//!     S1 safety   p loading / b = Held is never true (front never holds a
 //!                 call aimed at another project while the default loads).
 //!     S2 safety   p_running <= 1 (no two concurrent builds of one project).
-//!     S3 liveness every reload of P issued at start count t is followed by a
-//!                 completed build of P whose start number is > t.
-//!                 Fairness: weak fairness on the pool, P builds, RetryRunner.
+//!     S3 liveness ASSUMPTION: the caller keeps retrying on
+//!                 INDEX_FOLDER_LOADING. Every reload request of P issued at
+//!                 start count t that is still owed is followed by a completed
+//!                 build of P whose start number is > t.
+//!                 Fairness: weak fairness on the pool, P builds, ColdRetry
+//!                 and the Caller.
 //!     S4 safety   a read of P never blocks and never returns partial data:
 //!                 read in {None, Snapshot, Busy}; Snapshot only if P has a
 //!                 committed snapshot.
-//!     FA safety   a first add of P is never skipped unanswered: once P is
-//!                 Ready, fadd = Joined is impossible.
+//!     FA safety   an add of P made while P's cold load is in flight is joined
+//!                 and answered, and answered only once a complete snapshot
+//!                 exists: fadd_during_load => fadd != Dropped, and
+//!                 fadd = Answered => fadd_snap.
+//!     FA liveness fadd_during_load ~> fadd = Answered (fairness: pool, P).
 //!     LB liveness b in {Dispatched, Held, TimedOut} ~> b = Done.
 //!                 Fairness: weak fairness on B's load and the pool ONLY.
 //!     LD liveness TRUE ~> P Ready. Fairness: pool + DefaultLoader.
-//!     DEADLOCK    every non-terminal state has a successor (lock order:
-//!                 gate RwLock -> BackgroundLoad.reload Mutex; reload never
-//!                 waits for the gate because it uses try_write).
+//!     DEADLOCK    every state with no successors is legitimately done (P
+//!                 Ready, no build running, B answered, first add answered,
+//!                 read done, no owed reload). Any other successor-less state
+//!                 is a deadlock. Checked on the graph BEFORE stutter loops
+//!                 are added, and stutter loops are added only to done states.
 //!
 //!   OUTCOMES  Answered-from-snapshot (Snapshot), Busy/Loading (Busy),
-//!             COMMITTED (snapshot swap at last batch), Coalesced (retry_queued),
+//!             COMMITTED (snapshot swap at last batch), owed (caller retries),
 //!             TOO_LATE (TimedOut).
+//!
+//!   MUTANTS   each mutant is expected to break its own property:
+//!             V1313 -> S1, NoGateNoReload -> S2, CallerGivesUp -> S3,
+//!             NeverFinishBatch -> DEADLOCK, NoJoin -> FA.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -74,26 +102,27 @@ use std::collections::{HashMap, VecDeque};
 enum Rules {
     V1314,
     V1313,
-    NoRetryQueued,
+    CallerGivesUp,
     NoGateNoReload,
+    NeverFinishBatch,
+    NoJoin,
 }
 
 impl Rules {
-    /// v13.1.4 gate + reload-lock protocol (also kept by NoRetryQueued).
+    /// v13.1.4 gate + reload-lock protocol (kept by every v13.1.4 mutant).
     fn guarded(self) -> bool {
-        matches!(self, Rules::V1314 | Rules::NoRetryQueued)
+        !matches!(self, Rules::V1313 | Rules::NoGateNoReload)
     }
     /// Batched pool sharing (indexing_batches) exists from v13.1.4 on.
     fn batched(self) -> bool {
         self != Rules::V1313
     }
-    fn retry_queued(self) -> bool {
-        matches!(self, Rules::V1314 | Rules::NoGateNoReload)
-    }
 }
 
 const BATCHES: u8 = 2;
 const MAX_RELOADS: usize = 2;
+/// Busy answers a caller accepts before CallerGivesUp stops retrying.
+const GIVE_UP_AFTER: u8 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum B {
@@ -109,6 +138,7 @@ enum FAdd {
     None,
     Joined,
     Answered,
+    Dropped,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -121,6 +151,9 @@ enum Read {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Reload {
     issued: bool,
+    /// The caller still owes a retry of this request (it was answered Busy).
+    owed: bool,
+    tries: u8,
     at: u8,
 }
 
@@ -133,13 +166,17 @@ struct State {
     p_running: u8,
     p_starts: u8,
     p_done_mask: u16,
+    cold_failed: bool,
     retry_queued: bool,
+    cold_retries: u8,
     gate_w: bool,
     reload_waiting: bool,
     b: B,
     b_left: u8,
     b_holds_pool: bool,
     fadd: FAdd,
+    fadd_during_load: bool,
+    fadd_snap: bool,
     read: Read,
     reloads: [Reload; MAX_RELOADS],
 }
@@ -154,16 +191,22 @@ impl State {
             p_running: 0,
             p_starts: 0,
             p_done_mask: 0,
+            cold_failed: false,
             retry_queued: false,
+            cold_retries: 0,
             gate_w: false,
             reload_waiting: false,
             b: B::Idle,
             b_left: 0,
             b_holds_pool: false,
             fadd: FAdd::None,
+            fadd_during_load: false,
+            fadd_snap: false,
             read: Read::None,
             reloads: [Reload {
                 issued: false,
+                owed: false,
+                tries: 0,
                 at: 0,
             }; MAX_RELOADS],
         }
@@ -191,6 +234,7 @@ impl State {
         self.gate_w = false;
         if self.fadd == FAdd::Joined {
             self.fadd = FAdd::Answered;
+            self.fadd_snap = true;
         }
         if self.reload_waiting {
             // The blocked reload now owns BackgroundLoad.reload and rebuilds.
@@ -203,14 +247,16 @@ impl State {
         // Some completed build has start number > r.at.
         (r.at + 1..16).any(|k| self.p_done_mask & (1 << k) != 0)
     }
-    /// Stopped with work still owed: a build or load unfinished, a joined
-    /// first add unanswered, a blocked reload, or P never Ready.
-    fn stuck(&self) -> bool {
-        self.p_building()
-            || self.reload_waiting
-            || !self.p_done
-            || matches!(self.b, B::Dispatched)
-            || self.fadd == FAdd::Joined
+    /// Legitimately done: P Ready, no build running, B answered, first add
+    /// answered, read done, no reload still owed by the caller.
+    fn done(&self) -> bool {
+        self.p_done
+            && self.p_running == 0
+            && !self.reload_waiting
+            && matches!(self.b, B::Done | B::TimedOut)
+            && matches!(self.fadd, FAdd::Answered | FAdd::Dropped)
+            && self.read != Read::None
+            && self.reloads.iter().all(|r| r.issued && !r.owed)
     }
 }
 
@@ -219,6 +265,7 @@ enum Actor {
     Default,
     Pool,
     BLoad,
+    Caller,
     Env,
 }
 
@@ -239,8 +286,8 @@ fn successors(s: &State, rules: Rules) -> Vec<(State, &'static str, Actor)> {
         n.p_holds_pool = true;
         push(n, "Pool: worker granted to P", Actor::Pool);
     }
-    // A P batch ends.
-    if s.p_holds_pool {
+    // A P batch ends. NeverFinishBatch: it never does, the worker stays held.
+    if s.p_holds_pool && rules != Rules::NeverFinishBatch {
         if s.p_left > 1 {
             let mut n = *s;
             n.p_left -= 1;
@@ -255,20 +302,32 @@ fn successors(s: &State, rules: Rules) -> Vec<(State, &'static str, Actor)> {
             push(n, "Pool: P last batch, COMMIT snapshot swap", Actor::Pool);
         }
     }
+    // NoGateNoReload: a concurrent second build of P has no batch counter of
+    // its own once the first build committed; it still finishes.
+    if s.p_running > 0 && s.p_left == 0 && !s.p_holds_pool {
+        let mut n = *s;
+        n.commit_p(rules);
+        push(
+            n,
+            "Pool: overlapping build of P COMMIT snapshot swap",
+            Actor::Pool,
+        );
+    }
     // P becomes Ready once its cold load committed and no build of P runs.
     if s.p_started && !s.p_done && (s.p_done_mask & !1) != 0 && s.p_running == 0 {
         let mut n = *s;
         n.p_done = true;
         push(n, "DefaultLoader: P Ready", Actor::Default);
     }
-    // RetryRunner: retry_queued consumed once after the build.
-    if rules.retry_queued() && s.retry_queued && s.p_running == 0 && !s.reload_waiting {
+    if s.retry_queued && s.p_running == 0 && !s.reload_waiting {
         let mut n = *s;
         n.retry_queued = false;
+        n.cold_failed = false;
+        n.cold_retries += 1;
         n.start_p_build();
         push(
             n,
-            "RetryRunner: retry_queued consumed, follow-up build of P",
+            "ColdRetry: retry_queued consumed, cold load of P retried",
             Actor::Default,
         );
     }
@@ -343,17 +402,21 @@ fn successors(s: &State, rules: Rules) -> Vec<(State, &'static str, Actor)> {
         let mut n = *s;
         n.reloads[slot] = Reload {
             issued: true,
+            owed: false,
+            tries: 0,
             at: s.p_starts,
         };
         if rules.guarded() {
-            let busy = s.gate_w || s.retry_queued || s.p_building();
+            let busy =
+                s.gate_w || s.p_loading() || s.retry_queued || s.p_building() || s.cold_failed;
             if busy {
-                if rules.retry_queued() && s.p_building() {
-                    n.retry_queued = true;
-                    push(n, "ReloadP: P building, Busy, retry_queued set", Actor::Env);
-                } else {
-                    push(n, "ReloadP: P busy, Busy (not remembered)", Actor::Env);
-                }
+                // Shipped: INDEX_FOLDER_LOADING, nothing recorded server-side.
+                n.reloads[slot].owed = true;
+                push(
+                    n,
+                    "ReloadP: P busy, INDEX_FOLDER_LOADING, nothing recorded",
+                    Actor::Env,
+                );
             } else {
                 n.start_p_build();
                 n.gate_w = true;
@@ -382,14 +445,64 @@ fn successors(s: &State, rules: Rules) -> Vec<(State, &'static str, Actor)> {
         }
     }
 
+    // Caller: retries an owed reload of P.
+    if rules.guarded() {
+        for slot in 0..MAX_RELOADS {
+            let r = s.reloads[slot];
+            if !r.owed {
+                continue;
+            }
+            let mut n = *s;
+            let busy =
+                s.gate_w || s.p_loading() || s.retry_queued || s.p_building() || s.cold_failed;
+            if busy {
+                n.reloads[slot].tries = r.tries.saturating_add(1).min(GIVE_UP_AFTER);
+                if rules == Rules::CallerGivesUp && n.reloads[slot].tries >= GIVE_UP_AFTER {
+                    n.reloads[slot].owed = false;
+                    push(
+                        n,
+                        "Caller(gives up): Busy again, retry abandoned",
+                        Actor::Caller,
+                    );
+                } else if n.reloads[slot].tries != r.tries {
+                    push(
+                        n,
+                        "Caller: retries owed reload of P, Busy again",
+                        Actor::Caller,
+                    );
+                }
+            } else {
+                n.reloads[slot].owed = false;
+                n.start_p_build();
+                n.gate_w = true;
+                push(
+                    n,
+                    "Caller: retries owed reload of P, build of P started",
+                    Actor::Caller,
+                );
+            }
+        }
+    }
+
     // FirstAddP.
     if s.fadd == FAdd::None && s.p_started {
         let mut n = *s;
-        if s.p_building() && !s.p_done {
-            n.fadd = FAdd::Joined;
-            push(n, "FirstAddP: joins in-flight cold load of P", Actor::Env);
+        if (s.p_building() || s.cold_failed) && !s.p_done {
+            n.fadd_during_load = true;
+            if rules == Rules::NoJoin {
+                n.fadd = FAdd::Dropped;
+                push(
+                    n,
+                    "FirstAddP(no join): add during cold load dropped",
+                    Actor::Env,
+                );
+            } else {
+                n.fadd = FAdd::Joined;
+                push(n, "FirstAddP: joins in-flight cold load of P", Actor::Env);
+            }
         } else if s.p_done {
             n.fadd = FAdd::Answered;
+            n.fadd_snap = (s.p_done_mask & !1) != 0;
             push(
                 n,
                 "FirstAddP: P Ready fresh, skip reload, answered",
@@ -417,6 +530,8 @@ struct Graph {
     labels: Vec<&'static str>,
     parent: Vec<usize>,
     edges: Vec<Vec<(usize, Actor)>>,
+    /// True if the state had no successors before stutter loops were added.
+    dead_end: Vec<bool>,
 }
 
 fn explore(rules: Rules) -> Graph {
@@ -425,6 +540,7 @@ fn explore(rules: Rules) -> Graph {
         labels: vec!["init"],
         parent: vec![0],
         edges: vec![Vec::new()],
+        dead_end: vec![false],
     };
     let mut index = HashMap::new();
     index.insert(State::init(), 0usize);
@@ -441,6 +557,7 @@ fn explore(rules: Rules) -> Graph {
                     g.labels.push(label);
                     g.parent.push(i);
                     g.edges.push(Vec::new());
+                    g.dead_end.push(false);
                     queue.push_back(j);
                     j
                 }
@@ -448,8 +565,12 @@ fn explore(rules: Rules) -> Graph {
             g.edges[i].push((j, actor));
         }
         if g.edges[i].is_empty() {
-            // A finished state stutters, so liveness sees it as a cycle.
-            g.edges[i].push((i, Actor::Env));
+            g.dead_end[i] = true;
+            // Only a legitimately done state stutters, so liveness sees it as
+            // a cycle. Any other successor-less state stays a deadlock.
+            if s.done() {
+                g.edges[i].push((i, Actor::Env));
+            }
         }
     }
     g
@@ -466,7 +587,7 @@ fn trace(g: &Graph, mut i: usize) -> String {
     for (k, &i) in path.iter().enumerate() {
         let s = &g.states[i];
         out.push_str(&format!(
-            "  {k}: {} | P started={} left={} running={} done={} retry={} gate_w={} | B {:?} | fadd {:?} read {:?}\n",
+            "  {k}: {} | P started={} left={} running={} done={} retry={} gate_w={} | B {:?} | fadd {:?} read {:?} | owed {:?}\n",
             g.labels[i],
             s.p_started,
             s.p_left,
@@ -476,7 +597,8 @@ fn trace(g: &Graph, mut i: usize) -> String {
             s.gate_w,
             s.b,
             s.fadd,
-            s.read
+            s.read,
+            s.reloads.iter().map(|r| r.owed).collect::<Vec<_>>()
         ));
     }
     out
@@ -491,7 +613,7 @@ fn deadlock(g: &Graph) -> Option<String> {
     g.states
         .iter()
         .enumerate()
-        .position(|(i, s)| g.edges[i].is_empty() && s.stuck())
+        .position(|(i, _)| g.dead_end[i] && !g.states[i].done())
         .map(|i| trace(g, i))
 }
 
@@ -500,6 +622,7 @@ enum Live {
     Reload(usize),
     BAnswered,
     PReady,
+    FirstAdd,
 }
 
 fn holds(s: &State, p: Live) -> bool {
@@ -507,6 +630,7 @@ fn holds(s: &State, p: Live) -> bool {
         Live::Reload(k) => !s.reloads[k].issued || s.reload_satisfied(&s.reloads[k]),
         Live::BAnswered => s.b == B::Idle || s.b == B::Done,
         Live::PReady => s.p_done,
+        Live::FirstAdd => !s.fadd_during_load || s.fadd == FAdd::Answered,
     }
 }
 
@@ -625,6 +749,7 @@ struct Report {
     s3: Option<String>,
     s4: Option<String>,
     fa: Option<String>,
+    fa_live: Option<String>,
     lb: Option<String>,
     ld: Option<String>,
     deadlock: Option<String>,
@@ -632,7 +757,7 @@ struct Report {
 
 fn check(rules: Rules) -> Report {
     let g = explore(rules);
-    let pool_and_builds = [Actor::Pool, Actor::Default, Actor::BLoad];
+    let pool_and_builds = [Actor::Pool, Actor::Default, Actor::BLoad, Actor::Caller];
     let s3 =
         (0..MAX_RELOADS).find_map(|k| liveness_violation(&g, Live::Reload(k), &pool_and_builds));
     Report {
@@ -643,7 +768,11 @@ fn check(rules: Rules) -> Report {
         s4: safety_violation(&g, |s| {
             s.read == Read::Snapshot && (s.p_done_mask & !1) == 0
         }),
-        fa: safety_violation(&g, |s| s.fadd == FAdd::Joined && !s.p_building()),
+        fa: safety_violation(&g, |s| {
+            (s.fadd_during_load && s.fadd == FAdd::Dropped)
+                || (s.fadd == FAdd::Answered && !s.fadd_snap)
+        }),
+        fa_live: liveness_violation(&g, Live::FirstAdd, &[Actor::Pool, Actor::Default]),
         lb: liveness_violation(&g, Live::BAnswered, &[Actor::BLoad, Actor::Pool]),
         ld: liveness_violation(&g, Live::PReady, &[Actor::Pool, Actor::Default]),
         deadlock: deadlock(&g),
@@ -657,55 +786,75 @@ fn show(name: &str, v: &Option<String>) {
     }
 }
 
+fn props(r: &Report) -> Vec<(&'static str, bool)> {
+    vec![
+        ("S1", r.s1.is_some()),
+        ("S2", r.s2.is_some()),
+        ("S3", r.s3.is_some()),
+        ("S4", r.s4.is_some()),
+        ("FA", r.fa.is_some()),
+        ("FA-live", r.fa_live.is_some()),
+        ("LB", r.lb.is_some()),
+        ("LD", r.ld.is_some()),
+        ("DEADLOCK", r.deadlock.is_some()),
+    ]
+}
+
+fn print_report(name: &str, r: &Report) {
+    println!("{name} reachable states: {}", r.states);
+    for (n, v) in [
+        ("S1", &r.s1),
+        ("S2", &r.s2),
+        ("S3", &r.s3),
+        ("S4", &r.s4),
+        ("FA", &r.fa),
+        ("FA-live", &r.fa_live),
+        ("LB", &r.lb),
+        ("LD", &r.ld),
+        ("DEADLOCK", &r.deadlock),
+    ] {
+        show(n, v);
+    }
+}
+
+/// Asserts that exactly the properties in expected have a counterexample.
+fn assert_exactly(name: &str, r: &Report, expected: &[&str]) {
+    print_report(name, r);
+    let failed: Vec<&str> = props(r).into_iter().filter(|p| p.1).map(|p| p.0).collect();
+    println!("{name} broken properties: {failed:?}, expected: {expected:?}");
+    assert_eq!(failed, expected, "{name}");
+}
+
 #[test]
-fn v1314_passes_all_properties() {
-    let r = check(Rules::V1314);
-    println!("V1314 reachable states: {}", r.states);
-    show("S1", &r.s1);
-    show("S2", &r.s2);
-    show("S3", &r.s3);
-    show("S4", &r.s4);
-    show("FA", &r.fa);
-    show("LB", &r.lb);
-    show("LD", &r.ld);
-    show("DEADLOCK", &r.deadlock);
-    assert!(r.s1.is_none(), "S1");
-    assert!(r.s2.is_none(), "S2");
-    assert!(r.s3.is_none(), "S3");
-    assert!(r.s4.is_none(), "S4");
-    assert!(r.fa.is_none(), "first-add");
-    assert!(r.lb.is_none(), "B-add liveness");
-    assert!(r.ld.is_none(), "default Ready liveness");
-    assert!(r.deadlock.is_none(), "deadlock");
+fn v1314_passes_all_properties_if_caller_retries() {
+    assert_exactly("V1314", &check(Rules::V1314), &[]);
 }
 
 #[test]
 fn v1313_breaks_s1_b_add_held_until_timeout() {
     let r = check(Rules::V1313);
-    println!("V1313 reachable states: {}", r.states);
-    show("S1", &r.s1);
-    let t = r.s1.expect("V1313 must yield an S1 counterexample");
-    assert!(t.contains("HELD"), "{t}");
+    assert_exactly("V1313", &r, &["S1", "LB"]);
+    assert!(r.s1.unwrap().contains("HELD"));
 }
 
 #[test]
-fn no_retry_queued_breaks_s3_lost_reload() {
-    let r = check(Rules::NoRetryQueued);
-    println!("NoRetryQueued reachable states: {}", r.states);
-    show("S3", &r.s3);
-    assert!(
-        r.s3.is_some(),
-        "NoRetryQueued must yield an S3 counterexample"
-    );
+fn caller_gives_up_breaks_s3_if_caller_retries() {
+    assert_exactly("CallerGivesUp", &check(Rules::CallerGivesUp), &["S3"]);
 }
 
 #[test]
 fn no_gate_no_reload_lock_breaks_s2_concurrent_builds() {
-    let r = check(Rules::NoGateNoReload);
-    println!("NoGateNoReload reachable states: {}", r.states);
-    show("S2", &r.s2);
-    assert!(
-        r.s2.is_some(),
-        "NoGateNoReload must yield an S2 counterexample"
-    );
+    assert_exactly("NoGateNoReload", &check(Rules::NoGateNoReload), &["S2"]);
+}
+
+#[test]
+fn never_finish_batch_is_reported_as_deadlock() {
+    let r = check(Rules::NeverFinishBatch);
+    print_report("NeverFinishBatch", &r);
+    assert!(r.deadlock.is_some(), "NeverFinishBatch must be a deadlock");
+}
+
+#[test]
+fn no_join_breaks_fa_first_add_during_cold_load() {
+    assert_exactly("NoJoin", &check(Rules::NoJoin), &["FA", "FA-live"]);
 }
