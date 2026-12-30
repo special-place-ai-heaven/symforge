@@ -1883,7 +1883,7 @@ const WORKFLOW_FINGERPRINTS: &[(&str, &str)] = &[
     // steps naming the failing job before gh run cancel; census 100/49/2, no doctests.
     // Refreshed 2026-12-30 for the Windows shard rebalance: the slice
     // partition became a nextest list plus a duration-balanced -E filterset;
-    // one cargo line out, two in, none a doctest lane.
+    // one cargo line out, two in; census 101/50/2, none a doctest lane.
     ("ci.yml", "22185706c5388ddb:57792"),
     // Refreshed 2026-11-30 for release.yml runner-plan, ci_prepare, zccache 1.15.6,
     // nextest, and verified release-please version-bump skip; census 100/50/2, no doctests.
@@ -2981,8 +2981,8 @@ fn no_gate_builds_doctests() {
     let distinct: std::collections::BTreeSet<_> = seen.iter().collect();
     assert_eq!(
         (seen.len(), distinct.len(), files),
-        (100, 49, 2),
-        "the CI workflows hold one hundred cargo-mentioning lines, forty-nine \
+        (101, 50, 2),
+        "the CI workflows hold one hundred and one cargo-mentioning lines, fifty \
          of them distinct, across two workflow files; this walk saw {:?}. A gate \
          added, removed, reworded, or a workflow file added — reconcile \
          CARGO_LINES with the workflows deliberately, never by loosening this \
