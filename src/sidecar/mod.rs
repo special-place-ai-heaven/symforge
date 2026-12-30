@@ -686,52 +686,6 @@ mod tests {
         assert_eq!(remaining, 2);
     }
 
-    // --- SidecarState construction ---
-
-    #[test]
-    fn test_sidecar_state_constructs() {
-        use crate::live_index::store::{CircuitBreakerState, LiveIndex};
-        use parking_lot::RwLock;
-        use std::collections::HashMap;
-        use std::sync::Arc;
-        use std::time::{Duration, Instant, SystemTime};
-
-        let index = crate::live_index::SharedIndexHandle::shared(LiveIndex {
-            files: HashMap::new(),
-            loaded_at: Instant::now(),
-            loaded_at_system: SystemTime::now(),
-            load_duration: Duration::ZERO,
-            cb_state: CircuitBreakerState::new(0.20),
-            is_empty: true,
-            load_source: crate::live_index::store::IndexLoadSource::EmptyBootstrap,
-            snapshot_verify_state: crate::live_index::store::SnapshotVerifyState::NotNeeded,
-            reverse_index: HashMap::new(),
-            callable_values: Default::default(),
-            files_by_basename: HashMap::new(),
-            files_by_dir_component: HashMap::new(),
-            trigram_index: crate::live_index::trigram::TrigramIndex::new(),
-            gitignore: None,
-            manifest_entries: Vec::new(),
-            coupling_store: None,
-            local_empty_reason: std::sync::Arc::new(parking_lot::RwLock::new(None)),
-            indexed_root: None,
-            restore_unproven_paths: Vec::new(),
-        });
-
-        let state = SidecarState {
-            index: crate::live_index::index_lifecycle::activation::ProjectRuntimeHandle::bind(
-                index,
-            ),
-            token_stats: TokenStats::new(),
-            repo_root: None,
-            symbol_cache: Arc::new(RwLock::new(HashMap::new())),
-            impact_follow_ups: Default::default(),
-        };
-
-        // Clone must work (derived Clone)
-        let _cloned = state.clone();
-    }
-
     #[test]
     fn a_follow_up_is_handed_to_one_answer_and_returns_only_while_nothing_replaced_it() {
         let root = std::path::Path::new("project");

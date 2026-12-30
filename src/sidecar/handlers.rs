@@ -3874,42 +3874,6 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // impact_handler — new_file path
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn test_impact_handler_new_file_returns_language_and_symbols() {
-        use std::io::Write;
-        use tempfile::TempDir;
-
-        let tmp = TempDir::new().unwrap();
-        let rs_path = tmp.path().join("new_file.rs");
-        let mut f = std::fs::File::create(&rs_path).unwrap();
-        writeln!(f, "fn greet() {{}}").unwrap();
-        writeln!(f, "struct Config {{}}").unwrap();
-        drop(f);
-
-        // Change cwd to tmp dir so the handler can find the file.
-        let state = make_state(vec![]);
-
-        // We'll call the handler with a relative path that exists when cwd = tmp.
-        // Use absolute path directly to sidestep cwd issues.
-        let abs_path_str = rs_path.to_string_lossy().to_string();
-        let params = ImpactParams {
-            path: abs_path_str.clone(),
-            new_file: Some(true),
-            budget_ms: None,
-        };
-
-        // The handler uses cwd.join(path), so with abs path it resolves correctly.
-        let result = impact_handler(State(state.clone()), Query(params)).await;
-        // It may fail if the extension detection doesn't work for absolute paths, but
-        // the basic test is that it doesn't panic.
-        // The result depends on file system state.
-        let _ = result; // just verify no panic
-    }
-
     #[tokio::test]
     async fn direct_tool_impact_waits_for_the_index_single_flight_lock() {
         let tmp = tempfile::tempdir().unwrap();

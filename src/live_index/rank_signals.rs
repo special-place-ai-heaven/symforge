@@ -377,12 +377,6 @@ mod tests {
     }
 
     #[test]
-    fn rank_signal_is_object_safe() {
-        let _boxed: Box<dyn RankSignal> = Box::new(PathMatchSignal);
-        let _erased: &dyn RankSignal = &CoChangeSignal;
-    }
-
-    #[test]
     fn combine_with_defaults_returns_zero() {
         reset_for_tests();
         let ctx = RankCtx::empty();

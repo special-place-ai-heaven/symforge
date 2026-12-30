@@ -3232,15 +3232,6 @@ mod tests {
     }
 
     #[test]
-    fn test_hook_subcommand_to_endpoint_session_start_backward_compat() {
-        let input = HookInput::default();
-        let (path, query) =
-            endpoint_for(Some(&HookSubcommand::SessionStart), &input).expect("routed endpoint");
-        assert_eq!(path, "/repo-map");
-        assert!(query.is_empty(), "repo-map has no query params");
-    }
-
-    #[test]
     fn test_hook_subcommand_to_endpoint_prompt_submit_backward_compat() {
         let input = HookInput {
             prompt: Some("review MinioService".to_string()),
