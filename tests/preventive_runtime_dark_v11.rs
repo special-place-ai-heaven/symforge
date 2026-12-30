@@ -1881,7 +1881,7 @@ const WORKFLOW_FINGERPRINTS: &[(&str, &str)] = &[
     // Refreshed 2026-12-19 for the #1081 nextest serial-group show-config steps
     // on Linux test-build and Windows test shards plus the fail-fast cancel
     // steps naming the failing job before gh run cancel; census 100/49/2, no doctests.
-    ("ci.yml", "84267f840460932e:56891"),
+    ("ci.yml", "bb474e6252454e49:58719"),
     // Refreshed 2026-11-30 for release.yml runner-plan, ci_prepare, zccache 1.15.6,
     // nextest, and verified release-please version-bump skip; census 100/50/2, no doctests.
     ("release.yml", "2da9ba39961353e8:126888"),
@@ -1999,6 +1999,18 @@ const CARGO_LINES: &[(&str, usize)] = &[
     (
         "zccache-1.15.6-${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-",
         10,
+    ),
+    // Windows zccache cache keys and restore-key prefixes (windows-native
+    // compiler cache): 1 restore + 1 save step share one key across the four
+    // shards (2 exact keys, 1 lockfile-scoped restore-key). Same reason as
+    // above: Cargo.lock is only a hashFiles input to an actions/cache key.
+    (
+        "key: zccache-1.15.29-${{ runner.os }}-windows-native-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}",
+        2,
+    ),
+    (
+        "zccache-1.15.29-${{ runner.os }}-windows-native-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-",
+        1,
     ),
     // Commands that invoke no test harness at all.
     ("[\"cargo\", \"metadata\", \"--format-version\", \"1\"],", 1),
@@ -2972,8 +2984,8 @@ fn no_gate_builds_doctests() {
     let distinct: std::collections::BTreeSet<_> = seen.iter().collect();
     assert_eq!(
         (seen.len(), distinct.len(), files),
-        (100, 49, 2),
-        "the CI workflows hold one hundred cargo-mentioning lines, forty-nine \
+        (103, 51, 2),
+        "the CI workflows hold 103 cargo-mentioning lines, 51 \
          of them distinct, across two workflow files; this walk saw {:?}. A gate \
          added, removed, reworded, or a workflow file added — reconcile \
          CARGO_LINES with the workflows deliberately, never by loosening this \
