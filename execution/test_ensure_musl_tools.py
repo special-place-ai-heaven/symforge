@@ -14,6 +14,7 @@ import hashlib
 import http.server
 import io
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -323,23 +324,49 @@ class EnsureMuslTools(unittest.TestCase):
         self.assertLess(elapsed, 15.0, "permanent failure was not bounded")
 
     def test_total_download_budget_bounds_slow_sources(self):
+        real_curl = shutil.which("curl", path=os.environ.get("PATH", ""))
+        self.assertIsNotNone(real_curl, "curl must be available on PATH")
+        curl_log = self.root / "curl_args.log"
+        write_executable(
+            self.bin_dir / "curl",
+            (
+                "#!/bin/bash\n"
+                f"printf '%s\\n' \"$*\" >> {shlex.quote(curl_log.as_posix())}\n"
+                f"exec {shlex.quote(Path(real_curl).as_posix())} \"$@\"\n"
+            ).encode("utf-8"),
+        )
         self.server.default_response = ("sleep", b"5")
-        started = time.monotonic()
         result = self.run_script(
             attempts=3,
             fallback_url=self.fallback_url,
             total_timeout=1,
             attempt_timeout=5,
         )
-        elapsed = time.monotonic() - started
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("total download budget of 1s exceeded", result.stderr)
         self.assertIn("failed to download musl 1.2.6", result.stderr)
         self.assertIn("tried 2 source(s)", result.stderr)
+        self.assertIn("curl exited 28", result.stderr)
+        invocations = [
+            line for line in curl_log.read_text(encoding="utf-8").splitlines() if line.strip()
+        ]
+        self.assertGreaterEqual(len(invocations), 1)
+        self.assertLessEqual(
+            len(invocations),
+            2,
+            f"total download budget allowed too many curl invocations: {invocations}",
+        )
+        for args in invocations:
+            self.assertIn("--max-time 1", args, "curl --max-time was not clamped to remaining budget")
+            self.assertIn(
+                "--connect-timeout 1",
+                args,
+                "curl --connect-timeout was not clamped to remaining budget",
+            )
         self.assertGreaterEqual(len(self.server.requests), 1)
+        self.assertLessEqual(len(self.server.requests), len(invocations))
         self.assertFalse(self.installed.exists())
         self.assertFalse(self.cached_tarball.exists())
-        self.assertLess(elapsed, 5.0, "total download budget did not bound the wait")
 
     def test_valid_cache_hit_uses_zero_network_requests(self):
         self.cache_dir.mkdir(parents=True)
