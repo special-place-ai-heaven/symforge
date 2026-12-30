@@ -55,6 +55,80 @@ fn gated_on_embed(source: &str) -> bool {
 #[test]
 fn ci_embed_step_selects_every_embed_gated_integration_test() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // Pool isolation for one checkout-open test. The 30s join budget is not
+    // re-checked here; this fails if that override or profile.default retries
+    // leaves the file.
+    let nextest =
+        fs::read_to_string(root.join(".config/nextest.toml")).expect(".config/nextest.toml");
+    let wanted_filter = "binary(codemode_checkout_open_wait) and test(=cancellation_wakes_wait_promptly_and_background_open_is_reused)";
+    let mut section = "";
+    let mut retries_line = None;
+    let mut override_filter = None;
+    let mut override_threads = None;
+    let mut isolated = false;
+    let finish_override =
+        |filter: &mut Option<String>, threads: &mut Option<String>, isolated: &mut bool| {
+            if filter.as_deref() == Some(wanted_filter)
+                && threads.as_deref() == Some("num-test-threads")
+            {
+                *isolated = true;
+            }
+            *filter = None;
+            *threads = None;
+        };
+    for line in nextest.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            if section == "override" {
+                finish_override(&mut override_filter, &mut override_threads, &mut isolated);
+            }
+            section = match trimmed {
+                "[profile.default]" => "profile",
+                "[[profile.default.overrides]]" => "override",
+                _ => "other",
+            };
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if section == "profile" && trimmed.starts_with("retries") {
+            assert!(
+                retries_line.is_none(),
+                "profile.default retries set more than once: {trimmed}"
+            );
+            retries_line = Some(trimmed.to_string());
+        }
+        if section == "override" {
+            if let Some(value) = trimmed.strip_prefix("filter").map(str::trim) {
+                let value = value
+                    .strip_prefix('=')
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches('"');
+                override_filter = Some(value.to_string());
+            } else if let Some(value) = trimmed.strip_prefix("threads-required").map(str::trim) {
+                let value = value
+                    .strip_prefix('=')
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches('"');
+                override_threads = Some(value.to_string());
+            }
+        }
+    }
+    if section == "override" {
+        finish_override(&mut override_filter, &mut override_threads, &mut isolated);
+    }
+    assert!(
+        isolated,
+        "missing profile.default override filter = \"{wanted_filter}\" with threads-required = \"num-test-threads\" (retries line was {retries_line:?})"
+    );
+    assert_eq!(
+        retries_line.as_deref(),
+        Some("retries = 1"),
+        "[profile.default] retries = 1 changed"
+    );
     let workflow = fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
     let selectors = ci_selectors(&workflow);
     let mut stems = Vec::new();

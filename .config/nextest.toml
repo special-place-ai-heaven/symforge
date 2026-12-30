@@ -90,6 +90,15 @@ threads-required = "num-test-threads"
 filter = "binary(live_index_integration) and test(/^test_load_perf_/)"
 threads-required = "num-test-threads"
 
+# Checkout-open cancellation (PR 1192, run 52734081498, windows-native 2/3).
+# First attempt missed the 30s join while batch_rename_perf, ccr_economics,
+# and ccr_retrieve held the runner. Second attempt passed. Class TIMING.
+# The 30s budget and the 800ms prompt bounds stay. This test takes the whole
+# nextest pool so the in-flight open can finish inside 30s.
+[[profile.default.overrides]]
+filter = "binary(codemode_checkout_open_wait) and test(=cancellation_wakes_wait_promptly_and_background_open_is_reused)"
+threads-required = "num-test-threads"
+
 # src/cli/hook.rs fixture tests give an in-process loopback server 50 ms to
 # accept, read the request and answer. With eight test processes on a
 # four-core runner the server thread is not scheduled inside that window:

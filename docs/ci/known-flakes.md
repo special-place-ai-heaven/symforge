@@ -85,3 +85,18 @@ invariant held.
 | Mitigation | `.config/nextest.toml` selects `binary(live_index_integration) and test(/^test_load_perf_/)` with `threads-required = "num-test-threads"`. The 500 ms budget is unchanged. |
 | Follow-up | None while it stays green alone. A load slower than 500 ms with the machine to itself is a product regression. |
 | Not this row | A file count other than 70, or a time far above the budget. |
+
+### `cancellation_wakes_wait_promptly_and_background_open_is_reused`
+
+| Field | Value |
+| --- | --- |
+| Test | `cancellation_wakes_wait_promptly_and_background_open_is_reused` |
+| Binary | `codemode_checkout_open_wait` (`tests/codemode_checkout_open_wait.rs`) |
+| Where | `windows-native (2/3)`, run 52734081498. |
+| Class | TIMING |
+| Issue | None filed; the mitigation landed with this row. |
+| Signature | Retry after cancellation returned isError, `checkout_open_pending`, `duration_ms` 30102. Panic at line 1614. First attempt only. |
+| What held | The second attempt passed at 62.381s on the same shard. |
+| Mitigation | `.config/nextest.toml` selects `binary(codemode_checkout_open_wait) and test(=cancellation_wakes_wait_promptly_and_background_open_is_reused)` with `threads-required = "num-test-threads"`. The test body is unchanged. |
+| Follow-up | None while it stays green with the pool to itself. |
+| Not this row | A failure with the machine to itself, or a product assertion other than the 30s join. |
