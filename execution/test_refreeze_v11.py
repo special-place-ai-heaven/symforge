@@ -613,6 +613,15 @@ class RefreezeV11Tests(unittest.TestCase):
             "RELEASE_EVIDENCE_PHASE_REGRESSION",
         )
 
+    def test_fixture_directories_are_removed_by_test_cleanup(self) -> None:
+        fixture = RefreezeFixture()
+        fixture_root = fixture.root
+        self.assertTrue(fixture_root.is_dir())
+
+        self.doCleanups()
+
+        self.assertFalse(fixture_root.exists())
+
     def test_verify_internal_rejects_an_unclassified_feature_file(self) -> None:
         fixture = RefreezeFixture()
         fixture.write(f"{FEATURE_ROOT}/unclassified.md", b"not in the inventory\n")

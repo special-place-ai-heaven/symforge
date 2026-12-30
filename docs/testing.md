@@ -1,7 +1,12 @@
 # Writing tests
 
-Keep a test only if it fails when a user-visible contract, a security property,
-a real past regression, or a critical flow breaks.
+Delete a test only when it cannot fail: it has no assertion, it asserts values
+the test itself just assigned, or the compiler already enforces it. Also delete
+an exact duplicate, or a test that discards its result.
+
+Keep a test that is the only cover for a contract, a security property, login,
+auth, payment, or a past bug, even if that test has never failed. A second
+reviewer argues to keep each test before it is deleted.
 
 ## Assert behavior, not internals
 
@@ -21,8 +26,12 @@ a real past regression, or a critical flow breaks.
 
 ## What is worth a test
 
-- Keep contracts, security checks, real regressions, and critical flows.
-- Drop exact duplicates, tautologies, and tests of internal or demo tooling.
+- Delete a test only when it cannot fail (no assertion, it asserts values the
+  test itself just assigned, or the compiler already enforces it), when it is
+  an exact duplicate, or when it discards its result.
+- Keep a test that is the only cover for a contract, a security property,
+  login, auth, payment, or a past bug, even if that test has never failed.
+- A second reviewer argues to keep each test before it is deleted.
 - Do not delete a test only because it is slow or flaky.
 - Do not drop a CI job, shard, or check to remove tests.
 
