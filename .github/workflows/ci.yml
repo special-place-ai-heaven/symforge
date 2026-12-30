@@ -1100,6 +1100,24 @@ jobs:
           Remove-Item -LiteralPath $archive
           $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
+      # Windows compiler cache. Every run restores; only pushes to main and
+      # pull requests from a branch of this repository save. A cache saved by a
+      # pull_request run belongs to that PR's merge ref and can only be restored
+      # by re-runs of the same PR, never by main or another PR; fork pull
+      # requests never save. One key prefix is shared by the lint shard and the
+      # three test shards, because they compile the same crates.
+      - name: Restore Windows zccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/zccache-win
+          key: zccache-1.15.29-${{ runner.os }}-windows-native-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            zccache-1.15.29-${{ runner.os }}-windows-native-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            zccache-1.15.29-${{ runner.os }}-windows-native-
+
+      - name: Install and start zccache 1.15.29
+        run: ./execution/zccache_start.ps1
+
       - name: Check Rust formatting
         if: matrix.shard == 'lint'
         run: cargo fmt --check
@@ -1134,6 +1152,22 @@ jobs:
         if: matrix.shard == 'lint'
         # --no-tests=fail makes a stale or misconfigured test filter fail CI.
         run: cargo nextest run --features embed,__test-internals --lib --no-tests=fail -E 'test(server_and_embed_)'
+
+      - name: zccache stats and stop
+        if: ${{ always() }}
+        run: |
+          if (Get-Command zccache -ErrorAction SilentlyContinue) {
+            zccache status
+            zccache stop
+          }
+          exit 0
+
+      - name: Save Windows zccache
+        if: ${{ !cancelled() && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/zccache-win
+          key: zccache-1.15.29-${{ runner.os }}-windows-native-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
 
       - name: Cancel run after failure
         if: ${{ failure() && github.event_name != 'schedule' && !contains(github.event.pull_request.labels.*.name, 'ci-full') }}
