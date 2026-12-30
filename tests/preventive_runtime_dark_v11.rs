@@ -1881,10 +1881,14 @@ const WORKFLOW_FINGERPRINTS: &[(&str, &str)] = &[
     // Refreshed 2026-12-19 for the #1081 nextest serial-group show-config steps
     // on Linux test-build and Windows test shards plus the fail-fast cancel
     // steps naming the failing job before gh run cancel; census 100/49/2, no doctests.
-    // Refreshed 2026-12-30 for the Windows shard rebalance: the slice
-    // partition became a nextest list plus a duration-balanced -E filterset;
-    // one cargo line out, two in; census 101/50/2, none a doctest lane.
-    ("ci.yml", "22185706c5388ddb:57792"),
+    // Refreshed 2026-12-30 for the parallel group around the lint job's fmt,
+    // rmcp assertion and clippy steps: same three cargo lines, re-indented,
+    // plus a `- parallel:` line and comments; census 100/49/2, no doctests.
+    // Refreshed 2026-12-30 for the Windows shard rebalance, merged with #1189's
+    // parallel lint group: the slice partition became a nextest list plus a
+    // duration-balanced -E filterset; one cargo line out, two in;
+    // census 101/50/2, none a doctest lane.
+    ("ci.yml", "4b771a3b6d960235:58158"),
     // Refreshed 2026-11-30 for release.yml runner-plan, ci_prepare, zccache 1.15.6,
     // nextest, and verified release-please version-bump skip; census 100/50/2, no doctests.
     ("release.yml", "2da9ba39961353e8:126888"),

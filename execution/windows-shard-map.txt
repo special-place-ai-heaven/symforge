@@ -4,7 +4,7 @@
 # lib/bin is lib:<module>, where <module> is the first path segment of the test
 # name, or the first two when it starts with internals::.
 # A unit not listed here goes to shard 1 + (sha256(unit) mod 3), so new tests
-# always run in exactly one shard. Refresh: see execution/windows_shard_filter.py.
+# always run in exactly one shard. Refresh: see execution/windows_shard_filter.ps1.
 # Source: median per-test durations from green runs 52520370163 52302872752
 # 52207295516 52302777213 52300097442 52302827291 52172741853.
 1 lib:internals::codemode
