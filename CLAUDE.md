@@ -7,6 +7,7 @@ You are the architect — minimize your own token volume. Delegate all implement
 - Embed cell clippy (CI `embed-build`; default-feature clippy cannot see embed-only modules): `cargo clippy --no-default-features --features embed,__test-internals --lib -- -D warnings`
 - (as_of 2026-08-19, C7) the suite selects `--lib --bins --tests`, NOT `--all-targets`: the trailing libtest flag is forwarded to every selected binary and the criterion bench target (`observed_refresh_gate_v1`, harness = false) rejects `--test-threads`. The bench is smoked separately in criterion's `--test` mode (one pass per campaign).
 - `npm/` only: `cd npm && npm test`
+- Writing or deleting tests: follow [docs/testing.md](docs/testing.md).
 - Mixed: run both before reporting success
 
 **The default-feature gates cannot catch a feature-gated `cfg` mistake.** CI's

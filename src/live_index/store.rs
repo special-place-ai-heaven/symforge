@@ -12711,16 +12711,6 @@ mod tests {
     }
 
     #[test]
-    fn test_reference_location_fields() {
-        let loc = ReferenceLocation {
-            file_path: "src/main.rs".to_string(),
-            reference_idx: 3,
-        };
-        assert_eq!(loc.file_path, "src/main.rs");
-        assert_eq!(loc.reference_idx, 3);
-    }
-
-    #[test]
     fn test_empty_live_index_has_empty_reverse_index() {
         let index = make_empty_live_index();
         assert!(
