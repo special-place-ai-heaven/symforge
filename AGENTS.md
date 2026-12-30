@@ -236,6 +236,7 @@ As of 2026-03-06:
 - Treat `application`, `storage`, `indexing`, and `observability` as possible
   future boundary names, not current shipped directories.
 - Keep domain logic testable without MCP or database runtime dependencies.
+- Writing or deleting tests: follow [docs/testing.md](docs/testing.md).
 - Prefer bounded concurrency and structured shutdown.
 - Long-running operations should return durable run ids when appropriate.
 - Use Rust everywhere possible.

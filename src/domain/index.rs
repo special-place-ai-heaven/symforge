@@ -1934,14 +1934,6 @@ mod tests {
     // --- ReferenceRecord and ReferenceKind ---
 
     #[test]
-    fn test_reference_kind_all_variants_constructible() {
-        let _call = ReferenceKind::Call;
-        let _import = ReferenceKind::Import;
-        let _type_usage = ReferenceKind::TypeUsage;
-        let _macro_use = ReferenceKind::MacroUse;
-    }
-
-    #[test]
     fn test_reference_kind_display_call() {
         assert_eq!(ReferenceKind::Call.to_string(), "call");
     }
@@ -1959,38 +1951,6 @@ mod tests {
     #[test]
     fn test_reference_kind_display_macro_use() {
         assert_eq!(ReferenceKind::MacroUse.to_string(), "macro_use");
-    }
-
-    #[test]
-    fn test_reference_record_construction_with_all_fields() {
-        let r = ReferenceRecord {
-            name: "foo".to_string(),
-            qualified_name: Some("Bar::foo".to_string()),
-            kind: ReferenceKind::Call,
-            byte_range: (10, 20),
-            line_range: (1, 1),
-            enclosing_symbol_index: Some(0),
-        };
-        assert_eq!(r.name, "foo");
-        assert_eq!(r.qualified_name.as_deref(), Some("Bar::foo"));
-        assert_eq!(r.kind, ReferenceKind::Call);
-        assert_eq!(r.byte_range, (10, 20));
-        assert_eq!(r.line_range, (1, 1));
-        assert_eq!(r.enclosing_symbol_index, Some(0));
-    }
-
-    #[test]
-    fn test_reference_record_without_optional_fields() {
-        let r = ReferenceRecord {
-            name: "baz".to_string(),
-            qualified_name: None,
-            kind: ReferenceKind::Import,
-            byte_range: (0, 5),
-            line_range: (0, 0),
-            enclosing_symbol_index: None,
-        };
-        assert!(r.qualified_name.is_none());
-        assert!(r.enclosing_symbol_index.is_none());
     }
 
     #[test]
