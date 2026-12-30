@@ -12,6 +12,7 @@
 //!             MaxReloads = 2, Batches = 2, Worker = 1 (batched pool)
 //!   RULES     V1314 | V1313 | CallerGivesUp | NoGateNoReload
 //!             | NeverFinishBatch | NoJoin | BlockUntilCommit
+//!             | SnapshotWhileGate
 //!
 //!   ACTORS
 //!     DefaultLoader   P cold load: runs Batches pool batches; each batch ends
@@ -35,9 +36,14 @@
 //!     FirstAddP       index_folder add of P. During a cold load it is answered
 //!                     INDEX_FOLDER_LOADING, does not join, and is not answered
 //!                     at commit. It never observes a partial publish. After a
-//!                     Ready fresh load it is answered from the snapshot.
+//!                     Ready fresh load it is answered from the snapshot only
+//!                     while the write gate is free. While that gate is held
+//!                     the add is INDEX_FOLDER_LOADING, fadd_snap stays false,
+//!                     and it is not Answered.
 //!                     NoJoin: the add is dropped.
 //!                     BlockUntilCommit: the add blocks until that load commits.
+//!                     SnapshotWhileGate: while the gate is held the add is
+//!                     answered from the snapshot.
 //!     ReadP           targeted read of P. It may wait until publication.
 //!                     Busy if the gate is write-held or P has no complete
 //!                     snapshot yet, else the last complete snapshot.
@@ -53,7 +59,7 @@
 //!     gate_w (index_folder holds the gate for write during its inline build),
 //!     reload_waiting (a reload blocked on BackgroundLoad.reload),
 //!     b = {Idle, Held, TimedOut, Dispatched, Done}, b_left, b_holds_pool,
-//!     fadd = {None, Joined, Answered, Dropped}, fadd_during_load,
+//!     fadd = {None, Joined, Answered, Dropped, Loading}, fadd_during_load,
 //!     fadd_snap (a complete P snapshot existed when the first add was answered),
 //!     read = {None, Snapshot, Busy},
 //!     reloads[<=2] = {issued, owed, at = start count of P at issue time}.
@@ -67,10 +73,10 @@
 //!                 start count t that is still owed is followed by a completed
 //!                 build of P whose start number is > t.
 //!                 Fairness: weak fairness on the pool, P builds, and the Caller.
-//!     S4 safety   the non-blocking index_folder add during cold load does not
-//!                 observe a partial publish. A targeted read is a separate
-//!                 allowance and may wait until publication. Snapshot is
-//!                 returned only after a commit.
+//!     S4 safety   the non-blocking index_folder add does not observe a
+//!                 partial publish while the write gate is held. A targeted
+//!                 read is a separate allowance and may wait until publication.
+//!                 Snapshot is returned only after a commit.
 //!     FA safety   an index_folder add of P during cold load is answered
 //!                 INDEX_FOLDER_LOADING and never observes a partial publish.
 //!                 It does not join, and it is not answered at commit.
@@ -93,7 +99,7 @@
 //!   MUTANTS   each mutant is expected to break its own property:
 //!             V1313 -> S1, NoGateNoReload -> S2, CallerGivesUp -> S3,
 //!             NeverFinishBatch -> DEADLOCK, NoJoin -> FA,
-//!             BlockUntilCommit -> FA.
+//!             BlockUntilCommit -> FA, SnapshotWhileGate -> S4.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -107,6 +113,8 @@ enum Rules {
     NoJoin,
     /// Add of P during cold load blocks until that load commits.
     BlockUntilCommit,
+    /// Ready add returns a snapshot while the write gate is held.
+    SnapshotWhileGate,
 }
 
 impl Rules {
@@ -493,12 +501,30 @@ fn successors(s: &State, rules: Rules) -> Vec<(State, &'static str, Actor)> {
                     Actor::Env,
                 );
             }
+        } else if s.p_done && s.gate_w {
+            if rules == Rules::SnapshotWhileGate {
+                n.fadd = FAdd::Answered;
+                n.fadd_snap = (s.p_done_mask & !1) != 0;
+                push(
+                    n,
+                    "FirstAddP: answered from snapshot while the write gate is held",
+                    Actor::Env,
+                );
+            } else {
+                n.fadd = FAdd::Loading;
+                n.fadd_snap = false;
+                push(
+                    n,
+                    "FirstAddP: write gate held, INDEX_FOLDER_LOADING, no snapshot",
+                    Actor::Env,
+                );
+            }
         } else if s.p_done {
             n.fadd = FAdd::Answered;
             n.fadd_snap = (s.p_done_mask & !1) != 0;
             push(
                 n,
-                "FirstAddP: P Ready fresh, skip reload, answered",
+                "FirstAddP: P Ready, write gate free, answered from snapshot",
                 Actor::Env,
             );
         }
@@ -618,6 +644,28 @@ fn deadlock(g: &Graph) -> Option<String> {
         .enumerate()
         .position(|(i, _)| g.dead_end[i] && !g.states[i].done())
         .map(|i| trace(g, i))
+}
+
+/// FirstAddP went from unanswered to Answered with a snapshot in a state
+/// whose write gate was already held. A later reload may hold the gate after
+/// a gate-free snapshot answer; that later state is not this edge.
+fn add_answered_under_gate(g: &Graph) -> Option<String> {
+    for (i, edges) in g.edges.iter().enumerate() {
+        let prev = &g.states[i];
+        if prev.fadd != FAdd::None || !prev.gate_w {
+            continue;
+        }
+        for &(j, _) in edges {
+            let s = &g.states[j];
+            if s.fadd == FAdd::Answered && s.gate_w && s.fadd_snap {
+                return Some(format!(
+                    "the add answered from a snapshot while the write gate was held\n{}",
+                    trace(g, j)
+                ));
+            }
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -770,7 +818,8 @@ fn check(rules: Rules) -> Report {
         s3,
         s4: safety_violation(&g, |s| {
             s.read == Read::Snapshot && (s.p_done_mask & !1) == 0
-        }),
+        })
+        .or_else(|| add_answered_under_gate(&g)),
         fa: safety_violation(&g, |s| {
             s.fadd_during_load && (s.fadd != FAdd::Loading || s.fadd_snap)
         })
@@ -872,5 +921,14 @@ fn block_until_commit_breaks_fa_add_answered_at_commit() {
         "BlockUntilCommit",
         &check(Rules::BlockUntilCommit),
         &["FA", "FA-live"],
+    );
+}
+
+#[test]
+fn snapshot_while_gate_breaks_s4_answered_under_gate() {
+    assert_exactly(
+        "SnapshotWhileGate",
+        &check(Rules::SnapshotWhileGate),
+        &["S4"],
     );
 }
