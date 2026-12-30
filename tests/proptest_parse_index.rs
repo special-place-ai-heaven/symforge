@@ -103,6 +103,81 @@ fn span_ok(text: &str, (start, end): (u32, u32)) -> bool {
     start <= end && end <= text.len() && text.is_char_boundary(start) && text.is_char_boundary(end)
 }
 
+fn assert_spans(path: &str, bytes: &[u8], result: &symforge::domain::FileProcessingResult) {
+    let text = String::from_utf8_lossy(bytes);
+    for symbol in &result.symbols {
+        assert!(
+            span_ok(&text, symbol.byte_range),
+            "{path} bad byte_range {:?} for {:?}",
+            symbol.byte_range,
+            symbol.name
+        );
+        if let Some(range) = symbol.item_byte_range {
+            assert!(
+                span_ok(&text, range),
+                "{path} bad item_byte_range {:?} for {:?}",
+                range,
+                symbol.name
+            );
+        }
+    }
+    for reference in &result.references {
+        assert!(
+            span_ok(&text, reference.byte_range),
+            "{path} bad reference byte_range {:?} for {:?}",
+            reference.byte_range,
+            reference.name
+        );
+    }
+}
+
+/// Locked list of every `LANGUAGES` path. The 48-case property samples one
+/// index per case, so omitting an entry still passes. This list does not.
+const LISTED_PATHS: &[&str] = &[
+    "a.rs", "a.py", "a.js", "a.ts", "a.tsx", "a.go", "a.java", "a.c", "a.cpp", "a.cs", "a.rb",
+    "a.php", "a.swift", "a.kt", "a.dart", "a.pl", "a.ex", "a.json", "a.toml", "a.yaml", "a.md",
+    "a.txt", "a.env", "a.html", "a.css", "a.scss",
+];
+
+/// One byte string for every listed language. Not valid syntax for most of them.
+const FIXED_BYTES: &[u8] = b"fn fixed_baseline() {}\n";
+
+/// Every listed language is parsed once. A language with no symbol on
+/// `FIXED_BYTES` records zero symbols; that is a pass.
+#[test]
+fn every_listed_language_parses_once() {
+    let mut parsed = Vec::new();
+    for &(path, language) in LANGUAGES {
+        let result = parse(path, FIXED_BYTES, language);
+        assert_spans(path, FIXED_BYTES, &result);
+        // Zero symbols is a recorded result. Do not invent a parse.
+        parsed.push((path, result.symbols.len()));
+    }
+    assert_eq!(
+        parsed.iter().map(|(path, _)| *path).collect::<Vec<_>>(),
+        LISTED_PATHS,
+        "a listed language was skipped: {parsed:?}"
+    );
+
+    let symbol_src = include_str!("fixtures/compression_ratio/rust/service.rs");
+    let symbol_path = "tests/fixtures/compression_ratio/rust/service.rs";
+    let symbol = parse(symbol_path, symbol_src.as_bytes(), LanguageId::Rust);
+    assert!(
+        !symbol.symbols.is_empty(),
+        "{symbol_path} produced no symbols"
+    );
+    assert_spans(symbol_path, symbol_src.as_bytes(), &symbol);
+
+    let reference_src = include_str!("fixtures/ruby/caller.rb");
+    let reference_path = "tests/fixtures/ruby/caller.rb";
+    let reference = parse(reference_path, reference_src.as_bytes(), LanguageId::Ruby);
+    assert!(
+        !reference.references.is_empty(),
+        "{reference_path} produced no references"
+    );
+    assert_spans(reference_path, reference_src.as_bytes(), &reference);
+}
+
 proptest! {
     #![proptest_config(config())]
 
@@ -224,6 +299,42 @@ fn observe(index: &SharedIndex, names: &[String]) -> Vec<String> {
     out
 }
 
+fn sorted_search_hits(index: &SharedIndex, name: &str) -> Vec<String> {
+    let live = index.read();
+    let mut hits: Vec<String> =
+        symforge::live_index::search::search_symbols(&live, name, None, 100)
+            .hits
+            .iter()
+            .map(|hit| format!("{}|{}|{}|{}", hit.path, hit.name, hit.kind, hit.line))
+            .collect();
+    hits.sort();
+    hits
+}
+
+/// Symbols whose names contain `name`, in the same key shape as a search hit.
+/// Rank order is not part of the key. Multiplicity is the vec length after sort.
+fn sorted_defined_hits(index: &SharedIndex, name: &str) -> Vec<String> {
+    let live = index.read();
+    let needle = name.to_lowercase();
+    let mut paths: Vec<String> = live.all_files().map(|(path, _)| path.clone()).collect();
+    paths.sort();
+    let mut hits = Vec::new();
+    for path in paths {
+        for symbol in live.symbols_for_file(&path) {
+            if symbol.name.to_lowercase().contains(&needle) {
+                hits.push(format!(
+                    "{path}|{}|{}|{}",
+                    symbol.name,
+                    symbol.kind,
+                    symbol.line_range.0 + 1
+                ));
+            }
+        }
+    }
+    hits.sort();
+    hits
+}
+
 fn arb_files() -> impl Strategy<Value = Vec<(String, String)>> {
     prop::collection::vec(arb_rust_file(), 2..6).prop_map(|sources| {
         sources
@@ -278,8 +389,11 @@ proptest! {
         prop_assert_eq!(before, after, "index state differs after remove + re-add of {}", path);
     }
 
-    /// Symbol search, reference lookup and per-file symbols are the same
-    /// whichever order the files were indexed in.
+    /// Symbol search, reference lookup and per-file symbols keep the same
+    /// members whichever order the files were indexed in.
+    ///
+    /// The property is membership and multiplicity under insertion reorder,
+    /// not rank order. `observe` sorts the hit list and the reference list.
     #[test]
     fn lookups_are_stable_under_file_reordering(
         files in arb_files(),
@@ -297,5 +411,13 @@ proptest! {
         let (_root_b, backward) = build(&shuffled);
 
         prop_assert_eq!(observe(&forward, &names), observe(&backward, &names));
+        for name in &names {
+            prop_assert_eq!(
+                sorted_search_hits(&forward, name),
+                sorted_defined_hits(&forward, name),
+                "hit membership differs for {}",
+                name
+            );
+        }
     }
 }
