@@ -4,9 +4,9 @@ Delete a test only when it cannot fail: it has no assertion, it asserts values
 the test itself just assigned, or the compiler already enforces it. Also delete
 an exact duplicate, or a test that discards its result.
 
-Keep a test that is the only cover for a contract, a security property, login,
-auth, payment, or a past bug, even if that test has never failed. A second
-reviewer argues to keep each test before it is deleted.
+Do not delete a test of a security property, of login, of auth, or of payment.
+Keep a test that is the only cover for a contract or a past bug, even if that
+test has never failed. A second reviewer argues to keep each test before it is deleted.
 
 ## Assert behavior, not internals
 
@@ -29,8 +29,9 @@ reviewer argues to keep each test before it is deleted.
 - Delete a test only when it cannot fail (no assertion, it asserts values the
   test itself just assigned, or the compiler already enforces it), when it is
   an exact duplicate, or when it discards its result.
-- Keep a test that is the only cover for a contract, a security property,
-  login, auth, payment, or a past bug, even if that test has never failed.
+- Do not delete a test of a security property, of login, of auth, or of payment.
+- Keep a test that is the only cover for a contract or a past bug, even if that
+  test has never failed.
 - A second reviewer argues to keep each test before it is deleted.
 - Do not delete a test only because it is slow or flaky.
 - Do not drop a CI job, shard, or check to remove tests.
