@@ -68,19 +68,13 @@ pub(crate) fn replacement_splice_range(
     } as usize;
     let (mut from, mut end) = (boundary, end);
     if let Some((item, node)) = unit(source, symbol, true)? {
-        let parts = wrapper_parts(source.content, item, node);
+        let parts = wrapper_parts(item, node);
         let line = line_start_of(source.content, start as usize);
         let lead = leading_word(first_code(new_body).as_bytes());
         // What precedes the symbol on its line is replaced with it; what
         // stands on lines above only when the new text starts with it.
         if boundary == start as usize {
-            from = parts
-                .iter()
-                .rev()
-                .map(|part| part.start_byte())
-                .take_while(|&at| at >= line)
-                .last()
-                .unwrap_or(from);
+            from = declaration_start(source, boundary)?;
         }
         from = parts
             .iter()
@@ -911,7 +905,6 @@ fn unit<'t>(
 
 /// What stands in front of `node` as part of its declaration, in source order.
 fn wrapper_parts<'t>(
-    content: &[u8],
     item: tree_sitter::Node<'t>,
     node: tree_sitter::Node<'t>,
 ) -> Vec<tree_sitter::Node<'t>> {
@@ -920,9 +913,6 @@ fn wrapper_parts<'t>(
     while let Some(sibling) = previous {
         match sibling.kind() {
             "decorator" => parts.push(sibling),
-            "attribute_item" if !content[sibling.byte_range()].starts_with(b"#[doc") => {
-                parts.push(sibling)
-            }
             kind if kind.contains("comment") => {}
             _ => break,
         }
@@ -975,6 +965,51 @@ fn first_code(body: &str) -> &str {
     }
 }
 
+/// Start of the declaration at `at`: every token before it on its line belongs
+/// to it, back to a finished statement or block, an open bracket, or a doc
+/// attribute. Comments in front of those tokens stay.
+fn declaration_start(source: &SourceTree<'_>, at: usize) -> Result<usize, &'static str> {
+    if !has_grammar(source) {
+        return Ok(at);
+    }
+    let line = line_start_of(source.content, at);
+    let mut leaves = Vec::new();
+    let mut pending = vec![source.tree()?.root_node()];
+    while let Some(node) = pending.pop() {
+        if node.end_byte() <= line || node.start_byte() >= at || node.byte_range().is_empty() {
+            continue;
+        }
+        if node.child_count() == 0 || node.kind().contains("comment") {
+            leaves.push(node);
+        } else {
+            pending.extend(node.children(&mut node.walk()));
+        }
+    }
+    leaves.sort_by_key(|leaf| std::cmp::Reverse(leaf.start_byte()));
+    let (mut start, mut depth) = (at, 0usize);
+    for leaf in leaves {
+        let doc_attribute = leaf.parent().is_some_and(|parent| {
+            parent.kind() == "attribute_item"
+                && source.content[parent.byte_range()].starts_with(b"#[doc")
+        });
+        if leaf.start_byte() < line || doc_attribute {
+            break;
+        }
+        match leaf.kind() {
+            ";" | "," | ":" | "}" if depth == 0 => break,
+            ")" | "]" | "}" | ">" => depth += 1,
+            "(" | "[" | "{" | "<" if depth == 0 => break,
+            "(" | "[" | "{" | "<" => depth -= 1,
+            kind if kind.contains("comment") => continue,
+            _ => {}
+        }
+        if depth == 0 {
+            start = leaf.start_byte();
+        }
+    }
+    Ok(start)
+}
+
 /// First byte an edit of `symbol` may remove, read from the syntax tree.
 /// Indentation is included; any other text sharing the line stays.
 fn owned_start(
@@ -996,6 +1031,7 @@ fn owned_start(
             previous = sibling.prev_named_sibling();
         }
     }
+    owned = declaration_start(source, owned)?;
     let line = line_start_of(content, owned);
     Ok(if content[line..owned].trim_ascii().is_empty() {
         line
@@ -1847,27 +1883,86 @@ mod rust_insert_boundary_tests {
                 Some(""),
                 Some("#[inline] fn target() { new(); }\n"),
             ),
+            (
+                Cpp,
+                "class A {\n  friend void target(A& a) { }\n  int b;\n};\n",
+                "friend void target(A& a) { go(); }",
+                Some("class A {\n  int b;\n};\n"),
+                Some("class A {\n  friend void target(A& a) { go(); }\n  int b;\n};\n"),
+            ),
+            (
+                Cpp,
+                "class A {\n  friend void target(A& a) { }\n};\n",
+                "void target(A& a) { go(); }",
+                None,
+                Some("class A {\n  void target(A& a) { go(); }\n};\n"),
+            ),
+            (
+                Cpp,
+                "UFUNCTION(Exec) void target() { old(); }\nint b;\n",
+                "UFUNCTION(Exec) void target() { go(); }",
+                Some("int b;\n"),
+                Some("UFUNCTION(Exec) void target() { go(); }\nint b;\n"),
+            ),
+            (
+                Cpp,
+                "static struct target { int a; } foo;\n",
+                "static struct target { int b; }",
+                None,
+                Some("static struct target { int b; } foo;\n"),
+            ),
+            (
+                Cpp,
+                "template <class T, class U> void target(T a) {}\n",
+                "template <class T, class U> void target(U a) {}",
+                Some(""),
+                Some("template <class T, class U> void target(U a) {}\n"),
+            ),
+            (
+                Ts,
+                "label: function target() {}\n",
+                "function target() { go(); }",
+                None,
+                Some("label: function target() { go(); }\n"),
+            ),
+            (
+                Ts,
+                "class C {\n  @Input() /* c */ target() {}\n}\n",
+                "@Input() target() { go(); }",
+                None,
+                Some("class C {\n  @Input() target() { go(); }\n}\n"),
+            ),
+            (
+                Js,
+                "const a = 1, target = 2;\n",
+                "target = 3",
+                None,
+                Some("const a = 1, target = 3;\n"),
+            ),
         ];
 
+        let mut wrong = Vec::new();
         for (language, source, new_body, deleted, replaced) in table {
             let (symbols, _, _, _, _) =
                 crate::parsing::parse_source(source, &language, false).unwrap();
-            let symbol = symbols.iter().find(|s| s.name == "target").unwrap();
+            let Some(symbol) = symbols.iter().find(|s| s.name == "target") else {
+                wrong.push(format!("{source:?}: no symbol"));
+                continue;
+            };
             let bytes = source.as_bytes();
             let tree = SourceTree::new(bytes, &language, "test");
             let member = list_member(&tree, symbol);
             let ending = detect_line_ending(bytes);
-            if let Some(expected) = deleted {
-                let removed = build_delete(&tree, symbol, ending, member).unwrap();
-                assert_eq!(String::from_utf8(removed).unwrap(), expected, "{source:?}");
-            }
-            if let Some(expected) = replaced {
-                let prepared = prepare_replace(&tree, symbol, new_body, member).unwrap();
-                assert_eq!(
-                    String::from_utf8(prepared.new_content).unwrap(),
-                    expected,
-                    "{source:?}"
-                );
+            let removed = build_delete(&tree, symbol, ending, member);
+            let prepared = prepare_replace(&tree, symbol, new_body, member);
+            for (expected, got) in [
+                (deleted, removed),
+                (replaced, prepared.map(|prepared| prepared.new_content)),
+            ] {
+                let got = got.map(|bytes| String::from_utf8(bytes).unwrap());
+                if expected.is_some_and(|expected| got.as_deref() != Ok(expected)) {
+                    wrong.push(format!("{source:?}: {got:?}, not {expected:?}"));
+                }
             }
             let inserted = build_insert_before(bytes, symbol, "x();", ending, &language);
             if deleted == Some("") {
@@ -1882,6 +1977,7 @@ mod rust_insert_boundary_tests {
                 assert!(inserted.is_ok(), "{source:?}");
             }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
