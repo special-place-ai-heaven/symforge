@@ -533,6 +533,7 @@ async fn run_deferred_mcp_server_async(
 ) -> anyhow::Result<()> {
     let (front, startup) = protocol::deferred_stdio::DeferredStdioServer::new(&root);
     let publish = Arc::new(startup);
+    let mut started = publish.subscribe();
     let (shutdown, shutdown_signal) = tokio::sync::watch::channel(false);
     let runtime = tokio::spawn(async move {
         let _unpublished =
@@ -592,7 +593,8 @@ async fn run_deferred_mcp_server_async(
         if let Err(error) = &result
             && protocol::stdio_relay::is_relayed()
         {
-            // Its relay answers what is open; staying would fail every later call.
+            // Before `initialize` the relay keeps the old service; after it, the
+            // relay answers what is open. Staying would fail every later call.
             tracing::error!("the server started by the relay cannot serve: {error:#}");
             std::process::exit(1);
         }
@@ -610,6 +612,18 @@ async fn run_deferred_mcp_server_async(
         }
         result
     });
+
+    // A server the relay started answers `initialize` only once it holds its
+    // session: failing before that leaves the relay with the old service.
+    if protocol::stdio_relay::is_relayed() {
+        let _ = tokio::time::timeout(
+            protocol::stdio_relay::RESTORE_WAIT,
+            started.wait_for(|state| {
+                !matches!(state, protocol::deferred_stdio::StdioStartup::Starting)
+            }),
+        )
+        .await;
+    }
 
     tracing::info!("serving MCP on stdio while the project runtime starts");
     let service = match serve_server(front, protocol::stdio_relay::transport()).await {

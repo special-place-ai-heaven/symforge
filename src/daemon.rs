@@ -1566,7 +1566,8 @@ pub(crate) async fn restore_handed_over(
     *session.opened_roots.lock() = previous.known_roots.into_iter().map(Into::into).collect();
     *session.active_root.lock() = previous.active_root.map(Into::into);
     *session.active_root_key.lock() = previous.active_root_key;
-    let restored = session.reconnect().await;
+    // A large project loads inside the open, as on any session start.
+    let restored = session.reconnect_within(DAEMON_SESSION_OPEN_TIMEOUT).await;
     spawn_close_session(session);
     restored
 }
@@ -4854,6 +4855,10 @@ impl DaemonSessionClient {
     /// opens a fresh session, and returns the new client. The caller should
     /// replace their stored client with the returned one.
     pub async fn reconnect(&self) -> anyhow::Result<DaemonSessionClient> {
+        self.reconnect_within(DAEMON_RECOVERY_TOTAL_TIMEOUT).await
+    }
+
+    async fn reconnect_within(&self, total: Duration) -> anyhow::Result<DaemonSessionClient> {
         let project_root = self
             .project_root
             .as_deref()
@@ -4862,7 +4867,7 @@ impl DaemonSessionClient {
             "attempting daemon reconnection for project {}",
             self.project_name
         );
-        let deadline = tokio::time::Instant::now() + DAEMON_RECOVERY_TOTAL_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + total;
         // The daemon decides what it can restore. If it keeps the session on home,
         // the new client still expects the previous active project, so a call
         // without `project` is refused instead of moving to home.
@@ -4882,8 +4887,8 @@ impl DaemonSessionClient {
             "mcp-stdio",
             Some(std::process::id()),
             &self.control_state_dir,
-            DAEMON_RECOVERY_TOTAL_TIMEOUT,
-            DAEMON_RECOVERY_TOTAL_TIMEOUT,
+            total,
+            total,
             previous,
         );
         let (new_client, restored) = match tokio::time::timeout_at(deadline, connect).await {

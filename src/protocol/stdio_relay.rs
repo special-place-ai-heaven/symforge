@@ -22,7 +22,10 @@ use tokio::time::{Instant, sleep_until, timeout};
 /// How long held requests wait for both directions to become idle.
 const IDLE_WAIT: Duration = Duration::from_secs(30);
 /// How long the new binary has to start and answer the handshake.
-const HANDOVER_WAIT: Duration = Duration::from_secs(30);
+const HANDOVER_WAIT: Duration = Duration::from_secs(45);
+/// How long a server the relay started connects and restores before it serves
+/// anyway, answering that the project is loading. Within [`HANDOVER_WAIT`].
+pub(crate) const RESTORE_WAIT: Duration = Duration::from_secs(20);
 const VERSION_WAIT: Duration = Duration::from_secs(10);
 /// How long a child has to end once its stdin is closed.
 const CHILD_EXIT_WAIT: Duration = Duration::from_secs(5);

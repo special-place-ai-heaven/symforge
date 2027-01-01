@@ -564,6 +564,22 @@ fn wait_for_symbol(session: &mut Session, project: Option<&str>, expected: &str)
     }
 }
 
+/// The ids of the projects this session has open.
+fn project_ids(session: &mut Session) -> std::collections::BTreeSet<String> {
+    let reply = session.request(
+        "tools/call",
+        json!({ "name": "status", "arguments": { "detail": "projects" } }),
+    );
+    let ids = reply
+        .to_string()
+        .split("project-v1-")
+        .skip(1)
+        .map(|rest| rest.chars().take_while(char::is_ascii_hexdigit).collect())
+        .collect::<std::collections::BTreeSet<String>>();
+    assert!(!ids.is_empty(), "{reply}");
+    ids
+}
+
 #[test]
 fn two_updates_keep_the_active_and_the_added_project() {
     let (root, workspace, home) = project();
@@ -596,6 +612,7 @@ fn two_updates_keep_the_active_and_the_added_project() {
         assert_ne!(reply["result"]["isError"], true, "{reply}");
     }
     wait_for_symbol(&mut session, None, "in_active");
+    let ids = project_ids(&mut session);
 
     for (round, version) in ["99.0.0", "99.1.0"].into_iter().enumerate() {
         std::fs::rename(&binary, install.join(format!("symforge.old{round}"))).unwrap();
@@ -627,6 +644,7 @@ fn two_updates_keep_the_active_and_the_added_project() {
 
         wait_for_symbol(&mut session, None, "in_active");
         wait_for_symbol(&mut session, Some("added"), "in_added");
+        assert_eq!(project_ids(&mut session), ids, "round {round}");
     }
     drop(daemon);
 }
@@ -639,26 +657,39 @@ fn a_new_server_that_cannot_restore_ends_with_an_answer() {
     let binary = install.join(format!("symforge{}", std::env::consts::EXE_SUFFIX));
     std::fs::copy(SYMFORGE, &binary).unwrap();
     let wrapper = compile(&install, "wrapper", UPDATED_WRAPPER);
-    let (_daemon, _) = start_daemon(&home);
+    let (daemon, _) = start_daemon(&home);
     let mut session = Session::start_binary(&binary, &workspace, &home, &[]);
     session.wait_until_serving();
 
     std::fs::rename(&binary, install.join("symforge.old")).unwrap();
     std::fs::copy(&wrapper, &binary).unwrap();
-    for (name, text) in [
-        ("real", SYMFORGE),
-        ("version", "99.0.0"),
-        ("go", ""),
-        ("break", ""),
-    ] {
+    for (name, text) in [("real", SYMFORGE), ("version", "99.0.0"), ("break", "")] {
         std::fs::write(install.join(name), text).unwrap();
     }
 
-    let reply = session.call("status").to_string();
-    assert!(
-        reply.contains("Reconnect") || reply.contains("indexing of this project is in progress"),
-        "{reply}"
+    // The new server fails before it answers `initialize`, so the held call
+    // goes to the old one, which refuses it and ends.
+    drop(daemon);
+    serve_newer_daemon(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        &home,
+        now() + 1,
+        Duration::ZERO,
     );
+    let id = session.send("tools/call", json!({ "name": "status", "arguments": {} }));
+    let sent = Instant::now();
+    while !install.join("started").exists() {
+        assert!(sent.elapsed() < BOUND, "no new server");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::remove_file(record(&home, "port")).unwrap();
+    std::fs::remove_file(record(&home, "pid")).unwrap();
+    let _daemon = start_daemon(&home);
+    std::fs::write(install.join("go"), "").unwrap();
+
+    let reply = session.reply(id).to_string();
+    assert!(reply.contains("nothing was run"), "{reply}");
+    assert!(reply.contains("Reconnect"), "{reply}");
     let answered = Instant::now();
     while session.process.0.try_wait().unwrap().is_none() {
         assert!(answered.elapsed() < BOUND, "the session stayed broken");
