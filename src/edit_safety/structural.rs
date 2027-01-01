@@ -995,11 +995,16 @@ fn declaration_start(source: &SourceTree<'_>, at: usize) -> Result<usize, &'stat
         if leaf.start_byte() < line || doc_attribute {
             break;
         }
+        // Elsewhere `<` and `>` compare.
+        let angle = leaf.parent().is_some_and(|parent| {
+            parent.kind().contains("parameter") || parent.kind().contains("argument")
+        });
         match leaf.kind() {
+            "<" | ">" if !angle => {}
             ";" | "," | ":" | "}" if depth == 0 => break,
             ")" | "]" | "}" | ">" => depth += 1,
-            "(" | "[" | "{" | "<" if depth == 0 => break,
-            "(" | "[" | "{" | "<" => depth -= 1,
+            "(" | "[" | "{" | "${" | "#{" | "<" if depth == 0 => break,
+            "(" | "[" | "{" | "${" | "#{" | "<" => depth -= 1,
             kind if kind.contains("comment") => continue,
             _ => {}
         }
@@ -1062,13 +1067,26 @@ pub(crate) fn delete_source_range(
         return Ok(member.delete);
     }
     let content = source.content;
-    let start = owned_start(source, sym, sym.effective_start() as usize)?;
-    let owns_line = start == line_start_of(content, start);
+    let mut start = owned_start(source, sym, sym.effective_start() as usize)?;
 
-    let mut end = unit(source, sym, true)?
+    let unit = unit(source, sym, true)?;
+    // `struct S { .. } s;` declares both, and neither stands without the other.
+    let declared_with_type = unit.and_then(|(_, node)| {
+        node.parent()
+            .filter(|parent| parent.child_by_field_name("type") == Some(node))
+            .filter(|parent| {
+                matches!(
+                    parent.kind(),
+                    "declaration" | "type_definition" | "field_declaration"
+                )
+            })
+    });
+    let mut end = unit
         .map_or(0, |(item, _)| item.end_byte())
+        .max(declared_with_type.map_or(0, |declaration| declaration.end_byte()))
         .max(sym.byte_range.1 as usize);
     let mut whole_line = true;
+    let mut owns_line = start == line_start_of(content, start);
     if has_grammar(source) {
         let tree = source.tree()?;
         let blanks = |mut at: usize| {
@@ -1079,6 +1097,21 @@ pub(crate) fn delete_source_range(
         };
         while matches!(content.get(blanks(end)), Some(b';' | b',')) {
             end = blanks(end) + 1;
+        }
+        // The keyword in front of a list of variables serves the others too.
+        if content[..end].ends_with(b",")
+            && unit.is_some_and(|(_, node)| {
+                node.parent().is_some_and(|parent| {
+                    matches!(
+                        parent.kind(),
+                        "lexical_declaration" | "variable_declaration"
+                    )
+                })
+            })
+        {
+            start = sym.byte_range.0 as usize;
+            end = blanks(end);
+            owns_line = false;
         }
         let mut at = end;
         // A node that ends with its newline already owns the whole line.
@@ -1908,7 +1941,7 @@ mod rust_insert_boundary_tests {
                 Cpp,
                 "static struct target { int a; } foo;\n",
                 "static struct target { int b; }",
-                None,
+                Some(""),
                 Some("static struct target { int b; } foo;\n"),
             ),
             (
@@ -1938,6 +1971,55 @@ mod rust_insert_boundary_tests {
                 "target = 3",
                 None,
                 Some("const a = 1, target = 3;\n"),
+            ),
+            (
+                Cpp,
+                "typedef struct target {\n  int old;\n} foo_t;\n\nint b;\n",
+                "typedef struct target {\n  int neu;\n}",
+                Some("int b;\n"),
+                Some("typedef struct target {\n  int neu;\n} foo_t;\n\nint b;\n"),
+            ),
+            (
+                C,
+                "struct target { int a; } foo;\nint b;\n",
+                "struct target { int c; }",
+                Some("int b;\n"),
+                Some("struct target { int c; } foo;\nint b;\n"),
+            ),
+            (
+                Cpp,
+                "template <int N> requires (N > 0) int target(int a) { old(); }\n",
+                "template <int N> requires (N > 0) int target(int a) { neu(); }",
+                Some(""),
+                Some("template <int N> requires (N > 0) int target(int a) { neu(); }\n"),
+            ),
+            (
+                Ts,
+                "class C {\n  @Dec((a) => a > 1) target() {}\n}\n",
+                "@Dec((a) => a > 2) target() {}",
+                Some("class C {\n}\n"),
+                Some("class C {\n  @Dec((a) => a > 2) target() {}\n}\n"),
+            ),
+            (
+                Ts,
+                "class C {\n  @Dec(`${x}`) target() {}\n}\n",
+                "@Dec(`${y}`) target() {}",
+                Some("class C {\n}\n"),
+                Some("class C {\n  @Dec(`${y}`) target() {}\n}\n"),
+            ),
+            (
+                Rust,
+                "#[case(1 > 0)] fn target() {}\n",
+                "#[case(1 > 0)] fn target() { new(); }",
+                Some(""),
+                Some("#[case(1 > 0)] fn target() { new(); }\n"),
+            ),
+            (
+                Js,
+                "const target = 1, b = 2;\n",
+                "target = 3",
+                Some("const b = 2;\n"),
+                None,
             ),
         ];
 
