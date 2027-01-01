@@ -995,6 +995,140 @@ fn extract_python_string_type_refs(
     out
 }
 
+/// Same-file free functions passed as values (`v.is_some_and(target)`).
+///
+/// `batch_rename` rewrites every hit, so anything doubtful is dropped: a name
+/// that the enclosing function also uses anywhere other than as a callee or a
+/// passed value may be a local binding there. Attributes, `macro_rules!`,
+/// `use` declarations, imported names and module names never count.
+fn extract_rust_fn_value_refs(
+    root: &Node,
+    source: &str,
+    existing: &[ReferenceRecord],
+) -> Vec<ReferenceRecord> {
+    let mut fn_names: HashSet<&str> = HashSet::new();
+    let mut mod_names: HashSet<&str> = HashSet::new();
+    // (start of the enclosing fn, name)
+    let mut doubtful: HashSet<(Option<usize>, &str)> = HashSet::new();
+    let mut passed: Vec<(Option<usize>, &str, Node)> = Vec::new();
+
+    // One cursor walk with its own ancestor stacks: `Node::parent` restarts at
+    // the root on every call.
+    let mut cursor = root.walk();
+    let mut ancestors: Vec<Node> = Vec::new();
+    let mut fns: Vec<usize> = Vec::new();
+    'walk: loop {
+        let node = cursor.node();
+        let kind = node.kind();
+        let skipped = matches!(
+            kind,
+            "attribute_item" | "inner_attribute_item" | "macro_definition" | "use_declaration"
+        );
+        if matches!(kind, "identifier" | "shorthand_field_identifier")
+            && let Some(parent) = ancestors.last()
+            && let Some(name) = source.get(node.start_byte()..node.end_byte())
+        {
+            let scope = fns.last().copied();
+            let field = cursor.field_name();
+            let before = source[..node.start_byte()].trim_end();
+            let after = source[node.end_byte()..].trim_start();
+            match parent.kind() {
+                "function_item" => {
+                    let owner = ancestors.len().checked_sub(3).map(|i| ancestors[i].kind());
+                    if !matches!(owner, Some("impl_item" | "trait_item")) {
+                        fn_names.insert(name);
+                    }
+                }
+                "mod_item" => {
+                    mod_names.insert(name);
+                }
+                "scoped_identifier" => {}
+                "call_expression" | "generic_function" if field == Some("function") => {}
+                "arguments" | "array_expression" | "tuple_expression" => {
+                    passed.push((scope, name, node));
+                }
+                "field_initializer" | "let_declaration" if field == Some("value") => {
+                    passed.push((scope, name, node));
+                }
+                "token_tree" if after.starts_with('(') => {}
+                // Only the argument list of a lowercase call is trusted inside a
+                // macro: the other token shapes may be patterns.
+                "token_tree"
+                    if is_rust_call_argument_list(source, parent.start_byte())
+                        && before.ends_with(['(', ','])
+                        && after.starts_with([',', ')']) =>
+                {
+                    passed.push((scope, name, node));
+                }
+                _ => {
+                    doubtful.insert((scope, name));
+                }
+            }
+        }
+
+        if !skipped && cursor.goto_first_child() {
+            if kind == "function_item" {
+                fns.push(node.start_byte());
+            }
+            ancestors.push(node);
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+            if ancestors.pop().is_some_and(|n| n.kind() == "function_item") {
+                fns.pop();
+            }
+        }
+    }
+
+    let existing_ranges: HashSet<(u32, u32)> = existing.iter().map(|r| r.byte_range).collect();
+    let imported: HashSet<&str> = existing
+        .iter()
+        .filter(|r| r.kind == ReferenceKind::Import)
+        .map(|r| r.name.as_str())
+        .collect();
+    passed
+        .into_iter()
+        .filter(|(scope, name, _)| {
+            fn_names.contains(name)
+                && !mod_names.contains(name)
+                && !imported.contains(name)
+                && !doubtful.contains(&(*scope, *name))
+        })
+        .filter_map(|(_, name, node)| {
+            let byte_range = (node.start_byte() as u32, node.end_byte() as u32);
+            (!existing_ranges.contains(&byte_range)).then(|| ReferenceRecord {
+                name: name.to_string(),
+                qualified_name: None,
+                kind: ReferenceKind::ValueUse,
+                byte_range,
+                line_range: (
+                    node.start_position().row as u32,
+                    node.end_position().row as u32,
+                ),
+                enclosing_symbol_index: None,
+            })
+        })
+        .collect()
+}
+
+/// Whether the token tree at `start` follows a lowercase name, as in `f(..)`.
+fn is_rust_call_argument_list(source: &str, start: usize) -> bool {
+    if !source[start..].starts_with('(') {
+        return false;
+    }
+    let before = source[..start].trim_end();
+    let head = before.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_');
+    let word = &before[head.len()..];
+    word.starts_with(|c: char| c.is_lowercase() || c == '_')
+        && !matches!(
+            word,
+            "_" | "let" | "mut" | "ref" | "for" | "in" | "if" | "match"
+        )
+}
+
 /// Resolve bare value-position references to same-file `const`/`static` items.
 ///
 /// The main Rust query only captures identifiers in *call*, *type*, *import*,
@@ -1007,7 +1141,8 @@ fn extract_python_string_type_refs(
 /// 1. It builds the set of `const`/`static` definition names declared *in this
 ///    same file*. A bare identifier is emitted ONLY when its exact text is in
 ///    that set, so ordinary locals, parameters, struct fields, and function
-///    names are never reported (a `let foo` is not a reference to `const FOO`,
+///    names are never reported by this pass (functions passed as values are
+///    [`extract_rust_fn_value_refs`]'s job) (a `let foo` is not a reference to `const FOO`,
 ///    and case is significant). If the file declares no consts/statics the pass
 ///    does nothing.
 /// 2. It skips the definition sites themselves (the identifier in
@@ -1888,6 +2023,8 @@ pub fn extract_references(
     if *language == LanguageId::Rust {
         let value_refs = extract_rust_value_refs(root, source, &ts_language, &references);
         references.extend(value_refs);
+        let fn_value_refs = extract_rust_fn_value_refs(root, source, &references);
+        references.extend(fn_value_refs);
         // Path-qualified value-position uses (`from_fn(handlers::foo)`), which
         // the main query and macro fallback never see. Runs after the const
         // pass so it dedups against every reference captured so far.
@@ -2353,6 +2490,65 @@ fn unrelated(foo: u32) -> u32 {
             "unused const FOO should have no value references, refs: {:?}",
             refs
         );
+    }
+
+    fn value_uses(source: &str, name: &str) -> usize {
+        let (refs, _) = parse_and_extract(source, LanguageId::Rust);
+        refs.iter()
+            .filter(|r| r.name == name && r.kind == ReferenceKind::ValueUse)
+            .count()
+    }
+
+    #[test]
+    fn test_rust_fn_value_ref_counts_passed_functions() {
+        for body in [
+            "v.is_some_and(port);",
+            "assert!(v.is_some_and(port));",
+            "let f = port;",
+            "S { x: port };",
+            "map([port, other]);",
+        ] {
+            let source = format!("fn port() {{}}\nfn run() {{ {body} }}\n");
+            assert_eq!(value_uses(&source, "port"), 1, "{body}");
+        }
+    }
+
+    #[test]
+    fn test_rust_fn_value_ref_ignores_attributes() {
+        for source in [
+            "fn test() {}\n#[cfg(test)]\nmod t {}\n",
+            "fn test() {}\n#[cfg(all(test, unix))]\nfn run() {}\n",
+            "#![cfg_attr(docsrs, feature(test))]\nfn test() {}\n",
+        ] {
+            assert_eq!(value_uses(source, "test"), 0, "{source}");
+        }
+    }
+
+    #[test]
+    fn test_rust_fn_value_ref_ignores_local_bindings() {
+        for body in [
+            "let Config { port } = c; listen(port);",
+            "let Foo { x: port } = c; listen(port);",
+            "v.map(|&port| listen(port));",
+            "let [port, _] = c; listen(port);",
+            "match c { port @ 1..=9 => listen(port), _ => {} }",
+            "assert!(v.map(|port| listen(port)));",
+            "m! { let (port, b) = c; listen(port) }",
+            "let Config { port } = c; assert!(listen(port));",
+        ] {
+            let source = format!("fn port() {{}}\nfn run() {{ {body} }}\n");
+            assert_eq!(value_uses(&source, "port"), 0, "{body}");
+        }
+    }
+
+    #[test]
+    fn test_rust_fn_value_ref_ignores_imported_and_module_names() {
+        for source in [
+            "use a::port;\nfn run() { listen(port); }\n",
+            "mod port {}\nfn port() {}\nfn run() { listen(port); }\n",
+        ] {
+            assert_eq!(value_uses(source, "port"), 0, "{source}");
+        }
     }
 
     #[test]
