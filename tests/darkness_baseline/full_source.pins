@@ -80,7 +80,7 @@ b928da31c4e2c78c05730b04b758e6faf46e5e3765347c4cc37facc1cfadcd18  edit_safety/mo
 
 cbb2474fa0eb3c622186dd6c2393f9c547ec73308d835864e3f9e0ac878ed63e  edit_safety/preview.rs
 
-b35166da9cd79786ab20c2ee9fdf489c20a1b04f722ecd308aedf76635de5c45  edit_safety/rename.rs
+2f70460bacd358e1f235d737bf7fa5d3474f21c8b53a596c7f579c2674fc62d0  edit_safety/rename.rs
 
 07c6783a51d7f75468e0c58703c70cfa597f7b77760a2ad7eac833d3e4ddd2c8  edit_safety/secret_remediation.rs
 
@@ -402,7 +402,7 @@ e3fdc2be5e6657b1c250d976aae9e2a213554da501ce85ad04aca283786eb652  live_index/cou
 
 c59e1323c8939295f6c15d8b874785362673ae5576b564a3c31e09aa92ba1e74  live_index/coupling/walker.rs
 
-1be418458dd39470ad9ecd886151702d4b291f341191a4118bf879eae6d35d93  live_index/disambiguation.rs
+5933ab11efef38f542dfe90e0494bdcd8d3c6af4bae777a45a447a2d2527b506  live_index/disambiguation.rs
 
 c1c9b75798b9e788d1eb82424e5f2df5a94082da0fff49f07f4b72a4a3691f0d  live_index/frecency.rs
 
@@ -424,11 +424,11 @@ fe062e58c7da2ce6def721e0ca804be49181b396bfa32d88cbd04d5720ffce60  live_index/kno
 
 31c8bdec782769fd3ac350aff34a56a62f015c05abcdda9da4ba40eca26622b1  live_index/mod.rs
 
-17ca352c67da89cc359140f7a63f5125a6aacac82936ff91336dd3c8667a41d6  live_index/persist.rs
+491bd9c63d9b46bee7bd706269afd7a0e3663a0f7a4e5f8813a651789e74f080  live_index/persist.rs
 
 e9bded0e817f58d773b483af7d58856c956096eb8f4ff71130bd3e47d7b3208f  live_index/qualified_usages.rs
 
-097a26400994f1e1b4d2e626bb5bea7b031ca86bc763941373d1f7874c99d698  live_index/query.rs
+4ab3eae1b272c26c53e8b6a4dd44b1ff2c5320a401afb9c14eb1e41c2a1ddaec  live_index/query.rs
 
 b0e3a5239865a01c71bf69e363602049da021309b1b29632c65c7927075eebf4  live_index/rank_signals.rs
 
@@ -516,7 +516,7 @@ f15d26dfcb229bb841f95c358317b0b252252da6113f31fb69919b86d03bd383  parsing/mod.rs
 
 e91318cd37319b48c3c87f95f6a6025069fdf301968e2c8fcee096c55c604091  parsing/resolver/rust.rs
 
-cc5911789c2b61f9fa5574b62f84f6653574d2cd109eeb891c20a30c0630f74b  parsing/xref.rs
+2bcc56eac08c3e334b3a804438fd9c27a30edf6b9b62b3b1935100f9c62e5c21  parsing/xref.rs
 
 374f930b5a2ee2847ac89db23adc8097048881d32e7f431b7f891feaacf233ed  parsing/xref/callable_values.rs
 

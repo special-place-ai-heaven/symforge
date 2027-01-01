@@ -3245,6 +3245,17 @@ impl LiveIndex {
     ) -> Vec<(&'a str, &'a ReferenceRecord, &'static str)> {
         let target_name = target_symbol.name.as_str();
         let module_path = resolve_module_path(path, &file.language);
+        let mut module_paths = vec![module_path.clone()];
+        if file.language == LanguageId::Rust {
+            let inline = super::disambiguation::inline_modules(file, target_symbol.byte_range);
+            if !inline.is_empty() {
+                let inline = inline.join("::");
+                module_paths.push(Some(match &module_path {
+                    Some(base) => format!("{base}::{inline}"),
+                    None => inline,
+                }));
+            }
+        }
         let target_scope = declared_scope(file);
         let target_container = enclosing_container_type(file, target_symbol);
 
@@ -3321,15 +3332,17 @@ impl LiveIndex {
                 {
                     return false;
                 }
-                matches_exact_symbol_reference(
-                    reference,
-                    target_name,
-                    &file.language,
-                    target_symbol.kind,
-                    module_path.as_deref(),
-                    Some(file),
-                    kind_filter,
-                )
+                module_paths.iter().any(|module_path| {
+                    matches_exact_symbol_reference(
+                        reference,
+                        target_name,
+                        &file.language,
+                        target_symbol.kind,
+                        module_path.as_deref(),
+                        Some(file),
+                        kind_filter,
+                    )
+                })
             })
             .map(|reference| (path, reference, "exact"))
             .collect();
@@ -3366,27 +3379,31 @@ impl LiveIndex {
                     // not evidence of a use of this symbol.
                     return None;
                 }
-                if !matches_exact_symbol_reference(
-                    ref_record,
-                    target_name,
-                    &file.language,
-                    target_symbol.kind,
-                    module_path.as_deref(),
-                    Some(ref_file),
-                    kind_filter,
-                ) {
+                if !module_paths.iter().any(|module_path| {
+                    matches_exact_symbol_reference(
+                        ref_record,
+                        target_name,
+                        &file.language,
+                        target_symbol.kind,
+                        module_path.as_deref(),
+                        Some(ref_file),
+                        kind_filter,
+                    )
+                }) {
                     return None;
                 }
 
                 let is_dep = dependent_paths.contains(ref_path);
                 let is_qual_exact = ref_record.qualified_name.as_deref().is_some_and(|qn| {
-                    matches_qualified_name_from(
-                        Some((ref_file, ref_record)),
-                        &file.language,
-                        qn,
-                        target_name,
-                        module_path.as_deref(),
-                    )
+                    module_paths.iter().any(|module_path| {
+                        matches_qualified_name_from(
+                            Some((ref_file, ref_record)),
+                            &file.language,
+                            qn,
+                            target_name,
+                            module_path.as_deref(),
+                        )
+                    })
                 });
                 let same_go_pkg = file.language == LanguageId::Go
                     && ref_file.language == LanguageId::Go
@@ -8481,6 +8498,36 @@ impl Actor for MyActor {
             make_file_with_refs_and_content(path, LanguageId::Rust, source, references, symbols);
         file.alias_map = alias_map;
         file
+    }
+
+    #[test]
+    fn test_exact_refs_find_inline_module_calls_and_function_values() {
+        let source = r#"
+pub mod inner {
+    pub fn target_fn(x: u32) -> bool { x > 1 }
+}
+pub fn target_top(x: u32) -> bool { x > 2 }
+pub fn a() -> bool { inner::target_fn(3) }
+pub fn b() { assert!(inner::target_fn(5)); }
+pub fn c() -> String { format!("{}", inner::target_fn(7)) }
+pub fn g(v: Option<u32>) -> bool { v.is_some_and(target_top) }
+pub fn h(v: Option<u32>) { assert!(v.is_some_and(target_top)); }
+pub fn local(target_top: u32) -> Option<u32> { Some(target_top) }
+"#;
+        for path in ["src/lib.rs", "tests/it.rs"] {
+            let file = make_parsed_rust_file(path, source);
+            let index = make_index(vec![(path, file)], false);
+            let file = index.get_file(path).unwrap();
+            for (name, expected) in [("target_fn", vec![5, 6, 7]), ("target_top", vec![8, 9])] {
+                let symbol = file.symbols.iter().find(|s| s.name == name).unwrap();
+                let lines: Vec<u32> = index
+                    .collect_exact_symbol_references(path, file, symbol, None)
+                    .iter()
+                    .map(|(_, reference)| reference.line_range.0)
+                    .collect();
+                assert_eq!(lines, expected, "{path} {name}");
+            }
+        }
     }
 
     #[test]

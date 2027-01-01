@@ -48,6 +48,22 @@ pub(super) fn matches_exact_symbol_qualified_name(
     false
 }
 
+/// Names of the inline `mod` blocks of `file` that enclose `range`, outermost first.
+pub(super) fn inline_modules(file: &IndexedFile, range: (u32, u32)) -> Vec<String> {
+    let mut inline: Vec<&SymbolRecord> = file
+        .symbols
+        .iter()
+        .filter(|symbol| {
+            symbol.kind == SymbolKind::Module
+                && symbol.byte_range != range
+                && symbol.byte_range.0 <= range.0
+                && range.1 <= symbol.byte_range.1
+        })
+        .collect();
+    inline.sort_by_key(|symbol| symbol.byte_range.0);
+    inline.iter().map(|symbol| symbol.name.clone()).collect()
+}
+
 /// The absolute `crate::…` path a Rust `self::…` / `super::…` path written at `reference`
 /// in `file` denotes: the file's module path, plus the inline `mod` blocks enclosing the
 /// reference, with one module dropped per `super`. `None` for any other qualified name
@@ -67,17 +83,7 @@ fn resolve_rust_relative_path(
             .split("::")
             .map(str::to_string)
             .collect();
-    let mut inline: Vec<&SymbolRecord> = file
-        .symbols
-        .iter()
-        .filter(|symbol| {
-            symbol.kind == SymbolKind::Module
-                && symbol.byte_range.0 <= reference.byte_range.0
-                && reference.byte_range.1 <= symbol.byte_range.1
-        })
-        .collect();
-    inline.sort_by_key(|symbol| symbol.byte_range.0);
-    modules.extend(inline.iter().map(|symbol| symbol.name.clone()));
+    modules.extend(inline_modules(file, reference.byte_range));
     let mut rest = qualified_name;
     loop {
         if let Some(tail) = rest.strip_prefix("self::") {
