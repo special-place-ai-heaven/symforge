@@ -257,6 +257,60 @@ fn more_than_eleven_secrets_in_one_file_all_masked() {
     assert_eq!(content.matches(&"*".repeat(28)).count(), 20, "{content}");
 }
 
+fn secret_window(token: &str) -> String {
+    assert!(
+        token.len() >= 8,
+        "generated value is shorter than a 4-byte window"
+    );
+    token[4..8].to_string()
+}
+
+fn plant_receipt_project_ids(value: &mut Value, window: &str) {
+    let receipts = value
+        .get_mut("receipts")
+        .and_then(Value::as_array_mut)
+        .expect("receipts");
+    assert!(!receipts.is_empty(), "receipts");
+    for receipt in receipts {
+        let slot = receipt
+            .pointer_mut("/project/project_id")
+            .expect("receipts.project.project_id");
+        let current = slot.as_str().expect("project_id string").to_string();
+        *slot = Value::String(format!("{current}{window}"));
+    }
+}
+
+fn project_ids_contain_window(value: &Value, window: &str) -> bool {
+    value["receipts"]
+        .as_array()
+        .expect("receipts")
+        .iter()
+        .all(|receipt| {
+            receipt["project"]["project_id"]
+                .as_str()
+                .is_some_and(|id| id.contains(window))
+        })
+}
+
+fn expect_secret_window_panic(output: &str, token: &str) {
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_no_window(output, token);
+    }))
+    .is_err();
+    assert!(panicked, "assert_no_window did not fire");
+}
+
+fn expect_clean_then_raw_suffix_panics(base: &str, window: &str, token: &str) {
+    let already = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_no_window(base, token);
+    }))
+    .is_err();
+    assert!(!already, "serialization already held a window");
+    let mut raw = base.to_string();
+    raw.push_str(window);
+    expect_secret_window_panic(&raw, token);
+}
+
 #[test]
 fn value_shaped_json_key_is_masked_and_not_a_symbol_name() {
     let root = TempDir::new().unwrap();
@@ -270,9 +324,56 @@ fn value_shaped_json_key_is_masked_and_not_a_symbol_name() {
         root.path(),
         "[file_content(path=\"data/keys.json\"), file_context(path=\"data/keys.json\")]",
     );
-    let serialized = output.to_string();
-    assert_no_window(&serialized, &tok);
-    assert!(serialized.contains("plain"), "{output}");
+    let window = secret_window(&tok);
+    assert!(output.to_string().contains("plain"), "plain key missing");
+
+    let mut content_leak = output.clone();
+    let content = content_leak["value"][0]["content"]
+        .as_str()
+        .expect("value content")
+        .to_string();
+    content_leak["value"][0]["content"] = Value::String(format!("{content}{window}"));
+    expect_secret_window_panic(&content_leak.to_string(), &tok);
+
+    // notices is an array of objects. The window is written to notices[0].withheld[0].path.
+    let mut notice_leak = output.clone();
+    notice_leak["notices"] = json!([
+        {
+            "call": 1,
+            "op": "file_content",
+            "omitted_rows": 0,
+            "withheld_files": 0,
+            "unparsed_files": 0,
+            "withheld": [
+                {
+                    "contract_version": 1,
+                    "path": window,
+                    "policy_version": 1,
+                    "findings": []
+                }
+            ]
+        }
+    ]);
+    expect_secret_window_panic(&notice_leak.to_string(), &tok);
+
+    let mut keyed = output.clone();
+    keyed
+        .pointer_mut("/value/0")
+        .and_then(Value::as_object_mut)
+        .expect("value object")
+        .insert(window.clone(), json!(1));
+    expect_secret_window_panic(&keyed.to_string(), &tok);
+
+    // Value serialization omits receipts, so a project id is not this baseline.
+    expect_clean_then_raw_suffix_panics(&output["value"].to_string(), &window, &tok);
+
+    let mut collided = output.clone();
+    plant_receipt_project_ids(&mut collided, &window);
+    assert!(
+        project_ids_contain_window(&collided, &window),
+        "project_id was not given a window"
+    );
+    assert_no_window(&collided.to_string(), &tok);
 }
 
 #[test]
