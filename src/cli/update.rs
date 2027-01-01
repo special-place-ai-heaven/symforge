@@ -1805,9 +1805,11 @@ fn update_steps(
             Some(m) => format!(
                 "npm install -g --prefix {} {}",
                 m.install_prefix.display(),
-                specs.join(" ")
+                specs[0]
             ),
-            None => format!("npm install -g {}", specs.join(" ")),
+            // The wrapper alone: naming the platform package globally creates a
+            // second copy of the binary beside the nested one.
+            None => format!("npm install -g {}", specs[0]),
         };
         eprintln!(
             "symforge update: installing {} into a staging directory; running sessions are not touched until it is verified.",
@@ -2710,8 +2712,9 @@ mod tests {
             .expect_err("a failed staging install is reported");
         let msg = err.to_string();
         assert!(msg.contains("NOT touched"), "{msg}");
+        assert!(msg.contains("npm install -g symforge@7.15.4"), "{msg}");
         assert!(
-            msg.contains("npm install -g symforge@7.15.4 symforge-windows-x64@7.15.4"),
+            !msg.contains("-g symforge@7.15.4 symforge-windows"),
             "{msg}"
         );
         assert!(ops.happened("prune"), "prune runs even when staging fails");
