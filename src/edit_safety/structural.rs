@@ -68,36 +68,28 @@ pub(crate) fn replacement_splice_range(
     } as usize;
     let (mut from, mut end) = (boundary, end);
     if let Some((item, node)) = unit(source, symbol, true)? {
-        let parts = wrapper_parts(item, node);
+        let parts = wrapper_parts(source.content, item, node);
+        let line = line_start_of(source.content, start as usize);
         let lead = leading_word(first_code(new_body).as_bytes());
-        let word = |part: &tree_sitter::Node<'_>| {
-            leading_word(&source.content[part.start_byte()..part.end_byte()])
-        };
-        let matched = parts
-            .iter()
-            .position(|part| lead.is_some() && word(part) == lead);
-        let chosen = match matched {
-            Some(at) => {
-                let dropped = parts[at + 1..]
-                    .iter()
-                    .filter_map(word)
-                    .any(|keyword| keyword != "@" && !new_body.contains(keyword));
-                if dropped {
-                    return Err("new_body must repeat the keywords in front of the symbol");
-                }
-                parts[at].start_byte()
-            }
-            None => node.start_byte(),
-        };
-        let unit_start = parts
-            .first()
-            .map_or(node.start_byte(), |part| part.start_byte())
-            .min(item.start_byte());
-        if boundary >= unit_start {
-            from = chosen;
-        } else if chosen != unit_start {
-            return Err("new_body must repeat the keywords between the docs and the symbol");
+        // What precedes the symbol on its line is replaced with it; what
+        // stands on lines above only when the new text starts with it.
+        if boundary == start as usize {
+            from = parts
+                .iter()
+                .rev()
+                .map(|part| part.start_byte())
+                .take_while(|&at| at >= line)
+                .last()
+                .unwrap_or(from);
         }
+        from = parts
+            .iter()
+            .find(|part| {
+                part.start_byte() < line
+                    && lead.is_some()
+                    && leading_word(&source.content[part.byte_range()]) == lead
+            })
+            .map_or(from, |part| from.min(part.start_byte()));
         // Dart keeps the body beside the signature; a whole declaration replaces both.
         if *source.language == crate::domain::LanguageId::Dart
             && new_body.trim_end().ends_with(['}', ';'])
@@ -919,6 +911,7 @@ fn unit<'t>(
 
 /// What stands in front of `node` as part of its declaration, in source order.
 fn wrapper_parts<'t>(
+    content: &[u8],
     item: tree_sitter::Node<'t>,
     node: tree_sitter::Node<'t>,
 ) -> Vec<tree_sitter::Node<'t>> {
@@ -927,6 +920,9 @@ fn wrapper_parts<'t>(
     while let Some(sibling) = previous {
         match sibling.kind() {
             "decorator" => parts.push(sibling),
+            "attribute_item" if !content[sibling.byte_range()].starts_with(b"#[doc") => {
+                parts.push(sibling)
+            }
             kind if kind.contains("comment") => {}
             _ => break,
         }
@@ -1564,7 +1560,9 @@ mod rust_insert_boundary_tests {
 
     #[test]
     fn edits_never_split_a_comment_or_touch_a_neighbour() {
-        use LanguageId::{C, Cpp, Dart, JavaScript as Js, Python, Ruby, Rust, TypeScript as Ts};
+        use LanguageId::{
+            C, Cpp, Dart, Go, JavaScript as Js, Python, Ruby, Rust, TypeScript as Ts,
+        };
         // (language, source, new body, after delete, after replace)
         let table = [
             (
@@ -1684,7 +1682,7 @@ mod rust_insert_boundary_tests {
                 "#[must_use = \"lazy; poll it\"] fn target() {}\n",
                 "fn target() { new(); }",
                 Some(""),
-                Some("#[must_use = \"lazy; poll it\"] fn target() { new(); }\n"),
+                Some("fn target() { new(); }\n"),
             ),
             (
                 Rust,
@@ -1754,14 +1752,14 @@ mod rust_insert_boundary_tests {
                 "extern \"C\" void target() {}\n",
                 "void target() { go(); }",
                 Some(""),
-                Some("extern \"C\" void target() { go(); }\n"),
+                Some("void target() { go(); }\n"),
             ),
             (
                 Ruby,
                 "private def target\nend\n",
                 "def target\n  1\nend",
                 Some(""),
-                Some("private def target\n  1\nend\n"),
+                Some("def target\n  1\nend\n"),
             ),
             (
                 Dart,
@@ -1778,6 +1776,76 @@ mod rust_insert_boundary_tests {
                 Some(
                     "def a():\n    pass\n\n\ndef target():\n    return 1\n\n\nS = \"\"\"\n\n\n\n\"\"\"\n",
                 ),
+            ),
+            (
+                Ts,
+                "class C {\n  @Input()\n  /** old */\n  target() {}\n}\n",
+                "/** new */\ntarget() { go(); }",
+                None,
+                Some("class C {\n  @Input()\n  /** new */\n  target() { go(); }\n}\n"),
+            ),
+            (
+                Ts,
+                "export function target() {}\n",
+                "function target() { go(); }",
+                Some(""),
+                Some("function target() { go(); }\n"),
+            ),
+            (
+                Ts,
+                "export default function target() {}\n",
+                "export function target() {}",
+                Some(""),
+                Some("export function target() {}\n"),
+            ),
+            (
+                Ts,
+                "/** d */\nexport function target() {}\n",
+                "export function target() { go(); }",
+                Some(""),
+                Some("/** d */\nexport function target() { go(); }\n"),
+            ),
+            (
+                Ts,
+                "@A()\nexport class target {}\n",
+                "@B()\nexport class target {}",
+                Some(""),
+                Some("@B()\nexport class target {}\n"),
+            ),
+            (
+                Ts,
+                "@A({\n}) export class target {}\n",
+                "export class target { x = 1; }",
+                Some(""),
+                Some("@A({\n}) export class target { x = 1; }\n"),
+            ),
+            (
+                Ruby,
+                "private def target\nend\n",
+                "public def target\nend",
+                Some(""),
+                Some("public def target\nend\n"),
+            ),
+            (
+                Cpp,
+                "extern \"C\" void target() {}\n",
+                "extern \"C\" void target() { go(); }",
+                Some(""),
+                Some("extern \"C\" void target() { go(); }\n"),
+            ),
+            (
+                Go,
+                "package p\n\nvar target = 1\n",
+                "const target = 1",
+                None,
+                Some("package p\n\nconst target = 1\n"),
+            ),
+            (
+                Rust,
+                "#[inline] fn target() {}\n",
+                "#[inline] fn target() { new(); }",
+                Some(""),
+                Some("#[inline] fn target() { new(); }\n"),
             ),
         ];
 

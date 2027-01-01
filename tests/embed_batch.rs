@@ -322,7 +322,7 @@ fn batch_rename_uses_shared_references_and_replays_after_refresh() {
 }
 
 #[test]
-fn same_line_delete_and_insert_refuse_overlapping_splices() {
+fn same_line_delete_and_insert_touch_only_their_own_symbols() {
     let repository = tempfile::tempdir().expect("temporary repository");
     git2::Repository::init(repository.path()).expect("initialize repository");
     fs::create_dir_all(repository.path().join("src")).expect("create source directory");
@@ -347,8 +347,6 @@ fn same_line_delete_and_insert_refuse_overlapping_splices() {
             .expect("plan symbol")
             .guard
     };
-    // A mid-line insert-before is refused on its own (2cc08257; its kind became
-    // InvalidReplacement in def781f6), so the overlap pairs an insert-after.
     let request = BatchEditRequest {
         actions: vec![
             BatchEditAction::Delete(DeleteRequest {
@@ -361,30 +359,28 @@ fn same_line_delete_and_insert_refuse_overlapping_splices() {
             }),
         ],
     };
-    assert!(matches!(
-        handle.preview_batch_edit(&request),
-        Err(EditError::Edit(EditErrorKind::WriteConflict))
-    ));
     let authority = EditApplyAuthority::for_source_root(
         fs::canonicalize(repository.path()).expect("canonical root"),
-        "fixture-room/batch-overlap".to_string(),
+        "fixture-room/batch-same-line".to_string(),
         Arc::new(AtomicBool::new(false)),
     )
     .expect("host authority");
-    assert!(matches!(
-        handle.apply_batch_edit(&request, &authority, "fixture-batch-overlap-op"),
-        Err(EditError::Edit(EditErrorKind::WriteConflict))
-    ));
-    assert_eq!(fs::read(&path).expect("source after refusal"), original);
+    handle
+        .apply_batch_edit(&request, &authority, "fixture-batch-same-line-op")
+        .expect("disjoint edits apply");
+    assert_eq!(
+        fs::read_to_string(&path).expect("source after apply"),
+        "pub fn first() {}\n\npub fn helper() {} \n"
+    );
 }
 
 #[test]
-fn same_line_replace_and_insert_refuse_actual_replacement_splice_overlap() {
+fn edits_of_a_module_and_a_function_inside_it_refuse_to_overlap() {
     let repository = tempfile::tempdir().expect("temporary repository");
     git2::Repository::init(repository.path()).expect("initialize repository");
     fs::create_dir_all(repository.path().join("src")).expect("create source directory");
     let path = repository.path().join("src/lib.rs");
-    let original = b"pub fn first() {} pub fn second() {}\n";
+    let original = b"pub mod outer {\n    pub fn inner() {}\n}\n";
     fs::write(&path, original).expect("source");
     let runtime = ProcessIndexRuntime::acquire().expect("acquire runtime");
     let handle = runtime
@@ -406,14 +402,12 @@ fn same_line_replace_and_insert_refuse_actual_replacement_splice_overlap() {
     };
     let request = BatchEditRequest {
         actions: vec![
-            BatchEditAction::Insert(InsertRequest {
-                guard: guard_for("first"),
-                position: InsertPosition::Before,
-                content: "pub fn helper() {}".to_string(),
+            BatchEditAction::Delete(DeleteRequest {
+                guard: guard_for("inner"),
             }),
             BatchEditAction::Replace(ReplaceRequest {
-                guard: guard_for("second"),
-                new_body: "pub fn second() { changed() }".to_string(),
+                guard: guard_for("outer"),
+                new_body: "pub mod outer {}".to_string(),
             }),
         ],
     };
