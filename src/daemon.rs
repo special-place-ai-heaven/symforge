@@ -6672,6 +6672,37 @@ fn daemon_health_matches(health: &DaemonHealth, identity: &DaemonIdentity) -> bo
     };
     stable_path_identity(&canonical(&health.executable_path))
         == stable_path_identity(&canonical(&identity.executable_path))
+        || same_file_contents(
+            Path::new(&health.executable_path),
+            Path::new(&identity.executable_path),
+        )
+}
+
+/// Two installed copies of one release are one daemon identity; a rebuild that
+/// kept the version number differs in bytes and still replaces the daemon.
+fn same_file_contents(a: &Path, b: &Path) -> bool {
+    fn compare(a: &Path, b: &Path) -> io::Result<bool> {
+        use std::io::BufRead;
+        let (a, b) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+        if a.metadata()?.len() != b.metadata()?.len() {
+            return Ok(false);
+        }
+        let mut a = io::BufReader::with_capacity(1 << 16, a);
+        let mut b = io::BufReader::with_capacity(1 << 16, b);
+        loop {
+            let (left, right) = (a.fill_buf()?, b.fill_buf()?);
+            let n = left.len().min(right.len());
+            if n == 0 {
+                return Ok(left.len() == right.len());
+            }
+            if left[..n] != right[..n] {
+                return Ok(false);
+            }
+            a.consume(n);
+            b.consume(n);
+        }
+    }
+    compare(a, b).unwrap_or(false)
 }
 
 fn daemon_health_matches_recorded_pid(health: &DaemonHealth, recorded_pid: u32) -> bool {
@@ -24042,6 +24073,28 @@ mod tests {
             pid.to_string(),
         )
         .expect("write daemon pid");
+    }
+
+    #[test]
+    fn identical_copies_of_one_release_share_a_daemon() {
+        let installs = TempDir::new().expect("installs");
+        let at = |name: &str, bytes: &[u8]| {
+            let path = installs.path().join(name);
+            std::fs::write(&path, bytes).expect("write copy");
+            normalized_path_string(&path)
+        };
+        let nested = at("nested", b"release build");
+        let identity = DaemonIdentity {
+            version: "1.2.3".to_string(),
+            executable_path: nested,
+        };
+        let matches = |path: String, version: &str| {
+            daemon_health_matches(&fake_health(path, 1, version), &identity)
+        };
+
+        assert!(matches(at("top", b"release build"), "1.2.3"));
+        assert!(!matches(at("rebuilt", b"rebuilt build"), "1.2.3"));
+        assert!(!matches(at("older", b"release build"), "1.2.2"));
     }
 
     #[tokio::test]
