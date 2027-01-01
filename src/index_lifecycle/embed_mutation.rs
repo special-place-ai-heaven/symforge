@@ -206,16 +206,14 @@ fn prepare(
     ) {
         return Err(EditErrorKind::InvalidReplacement);
     }
-    let member = crate::edit_safety::structural::list_member(
-        &crate::edit_safety::structural::SourceTree::new(
-            &file.content,
-            &file.language,
-            &file.relative_path,
-        ),
-        symbol,
+    let source = crate::edit_safety::structural::SourceTree::new(
+        &file.content,
+        &file.language,
+        &file.relative_path,
     );
-    let prepared = prepare_replace(&file.content, symbol, &request.new_body, member)
-        .map_err(|_| EditErrorKind::StaleContent)?;
+    let member = crate::edit_safety::structural::list_member(&source, symbol);
+    let prepared = prepare_replace(&source, symbol, &request.new_body, member)
+        .map_err(|_| EditErrorKind::InvalidReplacement)?;
     let targets = crate::domain::IndexTargets::for_path(&file.relative_path, Some(&file.language));
     if !matches!(
         classify_stable_content_for_root(
@@ -261,14 +259,12 @@ fn prepare_structural(
     {
         return Err(EditErrorKind::InvalidReplacement);
     }
-    let member = crate::edit_safety::structural::list_member(
-        &crate::edit_safety::structural::SourceTree::new(
-            &file.content,
-            &file.language,
-            &file.relative_path,
-        ),
-        symbol,
+    let source = crate::edit_safety::structural::SourceTree::new(
+        &file.content,
+        &file.language,
+        &file.relative_path,
     );
+    let member = crate::edit_safety::structural::list_member(&source, symbol);
     if matches!(operation, StructuralOperation::Insert(_, _)) {
         crate::edit_safety::structural::refuse_list_member(member, symbol)
             .map_err(|_| EditErrorKind::InvalidReplacement)?;
@@ -293,11 +289,12 @@ fn prepare_structural(
             )
         }
         StructuralOperation::Delete => crate::edit_safety::structural::build_delete(
-            &file.content,
+            &source,
             symbol,
             crate::edit_safety::structural::detect_line_ending(&file.content),
             member,
-        ),
+        )
+        .map_err(|_| EditErrorKind::InvalidReplacement)?,
     };
     let targets = crate::domain::IndexTargets::for_path(&file.relative_path, Some(&file.language));
     if !matches!(
