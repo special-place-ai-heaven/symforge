@@ -360,17 +360,14 @@ fn stage_batch(
                         })
                     }
                     BatchEditAction::Delete(_) => {
-                        let (start, end) = delete_source_range(
-                            &file.content,
-                            &resolved.symbol,
-                            line_ending,
-                            member,
-                        );
+                        let (start, end) =
+                            delete_source_range(&source, &resolved.symbol, line_ending, member)
+                                .map_err(|_| EditErrorKind::InvalidReplacement)?;
                         SpliceFootprint::Bytes(start, end)
                     }
                     BatchEditAction::Replace(request) => {
                         let (start, end) = replacement_splice_range(
-                            &file.content,
+                            &source,
                             &resolved.symbol,
                             &request.new_body,
                             member,
@@ -397,8 +394,8 @@ fn stage_batch(
                 continue;
             }
             let member = crate::edit_safety::structural::list_member(&source, &resolved.symbol);
-            let cleanup =
-                delete_cleanup_ranges(&file.content, &resolved.symbol, line_ending, member);
+            let cleanup = delete_cleanup_ranges(&source, &resolved.symbol, line_ending, member)
+                .map_err(|_| EditErrorKind::InvalidReplacement)?;
             if footprints.iter().enumerate().any(|(other, footprint)| {
                 other != index && cleanup_invalidates_splice(&cleanup, *footprint)
             }) {
@@ -408,11 +405,20 @@ fn stage_batch(
         let mut content = file.content.clone();
         for (action_index, resolved) in actions.iter().enumerate() {
             let member = crate::edit_safety::structural::list_member(&source, &resolved.symbol);
-            content = match resolved.action {
+            let next = match resolved.action {
                 BatchEditAction::Replace(request) => {
-                    prepare_replace(&content, &resolved.symbol, &request.new_body, member)
-                        .map_err(|_| EditErrorKind::StaleContent)?
-                        .new_content
+                    prepare_replace(
+                        &crate::edit_safety::structural::SourceTree::new(
+                            &content,
+                            &file.language,
+                            &path,
+                        ),
+                        &resolved.symbol,
+                        &request.new_body,
+                        member,
+                    )
+                    .map_err(|_| EditErrorKind::InvalidReplacement)?
+                    .new_content
                 }
                 BatchEditAction::Insert(request) => {
                     let line_ending = detect_line_ending(&content);
@@ -442,11 +448,16 @@ fn stage_batch(
                     }
                 }
                 BatchEditAction::Delete(_) => build_delete(
-                    &content,
+                    &crate::edit_safety::structural::SourceTree::new(
+                        &content,
+                        &file.language,
+                        &path,
+                    ),
                     &resolved.symbol,
                     detect_line_ending(&content),
                     member,
-                ),
+                )
+                .map_err(|_| EditErrorKind::InvalidReplacement)?,
                 BatchEditAction::EditWithin(request) => {
                     let selection = select_edit_within_body(
                         &content,
@@ -479,6 +490,17 @@ fn stage_batch(
                     )
                 }
             };
+            content = next;
+        }
+        if matches!(
+            crate::edit_safety::structural::syntax_check(
+                &source,
+                &content,
+                crate::edit_safety::structural::SyntaxEdit::Text,
+            ),
+            crate::edit_safety::structural::SyntaxCheck::Regressed(_)
+        ) {
+            return Err(EditErrorKind::InvalidReplacement);
         }
         let targets =
             crate::domain::IndexTargets::for_path(&file.relative_path, Some(&file.language));

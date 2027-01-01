@@ -30,7 +30,7 @@ pub(crate) use crate::index_lifecycle::guidance::read_gate::{
 #[cfg(test)]
 use crate::edit_safety::structural::{
     LineEnding, apply_indentation, body_starts_with_doc_comment, collapse_blank_lines,
-    docless_replacement_splice_start, normalize_line_endings,
+    normalize_line_endings,
 };
 pub(crate) use crate::edit_safety::structural::{
     apply_splice, build_delete, build_edit_within, build_insert_after, build_insert_before,
@@ -953,20 +953,18 @@ pub(crate) fn execute_batch_edit(
                     }
                     EditOperation::Delete => {
                         let (start, end) = crate::edit_safety::structural::delete_source_range(
-                            &file.content,
+                            &source,
                             symbol,
                             line_ending,
                             member,
-                        );
+                        )
+                        .map_err(|error| format!("Edit in {path}:{}: {error}", symbol.name))?;
                         crate::edit_safety::structural::SpliceFootprint::Bytes(start, end)
                     }
                     EditOperation::Replace { new_body } => {
                         let (start, end) =
                             crate::edit_safety::structural::replacement_splice_range(
-                                &file.content,
-                                symbol,
-                                new_body,
-                                member,
+                                &source, symbol, new_body, member,
                             )
                             .unwrap_or((symbol.effective_start(), symbol.byte_range.1));
                         crate::edit_safety::structural::SpliceFootprint::Bytes(start, end)
@@ -1001,11 +999,12 @@ pub(crate) fn execute_batch_edit(
                 continue;
             }
             let cleanup = crate::edit_safety::structural::delete_cleanup_ranges(
-                &file.content,
+                &source,
                 &resolved[index].sym,
                 line_ending,
                 crate::edit_safety::structural::list_member(&source, &resolved[index].sym),
-            );
+            )
+            .map_err(|error| format!("Edit in {path}: {error}"))?;
             if footprints.iter().enumerate().any(|(other, footprint)| {
                 other != position
                     && crate::edit_safety::structural::cleanup_invalidates_splice(
@@ -1089,11 +1088,19 @@ pub(crate) fn execute_batch_edit(
             match &edit.operation {
                 EditOperation::Replace { new_body } => {
                     let old_bytes = (r.sym.byte_range.1 - r.sym.byte_range.0) as usize;
-                    content = crate::edit_safety::structural::prepare_replace(
-                        &content, &r.sym, new_body, member,
+                    let next = crate::edit_safety::structural::prepare_replace(
+                        &crate::edit_safety::structural::SourceTree::new(
+                            &content,
+                            &file.language,
+                            path,
+                        ),
+                        &r.sym,
+                        new_body,
+                        member,
                     )
                     .map_err(|error| format!("Edit in {path}:{}: {error}", r.sym.name))?
                     .new_content;
+                    content = next;
                     file_summaries.push(super::edit_format::format_replace(
                         path,
                         &r.sym.name,
@@ -1134,7 +1141,18 @@ pub(crate) fn execute_batch_edit(
                 }
                 EditOperation::Delete => {
                     let deleted = (r.sym.byte_range.1 - r.sym.byte_range.0) as usize;
-                    content = build_delete(&content, &r.sym, line_ending, member);
+                    let next = build_delete(
+                        &crate::edit_safety::structural::SourceTree::new(
+                            &content,
+                            &file.language,
+                            path,
+                        ),
+                        &r.sym,
+                        line_ending,
+                        member,
+                    )
+                    .map_err(|error| format!("Edit in {path}:{}: {error}", r.sym.name))?;
+                    content = next;
                     file_summaries.push(super::edit_format::format_delete(
                         path,
                         &r.sym.name,
@@ -1162,6 +1180,16 @@ pub(crate) fn execute_batch_edit(
                     ));
                 }
             }
+        }
+
+        if let crate::edit_safety::structural::SyntaxCheck::Regressed(message) =
+            crate::edit_safety::structural::syntax_check(
+                &source,
+                &content,
+                crate::edit_safety::structural::SyntaxEdit::Text,
+            )
+        {
+            return Err(format!("{message}{}", rollback_footer(&targeted_paths)));
         }
 
         // Per-edit override wins over the top-level batch value; first non-None
@@ -2862,7 +2890,13 @@ mod tests {
     fn test_build_delete_removes_symbol_and_trailing_newline() {
         let content = b"fn keep() {}\n\nfn remove() {}\n\nfn also_keep() {}\n";
         let sym = make_test_symbol("remove", SymbolKind::Function, (14, 28), 3);
-        let result = build_delete(content, &sym, LineEnding::Lf, None);
+        let result = build_delete(
+            &crate::edit_safety::structural::SourceTree::new(content, &LanguageId::Rust, "test.rs"),
+            &sym,
+            LineEnding::Lf,
+            None,
+        )
+        .unwrap();
         let text = std::str::from_utf8(&result).unwrap();
         assert!(!text.contains("remove"), "got: {text}");
         assert!(text.contains("keep"), "got: {text}");
@@ -2876,7 +2910,13 @@ mod tests {
         // onto the next one (which would be a compile error).
         let content = b"fn keep() {}\n\n#[test]\nfn remove() {}\n";
         let sym = make_test_symbol("remove", SymbolKind::Function, (22, 36), 4);
-        let result = build_delete(content, &sym, LineEnding::Lf, None);
+        let result = build_delete(
+            &crate::edit_safety::structural::SourceTree::new(content, &LanguageId::Rust, "test.rs"),
+            &sym,
+            LineEnding::Lf,
+            None,
+        )
+        .unwrap();
         let text = std::str::from_utf8(&result).unwrap();
         assert!(
             !text.contains("#[test]"),
@@ -2893,7 +2933,13 @@ mod tests {
     fn test_build_delete_removes_multiple_leading_attributes() {
         let content = b"fn keep() {}\n\n#[cfg(test)]\n#[tokio::test]\nasync fn remove() {}\n";
         let sym = make_test_symbol("remove", SymbolKind::Function, (42, 62), 5);
-        let result = build_delete(content, &sym, LineEnding::Lf, None);
+        let result = build_delete(
+            &crate::edit_safety::structural::SourceTree::new(content, &LanguageId::Rust, "test.rs"),
+            &sym,
+            LineEnding::Lf,
+            None,
+        )
+        .unwrap();
         let text = std::str::from_utf8(&result).unwrap();
         assert!(
             !text.contains("#[cfg(test)]"),
@@ -3248,7 +3294,12 @@ mod tests {
                     .unwrap()
                     .clone();
 
-                let removed = build_delete(source.as_bytes(), &symbol, LineEnding::Lf, None);
+                let tree = crate::edit_safety::structural::SourceTree::new(
+                    source.as_bytes(),
+                    language,
+                    path,
+                );
+                let removed = build_delete(&tree, &symbol, LineEnding::Lf, None).unwrap();
                 assert_eq!(
                     String::from_utf8(removed).unwrap(),
                     deleted,
@@ -3266,10 +3317,7 @@ mod tests {
                         expected.clone()
                     };
                     let single = crate::edit_safety::structural::prepare_replace(
-                        source.as_bytes(),
-                        &symbol,
-                        &new_body,
-                        None,
+                        &tree, &symbol, &new_body, None,
                     )
                     .unwrap();
                     assert_eq!(
@@ -3400,7 +3448,7 @@ mod tests {
     }
 
     #[test]
-    fn test_execute_batch_edit_rejects_same_line_delete_insert_splice_overlap() {
+    fn test_execute_batch_edit_applies_disjoint_same_line_delete_and_insert() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
         std::fs::create_dir_all(&src).unwrap();
@@ -3432,10 +3480,11 @@ mod tests {
                 working_directory: None,
             },
         ];
-        let error = execute_batch_edit(&handle, dir.path(), None, &edits, false, None)
-            .expect_err("physical splice ranges overlap");
-        assert!(error.contains("Overlapping"), "{error}");
-        assert_eq!(std::fs::read(src.join("a.rs")).unwrap(), original);
+        execute_batch_edit(&handle, dir.path(), None, &edits, false, None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(src.join("a.rs")).unwrap(),
+            "pub fn first() {}\n\npub fn helper() {} \n"
+        );
     }
 
     #[test]
@@ -4405,7 +4454,13 @@ mod tests {
             doc_byte_range: Some((0, 30)),
             item_byte_range: None,
         };
-        let result = build_delete(content, &sym, LineEnding::Lf, None);
+        let result = build_delete(
+            &crate::edit_safety::structural::SourceTree::new(content, &LanguageId::Rust, "test.rs"),
+            &sym,
+            LineEnding::Lf,
+            None,
+        )
+        .unwrap();
         let result_str = String::from_utf8(result).unwrap();
         assert!(
             !result_str.contains("/// Doc line 1"),
@@ -4442,7 +4497,13 @@ mod tests {
             doc_byte_range: None, // blank line prevents attachment
             item_byte_range: None,
         };
-        let result = build_delete(content, &sym, LineEnding::Lf, None);
+        let result = build_delete(
+            &crate::edit_safety::structural::SourceTree::new(content, &LanguageId::Rust, "test.rs"),
+            &sym,
+            LineEnding::Lf,
+            None,
+        )
+        .unwrap();
         let result_str = String::from_utf8(result).unwrap();
         assert!(
             result_str.contains("/// Batch-inserted marker"),
@@ -5035,7 +5096,13 @@ fn uses_it() { Widget::default(); }
         let content = b"fn keep1() {}\r\n\r\nfn remove() {}\r\n\r\nfn keep2() {}\r\n";
         // "fn remove() {}" occupies bytes 17..31 (exclusive)
         let sym = make_test_symbol("remove", SymbolKind::Function, (17, 31), 3);
-        let result = build_delete(content, &sym, LineEnding::CrLf, None);
+        let result = build_delete(
+            &crate::edit_safety::structural::SourceTree::new(content, &LanguageId::Rust, "test.rs"),
+            &sym,
+            LineEnding::CrLf,
+            None,
+        )
+        .unwrap();
         // No orphan \r (every \r must be followed by \n)
         for (i, &byte) in result.iter().enumerate() {
             if byte == b'\r' {
@@ -5478,45 +5545,6 @@ fn uses_it() { Widget::default(); }
         let raw = serde_json::Value::String("src/lib.rs::foo".to_string());
         let v: InsertTarget = serde_json::from_value(raw).unwrap();
         assert!(v.working_directory.is_none());
-    }
-
-    #[test]
-    fn docless_replacement_splice_start_preserves_same_line_block_doc() {
-        let source = b"/** @deprecated */ export function legacy() {}";
-        let symbol_start = source
-            .windows(b"function".len())
-            .position(|window| window == b"function")
-            .unwrap();
-
-        let start = docless_replacement_splice_start(source, 0, symbol_start);
-
-        assert_eq!(&source[..start], b"/** @deprecated */ ");
-    }
-
-    #[test]
-    fn docless_replacement_splice_start_preserves_same_line_doc_attribute() {
-        let source = br#"#[doc = "legacy"] pub fn legacy() {}"#;
-        let symbol_start = source
-            .windows(b"fn".len())
-            .position(|window| window == b"fn")
-            .unwrap();
-
-        let start = docless_replacement_splice_start(source, 0, symbol_start);
-
-        assert_eq!(&source[..start], br#"#[doc = "legacy"] "#);
-    }
-
-    #[test]
-    fn docless_replacement_splice_start_ignores_non_doc_prefix() {
-        let source = b"export function legacy() {}";
-        let symbol_start = source
-            .windows(b"function".len())
-            .position(|window| window == b"function")
-            .unwrap();
-
-        let start = docless_replacement_splice_start(source, 0, symbol_start);
-
-        assert_eq!(start, 0);
     }
 
     #[test]
