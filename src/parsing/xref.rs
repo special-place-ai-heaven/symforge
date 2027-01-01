@@ -50,6 +50,17 @@ const RUST_XREF_QUERY: &str = r#"
 const RUST_CONST_DEF_QUERY: &str = r#"
 (const_item name: (identifier) @const.def)
 (static_item name: (identifier) @const.def)
+(function_item name: (identifier) @fn.def)
+(parameter pattern: (identifier) @binding)
+(let_declaration pattern: (identifier) @binding)
+(let_condition pattern: (identifier) @binding)
+(for_expression pattern: (identifier) @binding)
+(match_pattern (identifier) @binding)
+(closure_parameters (identifier) @binding)
+(tuple_pattern (identifier) @binding)
+(tuple_struct_pattern (identifier) @binding)
+(mut_pattern (identifier) @binding)
+(ref_pattern (identifier) @binding)
 "#;
 
 // Focused query that captures every bare value-position `(identifier)`.  On its
@@ -995,6 +1006,35 @@ fn extract_python_string_type_refs(
     out
 }
 
+fn enclosing_rust_fn(node: Node) -> Option<usize> {
+    std::iter::successors(node.parent(), |n| n.parent())
+        .find(|n| n.kind() == "function_item")
+        .map(|n| n.id())
+}
+
+/// Whether the identifier `node` is handed on as a value. Inside a macro's
+/// `token_tree` only the surrounding punctuation can tell.
+fn is_rust_value_position(node: Node, source: &str) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        "arguments" | "array_expression" | "tuple_expression" => true,
+        "field_initializer" | "let_declaration" => {
+            parent.child_by_field_name("value") == Some(node)
+        }
+        "token_tree" => {
+            source[..node.start_byte()]
+                .trim_end()
+                .ends_with(['(', ',', '['])
+                && source[node.end_byte()..]
+                    .trim_start()
+                    .starts_with([',', ')', ']'])
+        }
+        _ => false,
+    }
+}
+
 /// Resolve bare value-position references to same-file `const`/`static` items.
 ///
 /// The main Rust query only captures identifiers in *call*, *type*, *import*,
@@ -1037,6 +1077,14 @@ fn extract_rust_value_refs(
     let def_capture_names = def_query.capture_names();
     let mut def_names: HashSet<String> = HashSet::new();
     let mut def_ranges: HashSet<(u32, u32)> = HashSet::new();
+    // Free functions (same file or imported) count only where a value is passed,
+    // and not where the enclosing function binds the same name.
+    let mut fn_names: HashSet<String> = existing
+        .iter()
+        .filter(|r| r.kind == ReferenceKind::Import)
+        .map(|r| r.name.clone())
+        .collect();
+    let mut bindings: HashSet<(Option<usize>, String)> = HashSet::new();
     {
         let mut cursor = QueryCursor::new();
         let mut matches = cursor.matches(def_query, *root, source_bytes);
@@ -1045,23 +1093,38 @@ fn extract_rust_value_refs(
             matches.get()
         } {
             for capture in m.captures() {
-                if def_capture_names[capture.index as usize] != "const.def" {
+                let node = capture.node;
+                let Ok(text) = node.utf8_text(source_bytes) else {
+                    continue;
+                };
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
                     continue;
                 }
-                let node = capture.node;
-                if let Ok(text) = node.utf8_text(source_bytes) {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
+                match def_capture_names[capture.index as usize] {
+                    "const.def" => {
                         def_names.insert(trimmed.to_string());
                         def_ranges.insert((node.start_byte() as u32, node.end_byte() as u32));
+                    }
+                    "fn.def" => {
+                        let owner = node
+                            .parent()
+                            .and_then(|f| f.parent())
+                            .and_then(|list| list.parent());
+                        if !owner.is_some_and(|o| matches!(o.kind(), "impl_item" | "trait_item")) {
+                            fn_names.insert(trimmed.to_string());
+                        }
+                    }
+                    _ => {
+                        bindings.insert((enclosing_rust_fn(node), trimmed.to_string()));
                     }
                 }
             }
         }
     }
 
-    // No consts/statics defined here → nothing this pass can resolve.
-    if def_names.is_empty() {
+    // Nothing nameable here → nothing this pass can resolve.
+    if def_names.is_empty() && fn_names.is_empty() {
         return Vec::new();
     }
 
@@ -1105,8 +1168,11 @@ fn extract_rust_value_refs(
                 continue;
             };
             let name = text.trim();
-            // Exact, case-sensitive match against same-file const/static names.
-            if name.is_empty() || !def_names.contains(name) {
+            // Exact, case-sensitive match against the collected names.
+            let passed_fn = fn_names.contains(name)
+                && is_rust_value_position(node, source)
+                && !bindings.contains(&(enclosing_rust_fn(node), name.to_string()));
+            if !def_names.contains(name) && !passed_fn {
                 continue;
             }
 

@@ -305,7 +305,7 @@ fn prior_callback_snapshots_are_deleted_and_never_restored() {
     let decode = || -> IndexSnapshot {
         postcard::from_bytes(&current[..current.len() - 32]).expect("current payload decodes")
     };
-    assert_eq!(decode().version, 14);
+    assert_eq!(decode().version, 15);
     let labelled = |version: u32| {
         let mut snapshot = decode();
         snapshot.version = version;
@@ -316,18 +316,18 @@ fn prior_callback_snapshots_are_deleted_and_never_restored() {
         bytes
     };
 
-    let current_label = labelled(14);
+    let current_label = labelled(15);
     fs::write(&snapshot_path, &current_label).unwrap();
     let restored = persist::load_snapshot(dir.path(), &placement)
-        .expect("the same payload labelled 14 restores");
+        .expect("the same payload labelled 15 restores");
     assert_eq!(restored.files.len(), FIXTURE.len());
 
-    for version in [11, 12, 13] {
+    for version in [11, 12, 13, 14] {
         let prior_label = labelled(version);
         fs::write(&snapshot_path, &prior_label).unwrap();
         assert!(
             persist::load_snapshot(dir.path(), &placement).is_none(),
-            "a format-{version} snapshot must not restore under format 14"
+            "a format-{version} snapshot must not restore under format 15"
         );
         assert!(
             !snapshot_path.exists(),
