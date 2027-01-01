@@ -30,11 +30,11 @@ pub(crate) use crate::index_lifecycle::guidance::read_gate::{
 #[cfg(test)]
 use crate::edit_safety::structural::{
     LineEnding, apply_indentation, body_starts_with_doc_comment, collapse_blank_lines,
-    docless_replacement_splice_start,
+    docless_replacement_splice_start, normalize_line_endings,
 };
 pub(crate) use crate::edit_safety::structural::{
     apply_splice, build_delete, build_edit_within, build_insert_after, build_insert_before,
-    detect_indentation, detect_line_ending, extend_past_orphaned_docs, normalize_line_endings,
+    detect_indentation, detect_line_ending,
 };
 
 // Shared with the embedded edit lane; one admission, lock and write path.
@@ -1089,34 +1089,11 @@ pub(crate) fn execute_batch_edit(
             match &edit.operation {
                 EditOperation::Replace { new_body } => {
                     let old_bytes = (r.sym.byte_range.1 - r.sym.byte_range.0) as usize;
-                    let effective = r.sym.effective_start() as usize;
-                    let raw_line_start = content[..effective]
-                        .iter()
-                        .rposition(|&b| b == b'\n')
-                        .map(|p| p + 1)
-                        .unwrap_or(0);
-                    let normalized = normalize_line_endings(new_body.as_bytes(), line_ending);
-                    if member.is_some() {
-                        let span = crate::edit_safety::structural::replacement_splice_range(
-                            &content, &r.sym, new_body, member,
-                        )
-                        .map_err(|error| format!("Edit in {path}:{}: {error}", r.sym.name))?;
-                        content = apply_splice(&content, span, &normalized);
-                    } else {
-                        let line_start =
-                            extend_past_orphaned_docs(&content, raw_line_start, &r.sym) as u32;
-                        let indent = detect_indentation(&content, r.sym.byte_range.0);
-                        let normalized_str = std::str::from_utf8(&normalized).unwrap_or(new_body);
-                        let indented = crate::edit_safety::structural::indent_replacement(
-                            &content,
-                            &r.sym,
-                            normalized_str,
-                            &indent,
-                            line_ending,
-                        );
-                        content =
-                            apply_splice(&content, (line_start, r.sym.byte_range.1), &indented);
-                    }
+                    content = crate::edit_safety::structural::prepare_replace(
+                        &content, &r.sym, new_body, member,
+                    )
+                    .map_err(|error| format!("Edit in {path}:{}: {error}", r.sym.name))?
+                    .new_content;
                     file_summaries.push(super::edit_format::format_replace(
                         path,
                         &r.sym.name,
@@ -3209,6 +3186,137 @@ mod tests {
     }
 
     #[test]
+    fn every_edit_path_leaves_comments_outside_the_symbol_alone() {
+        const RUST: [&str; 4] = [
+            "fn target() {}\n",
+            "fn target() { let _ = 1; }",
+            "/// New.\n",
+            "fn after() {}\n",
+        ];
+        const PYTHON: [&str; 4] = [
+            "def target():\n    pass\n",
+            "def target():\n    return 1",
+            "# New.\n",
+            "def after():\n    pass\n",
+        ];
+        const JS: [&str; 4] = [
+            "function target() {}\n",
+            "function target() { return 1; }",
+            "/** New. */\n",
+            "function after() {}\n",
+        ];
+        let rust = (LanguageId::Rust, "src/x.rs", RUST);
+        let python = (LanguageId::Python, "src/x.py", PYTHON);
+        let js = (LanguageId::JavaScript, "src/x.js", JS);
+        // (language, comment above the target, attached to it)
+        let table = [
+            (&rust, "//! File header.\n", false),
+            (&rust, "/*\n * Licence.\n */\n", false),
+            (&rust, "/// Detached doc.\n", false),
+            (&rust, "/** Detached block. */\n", false),
+            (&rust, "// Plain.\n", false),
+            (&rust, "/// Attached doc.\n", true),
+            (&python, "# Licence header.\n", false),
+            (&js, "/** File header. */\n", false),
+            (&js, "/*\n * Licence.\n */\n", false),
+            (&js, "/** Attached doc. */\n", true),
+        ];
+
+        for ((language, path, [target, new, new_docs, after]), comment, attached) in table {
+            for before in ["", after] {
+                let before = match before {
+                    "" => String::new(),
+                    text => format!("{}\n", text.replace("after", "before")),
+                };
+                let gap = if attached { "" } else { "\n" };
+                let source = format!("{before}{comment}{gap}{target}\n{after}");
+                let detached = if attached {
+                    String::new()
+                } else {
+                    format!("{comment}\n")
+                };
+                let deleted = format!("{before}{detached}{after}");
+                let kept = format!("{before}{comment}{gap}{new}\n\n{after}");
+                let redocumented = format!("{before}{detached}{new_docs}{new}\n\n{after}");
+
+                let parsed = crate::parsing::process_file(path, source.as_bytes(), *language);
+                let indexed = IndexedFile::from_parse_result(parsed, source.clone().into_bytes());
+                let symbol = indexed
+                    .symbols
+                    .iter()
+                    .find(|symbol| symbol.name == "target")
+                    .unwrap()
+                    .clone();
+
+                let removed = build_delete(source.as_bytes(), &symbol, LineEnding::Lf, None);
+                assert_eq!(
+                    String::from_utf8(removed).unwrap(),
+                    deleted,
+                    "delete: {source}"
+                );
+
+                for (new_body, expected) in [
+                    (new.to_string(), &kept),
+                    (format!("{new_docs}{new}"), &redocumented),
+                ] {
+                    // Python `#` comments are not recognised as supplied docs.
+                    let expected = if *language == LanguageId::Python && new_body != *new {
+                        format!("{before}{comment}{gap}{new_body}\n\n{after}")
+                    } else {
+                        expected.clone()
+                    };
+                    let single = crate::edit_safety::structural::prepare_replace(
+                        source.as_bytes(),
+                        &symbol,
+                        &new_body,
+                        None,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        String::from_utf8(single.new_content).unwrap(),
+                        expected,
+                        "replace: {source}"
+                    );
+                }
+
+                for (operation, expected) in [
+                    (EditOperation::Delete, &deleted),
+                    (
+                        EditOperation::Replace {
+                            new_body: new.to_string(),
+                        },
+                        &kept,
+                    ),
+                ] {
+                    let dir = tempfile::tempdir().unwrap();
+                    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+                    std::fs::write(dir.path().join(path), &source).unwrap();
+                    let handle = crate::live_index::LiveIndex::empty();
+                    let parsed = crate::parsing::process_file(path, source.as_bytes(), *language);
+                    handle.update_file(
+                        path.to_string(),
+                        IndexedFile::from_parse_result(parsed, source.clone().into_bytes()),
+                    );
+                    let edits = vec![SingleEdit {
+                        path: path.to_string(),
+                        name: "target".to_string(),
+                        kind: None,
+                        symbol_line: None,
+                        operation,
+                        working_directory: None,
+                    }];
+                    execute_batch_edit(&handle, dir.path(), None, &edits, false, None).unwrap();
+                    assert_eq!(
+                        &std::fs::read_to_string(dir.path().join(path)).unwrap(),
+                        expected,
+                        "batch_edit: {source}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_execute_batch_edit_rejects_overlapping() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
@@ -4314,10 +4422,9 @@ mod tests {
     }
 
     #[test]
-    fn test_build_delete_removes_blank_line_separated_doc_comments() {
-        // Regression: doc comments separated by a blank line from the symbol
-        // are NOT attached via doc_byte_range (scan_doc_range stops at blank lines).
-        // But delete_symbol should still clean them up to avoid orphaned comments.
+    fn test_build_delete_keeps_blank_line_separated_doc_comments() {
+        // Doc comments separated by a blank line from the symbol are not attached
+        // via doc_byte_range, so delete leaves them where they are.
         //
         // "/// Batch-inserted marker\n" = 26 bytes (0..26)
         // "\n"                          =  1 byte  (26..27)
@@ -4338,8 +4445,8 @@ mod tests {
         let result = build_delete(content, &sym, LineEnding::Lf, None);
         let result_str = String::from_utf8(result).unwrap();
         assert!(
-            !result_str.contains("/// Batch-inserted marker"),
-            "orphaned doc comment should be cleaned up, got: {result_str}"
+            result_str.contains("/// Batch-inserted marker"),
+            "detached doc comment should stay, got: {result_str}"
         );
         assert!(
             result_str.contains("fn other()"),

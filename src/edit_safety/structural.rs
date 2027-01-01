@@ -19,11 +19,19 @@ pub(crate) fn prepare_replace(
     let line_ending = detect_line_ending(file_content);
     let normalized = normalize_line_endings(new_body.as_bytes(), line_ending);
     let normalized_str = std::str::from_utf8(&normalized).unwrap_or(new_body);
-    let indented = if member.is_some() {
+    let mut indented = if member.is_some() {
         normalized
     } else {
         indent_replacement(file_content, symbol, normalized_str, &indent, line_ending)
     };
+    let mid_line = file_content[..splice_start as usize]
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte != b'\n')
+        .any(|byte| !byte.is_ascii_whitespace());
+    if mid_line && member.is_none() {
+        indented = indented.trim_ascii_start().to_vec();
+    }
     let new_content = apply_splice(file_content, (splice_start, end), &indented);
     Ok(PreparedReplace {
         new_content,
@@ -33,7 +41,7 @@ pub(crate) fn prepare_replace(
 }
 
 /// The physical source bytes consumed by `prepare_replace`, including any
-/// leading modifiers, indentation, or orphaned docs it actually removes.
+/// leading modifiers, indentation, or attached docs it actually removes.
 pub(crate) fn replacement_splice_range(
     file_content: &[u8],
     symbol: &SymbolRecord,
@@ -63,8 +71,11 @@ pub(crate) fn replacement_splice_range(
         .rposition(|&byte| byte == b'\n')
         .map(|position| position + 1)
         .unwrap_or(0);
-    let splice_start = if new_body_supplies_docs {
-        extend_past_orphaned_docs(file_content, raw_line_start, symbol)
+    let floor = removal_floor(file_content, raw_line_start, effective);
+    let splice_start = if floor > raw_line_start {
+        effective - file_content[floor..effective].trim_ascii_start().len()
+    } else if new_body_supplies_docs {
+        raw_line_start
     } else {
         docless_replacement_splice_start(file_content, raw_line_start, start as usize)
     };
@@ -696,6 +707,12 @@ pub(crate) fn insert_before_position(
             "Cannot insert before a Rust item sharing its line with preceding code".to_string(),
         );
     }
+    let lead = &prefix[line_start..];
+    let closes = lead.windows(2).position(|pair| pair == b"*/");
+    let opens = lead.windows(2).position(|pair| pair == b"/*");
+    if closes.is_some_and(|close| opens.is_none_or(|open| close < open)) {
+        return Err("Cannot insert before a symbol whose line ends a comment".to_string());
+    }
     Ok(line_start as u32)
 }
 
@@ -748,57 +765,6 @@ fn skip_trailing_semicolon(content: &[u8], pos: usize) -> usize {
 // Delete helper
 // ---------------------------------------------------------------------------
 
-/// Build file content with the symbol removed, including leading whitespace and trailing newlines.
-/// Collapses runs of 3+ consecutive blank lines down to 1 after deletion.
-/// Scan upward from `line_start` to include orphaned doc comments when
-/// `doc_byte_range` is `None`. Returns the (possibly earlier) byte offset
-/// that includes the orphaned comments. Used by `build_delete` and
-/// `replace_symbol_body` to handle blank-line-separated doc comments.
-pub(crate) fn extend_past_orphaned_docs(
-    file_content: &[u8],
-    line_start: usize,
-    sym: &SymbolRecord,
-) -> usize {
-    if sym.doc_byte_range.is_some() {
-        return line_start;
-    }
-    let above = &file_content[..line_start];
-    let lines: Vec<&[u8]> = above.split(|&b| b == b'\n').collect();
-    let mut i = lines.len();
-    // Skip trailing empty element from split
-    if i > 0 && lines[i - 1].is_empty() {
-        i -= 1;
-    }
-    // Skip exactly one blank line
-    if i > 0 && lines[i - 1].iter().all(|b| b.is_ascii_whitespace()) {
-        i -= 1;
-        // Collect consecutive comment lines above the blank line
-        let mut found_comments = false;
-        while i > 0 {
-            let line_text = std::str::from_utf8(lines[i - 1]).unwrap_or("");
-            let trimmed = line_text.trim_start();
-            if trimmed.starts_with("///")
-                || trimmed.starts_with("//!")
-                || trimmed.starts_with("/**")
-                || trimmed.starts_with("* ")
-                || trimmed == "*/"
-                || trimmed.starts_with("# ")
-                || trimmed == "#"
-            {
-                found_comments = true;
-                i -= 1;
-            } else {
-                break;
-            }
-        }
-        if found_comments {
-            // split('\n') leaves \r in slices for CRLF; +1 accounts for the \n separator
-            return lines[..i].iter().map(|l| l.len() + 1).sum();
-        }
-    }
-    line_start
-}
-
 /// Walk upward from `line_start` (the first byte of the symbol's opening
 /// line) and include contiguous Rust outer-attribute lines (`#[...]`) that sit
 /// directly above the item with no blank line between. Attributes belong to
@@ -818,14 +784,73 @@ fn extend_past_leading_attributes(file_content: &[u8], line_start: usize) -> usi
             .map(|p| p + 1)
             .unwrap_or(0);
         let line = &file_content[prev_line_start..prev_line_end];
-        let trimmed = std::str::from_utf8(line).unwrap_or("").trim();
-        if trimmed.starts_with("#[") {
+        if is_attribute_line(line) {
             start = prev_line_start;
         } else {
             break;
         }
     }
     start
+}
+
+fn is_attribute_line(line: &[u8]) -> bool {
+    let mut rest = line.trim_ascii();
+    if !rest.starts_with(b"#[") {
+        return false;
+    }
+    while rest.starts_with(b"#[") {
+        let mut depth = 0usize;
+        let close = rest.iter().position(|&byte| {
+            match byte {
+                b'[' => depth += 1,
+                b']' => depth = depth.saturating_sub(1),
+                _ => return false,
+            }
+            depth == 0
+        });
+        let Some(close) = close else {
+            return false;
+        };
+        rest = rest[close + 1..].trim_ascii_start();
+    }
+    only_trivia(rest)
+}
+
+/// Whether `rest` of a line holds nothing but complete comments.
+fn only_trivia(rest: &[u8]) -> bool {
+    let mut rest = rest.trim_ascii();
+    while let Some(body) = rest.strip_prefix(b"/*".as_slice()) {
+        let Some(close) = body.windows(2).position(|pair| pair == b"*/") else {
+            return false;
+        };
+        rest = body[close + 2..].trim_ascii_start();
+    }
+    rest.is_empty()
+        || rest.starts_with(b"//")
+        || (rest.starts_with(b"#") && !rest.starts_with(b"#[") && !rest.starts_with(b"#!["))
+}
+
+/// First byte of `boundary`'s line that an edit may remove: past any comment
+/// closing there and any neighbouring code.
+fn removal_floor(file_content: &[u8], line_start: usize, boundary: usize) -> usize {
+    let prefix = &file_content[line_start..boundary];
+    let comment = prefix
+        .windows(2)
+        .rposition(|pair| pair == b"*/")
+        .map(|position| position + 2);
+    let mut parens = 0i32;
+    let mut neighbor = None;
+    for (position, pair) in prefix.windows(2).enumerate() {
+        match pair[0] {
+            b'(' => parens += 1,
+            b')' => parens -= 1,
+            b'{' | b'}' | b';' if parens == 0 && pair[1].is_ascii_whitespace() => {
+                neighbor = Some(position + 1);
+            }
+            _ => {}
+        }
+    }
+    line_start + comment.max(neighbor).unwrap_or(0)
 }
 
 /// Whether `body` begins (first non-blank line) with a doc-comment marker.
@@ -919,53 +944,47 @@ pub(crate) fn delete_source_range(
     if let Some(member) = member {
         return member.delete;
     }
-    // Extend to start of line (include leading whitespace, attached attributes,
-    // and orphaned doc comments).
-    let start = {
-        let s = sym.effective_start() as usize;
-        let line_start = file_content[..s]
+    // Extend to start of line (include leading whitespace and attached attributes),
+    // but never into a comment or a neighbouring symbol.
+    let doc_start = sym.effective_start() as usize;
+    let line_start = file_content[..doc_start]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map(|p| p + 1)
+        .unwrap_or(0);
+    let floor = removal_floor(file_content, line_start, doc_start);
+    let clamped = floor > line_start;
+    let start = if clamped {
+        floor
+    } else {
+        extend_past_leading_attributes(file_content, line_start)
+    } as u32;
+
+    let symbol_end = sym.byte_range.1 as usize;
+    let line_end = file_content[symbol_end..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(file_content.len(), |p| symbol_end + p);
+    let tail = &file_content[symbol_end..line_end];
+    let separators = tail
+        .iter()
+        .take_while(|&&b| matches!(b, b';' | b',' | b' ' | b'\t' | b'\r'))
+        .count();
+    if clamped || !only_trivia(&tail[separators..]) {
+        let kept = tail[..separators]
             .iter()
-            .rposition(|&b| b == b'\n')
-            .map(|p| p + 1)
-            .unwrap_or(0);
-        // Consume contiguous outer-attribute lines (`#[...]`) directly above the
-        // item so they are removed with it instead of being orphaned onto the
-        // next item (e.g. a stray `#[test]`, which then fails to compile).
-        let after_attrs = extend_past_leading_attributes(file_content, line_start);
-        extend_past_orphaned_docs(file_content, after_attrs, sym) as u32
-    };
-    // Extend past trailing newlines (consume up to one blank line).
-    // CRLF-aware: on CRLF files, a line ending is \r\n not just \n.
-    let end = {
-        let e = sym.byte_range.1 as usize;
-        let mut pos = e;
-        // Skip to end of current line (past any trailing non-newline chars).
-        while pos < file_content.len() && file_content[pos] != b'\n' {
-            pos += 1;
-        }
-        // Consume the \n (or \r\n).
-        if pos < file_content.len() && file_content[pos] == b'\n' {
-            pos += 1;
-        }
-        // Consume one more blank line if present.
-        match line_ending {
-            LineEnding::CrLf => {
-                if pos + 1 < file_content.len()
-                    && file_content[pos] == b'\r'
-                    && file_content[pos + 1] == b'\n'
-                {
-                    pos += 2;
-                }
-            }
-            LineEnding::Lf => {
-                if pos < file_content.len() && file_content[pos] == b'\n' {
-                    pos += 1;
-                }
-            }
-        }
-        pos as u32
-    };
-    (start, end)
+            .rposition(|&b| matches!(b, b';' | b','))
+            .map_or(0, |p| p + 1);
+        return (start, (symbol_end + kept) as u32);
+    }
+
+    // Consume the line ending and one more blank line (CRLF-aware).
+    let mut pos = (line_end + 1).min(file_content.len());
+    let blank: &[u8] = line_ending.as_bytes();
+    if file_content[pos..].starts_with(blank) {
+        pos += blank.len();
+    }
+    (start, pos as u32)
 }
 
 fn inline_member_delete_range(file_content: &[u8], sym: &SymbolRecord) -> (u32, u32) {
@@ -1517,6 +1536,110 @@ mod rust_insert_boundary_tests {
             .into_iter()
             .find(|symbol| symbol.name == "target")
             .unwrap()
+    }
+
+    #[test]
+    fn edits_never_split_a_comment_or_touch_a_neighbour() {
+        use LanguageId::{C, JavaScript as Js, Rust, TypeScript as Ts};
+        // (language, source, new body, after delete, after replace)
+        let table = [
+            (
+                Rust,
+                "/** Doc.\n */ fn target() {}\n",
+                "fn target() { new(); }",
+                None,
+                Some("/** Doc.\n */ fn target() { new(); }\n"),
+            ),
+            (
+                Js,
+                "/* licence\n */ function target() {}\n",
+                "function target() { go(); }",
+                Some("/* licence\n */\n"),
+                Some("/* licence\n */ function target() { go(); }\n"),
+            ),
+            (
+                C,
+                "/* licence\n */ void target(void) {}\n",
+                "void target(void) { go(); }",
+                Some("/* licence\n */\n"),
+                Some("/* licence\n */ void target(void) { go(); }\n"),
+            ),
+            (
+                Js,
+                "/* licence\r\n */ function target() {}\r\nfunction after() {}\r\n",
+                "function target() { go(); }",
+                Some("/* licence\r\n */\r\nfunction after() {}\r\n"),
+                Some("/* licence\r\n */ function target() { go(); }\r\nfunction after() {}\r\n"),
+            ),
+            (
+                Js,
+                "function target() {} /* a\n b */\n",
+                "function target() { go(); }",
+                Some(" /* a\n b */\n"),
+                Some("function target() { go(); } /* a\n b */\n"),
+            ),
+            (
+                C,
+                "void target(void) {} /* a\r\n b */\r\n",
+                "void target(void) { go(); }",
+                Some(" /* a\r\n b */\r\n"),
+                Some("void target(void) { go(); } /* a\r\n b */\r\n"),
+            ),
+            (
+                Ts,
+                "/* istanbul ignore next */ function target() {}\n",
+                "function target() { go(); }",
+                Some("/* istanbul ignore next */\n"),
+                Some("/* istanbul ignore next */ function target() { go(); }\n"),
+            ),
+            (
+                Rust,
+                "#[inline] fn before() {}\nfn target() {}\n",
+                "fn target() { new(); }",
+                Some("#[inline] fn before() {}\n"),
+                Some("#[inline] fn before() {}\nfn target() { new(); }\n"),
+            ),
+            (
+                Rust,
+                "fn before() {} fn target() {}\n",
+                "fn target() { new(); }",
+                Some("fn before() {}\n"),
+                Some("fn before() {} fn target() { new(); }\n"),
+            ),
+            (
+                Rust,
+                "fn target() {} fn after() {}\n",
+                "fn target() { new(); }",
+                Some(" fn after() {}\n"),
+                Some("fn target() { new(); } fn after() {}\n"),
+            ),
+        ];
+
+        for (language, source, new_body, deleted, replaced) in table {
+            let (symbols, _, _, _, _) =
+                crate::parsing::parse_source(source, &language, false).unwrap();
+            let symbol = symbols.iter().find(|s| s.name == "target").unwrap();
+            let bytes = source.as_bytes();
+            if let Some(expected) = deleted {
+                let removed = build_delete(bytes, symbol, detect_line_ending(bytes), None);
+                assert_eq!(String::from_utf8(removed).unwrap(), expected, "{source:?}");
+            }
+            if let Some(expected) = replaced {
+                let prepared = prepare_replace(bytes, symbol, new_body, None).unwrap();
+                assert_eq!(
+                    String::from_utf8(prepared.new_content).unwrap(),
+                    expected,
+                    "{source:?}"
+                );
+            }
+            if source.starts_with("/* licence") && language != Rust {
+                let ending = detect_line_ending(bytes);
+                assert!(
+                    build_insert_before(bytes, symbol, "x();", ending, &language).is_err(),
+                    "{source:?}"
+                );
+            }
+        }
     }
 
     #[test]
