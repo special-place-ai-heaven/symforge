@@ -516,7 +516,7 @@ f15d26dfcb229bb841f95c358317b0b252252da6113f31fb69919b86d03bd383  parsing/mod.rs
 
 e91318cd37319b48c3c87f95f6a6025069fdf301968e2c8fcee096c55c604091  parsing/resolver/rust.rs
 
-e5f5767ed66f54ab7f659dd4d6c59508fd99ad0593340ec0bd66fcde4c74b18c  parsing/xref.rs
+2bcc56eac08c3e334b3a804438fd9c27a30edf6b9b62b3b1935100f9c62e5c21  parsing/xref.rs
 
 374f930b5a2ee2847ac89db23adc8097048881d32e7f431b7f891feaacf233ed  parsing/xref/callable_values.rs
 
