@@ -29,8 +29,7 @@ pub(crate) use crate::index_lifecycle::guidance::read_gate::{
 // Shared structural byte planning for MCP and embedded edits.
 #[cfg(test)]
 use crate::edit_safety::structural::{
-    LineEnding, apply_indentation, body_starts_with_doc_comment, collapse_blank_lines,
-    normalize_line_endings,
+    LineEnding, apply_indentation, body_starts_with_doc_comment, normalize_line_endings,
 };
 pub(crate) use crate::edit_safety::structural::{
     apply_splice, build_delete, build_edit_within, build_insert_after, build_insert_before,
@@ -2956,22 +2955,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_build_delete_collapses_excessive_blank_lines() {
-        // Simulate what happens after deleting 3 adjacent symbols: triple blank lines.
-        let content = b"fn a() {}\n\n\n\nfn d() {}\n";
-        // "a" occupies bytes 0..9, pretend we already removed the middle ones.
-        // Just verify collapse_blank_lines works on this content.
-        let collapsed = super::collapse_blank_lines(content, LineEnding::Lf);
-        let text = std::str::from_utf8(&collapsed).unwrap();
-        // Should have at most one blank line (two consecutive \n).
-        assert!(
-            !text.contains("\n\n\n"),
-            "should collapse 3+ newlines: {text:?}"
-        );
-        assert!(text.contains("fn a() {}\n\nfn d()"), "got: {text:?}");
-    }
-
     // -- build_edit_within --
 
     #[test]
@@ -3488,7 +3471,7 @@ mod tests {
     }
 
     #[test]
-    fn test_execute_batch_edit_rejects_delete_cleanup_that_shifts_another_anchor() {
+    fn test_execute_batch_edit_delete_leaves_distant_blank_lines_alone() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
         std::fs::create_dir_all(&src).unwrap();
@@ -3524,12 +3507,16 @@ mod tests {
                 working_directory: None,
             },
         ];
-        let error = execute_batch_edit(&handle, dir.path(), None, &edits, false, None)
-            .expect_err("delete cleanup changes the other captured anchor");
-        assert!(error.contains("delete cleanup"), "{error}");
+        execute_batch_edit(&handle, dir.path(), None, &edits, false, None).unwrap();
+        let expected = original
+            .replace(
+                "pub fn second() {}",
+                "pub fn helper() {}\npub fn second() {}",
+            )
+            .replace("pub fn third() {}\n", "");
         assert_eq!(
             std::fs::read(src.join("a.rs")).unwrap(),
-            original.as_bytes()
+            expected.as_bytes()
         );
     }
 
@@ -5116,14 +5103,6 @@ fn uses_it() { Widget::default(); }
         assert!(!text.contains("remove"), "deleted symbol should be absent");
         assert!(text.contains("keep1"), "keep1 should remain");
         assert!(text.contains("keep2"), "keep2 should remain");
-    }
-
-    #[test]
-    fn test_collapse_blank_lines_crlf() {
-        // 4 CRLFs between lines = 3 blank lines — should collapse to 1 blank line (2 CRLFs)
-        let input = b"line1\r\n\r\n\r\n\r\nline2\r\n";
-        let result = collapse_blank_lines(input, LineEnding::CrLf);
-        assert_eq!(result, b"line1\r\n\r\nline2\r\n");
     }
 
     #[test]

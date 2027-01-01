@@ -15,7 +15,7 @@ pub(crate) fn prepare_replace(
 ) -> Result<PreparedReplace, &'static str> {
     let file_content = source.content;
     let (start, end) = symbol.byte_range;
-    let (splice_start, _) = replacement_splice_range(source, symbol, new_body, member)?;
+    let (splice_start, splice_end) = replacement_splice_range(source, symbol, new_body, member)?;
     let indent = detect_indentation(file_content, start);
     let line_ending = detect_line_ending(file_content);
     let normalized = normalize_line_endings(new_body.as_bytes(), line_ending);
@@ -33,7 +33,7 @@ pub(crate) fn prepare_replace(
     if mid_line && member.is_none() {
         indented = indented.trim_ascii_start().to_vec();
     }
-    let new_content = apply_splice(file_content, (splice_start, end), &indented);
+    let new_content = apply_splice(file_content, (splice_start, splice_end), &indented);
     Ok(PreparedReplace {
         new_content,
         old_bytes: (end - start) as usize,
@@ -65,8 +65,52 @@ pub(crate) fn replacement_splice_range(
         symbol.effective_start()
     } else {
         start
+    } as usize;
+    let (mut from, mut end) = (boundary, end);
+    if let Some((item, node)) = unit(source, symbol, true)? {
+        let parts = wrapper_parts(item, node);
+        let lead = leading_word(first_code(new_body).as_bytes());
+        let word = |part: &tree_sitter::Node<'_>| {
+            leading_word(&source.content[part.start_byte()..part.end_byte()])
+        };
+        let matched = parts
+            .iter()
+            .position(|part| lead.is_some() && word(part) == lead);
+        let chosen = match matched {
+            Some(at) => {
+                let dropped = parts[at + 1..]
+                    .iter()
+                    .filter_map(word)
+                    .any(|keyword| keyword != "@" && !new_body.contains(keyword));
+                if dropped {
+                    return Err("new_body must repeat the keywords in front of the symbol");
+                }
+                parts[at].start_byte()
+            }
+            None => node.start_byte(),
+        };
+        let unit_start = parts
+            .first()
+            .map_or(node.start_byte(), |part| part.start_byte())
+            .min(item.start_byte());
+        if boundary >= unit_start {
+            from = chosen;
+        } else if chosen != unit_start {
+            return Err("new_body must repeat the keywords between the docs and the symbol");
+        }
+        // Dart keeps the body beside the signature; a whole declaration replaces both.
+        if *source.language == crate::domain::LanguageId::Dart
+            && new_body.trim_end().ends_with(['}', ';'])
+        {
+            end = end.max(item.end_byte() as u32);
+        }
+    }
+    let line = line_start_of(source.content, from);
+    let splice_start = if source.content[line..from].trim_ascii().is_empty() {
+        line
+    } else {
+        from
     };
-    let splice_start = owned_start(source, symbol, boundary as usize, false)?;
     Ok((splice_start as u32, end))
 }
 
@@ -679,7 +723,8 @@ pub(crate) fn insert_before_position(
         })?;
         crate::parsing::languages::rust_insertion_prefix_start(source, sym)?
     } else {
-        sym.effective_start()
+        let tree = SourceTree::new(file_content, language, "");
+        owned_start(&tree, sym, sym.effective_start() as usize)? as u32
     } as usize;
     let prefix = file_content
         .get(..sym_start)
@@ -797,12 +842,13 @@ fn comment_at(tree: &tree_sitter::Tree, at: usize) -> Option<tree_sitter::Node<'
 }
 
 /// Nodes that only wrap one declaration, so their keywords belong to it.
-const WRAPPERS: [&str; 10] = [
+const WRAPPERS: [&str; 11] = [
     "export_statement",
     "lexical_declaration",
     "variable_declaration",
     "decorated_definition",
     "template_declaration",
+    "linkage_specification",
     "ambient_declaration",
     "type_declaration",
     "type_definition",
@@ -810,18 +856,26 @@ const WRAPPERS: [&str; 10] = [
     "var_declaration",
 ];
 
-/// First byte an edit of `symbol` may remove, read from the syntax tree.
-/// Indentation is included; any other text sharing the line stays.
-fn owned_start(
-    source: &SourceTree<'_>,
+/// Dart declarations: a signature followed by its body.
+const DART_WRAPPERS: [&str; 4] = [
+    "function_declaration",
+    "method_declaration",
+    "getter_declaration",
+    "setter_declaration",
+];
+
+/// The symbol's node and the outermost node that is the same declaration.
+/// `any_line` also takes wrappers that start above the symbol's line.
+fn unit<'t>(
+    source: &'t SourceTree<'_>,
     symbol: &SymbolRecord,
-    boundary: usize,
-    with_attributes: bool,
-) -> Result<usize, &'static str> {
-    let content = source.content;
+    any_line: bool,
+) -> Result<Option<(tree_sitter::Node<'t>, tree_sitter::Node<'t>)>, &'static str> {
+    use crate::domain::LanguageId;
     if !has_grammar(source) {
-        return Ok(line_start_of(content, boundary));
+        return Ok(None);
     }
+    let content = source.content;
     let (start, end) = (symbol.byte_range.0 as usize, symbol.byte_range.1 as usize);
     let node = std::iter::successors(
         source
@@ -833,23 +887,110 @@ fn owned_start(
     .take_while(|node| node.start_byte() == start && node.end_byte() == end)
     .filter(|node| node.parent().is_some())
     .last();
-    let mut owned = boundary;
-    if let Some(mut item) = node {
-        while let Some(parent) = item.parent() {
-            let same_line =
-                line_start_of(content, parent.start_byte()) == line_start_of(content, start);
-            if !WRAPPERS.contains(&parent.kind())
-                || !content[item.end_byte()..parent.end_byte()]
-                    .iter()
-                    .all(|&byte| byte == b';' || byte.is_ascii_whitespace())
-                || !(same_line || (with_attributes && parent.kind() == "decorated_definition"))
-            {
-                break;
+    let Some(node) = node else {
+        return Ok(None);
+    };
+    let mut item = node;
+    while let Some(parent) = item.parent() {
+        let kind = parent.kind();
+        let only_separators = || {
+            content[item.end_byte()..parent.end_byte()]
+                .iter()
+                .all(|&byte| byte == b';' || byte.is_ascii_whitespace())
+        };
+        let wraps = match source.language {
+            LanguageId::Dart => DART_WRAPPERS.contains(&kind),
+            LanguageId::Ruby => {
+                matches!(kind, "argument_list" | "call")
+                    && (kind == "call" || parent.named_child_count() == 1)
+                    && only_separators()
             }
-            item = parent;
+            _ => WRAPPERS.contains(&kind) && only_separators(),
+        };
+        let same_line =
+            line_start_of(content, parent.start_byte()) == line_start_of(content, start);
+        if !wraps || !(any_line || same_line) {
+            break;
         }
+        item = parent;
+    }
+    Ok(Some((item, node)))
+}
+
+/// What stands in front of `node` as part of its declaration, in source order.
+fn wrapper_parts<'t>(
+    item: tree_sitter::Node<'t>,
+    node: tree_sitter::Node<'t>,
+) -> Vec<tree_sitter::Node<'t>> {
+    let mut parts = Vec::new();
+    let mut previous = item.prev_named_sibling();
+    while let Some(sibling) = previous {
+        match sibling.kind() {
+            "decorator" => parts.push(sibling),
+            kind if kind.contains("comment") => {}
+            _ => break,
+        }
+        previous = sibling.prev_named_sibling();
+    }
+    let mut current = node;
+    while current.id() != item.id() {
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        parts.extend(
+            parent
+                .children(&mut parent.walk())
+                .filter(|child| child.end_byte() <= current.start_byte()),
+        );
+        current = parent;
+    }
+    parts.sort_by_key(|part| part.start_byte());
+    parts
+}
+
+fn leading_word(text: &[u8]) -> Option<&str> {
+    if text.starts_with(b"@") {
+        return Some("@");
+    }
+    let length = text
+        .iter()
+        .take_while(|&&byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        .count();
+    std::str::from_utf8(&text[..length])
+        .ok()
+        .filter(|word| !word.is_empty())
+}
+
+/// `body` past its leading comments.
+fn first_code(body: &str) -> &str {
+    let mut rest = body.trim_start();
+    loop {
+        let after = if let Some(block) = rest.strip_prefix("/*") {
+            block.split_once("*/").map(|(_, after)| after)
+        } else if rest.starts_with("//") || (rest.starts_with('#') && !rest.starts_with("#[")) {
+            rest.split_once('\n').map(|(_, after)| after)
+        } else {
+            None
+        };
+        let Some(after) = after else {
+            return rest;
+        };
+        rest = after.trim_start();
+    }
+}
+
+/// First byte an edit of `symbol` may remove, read from the syntax tree.
+/// Indentation is included; any other text sharing the line stays.
+fn owned_start(
+    source: &SourceTree<'_>,
+    symbol: &SymbolRecord,
+    boundary: usize,
+) -> Result<usize, &'static str> {
+    let content = source.content;
+    let mut owned = boundary;
+    if let Some((item, _)) = unit(source, symbol, true)? {
         owned = owned.min(item.start_byte());
-        let mut previous = item.prev_named_sibling().filter(|_| with_attributes);
+        let mut previous = item.prev_named_sibling();
         while let Some(sibling) = previous {
             match sibling.kind() {
                 "attribute_item" | "decorator" => owned = owned.min(sibling.start_byte()),
@@ -875,7 +1016,8 @@ pub(crate) fn build_delete(
 ) -> Result<Vec<u8>, &'static str> {
     let (start, end) = delete_source_range(source, sym, line_ending, member)?;
     let spliced = apply_splice(source.content, (start, end), b"");
-    Ok(collapse_blank_lines(&spliced, line_ending))
+    let extra = extra_blank_bytes(&spliced, start as usize, line_ending);
+    Ok(apply_splice(&spliced, (start, start + extra as u32), b""))
 }
 
 pub(crate) fn delete_source_range(
@@ -888,10 +1030,12 @@ pub(crate) fn delete_source_range(
         return Ok(member.delete);
     }
     let content = source.content;
-    let start = owned_start(source, sym, sym.effective_start() as usize, true)?;
+    let start = owned_start(source, sym, sym.effective_start() as usize)?;
     let owns_line = start == line_start_of(content, start);
 
-    let mut end = sym.byte_range.1 as usize;
+    let mut end = unit(source, sym, true)?
+        .map_or(0, |(item, _)| item.end_byte())
+        .max(sym.byte_range.1 as usize);
     let mut whole_line = true;
     if has_grammar(source) {
         let tree = source.tree()?;
@@ -993,71 +1137,12 @@ pub(crate) fn delete_cleanup_ranges(
 ) -> Result<Vec<(u32, u32)>, &'static str> {
     let (start, end) = delete_source_range(source, sym, line_ending, member)?;
     let spliced = apply_splice(source.content, (start, end), b"");
-    let mut removed = Vec::new();
-    match line_ending {
-        LineEnding::Lf => {
-            let mut consecutive = 0;
-            for (position, byte) in spliced.iter().enumerate() {
-                if *byte == b'\n' {
-                    consecutive += 1;
-                    if consecutive > 2 {
-                        push_cleanup_range(&mut removed, position, position + 1, start, end);
-                    }
-                } else {
-                    consecutive = 0;
-                }
-            }
-        }
-        LineEnding::CrLf => {
-            let mut consecutive = 0;
-            let mut position = 0;
-            while position < spliced.len() {
-                if spliced.get(position..position + 2) == Some(b"\r\n") {
-                    consecutive += 1;
-                    if consecutive > 2 {
-                        push_cleanup_range(&mut removed, position, position + 2, start, end);
-                    }
-                    position += 2;
-                } else {
-                    consecutive = 0;
-                    position += 1;
-                }
-            }
-        }
-    }
-    Ok(removed)
-}
-
-fn push_cleanup_range(
-    removed: &mut Vec<(u32, u32)>,
-    spliced_start: usize,
-    spliced_end: usize,
-    main_start: u32,
-    main_end: u32,
-) {
-    let boundary = main_start as usize;
-    for (start, end) in [
-        (spliced_start, spliced_end.min(boundary)),
-        (spliced_start.max(boundary), spliced_end),
-    ] {
-        if start >= end {
-            continue;
-        }
-        let shift = if start >= boundary {
-            (main_end - main_start) as usize
-        } else {
-            0
-        };
-        let source_start = (start + shift) as u32;
-        let source_end = (end + shift) as u32;
-        if let Some(last) = removed.last_mut()
-            && last.1 == source_start
-        {
-            last.1 = source_end;
-        } else {
-            removed.push((source_start, source_end));
-        }
-    }
+    let extra = extra_blank_bytes(&spliced, start as usize, line_ending) as u32;
+    Ok(if extra == 0 {
+        Vec::new()
+    } else {
+        vec![(end, end + extra)]
+    })
 }
 
 /// Any removed byte before an unprocessed splice shifts its captured offset;
@@ -1070,46 +1155,19 @@ pub(crate) fn cleanup_invalidates_splice(cleanup: &[(u32, u32)], other: SpliceFo
     cleanup.iter().any(|(start, _)| *start < last_target_byte)
 }
 
-/// Collapse runs of 3+ consecutive newlines down to 2 (one blank line).
-/// On CRLF files, counts `\r\n` pairs; on LF files, counts `\n` bytes.
-pub(crate) fn collapse_blank_lines(content: &[u8], line_ending: LineEnding) -> Vec<u8> {
-    let mut result = Vec::with_capacity(content.len());
-    match line_ending {
-        LineEnding::Lf => {
-            let mut consecutive_newlines = 0u32;
-            for &b in content {
-                if b == b'\n' {
-                    consecutive_newlines += 1;
-                    if consecutive_newlines <= 2 {
-                        result.push(b);
-                    }
-                } else {
-                    consecutive_newlines = 0;
-                    result.push(b);
-                }
-            }
-        }
-        LineEnding::CrLf => {
-            // Count \r\n pairs as line endings; threshold at 2 pairs (one blank line).
-            let mut consecutive_line_endings = 0u32;
-            let mut i = 0;
-            while i < content.len() {
-                if i + 1 < content.len() && content[i] == b'\r' && content[i + 1] == b'\n' {
-                    consecutive_line_endings += 1;
-                    if consecutive_line_endings <= 2 {
-                        result.push(b'\r');
-                        result.push(b'\n');
-                    }
-                    i += 2;
-                } else {
-                    consecutive_line_endings = 0;
-                    result.push(content[i]);
-                    i += 1;
-                }
-            }
-        }
+/// Bytes of blank lines after `cut` that a deletion there left over: the gap
+/// keeps the larger of the blank runs above and below, never their sum.
+fn extra_blank_bytes(content: &[u8], cut: usize, line_ending: LineEnding) -> usize {
+    let ending = line_ending.as_bytes();
+    let mut above = 0;
+    while content[..cut - above * ending.len()].ends_with(ending) {
+        above += 1;
     }
-    result
+    let mut below = 0;
+    while content[cut + below * ending.len()..].starts_with(ending) {
+        below += 1;
+    }
+    above.saturating_sub(1).min(below) * ending.len()
 }
 
 // ---------------------------------------------------------------------------
@@ -1506,7 +1564,7 @@ mod rust_insert_boundary_tests {
 
     #[test]
     fn edits_never_split_a_comment_or_touch_a_neighbour() {
-        use LanguageId::{C, JavaScript as Js, Rust, TypeScript as Ts};
+        use LanguageId::{C, Cpp, Dart, JavaScript as Js, Python, Ruby, Rust, TypeScript as Ts};
         // (language, source, new body, after delete, after replace)
         let table = [
             (
@@ -1656,6 +1714,71 @@ mod rust_insert_boundary_tests {
                 Some("class C {\n #count = 0;\n}\n"),
                 Some("class C {\n    target() { go(); } #count = 0;\n}\n"),
             ),
+            (
+                Ts,
+                "export class target {}\n",
+                "export class target { x = 1; }",
+                Some(""),
+                Some("export class target { x = 1; }\n"),
+            ),
+            (
+                Ts,
+                "@Dec\nexport class target {}\n",
+                "export class target { x = 1; }",
+                Some(""),
+                Some("@Dec\nexport class target { x = 1; }\n"),
+            ),
+            (
+                Python,
+                "@dec\ndef target():\n    pass\n",
+                "def target():\n    return 1",
+                Some(""),
+                Some("def target():\n    return 1\n"),
+            ),
+            (
+                Python,
+                "@dec\ndef target():\n    pass\n",
+                "@dec\ndef target():\n    return 1",
+                Some(""),
+                Some("@dec\ndef target():\n    return 1\n"),
+            ),
+            (
+                Cpp,
+                "template <class T>\nvoid target(T a) {}\n",
+                "template <class T>\nvoid target(T b) {}",
+                Some(""),
+                Some("template <class T>\nvoid target(T b) {}\n"),
+            ),
+            (
+                Cpp,
+                "extern \"C\" void target() {}\n",
+                "void target() { go(); }",
+                Some(""),
+                Some("extern \"C\" void target() { go(); }\n"),
+            ),
+            (
+                Ruby,
+                "private def target\nend\n",
+                "def target\n  1\nend",
+                Some(""),
+                Some("private def target\n  1\nend\n"),
+            ),
+            (
+                Dart,
+                "int target() => 1;\nint after() => 2;\n",
+                "int target() => 3;",
+                Some("int after() => 2;\n"),
+                Some("int target() => 3;\nint after() => 2;\n"),
+            ),
+            (
+                Python,
+                "def a():\n    pass\n\n\ndef target():\n    pass\n\n\nS = \"\"\"\n\n\n\n\"\"\"\n",
+                "def target():\n    return 1",
+                Some("def a():\n    pass\n\n\nS = \"\"\"\n\n\n\n\"\"\"\n"),
+                Some(
+                    "def a():\n    pass\n\n\ndef target():\n    return 1\n\n\nS = \"\"\"\n\n\n\n\"\"\"\n",
+                ),
+            ),
         ];
 
         for (language, source, new_body, deleted, replaced) in table {
@@ -1679,6 +1802,12 @@ mod rust_insert_boundary_tests {
                 );
             }
             let inserted = build_insert_before(bytes, symbol, "x();", ending, &language);
+            if deleted == Some("") {
+                assert!(
+                    inserted.as_ref().unwrap().starts_with(b"x();"),
+                    "{source:?}"
+                );
+            }
             if source.starts_with("/* licence") && language != Rust {
                 assert!(inserted.is_err(), "{source:?}");
             } else if source.contains("\"*/\"") {

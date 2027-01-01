@@ -425,7 +425,7 @@ fn same_line_replace_and_insert_refuse_actual_replacement_splice_overlap() {
 }
 
 #[test]
-fn delete_cleanup_refuses_batch_when_it_shifts_another_anchor() {
+fn delete_leaves_distant_blank_lines_and_anchors_alone() {
     let repository = tempfile::tempdir().expect("temporary repository");
     git2::Repository::init(repository.path()).expect("initialize repository");
     fs::create_dir_all(repository.path().join("src")).expect("create source directory");
@@ -465,12 +465,9 @@ fn delete_cleanup_refuses_batch_when_it_shifts_another_anchor() {
             }),
         ],
     };
-    assert!(matches!(
-        handle.preview_batch_edit(&request),
-        Err(EditError::Edit(EditErrorKind::WriteConflict))
-    ));
+    assert!(handle.preview_batch_edit(&request).is_ok());
     assert_eq!(
-        fs::read(&path).expect("source after refusal"),
+        fs::read(&path).expect("source after preview"),
         original.as_bytes()
     );
 }
