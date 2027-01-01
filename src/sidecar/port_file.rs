@@ -178,6 +178,9 @@ pub struct SessionDescriptor {
     /// The writer's SymForge version; absent before #1175.
     #[serde(default)]
     pub version: Option<String>,
+    /// Whether the writer moves its session to an updated binary by itself.
+    #[serde(default)]
+    pub hands_over: bool,
 }
 
 /// Write THIS process's descriptor atomically (temp + rename) under
@@ -217,6 +220,7 @@ pub(crate) fn write_descriptor_for_pid_at(
         port,
         updated_at_unix_secs: now_unix_secs(),
         version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        hands_over: crate::protocol::stale_connector::is_watching(),
     };
     let bytes = serde_json::to_vec_pretty(&descriptor)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -1173,6 +1177,7 @@ mod tests {
             port: 31337,
             updated_at_unix_secs: now_unix_secs(),
             version: None,
+            hands_over: false,
         };
         std::fs::write(
             sessions.join(descriptor_file_name(descriptor.pid)),

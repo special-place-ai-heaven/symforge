@@ -484,6 +484,9 @@ enum StdioServe {
 /// End the stdio service once a stale connector has answered its last open call.
 /// The service sends the answers still in progress before it closes.
 fn end_when_stale(service: rmcp::service::RunningServiceCancellationToken) {
+    if protocol::stdio_relay::is_relayed() {
+        return;
+    }
     tokio::spawn(async move {
         protocol::stale_connector::leave().await;
         service.cancel();
@@ -552,13 +555,23 @@ async fn run_deferred_mcp_server_async(
                 _ = client_left.wait_for(|stop| *stop) => return Ok(()),
             };
             match connected {
-                Ok(session) => {
-                    daemon::run_then_close_session(session.clone(), async |slot| {
-                        run_remote_mcp_server_async(session, serve, slot).await
-                    })
-                    .await
-                }
+                Ok(session) => match daemon::restore_handed_over(session).await {
+                    Ok(session) => {
+                        daemon::run_then_close_session(session.clone(), async |slot| {
+                            run_remote_mcp_server_async(session, serve, slot).await
+                        })
+                        .await
+                    }
+                    Err(error) => Err(error),
+                },
                 Err(_) if protocol::stale_connector::refusal(None).await.is_some() => Ok(()),
+                // The local index would not hold the projects handed over.
+                Err(error)
+                    if protocol::stdio_relay::is_relayed()
+                        && daemon::handover_file().is_some_and(|path| path.exists()) =>
+                {
+                    Err(error)
+                }
                 Err(error) => {
                     tracing::warn!(
                         root = %root.display(),

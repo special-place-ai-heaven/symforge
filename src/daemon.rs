@@ -1515,6 +1515,41 @@ struct PreviousProjects {
     active_root_key: Option<[u8; 16]>,
 }
 
+/// Names the file a stdio session's [`PreviousProjects`] are kept in, for the
+/// server its relay starts.
+pub(crate) const HANDOVER_FILE_ENV: &str = "SYMFORGE_HANDOVER_FILE";
+
+pub(crate) fn handover_file() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os(HANDOVER_FILE_ENV) {
+        return Some(path.into());
+    }
+    let dir = crate::paths::control_state_path(process_control_state_dir().ok()?, "handover");
+    Some(dir.join(format!("{}.json", std::process::id())))
+}
+
+/// Give a server started by a stdio relay the projects of the one it replaces,
+/// through the reconnect checks. Any other `session` comes back as it is.
+pub(crate) async fn restore_handed_over(
+    session: DaemonSessionClient,
+) -> anyhow::Result<DaemonSessionClient> {
+    let Some(path) = std::env::var_os(HANDOVER_FILE_ENV) else {
+        return Ok(session);
+    };
+    let saved = match std::fs::read(path) {
+        Ok(saved) => saved,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(session),
+        Err(error) => return Err(error).context("reading the projects handed over"),
+    };
+    let previous: PreviousProjects =
+        serde_json::from_slice(&saved).context("parsing the projects handed over")?;
+    *session.opened_roots.lock() = previous.known_roots.into_iter().map(Into::into).collect();
+    *session.active_root.lock() = previous.active_root.map(Into::into);
+    *session.active_root_key.lock() = previous.active_root_key;
+    let restored = session.reconnect().await;
+    spawn_close_session(session);
+    restored
+}
+
 /// The `/v1/sessions/open` body: [`OpenProjectRequest`] and what to restore.
 #[derive(Deserialize, Serialize)]
 struct OpenSessionRequest {
@@ -4550,9 +4585,39 @@ impl DaemonSessionClient {
         if self.project_root.as_deref() == Some(root.as_path()) {
             return;
         }
-        let mut roots = self.opened_roots.lock();
-        if !roots.iter().any(|existing| existing == &root) {
-            roots.push(root);
+        {
+            let mut roots = self.opened_roots.lock();
+            if !roots.iter().any(|existing| existing == &root) {
+                roots.push(root);
+            }
+        }
+        self.save_handover();
+    }
+
+    /// Keep the working set where a server replacing this one finds it.
+    fn save_handover(&self) {
+        if !crate::protocol::stale_connector::is_watching() {
+            return;
+        }
+        let Some(path) = handover_file() else {
+            return;
+        };
+        let projects = PreviousProjects {
+            known_roots: self
+                .opened_roots
+                .lock()
+                .iter()
+                .map(|root| root.display().to_string())
+                .collect(),
+            active_root: self.activated_root().map(|root| root.display().to_string()),
+            active_root_key: *self.active_root_key.lock(),
+        };
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&path, serde_json::to_vec(&projects)?));
+        if let Err(error) = written {
+            tracing::warn!("could not keep this session's projects for an update: {error}");
         }
     }
 
@@ -4565,6 +4630,7 @@ impl DaemonSessionClient {
         *self.active_root.lock() = Some(root);
         *self.active_root_key.lock() = root_key;
         self.active_unrestored.store(false, Ordering::Release);
+        self.save_handover();
     }
 
     /// An additive `index_folder` opened the folder now at `root`. If `root` is
@@ -4572,6 +4638,7 @@ impl DaemonSessionClient {
     pub(crate) fn refresh_active_root_key(&self, root: &Path) {
         if self.activated_root().as_deref() == Some(root) {
             *self.active_root_key.lock() = physical_root_key(root);
+            self.save_handover();
         }
     }
 
@@ -4895,6 +4962,7 @@ impl DaemonSessionClient {
                 new_client.record_opened_root(active.clone());
                 new_client.record_active_root(active);
                 *new_client.active_root_key.lock() = *self.active_root_key.lock();
+                new_client.save_handover();
             }
             new_client
                 .active_unrestored
@@ -6430,6 +6498,7 @@ fn daemon_child_command(current_exe: &Path) -> std::process::Command {
     }
     command
         .arg("daemon")
+        .env_remove(HANDOVER_FILE_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

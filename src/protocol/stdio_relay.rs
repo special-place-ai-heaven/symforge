@@ -2,8 +2,8 @@
 //! stdio session and feeds the rmcp service through an in-memory pipe, byte for
 //! byte. Once SymForge was upgraded under the session, the next tool call or
 //! resource read starts the new binary, replays the handshake to it and relays
-//! to it from then on. When that cannot be done, the request goes to the old
-//! service, which refuses it and ends.
+//! to it from then on; a later update replaces that child. When that cannot be
+//! done, the request goes to the current server, which refuses it and ends.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -16,7 +16,7 @@ use rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::process::{Child, Command};
-use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio::time::{Instant, sleep_until, timeout};
 
 /// How long held requests wait for both directions to become idle.
 const IDLE_WAIT: Duration = Duration::from_secs(30);
@@ -26,6 +26,7 @@ const VERSION_WAIT: Duration = Duration::from_secs(10);
 /// How long a child has to end once its stdin is closed.
 const CHILD_EXIT_WAIT: Duration = Duration::from_secs(5);
 const PIPE_BYTES: usize = 64 * 1024;
+const SERVER_ENDED: &str = r#""error":{"code":-32603,"message":"symforge_upgraded: the new SymForge ended before it answered"}"#;
 
 type ClientRead = Box<dyn AsyncRead + Send + Unpin>;
 type ClientWrite = Box<dyn AsyncWrite + Send + Unpin>;
@@ -41,19 +42,36 @@ pub(crate) fn remember_executable() {
     }
 }
 
+/// Whether a relay started this process. It does not relay itself, and its
+/// relay decides when it ends.
+pub(crate) fn is_relayed() -> bool {
+    std::env::var_os(crate::daemon::HANDOVER_FILE_ENV).is_some()
+}
+
 /// What the rmcp service serves on: the relay's pipe for a connector that uses
 /// the shared daemon, else stdin and stdout.
 pub(crate) fn transport() -> (ClientRead, ClientWrite) {
-    if !super::stale_connector::is_watching() {
+    if !super::stale_connector::is_watching() || is_relayed() {
         return (Box::new(tokio::io::stdin()), Box::new(tokio::io::stdout()));
     }
     let (relayed, served) = tokio::io::duplex(PIPE_BYTES);
-    let task = tokio::spawn(relay(
-        tokio::io::stdin(),
-        tokio::io::stdout(),
-        relayed,
-        Upgrade,
-    ));
+    let handover = crate::daemon::handover_file();
+    if let Some(path) = &handover {
+        // Left by an earlier process with this pid.
+        let _ = std::fs::remove_file(path);
+    }
+    let task = tokio::spawn(async move {
+        relay(
+            tokio::io::stdin(),
+            tokio::io::stdout(),
+            relayed,
+            Upgrade::default(),
+        )
+        .await;
+        if let Some(path) = handover {
+            let _ = std::fs::remove_file(path);
+        }
+    });
     *RELAY.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
     let (read, write) = tokio::io::split(served);
     (Box::new(read), Box::new(write))
@@ -83,10 +101,22 @@ trait Host: Send {
     fn successor(&mut self) -> impl Future<Output = Option<Successor>> + Send;
 }
 
-struct Upgrade;
+#[derive(Default)]
+struct Upgrade {
+    /// Version and start time of the child now serving; `None` while this
+    /// process serves.
+    child: Option<(String, u64)>,
+    /// The recorded daemon already found not to be newer than that child.
+    asked: Option<(u16, Option<u32>)>,
+}
 
 impl Host for Upgrade {
     async fn stale(&mut self) -> Option<Box<dyn Send>> {
+        if let Some((version, started)) = &self.child {
+            return super::stale_connector::took_over_since(&mut self.asked, *started, version)
+                .await
+                .then(|| Box::new(()) as Box<dyn Send>);
+        }
         let open = super::stale_connector::OpenCall::begin();
         super::stale_connector::refusal(None).await?;
         Some(Box::new(open))
@@ -104,19 +134,33 @@ impl Host for Upgrade {
         })
         .await
         .ok()??;
-        if !crate::cli::version::is_newer_version(&version, env!("CARGO_PKG_VERSION")) {
+        let current = self
+            .child
+            .as_ref()
+            .map_or(env!("CARGO_PKG_VERSION"), |(version, _)| version);
+        if !crate::cli::version::is_newer_version(&version, current) {
             return None;
         }
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         let mut command = Command::from(crate::process_util::hidden_command(&path));
         command
             .args(std::env::args_os().skip(1))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .env(
+                crate::daemon::HANDOVER_FILE_ENV,
+                crate::daemon::handover_file()?,
+            )
             .kill_on_drop(true);
         let mut child = command
             .spawn()
             .inspect_err(|error| tracing::warn!("could not start the new SymForge: {error}"))
             .ok()?;
+        self.child = Some((version, started));
+        self.asked = None;
         Some(Successor {
             to: Box::new(child.stdin.take()?),
             from: Box::new(child.stdout.take()?),
@@ -303,67 +347,78 @@ where
     H: Host,
 {
     let shared = Shared::default();
-    let (old_from, mut old_to) = tokio::io::split(backend);
-    let next = {
-        let down = down(old_from, &mut client_out, &shared);
-        let up = up(&mut client_in, &mut old_to, &mut host, &shared);
-        tokio::pin!(down, up);
-        let mut down_done = false;
-        let next = loop {
-            tokio::select! {
-                next = &mut up => break next,
-                _ = &mut down, if !down_done => {
-                    down_done = true;
-                    if !shared.lock().holding {
-                        break None;
-                    }
-                }
-            }
-        };
-        if !down_done {
-            if next.is_some() {
-                let _ = timeout(CHILD_EXIT_WAIT, &mut down).await;
-            } else {
-                down.await;
+    let mut lines = Lines::new(DEFAULT_MAX_LINE_LENGTH);
+    let (from, to) = tokio::io::split(backend);
+    let mut backend = Successor {
+        to: Box::new(to),
+        from: Box::new(from),
+        child: None,
+    };
+    // Whether `backend` is a successor rather than this process's own service.
+    let mut switched = false;
+    let mut early: Vec<u8> = Vec::new();
+    let mut held: Vec<(bool, Vec<u8>)> = Vec::new();
+    loop {
+        let Successor { to, from, child } = backend;
+        // Tracked before anything reads from the successor, so that one which
+        // dies at once still leaves these requests answered.
+        for (whole, bytes) in &held {
+            if *whole {
+                shared.lock().client_line(bytes);
             }
         }
-        next
-    };
-    let Some((successor, early, pending)) = next else {
-        return;
-    };
-    let Successor {
-        mut to,
-        mut from,
-        child,
-    } = successor;
-    if client_out.write_all(&early).await.is_err()
-        || client_out.flush().await.is_err()
-        || to.write_all(&pending).await.is_err()
-        || to.flush().await.is_err()
-    {
-        return;
-    }
-    let input = async {
-        let _ = tokio::io::copy(&mut client_in, &mut to).await;
-        let _ = to.shutdown().await;
-        drop(to);
-        sleep(CHILD_EXIT_WAIT).await;
-    };
-    tokio::select! {
-        _ = tokio::io::copy(&mut from, &mut client_out) => {}
-        _ = input => {}
-        _ = tokio::signal::ctrl_c() => {}
-    }
-    let _ = client_out.flush().await;
-    if let Some(mut child) = child
-        && timeout(Duration::from_secs(1), child.wait()).await.is_err()
-    {
-        let _ = child.kill().await;
+        let next = {
+            let from = std::io::Cursor::new(std::mem::take(&mut early)).chain(from);
+            let down = down(from, &mut client_out, &shared, switched);
+            let up = up(
+                &mut client_in,
+                to,
+                &mut lines,
+                std::mem::take(&mut held),
+                &mut host,
+                &shared,
+                switched,
+            );
+            tokio::pin!(down, up);
+            let mut down_done = false;
+            let next = loop {
+                tokio::select! {
+                    next = &mut up => break next,
+                    _ = &mut down, if !down_done => {
+                        down_done = true;
+                        if !shared.lock().holding {
+                            break None;
+                        }
+                    }
+                    _ = tokio::signal::ctrl_c(), if switched => break None,
+                }
+            };
+            if !down_done {
+                if next.is_some() || switched {
+                    let _ = timeout(CHILD_EXIT_WAIT, &mut down).await;
+                } else {
+                    down.await;
+                }
+            }
+            next
+        };
+        if let Some(mut child) = child
+            && timeout(Duration::from_secs(1), child.wait()).await.is_err()
+        {
+            let _ = child.kill().await;
+        }
+        let Some(next) = next else {
+            return;
+        };
+        (backend, early, held) = next;
+        switched = true;
+        shared.lock().holding = false;
     }
 }
 
-async fn down<F, W>(mut from: F, client: &mut W, shared: &Shared)
+/// Server to client. With `answer_open`, a server that ends gets its open
+/// requests answered with an error.
+async fn down<F, W>(mut from: F, client: &mut W, shared: &Shared, answer_open: bool)
 where
     F: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -386,55 +441,83 @@ where
             shared.changed.notify_one();
         }
     }
-    let _ = client.write_all(&lines.finish()).await;
+    let mut rest = lines.finish();
+    if answer_open {
+        let mut tracker = shared.lock();
+        tracker.server_open.clear();
+        if !rest.is_empty() && !tracker.client_open.is_empty() {
+            rest.push(b'\n');
+        }
+        for id in tracker.client_open.drain() {
+            rest.extend_from_slice(
+                format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},{SERVER_ENDED}}}\n").as_bytes(),
+            );
+        }
+    }
+    let _ = client.write_all(&rest).await;
     let _ = client.flush().await;
+    shared.changed.notify_one();
 }
 
-async fn forward<T>(old: &mut T, whole: bool, bytes: &[u8], shared: &Shared) -> bool
+async fn send<T>(server: &mut T, bytes: &[u8]) -> bool
+where
+    T: AsyncWrite + Unpin,
+{
+    server.write_all(bytes).await.is_ok() && server.flush().await.is_ok()
+}
+
+async fn forward<T>(server: &mut T, whole: bool, bytes: &[u8], shared: &Shared) -> bool
 where
     T: AsyncWrite + Unpin,
 {
     if whole {
         shared.lock().client_line(bytes);
     }
-    old.write_all(bytes).await.is_ok()
+    send(server, bytes).await
 }
 
-/// Client to server. Returns the successor, what it already said, and what it
-/// has still to be told; `None` when the session stays with the old service.
-async fn up<R, T, H>(
+type HandOver = (Successor, Vec<u8>, Vec<(bool, Vec<u8>)>);
+
+/// Client to server, starting with `pending`. Returns the successor, what it
+/// already said and what it has still to be told; `None` when the session stays
+/// with this server. Dropping `server` on return closes a child's stdin.
+async fn up<R, H>(
     client: &mut R,
-    old: &mut T,
+    mut server: ClientWrite,
+    lines: &mut Lines,
+    pending: Vec<(bool, Vec<u8>)>,
     host: &mut H,
     shared: &Shared,
-) -> Option<(Successor, Vec<u8>, Vec<u8>)>
+    switched: bool,
+) -> Option<HandOver>
 where
     R: AsyncRead + Unpin,
-    T: AsyncWrite + Unpin,
     H: Host,
 {
-    let mut lines = Lines::new(DEFAULT_MAX_LINE_LENGTH);
     let mut buffer = vec![0; PIPE_BYTES];
     let mut held: Vec<(bool, Vec<u8>)> = Vec::new();
     // `Some` while requests are held.
     let mut deadline: Option<Instant> = None;
     let mut may_switch = true;
+    for (_, bytes) in pending {
+        if !send(&mut server, &bytes).await {
+            break;
+        }
+    }
     loop {
         if let Some(until) = deadline {
             let idle = shared.lock().idle();
             if idle || Instant::now() >= until {
                 if idle && let Some((successor, early)) = hand_over(host, shared).await {
-                    let _ = old.shutdown().await;
+                    let _ = server.shutdown().await;
                     shared.lock().hold = None;
-                    let mut pending: Vec<u8> = held.into_iter().flat_map(|held| held.1).collect();
-                    pending.extend(lines.finish());
-                    return Some((successor, early, pending));
+                    return Some((successor, early, held));
                 }
                 tracing::warn!("could not hand this session over to the new SymForge");
                 deadline = None;
                 may_switch = false;
                 for (whole, bytes) in held.drain(..) {
-                    if !forward(old, whole, &bytes, shared).await {
+                    if !forward(&mut server, whole, &bytes, shared).await {
                         return None;
                     }
                 }
@@ -442,6 +525,12 @@ where
                 tracker.holding = false;
                 tracker.release_if_answered();
             }
+        }
+        // A child that could not be replaced ends once it has answered.
+        let retiring = switched && !may_switch;
+        if retiring && shared.lock().client_open.is_empty() {
+            let _ = server.shutdown().await;
+            return None;
         }
         tokio::select! {
             read = client.read(&mut buffer) => {
@@ -478,22 +567,22 @@ where
                         held.push((whole, bytes));
                         continue;
                     }
-                    if !forward(old, whole, &bytes, shared).await {
+                    if !forward(&mut server, whole, &bytes, shared).await {
                         return None;
                     }
                 }
             }
-            _ = shared.changed.notified(), if deadline.is_some() => {}
+            _ = shared.changed.notified(), if deadline.is_some() || retiring => {}
             _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {}
         }
     }
     held.push((false, lines.finish()));
     for (whole, bytes) in held {
-        if !forward(old, whole, &bytes, shared).await {
+        if !forward(&mut server, whole, &bytes, shared).await {
             break;
         }
     }
-    let _ = old.shutdown().await;
+    let _ = server.shutdown().await;
     let mut tracker = shared.lock();
     tracker.holding = false;
     tracker.release_if_answered();
@@ -564,6 +653,7 @@ fn covers(new: &Value, promised: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -571,7 +661,7 @@ mod tests {
 
     struct Fake {
         stale: Arc<AtomicBool>,
-        successor: Option<Successor>,
+        successors: VecDeque<Successor>,
     }
 
     impl Host for Fake {
@@ -584,7 +674,7 @@ mod tests {
         }
 
         async fn successor(&mut self) -> Option<Successor> {
-            self.successor.take()
+            self.successors.pop_front()
         }
     }
 
@@ -592,22 +682,30 @@ mod tests {
         client: DuplexStream,
         old: DuplexStream,
         new: DuplexStream,
+        newer: DuplexStream,
         stale: Arc<AtomicBool>,
+    }
+
+    fn successor() -> (Successor, DuplexStream) {
+        let (near, far) = tokio::io::duplex(PIPE_BYTES);
+        let (from, to) = tokio::io::split(near);
+        let successor = Successor {
+            to: Box::new(to),
+            from: Box::new(from),
+            child: None,
+        };
+        (successor, far)
     }
 
     fn start() -> Ends {
         let (client, client_far) = tokio::io::duplex(PIPE_BYTES);
         let (relayed, old) = tokio::io::duplex(PIPE_BYTES);
-        let (new_near, new) = tokio::io::duplex(PIPE_BYTES);
+        let (first, new) = successor();
+        let (second, newer) = successor();
         let stale = Arc::new(AtomicBool::new(false));
-        let (new_from, new_to) = tokio::io::split(new_near);
         let host = Fake {
             stale: Arc::clone(&stale),
-            successor: Some(Successor {
-                to: Box::new(new_to),
-                from: Box::new(new_from),
-                child: None,
-            }),
+            successors: VecDeque::from([first, second]),
         };
         let (client_in, client_out) = tokio::io::split(client_far);
         tokio::spawn(relay(client_in, client_out, relayed, host));
@@ -615,6 +713,7 @@ mod tests {
             client,
             old,
             new,
+            newer,
             stale,
         }
     }
@@ -774,5 +873,37 @@ mod tests {
         .await;
         expect(&mut ends.old, CALL_1).await;
         expect_end(&mut ends.new).await;
+    }
+
+    #[tokio::test]
+    async fn a_second_update_replaces_the_child() {
+        let mut ends = start();
+        ends.stale.store(true, Ordering::SeqCst);
+        send(&mut ends.client, CALL_1).await;
+        expect_end(&mut ends.old).await;
+        drop(ends.old);
+        expect(&mut ends.new, CALL_1).await;
+        ends.stale.store(false, Ordering::SeqCst);
+        send(&mut ends.new, ANSWER_1).await;
+        expect(&mut ends.client, ANSWER_1).await;
+
+        ends.stale.store(true, Ordering::SeqCst);
+        send(&mut ends.client, CALL_2).await;
+        expect_end(&mut ends.new).await;
+        drop(ends.new);
+        expect(&mut ends.newer, CALL_2).await;
+    }
+
+    #[tokio::test]
+    async fn a_successor_that_dies_after_the_replay_leaves_an_error_answer() {
+        let mut ends = start();
+        ends.stale.store(true, Ordering::SeqCst);
+        send(&mut ends.client, CALL_1).await;
+        expect_end(&mut ends.old).await;
+        drop(ends.old);
+        expect(&mut ends.new, CALL_1).await;
+        drop(ends.new);
+        let error = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,{SERVER_ENDED}}}\n");
+        expect(&mut ends.client, error.as_bytes()).await;
     }
 }
