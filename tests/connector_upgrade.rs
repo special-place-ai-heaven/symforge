@@ -127,11 +127,16 @@ struct Session {
     stdin: ChildStdin,
     replies: Receiver<Value>,
     next_id: u64,
+    initialized: Value,
 }
 
 impl Session {
     fn start(workspace: &Path, home: &Path, env: &[(&str, &str)]) -> Self {
-        let mut child = hidden_command(SYMFORGE)
+        Self::start_binary(Path::new(SYMFORGE), workspace, home, env)
+    }
+
+    fn start_binary(binary: &Path, workspace: &Path, home: &Path, env: &[(&str, &str)]) -> Self {
+        let mut child = hidden_command(binary)
             .current_dir(workspace)
             .env("SYMFORGE_HOME", home)
             .env("SYMFORGE_SURFACE", "code")
@@ -161,8 +166,9 @@ impl Session {
             process: Process(child),
             replies,
             next_id: 0,
+            initialized: Value::Null,
         };
-        session.request(
+        session.initialized = session.request(
             "initialize",
             json!({
                 "protocolVersion": "2025-06-18",
@@ -339,4 +345,116 @@ fn an_upgrade_under_a_live_session_refuses_the_next_call_and_ends() {
             session.expect_refusal_and_exit(tool);
         }
     }
+}
+
+/// Stands in for the updated binary: answers with the promised capabilities and
+/// leaves `exited` behind once its stdin closes.
+const UPDATED_BINARY: &str = r##"
+use std::io::{BufRead, Write};
+
+fn main() {
+    if std::env::args().any(|arg| arg == "--version") {
+        println!("symforge 99.0.0");
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    let capabilities = std::fs::read_to_string(dir.join("capabilities.json")).unwrap();
+    let mut out = std::io::stdout();
+    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        let Some(rest) = line.split("\"id\":").nth(1) else {
+            continue;
+        };
+        let id: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        let result = if line.contains("\"method\":\"initialize\"") {
+            format!(r#"{{"protocolVersion":"2025-06-18","capabilities":{capabilities},"serverInfo":{{"name":"symforge","version":"99.0.0"}}}}"#)
+        } else {
+            r#"{"content":[{"type":"text","text":"answered by 99.0.0"}]}"#.to_string()
+        };
+        writeln!(out, r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#).unwrap();
+        out.flush().unwrap();
+    }
+    std::fs::write(dir.join("exited"), "").unwrap();
+}
+"##;
+
+#[test]
+fn an_upgrade_under_a_live_session_hands_it_to_the_new_binary() {
+    let (root, workspace, home) = project();
+    let install = root.path().join("install");
+    std::fs::create_dir_all(&install).unwrap();
+    let binary = install.join(format!("symforge{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(SYMFORGE, &binary).unwrap();
+    let (daemon, _) = start_daemon(&home);
+    let mut session = Session::start_binary(&binary, &workspace, &home, &[]);
+    session.wait_until_serving();
+
+    std::fs::rename(&binary, install.join("symforge.old")).unwrap();
+    std::fs::write(
+        install.join("capabilities.json"),
+        session.initialized["result"]["capabilities"].to_string(),
+    )
+    .unwrap();
+    let source = install.join("updated.rs");
+    std::fs::write(&source, UPDATED_BINARY).unwrap();
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let compiled = hidden_command(rustc)
+        .args(["--edition", "2021", "-o"])
+        .arg(&binary)
+        .arg(&source)
+        .status()
+        .unwrap();
+    assert!(compiled.success(), "{compiled}");
+
+    drop(daemon);
+    serve_newer_daemon(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        &home,
+        now() + 1,
+        Duration::ZERO,
+    );
+
+    session.next_id += 1;
+    let id = session.next_id;
+    writeln!(
+        session.stdin,
+        "{}",
+        json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": "status", "arguments": {} } })
+    )
+    .unwrap();
+    let reply = loop {
+        let reply = session.replies.recv_timeout(BOUND).expect("no reply");
+        assert_ne!(reply["id"], 1, "a second initialize response: {reply}");
+        if reply["id"] == id {
+            break reply;
+        }
+    };
+    assert!(reply.to_string().contains("answered by 99.0.0"), "{reply}");
+    assert!(session.process.0.try_wait().unwrap().is_none());
+
+    let Session {
+        mut process,
+        stdin,
+        replies,
+        ..
+    } = session;
+    drop(stdin);
+    let closed = Instant::now();
+    let status = loop {
+        if let Some(status) = process.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            closed.elapsed() < Duration::from_secs(20),
+            "the relay still runs"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "{status}");
+    assert!(
+        install.join("exited").exists(),
+        "the new binary was not waited for"
+    );
+    assert!(replies.iter().all(|reply| reply["id"] != 1));
 }

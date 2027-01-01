@@ -32,6 +32,7 @@ pub mod session;
 pub mod skills;
 pub mod smart_query;
 pub(crate) mod stale_connector;
+pub(crate) mod stdio_relay;
 pub mod surface_probe;
 pub(crate) mod tool_contract;
 pub mod tools;

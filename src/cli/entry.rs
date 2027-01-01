@@ -12,7 +12,7 @@ use crate::{
     watcher,
 };
 use clap::Parser;
-use rmcp::{serve_server, transport};
+use rmcp::serve_server;
 use std::ffi::OsString;
 
 /// How a completed dispatch ended, for the `server_api::run` mapping. The
@@ -378,7 +378,12 @@ fn run_mcp_server() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let served = runtime.block_on(async { run_mcp_server_async().await });
+    protocol::stdio_relay::remember_executable();
+    let served = runtime.block_on(async {
+        let served = run_mcp_server_async().await;
+        protocol::stdio_relay::finished().await;
+        served
+    });
     if protocol::stale_connector::is_stale() {
         // The client still holds stdin open, and dropping the runtime would wait
         // for that read.
@@ -488,7 +493,11 @@ fn end_when_stale(service: rmcp::service::RunningServiceCancellationToken) {
 async fn serve_stdio(server: protocol::SymForgeServer, serve: StdioServe) -> anyhow::Result<()> {
     match serve {
         StdioServe::Direct => {
-            let service = serve_server(server, transport::stdio()).await?;
+            // Boxed: rustc cannot prove a task holding the transport's trait
+            // objects `Send` through this call.
+            let serving: std::pin::Pin<Box<dyn Future<Output = _> + Send>> =
+                Box::pin(serve_server(server, protocol::stdio_relay::transport()));
+            let service = serving.await?;
             end_when_stale(service.cancellation_token());
             // Wait for either MCP server shutdown (stdin EOF) or Ctrl+C/SIGTERM.
             tokio::select! {
@@ -577,7 +586,7 @@ async fn run_deferred_mcp_server_async(
     });
 
     tracing::info!("serving MCP on stdio while the project runtime starts");
-    let service = match serve_server(front, transport::stdio()).await {
+    let service = match serve_server(front, protocol::stdio_relay::transport()).await {
         Ok(service) => service,
         Err(error) => {
             // The runtime task may already hold a daemon session; let it

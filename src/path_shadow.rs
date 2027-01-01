@@ -377,7 +377,7 @@ fn probe_version(path: &Path) -> Option<String> {
 
 /// The stdout of `<path> --version`. `None` when it cannot start or fails, or when
 /// it has not ended by `deadline`; then it is stopped before this returns.
-fn version_output(path: &Path, deadline: Instant) -> Option<Vec<u8>> {
+pub(crate) fn version_output(path: &Path, deadline: Instant) -> Option<Vec<u8>> {
     use std::io::Read;
 
     // hidden_command: health/update run these probes from console-less
@@ -484,7 +484,7 @@ fn job_of(child: &Child) -> windows::core::Result<OwnedHandle> {
 /// Mirrors `crate::cli::update::parse_symforge_version` (kept private there):
 /// scans EVERY line so a leading banner does not hide the version, and accepts
 /// the first whitespace token that starts with a digit and contains a dot.
-fn parse_version(text: &str) -> Option<String> {
+pub(crate) fn parse_version(text: &str) -> Option<String> {
     text.lines().find_map(|line| {
         line.split_whitespace()
             .map(str::trim)
