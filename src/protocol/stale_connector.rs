@@ -125,6 +125,13 @@ pub(crate) async fn took_over_since(
     newer
 }
 
+/// This process no longer serves its session: a server of `version` does.
+pub(crate) fn superseded(version: &str) {
+    if let Some(connector) = CONNECTOR.get() {
+        let _ = connector.newer.set(version.to_owned());
+    }
+}
+
 /// Called once by a stdio connector that uses the shared daemon. No other
 /// process is ever stale.
 pub(crate) fn watch() {

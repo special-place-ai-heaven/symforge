@@ -1,16 +1,17 @@
 //! #1202: an in-process relay owns the real stdin and stdout of a daemon-backed
 //! stdio session and feeds the rmcp service through an in-memory pipe, byte for
-//! byte. Once SymForge was upgraded under the session, the next tool call or
+//! byte. Once SymForge was upgraded under the session (a newer daemon started, or
+//! the installed binary was replaced by a newer one), the next tool call or
 //! resource read starts the new binary, replays the handshake to it and relays
 //! to it from then on; a later update replaces that child. When that cannot be
 //! done, the request goes to the current server, which refuses it and ends.
 
 use std::collections::HashSet;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH;
 use serde_json::Value;
@@ -26,20 +27,68 @@ const VERSION_WAIT: Duration = Duration::from_secs(10);
 /// How long a child has to end once its stdin is closed.
 const CHILD_EXIT_WAIT: Duration = Duration::from_secs(5);
 const PIPE_BYTES: usize = 64 * 1024;
-const SERVER_ENDED: &str = r#""error":{"code":-32603,"message":"symforge_upgraded: the new SymForge ended before it answered"}"#;
+const SERVER_ENDED: &str = r#""error":{"code":-32603,"message":"symforge_upgraded: the new SymForge ended before it answered. Reconnect the symforge MCP server (in Claude Code: /mcp) or restart the session."}"#;
 
 type ClientRead = Box<dyn AsyncRead + Send + Unpin>;
 type ClientWrite = Box<dyn AsyncWrite + Send + Unpin>;
 
-static EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
+/// The binary this process started from, and how its file looked then.
+static EXECUTABLE: OnceLock<(PathBuf, Option<Stamp>)> = OnceLock::new();
 static RELAY: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
 
 /// Called at startup: after an update renames the running binary, this path
 /// holds the new one.
 pub(crate) fn remember_executable() {
     if let Ok(path) = std::env::current_exe() {
-        let _ = EXECUTABLE.set(path);
+        let stamp = stamp(&path);
+        let _ = EXECUTABLE.set((path, stamp));
     }
+    if !is_relayed() {
+        crate::daemon::remove_dead_handover_files();
+    }
+}
+
+/// Cheap metadata that changes when the file at a path is replaced. The
+/// modification time alone does not: npm sets one fixed date on every file.
+#[derive(Clone, PartialEq)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+    inode: u64,
+}
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&metadata);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some(Stamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        created: metadata.created().ok(),
+        inode,
+    })
+}
+
+/// What `<path> --version` reports.
+async fn version_of(path: PathBuf) -> Option<String> {
+    #[cfg(windows)]
+    crate::process_util::stop_std_handle_inheritance();
+    tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + VERSION_WAIT;
+        let output = crate::path_shadow::version_output(&path, deadline)?;
+        crate::path_shadow::parse_version(&String::from_utf8_lossy(&output))
+    })
+    .await
+    .ok()?
+}
+
+/// Whether this session's projects are on file. A session without a daemon
+/// keeps none, so no successor could serve what it serves.
+fn can_be_handed_over() -> bool {
+    crate::daemon::handover_file().is_some_and(|path| path.exists())
 }
 
 /// Whether a relay started this process. It does not relay itself, and its
@@ -56,16 +105,12 @@ pub(crate) fn transport() -> (ClientRead, ClientWrite) {
     }
     let (relayed, served) = tokio::io::duplex(PIPE_BYTES);
     let handover = crate::daemon::handover_file();
-    if let Some(path) = &handover {
-        // Left by an earlier process with this pid.
-        let _ = std::fs::remove_file(path);
-    }
     let task = tokio::spawn(async move {
         relay(
             tokio::io::stdin(),
             tokio::io::stdout(),
             relayed,
-            Upgrade::default(),
+            Upgrade::new(),
         )
         .await;
         if let Some(path) = handover {
@@ -77,14 +122,17 @@ pub(crate) fn transport() -> (ClientRead, ClientWrite) {
     (Box::new(read), Box::new(write))
 }
 
-/// Resolves when the relay, if there is one, has nothing left to carry.
-pub(crate) async fn finished() {
+/// Resolves when the relay, if there is one, has nothing left to carry. `true`
+/// when this process was one.
+pub(crate) async fn finished() -> bool {
     let task = RELAY.lock().unwrap_or_else(PoisonError::into_inner).take();
-    if let Some(task) = task
-        && let Err(error) = task.await
-    {
+    let Some(task) = task else {
+        return false;
+    };
+    if let Err(error) = task.await {
         tracing::warn!("the stdio relay failed: {error}");
     }
+    true
 }
 
 /// The server that takes the session over.
@@ -94,54 +142,91 @@ struct Successor {
     child: Option<Child>,
 }
 
-trait Host: Send {
-    /// `Some` once a newer SymForge took over. The value keeps the old service
-    /// from ending while it is held.
-    fn stale(&mut self) -> impl Future<Output = Option<Box<dyn Send>>> + Send;
-    fn successor(&mut self) -> impl Future<Output = Option<Successor>> + Send;
+/// Why requests are being held.
+struct Stale {
+    /// Keeps the old service from ending while it is held.
+    hold: Box<dyn Send>,
+    /// A newer daemon runs, so the current server refuses the call itself.
+    refused: bool,
 }
 
-#[derive(Default)]
+trait Host: Send {
+    /// `Some` once a newer SymForge took over.
+    fn stale(&mut self) -> impl Future<Output = Option<Stale>> + Send;
+    fn successor(&mut self) -> impl Future<Output = Option<Successor>> + Send;
+    /// Whether the successor last asked for has taken the session over.
+    fn handed_over(&mut self, done: bool);
+}
+
 struct Upgrade {
     /// Version and start time of the child now serving; `None` while this
     /// process serves.
     child: Option<(String, u64)>,
     /// The recorded daemon already found not to be newer than that child.
     asked: Option<(u16, Option<u32>)>,
+    /// The installed file as last judged.
+    seen: Option<Stamp>,
+    /// Version, start time and file of the successor now starting.
+    starting: Option<(String, u64, Option<Stamp>)>,
 }
 
-impl Host for Upgrade {
-    async fn stale(&mut self) -> Option<Box<dyn Send>> {
-        if let Some((version, started)) = &self.child {
-            return super::stale_connector::took_over_since(&mut self.asked, *started, version)
-                .await
-                .then(|| Box::new(()) as Box<dyn Send>);
+impl Upgrade {
+    fn new() -> Self {
+        Self {
+            child: None,
+            asked: None,
+            seen: EXECUTABLE.get().and_then(|(_, stamp)| stamp.clone()),
+            starting: None,
         }
-        let open = super::stale_connector::OpenCall::begin();
-        super::stale_connector::refusal(None).await?;
-        Some(Box::new(open))
     }
 
-    async fn successor(&mut self) -> Option<Successor> {
-        let path = EXECUTABLE.get()?.clone();
-        #[cfg(windows)]
-        crate::process_util::stop_std_handle_inheritance();
-        let probed = path.clone();
-        let version = tokio::task::spawn_blocking(move || {
-            let deadline = std::time::Instant::now() + VERSION_WAIT;
-            let output = crate::path_shadow::version_output(&probed, deadline)?;
-            crate::path_shadow::parse_version(&String::from_utf8_lossy(&output))
-        })
-        .await
-        .ok()??;
+    fn is_newer(&self, version: &str) -> bool {
         let current = self
             .child
             .as_ref()
             .map_or(env!("CARGO_PKG_VERSION"), |(version, _)| version);
-        if !crate::cli::version::is_newer_version(&version, current) {
+        crate::cli::version::is_newer_version(version, current)
+    }
+}
+
+impl Host for Upgrade {
+    async fn stale(&mut self) -> Option<Stale> {
+        let open = super::stale_connector::OpenCall::begin();
+        let newer_daemon = match &self.child {
+            Some((version, started)) => {
+                super::stale_connector::took_over_since(&mut self.asked, *started, version).await
+            }
+            None => super::stale_connector::refusal(None).await.is_some(),
+        };
+        if !newer_daemon {
+            let (path, _) = EXECUTABLE.get()?;
+            let stamp = stamp(path)?;
+            if self.seen.as_ref() == Some(&stamp) || !can_be_handed_over() {
+                return None;
+            }
+            let version = version_of(path.clone()).await?;
+            if !self.is_newer(&version) {
+                self.seen = Some(stamp);
+                return None;
+            }
+        }
+        Some(Stale {
+            hold: Box::new(open),
+            refused: newer_daemon,
+        })
+    }
+
+    async fn successor(&mut self) -> Option<Successor> {
+        if !can_be_handed_over() {
             return None;
         }
-        let started = std::time::SystemTime::now()
+        let path = EXECUTABLE.get()?.0.clone();
+        let file = stamp(&path);
+        let version = version_of(path.clone()).await?;
+        if !self.is_newer(&version) {
+            return None;
+        }
+        let started = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
@@ -159,13 +244,28 @@ impl Host for Upgrade {
             .spawn()
             .inspect_err(|error| tracing::warn!("could not start the new SymForge: {error}"))
             .ok()?;
-        self.child = Some((version, started));
-        self.asked = None;
+        self.starting = Some((version, started, file));
         Some(Successor {
             to: Box::new(child.stdin.take()?),
             from: Box::new(child.stdout.take()?),
             child: Some(child),
         })
+    }
+
+    fn handed_over(&mut self, done: bool) {
+        let starting = self.starting.take();
+        if !done {
+            // Not tried again until the file changes once more.
+            self.seen = EXECUTABLE.get().and_then(|(path, _)| stamp(path));
+        } else if let Some((version, started, file)) = starting {
+            if self.child.is_none() {
+                // The old service must not write over what the successor writes.
+                super::stale_connector::superseded(&version);
+            }
+            self.child = Some((version, started));
+            self.asked = None;
+            self.seen = file;
+        }
     }
 }
 
@@ -260,6 +360,8 @@ struct Tracker {
     /// Requests the client still owes the old service an answer to.
     server_open: HashSet<String>,
     handshake: Option<Handshake>,
+    /// The last request forwarded: the one a rejection without an id is about.
+    latest: Option<String>,
     holding: bool,
     hold: Option<Box<dyn Send>>,
 }
@@ -269,10 +371,12 @@ impl Tracker {
         let message = envelope(line);
         if let Some(target) = cancelled(&message, line) {
             self.client_open.remove(&target);
+            self.release_if_answered();
         }
         match (message.id, message.method.as_deref()) {
             (Some(id), Some(method)) => {
                 self.client_open.insert(id.to_string());
+                self.latest = Some(id.to_string());
                 if method == "initialize" {
                     self.handshake = Some(Handshake {
                         id,
@@ -312,7 +416,24 @@ impl Tracker {
                     handshake.result = value(line)["result"].take();
                 }
             }
+            (None, None) if value(line).get("error").is_some() => {
+                if let Some(id) = self.latest.take() {
+                    self.client_open.remove(&id);
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// An answer over the cap is never parsed; its id stands near its start.
+    fn oversized_answer(&mut self, start: &[u8]) {
+        let head = &start[..start.len().min(128)];
+        if let Some(at) = head.windows(5).position(|window| window == b"\"id\":")
+            && let Some(Ok(id)) = serde_json::Deserializer::from_slice(&start[at + 5..])
+                .into_iter::<Value>()
+                .next()
+        {
+            self.client_open.remove(&id.to_string());
         }
     }
 
@@ -370,7 +491,7 @@ where
         let next = {
             let from = std::io::Cursor::new(std::mem::take(&mut early)).chain(from);
             let down = down(from, &mut client_out, &shared, switched);
-            let up = up(
+            let mut up = Box::pin(up(
                 &mut client_in,
                 to,
                 &mut lines,
@@ -378,8 +499,8 @@ where
                 &mut host,
                 &shared,
                 switched,
-            );
-            tokio::pin!(down, up);
+            ));
+            tokio::pin!(down);
             let mut down_done = false;
             let next = loop {
                 tokio::select! {
@@ -393,6 +514,8 @@ where
                     _ = tokio::signal::ctrl_c(), if switched => break None,
                 }
             };
+            // Closes a child's stdin, also when Ctrl+C ended the loop.
+            drop(up);
             if !down_done {
                 if next.is_some() || switched {
                     let _ = timeout(CHILD_EXIT_WAIT, &mut down).await;
@@ -433,6 +556,9 @@ where
         for (whole, bytes) in lines.push(&buffer[..read]) {
             if whole {
                 shared.lock().server_line(&bytes);
+            } else if bytes.len() > DEFAULT_MAX_LINE_LENGTH {
+                // Only the first piece of a line is longer than the cap.
+                shared.lock().oversized_answer(&bytes);
             }
             if client.write_all(&bytes).await.is_err() || client.flush().await.is_err() {
                 return;
@@ -499,6 +625,7 @@ where
     // `Some` while requests are held.
     let mut deadline: Option<Instant> = None;
     let mut may_switch = true;
+    let mut refused = false;
     for (_, bytes) in pending {
         if !send(&mut server, &bytes).await {
             break;
@@ -509,13 +636,16 @@ where
             let idle = shared.lock().idle();
             if idle || Instant::now() >= until {
                 if idle && let Some((successor, early)) = hand_over(host, shared).await {
+                    host.handed_over(true);
                     let _ = server.shutdown().await;
                     shared.lock().hold = None;
                     return Some((successor, early, held));
                 }
                 tracing::warn!("could not hand this session over to the new SymForge");
+                host.handed_over(false);
                 deadline = None;
-                may_switch = false;
+                // A server that does not refuse goes on serving.
+                may_switch = !refused;
                 for (whole, bytes) in held.drain(..) {
                     if !forward(&mut server, whole, &bytes, shared).await {
                         return None;
@@ -558,11 +688,12 @@ where
                     } else if may_switch
                         && message.id.is_some()
                         && matches!(message.method.as_deref(), Some("tools/call" | "resources/read"))
-                        && let Some(hold) = host.stale().await
+                        && let Some(stale) = host.stale().await
                     {
                         let mut tracker = shared.lock();
                         tracker.holding = true;
-                        tracker.hold = Some(hold);
+                        tracker.hold = Some(stale.hold);
+                        refused = stale.refused;
                         deadline = Some(Instant::now() + IDLE_WAIT);
                         held.push((whole, bytes));
                         continue;
@@ -662,20 +793,23 @@ mod tests {
     struct Fake {
         stale: Arc<AtomicBool>,
         successors: VecDeque<Successor>,
+        /// Cloned into every hold, so its count tells whether one is kept.
+        hold: Arc<()>,
     }
 
     impl Host for Fake {
-        async fn stale(&mut self) -> Option<Box<dyn Send>> {
-            if self.stale.load(Ordering::SeqCst) {
-                Some(Box::new(()))
-            } else {
-                None
-            }
+        async fn stale(&mut self) -> Option<Stale> {
+            self.stale.load(Ordering::SeqCst).then(|| Stale {
+                hold: Box::new(Arc::clone(&self.hold)),
+                refused: true,
+            })
         }
 
         async fn successor(&mut self) -> Option<Successor> {
             self.successors.pop_front()
         }
+
+        fn handed_over(&mut self, _done: bool) {}
     }
 
     struct Ends {
@@ -684,6 +818,7 @@ mod tests {
         new: DuplexStream,
         newer: DuplexStream,
         stale: Arc<AtomicBool>,
+        hold: Arc<()>,
     }
 
     fn successor() -> (Successor, DuplexStream) {
@@ -703,7 +838,9 @@ mod tests {
         let (first, new) = successor();
         let (second, newer) = successor();
         let stale = Arc::new(AtomicBool::new(false));
+        let hold = Arc::new(());
         let host = Fake {
+            hold: Arc::clone(&hold),
             stale: Arc::clone(&stale),
             successors: VecDeque::from([first, second]),
         };
@@ -715,6 +852,7 @@ mod tests {
             new,
             newer,
             stale,
+            hold,
         }
     }
 
@@ -905,5 +1043,45 @@ mod tests {
         drop(ends.new);
         let error = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,{SERVER_ENDED}}}\n");
         expect(&mut ends.client, error.as_bytes()).await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_last_open_call_releases_the_hold() {
+        let initialize = b"{\"id\":0,\"method\":\"initialize\"}\n";
+        let cancel_1 = b"{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n";
+        let mut ends = start();
+        send(&mut ends.client, initialize).await;
+        expect(&mut ends.old, initialize).await;
+        let result = b"{\"id\":0,\"result\":{\"capabilities\":{\"tools\":{}}}}\n";
+        send(&mut ends.old, result).await;
+        expect(&mut ends.client, result).await;
+
+        // A successor without the capability: the call stays with the old service.
+        ends.stale.store(true, Ordering::SeqCst);
+        send(&mut ends.client, CALL_1).await;
+        expect(&mut ends.new, initialize).await;
+        send(
+            &mut ends.new,
+            b"{\"id\":0,\"result\":{\"capabilities\":{}}}\n",
+        )
+        .await;
+        expect(&mut ends.old, CALL_1).await;
+        // The host, this test and the tracker.
+        assert_eq!(Arc::strong_count(&ends.hold), 3);
+
+        send(&mut ends.client, cancel_1).await;
+        expect(&mut ends.old, cancel_1).await;
+        assert_eq!(Arc::strong_count(&ends.hold), 2);
+    }
+
+    #[test]
+    fn rejections_and_oversized_answers_leave_no_call_open() {
+        let mut tracker = Tracker::default();
+        tracker.client_line(CALL_1);
+        tracker.server_line(b"{\"id\":null,\"error\":{}}\n");
+        assert!(tracker.idle());
+        tracker.client_line(CALL_2);
+        tracker.oversized_answer(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"text\":\"");
+        assert!(tracker.idle());
     }
 }

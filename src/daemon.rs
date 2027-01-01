@@ -1527,6 +1527,27 @@ pub(crate) fn handover_file() -> Option<PathBuf> {
     Some(dir.join(format!("{}.json", std::process::id())))
 }
 
+/// Remove the files of sessions whose process is gone, and any under this
+/// process's own pid.
+pub(crate) fn remove_dead_handover_files() {
+    let Some(own) = handover_file() else {
+        return;
+    };
+    let entries = own.parent().and_then(|dir| std::fs::read_dir(dir).ok());
+    for entry in entries.into_iter().flatten().flatten() {
+        let pid = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.split('.').next())
+            .and_then(|pid| pid.parse::<u32>().ok());
+        if pid.is_some_and(|pid| {
+            pid == std::process::id() || !crate::sidecar::port_file::process_may_be_alive(pid)
+        }) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Give a server started by a stdio relay the projects of the one it replaces,
 /// through the reconnect checks. Any other `session` comes back as it is.
 pub(crate) async fn restore_handed_over(
@@ -4595,7 +4616,7 @@ impl DaemonSessionClient {
     }
 
     /// Keep the working set where a server replacing this one finds it.
-    fn save_handover(&self) {
+    pub(crate) fn save_handover(&self) {
         if !crate::protocol::stale_connector::is_watching() {
             return;
         }
@@ -4615,7 +4636,11 @@ impl DaemonSessionClient {
         let written = path
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&path, serde_json::to_vec(&projects)?));
+            .and_then(|()| {
+                let temporary = path.with_extension("tmp");
+                std::fs::write(&temporary, serde_json::to_vec(&projects)?)?;
+                std::fs::rename(&temporary, &path)
+            });
         if let Err(error) = written {
             tracing::warn!("could not keep this session's projects for an update: {error}");
         }

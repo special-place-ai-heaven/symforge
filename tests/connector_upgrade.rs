@@ -366,6 +366,22 @@ fn an_upgrade_under_a_live_session_refuses_the_next_call_and_ends() {
     }
 }
 
+/// Build the std-only program `source` as `<name>` in `dir`.
+fn compile(dir: &Path, name: &str, source: &str) -> PathBuf {
+    let file = dir.join(format!("{name}.rs"));
+    std::fs::write(&file, source).unwrap();
+    let program = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let compiled = hidden_command(rustc)
+        .args(["--edition", "2021", "-o"])
+        .arg(&program)
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(compiled.success(), "{compiled}");
+    program
+}
+
 /// Stands in for the updated binary: answers with the promised capabilities and
 /// leaves `exited` behind once its stdin closes.
 const UPDATED_BINARY: &str = r##"
@@ -399,12 +415,28 @@ fn main() {
 
 #[test]
 fn an_upgrade_under_a_live_session_hands_it_to_the_new_binary() {
+    swap_in_the_fake_binary(true, true);
+}
+
+#[test]
+fn an_update_followed_by_no_running_daemon_still_switches() {
+    swap_in_the_fake_binary(true, false);
+}
+
+#[test]
+fn a_local_session_is_not_handed_over() {
+    swap_in_the_fake_binary(false, false);
+}
+
+/// Replace a live session's binary with the fake one. `daemon`: the session is
+/// daemon-backed, else local. `newer_daemon`: a newer daemon starts afterwards.
+fn swap_in_the_fake_binary(with_daemon: bool, newer_daemon: bool) {
     let (root, workspace, home) = project();
     let install = root.path().join("install");
     std::fs::create_dir_all(&install).unwrap();
     let binary = install.join(format!("symforge{}", std::env::consts::EXE_SUFFIX));
     std::fs::copy(SYMFORGE, &binary).unwrap();
-    let (daemon, _) = start_daemon(&home);
+    let daemon = with_daemon.then(|| start_daemon(&home));
     let mut session = Session::start_binary(&binary, &workspace, &home, &[]);
     session.wait_until_serving();
 
@@ -414,24 +446,24 @@ fn an_upgrade_under_a_live_session_hands_it_to_the_new_binary() {
         session.initialized["result"]["capabilities"].to_string(),
     )
     .unwrap();
-    let source = install.join("updated.rs");
-    std::fs::write(&source, UPDATED_BINARY).unwrap();
-    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let compiled = hidden_command(rustc)
-        .args(["--edition", "2021", "-o"])
-        .arg(&binary)
-        .arg(&source)
-        .status()
-        .unwrap();
-    assert!(compiled.success(), "{compiled}");
+    std::fs::rename(compile(&install, "updated", UPDATED_BINARY), &binary).unwrap();
 
     drop(daemon);
-    serve_newer_daemon(
-        TcpListener::bind("127.0.0.1:0").unwrap(),
-        &home,
-        now() + 1,
-        Duration::ZERO,
-    );
+    if newer_daemon {
+        serve_newer_daemon(
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            &home,
+            now() + 1,
+            Duration::ZERO,
+        );
+    }
+    if !with_daemon {
+        let reply = session.call("code_execute").to_string();
+        assert!(reply.contains("fixture"), "{reply}");
+        assert!(!reply.contains("answered by 99.0.0"), "{reply}");
+        assert!(!install.join("exited").exists());
+        return;
+    }
 
     session.next_id += 1;
     let id = session.next_id;
@@ -492,6 +524,10 @@ fn main() {
         return;
     }
     std::fs::write(dir.join("started"), "").unwrap();
+    if dir.join("break").exists() {
+        let handover = std::env::var_os("SYMFORGE_HANDOVER_FILE").unwrap();
+        std::fs::write(handover, "not json").unwrap();
+    }
     while !dir.join("go").exists() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -543,17 +579,7 @@ fn two_updates_keep_the_active_and_the_added_project() {
     let binary = install.join(format!("symforge{}", std::env::consts::EXE_SUFFIX));
     std::fs::copy(SYMFORGE, &binary).unwrap();
     std::fs::write(install.join("real"), SYMFORGE).unwrap();
-    let source = install.join("wrapper.rs");
-    std::fs::write(&source, UPDATED_WRAPPER).unwrap();
-    let wrapper = install.join(format!("wrapper{}", std::env::consts::EXE_SUFFIX));
-    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let compiled = hidden_command(rustc)
-        .args(["--edition", "2021", "-o"])
-        .arg(&wrapper)
-        .arg(&source)
-        .status()
-        .unwrap();
-    assert!(compiled.success(), "{compiled}");
+    let wrapper = compile(&install, "wrapper", UPDATED_WRAPPER);
 
     let (mut daemon, _) = start_daemon(&home);
     let mut session =
@@ -603,4 +629,39 @@ fn two_updates_keep_the_active_and_the_added_project() {
         wait_for_symbol(&mut session, Some("added"), "in_added");
     }
     drop(daemon);
+}
+
+#[test]
+fn a_new_server_that_cannot_restore_ends_with_an_answer() {
+    let (root, workspace, home) = project();
+    let install = root.path().join("install");
+    std::fs::create_dir_all(&install).unwrap();
+    let binary = install.join(format!("symforge{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(SYMFORGE, &binary).unwrap();
+    let wrapper = compile(&install, "wrapper", UPDATED_WRAPPER);
+    let (_daemon, _) = start_daemon(&home);
+    let mut session = Session::start_binary(&binary, &workspace, &home, &[]);
+    session.wait_until_serving();
+
+    std::fs::rename(&binary, install.join("symforge.old")).unwrap();
+    std::fs::copy(&wrapper, &binary).unwrap();
+    for (name, text) in [
+        ("real", SYMFORGE),
+        ("version", "99.0.0"),
+        ("go", ""),
+        ("break", ""),
+    ] {
+        std::fs::write(install.join(name), text).unwrap();
+    }
+
+    let reply = session.call("status").to_string();
+    assert!(
+        reply.contains("Reconnect") || reply.contains("indexing of this project is in progress"),
+        "{reply}"
+    );
+    let answered = Instant::now();
+    while session.process.0.try_wait().unwrap().is_none() {
+        assert!(answered.elapsed() < BOUND, "the session stayed broken");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

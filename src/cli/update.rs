@@ -1102,8 +1102,8 @@ fn stop_old_connectors_at(
     }
     if switching > 0 {
         notes.push(format!(
-            "left {switching} session process(es) running; they switch to the installed version at \
-             their next tool call"
+            "left {switching} session process(es) running; each moves to the installed version at \
+             a later tool call if it can, and otherwise keeps its old version until reconnected"
         ));
     }
     notes

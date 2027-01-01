@@ -379,12 +379,11 @@ fn run_mcp_server() -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     protocol::stdio_relay::remember_executable();
-    let served = runtime.block_on(async {
+    let (served, relayed) = runtime.block_on(async {
         let served = run_mcp_server_async().await;
-        protocol::stdio_relay::finished().await;
-        served
+        (served, protocol::stdio_relay::finished().await)
     });
-    if protocol::stale_connector::is_stale() {
+    if relayed || protocol::stale_connector::is_stale() {
         // The client still holds stdin open, and dropping the runtime would wait
         // for that read.
         runtime.shutdown_background();
@@ -557,6 +556,8 @@ async fn run_deferred_mcp_server_async(
             match connected {
                 Ok(session) => match daemon::restore_handed_over(session).await {
                     Ok(session) => {
+                        // From here on an update can hand this session over.
+                        session.save_handover();
                         daemon::run_then_close_session(session.clone(), async |slot| {
                             run_remote_mcp_server_async(session, serve, slot).await
                         })
@@ -564,7 +565,12 @@ async fn run_deferred_mcp_server_async(
                     }
                     Err(error) => Err(error),
                 },
-                Err(_) if protocol::stale_connector::refusal(None).await.is_some() => Ok(()),
+                Err(_)
+                    if !protocol::stdio_relay::is_relayed()
+                        && protocol::stale_connector::refusal(None).await.is_some() =>
+                {
+                    Ok(())
+                }
                 // The local index would not hold the projects handed over.
                 Err(error)
                     if protocol::stdio_relay::is_relayed()
@@ -583,6 +589,13 @@ async fn run_deferred_mcp_server_async(
         } else {
             run_local_mcp_server_async(should_auto_index, Some(root), serve).await
         };
+        if let Err(error) = &result
+            && protocol::stdio_relay::is_relayed()
+        {
+            // Its relay answers what is open; staying would fail every later call.
+            tracing::error!("the server started by the relay cannot serve: {error:#}");
+            std::process::exit(1);
+        }
         // A runtime that never came up must say so; one that was already
         // serving keeps its Ready state for the rest of the shutdown.
         if let Err(error) = &result {

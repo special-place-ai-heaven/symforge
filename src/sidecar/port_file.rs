@@ -220,7 +220,8 @@ pub(crate) fn write_descriptor_for_pid_at(
         port,
         updated_at_unix_secs: now_unix_secs(),
         version: Some(env!("CARGO_PKG_VERSION").to_string()),
-        hands_over: crate::protocol::stale_connector::is_watching(),
+        hands_over: crate::protocol::stale_connector::is_watching()
+            && crate::daemon::handover_file().is_some_and(|path| path.exists()),
     };
     let bytes = serde_json::to_vec_pretty(&descriptor)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
