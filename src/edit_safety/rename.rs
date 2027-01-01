@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use crate::domain::index::{LanguageId, SymbolRecord};
+use crate::domain::index::{LanguageId, ReferenceKind, SymbolKind, SymbolRecord};
 use crate::live_index::store::IndexedFile;
 use crate::live_index::{LiveIndex, qualified_usages};
 
@@ -88,9 +88,25 @@ pub(crate) fn build_rename_plan(
     // `qualified_name` (019 recall-recovery): the immediate qualifier lets the
     // ambiguity gate recover `Target::new()` call sites whose qualifier matches
     // the resolved target's owner.
+    // A bare Rust function value is matched by name alone and may be a local or an
+    // alias, so it is listed for review and never written.
+    let renames_fn = matches!(sym.kind, SymbolKind::Function | SymbolKind::Method);
+    let mut unconfirmed: Vec<(String, u32)> = Vec::new();
     let ref_sites: Vec<(String, (u32, u32), Option<String>)> = {
         let refs = live.find_references_for_name(&input.name, None, false);
         refs.into_iter()
+            .filter(|(path, rr)| {
+                let by_name_only = renames_fn
+                    && rr.kind == ReferenceKind::ValueUse
+                    && rr.qualified_name.is_none()
+                    && live
+                        .get_file(path)
+                        .is_some_and(|file| file.language == LanguageId::Rust);
+                if by_name_only {
+                    unconfirmed.push((path.to_string(), rr.byte_range.0));
+                }
+                !by_name_only
+            })
             .map(|(path, rr)| (path.to_string(), rr.byte_range, rr.qualified_name.clone()))
             .collect()
     };
@@ -154,6 +170,26 @@ pub(crate) fn build_rename_plan(
         } else {
             qualified_uncertain.push((usage.file_path, usage.line, usage.context));
         }
+    }
+
+    // Convert each demoted (path, byte_range) site into an uncertain
+    // (path, line, context) tuple so it flows through the existing
+    // uncertain-warning block instead of the confident write set.
+    let demote = |path: &str, start: u32, sink: &mut Vec<(String, u32, String)>| {
+        let content = file_contents
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, c)| c.as_slice())
+            .unwrap_or(&[]);
+        let text = String::from_utf8_lossy(content);
+        let start = (start as usize).min(text.len());
+        let line = text[..start].bytes().filter(|&b| b == b'\n').count() + 1;
+        let context = text.lines().nth(line - 1).unwrap_or("").trim().to_string();
+        sink.push((path.to_string(), line as u32, context));
+    };
+
+    for (path, start) in unconfirmed {
+        demote(&path, start, &mut qualified_uncertain);
     }
 
     // Phase 2c: Ambiguity gate (P0 safety) with owner-name recall recovery.
@@ -255,22 +291,6 @@ pub(crate) fn build_rename_plan(
                     (Some(q), Some(owner)) => q == owner,
                     _ => false,
                 }
-        };
-
-        // Convert each demoted (path, byte_range) site into an uncertain
-        // (path, line, context) tuple so it flows through the existing
-        // uncertain-warning block instead of the confident write set.
-        let demote = |path: &str, start: u32, sink: &mut Vec<(String, u32, String)>| {
-            let content = file_contents
-                .iter()
-                .find(|(p, _)| p == path)
-                .map(|(_, c)| c.as_slice())
-                .unwrap_or(&[]);
-            let text = String::from_utf8_lossy(content);
-            let start = (start as usize).min(text.len());
-            let line = text[..start].bytes().filter(|&b| b == b'\n').count() + 1;
-            let context = text.lines().nth(line - 1).unwrap_or("").trim().to_string();
-            sink.push((path.to_string(), line as u32, context));
         };
 
         // Partition ref_sites: keep owner-recovered, demote the rest.
@@ -391,4 +411,40 @@ pub(crate) fn render_rename_preview(
         lines.extend(plan.uncertain_lines.iter().cloned());
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rust_function_values_are_listed_but_never_written() {
+        for source in [
+            "fn port() {}\nfn run() { use ext::x as port; listen(port); }\n",
+            "fn port() {}\nfn run(v: V) { v.map(port); }\n",
+        ] {
+            let handle = LiveIndex::empty();
+            let parsed =
+                crate::parsing::process_file("src/a.rs", source.as_bytes(), LanguageId::Rust);
+            handle.update_file(
+                "src/a.rs".to_string(),
+                IndexedFile::from_parse_result(parsed, source.as_bytes().to_vec()),
+            );
+            let live = handle.read();
+            let file = live.get_file("src/a.rs").unwrap();
+            let symbol = file.symbols.iter().find(|s| s.name == "port").unwrap();
+            let input = RenamePlanInput {
+                path: "src/a.rs".to_string(),
+                name: "port".to_string(),
+                code_only: false,
+            };
+            let plan = build_rename_plan(&live, file, symbol, &input).unwrap();
+            assert_eq!(plan.by_file["src/a.rs"], vec![(3, 7)], "{source}");
+            assert_eq!(plan.uncertain_lines.len(), 1, "{source}");
+            assert!(
+                plan.uncertain_lines[0].starts_with("  src/a.rs:2 "),
+                "{source}"
+            );
+        }
+    }
 }
