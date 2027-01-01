@@ -1067,7 +1067,7 @@ pub(crate) fn delete_source_range(
         return Ok(member.delete);
     }
     let content = source.content;
-    let mut start = owned_start(source, sym, sym.effective_start() as usize)?;
+    let start = owned_start(source, sym, sym.effective_start() as usize)?;
 
     let unit = unit(source, sym, true)?;
     // `struct S { .. } s;` declares both, and neither stands without the other.
@@ -1086,7 +1086,7 @@ pub(crate) fn delete_source_range(
         .max(declared_with_type.map_or(0, |declaration| declaration.end_byte()))
         .max(sym.byte_range.1 as usize);
     let mut whole_line = true;
-    let mut owns_line = start == line_start_of(content, start);
+    let owns_line = start == line_start_of(content, start);
     if has_grammar(source) {
         let tree = source.tree()?;
         let blanks = |mut at: usize| {
@@ -1097,21 +1097,6 @@ pub(crate) fn delete_source_range(
         };
         while matches!(content.get(blanks(end)), Some(b';' | b',')) {
             end = blanks(end) + 1;
-        }
-        // The keyword in front of a list of variables serves the others too.
-        if content[..end].ends_with(b",")
-            && unit.is_some_and(|(_, node)| {
-                node.parent().is_some_and(|parent| {
-                    matches!(
-                        parent.kind(),
-                        "lexical_declaration" | "variable_declaration"
-                    )
-                })
-            })
-        {
-            start = sym.byte_range.0 as usize;
-            end = blanks(end);
-            owns_line = false;
         }
         let mut at = end;
         // A node that ends with its newline already owns the whole line.
