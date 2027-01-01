@@ -311,6 +311,22 @@ fn expect_clean_then_raw_suffix_panics(base: &str, window: &str, token: &str) {
     expect_secret_window_panic(&raw, token);
 }
 
+const PROJECT_ID_PLACEHOLDER: &str = "<project-id>";
+
+/// Serializes a copy with only `receipts[*].project.project_id` replaced: it hashes the temp
+/// root, so it can match a token window by chance.
+fn without_project_ids(value: &Value, token: &str) -> String {
+    assert_no_window(PROJECT_ID_PLACEHOLDER, token);
+    let mut copy = value.clone();
+    for receipt in copy["receipts"].as_array_mut().expect("receipts") {
+        let slot = receipt
+            .pointer_mut("/project/project_id")
+            .expect("receipts.project.project_id");
+        *slot = Value::String(PROJECT_ID_PLACEHOLDER.to_string());
+    }
+    copy.to_string()
+}
+
 #[test]
 fn value_shaped_json_key_is_masked_and_not_a_symbol_name() {
     let root = TempDir::new().unwrap();
@@ -333,7 +349,7 @@ fn value_shaped_json_key_is_masked_and_not_a_symbol_name() {
         .expect("value content")
         .to_string();
     content_leak["value"][0]["content"] = Value::String(format!("{content}{window}"));
-    expect_secret_window_panic(&content_leak.to_string(), &tok);
+    expect_secret_window_panic(&without_project_ids(&content_leak, &tok), &tok);
 
     // notices is an array of objects. The window is written to notices[0].withheld[0].path.
     let mut notice_leak = output.clone();
@@ -354,7 +370,7 @@ fn value_shaped_json_key_is_masked_and_not_a_symbol_name() {
             ]
         }
     ]);
-    expect_secret_window_panic(&notice_leak.to_string(), &tok);
+    expect_secret_window_panic(&without_project_ids(&notice_leak, &tok), &tok);
 
     let mut keyed = output.clone();
     keyed
@@ -362,10 +378,9 @@ fn value_shaped_json_key_is_masked_and_not_a_symbol_name() {
         .and_then(Value::as_object_mut)
         .expect("value object")
         .insert(window.clone(), json!(1));
-    expect_secret_window_panic(&keyed.to_string(), &tok);
+    expect_secret_window_panic(&without_project_ids(&keyed, &tok), &tok);
 
-    // Value serialization omits receipts, so a project id is not this baseline.
-    expect_clean_then_raw_suffix_panics(&output["value"].to_string(), &window, &tok);
+    expect_clean_then_raw_suffix_panics(&without_project_ids(&output, &tok), &window, &tok);
 
     let mut collided = output.clone();
     plant_receipt_project_ids(&mut collided, &window);
@@ -373,7 +388,8 @@ fn value_shaped_json_key_is_masked_and_not_a_symbol_name() {
         project_ids_contain_window(&collided, &window),
         "project_id was not given a window"
     );
-    assert_no_window(&collided.to_string(), &tok);
+    assert_no_window(&without_project_ids(&collided, &tok), &tok);
+    assert_no_window(&without_project_ids(&output, &tok), &tok);
 }
 
 #[test]
