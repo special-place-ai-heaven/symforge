@@ -2,9 +2,10 @@
 //! a resolved definition from its own admitted source, then this planner applies
 //! the same ambiguity, qualifier and overlap rules before any write.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
-use crate::domain::index::{LanguageId, ReferenceKind, SymbolKind, SymbolRecord};
+use crate::domain::index::{LanguageId, ReferenceKind, ReferenceRecord, SymbolKind, SymbolRecord};
 use crate::live_index::store::IndexedFile;
 use crate::live_index::{LiveIndex, qualified_usages};
 
@@ -348,6 +349,24 @@ pub(crate) fn build_rename_plan(
         validate_rename_ranges(ranges, &file.content, &input.name, path)?;
     }
 
+    // A hit that its own file shows to lead elsewhere is listed, not written.
+    let project = Project::new(live, file, sym);
+    for (path, ranges) in by_file.iter_mut() {
+        let Some(other) = live.get_file(path) else {
+            continue;
+        };
+        let imports = import_statements(other);
+        ranges.retain(|&range| {
+            let keep = (*path == input.path && range == def_name_range)
+                || !project.goes_elsewhere(other, &imports, &input.name, range.0 as usize);
+            if !keep {
+                demote(path, range.0, &mut qualified_uncertain);
+            }
+            keep
+        });
+    }
+    by_file.retain(|_, ranges| !ranges.is_empty());
+
     // Build uncertain warning lines sorted by file then line, deduped.
     let mut sorted_uncertain = qualified_uncertain.clone();
     sorted_uncertain.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
@@ -362,6 +381,398 @@ pub(crate) fn build_rename_plan(
         uncertain_lines,
         language,
     })
+}
+
+type Imports<'a> = Vec<(&'a ReferenceRecord, Range<usize>)>;
+
+/// Languages whose imports bind names, so that a file shows where a qualifier
+/// leads. Elsewhere an import only loads a file.
+fn imports_bind_names(language: &LanguageId) -> bool {
+    use LanguageId::{CSharp, Go, Java, JavaScript, Kotlin, Php, Python, Rust, TypeScript};
+    matches!(
+        language,
+        CSharp | Go | Java | JavaScript | Kotlin | Php | Python | Rust | TypeScript
+    )
+}
+
+/// Each indexed import of `file` with the text of the statement it stands in.
+fn import_statements(file: &IndexedFile) -> Imports<'_> {
+    let content = &file.content;
+    let line_start = |at: usize| {
+        content[..at]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |i| i + 1)
+    };
+    let depth = |b: &u8| match b {
+        b'(' | b'{' => 1,
+        b')' | b'}' => -1,
+        _ => 0,
+    };
+    file.references
+        .iter()
+        .filter(|reference| reference.kind == ReferenceKind::Import)
+        .map(|reference| {
+            let from = (reference.byte_range.0 as usize).min(content.len());
+            let mut start = line_start(from);
+            // Only an import's own bracket joins lines; a Go block lists
+            // unrelated packages and a function body is not a statement.
+            let bracketed = matches!(
+                file.language,
+                LanguageId::Python | LanguageId::JavaScript | LanguageId::TypeScript
+            );
+            let mut open = 0;
+            for at in (start.saturating_sub(2000)..start).rev() {
+                open += depth(&content[at]);
+                if open > 0 && bracketed {
+                    let line = line_start(at);
+                    if [&b"from "[..], b"import ", b"export ", b"const "]
+                        .iter()
+                        .any(|keyword| content[line..].starts_with(keyword))
+                    {
+                        start = line;
+                    }
+                    break;
+                }
+            }
+            let mut end = start;
+            let mut open = 0;
+            while end < content.len() {
+                open += depth(&content[end]);
+                if content[end] == b'\n'
+                    && end >= reference.byte_range.1 as usize
+                    && (open <= 0 || !bracketed)
+                {
+                    break;
+                }
+                end += 1;
+            }
+            (reference, start..end)
+        })
+        .collect()
+}
+
+/// Whether `statement` binds `name`: the word, not a step of a path, nor what
+/// is given another name.
+fn binds(statement: &[u8], name: &str) -> bool {
+    let text = String::from_utf8_lossy(statement);
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    !name.is_empty()
+        && text.match_indices(name).any(|(at, _)| {
+            let after = &text[at + name.len()..];
+            !text[..at].ends_with(word)
+                && !after.starts_with(word)
+                && !after.starts_with(['.', ':', '/'])
+                && !after.trim_start().starts_with("as ")
+        })
+}
+
+/// The first segment of the qualifier before the name at `start`, and whether
+/// the separator next to the name is `::`. `None` for a bare name.
+fn qualifier(file: &IndexedFile, start: usize) -> Option<(String, bool)> {
+    let text = std::str::from_utf8(file.content.get(..start)?).ok()?;
+    let pointer = matches!(
+        file.language,
+        LanguageId::C | LanguageId::Cpp | LanguageId::Php | LanguageId::Perl
+    );
+    let strip = |head: &str| -> Option<(usize, bool)> {
+        if let Some(rest) = head.strip_suffix("::") {
+            return Some((rest.len(), true));
+        }
+        // Elsewhere `->` introduces a return type.
+        let arrow = pointer && !head.ends_with(") ->");
+        ["?->", "->", "?.", "&.", "."]
+            .iter()
+            .filter(|sep| (arrow || !sep.ends_with('>')) && !head.ends_with(".."))
+            .find_map(|sep| head.strip_suffix(sep))
+            .map(|rest| (rest.len(), false))
+    };
+    let mut head = text.trim_end();
+    // A full stop ending the comment above is not a qualifier.
+    let above = head.rsplit('\n').next().unwrap_or_default().trim_start();
+    if text[head.len()..].contains('\n') && (above.contains("//") || above.starts_with('#')) {
+        return None;
+    }
+    let (mut end, by_path) = strip(head)?;
+    loop {
+        head = head[..end].trim_end();
+        let rest = head.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$');
+        match strip(rest.trim_end()) {
+            Some((next, _)) if rest.len() < head.len() => {
+                head = rest.trim_end();
+                end = next;
+            }
+            _ => return Some((head[rest.len()..].to_string(), by_path)),
+        }
+    }
+}
+
+/// What the project contains, to tell its own qualifiers and imports from a
+/// library's. Whatever could be the project's own counts as its own.
+struct Project {
+    /// Every file, directory, declared namespace and symbol name, but variables.
+    names: HashSet<String>,
+    /// Every variable and constant.
+    values: HashSet<String>,
+    /// Every trailing part of a file path without extension, with the file when
+    /// only one has it, and of a directory path.
+    paths: HashMap<String, Option<String>>,
+    /// Declared packages and namespaces, separated by `/`.
+    declared: HashSet<String>,
+    target_is_member: bool,
+    /// An extension is called on values of types the project does not declare.
+    target_is_extension: bool,
+}
+
+impl Project {
+    fn new(live: &LiveIndex, file: &IndexedFile, sym: &SymbolRecord) -> Self {
+        let mut names = HashSet::new();
+        let mut values = HashSet::new();
+        let mut paths: HashMap<String, Option<String>> = HashMap::new();
+        let mut declared = HashSet::new();
+        for (path, file) in live.files.iter() {
+            let stem = path
+                .rsplit_once('.')
+                .map_or(path.as_str(), |(stem, _)| stem);
+            names.extend(stem.split('/').map(str::to_string));
+            for symbol in &file.symbols {
+                let kind = if is_value(symbol) {
+                    &mut values
+                } else {
+                    &mut names
+                };
+                kind.insert(symbol.name.clone());
+            }
+            let mut whole = stem;
+            while !whole.is_empty() {
+                let of_file = whole.len() == stem.len();
+                let mut tail = whole;
+                loop {
+                    paths
+                        .entry(tail.to_string())
+                        .and_modify(|only| {
+                            if !of_file || only.as_deref() != Some(path.as_str()) {
+                                *only = None;
+                            }
+                        })
+                        .or_insert_with(|| of_file.then(|| path.clone()));
+                    match tail.split_once('/') {
+                        Some((_, rest)) => tail = rest,
+                        None => break,
+                    }
+                }
+                whole = whole.rsplit_once('/').map_or("", |(dir, _)| dir);
+            }
+            for line in String::from_utf8_lossy(&file.content).lines() {
+                let line = line.trim();
+                if let Some(name) = ["package ", "namespace "]
+                    .iter()
+                    .find_map(|keyword| line.strip_prefix(keyword))
+                {
+                    let name = name.split([';', '{', ' ']).next().unwrap_or_default();
+                    let name = slashed(name);
+                    names.extend(name.split('/').map(str::to_string));
+                    declared.insert(name);
+                } else if path.ends_with("Cargo.toml")
+                    && let Some((key, name)) = line.split_once('=')
+                    && key.trim() == "name"
+                {
+                    names.insert(name.trim().trim_matches('"').replace('-', "_"));
+                }
+            }
+        }
+        let target_is_extension = file.language == LanguageId::CSharp
+            && file
+                .content
+                .get(sym.byte_range.0 as usize..sym.byte_range.1 as usize)
+                .is_some_and(|text| {
+                    String::from_utf8_lossy(text).contains(&format!("{}(this ", sym.name))
+                });
+        Self {
+            target_is_extension,
+            names,
+            values,
+            paths,
+            declared,
+            target_is_member: sym.kind == SymbolKind::Method
+                || file.symbols.iter().any(|outer| {
+                    outer.byte_range.0 < sym.byte_range.0
+                        && sym.byte_range.1 <= outer.byte_range.1
+                        && !matches!(outer.kind, SymbolKind::Module | SymbolKind::Function)
+                }),
+        }
+    }
+
+    /// Whether the import `spec` in `importer` could lead into the project.
+    fn could_hold(&self, importer: &IndexedFile, spec: &str, name: &str) -> bool {
+        let spec = spec.trim_matches(['"', '\'', '`', ' ', ';']);
+        if spec.is_empty() || spec.starts_with(['.', '/', '~', '#', '@', '\\', '$']) {
+            return true;
+        }
+        let spec = match importer.language {
+            LanguageId::Go | LanguageId::JavaScript | LanguageId::TypeScript => spec.to_string(),
+            _ => slashed(spec),
+        };
+        let steps: Vec<&str> = spec.split('/').collect();
+        if importer.language == LanguageId::Go {
+            // Only the standard library has no dot in the first step; a package
+            // is a directory, or is declared under another name.
+            let last = steps[steps.len() - 1];
+            return (steps.len() > 1 && self.paths.get(last).is_some_and(Option::is_none))
+                || (steps[0].contains('.') && self.declared.contains(name));
+        }
+        if matches!(steps[0], "crate" | "self" | "super") || self.declared.contains(steps[0]) {
+            return true;
+        }
+        if importer.language == LanguageId::Rust && self.names.contains(steps[0]) {
+            return true;
+        }
+        // `com` or `System` alone says nothing where names start that widely.
+        let needed = match importer.language {
+            LanguageId::Java | LanguageId::Kotlin | LanguageId::CSharp | LanguageId::Php => {
+                steps.len().min(2)
+            }
+            _ => 1,
+        };
+        (needed..=steps.len()).any(|count| {
+            let part = steps[..count].join("/");
+            self.declared.contains(&part)
+                || self
+                    .paths
+                    .get(&part)
+                    .is_some_and(|only| only.as_ref() != Some(&importer.relative_path))
+        })
+    }
+
+    /// Whether `file` itself shows that the name at `start` is not the
+    /// project's. `name` is the renamed symbol's.
+    fn goes_elsewhere(
+        &self,
+        file: &IndexedFile,
+        imports: &Imports<'_>,
+        name: &str,
+        start: usize,
+    ) -> bool {
+        if !imports_bind_names(&file.language) {
+            return false;
+        }
+        // `Some(own)` when imports in this file bind `word`.
+        let bound = |word: &str| {
+            let mut bindings = imports
+                .iter()
+                .filter(|(_, statement)| {
+                    let statement = &file.content[statement.clone()];
+                    // `using A.B;` opens a namespace and binds no name.
+                    binds(statement, word)
+                        && (file.language != LanguageId::CSharp || statement.contains(&b'='))
+                })
+                .peekable();
+            bindings.peek()?;
+            Some(bindings.any(|(reference, statement)| {
+                if file.content[statement.clone()].starts_with(b"from .") {
+                    return true;
+                }
+                let text = file
+                    .content
+                    .get(reference.byte_range.0 as usize..reference.byte_range.1 as usize)
+                    .map(String::from_utf8_lossy)
+                    .unwrap_or_default();
+                let spec = match &reference.qualified_name {
+                    Some(path) => path.as_str(),
+                    None if text.contains(['/', '\\', ':', '.']) => text.as_ref(),
+                    None => reference.name.as_str(),
+                };
+                self.could_hold(file, spec, word)
+            }))
+        };
+        let in_import = imports
+            .iter()
+            .any(|(_, statement)| statement.contains(&start));
+        let Some((root, by_path)) = qualifier(file, start).filter(|_| !in_import) else {
+            // Go imports bind package names, never a bare function or type.
+            return file.language != LanguageId::Go && bound(name) == Some(false);
+        };
+        if matches!(
+            root.as_str(),
+            "crate"
+                | "$crate"
+                | "self"
+                | "super"
+                | "this"
+                | "$this"
+                | "Self"
+                | "cls"
+                | "base"
+                | "parent"
+                | "static"
+        ) {
+            return false;
+        }
+        if self.target_is_extension {
+            return false;
+        }
+        if let Some(own) = bound(&root) {
+            return !own;
+        }
+        let text = String::from_utf8_lossy(&file.content);
+        let loaded = |line: &str| line.contains("require(") || line.contains("import(");
+        if root.is_empty() {
+            // The result of an expression has no free functions.
+            let before = text.get(..start).unwrap_or_default();
+            let line = before.rsplit('\n').next().unwrap_or_default();
+            return !by_path && !self.target_is_member && !loaded(line);
+        }
+        let original = file.alias_map.get(&root).unwrap_or(&root);
+        // A variable holds the function only if it is given it.
+        let given = file.symbols.iter().any(|symbol| {
+            symbol.name == root
+                && is_value(symbol)
+                && file
+                    .content
+                    .get(symbol.byte_range.0 as usize..symbol.byte_range.1 as usize)
+                    .is_some_and(|declaration| binds(declaration, name))
+        }) || text
+            .match_indices(&format!("{root}.{name}"))
+            .any(|(at, found)| {
+                let after = text[at + found.len()..].trim_start();
+                after.starts_with('=') && !after.starts_with("==")
+            });
+        if given
+            || self.names.contains(original)
+            || text
+                .lines()
+                .any(|line| loaded(line) && binds(line.as_bytes(), &root))
+        {
+            return false;
+        }
+        // A single capital is a type parameter; any value may hold a member, a
+        // property written like a type included.
+        let property = || {
+            text.match_indices(&root).any(|(at, _)| {
+                (at == 0 || text[..at].ends_with([' ', '\t', '\n']))
+                    && text[at + root.len()..]
+                        .trim_start()
+                        .starts_with(['{', '=', ';'])
+            })
+        };
+        let type_like = root.len() > 1
+            && root.starts_with(char::is_uppercase)
+            && !self.values.contains(&root)
+            && !property();
+        by_path && root.len() > 1 || type_like || !by_path && !self.target_is_member
+    }
+}
+
+/// A variable, or a constant that is not written like a type.
+fn is_value(symbol: &SymbolRecord) -> bool {
+    symbol.kind == SymbolKind::Variable
+        || symbol.kind == SymbolKind::Constant
+            && symbol.name.starts_with(|c: char| c.is_lowercase())
+}
+
+/// `path` with every language's separator as `/`.
+fn slashed(path: &str) -> String {
+    path.replace("::", "/").replace(['.', '\\'], "/")
 }
 
 /// The MCP dry-run presentation, reusable by the embedded preview after its
@@ -411,6 +822,1074 @@ pub(crate) fn render_rename_preview(
         lines.extend(plan.uncertain_lines.iter().cloned());
     }
     lines.join("\n")
+}
+
+#[cfg(all(test, feature = "server"))]
+mod library_call_tests {
+    use crate::domain::index::LanguageId;
+    use crate::live_index::LiveIndex;
+    use crate::live_index::store::IndexedFile;
+    use crate::protocol::edit::{BatchRenameInput, execute_batch_rename};
+
+    /// A `^` marks an occurrence that must be renamed; `listed` are the
+    /// `path:line` sites that must be shown as uncertain and left alone. The
+    /// first file defines the name.
+    struct Case {
+        name: &'static str,
+        files: &'static [(&'static str, &'static str)],
+        listed: &'static [&'static str],
+    }
+
+    const CASES: &[Case] = &[
+        Case {
+            name: "Command",
+            files: &[(
+                "g/exec.go",
+                r#"package g
+import "os/exec"
+func ^Command(n string) string { return n }
+func run() {
+	_ = ^Command("own")
+	exec.Command("lib")
+}
+"#,
+            )],
+            listed: &["g/exec.go:6"],
+        },
+        Case {
+            name: "New",
+            files: &[
+                (
+                    "errors/errors.go",
+                    r#"package errors
+func ^New(s string) error { return nil }
+"#,
+                ),
+                (
+                    "main.go",
+                    r#"package main
+import "errors"
+func f() { errors.New("x") }
+"#,
+                ),
+            ],
+            listed: &["main.go:3"],
+        },
+        Case {
+            name: "dumps",
+            files: &[(
+                "app/json.py",
+                r#"def ^dumps(x):
+    return x
+
+def run():
+    import json
+    json.dumps(1)
+    ^dumps(2)
+"#,
+            )],
+            listed: &["app/json.py:6"],
+        },
+        Case {
+            name: "dumps",
+            files: &[
+                (
+                    "util.py",
+                    r#"def ^dumps(x):
+    return x
+"#,
+                ),
+                (
+                    "main.py",
+                    r#"from json import dumps
+dumps(1)
+"#,
+                ),
+                (
+                    "own.py",
+                    r#"import json
+import util
+import util as u
+json.dumps(1)
+util.^dumps(2)
+u.^dumps(3)
+"#,
+                ),
+                (
+                    "many.py",
+                    r#"from util import (
+    ^dumps,
+)
+^dumps(4)
+"#,
+                ),
+            ],
+            listed: &["main.py:1", "main.py:2", "own.py:4"],
+        },
+        Case {
+            name: "join",
+            files: &[
+                (
+                    "util.ts",
+                    r#"export function ^join(a: string) { return a; }
+"#,
+                ),
+                (
+                    "main.ts",
+                    r#"import path from "path";
+import * as u from "./util";
+import { ^join } from "./util";
+export function run() {
+  path.join("a");
+  ["a"].join(",");
+  u.^join("b");
+  ^join("c");
+}
+"#,
+                ),
+            ],
+            listed: &["main.ts:5", "main.ts:6"],
+        },
+        Case {
+            name: "read",
+            files: &[
+                (
+                    "src/util.rs",
+                    r#"pub fn ^read(p: u32) {}
+"#,
+                ),
+                (
+                    "src/lib.rs",
+                    r#"mod util;
+use std::fs;
+use crate::util::^read;
+fn f(p: u32) {
+    fs::read(p);
+    std::fs::read(p);
+    util::^read(p);
+    crate::util::^read(p);
+    ^read(p);
+}
+"#,
+                ),
+            ],
+            listed: &["src/lib.rs:5", "src/lib.rs:6"],
+        },
+        Case {
+            name: "max",
+            files: &[
+                (
+                    "src/lib.rs",
+                    r#"pub fn ^max(a: u32, b: u32) -> u32 { a + b }
+"#,
+                ),
+                (
+                    "src/other.rs",
+                    r#"use std::cmp::max;
+fn f() { max(1, 2); }
+"#,
+                ),
+            ],
+            listed: &["src/other.rs:1", "src/other.rs:2"],
+        },
+        Case {
+            name: "format",
+            files: &[
+                (
+                    "com/acme/core/Util.java",
+                    r#"package com.acme.core;
+public class Util {
+  public static void ^format(int x) {}
+}
+"#,
+                ),
+                (
+                    "Main.java",
+                    r#"import com.acme.core.Util;
+class Main {
+  void f() {
+    Util.^format(1);
+    String.format("a");
+  }
+}
+"#,
+                ),
+            ],
+            listed: &["Main.java:5"],
+        },
+        Case {
+            name: "Combine",
+            files: &[
+                (
+                    "Util.cs",
+                    r#"namespace Acme {
+  public class Util {
+    public static void ^Combine() {}
+  }
+}
+"#,
+                ),
+                (
+                    "Main.cs",
+                    r#"using System.IO;
+using U = Acme.Util;
+class Main {
+  void F() {
+    U.^Combine();
+    Acme.Util.^Combine();
+    Path.Combine();
+  }
+}
+"#,
+                ),
+            ],
+            listed: &["Main.cs:7"],
+        },
+        Case {
+            name: "Run",
+            files: &[
+                (
+                    "core/core.go",
+                    r#"package core
+func ^Run() {}
+"#,
+                ),
+                (
+                    "main.go",
+                    r#"package main
+import "m/core"
+func f() { core.^Run() }
+"#,
+                ),
+                (
+                    "alias.go",
+                    r#"package main
+import c "m/core"
+func g() { c.^Run() }
+"#,
+                ),
+                (
+                    "dot.go",
+                    r#"package main
+import . "m/core"
+func h() { ^Run() }
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "listen",
+            files: &[(
+                "s.go",
+                r#"package p
+type server struct{}
+func (s *server) ^listen() {}
+func (s *server) run() { s.^listen() }
+"#,
+            )],
+            listed: &[],
+        },
+        Case {
+            name: "parse",
+            files: &[
+                (
+                    "pkg/util.py",
+                    r#"def ^parse():
+    pass
+"#,
+                ),
+                (
+                    "pkg/__init__.py",
+                    r#"from .util import ^parse
+"#,
+                ),
+                (
+                    "main.py",
+                    r#"import pkg
+from pkg import ^parse
+pkg.^parse()
+^parse()
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "make",
+            files: &[
+                (
+                    "util.py",
+                    r#"class Foo:
+    @classmethod
+    def ^make(cls):
+        cls.^make()
+"#,
+                ),
+                (
+                    "main.py",
+                    r#"from util import Foo as F
+F.^make()
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "create",
+            files: &[
+                (
+                    "models.py",
+                    r#"class User:
+    def ^create():
+        pass
+"#,
+                ),
+                (
+                    "main.py",
+                    r#"import models
+models.User.^create()
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "parse",
+            files: &[
+                (
+                    "src/inner.rs",
+                    r#"pub fn ^parse() {}
+"#,
+                ),
+                (
+                    "src/lib.rs",
+                    r#"pub mod inner;
+pub use inner::^parse;
+pub fn f() { crate::^parse(); }
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "make",
+            files: &[(
+                "src/lib.rs",
+                r#"pub fn ^make() {}
+pub fn f() { self::^make(); }
+"#,
+            )],
+            listed: &[],
+        },
+        Case {
+            name: "new",
+            files: &[
+                (
+                    "src/w.rs",
+                    r#"pub struct Widget;
+impl Widget {
+    pub fn ^new() -> Self { Widget }
+}
+"#,
+                ),
+                (
+                    "src/lib.rs",
+                    r#"mod w;
+use w::Widget as W;
+fn f() { W::^new(); }
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "new",
+            files: &[
+                (
+                    "src/w.rs",
+                    r#"pub struct Widget;
+impl Widget {
+    pub fn ^new() -> Self { Widget }
+}
+"#,
+                ),
+                (
+                    "src/lib.rs",
+                    r#"mod w;
+use w::Widget;
+fn f() { Widget::^new(); }
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "read",
+            files: &[
+                ("src/util.rs", "pub fn ^read(p: u32) {}\n"),
+                (
+                    "src/lib.rs",
+                    r#"mod util;
+use std::fs as files;
+fn f() { files::read("x"); }
+"#,
+                ),
+            ],
+            listed: &["src/lib.rs:3"],
+        },
+        Case {
+            name: "Widget",
+            files: &[
+                (
+                    "src/lib.rs",
+                    r#"pub struct ^Widget;
+"#,
+                ),
+                (
+                    "src/main.rs",
+                    r#"use crate::^Widget;
+fn make() -> ^Widget {
+    todo!()
+}
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "f",
+            files: &[(
+                "Outer.java",
+                r#"class Outer {
+  static class Inner {
+    static void ^f() {}
+  }
+  void g() { Outer.Inner.^f(); }
+}
+"#,
+            )],
+            listed: &[],
+        },
+        Case {
+            name: "dumps",
+            files: &[
+                (
+                    "util.py",
+                    r#"def ^dumps(x):
+    return x
+"#,
+                ),
+                (
+                    "main.py",
+                    r#"import util as u
+u.^dumps(1)
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "dumps",
+            files: &[
+                (
+                    "util.py",
+                    r#"def ^dumps(x):
+    return x
+"#,
+                ),
+                (
+                    "main.py",
+                    r#"try:
+    from fast import ^dumps
+except ImportError:
+    from util import ^dumps
+^dumps(1)
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "dumps",
+            files: &[
+                (
+                    "util.py",
+                    r#"def ^dumps(x):
+    return x
+"#,
+                ),
+                (
+                    "main.py",
+                    r#"import json as j
+j.dumps(1)
+"#,
+                ),
+            ],
+            listed: &["main.py:2"],
+        },
+        Case {
+            name: "parse",
+            files: &[
+                (
+                    "src/pkg/impl.py",
+                    r#"def ^parse(x):
+    return x
+"#,
+                ),
+                (
+                    "src/pkg/__init__.py",
+                    r#"from .impl import ^parse
+"#,
+                ),
+                (
+                    "tests/test_a.py",
+                    r#"from pkg import ^parse
+^parse(1)
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "parse",
+            files: &[
+                (
+                    "pkg/__init__.py",
+                    r#"def ^parse(x):
+    return x
+"#,
+                ),
+                (
+                    "pkg/b.py",
+                    r#"from . import ^parse
+^parse(1)
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "parse",
+            files: &[
+                (
+                    "pkg/impl.py",
+                    r#"def ^parse(x):
+    return x
+"#,
+                ),
+                (
+                    "pkg/api.py",
+                    r#"from .impl import ^parse
+"#,
+                ),
+                (
+                    "main.py",
+                    r#"from pkg import api
+api.^parse(1)
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "join",
+            files: &[
+                (
+                    "util.js",
+                    r#"function ^join(a) { return a; }
+module.exports = { ^join };
+"#,
+                ),
+                (
+                    "main.js",
+                    r#"const helpers = require("./util");
+helpers.^join(1);
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "join",
+            files: &[
+                (
+                    "util.ts",
+                    r#"export function ^join(a: string) { return a; }
+"#,
+                ),
+                (
+                    "index.ts",
+                    r#"export * from "./util";
+"#,
+                ),
+                (
+                    "main.ts",
+                    r#"import * as db from "./index";
+db.^join("a");
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "join",
+            files: &[
+                (
+                    "util.ts",
+                    r#"export function ^join(a: string) { return a; }
+"#,
+                ),
+                (
+                    "main.ts",
+                    r#"function f() {
+  const parts = ["a"];
+  parts.join(",");
+  ["a"].join(",");
+}
+"#,
+                ),
+            ],
+            listed: &["main.ts:3", "main.ts:4"],
+        },
+        Case {
+            name: "new",
+            files: &[
+                (
+                    "src/stack.rs",
+                    r#"pub struct Stack<T>(T);
+impl<T: Default> Stack<T> {
+    pub fn ^new() -> Self { todo!() }
+}
+"#,
+                ),
+                (
+                    "src/main.rs",
+                    r#"mod stack;
+use stack::Stack;
+fn f() { Stack::<i32>::^new(); }
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "f",
+            files: &[
+                (
+                    "a.hpp",
+                    r#"namespace acme::core {
+void ^f() {}
+}
+"#,
+                ),
+                (
+                    "b.cpp",
+                    r#"#include "a.hpp"
+void g() { acme::core::^f(); }
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "f",
+            files: &[
+                (
+                    "src/com/acme/Outer.java",
+                    r#"package com.acme;
+public class Outer {
+    public static class Inner {
+        public static void ^f() {}
+    }
+}
+"#,
+                ),
+                (
+                    "src/com/acme/b/Main.java",
+                    r#"package com.acme.b;
+import com.acme.Outer.Inner;
+class Main {
+    void g() { Inner.^f(); }
+}
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "Run",
+            files: &[
+                (
+                    "foo.go",
+                    r#"package foo
+func ^Run() {}
+"#,
+                ),
+                (
+                    "cmd/main.go",
+                    r#"package main
+import "github.com/x/go-foo"
+func main() { foo.^Run() }
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "Make",
+            files: &[
+                (
+                    "g/a.go",
+                    r#"package g
+func ^Make() {}
+"#,
+                ),
+                (
+                    "main.go",
+                    r#"package main
+import (
+	"fmt"
+	"example.com/app/g"
+)
+func main() {
+	g.^Make()
+	fmt.Make()
+}
+"#,
+                ),
+            ],
+            listed: &["main.go:8"],
+        },
+        Case {
+            name: "make",
+            files: &[
+                (
+                    "app/Util.php",
+                    r#"<?php
+namespace App;
+class Util {
+    public static function ^make() {}
+}
+"#,
+                ),
+                (
+                    "main.php",
+                    r#"<?php
+use App\Util as U;
+U::^make();
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "parse",
+            files: &[
+                (
+                    "parse.rb",
+                    r#"def ^parse(x)
+  x
+end
+"#,
+                ),
+                (
+                    "main.rb",
+                    r#"require_relative "parse"
+^parse(1)
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "format",
+            files: &[
+                (
+                    "util.rb",
+                    r#"class Util
+  def self.^format(x)
+    x
+  end
+end
+"#,
+                ),
+                (
+                    "main.rb",
+                    r#"require_relative "util"
+Util.^format(1)
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "join",
+            files: &[
+                (
+                    "util.ts",
+                    "export function ^join(a: string) { return a; }\n",
+                ),
+                (
+                    "main.ts",
+                    r#"import { ^join } from "./util";
+const api = { ^join };
+api.^join("a");
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "dumps",
+            files: &[(
+                "main.py",
+                r#"from json import dumps as _dumps
+def ^dumps(x):
+    return _dumps(x)
+^dumps(1)
+"#,
+            )],
+            listed: &[],
+        },
+        Case {
+            name: "Error",
+            files: &[(
+                "src/main.rs",
+                r#"use std::io::{self, Error as IoError};
+pub enum ^Error { Io(IoError) }
+fn f() -> ^Error { todo!() }
+"#,
+            )],
+            listed: &[],
+        },
+        Case {
+            name: "Parse",
+            files: &[
+                (
+                    "Json.cs",
+                    r#"namespace App;
+public static class Json {
+    public static void ^Parse() {}
+}
+"#,
+                ),
+                (
+                    "Main.cs",
+                    r#"using Newtonsoft.Json;
+class M {
+    void F() { Json.^Parse(); }
+}
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "evict",
+            files: &[
+                (
+                    "Cache.java",
+                    r#"class Cache {
+    void ^evict() {}
+}
+"#,
+                ),
+                (
+                    "Main.java",
+                    r#"class Main {
+    static final Cache CACHE = new Cache();
+    void f() { CACHE.^evict(); }
+}
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "FindActive",
+            files: &[
+                (
+                    "Repo.cs",
+                    r#"public class Repo {
+    public void ^FindActive() {}
+}
+"#,
+                ),
+                (
+                    "Main.cs",
+                    r#"class M {
+    Repo Users { get; set; }
+    void F() { Users.^FindActive(); }
+}
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "Save",
+            files: &[
+                (
+                    "db/db.go",
+                    r#"package db
+type Store struct{}
+func (s *Store) ^Save() {}
+"#,
+                ),
+                (
+                    "main.go",
+                    r#"package main
+var DB = New()
+func f() { DB.^Save() }
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "read",
+            files: &[
+                (
+                    "src/util.rs",
+                    r#"pub fn ^read() {}
+"#,
+                ),
+                (
+                    "src/lib.rs",
+                    r#"mod util;
+macro_rules! go {
+    () => { $crate::util::^read() };
+}
+fn f() { crate::util::^read(); }
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "parse",
+            files: &[
+                (
+                    "util.dart",
+                    r#"void ^parse() {}
+"#,
+                ),
+                (
+                    "main.dart",
+                    r#"import 'util.dart' as u;
+void main() { u.^parse(); }
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "GetTenantId",
+            files: &[
+                (
+                    "Ext.cs",
+                    r#"public static class Ext {
+    public static string ^GetTenantId(this HttpContext c) { return null; }
+}
+"#,
+                ),
+                (
+                    "Home.cs",
+                    r#"using Microsoft.AspNetCore.Mvc;
+class Home : Controller {
+    void F() { HttpContext.^GetTenantId(); }
+}
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "save",
+            files: &[(
+                "db.py",
+                r#"class Database:
+    def ^save(self):
+        pass
+
+DB = Database()
+DB.^save()
+"#,
+            )],
+            listed: &[],
+        },
+    ];
+
+    #[test]
+    fn only_hits_that_lead_to_the_target_are_written() {
+        let mut wrong = Vec::new();
+        for case in CASES {
+            let label = format!("{} in {}", case.name, case.files[0].0);
+            let dir = tempfile::tempdir().unwrap();
+            let handle = LiveIndex::empty();
+            for (path, marked) in case.files {
+                let source = marked.replace('^', "");
+                let full = dir.path().join(path);
+                std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+                std::fs::write(full, &source).unwrap();
+                let extension = path.rsplit('.').next().unwrap();
+                let language = LanguageId::from_extension(extension).unwrap();
+                let parsed = crate::parsing::process_file(path, source.as_bytes(), language);
+                handle.update_file(
+                    path.to_string(),
+                    IndexedFile::from_parse_result(parsed, source.into_bytes()),
+                );
+            }
+            let mut input = BatchRenameInput {
+                project: None,
+                path: case.files[0].0.to_string(),
+                name: case.name.to_string(),
+                new_name: "renamed_x".to_string(),
+                kind: None,
+                symbol_line: None,
+                dry_run: Some(true),
+                idempotency_key: None,
+                code_only: None,
+                working_directory: None,
+            };
+            let preview = match execute_batch_rename(&handle, dir.path(), None, &input) {
+                Ok((preview, _)) => preview,
+                Err(error) => {
+                    wrong.push(format!("{label}: {error}"));
+                    continue;
+                }
+            };
+            let mut listed: Vec<&str> = preview
+                .split_once("Uncertain matches")
+                .map(|(_, uncertain)| {
+                    uncertain
+                        .lines()
+                        .filter_map(|line| line.strip_prefix("  "))
+                        .filter_map(|line| line.split_whitespace().next())
+                        .collect()
+                })
+                .unwrap_or_default();
+            listed.sort_unstable();
+            if listed != case.listed {
+                wrong.push(format!("{label}: listed {listed:?}\n{preview}"));
+            }
+
+            input.dry_run = None;
+            if let Err(error) = execute_batch_rename(&handle, dir.path(), None, &input) {
+                wrong.push(format!("{label}: {error}"));
+                continue;
+            }
+            for (path, marked) in case.files {
+                let expected = marked.replace(&format!("^{}", case.name), "renamed_x");
+                let written = std::fs::read_to_string(dir.path().join(path)).unwrap();
+                if written != expected {
+                    wrong.push(format!("{label}: {path}\n{written}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 }
 
 #[cfg(test)]
