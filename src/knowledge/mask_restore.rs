@@ -655,7 +655,7 @@ impl Restorer<'_> {
                 Some(Place {
                     old,
                     first,
-                    last: news.last().unwrap_or(first),
+                    last: news.next_back().unwrap_or(first),
                 })
             }));
         }
