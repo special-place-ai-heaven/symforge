@@ -2177,6 +2177,7 @@ pub(crate) fn execute_op_on_generation_until(
             return Err(error);
         }
     };
+    notes.extend(index.and_then(|shared| shared.pending_note()));
     let paths = paths.into_inner();
     if let SourceReceipt::Project { project } = &mut receipt
         && !paths.is_empty()

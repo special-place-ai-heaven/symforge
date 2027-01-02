@@ -432,6 +432,8 @@ where
         .cloned()
         .collect();
 
+    // Taken before the scout: only these can be settled by its absence.
+    let unsettled: HashSet<String> = shared.pending_paths().into_iter().collect();
     let previous_plan = shared.scout_plan();
     let previous_entries = previous_plan
         .as_ref()
@@ -489,6 +491,7 @@ where
                 if previous_entries.get(&relative_path) == Some(entry)
                     && !transient_paths.contains(&relative_path)
                     && !withheld.contains(&relative_path)
+                    && !unsettled.contains(&relative_path)
                 {
                     return None;
                 }
@@ -501,6 +504,16 @@ where
             .filter(|(path, _)| !fresh_paths.contains(path.as_str()))
             .map(|(path, entry)| (path.clone(), entry.clone()))
             .collect();
+
+        if previous_plan.is_some() {
+            shared.mark_pending(
+                fence_gen,
+                changed_entries
+                    .iter()
+                    .map(|(path, _, _)| path.as_str())
+                    .filter(|path| !transient_paths.contains(*path) && !withheld.contains(*path)),
+            );
+        }
 
         let mut repairs_applied = 0usize;
         let (mut admitted, mut already_current) = (0usize, 0usize);
@@ -516,6 +529,7 @@ where
                 && shared.read().reflects_scouted_entry(entry)
             {
                 already_current += 1;
+                shared.settle_pending(&relative_path);
                 continue;
             }
             admitted += 1;
@@ -613,6 +627,14 @@ where
                 fresh_plan.entries.push(expected_entry);
                 fresh_plan.coverage = crate::domain::CoverageStatus::Degraded;
                 retained_removal = true;
+            }
+        }
+
+        if complete {
+            for path in unsettled.iter().filter(|path| !fresh_paths.contains(*path)) {
+                if !shared.read().files.contains_key(path.as_str()) {
+                    shared.settle_pending(path);
+                }
             }
         }
 
@@ -1136,6 +1158,13 @@ pub(crate) fn process_events(
         )
     });
 
+    shared.mark_pending(
+        expected_gen,
+        pending_paths
+            .iter()
+            .map(|(_, pending)| pending.relative_path.as_str()),
+    );
+
     for (definitely_missing, pending) in pending_paths {
         if should_stop() {
             break;
@@ -1154,6 +1183,9 @@ pub(crate) fn process_events(
                     &pending.absolute_path,
                     fence,
                 );
+                if !matches!(removal, crate::live_index::store::FencedRemoval::Rejected) {
+                    shared.settle_pending(&pending.relative_path);
+                }
                 if matches!(removal, crate::live_index::store::FencedRemoval::Removed(_))
                     && authority
                         .observe_removal(observer, &pending.relative_path)
@@ -1201,6 +1233,9 @@ pub(crate) fn process_events(
                         &pending.absolute_path,
                         fence,
                     );
+                    if !matches!(removal, crate::live_index::store::FencedRemoval::Rejected) {
+                        shared.settle_pending(&pending.relative_path);
+                    }
                     if matches!(removal, crate::live_index::store::FencedRemoval::Removed(_))
                         && authority
                             .observe_removal(observer, &pending.relative_path)
@@ -4781,6 +4816,90 @@ mod tests {
             index.get_file("src/weird\\name.rs").is_none(),
             "the deleted backslash file must leave the index"
         );
+    }
+
+    #[test]
+    fn a_burst_is_reported_as_catching_up_until_it_is_published() {
+        use crate::live_index::store::LiveIndex;
+
+        let dir = tempfile::TempDir::new().expect("root");
+        let changed = create_test_source(dir.path(), "src/lib.rs", b"pub fn seed() {}\n");
+        let shared = LiveIndex::load(dir.path()).expect("cold load");
+        std::fs::write(&changed, "pub fn seed_two() {}\n").expect("change");
+        let first = create_test_source(dir.path(), "src/one.rs", b"pub fn one() {}\n");
+        let second = create_test_source(dir.path(), "src/two.rs", b"pub fn two() {}\n");
+        let observer =
+            crate::live_index::index_lifecycle::activation::project_source_authority(dir.path())
+                .register_observer();
+        let events = [changed, first, second]
+            .into_iter()
+            .map(|path| DebouncedEvent {
+                event: notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+                    .add_path(path),
+                time: Instant::now(),
+            })
+            .collect();
+        let read_notes = std::cell::RefCell::new(Vec::new());
+        let should_stop = || {
+            if shared.pending_note().is_some() {
+                let read = crate::codemode::execute_op_on_generation_until(
+                    crate::codemode::CodeReadOp::SearchSymbols,
+                    serde_json::json!({"query": "two"})
+                        .as_object()
+                        .expect("kwargs")
+                        .clone(),
+                    &Default::default(),
+                    &shared.published_generation(),
+                    &shared.published_source_set(),
+                    Some(dir.path()),
+                    "project",
+                    &|_| {},
+                    None,
+                    None,
+                    Some(&shared),
+                    None,
+                );
+                read_notes
+                    .borrow_mut()
+                    .push(read.ok().expect("read").notes.join("\n"));
+            }
+            false
+        };
+
+        process_events(
+            events,
+            dir.path(),
+            &shared,
+            &mut HashMap::new(),
+            &Arc::new(Mutex::new(WatcherInfo::default())),
+            &should_stop,
+            shared.current_project_generation(),
+            observer,
+        );
+
+        let read_notes = read_notes.into_inner();
+        assert!(
+            read_notes
+                .first()
+                .is_some_and(|note| note.contains("catching up: 3 changed")),
+            "{read_notes:?}"
+        );
+        assert_eq!(shared.pending_note(), None);
+    }
+
+    #[test]
+    fn a_sweep_retries_a_pending_path_its_plan_already_records() {
+        use crate::live_index::store::LiveIndex;
+
+        let dir = tempfile::TempDir::new().expect("root");
+        create_test_source(dir.path(), "src/lib.rs", b"pub fn seed() {}\n");
+        let shared = LiveIndex::load(dir.path()).expect("cold load");
+        reconcile_stale_files(dir.path(), &shared);
+        shared.mark_pending(shared.current_project_generation(), ["src/lib.rs"]);
+
+        reconcile_stale_files(dir.path(), &shared);
+
+        assert_eq!(shared.pending_note(), None);
     }
 
     #[test]

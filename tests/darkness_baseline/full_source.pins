@@ -48,7 +48,7 @@ c2446598216f6c1fcb2191bd63cffb7a0baf053f19960da7712e7a7969d02d77  cli/update.rs
 
 1aaefff51da5761b6d7bba38ea59e2c2cfa78dc4beee11246042ba6ea600d604  cli/version.rs
 
-a00305b09884e0671b41b93264c29f0da4fce781625a940e3f4dd1f40a2075ec  codemode/backend.rs
+0c6a84ea0a7f0b55682c65e0a374283e273afbb68dedf8f3a96f293d53572da4  codemode/backend.rs
 
 91b79ec8c8c81a9c07607e1d5f32ac30319aa3d43115bb783a2d50224ca3b7c3  codemode/catalog.rs
 
@@ -434,9 +434,9 @@ b0e3a5239865a01c71bf69e363602049da021309b1b29632c65c7927075eebf4  live_index/ran
 
 0bac0bb7310302f5eb236f0808e2dde19d6b1bf25d54839a368196a203eb7c3f  live_index/search.rs
 
-d3bfa8f6876d743dd4222f992e2f76a703183ca4c99e08ad5c7b7ec43970499b  live_index/single_file.rs
+1d084a6b64d0c8a329c4b583ae950ac816d3dd8dc2a2f11f5c63c4066958f7ef  live_index/single_file.rs
 
-ae7a22d95423a5e3882d7a3c9fa410d92491dc63a0772380ced235e9c1bfebce  live_index/store.rs
+cf73753a345c49008906fbd922eedfa58388b9341c5737a676d497d5d2e9d103  live_index/store.rs
 
 3fd6cdd0e722f7b740cbd32e04367b21f5506533235297208b1780a76f40a8e5  live_index/trigram.rs
 
@@ -607,7 +607,7 @@ de22a5e3f7c6594577388df3d08db47c06717faa75816f788d71f58e370e6ca1  protocol/stdio
 
 ea8af001eb43ac3050dac1b976cfe2046206f862f17c70decb3ce600e77c0ba1  protocol/tool_contract.rs
 
-c804694dfdc55ac19282da165d5c3ffa0773934479c211927ccaed42f32d210f  protocol/tools.rs
+db5dde2bd669ec4a08bcf66738d047ca0413f98a5efa1033adce1d1b0950cd4f  protocol/tools.rs
 
 0eb7dcca3abac8755b17029b1c5330405770e49b5535c7e5bba1947cd277b853  protocol/tools/tests/find_references.rs
 
@@ -697,7 +697,7 @@ ca58b3ddfe0f011feecf72aefef9c4df752bc7770bdb01028ca9d07d9e329c8a  stel/surface.r
 
 2c7a6157ca3e486722db91bce3576d477eb9f0090b369d79017e9e13e8ca60d1  version_registry.rs
 
-740a6445544234fad66683818c3e3280aeeff892ff9e8e246432b278b8ad61be  watcher/mod.rs
+ff2cca667c44483009dd63ea66cf204f4d4fd42cc770e638819fb3bc439e7c0f  watcher/mod.rs
 
 45ad83473a0c9d3ceea9ee9b56fc194b65d65a3d288c0175eb2fde30d8bfc81c  watcher_state.rs
 
