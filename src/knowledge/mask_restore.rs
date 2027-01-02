@@ -330,6 +330,17 @@ fn paired_targets(old: &[u8], new: &[u8], on_line: &[&Segment]) -> Vec<Option<Ra
         }
         let old_runs = star_runs(old, &[]);
         let new_runs = star_runs(new, &[]);
+        let (first, last) = (on_line[0].cols.start, on_line[on_line.len() - 1].cols.end);
+        let mut places = starts_of(new, &old[first..last]);
+        if let (Some(at), None) = (places.next(), places.next()) {
+            let targets: Vec<Range<usize>> = on_line
+                .iter()
+                .map(|segment| at + segment.cols.start - first..at + segment.cols.end - first)
+                .collect();
+            if targets.iter().all(|target| new_runs.contains(target)) {
+                return targets.into_iter().map(Some).collect();
+            }
+        }
         let old_keys = unique_anchors(
             old_runs
                 .iter()
@@ -372,6 +383,11 @@ fn paired_targets(old: &[u8], new: &[u8], on_line: &[&Segment]) -> Vec<Option<Ra
         .iter()
         .map(|segment| anchored(old, new, &segment.cols))
         .collect()
+}
+
+fn words(line: &[u8]) -> impl Iterator<Item = &[u8]> {
+    line.split(|byte| byte.is_ascii() && !byte.is_ascii_alphanumeric() && *byte != b'_')
+        .filter(|word| !word.is_empty())
 }
 
 fn line_anchor(prefix: &[u8]) -> Option<&[u8]> {
@@ -493,6 +509,18 @@ impl Restorer<'_> {
         }
     }
 
+    fn edited_in_place(&self, old: usize, new: usize) -> bool {
+        let on_line: Vec<&Segment> = self.on_line(old).map(|at| &self.segments[at]).collect();
+        let (old_text, new_text) = (self.old_line(old), self.new_line(new));
+        let runs = star_runs(new_text, &[]);
+        !on_line.is_empty()
+            && paired_targets(old_text, new_text, &on_line)
+                .iter()
+                .all(|target| target.as_ref().is_some_and(|cols| runs.contains(cols)))
+            && (new_text.ends_with(old_text)
+                || words(old_text).any(|word| words(new_text).any(|other| other == word)))
+    }
+
     fn hunk_pairs(
         &self,
         deleted: &[usize],
@@ -501,6 +529,9 @@ impl Restorer<'_> {
         if let ([old], [new]) = (deleted, inserted) {
             if self.filled.contains_key(new) {
                 return Ok(Vec::new());
+            }
+            if self.edited_in_place(*old, *new) {
+                return Ok(vec![(*old, *new)]);
             }
             let mut segments = self.on_line(*old);
             let new_text = self.new_line(*new);
@@ -865,6 +896,60 @@ mod tests {
         let current = b"KEY_A=fixture-first\n";
         let new = b"# *************\n";
         assert!(restore_masked_runs(current, &masks(current), new).is_err());
+    }
+
+    #[test]
+    fn mask_restore_keeps_a_value_when_other_text_on_its_line_changes() {
+        let stars = "*".repeat("fixture-first".len());
+        for (old, new) in [
+            ("fn a() { \"@\" }\n", "pub fn a() { \"@\" }\n"),
+            ("fn a() { \"@\" }\n", "fn b() { Some(\"@\") } // b\n"),
+            (
+                "char *a() { return \"@\"; }\n",
+                "static char *a() { return \"@\"; }\n",
+            ),
+            (
+                "fn a() { f(\"@\", \"@\") }\n",
+                "fn b() { f(\"@\", \"@\") }\n",
+            ),
+            (
+                "fn a() { f(\"@\", \"@\") }\n",
+                "fn a() { g(\"@\", \"@\") } // b\n",
+            ),
+        ] {
+            let current = old
+                .replacen('@', "fixture-first", 1)
+                .replace('@', "fixture-other");
+            let written = new
+                .replacen('@', "fixture-first", 1)
+                .replace('@', "fixture-other");
+            let restored = restore_masked_runs(
+                current.as_bytes(),
+                &masks(current.as_bytes()),
+                new.replace('@', &stars).as_bytes(),
+            )
+            .expect("the run is whole on its line")
+            .expect("the value was retained");
+            assert_eq!(restored, written.as_bytes(), "{new}");
+        }
+    }
+
+    #[test]
+    fn mask_restore_refuses_a_cut_grown_or_moved_run_on_an_edited_line() {
+        let current = b"fn a() { \"fixture-first\" }\n";
+        let stars = "*".repeat("fixture-first".len());
+        for new in [
+            format!("pub fn a() {{ \"{}\" }}\n", &stars[1..]),
+            format!("pub fn a() {{ \"{stars}**\" }}\n"),
+            format!("pub fn a() {{ \"{}x{}\" }}\n", &stars[..6], &stars[6..]),
+            format!("pub fn a() {{ b }}\n// a \"{stars}\"\n"),
+            format!("pub fn a() {{ f(\"{stars}\", \"{stars}\") }}\n"),
+        ] {
+            assert!(
+                restore_masked_runs(current, &masks(current), new.as_bytes()).is_err(),
+                "{new}"
+            );
+        }
     }
 
     #[test]
