@@ -196,15 +196,20 @@ pub(crate) fn current_project_evidence_set() -> Vec<ProjectEvidence> {
         .unwrap_or_default()
 }
 
-/// Put the secrets headline a `status` or `health` render led with on the
-/// in-scope evidence, so `structuredContent` and the daemon receipt carry it.
-/// No-op outside a dispatch scope or when no evidence is in scope.
-pub fn record_secrets_warning(publication_generation: u64, warning: Option<String>) {
+/// Move the in-scope evidence to the publication a `status` or `health` body
+/// was rendered from, which can be newer than the one the call was seeded with,
+/// so `structuredContent` and the daemon receipt carry the secrets headline the
+/// body led with. No-op outside a dispatch scope or for another project.
+pub fn record_rendered_evidence(rendered: ProjectEvidence) {
     let _ = PROJECT_EVIDENCE.try_with(|cell| {
         if let Some(evidence) = cell.borrow_mut().project.as_mut()
-            && evidence.generation == publication_generation
+            && evidence.project_id == rendered.project_id
         {
-            evidence.secrets_warning = warning;
+            *evidence = ProjectEvidence {
+                project_name: std::mem::take(&mut evidence.project_name),
+                canonical_root: evidence.canonical_root.take(),
+                ..rendered
+            };
         }
     });
 }
@@ -433,7 +438,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn secrets_warning_requires_matching_publication_generation() {
+    async fn rendered_evidence_requires_the_same_project() {
         let evidence = ProjectEvidence {
             project_id: "repo".to_string(),
             project_name: "repo".to_string(),
@@ -449,17 +454,22 @@ mod tests {
             freshness: None,
         };
         with_project_evidence_scope(Some(evidence.clone()), async move {
-            record_secrets_warning(2, Some("other warning".to_string()));
+            record_rendered_evidence(ProjectEvidence {
+                project_id: "other".to_string(),
+                secrets_warning: Some("other warning".to_string()),
+                ..evidence.clone()
+            });
             assert_eq!(current_project_evidence().as_ref(), Some(&evidence));
 
-            let mut evidence = evidence;
-            record_secrets_warning(1, Some("current warning".to_string()));
-            evidence.secrets_warning = Some("current warning".to_string());
-            assert_eq!(current_project_evidence().as_ref(), Some(&evidence));
-
-            record_secrets_warning(1, None);
-            evidence.secrets_warning = None;
-            assert_eq!(current_project_evidence().as_ref(), Some(&evidence));
+            for (generation, warning) in [(2, Some("current warning")), (3, None)] {
+                let rendered = ProjectEvidence {
+                    generation,
+                    secrets_warning: warning.map(str::to_string),
+                    ..evidence.clone()
+                };
+                record_rendered_evidence(rendered.clone());
+                assert_eq!(current_project_evidence(), Some(rendered));
+            }
         })
         .await;
     }

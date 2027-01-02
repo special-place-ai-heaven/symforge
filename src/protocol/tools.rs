@@ -5204,10 +5204,7 @@ impl SymForgeServer {
             worktree_misuse: Ok(self.worktree_misuse.current_window_count()),
             trailing,
         };
-        super::result_status::record_secrets_warning(
-            generation.publication_generation,
-            generation.live.secrets_headline(),
-        );
+        self.record_rendered_generation(&generation, generation.live.secrets_headline());
         format::render_health_report(&inputs, quarantine_window, &process)
     }
 
@@ -5644,6 +5641,21 @@ impl SymForgeServer {
             secrets_warning: None,
             freshness: None,
         })
+    }
+
+    /// Name the publication a `status` or `health` body was rendered from, and
+    /// the secrets headline it led with, on the evidence of this call.
+    fn record_rendered_generation(
+        &self,
+        generation: &crate::live_index::PublishedGeneration,
+        secrets_warning: Option<String>,
+    ) {
+        if let Some(evidence) = self.local_project_evidence_for_generation(generation) {
+            super::result_status::record_rendered_evidence(super::result_status::ProjectEvidence {
+                secrets_warning,
+                ..evidence
+            });
+        }
     }
 
     /// Capture one local publication for a response and overwrite the ambient
@@ -9572,10 +9584,7 @@ impl SymForgeServer {
         // override (T033 / FR-009) and the durable-ledger line (US3/T029) in
         // the same order for every host.
         let headline = published.live.secrets_headline();
-        super::result_status::record_secrets_warning(
-            published.publication_generation,
-            headline.clone(),
-        );
+        self.record_rendered_generation(&published, headline.clone());
         let body = crate::stel::runtime::render_status_body(
             request,
             crate::stel::runtime::StatusObservation {
@@ -15648,6 +15657,51 @@ mod tests {
             health.contains("index_id=index-"),
             "health should keep index identity assertable after reindex, got: {health}"
         );
+    }
+
+    #[tokio::test]
+    async fn secrets_warning_survives_a_publication_between_seed_and_render() {
+        let repo = TempDir::new().expect("temp repo");
+        let value = ["Qm7XkR2v", "Tz9WbN4p", "Ls8HdJ3c"].concat();
+        fs::write(
+            repo.path().join(".env"),
+            format!("{}={value}\n", ["DB_PASS", "WORD"].concat()),
+        )
+        .expect("secret file");
+        let index = crate::live_index::LiveIndex::load(repo.path()).expect("index");
+        let server = SymForgeServer::new(
+            index.clone(),
+            "late-publication".to_string(),
+            std::sync::Arc::new(parking_lot::Mutex::new(
+                crate::watcher::WatcherInfo::default(),
+            )),
+            Some(repo.path().to_path_buf()),
+            None,
+        );
+        for surface in ["status", "health"] {
+            let seed = server.local_project_evidence().expect("seed evidence");
+            let seeded = seed.generation;
+            index.set_freshness_status(crate::domain::FreshnessStatus::Current);
+            let (body, evidence) =
+                super::super::result_status::with_project_evidence_scope(Some(seed), async {
+                    let body = if surface == "status" {
+                        server.render_stel_status_body(&crate::stel::StelStatusRequest::default())
+                    } else {
+                        server
+                            .health(Parameters(super::HealthInput::default()))
+                            .await
+                    };
+                    let evidence = super::super::result_status::current_project_evidence()
+                        .expect("evidence in scope");
+                    (body, evidence)
+                })
+                .await;
+            assert!(evidence.generation > seeded, "{surface}: {evidence:?}");
+            let warning = evidence
+                .secrets_warning
+                .unwrap_or_else(|| panic!("{surface}: no secrets_warning: {body}"));
+            assert!(body.contains(&warning), "{surface}: {body}");
+        }
     }
 
     /// Health, compact health, and status carry the secret-dismissal COUNT and

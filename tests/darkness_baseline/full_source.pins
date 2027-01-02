@@ -584,7 +584,7 @@ b8dceeb914659e8d728ab2691a5f582110de7653f19da3c98f6447d3369e8249  protocol/repea
 
 c042f180c47c6427359bd160a86edcfae56e00b5d81ba49963b9711154bb30cc  protocol/resources.rs
 
-3f8198ad7a2f694c988ba3b612cf9e2472ed3344ef4454b8ce4c1b423c8723ec  protocol/result_status.rs
+a56d20135c8200b3ee988364b7af28f8b4c80d1b0ec7220f6d41616d3812b84f  protocol/result_status.rs
 
 4420dbf6ff80dd68ab0d7fc89db32b513009fcc93e68bd5e673cb38b8ff24bb3  protocol/search_format.rs
 
@@ -607,7 +607,7 @@ de22a5e3f7c6594577388df3d08db47c06717faa75816f788d71f58e370e6ca1  protocol/stdio
 
 ea8af001eb43ac3050dac1b976cfe2046206f862f17c70decb3ce600e77c0ba1  protocol/tool_contract.rs
 
-c804694dfdc55ac19282da165d5c3ffa0773934479c211927ccaed42f32d210f  protocol/tools.rs
+f7f7c56ee1bb26f0a87f9fc47ec4d50f7863d42be5dffe65ef2a219ced14ec62  protocol/tools.rs
 
 0eb7dcca3abac8755b17029b1c5330405770e49b5535c7e5bba1947cd277b853  protocol/tools/tests/find_references.rs
 
