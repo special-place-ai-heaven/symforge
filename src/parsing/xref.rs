@@ -997,12 +997,12 @@ fn extract_python_string_type_refs(
     out
 }
 
-/// Same-file free functions passed as values (`v.is_some_and(target)`).
+/// Same-file or imported free functions used as values (`v.is_some_and(target)`).
 ///
 /// `batch_rename` rewrites every hit, so anything doubtful is dropped: a name
 /// that the enclosing function also uses anywhere other than as a callee or a
 /// passed value may be a local binding there. Attributes, `macro_rules!`,
-/// `use` declarations, imported names and module names never count.
+/// `use` declarations and module names never count.
 fn extract_rust_fn_value_refs(
     root: &Node,
     source: &str,
@@ -1123,9 +1123,10 @@ fn extract_rust_fn_value_refs(
     passed
         .into_iter()
         .filter(|(scope, name, _)| {
-            fn_names.contains(name)
+            // Declared here or imported; both at once says nothing about which.
+            fn_names.contains(name) != imported.contains(name)
+                && name.starts_with(|c: char| c.is_lowercase() || c == '_')
                 && !mod_names.contains(name)
-                && !imported.contains(name)
                 && !doubtful.contains(&(*scope, *name))
         })
         .filter_map(|(_, name, node)| {
@@ -2594,9 +2595,17 @@ fn unrelated(foo: u32) -> u32 {
     }
 
     #[test]
-    fn test_rust_fn_value_ref_ignores_imported_and_module_names() {
+    fn test_rust_fn_value_ref_counts_imported_functions() {
+        let used = "use a::port;\nfn run() { listen(port); }\n";
+        assert_eq!(value_uses(used, "port"), 1);
+        let local = "use a::port;\nfn run(port: u32) { listen(port); }\n";
+        assert_eq!(value_uses(local, "port"), 0);
+    }
+
+    #[test]
+    fn test_rust_fn_value_ref_ignores_ambiguous_and_module_names() {
         for source in [
-            "use a::port;\nfn run() { listen(port); }\n",
+            "use a::port;\nfn port() {}\nfn run() { listen(port); }\n",
             "mod port {}\nfn port() {}\nfn run() { listen(port); }\n",
         ] {
             assert_eq!(value_uses(source, "port"), 0, "{source}");

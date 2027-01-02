@@ -428,7 +428,7 @@ fe062e58c7da2ce6def721e0ca804be49181b396bfa32d88cbd04d5720ffce60  live_index/kno
 
 e9bded0e817f58d773b483af7d58856c956096eb8f4ff71130bd3e47d7b3208f  live_index/qualified_usages.rs
 
-6d5f4c96f6315ae664bcdb876fcdfa09003c1c582a11e101e56bddebdf0bf9eb  live_index/query.rs
+18b9bf1eeb5d94809f3a545ec41da5d3612251d8f649eae2bdbfe49713df42b3  live_index/query.rs
 
 b0e3a5239865a01c71bf69e363602049da021309b1b29632c65c7927075eebf4  live_index/rank_signals.rs
 
@@ -516,7 +516,7 @@ f15d26dfcb229bb841f95c358317b0b252252da6113f31fb69919b86d03bd383  parsing/mod.rs
 
 e91318cd37319b48c3c87f95f6a6025069fdf301968e2c8fcee096c55c604091  parsing/resolver/rust.rs
 
-c2b13074e8fc61ae9331991a70627c68a46cf5ff2a11059b7d2b13a958c1e59a  parsing/xref.rs
+a0a2bfc607794a32c262fde00e95d66b8ab580033f1067e0947e36b2cc9efc4d  parsing/xref.rs
 
 374f930b5a2ee2847ac89db23adc8097048881d32e7f431b7f891feaacf233ed  parsing/xref/callable_values.rs
 

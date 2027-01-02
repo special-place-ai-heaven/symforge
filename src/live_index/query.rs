@@ -3251,6 +3251,15 @@ impl LiveIndex {
             return Vec::new();
         }
         let container = enclosing_container_type(file, target);
+        let linked: HashSet<&str> = self
+            .find_dependents_for_file(path)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        let in_library = |path: &str| {
+            let root = path.trim_start_matches("::").split("::").next();
+            matches!(root, Some("std" | "core" | "alloc"))
+        };
         let exact: HashSet<_> = exact
             .iter()
             .map(|(path, reference)| (*path, reference.byte_range))
@@ -3272,7 +3281,28 @@ impl LiveIndex {
             else {
                 return false;
             };
+            let by_receiver = is_receiver_method_call(ref_file, reference);
+            if !by_receiver {
+                let used = reference.qualified_name.as_deref().unwrap_or(name);
+                let root = used.split("::").next().unwrap_or(used);
+                let root = ref_file.alias_map.get(root).map_or(root, String::as_str);
+                if in_library(used)
+                    || ref_file.references.iter().any(|import| {
+                        import.kind == ReferenceKind::Import
+                            && import.name == root
+                            && import.qualified_name.as_deref().is_some_and(in_library)
+                    })
+                {
+                    return false;
+                }
+            }
             if let Some((target_type, generic)) = &container {
+                if by_receiver
+                    && !linked.contains(ref_path)
+                    && !file_mentions_type_token(ref_file, target_type, *generic)
+                {
+                    return false;
+                }
                 return !matches!(
                     classify_call_receiver(ref_file, reference, target_type, *generic),
                     ReceiverCheck::Contradicted
@@ -3286,7 +3316,7 @@ impl LiveIndex {
             match owner {
                 Some(owner) => !owner.starts_with(char::is_uppercase),
                 None => {
-                    !is_receiver_method_call(ref_file, reference)
+                    !by_receiver
                         && !ref_file.symbols.iter().any(|symbol| {
                             symbol.name == name && symbol.kind == SymbolKind::Function
                         })
@@ -8577,8 +8607,9 @@ impl Actor for MyActor {
 
     #[test]
     fn test_unproven_rust_uses_are_those_neither_tied_nor_refuted() {
-        let target =
-            "pub struct H;\nimpl H { pub fn offers(&self) -> bool { true } }\npub fn free() {}\n";
+        let target = "pub struct H;\nimpl H { pub fn offers(&self) -> bool { true } }\npub fn free() {}\npub fn make() {}\n";
+        let link = "use crate::h::make;\nfn a() -> bool { make().offers() }\n";
+        let library = "use std::mem::free;\nfn s() { free(); std::fs::free(); }\n";
         let user = "fn a(w: &W) -> bool { w.inner().offers() }\nfn b() { O::offers(&O); }\nfn c() { prelude::free(); }\nfn d(w: &W) { w.free(); O::free(); }\n";
         let own = "fn free() {}\nfn e() { free(); }\n";
         let index = make_index(
@@ -8586,10 +8617,15 @@ impl Actor for MyActor {
                 ("src/h.rs", make_parsed_rust_file("src/h.rs", target)),
                 ("src/user.rs", make_parsed_rust_file("src/user.rs", user)),
                 ("src/own.rs", make_parsed_rust_file("src/own.rs", own)),
+                ("src/link.rs", make_parsed_rust_file("src/link.rs", link)),
+                (
+                    "src/library.rs",
+                    make_parsed_rust_file("src/library.rs", library),
+                ),
             ],
             false,
         );
-        for (name, line) in [("offers", 0), ("free", 2)] {
+        for (name, site) in [("offers", ("src/link.rs", 1)), ("free", ("src/user.rs", 2))] {
             let exact = index
                 .find_exact_references_for_symbol("src/h.rs", name, None, None, None)
                 .unwrap();
@@ -8598,7 +8634,7 @@ impl Actor for MyActor {
                 .iter()
                 .map(|(path, reference)| (*path, reference.line_range.0))
                 .collect();
-            assert_eq!(uses, [("src/user.rs", line)], "{name}");
+            assert_eq!(uses, [site], "{name}");
         }
     }
 
