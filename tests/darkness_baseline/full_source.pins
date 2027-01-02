@@ -48,7 +48,7 @@ c9d3b8a7d7f7f732fa51a3974cf4a7fffc3f788376fb338f6a3519796c15a685  cli/setup.rs
 
 1aaefff51da5761b6d7bba38ea59e2c2cfa78dc4beee11246042ba6ea600d604  cli/version.rs
 
-d9f5eee3ad7b88ccd0c83fccc383705fc120d7ca1a9c7b920f144447f79f9f27  codemode/backend.rs
+294737ebac1f03473750867499426256a89b272b339e2c3b9abf90df28d530e0  codemode/backend.rs
 
 91b79ec8c8c81a9c07607e1d5f32ac30319aa3d43115bb783a2d50224ca3b7c3  codemode/catalog.rs
 
@@ -80,7 +80,7 @@ b928da31c4e2c78c05730b04b758e6faf46e5e3765347c4cc37facc1cfadcd18  edit_safety/mo
 
 cbb2474fa0eb3c622186dd6c2393f9c547ec73308d835864e3f9e0ac878ed63e  edit_safety/preview.rs
 
-5d612f35dfd817ee95fb3b58fd0ee450d79db947398ced5cdd6edeacac5c65d8  edit_safety/rename.rs
+96dd1e8c13cb40ad36b18c5d626f35e5eb7348a80c2a2663b451b308e124bfba  edit_safety/rename.rs
 
 07c6783a51d7f75468e0c58703c70cfa597f7b77760a2ad7eac833d3e4ddd2c8  edit_safety/secret_remediation.rs
 
@@ -280,7 +280,7 @@ f621982317ec105477f838b9c4a3072874a1c95464ad6c7ea3229e5b847d23db  index_lifecycl
 
 6fe39bf8795b9ca115df1ca2dde14dc2af131c7adf36081fb764ce76258cd1bb  index_lifecycle/guidance/reference_contract.rs
 
-c88906aa8778877b5fef8bae44fb2a3a39783c1ac0bf67e8402028f39bfe809a  index_lifecycle/guidance/reference_read.rs
+338454eec41daaba9bb249b44ee9c7d78c67e74d1dc9898def057b232170973d  index_lifecycle/guidance/reference_read.rs
 
 50cac989d6261d211fa416b688cb40b41dd16be7f319039b01945f818831fe4d  index_lifecycle/guidance/request_refusal.rs
 
@@ -428,7 +428,7 @@ e95940dbdd942c1bbdca1a9db187a8e3df069872cd58804ddb2e0b4af4be3e36  live_index/per
 
 e9bded0e817f58d773b483af7d58856c956096eb8f4ff71130bd3e47d7b3208f  live_index/qualified_usages.rs
 
-324fa5cf67364a2b6afa5113c239085b3201bfba342307ddb5398cee2e7c0a0f  live_index/query.rs
+166cb78c3665c2502d2890fcd237daa7b1c95eab0904503f23204e58bfdd7c2c  live_index/query.rs
 
 b0e3a5239865a01c71bf69e363602049da021309b1b29632c65c7927075eebf4  live_index/rank_signals.rs
 

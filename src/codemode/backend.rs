@@ -3042,14 +3042,46 @@ fn execute_value_on_generation(
                         "target excluded by repository safety policy",
                     ));
                 }
-                live.find_exact_references_for_symbol(
+                let mut refs = live
+                    .find_exact_references_for_symbol(
+                        path,
+                        &input.name,
+                        input.symbol_kind.as_deref(),
+                        input.symbol_line,
+                        kind,
+                    )
+                    .map_err(CodeBackendError::invalid_args)?;
+                let unproven = live.split_unproven_uses(
                     path,
                     &input.name,
                     input.symbol_kind.as_deref(),
                     input.symbol_line,
                     kind,
-                )
-                .map_err(CodeBackendError::invalid_args)?
+                    &mut refs,
+                );
+                let readable = |path: &str| !out_of_scope(path) && !refuse(path);
+                let uses: Vec<_> = unproven
+                    .uses
+                    .iter()
+                    .filter(|(path, _)| readable(path))
+                    .map(|(path, reference)| ((*path).to_owned(), reference.line_range.0 + 1))
+                    .collect();
+                let unlinked = unproven
+                    .unlinked
+                    .iter()
+                    .filter(|(path, _)| readable(path))
+                    .count();
+                if let Some(note) = crate::index_lifecycle::guidance::reference_read::unproven_note(
+                    &uses,
+                    unlinked,
+                    &input.name,
+                ) {
+                    notes.push(format!(
+                        "{}: {note}",
+                        crate::index_lifecycle::guidance::reference_read::UNPROVEN_SCOPE
+                    ));
+                }
+                refs
             } else {
                 live.find_references_for_name(&input.name, kind, false)
             };

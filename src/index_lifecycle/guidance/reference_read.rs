@@ -743,7 +743,7 @@ pub(crate) fn find_references_completeness_label(
         let scope = if view.unproven_uses.is_empty() && view.unlinked_uses == 0 {
             "full for current scope"
         } else {
-            "partial; same-name uses not tied to this definition (see below)"
+            UNPROVEN_SCOPE
         };
         return format!("{scope}{recall_caveat}");
     }
@@ -889,6 +889,9 @@ fn no_references_line(view: &FindReferencesView, name: &str) -> String {
     }
 }
 
+pub(crate) const UNPROVEN_SCOPE: &str =
+    "partial; same-name uses not tied to this definition (see below)";
+
 pub(crate) fn record_unproven_uses(
     view: &mut FindReferencesView,
     index: &LiveIndex,
@@ -907,12 +910,16 @@ pub(crate) fn record_unproven_uses(
 }
 
 pub(crate) fn unproven_uses_note(view: &FindReferencesView, name: &str) -> Option<String> {
+    unproven_note(&view.unproven_uses, view.unlinked_uses, name)
+        .map(|note| format!("\n\nNote: {note}"))
+}
+
+pub(crate) fn unproven_note(uses: &[(String, u32)], unlinked: usize, name: &str) -> Option<String> {
     const SHOWN: usize = 5;
-    let uses = &view.unproven_uses;
-    if uses.is_empty() && view.unlinked_uses == 0 {
+    if uses.is_empty() && unlinked == 0 {
         return None;
     }
-    let mut note = "\n\nNote:".to_string();
+    let mut note = String::new();
     if !uses.is_empty() {
         let sites = uses
             .iter()
@@ -925,17 +932,16 @@ pub(crate) fn unproven_uses_note(view: &FindReferencesView, name: &str) -> Optio
             more => format!(", … (+{more} more)"),
         };
         note.push_str(&format!(
-            " {} more use(s) of \"{name}\" could not be tied to this definition or ruled out (unknown receiver type, glob import or re-export): {sites}{more}.",
+            "{} more use(s) of \"{name}\" could not be tied to this definition or ruled out (unknown receiver type, glob import or re-export): {sites}{more}. ",
             uses.len()
         ));
     }
-    if view.unlinked_uses > 0 {
+    if unlinked > 0 {
         note.push_str(&format!(
-            " {} more call(s) of \"{name}\" on receivers of unknown type, in files with no link to this definition, are left out.",
-            view.unlinked_uses
+            "{unlinked} more call(s) of \"{name}\" on receivers of unknown type, in files with no link to this definition, are left out. "
         ));
     }
-    note.push_str(" Call without `path` to list every use of the name.");
+    note.push_str("Call without `path` to list every use of the name.");
     Some(note)
 }
 

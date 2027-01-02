@@ -594,3 +594,39 @@ def paths(rows):
         "{output}"
     );
 }
+
+#[test]
+fn path_scoped_references_note_the_uses_they_cannot_tie() {
+    let repo = tempfile::tempdir().unwrap();
+    for (path, source) in [
+        (
+            "Conn.kt",
+            "package app\nclass Conn {\n    fun close() {}\n    fun again() { this.close() }\n}\n",
+        ),
+        (
+            "Main.kt",
+            "package app\nfun f(conn: Conn, stream: InputStream) {\n    stream.close()\n}\n",
+        ),
+        ("src/db.rs", "pub fn connect() {}\n"),
+        ("src/user.rs", "fn run() {\n    prelude::connect();\n}\n"),
+    ] {
+        let path = repo.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    }
+    for (name, path, lines, site) in [
+        ("close", "Conn.kt", json!([4]), "Main.kt:3"),
+        ("connect", "src/db.rs", json!([]), "src/user.rs:2"),
+    ] {
+        let script = format!("[r['line'] for r in find_references(name='{name}', path='{path}')]");
+        let output = run(&repo, &script);
+        assert_eq!(output["value"], lines, "{output}");
+        let notes = output["notes"].to_string();
+        assert!(
+            notes.contains("partial;")
+                && notes.contains("could not be tied to this definition")
+                && notes.contains(site),
+            "{output}"
+        );
+    }
+}
