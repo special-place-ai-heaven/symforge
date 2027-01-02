@@ -467,6 +467,70 @@ fn binds(statement: &[u8], name: &str) -> bool {
         })
 }
 
+/// The side of an import statement that names what it binds, without the
+/// module or type it comes from.
+fn binding_side(language: &LanguageId, statement: &str) -> String {
+    match language {
+        LanguageId::Python => statement
+            .trim_start()
+            .strip_prefix("from ")
+            .and_then(|rest| {
+                [" import ", " import("]
+                    .iter()
+                    .find_map(|keyword| rest.split_once(keyword))
+            })
+            .map_or(statement, |(_, names)| names)
+            .to_string(),
+        LanguageId::JavaScript | LanguageId::TypeScript => statement
+            .split(['"', '\'', '`'])
+            .step_by(2)
+            .collect::<Vec<_>>()
+            .join(" "),
+        LanguageId::CSharp => statement
+            .split_once('=')
+            .map_or(statement, |(alias, _)| alias)
+            .to_string(),
+        _ => statement.to_string(),
+    }
+}
+
+fn source_tree(file: &IndexedFile) -> Option<tree_sitter::Tree> {
+    let source = std::str::from_utf8(&file.content).ok()?;
+    crate::parsing::parse_source_tree(source, &file.language, false).ok()
+}
+
+/// Whether `name` is a Rust type parameter of an item around `at`.
+fn is_type_parameter(file: &IndexedFile, name: &str, at: usize) -> bool {
+    if file.language != LanguageId::Rust {
+        return false;
+    }
+    let Some(tree) = source_tree(file) else {
+        return false;
+    };
+    std::iter::successors(tree.root_node().descendant_for_byte_range(at, at), |node| {
+        node.parent()
+    })
+    .filter_map(|scope| scope.child_by_field_name("type_parameters"))
+    .any(|parameters| {
+        parameters
+            .named_children(&mut parameters.walk())
+            .filter_map(|parameter| parameter.child_by_field_name("name"))
+            .any(|found| file.content.get(found.byte_range()) == Some(name.as_bytes()))
+    })
+}
+
+fn is_kotlin_extension(file: &IndexedFile, sym: &SymbolRecord) -> bool {
+    file.language == LanguageId::Kotlin
+        && source_tree(file).is_some_and(|tree| {
+            tree.root_node()
+                .descendant_for_byte_range(sym.byte_range.0 as usize, sym.byte_range.1 as usize)
+                .is_some_and(|node| {
+                    node.kind() == "function_declaration"
+                        && node.child_by_field_name("receiver").is_some()
+                })
+        })
+}
+
 /// The first segment of the qualifier before the name at `start`, and whether
 /// the separator next to the name is `::`. `None` for a bare name.
 fn qualifier(file: &IndexedFile, start: usize) -> Option<(String, bool)> {
@@ -581,13 +645,14 @@ impl Project {
                 }
             }
         }
-        let target_is_extension = file.language == LanguageId::CSharp
-            && file
-                .content
-                .get(sym.byte_range.0 as usize..sym.byte_range.1 as usize)
-                .is_some_and(|text| {
-                    String::from_utf8_lossy(text).contains(&format!("{}(this ", sym.name))
-                });
+        let target_is_extension = is_kotlin_extension(file, sym)
+            || file.language == LanguageId::CSharp
+                && file
+                    .content
+                    .get(sym.byte_range.0 as usize..sym.byte_range.1 as usize)
+                    .is_some_and(|text| {
+                        String::from_utf8_lossy(text).contains(&format!("{}(this ", sym.name))
+                    });
         Self {
             target_is_extension,
             names,
@@ -656,15 +721,23 @@ impl Project {
         if !imports_bind_names(&file.language) {
             return false;
         }
-        // `Some(own)` when imports in this file bind `word`.
+        let in_import = imports
+            .iter()
+            .any(|(_, statement)| statement.contains(&start));
+        // `Some(own)` when imports in this file bind `word`. Inside an import the
+        // path counts too: it names what the import leads to.
         let bound = |word: &str| {
             let mut bindings = imports
                 .iter()
                 .filter(|(_, statement)| {
                     let statement = &file.content[statement.clone()];
                     // `using A.B;` opens a namespace and binds no name.
-                    binds(statement, word)
-                        && (file.language != LanguageId::CSharp || statement.contains(&b'='))
+                    let side = String::from_utf8_lossy(statement);
+                    (if in_import {
+                        binds(statement, word)
+                    } else {
+                        binds(binding_side(&file.language, &side).as_bytes(), word)
+                    }) && (file.language != LanguageId::CSharp || statement.contains(&b'='))
                 })
                 .peekable();
             bindings.peek()?;
@@ -685,9 +758,6 @@ impl Project {
                 self.could_hold(file, spec, word)
             }))
         };
-        let in_import = imports
-            .iter()
-            .any(|(_, statement)| statement.contains(&start));
         let Some((root, by_path)) = qualifier(file, start).filter(|_| !in_import) else {
             // Go imports bind package names, never a bare function or type.
             return file.language != LanguageId::Go && bound(name) == Some(false);
@@ -759,7 +829,8 @@ impl Project {
             && root.starts_with(char::is_uppercase)
             && !self.values.contains(&root)
             && !property();
-        by_path && root.len() > 1 || type_like || !by_path && !self.target_is_member
+        (by_path && root.len() > 1 || type_like || !by_path && !self.target_is_member)
+            && !(by_path && is_type_parameter(file, &root, start))
     }
 }
 
@@ -841,6 +912,133 @@ mod library_call_tests {
     }
 
     const CASES: &[Case] = &[
+        Case {
+            name: "push_job",
+            files: &[
+                (
+                    "jobs.py",
+                    r#"class JobQueue:
+    def ^push_job(self):
+        pass
+"#,
+                ),
+                (
+                    "main.py",
+                    r#"from queue import Queue
+from jobs import JobQueue
+queue = JobQueue()
+queue.^push_job()
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "publish",
+            files: &[
+                (
+                    "bus.ts",
+                    r#"export class Bus {
+  ^publish(): void {}
+}
+"#,
+                ),
+                (
+                    "main.ts",
+                    r#"import x from "events";
+import { Bus } from "./bus";
+const events = new Bus();
+events.^publish();
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "Timer",
+            files: &[
+                (
+                    "Timer.cs",
+                    r#"namespace App;
+public class ^Timer { }
+"#,
+                ),
+                (
+                    "Main.cs",
+                    r#"using SysTimer = System.Timers.Timer;
+namespace App;
+class M {
+    ^Timer own = new ^Timer();
+    SysTimer other = new SysTimer();
+}
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "build",
+            files: &[(
+                "src/lib.rs",
+                r#"pub trait Build {
+    fn ^build() {}
+}
+pub fn make<Item: Build>() { Item::^build(); }
+pub struct Maker<Item>(Item);
+impl<Item: Build> Maker<Item> {
+    pub fn go() { Item::^build(); }
+}
+pub fn other() { Item::build(); }
+"#,
+            )],
+            listed: &["src/lib.rs:9"],
+        },
+        Case {
+            name: "shout",
+            files: &[
+                (
+                    "Ext.kt",
+                    r#"package app
+fun String.^shout(): String = this.uppercase()
+"#,
+                ),
+                (
+                    "Main.kt",
+                    r#"package app
+fun f(name: String) {
+    name.^shout()
+    "x".^shout()
+    name?.^shout()
+}
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "open",
+            files: &[
+                (
+                    "Box.kt",
+                    r#"package app
+class Box {
+    fun ^open() {}
+}
+"#,
+                ),
+                (
+                    "Main.kt",
+                    r#"package app
+import java.nio.file.Files
+fun f(b: Box) {
+    b.^open()
+    Files.open()
+}
+"#,
+                ),
+            ],
+            listed: &["Main.kt:5"],
+        },
         Case {
             name: "Command",
             files: &[(

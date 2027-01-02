@@ -340,6 +340,8 @@ const KOTLIN_XREF_QUERY: &str = r#"
 ; Function/method calls: foo() or obj.method()
 (call_expression (simple_identifier) @ref.call)
 (navigation_expression (simple_identifier) @ref.method_call)
+(call_expression
+  (navigation_expression (navigation_suffix (simple_identifier) @ref.method_call)))
 
 ; Import directives
 (import_header (identifier) @ref.import)
@@ -3483,6 +3485,18 @@ public class PacketsController
             "should have at least one Call ref, refs: {:?}",
             refs
         );
+    }
+
+    #[test]
+    fn test_kotlin_method_call_ref() {
+        let source = "fun f(s: String) { s.shout(); s?.shout(); \"x\".shout(); s.size }";
+        let (refs, _) = parse_and_extract(source, LanguageId::Kotlin);
+        let calls = |name: &str| {
+            refs.iter()
+                .filter(|r| r.kind == ReferenceKind::Call && r.name == name)
+                .count()
+        };
+        assert_eq!((calls("shout"), calls("size")), (3, 0), "{refs:?}");
     }
 
     #[test]

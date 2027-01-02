@@ -57,7 +57,8 @@ use crate::domain::ParseDiagnostic;
 // Format 13 reparses collection callback references absent from format 12.
 // Format 14 stores each file's real bytes beside the secret masks served for it.
 // Format 15 reparses Rust functions passed as values, absent from format 14.
-// Format 16 reparses Rust functions used as values outside argument lists.
+// Format 16 reparses Rust functions used as values outside argument lists
+// and Kotlin calls through a receiver.
 const CURRENT_VERSION: u32 = 16;
 
 /// The on-disk snapshot format version this engine writes and restores

@@ -80,7 +80,7 @@ b928da31c4e2c78c05730b04b758e6faf46e5e3765347c4cc37facc1cfadcd18  edit_safety/mo
 
 cbb2474fa0eb3c622186dd6c2393f9c547ec73308d835864e3f9e0ac878ed63e  edit_safety/preview.rs
 
-0ed6bfcf6dbc3a2e42d3868ed367f237aa6ecd2adaa585037d836f9671d69177  edit_safety/rename.rs
+744bf8c252039062a311dfef842329bd087110675db9d2fa73d9fc106b885924  edit_safety/rename.rs
 
 07c6783a51d7f75468e0c58703c70cfa597f7b77760a2ad7eac833d3e4ddd2c8  edit_safety/secret_remediation.rs
 
@@ -424,7 +424,7 @@ fe062e58c7da2ce6def721e0ca804be49181b396bfa32d88cbd04d5720ffce60  live_index/kno
 
 31c8bdec782769fd3ac350aff34a56a62f015c05abcdda9da4ba40eca26622b1  live_index/mod.rs
 
-19266a0835ea1d0c7d05bd4bb20978da0cabca157bb519dac14fccc39d965754  live_index/persist.rs
+7469212a5aa08306dae53821ca66b4253e49f3d221bd006aa41997d8197dd988  live_index/persist.rs
 
 e9bded0e817f58d773b483af7d58856c956096eb8f4ff71130bd3e47d7b3208f  live_index/qualified_usages.rs
 
@@ -516,7 +516,7 @@ f15d26dfcb229bb841f95c358317b0b252252da6113f31fb69919b86d03bd383  parsing/mod.rs
 
 e91318cd37319b48c3c87f95f6a6025069fdf301968e2c8fcee096c55c604091  parsing/resolver/rust.rs
 
-bc4d6e0b3e31fdea69fa79f73163fe622d796a62dd084e7f485252931eee07e8  parsing/xref.rs
+c2b13074e8fc61ae9331991a70627c68a46cf5ff2a11059b7d2b13a958c1e59a  parsing/xref.rs
 
 374f930b5a2ee2847ac89db23adc8097048881d32e7f431b7f891feaacf233ed  parsing/xref/callable_values.rs
 
