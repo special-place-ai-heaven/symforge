@@ -4591,7 +4591,10 @@ impl SharedIndexHandle {
     }
 
     pub(crate) fn pending_note(&self) -> Option<String> {
-        let count = self.pending_paths().len();
+        Self::pending_note_for(self.pending_paths().len())
+    }
+
+    pub(crate) fn pending_note_for(count: usize) -> Option<String> {
         (count > 0).then(|| {
             format!(
                 "{CATCHING_UP}{count} changed path(s) not yet published; answers may miss them."
