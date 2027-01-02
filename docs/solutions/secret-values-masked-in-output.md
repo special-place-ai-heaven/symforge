@@ -66,6 +66,17 @@ subsequence over lines, after the common head and tail):
   place relative to the line's unchanged start or end, or that keeps the same
   order and length of `*` runs, so renaming the key, adding `export` or editing
   text after the value keeps the value;
+- that pair is refused when another changed or removed line holds a different
+  value of the same length, unless the text before the run proves the source: the
+  same key, the same start of line, or only added words, none of which the other
+  line shares. A bare `=`, `:` or `(` proves nothing, so renaming a key and
+  changing such another line need two edits. An unchanged line blocks the pair
+  only when the new line names it instead of the old line. Lines with the same
+  key in two sections may both change in place when each keeps its words;
+- however its line was found, a run is refused when another line moved across it
+  or past the lines that head it, and a line with the same words holds a
+  different value of the same length, as when
+  two sections with the same key are swapped. These refusals name both lines;
 - a line moved whole keeps its values when exactly one deleted line matches it;
 - when two lines show the same masked text but hold different values and the
   new text keeps one and deletes the other with no kept line between them, the
