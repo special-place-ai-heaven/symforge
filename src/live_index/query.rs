@@ -8768,7 +8768,11 @@ impl Actor for MyActor {
             ("use crate::core;\n", "::core::run", true),
         ] {
             let file = make_parsed_rust_file("src/a.rs", source);
-            assert_eq!(is_rust_library_path(&file, path), library, "{source}");
+            assert_eq!(
+                super::is_rust_library_path(&file, path),
+                library,
+                "{source}"
+            );
         }
     }
 
