@@ -2,8 +2,11 @@
 //! a resolved definition from its own admitted source, then this planner applies
 //! the same ambiguity, qualifier and overlap rules before any write.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+
+use tree_sitter::{Node, Tree};
 
 use crate::domain::index::{LanguageId, ReferenceKind, ReferenceRecord, SymbolKind, SymbolRecord};
 use crate::live_index::store::IndexedFile;
@@ -356,9 +359,10 @@ pub(crate) fn build_rename_plan(
             continue;
         };
         let imports = import_statements(other);
+        let tree = OnceCell::new();
         ranges.retain(|&range| {
             let keep = (*path == input.path && range == def_name_range)
-                || !project.goes_elsewhere(other, &imports, &input.name, range.0 as usize);
+                || !project.goes_elsewhere(other, &imports, &tree, &input.name, range.0 as usize);
             if !keep {
                 demote(path, range.0, &mut qualified_uncertain);
             }
@@ -467,70 +471,6 @@ fn binds(statement: &[u8], name: &str) -> bool {
         })
 }
 
-/// The side of an import statement that names what it binds, without the
-/// module or type it comes from.
-fn binding_side(language: &LanguageId, statement: &str) -> String {
-    match language {
-        LanguageId::Python => statement
-            .trim_start()
-            .strip_prefix("from ")
-            .and_then(|rest| {
-                [" import ", " import("]
-                    .iter()
-                    .find_map(|keyword| rest.split_once(keyword))
-            })
-            .map_or(statement, |(_, names)| names)
-            .to_string(),
-        LanguageId::JavaScript | LanguageId::TypeScript => statement
-            .split(['"', '\'', '`'])
-            .step_by(2)
-            .collect::<Vec<_>>()
-            .join(" "),
-        LanguageId::CSharp => statement
-            .split_once('=')
-            .map_or(statement, |(alias, _)| alias)
-            .to_string(),
-        _ => statement.to_string(),
-    }
-}
-
-fn source_tree(file: &IndexedFile) -> Option<tree_sitter::Tree> {
-    let source = std::str::from_utf8(&file.content).ok()?;
-    crate::parsing::parse_source_tree(source, &file.language, false).ok()
-}
-
-/// Whether `name` is a Rust type parameter of an item around `at`.
-fn is_type_parameter(file: &IndexedFile, name: &str, at: usize) -> bool {
-    if file.language != LanguageId::Rust {
-        return false;
-    }
-    let Some(tree) = source_tree(file) else {
-        return false;
-    };
-    std::iter::successors(tree.root_node().descendant_for_byte_range(at, at), |node| {
-        node.parent()
-    })
-    .filter_map(|scope| scope.child_by_field_name("type_parameters"))
-    .any(|parameters| {
-        parameters
-            .named_children(&mut parameters.walk())
-            .filter_map(|parameter| parameter.child_by_field_name("name"))
-            .any(|found| file.content.get(found.byte_range()) == Some(name.as_bytes()))
-    })
-}
-
-fn is_kotlin_extension(file: &IndexedFile, sym: &SymbolRecord) -> bool {
-    file.language == LanguageId::Kotlin
-        && source_tree(file).is_some_and(|tree| {
-            tree.root_node()
-                .descendant_for_byte_range(sym.byte_range.0 as usize, sym.byte_range.1 as usize)
-                .is_some_and(|node| {
-                    node.kind() == "function_declaration"
-                        && node.child_by_field_name("receiver").is_some()
-                })
-        })
-}
-
 /// The first segment of the qualifier before the name at `start`, and whether
 /// the separator next to the name is `::`. `None` for a bare name.
 fn qualifier(file: &IndexedFile, start: usize) -> Option<(String, bool)> {
@@ -571,6 +511,290 @@ fn qualifier(file: &IndexedFile, start: usize) -> Option<(String, bool)> {
     }
 }
 
+/// The packages or namespaces `file` declares.
+fn scopes(file: &IndexedFile) -> Vec<String> {
+    String::from_utf8_lossy(&file.content)
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            line.strip_prefix("package ")
+                .or_else(|| line.strip_prefix("namespace "))
+        })
+        .filter_map(|name| name.split([';', '{', ' ']).next().map(str::to_string))
+        .collect()
+}
+
+/// The type a Kotlin extension function extends.
+fn kotlin_receiver_type(file: &IndexedFile, sym: &SymbolRecord) -> Option<String> {
+    if file.language != LanguageId::Kotlin {
+        return None;
+    }
+    let source = std::str::from_utf8(&file.content).ok()?;
+    let tree = crate::parsing::parse_source_tree(source, &file.language, false).ok()?;
+    let receiver = tree
+        .root_node()
+        .descendant_for_byte_range(sym.byte_range.0 as usize, sym.byte_range.1 as usize)
+        .filter(|node| node.kind() == "function_declaration")?
+        .child_by_field_name("receiver")?;
+    source
+        .get(receiver.byte_range())
+        .map(|text| text.trim_end_matches('?').to_string())
+}
+
+/// Nodes that bound where a local name, parameter or property is visible.
+const SCOPES: [&str; 23] = [
+    "function_definition",
+    "lambda",
+    "module",
+    "class_definition",
+    "statement_block",
+    "program",
+    "function_declaration",
+    "function_expression",
+    "generator_function_declaration",
+    "generator_function",
+    "arrow_function",
+    "method_definition",
+    "for_statement",
+    "for_in_statement",
+    "switch_body",
+    "class_declaration",
+    "object_declaration",
+    "companion_object",
+    "object_literal",
+    "lambda_literal",
+    "anonymous_function",
+    "control_structure_body",
+    "source_file",
+];
+
+/// Reads from a syntax tree whether a call is made on the type `owner`.
+struct Proof<'a> {
+    content: &'a [u8],
+    root: Node<'a>,
+    owner: &'a str,
+}
+
+impl<'a> Proof<'a> {
+    fn is(&self, node: Node<'_>, text: &str) -> bool {
+        self.content.get(node.byte_range()) == Some(text.as_bytes())
+    }
+
+    /// Whether `node` is a type written as the owner, `: Owner` and `Owner?` included.
+    fn names_owner(&self, node: Node<'_>) -> bool {
+        self.content.get(node.byte_range()).is_some_and(|text| {
+            String::from_utf8_lossy(text)
+                .trim_start_matches(':')
+                .trim_end_matches('?')
+                .trim()
+                == self.owner
+        })
+    }
+
+    /// `Item::name` at `at`, where the nearest `Item` is a type parameter bound
+    /// by the owner trait.
+    fn type_parameter(&self, at: usize) -> bool {
+        let Some(path) = self
+            .root
+            .descendant_for_byte_range(at, at + 1)
+            .and_then(|node| node.parent())
+            .filter(|parent| parent.kind() == "scoped_identifier")
+            .and_then(|parent| parent.child_by_field_name("path"))
+            .filter(|path| path.kind() == "identifier")
+        else {
+            return false;
+        };
+        let mut scope = path.parent();
+        while let Some(node) = scope {
+            if let Some(parameters) = node.child_by_field_name("type_parameters") {
+                let declared =
+                    parameters
+                        .named_children(&mut parameters.walk())
+                        .find(|parameter| {
+                            parameter.child_by_field_name("name").is_some_and(|name| {
+                                self.content.get(name.byte_range())
+                                    == self.content.get(path.byte_range())
+                            })
+                        });
+                if let Some(declared) = declared {
+                    return declared
+                        .child_by_field_name("bounds")
+                        .is_some_and(|bounds| {
+                            bounds
+                                .named_children(&mut bounds.walk())
+                                .any(|bound| self.is(bound, self.owner))
+                        });
+                }
+            }
+            scope = node.parent();
+        }
+        false
+    }
+
+    /// Whether the member named at `start..end` is read from a value of the
+    /// owner type.
+    fn receiver(&self, start: usize, end: usize) -> bool {
+        let Some(object) = self
+            .root
+            .descendant_for_byte_range(start, end)
+            .and_then(|name| name.parent())
+            .and_then(|parent| match parent.kind() {
+                "attribute" | "member_expression" => parent.child_by_field_name("object"),
+                "navigation_suffix" => parent.parent()?.named_child(0),
+                _ => None,
+            })
+            .filter(|object| object.end_byte() <= start)
+        else {
+            return false;
+        };
+        match object.kind() {
+            "this_expression" => self.is(object, "this") && self.this_is_owner(object),
+            "simple_identifier" if self.is(object, self.owner) => true,
+            "identifier" | "simple_identifier" => self.variable(object, start),
+            _ => false,
+        }
+    }
+
+    /// Whether a Kotlin `this` is the owner; a lambda may have its own.
+    fn this_is_owner(&self, this: Node<'a>) -> bool {
+        let mut scope = this.parent();
+        while let Some(node) = scope {
+            match node.kind() {
+                "lambda_literal" | "anonymous_function" | "object_literal" | "companion_object" => {
+                    return false;
+                }
+                "function_declaration" => {
+                    if let Some(receiver) = node.child_by_field_name("receiver") {
+                        return self.names_owner(receiver);
+                    }
+                }
+                "class_declaration" | "object_declaration" => {
+                    return node
+                        .named_children(&mut node.walk())
+                        .find(|child| child.kind() == "type_identifier")
+                        .is_some_and(|name| self.is(name, self.owner));
+                }
+                _ => {}
+            }
+            scope = node.parent();
+        }
+        false
+    }
+
+    /// Whether every binding of `variable` in the file gives it the owner type
+    /// and one of them is visible at `at`.
+    fn variable(&self, variable: Node<'a>, at: usize) -> bool {
+        let wanted = self.content.get(variable.byte_range());
+        let mut visible = false;
+        let mut pending = vec![self.root];
+        while let Some(node) = pending.pop() {
+            pending.extend(node.children(&mut node.walk()));
+            if !matches!(
+                node.kind(),
+                "identifier"
+                    | "simple_identifier"
+                    | "shorthand_property_identifier"
+                    | "shorthand_property_identifier_pattern"
+            ) || self.content.get(node.byte_range()) != wanted
+            {
+                continue;
+            }
+            let Some(parent) = node.parent() else {
+                return false;
+            };
+            let only_read = match parent.kind() {
+                "attribute"
+                | "member_expression"
+                | "argument_list"
+                | "arguments"
+                | "navigation_expression"
+                | "navigation_suffix"
+                | "value_argument" => true,
+                "dotted_name" => parent.parent().is_some_and(|import| {
+                    import.child_by_field_name("module_name") == Some(parent)
+                }),
+                // Kotlin's dotted `identifier` in an import binds its last step.
+                "identifier" => node.next_named_sibling().is_some(),
+                // The Kotlin wrapper of a one-step path repeats its only child.
+                _ => node.kind() == "identifier" && node.named_child_count() > 0,
+            };
+            if only_read {
+                continue;
+            }
+            if !self.gives_owner(parent, node) {
+                return false;
+            }
+            let scope = std::iter::successors(Some(parent), |node| node.parent())
+                .find(|node| SCOPES.contains(&node.kind()));
+            visible |= scope.is_some_and(|scope| {
+                scope.kind() != "class_definition" && scope.byte_range().contains(&at)
+            });
+        }
+        visible
+    }
+
+    /// Whether `declaration` binds `name` to a value of the owner type.
+    fn gives_owner(&self, declaration: Node<'a>, name: Node<'a>) -> bool {
+        let field = |field: &str| declaration.child_by_field_name(field);
+        match declaration.kind() {
+            "assignment" | "variable_declarator" => {
+                let (target, value) = if declaration.kind() == "assignment" {
+                    ("left", "right")
+                } else {
+                    ("name", "value")
+                };
+                field(target) == Some(name)
+                    && match field("type") {
+                        Some(declared) => self.names_owner(declared),
+                        None => field(value)
+                            .and_then(|value| match value.kind() {
+                                "call" => value.child_by_field_name("function"),
+                                "new_expression" => value.child_by_field_name("constructor"),
+                                _ => None,
+                            })
+                            .is_some_and(|made| self.is(made, self.owner)),
+                    }
+            }
+            "typed_parameter"
+            | "typed_default_parameter"
+            | "required_parameter"
+            | "optional_parameter" => {
+                field("value") != Some(name)
+                    && field("type").is_some_and(|declared| self.names_owner(declared))
+            }
+            "parameter" | "class_parameter" | "variable_declaration" => {
+                let children: Vec<_> = declaration
+                    .named_children(&mut declaration.walk())
+                    .collect();
+                if children
+                    .iter()
+                    .find(|child| child.kind() == "simple_identifier")
+                    != Some(&name)
+                {
+                    return false;
+                }
+                let declared = children
+                    .iter()
+                    .find(|child| child.kind().ends_with("_type"));
+                match declared {
+                    Some(declared) => self.names_owner(*declared),
+                    None => {
+                        declaration
+                            .parent()
+                            .is_some_and(|parent| parent.kind() == "property_declaration")
+                            && declaration
+                                .next_named_sibling()
+                                .filter(|value| value.kind() == "call_expression")
+                                .and_then(|value| value.named_child(0))
+                                .is_some_and(|made| self.is(made, self.owner))
+                    }
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
 /// What the project contains, to tell its own qualifiers and imports from a
 /// library's. Whatever could be the project's own counts as its own.
 struct Project {
@@ -584,6 +808,13 @@ struct Project {
     /// Declared packages and namespaces, separated by `/`.
     declared: HashSet<String>,
     target_is_member: bool,
+    target_is_callable: bool,
+    target_in_trait: bool,
+    target_path: String,
+    /// The packages or namespaces the target's file declares.
+    scopes: Vec<String>,
+    /// The project type the target is called on.
+    owner: Option<String>,
     /// An extension is called on values of types the project does not declare.
     target_is_extension: bool,
 }
@@ -645,15 +876,52 @@ impl Project {
                 }
             }
         }
-        let target_is_extension = is_kotlin_extension(file, sym)
-            || file.language == LanguageId::CSharp
-                && file
-                    .content
-                    .get(sym.byte_range.0 as usize..sym.byte_range.1 as usize)
-                    .is_some_and(|text| {
-                        String::from_utf8_lossy(text).contains(&format!("{}(this ", sym.name))
-                    });
+        let target_is_extension = file.language == LanguageId::CSharp
+            && file
+                .content
+                .get(sym.byte_range.0 as usize..sym.byte_range.1 as usize)
+                .is_some_and(|text| {
+                    String::from_utf8_lossy(text).contains(&format!("{}(this ", sym.name))
+                });
+        let enclosing = file
+            .symbols
+            .iter()
+            .filter(|outer| {
+                outer.byte_range.0 < sym.byte_range.0
+                    && sym.byte_range.1 <= outer.byte_range.1
+                    && outer.kind != SymbolKind::Variable
+            })
+            .max_by_key(|outer| outer.byte_range.0);
+        let is_type = |symbol: &SymbolRecord| {
+            matches!(
+                symbol.kind,
+                SymbolKind::Class
+                    | SymbolKind::Struct
+                    | SymbolKind::Enum
+                    | SymbolKind::Interface
+                    | SymbolKind::Trait
+            ) || symbol.kind == SymbolKind::Module && file.language == LanguageId::Kotlin
+        };
+        let owner = match kotlin_receiver_type(file, sym) {
+            Some(receiver) => live
+                .files
+                .values()
+                .any(|file| {
+                    file.symbols
+                        .iter()
+                        .any(|symbol| symbol.name == receiver && is_type(symbol))
+                })
+                .then_some(receiver),
+            None => enclosing
+                .filter(|outer| is_type(outer))
+                .map(|outer| outer.name.clone()),
+        };
         Self {
+            target_is_callable: matches!(sym.kind, SymbolKind::Function | SymbolKind::Method),
+            target_in_trait: enclosing.is_some_and(|outer| outer.kind == SymbolKind::Trait),
+            target_path: file.relative_path.clone(),
+            scopes: scopes(file),
+            owner,
             target_is_extension,
             names,
             values,
@@ -709,9 +977,117 @@ impl Project {
         })
     }
 
+    /// `Some(own)` when imports in `file` bind `word`.
+    fn bound(&self, file: &IndexedFile, imports: &Imports<'_>, word: &str) -> Option<bool> {
+        let mut bindings = imports
+            .iter()
+            .filter(|(_, statement)| {
+                let statement = &file.content[statement.clone()];
+                // `using A.B;` opens a namespace and binds no name.
+                binds(statement, word)
+                    && (file.language != LanguageId::CSharp || statement.contains(&b'='))
+            })
+            .peekable();
+        bindings.peek()?;
+        Some(bindings.any(|(reference, statement)| {
+            if file.content[statement.clone()].starts_with(b"from .") {
+                return true;
+            }
+            let text = file
+                .content
+                .get(reference.byte_range.0 as usize..reference.byte_range.1 as usize)
+                .map(String::from_utf8_lossy)
+                .unwrap_or_default();
+            let spec = match &reference.qualified_name {
+                Some(path) => path.as_str(),
+                None if text.contains(['/', '\\', ':', '.']) => text.as_ref(),
+                None => reference.name.as_str(),
+            };
+            self.could_hold(file, spec, word)
+        }))
+    }
+
+    /// Whether the hit at `start` is listed instead of written: `file` shows that
+    /// it leads elsewhere, or it is a Kotlin receiver call, and nothing in the
+    /// file proves it to be the target.
+    fn goes_elsewhere(
+        &self,
+        file: &IndexedFile,
+        imports: &Imports<'_>,
+        tree: &OnceCell<Option<Tree>>,
+        name: &str,
+        start: usize,
+    ) -> bool {
+        let in_import = imports
+            .iter()
+            .any(|(_, statement)| statement.contains(&start));
+        let receiver_call = file.language == LanguageId::Kotlin
+            && self.target_is_callable
+            && !in_import
+            && qualifier(file, start).is_some();
+        (receiver_call || self.seems_elsewhere(file, imports, name, start))
+            && (in_import || !self.is_proven(file, imports, tree, name, start))
+    }
+
+    fn is_proven(
+        &self,
+        file: &IndexedFile,
+        imports: &Imports<'_>,
+        tree: &OnceCell<Option<Tree>>,
+        name: &str,
+        start: usize,
+    ) -> bool {
+        if file.language == LanguageId::CSharp {
+            let word = qualifier(file, start).map_or(name.to_string(), |(root, _)| root);
+            let aliased = imports.iter().any(|(_, statement)| {
+                let text = String::from_utf8_lossy(&file.content[statement.clone()]);
+                text.split_once('=')
+                    .is_some_and(|(alias, _)| binds(alias.as_bytes(), &word))
+            });
+            return !aliased
+                && (word == name || self.owner.as_ref() == Some(&word))
+                && self.shares_scope(file);
+        }
+        let Some(owner) = self.owner.as_deref() else {
+            return false;
+        };
+        let trusted = self.bound(file, imports, owner).unwrap_or_else(|| {
+            file.relative_path == self.target_path
+                || file.language == LanguageId::Kotlin && self.shares_scope(file)
+        });
+        if !trusted {
+            return false;
+        }
+        let tree = tree.get_or_init(|| {
+            let source = std::str::from_utf8(&file.content).ok()?;
+            let tsx = LanguageId::is_tsx_path(&file.relative_path);
+            crate::parsing::parse_source_tree(source, &file.language, tsx).ok()
+        });
+        let Some(tree) = tree else {
+            return false;
+        };
+        let proof = Proof {
+            content: &file.content,
+            root: tree.root_node(),
+            owner,
+        };
+        match file.language {
+            LanguageId::Rust => self.target_in_trait && proof.type_parameter(start),
+            LanguageId::Python
+            | LanguageId::JavaScript
+            | LanguageId::TypeScript
+            | LanguageId::Kotlin => proof.receiver(start, start + name.len()),
+            _ => false,
+        }
+    }
+
+    fn shares_scope(&self, file: &IndexedFile) -> bool {
+        !self.scopes.is_empty() && scopes(file) == self.scopes
+    }
+
     /// Whether `file` itself shows that the name at `start` is not the
     /// project's. `name` is the renamed symbol's.
-    fn goes_elsewhere(
+    fn seems_elsewhere(
         &self,
         file: &IndexedFile,
         imports: &Imports<'_>,
@@ -721,43 +1097,10 @@ impl Project {
         if !imports_bind_names(&file.language) {
             return false;
         }
+        let bound = |word: &str| self.bound(file, imports, word);
         let in_import = imports
             .iter()
             .any(|(_, statement)| statement.contains(&start));
-        // `Some(own)` when imports in this file bind `word`. Inside an import the
-        // path counts too: it names what the import leads to.
-        let bound = |word: &str| {
-            let mut bindings = imports
-                .iter()
-                .filter(|(_, statement)| {
-                    let statement = &file.content[statement.clone()];
-                    // `using A.B;` opens a namespace and binds no name.
-                    let side = String::from_utf8_lossy(statement);
-                    (if in_import {
-                        binds(statement, word)
-                    } else {
-                        binds(binding_side(&file.language, &side).as_bytes(), word)
-                    }) && (file.language != LanguageId::CSharp || statement.contains(&b'='))
-                })
-                .peekable();
-            bindings.peek()?;
-            Some(bindings.any(|(reference, statement)| {
-                if file.content[statement.clone()].starts_with(b"from .") {
-                    return true;
-                }
-                let text = file
-                    .content
-                    .get(reference.byte_range.0 as usize..reference.byte_range.1 as usize)
-                    .map(String::from_utf8_lossy)
-                    .unwrap_or_default();
-                let spec = match &reference.qualified_name {
-                    Some(path) => path.as_str(),
-                    None if text.contains(['/', '\\', ':', '.']) => text.as_ref(),
-                    None => reference.name.as_str(),
-                };
-                self.could_hold(file, spec, word)
-            }))
-        };
         let Some((root, by_path)) = qualifier(file, start).filter(|_| !in_import) else {
             // Go imports bind package names, never a bare function or type.
             return file.language != LanguageId::Go && bound(name) == Some(false);
@@ -829,8 +1172,7 @@ impl Project {
             && root.starts_with(char::is_uppercase)
             && !self.values.contains(&root)
             && !property();
-        (by_path && root.len() > 1 || type_like || !by_path && !self.target_is_member)
-            && !(by_path && is_type_parameter(file, &root, start))
+        by_path && root.len() > 1 || type_like || !by_path && !self.target_is_member
     }
 }
 
@@ -1006,14 +1348,14 @@ fun String.^shout(): String = this.uppercase()
                     "Main.kt",
                     r#"package app
 fun f(name: String) {
-    name.^shout()
-    "x".^shout()
-    name?.^shout()
+    name.shout()
+    "x".shout()
+    name?.shout()
 }
 "#,
                 ),
             ],
-            listed: &[],
+            listed: &["Main.kt:3", "Main.kt:4", "Main.kt:5"],
         },
         Case {
             name: "open",
@@ -1023,6 +1365,7 @@ fun f(name: String) {
                     r#"package app
 class Box {
     fun ^open() {}
+    fun again() { this.^open() }
 }
 "#,
                 ),
@@ -1038,6 +1381,131 @@ fun f(b: Box) {
                 ),
             ],
             listed: &["Main.kt:5"],
+        },
+        Case {
+            name: "show",
+            files: &[
+                (
+                    "Ext.kt",
+                    r#"package app
+fun View.^show() {}
+"#,
+                ),
+                (
+                    "Main.kt",
+                    r#"package app
+fun f(c: Context) {
+    Toast.makeText(c, "x", 0).show()
+}
+"#,
+                ),
+            ],
+            listed: &["Main.kt:3"],
+        },
+        Case {
+            name: "close",
+            files: &[
+                (
+                    "Conn.kt",
+                    r#"package app
+class Conn {
+    fun ^close() {}
+}
+"#,
+                ),
+                (
+                    "Main.kt",
+                    r#"package app
+fun f(inputStream: InputStream) {
+    inputStream.close()
+    inputStream.apply { this.close() }
+}
+"#,
+                ),
+            ],
+            listed: &["Main.kt:3", "Main.kt:4"],
+        },
+        Case {
+            name: "close",
+            files: &[
+                (
+                    "Conn.kt",
+                    r#"package app
+class Conn
+fun Conn.^close() {}
+"#,
+                ),
+                (
+                    "Main.kt",
+                    r#"package app
+fun f(s: InputStream) {
+    val conn = Conn()
+    conn.^close()
+    s.close()
+}
+"#,
+                ),
+            ],
+            listed: &["Main.kt:5"],
+        },
+        Case {
+            name: "get",
+            files: &[
+                (
+                    "cache.py",
+                    r#"class Cache:
+    def ^get(self, key):
+        pass
+"#,
+                ),
+                (
+                    "main.py",
+                    r#"from redis import Redis
+redis = Redis()
+redis.get("k")
+"#,
+                ),
+            ],
+            listed: &["main.py:3"],
+        },
+        Case {
+            name: "emit",
+            files: &[
+                (
+                    "bus.ts",
+                    r#"export class Bus {
+  ^emit(): void {}
+}
+"#,
+                ),
+                (
+                    "main.ts",
+                    r#"import { EventEmitter } from "events";
+const events = new EventEmitter();
+events.emit();
+"#,
+                ),
+            ],
+            listed: &["main.ts:3"],
+        },
+        Case {
+            name: "parse",
+            files: &[
+                (
+                    "src/cfg.rs",
+                    r#"pub struct Cfg;
+impl Cfg {
+    pub fn ^parse() {}
+}
+"#,
+                ),
+                (
+                    "src/main.rs",
+                    r#"fn load<Args: clap::Parser>() { Args::parse(); }
+"#,
+                ),
+            ],
+            listed: &["src/main.rs:1"],
         },
         Case {
             name: "Command",
