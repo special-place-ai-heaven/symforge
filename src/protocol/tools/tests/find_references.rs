@@ -279,3 +279,41 @@ impl Pool for Widget {}
         "{plain}"
     );
 }
+
+#[tokio::test]
+async fn path_scoped_references_name_the_uses_they_could_not_tie() {
+    let target = make_file(
+        "src/db.rs",
+        b"pub fn connect() {}\n",
+        vec![make_symbol("connect", SymbolKind::Function, 1, 1)],
+    );
+    let user = make_file_with_refs(
+        "src/user.rs",
+        b"fn run() {\n    prelude::connect();\n}\n",
+        vec![make_symbol("run", SymbolKind::Function, 1, 3)],
+        vec![make_ref(
+            "connect",
+            Some("prelude::connect"),
+            ReferenceKind::Call,
+            1,
+            Some(0),
+        )],
+    );
+    let server = make_server(make_live_index_ready(vec![target, user]));
+    for (path, noted) in [(Some("src/db.rs"), true), (None, false)] {
+        let result = server
+            .find_references(Parameters(super::super::FindReferencesInput {
+                name: "connect".to_string(),
+                path: path.map(str::to_string),
+                ..Default::default()
+            }))
+            .await;
+        assert!(result.contains("src/user.rs"), "{result}");
+        assert_eq!(
+            result.contains("could not be tied to this definition")
+                && result.contains("src/user.rs:2"),
+            noted,
+            "{result}"
+        );
+    }
+}

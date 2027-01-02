@@ -2,8 +2,11 @@
 //! a resolved definition from its own admitted source, then this planner applies
 //! the same ambiguity, qualifier and overlap rules before any write.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+
+use tree_sitter::{Node, Tree};
 
 use crate::domain::index::{LanguageId, ReferenceKind, ReferenceRecord, SymbolKind, SymbolRecord};
 use crate::live_index::store::IndexedFile;
@@ -356,9 +359,10 @@ pub(crate) fn build_rename_plan(
             continue;
         };
         let imports = import_statements(other);
+        let tree = OnceCell::new();
         ranges.retain(|&range| {
             let keep = (*path == input.path && range == def_name_range)
-                || !project.goes_elsewhere(other, &imports, &input.name, range.0 as usize);
+                || !project.goes_elsewhere(other, &imports, &tree, &input.name, range.0 as usize);
             if !keep {
                 demote(path, range.0, &mut qualified_uncertain);
             }
@@ -507,6 +511,197 @@ fn qualifier(file: &IndexedFile, start: usize) -> Option<(String, bool)> {
     }
 }
 
+/// The C# namespaces `file` declares.
+fn scopes(file: &IndexedFile) -> Vec<String> {
+    String::from_utf8_lossy(&file.content)
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("namespace "))
+        .filter_map(|name| name.split([';', '{', ' ']).next().map(str::to_string))
+        .collect()
+}
+
+/// The syntax tree of `file`, parsed once into `tree`.
+fn syntax<'t>(file: &IndexedFile, tree: &'t OnceCell<Option<Tree>>) -> Option<&'t Tree> {
+    tree.get_or_init(|| {
+        let source = std::str::from_utf8(&file.content).ok()?;
+        let tsx = LanguageId::is_tsx_path(&file.relative_path);
+        crate::parsing::parse_source_tree(source, &file.language, tsx).ok()
+    })
+    .as_ref()
+}
+
+/// Nodes that bound where a local name or parameter is visible.
+const SCOPES: [&str; 15] = [
+    "function_definition",
+    "lambda",
+    "module",
+    "class_definition",
+    "statement_block",
+    "program",
+    "function_declaration",
+    "function_expression",
+    "generator_function_declaration",
+    "generator_function",
+    "arrow_function",
+    "method_definition",
+    "for_statement",
+    "for_in_statement",
+    "switch_body",
+];
+
+/// Reads from a syntax tree whether a call is made on the type `owner`.
+struct Proof<'a> {
+    content: &'a [u8],
+    root: Node<'a>,
+    owner: &'a str,
+}
+
+impl<'a> Proof<'a> {
+    fn is(&self, node: Node<'_>, text: &str) -> bool {
+        self.content.get(node.byte_range()) == Some(text.as_bytes())
+    }
+
+    /// Whether `node` is a type written as the owner, `: Owner` included.
+    fn names_owner(&self, node: Node<'_>) -> bool {
+        self.content.get(node.byte_range()).is_some_and(|text| {
+            String::from_utf8_lossy(text).trim_start_matches(':').trim() == self.owner
+        })
+    }
+
+    /// `Item::name` at `at`, where the nearest `Item` is a type parameter bound
+    /// by the owner trait.
+    fn type_parameter(&self, at: usize) -> bool {
+        let Some(path) = self
+            .root
+            .descendant_for_byte_range(at, at + 1)
+            .and_then(|node| node.parent())
+            .filter(|parent| parent.kind() == "scoped_identifier")
+            .and_then(|parent| parent.child_by_field_name("path"))
+            .filter(|path| path.kind() == "identifier")
+        else {
+            return false;
+        };
+        let mut scope = path.parent();
+        while let Some(node) = scope {
+            if let Some(parameters) = node.child_by_field_name("type_parameters") {
+                let declared =
+                    parameters
+                        .named_children(&mut parameters.walk())
+                        .find(|parameter| {
+                            parameter.child_by_field_name("name").is_some_and(|name| {
+                                self.content.get(name.byte_range())
+                                    == self.content.get(path.byte_range())
+                            })
+                        });
+                if let Some(declared) = declared {
+                    return declared
+                        .child_by_field_name("bounds")
+                        .is_some_and(|bounds| {
+                            bounds
+                                .named_children(&mut bounds.walk())
+                                .any(|bound| self.is(bound, self.owner))
+                        });
+                }
+            }
+            scope = node.parent();
+        }
+        false
+    }
+
+    /// Whether the member named at `start..end` is read from a value of the
+    /// owner type.
+    fn receiver(&self, start: usize, end: usize) -> bool {
+        let Some(object) = self
+            .root
+            .descendant_for_byte_range(start, end)
+            .and_then(|name| name.parent())
+            .and_then(|parent| match parent.kind() {
+                "attribute" | "member_expression" => parent.child_by_field_name("object"),
+                _ => None,
+            })
+            .filter(|object| object.end_byte() <= start)
+        else {
+            return false;
+        };
+        object.kind() == "identifier" && self.variable(object, start)
+    }
+
+    /// Whether every binding of `variable` in the file gives it the owner type
+    /// and one of them is visible at `at`.
+    fn variable(&self, variable: Node<'a>, at: usize) -> bool {
+        let wanted = self.content.get(variable.byte_range());
+        let mut visible = false;
+        let mut pending = vec![self.root];
+        while let Some(node) = pending.pop() {
+            pending.extend(node.children(&mut node.walk()));
+            if !matches!(
+                node.kind(),
+                "identifier"
+                    | "shorthand_property_identifier"
+                    | "shorthand_property_identifier_pattern"
+            ) || self.content.get(node.byte_range()) != wanted
+            {
+                continue;
+            }
+            let Some(parent) = node.parent() else {
+                return false;
+            };
+            let only_read = match parent.kind() {
+                "attribute" | "member_expression" | "argument_list" | "arguments" => true,
+                "dotted_name" => parent.parent().is_some_and(|import| {
+                    import.child_by_field_name("module_name") == Some(parent)
+                }),
+                _ => false,
+            };
+            if only_read {
+                continue;
+            }
+            if !self.gives_owner(parent, node) {
+                return false;
+            }
+            let scope = std::iter::successors(Some(parent), |node| node.parent())
+                .find(|node| SCOPES.contains(&node.kind()));
+            visible |= scope.is_some_and(|scope| {
+                scope.kind() != "class_definition" && scope.byte_range().contains(&at)
+            });
+        }
+        visible
+    }
+
+    /// Whether `declaration` binds `name` to a value of the owner type.
+    fn gives_owner(&self, declaration: Node<'a>, name: Node<'a>) -> bool {
+        let field = |field: &str| declaration.child_by_field_name(field);
+        match declaration.kind() {
+            "assignment" | "variable_declarator" => {
+                let (target, value) = if declaration.kind() == "assignment" {
+                    ("left", "right")
+                } else {
+                    ("name", "value")
+                };
+                field(target) == Some(name)
+                    && match field("type") {
+                        Some(declared) => self.names_owner(declared),
+                        None => field(value)
+                            .and_then(|value| match value.kind() {
+                                "call" => value.child_by_field_name("function"),
+                                "new_expression" => value.child_by_field_name("constructor"),
+                                _ => None,
+                            })
+                            .is_some_and(|made| self.is(made, self.owner)),
+                    }
+            }
+            "typed_parameter"
+            | "typed_default_parameter"
+            | "required_parameter"
+            | "optional_parameter" => {
+                field("value") != Some(name)
+                    && field("type").is_some_and(|declared| self.names_owner(declared))
+            }
+            _ => false,
+        }
+    }
+}
+
 /// What the project contains, to tell its own qualifiers and imports from a
 /// library's. Whatever could be the project's own counts as its own.
 struct Project {
@@ -520,6 +715,12 @@ struct Project {
     /// Declared packages and namespaces, separated by `/`.
     declared: HashSet<String>,
     target_is_member: bool,
+    target_in_trait: bool,
+    target_path: String,
+    /// The C# namespaces the target's file declares.
+    scopes: Vec<String>,
+    /// The project type the target is called on.
+    owner: Option<String>,
     /// An extension is called on values of types the project does not declare.
     target_is_extension: bool,
 }
@@ -588,7 +789,32 @@ impl Project {
                 .is_some_and(|text| {
                     String::from_utf8_lossy(text).contains(&format!("{}(this ", sym.name))
                 });
+        let enclosing = file
+            .symbols
+            .iter()
+            .filter(|outer| {
+                outer.byte_range.0 < sym.byte_range.0
+                    && sym.byte_range.1 <= outer.byte_range.1
+                    && outer.kind != SymbolKind::Variable
+            })
+            .max_by_key(|outer| outer.byte_range.0);
+        let owner = enclosing
+            .filter(|outer| {
+                matches!(
+                    outer.kind,
+                    SymbolKind::Class
+                        | SymbolKind::Struct
+                        | SymbolKind::Enum
+                        | SymbolKind::Interface
+                        | SymbolKind::Trait
+                )
+            })
+            .map(|outer| outer.name.clone());
         Self {
+            target_in_trait: enclosing.is_some_and(|outer| outer.kind == SymbolKind::Trait),
+            target_path: file.relative_path.clone(),
+            scopes: scopes(file),
+            owner,
             target_is_extension,
             names,
             values,
@@ -644,9 +870,116 @@ impl Project {
         })
     }
 
+    /// `Some(own)` when imports in `file` bind `word`.
+    fn bound(&self, file: &IndexedFile, imports: &Imports<'_>, word: &str) -> Option<bool> {
+        let mut bindings = imports
+            .iter()
+            .filter(|(_, statement)| {
+                let statement = &file.content[statement.clone()];
+                // `using A.B;` opens a namespace and binds no name.
+                binds(statement, word)
+                    && (file.language != LanguageId::CSharp || statement.contains(&b'='))
+            })
+            .peekable();
+        bindings.peek()?;
+        Some(bindings.any(|(reference, statement)| {
+            if file.content[statement.clone()].starts_with(b"from .") {
+                return true;
+            }
+            let text = file
+                .content
+                .get(reference.byte_range.0 as usize..reference.byte_range.1 as usize)
+                .map(String::from_utf8_lossy)
+                .unwrap_or_default();
+            let spec = match &reference.qualified_name {
+                Some(path) => path.as_str(),
+                None if text.contains(['/', '\\', ':', '.']) => text.as_ref(),
+                None => reference.name.as_str(),
+            };
+            self.could_hold(file, spec, word)
+        }))
+    }
+
+    /// Whether the hit at `start` is listed instead of written: `file` shows that
+    /// it leads elsewhere and nothing in it proves it to be the target, or it is
+    /// a Kotlin call on a receiver, whose type a file does not settle.
+    fn goes_elsewhere(
+        &self,
+        file: &IndexedFile,
+        imports: &Imports<'_>,
+        tree: &OnceCell<Option<Tree>>,
+        name: &str,
+        start: usize,
+    ) -> bool {
+        let in_import = imports
+            .iter()
+            .any(|(_, statement)| statement.contains(&start));
+        if file.language == LanguageId::Kotlin
+            && syntax(file, tree).is_none_or(|tree| {
+                tree.root_node()
+                    .descendant_for_byte_range(start, start + name.len())
+                    .and_then(|node| node.parent())
+                    .is_some_and(|parent| parent.kind() == "navigation_suffix")
+            })
+        {
+            return true;
+        }
+        self.seems_elsewhere(file, imports, name, start)
+            && (in_import || !self.is_proven(file, imports, tree, name, start))
+    }
+
+    fn is_proven(
+        &self,
+        file: &IndexedFile,
+        imports: &Imports<'_>,
+        tree: &OnceCell<Option<Tree>>,
+        name: &str,
+        start: usize,
+    ) -> bool {
+        if file.language == LanguageId::CSharp {
+            let word = qualifier(file, start).map_or(name.to_string(), |(root, _)| root);
+            let aliased = imports.iter().any(|(_, statement)| {
+                let text = String::from_utf8_lossy(&file.content[statement.clone()]);
+                text.split_once('=')
+                    .is_some_and(|(alias, _)| binds(alias.as_bytes(), &word))
+            });
+            return !aliased
+                && (word == name || self.owner.as_ref() == Some(&word))
+                && self.shares_scope(file);
+        }
+        let Some(owner) = self.owner.as_deref() else {
+            return false;
+        };
+        let trusted = self
+            .bound(file, imports, owner)
+            .unwrap_or(file.relative_path == self.target_path);
+        if !trusted {
+            return false;
+        }
+        let Some(tree) = syntax(file, tree) else {
+            return false;
+        };
+        let proof = Proof {
+            content: &file.content,
+            root: tree.root_node(),
+            owner,
+        };
+        match file.language {
+            LanguageId::Rust => self.target_in_trait && proof.type_parameter(start),
+            LanguageId::Python | LanguageId::JavaScript | LanguageId::TypeScript => {
+                proof.receiver(start, start + name.len())
+            }
+            _ => false,
+        }
+    }
+
+    fn shares_scope(&self, file: &IndexedFile) -> bool {
+        !self.scopes.is_empty() && scopes(file) == self.scopes
+    }
+
     /// Whether `file` itself shows that the name at `start` is not the
     /// project's. `name` is the renamed symbol's.
-    fn goes_elsewhere(
+    fn seems_elsewhere(
         &self,
         file: &IndexedFile,
         imports: &Imports<'_>,
@@ -656,35 +989,7 @@ impl Project {
         if !imports_bind_names(&file.language) {
             return false;
         }
-        // `Some(own)` when imports in this file bind `word`.
-        let bound = |word: &str| {
-            let mut bindings = imports
-                .iter()
-                .filter(|(_, statement)| {
-                    let statement = &file.content[statement.clone()];
-                    // `using A.B;` opens a namespace and binds no name.
-                    binds(statement, word)
-                        && (file.language != LanguageId::CSharp || statement.contains(&b'='))
-                })
-                .peekable();
-            bindings.peek()?;
-            Some(bindings.any(|(reference, statement)| {
-                if file.content[statement.clone()].starts_with(b"from .") {
-                    return true;
-                }
-                let text = file
-                    .content
-                    .get(reference.byte_range.0 as usize..reference.byte_range.1 as usize)
-                    .map(String::from_utf8_lossy)
-                    .unwrap_or_default();
-                let spec = match &reference.qualified_name {
-                    Some(path) => path.as_str(),
-                    None if text.contains(['/', '\\', ':', '.']) => text.as_ref(),
-                    None => reference.name.as_str(),
-                };
-                self.could_hold(file, spec, word)
-            }))
-        };
+        let bound = |word: &str| self.bound(file, imports, word);
         let in_import = imports
             .iter()
             .any(|(_, statement)| statement.contains(&start));
@@ -841,6 +1146,342 @@ mod library_call_tests {
     }
 
     const CASES: &[Case] = &[
+        Case {
+            name: "push_job",
+            files: &[
+                (
+                    "jobs.py",
+                    r#"class JobQueue:
+    def ^push_job(self):
+        pass
+"#,
+                ),
+                (
+                    "main.py",
+                    r#"from queue import Queue
+from jobs import JobQueue
+queue = JobQueue()
+queue.^push_job()
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "publish",
+            files: &[
+                (
+                    "bus.ts",
+                    r#"export class Bus {
+  ^publish(): void {}
+}
+"#,
+                ),
+                (
+                    "main.ts",
+                    r#"import x from "events";
+import { Bus } from "./bus";
+const events = new Bus();
+events.^publish();
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "Timer",
+            files: &[
+                (
+                    "Timer.cs",
+                    r#"namespace App;
+public class ^Timer { }
+"#,
+                ),
+                (
+                    "Main.cs",
+                    r#"using SysTimer = System.Timers.Timer;
+namespace App;
+class M {
+    ^Timer own = new ^Timer();
+    SysTimer other = new SysTimer();
+}
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "build",
+            files: &[(
+                "src/lib.rs",
+                r#"pub trait Build {
+    fn ^build() {}
+}
+pub fn make<Item: Build>() { Item::^build(); }
+pub struct Maker<Item>(Item);
+impl<Item: Build> Maker<Item> {
+    pub fn go() { Item::^build(); }
+}
+pub fn other() { Item::build(); }
+"#,
+            )],
+            listed: &["src/lib.rs:9"],
+        },
+        Case {
+            name: "shout",
+            files: &[
+                (
+                    "Ext.kt",
+                    r#"package app
+fun String.^shout(): String = this.uppercase()
+"#,
+                ),
+                (
+                    "Main.kt",
+                    r#"package app
+fun f(name: String) {
+    name.shout()
+    "x".shout()
+    name?.shout()
+}
+"#,
+                ),
+            ],
+            listed: &["Main.kt:3", "Main.kt:4", "Main.kt:5"],
+        },
+        Case {
+            name: "open",
+            files: &[
+                (
+                    "Box.kt",
+                    r#"package app
+class Box {
+    fun ^open() {}
+    fun again() { this.open() }
+}
+"#,
+                ),
+                (
+                    "Main.kt",
+                    r#"package app
+import java.nio.file.Files
+fun f(b: Box) {
+    b.open()
+    Files.open()
+}
+"#,
+                ),
+            ],
+            listed: &["Box.kt:4", "Main.kt:4", "Main.kt:5"],
+        },
+        Case {
+            name: "show",
+            files: &[
+                (
+                    "Ext.kt",
+                    r#"package app
+fun View.^show() {}
+"#,
+                ),
+                (
+                    "Main.kt",
+                    r#"package app
+fun f(c: Context) {
+    Toast.makeText(c, "x", 0).show()
+}
+"#,
+                ),
+            ],
+            listed: &["Main.kt:3"],
+        },
+        Case {
+            name: "close",
+            files: &[
+                (
+                    "Conn.kt",
+                    r#"package app
+class Conn {
+    fun ^close() {}
+}
+"#,
+                ),
+                (
+                    "Main.kt",
+                    r#"package app
+fun f(inputStream: InputStream) {
+    inputStream.close()
+    inputStream.apply { this.close() }
+}
+"#,
+                ),
+            ],
+            listed: &["Main.kt:3", "Main.kt:4"],
+        },
+        Case {
+            name: "close",
+            files: &[
+                (
+                    "Conn.kt",
+                    r#"package app
+class Conn
+fun Conn.^close() {}
+"#,
+                ),
+                (
+                    "Main.kt",
+                    r#"package app
+fun f(s: InputStream) {
+    val conn = Conn()
+    conn.close()
+    s.close()
+}
+"#,
+                ),
+            ],
+            listed: &["Main.kt:4", "Main.kt:5"],
+        },
+        Case {
+            name: "close",
+            files: &[
+                (
+                    "Conn.kt",
+                    r#"package app
+class Conn {
+    fun ^close() {}
+}
+"#,
+                ),
+                (
+                    "Main.kt",
+                    r#"package app
+import java.sql.*
+fun f(conn: Conn) {
+    conn.close()
+}
+"#,
+                ),
+            ],
+            listed: &["Main.kt:4"],
+        },
+        Case {
+            name: "close",
+            files: &[(
+                "Conn.kt",
+                r#"package app
+class Conn {
+    fun ^close() {}
+    val other = object : Closeable { fun g() { this.close() } }
+    companion object { fun h() { this.close() } }
+}
+"#,
+            )],
+            listed: &["Conn.kt:4", "Conn.kt:5"],
+        },
+        Case {
+            name: "close",
+            files: &[
+                (
+                    "Conn.kt",
+                    r#"package app
+class Conn {
+    fun ^close() {}
+}
+"#,
+                ),
+                (
+                    "Main.kt",
+                    r#"package app
+fun f(h: Holder, conn: Conn) {
+    with(h) { conn.close() }
+    h.let { it.close() }
+}
+"#,
+                ),
+            ],
+            listed: &["Main.kt:3", "Main.kt:4"],
+        },
+        Case {
+            name: "Builder",
+            files: &[
+                (
+                    "Req.kt",
+                    r#"package app
+class Req {
+    class ^Builder
+}
+"#,
+                ),
+                (
+                    "Main.kt",
+                    r#"package app
+fun f() {
+    Req.Builder()
+    Request.Builder()
+}
+"#,
+                ),
+            ],
+            listed: &["Main.kt:3", "Main.kt:4"],
+        },
+        Case {
+            name: "get",
+            files: &[
+                (
+                    "cache.py",
+                    r#"class Cache:
+    def ^get(self, key):
+        pass
+"#,
+                ),
+                (
+                    "main.py",
+                    r#"from redis import Redis
+redis = Redis()
+redis.get("k")
+"#,
+                ),
+            ],
+            listed: &["main.py:3"],
+        },
+        Case {
+            name: "emit",
+            files: &[
+                (
+                    "bus.ts",
+                    r#"export class Bus {
+  ^emit(): void {}
+}
+"#,
+                ),
+                (
+                    "main.ts",
+                    r#"import { EventEmitter } from "events";
+const events = new EventEmitter();
+events.emit();
+"#,
+                ),
+            ],
+            listed: &["main.ts:3"],
+        },
+        Case {
+            name: "parse",
+            files: &[
+                (
+                    "src/cfg.rs",
+                    r#"pub struct Cfg;
+impl Cfg {
+    pub fn ^parse() {}
+}
+"#,
+                ),
+                (
+                    "src/main.rs",
+                    r#"fn load<Args: clap::Parser>() { Args::parse(); }
+"#,
+                ),
+            ],
+            listed: &["src/main.rs:1"],
+        },
         Case {
             name: "Command",
             files: &[(

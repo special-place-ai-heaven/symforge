@@ -560,6 +560,112 @@ fn csharp_namespace_in_scope(
         .any(|s| s == ns)
 }
 
+/// Same-name uses a `path`-scoped query could neither tie to its symbol nor rule out.
+#[derive(Default)]
+pub(crate) struct UnprovenUses<'a> {
+    pub(crate) uses: Vec<(&'a str, &'a ReferenceRecord)>,
+    /// Calls on a receiver in files with no link to the symbol.
+    pub(crate) unlinked: Vec<(&'a str, &'a ReferenceRecord)>,
+}
+
+/// A Kotlin call on a receiver other than `this`.
+fn is_unproven_kotlin_call(file: &IndexedFile, reference: &ReferenceRecord) -> bool {
+    if file.language != LanguageId::Kotlin || reference.kind != ReferenceKind::Call {
+        return false;
+    }
+    let receiver = file
+        .content
+        .get(..reference.byte_range.0 as usize)
+        .and_then(|before| before.trim_ascii_end().strip_suffix(b"."))
+        // `0..count()` is a range, not a receiver.
+        .filter(|before| !before.ends_with(b"."));
+    receiver.is_some_and(|receiver| {
+        receiver
+            .trim_ascii_end()
+            .strip_suffix(b"this")
+            .is_none_or(|before| {
+                before
+                    .last()
+                    .is_some_and(|&byte| is_ident_byte(byte) || !byte.is_ascii() || byte == b'.')
+            })
+    })
+}
+
+/// Whether the Rust use `reference` of `name` could be the symbol in `container`.
+fn is_possible_rust_use(
+    ref_file: &IndexedFile,
+    reference: &ReferenceRecord,
+    name: &str,
+    container: Option<&(String, bool)>,
+) -> bool {
+    if !matches!(
+        reference.kind,
+        ReferenceKind::Call | ReferenceKind::ValueUse
+    ) {
+        return false;
+    }
+    let by_receiver = is_receiver_method_call(ref_file, reference);
+    let used = reference.qualified_name.as_deref().unwrap_or(name);
+    if !by_receiver && is_rust_library_path(ref_file, used) {
+        return false;
+    }
+    if let Some((target_type, generic)) = container {
+        return !matches!(
+            classify_call_receiver(ref_file, reference, target_type, *generic),
+            ReceiverCheck::Contradicted
+        );
+    }
+    match used.rsplit_once("::") {
+        Some((owner, _)) => !owner
+            .rsplit("::")
+            .next()
+            .unwrap_or(owner)
+            .starts_with(char::is_uppercase),
+        None => {
+            !by_receiver
+                && !ref_file
+                    .symbols
+                    .iter()
+                    .any(|symbol| symbol.name == name && symbol.kind == SymbolKind::Function)
+        }
+    }
+}
+
+/// Whether `path` in `file` leads into `std`, `core` or `alloc`. What the file
+/// imports or declares under its first step decides before the step's own name.
+fn is_rust_library_path(file: &IndexedFile, path: &str) -> bool {
+    let in_library = |path: &str| {
+        let root = path.trim_start_matches("::").split("::").next();
+        matches!(root, Some("std" | "core" | "alloc"))
+    };
+    if path.starts_with("::") {
+        return in_library(path);
+    }
+    let first = path.split("::").next().unwrap_or(path);
+    let original = file.alias_map.get(first);
+    let root = original.map_or(first, String::as_str);
+    let mut imports = file
+        .references
+        .iter()
+        .filter(|import| import.kind == ReferenceKind::Import)
+        .map(|import| {
+            let path = import.qualified_name.as_deref().unwrap_or(&import.name);
+            path.strip_suffix("::self").unwrap_or(path)
+        })
+        .filter(|import| import.rsplit("::").next() == Some(root))
+        .peekable();
+    if imports.peek().is_some() {
+        return imports.all(in_library);
+    }
+    original.is_none()
+        && first != path
+        && in_library(path)
+        && !file
+            .symbols
+            .iter()
+            .any(|symbol| symbol.kind == SymbolKind::Module && symbol.name == first)
+}
+
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -2012,6 +2118,10 @@ pub struct FindReferencesView {
     pub target_candidates: Vec<ReferenceTargetCandidateView>,
     pub target_indexed_file_parse_coverage_complete: bool,
     pub test_references_excluded: Option<usize>,
+    /// Same-name uses a `path`-scoped query could not tie to its symbol.
+    pub unproven_uses: Vec<(String, u32)>,
+    /// How many more were left out: receiver calls in files with no link to it.
+    pub unlinked_uses: usize,
 }
 
 /// One entry in an implementations-mode `find_references` result.
@@ -3223,6 +3333,87 @@ impl LiveIndex {
         }
     }
 
+    /// Same-name Rust uses in other files that are not in `exact` and are not shown
+    /// by their own text to mean something else. Kotlin calls on a receiver other
+    /// than `this` move here out of `exact`: their type is not known.
+    pub(crate) fn split_unproven_uses<'a>(
+        &'a self,
+        path: &str,
+        name: &str,
+        symbol_kind: Option<&str>,
+        symbol_line: Option<u32>,
+        kind_filter: Option<ReferenceKind>,
+        exact: &mut Vec<(&str, &ReferenceRecord)>,
+    ) -> UnprovenUses<'a> {
+        let mut unproven = UnprovenUses::default();
+        let Some(file) = self.get_file(path) else {
+            return unproven;
+        };
+        let SymbolSelectorMatch::Selected(_, target) =
+            resolve_symbol_selector(file, name, symbol_kind, symbol_line)
+        else {
+            return unproven;
+        };
+        let kotlin = file.language == LanguageId::Kotlin;
+        let callable = matches!(target.kind, SymbolKind::Function | SymbolKind::Method);
+        if !kotlin && !(file.language == LanguageId::Rust && callable) {
+            return unproven;
+        }
+        let container = enclosing_container_type(file, target);
+        let linked: HashSet<&str> = self
+            .find_dependents_for_file(path)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        let has_link = |ref_path: &str, ref_file: &IndexedFile| {
+            ref_path == path
+                || linked.contains(ref_path)
+                || container.as_ref().is_none_or(|(target_type, generic)| {
+                    file_mentions_type_token(ref_file, target_type, *generic)
+                })
+        };
+        let known: HashSet<_> = exact
+            .iter()
+            .map(|(path, reference)| (path.to_string(), reference.byte_range))
+            .collect();
+        if kotlin {
+            exact.retain(|(ref_path, reference)| {
+                self.get_file(ref_path)
+                    .is_none_or(|file| !is_unproven_kotlin_call(file, reference))
+            });
+        }
+        let mut uses = self.find_references_for_name(name, kind_filter, false);
+        uses.sort_by_key(|(path, reference)| (*path, reference.byte_range));
+        for (ref_path, reference) in uses {
+            let Some(ref_file) = self
+                .get_file(ref_path)
+                .filter(|ref_file| ref_file.language == file.language)
+            else {
+                continue;
+            };
+            let listed = known.contains(&(ref_path.to_string(), reference.byte_range));
+            let (possible, by_receiver) = if kotlin {
+                (is_unproven_kotlin_call(ref_file, reference), !listed)
+            } else {
+                (
+                    ref_path != path
+                        && !listed
+                        && is_possible_rust_use(ref_file, reference, name, container.as_ref()),
+                    is_receiver_method_call(ref_file, reference),
+                )
+            };
+            if !possible {
+                continue;
+            }
+            if by_receiver && !has_link(ref_path, ref_file) {
+                unproven.unlinked.push((ref_path, reference));
+            } else {
+                unproven.uses.push((ref_path, reference));
+            }
+        }
+        unproven
+    }
+
     pub(super) fn collect_exact_symbol_references<'a>(
         &'a self,
         path: &'a str,
@@ -3489,6 +3680,15 @@ impl LiveIndex {
             if let Some(conf) = evaluate_cross_file(ref_path, ref_record) {
                 seen.insert(key);
                 refs.push((ref_path, ref_record, conf));
+            }
+        }
+
+        for (ref_path, reference, confidence) in &mut refs {
+            if self
+                .get_file(ref_path)
+                .is_some_and(|file| is_unproven_kotlin_call(file, reference))
+            {
+                *confidence = "heuristic_receiver";
             }
         }
 
@@ -3783,6 +3983,8 @@ impl LiveIndex {
             target_candidates: visible_target_candidates,
             target_indexed_file_parse_coverage_complete,
             test_references_excluded: None,
+            unproven_uses: Vec::new(),
+            unlinked_uses: 0,
         }
     }
 
@@ -8498,6 +8700,81 @@ impl Actor for MyActor {
             make_file_with_refs_and_content(path, LanguageId::Rust, source, references, symbols);
         file.alias_map = alias_map;
         file
+    }
+
+    #[test]
+    fn test_unproven_rust_uses_are_those_neither_tied_nor_refuted() {
+        let target = "pub struct H;\nimpl H { pub fn offers(&self) -> bool { true } }\npub fn free() {}\npub fn make() {}\n";
+        let link = "use crate::h::make;\nfn a() -> bool { make().offers() }\n";
+        let library = "use std::mem::free;\nfn s() { free(); std::fs::free(); }\n";
+        let user = "fn a(w: &W) -> bool { w.inner().offers() }\nfn b() { O::offers(&O); }\nfn c() { prelude::free(); }\nfn d(w: &W) { w.free(); O::free(); }\n";
+        let own = "fn free() {}\nfn e() { free(); }\n";
+        let index = make_index(
+            vec![
+                ("src/h.rs", make_parsed_rust_file("src/h.rs", target)),
+                ("src/user.rs", make_parsed_rust_file("src/user.rs", user)),
+                ("src/own.rs", make_parsed_rust_file("src/own.rs", own)),
+                ("src/link.rs", make_parsed_rust_file("src/link.rs", link)),
+                (
+                    "src/library.rs",
+                    make_parsed_rust_file("src/library.rs", library),
+                ),
+            ],
+            false,
+        );
+        for (name, site) in [("offers", ("src/link.rs", 1)), ("free", ("src/user.rs", 2))] {
+            let mut exact = index
+                .find_exact_references_for_symbol("src/h.rs", name, None, None, None)
+                .unwrap();
+            let unproven =
+                index.split_unproven_uses("src/h.rs", name, None, None, None, &mut exact);
+            let uses: Vec<_> = unproven
+                .uses
+                .iter()
+                .map(|(path, reference)| (*path, reference.line_range.0))
+                .collect();
+            assert_eq!(uses, [site], "{name}");
+            assert_eq!(unproven.unlinked.len(), usize::from(name == "offers"));
+        }
+    }
+
+    #[test]
+    fn test_rust_library_paths_follow_the_imports_of_the_file() {
+        for (source, path, library) in [
+            (
+                "use crate::core;\nfn f() { core::run(); }\n",
+                "core::run",
+                false,
+            ),
+            ("mod core;\nfn f() { core::run(); }\n", "core::run", false),
+            ("fn f() { core::run(); }\n", "core::run", true),
+            (
+                "use std::mem;\nfn f() { mem::take(); }\n",
+                "mem::take",
+                true,
+            ),
+            ("use crate::core;\n", "::core::run", true),
+        ] {
+            let file = make_parsed_rust_file("src/a.rs", source);
+            assert_eq!(is_rust_library_path(&file, path), library, "{source}");
+        }
+    }
+
+    #[test]
+    fn test_kotlin_receiver_calls_are_unproven_unless_on_this() {
+        let source = "class Conn {\n    fun close() {}\n    fun a() { this.close() }\n    fun b() { close() }\n    fun c(s: Stream) { s.close() }\n    fun d(s: Stream) { s?.close() }\n}\n";
+        let parsed = crate::parsing::process_file("Conn.kt", source.as_bytes(), LanguageId::Kotlin);
+        let file = IndexedFile::from_parse_result(parsed, source.as_bytes().to_vec());
+        let index = make_index(vec![("Conn.kt", file)], false);
+        let mut exact = index
+            .find_exact_references_for_symbol("Conn.kt", "close", None, None, None)
+            .unwrap();
+        let unproven = index.split_unproven_uses("Conn.kt", "close", None, None, None, &mut exact);
+        let lines = |refs: &[(&str, &ReferenceRecord)]| -> Vec<u32> {
+            refs.iter().map(|(_, r)| r.line_range.0).collect()
+        };
+        assert_eq!(lines(&exact), [2, 3]);
+        assert_eq!(lines(&unproven.uses), [4, 5]);
     }
 
     #[test]
