@@ -152,7 +152,7 @@ pub(super) async fn confirm(
     let modern = is_modern_protocol(context);
     let supports_form = supports_form(context);
     let retry = request.request_state.is_some() || request.input_responses.is_some();
-    if !supports_form && !retry {
+    if !retry && (!supports_form || operator_approved_everything()) {
         return None;
     }
 
@@ -291,8 +291,27 @@ fn answer(result: Option<ElicitResult>) -> Result<(), &'static str> {
         Some(ElicitationAction::Accept) => Ok(()),
         Some(ElicitationAction::Decline) => Err("Confirmation was declined."),
         Some(ElicitationAction::Cancel) => Err("Confirmation was canceled."),
-        _ => Err("Confirmation was not received."),
+        _ => Err(
+            "Confirmation was not received. The operator can approve every confirmation \
+             beforehand: see SYMFORGE_CONFIRMATIONS in the README.",
+        ),
     }
+}
+
+/// The operator's standing yes, for clients that never answer a prompt. It is
+/// read on each call, so it takes effect without a restart.
+fn operator_approved_everything() -> bool {
+    std::env::var("SYMFORGE_CONFIRMATIONS").map_or_else(
+        |_| {
+            crate::paths::global_symforge_home()
+                .is_ok_and(|home| confirmations_file_says_never(&home))
+        },
+        |value| value.trim() == "never",
+    )
+}
+
+fn confirmations_file_says_never(home: &Path) -> bool {
+    std::fs::read_to_string(home.join("confirmations")).is_ok_and(|text| text.trim() == "never")
 }
 
 async fn confirmation_target(
@@ -899,6 +918,20 @@ fn edit_confirmation(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_a_confirmations_file_that_says_never_approves_everything() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(!confirmations_file_says_never(home.path()));
+        for (text, approved) in [("never\r\n", true), ("ask\n", false), ("", false)] {
+            std::fs::write(home.path().join("confirmations"), text).unwrap();
+            assert_eq!(
+                confirmations_file_says_never(home.path()),
+                approved,
+                "{text:?}"
+            );
+        }
+    }
 
     #[test]
     fn ledger_mcp_4_unmeasured_old_scope_prompts_but_small_insert_and_preview_do_not() {

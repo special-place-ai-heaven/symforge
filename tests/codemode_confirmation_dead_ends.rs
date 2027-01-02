@@ -698,6 +698,36 @@ async fn daemon_stdio_legacy_confirmation_matrix_and_limits() {
         case.finish().await;
     }
 
+    // Over the threshold with form support, approved by the operator: no prompt.
+    {
+        let _approved = stel_surface_env::EnvVarGuard::set("SYMFORGE_CONFIRMATIONS", "never");
+        let b = init_repo(1_001, "b_approved_marker");
+        let mut case = DaemonCase::start(
+            b,
+            Mode::Legacy,
+            json!({"elicitation": {"form": {}}}),
+            "decline",
+            None,
+        )
+        .await;
+        let result = case
+            .client
+            .call_tool(
+                "code_execute",
+                json!({"code": code_add(case.b.path())}),
+                None,
+            )
+            .await;
+        assert!(
+            case.client.server_requests.is_empty(),
+            "an approved add must not prompt: {:?}",
+            case.client.server_requests
+        );
+        let b_id = indexed_project_id(&result);
+        assert_accepted_inventory(&mut case, &b_id).await;
+        case.finish().await;
+    }
+
     // Over the threshold without elicitation capability: no prompt, add works.
     {
         let b = init_repo(1_001, "b_no_cap_marker");

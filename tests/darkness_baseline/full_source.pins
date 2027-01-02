@@ -554,7 +554,7 @@ fbe8d1802f2367b7efcba6a45571995734aabcaa824f820bad18cbaf356c88d3  protocol/edit.
 
 776a5e8a158a8c2ca7666207bc84ec8448d7c157df3cb89bfaa9ac113453c0c7  protocol/edit_tools.rs
 
-43c843e05d28ea064ff02a5cbaa29075ca044e32b36a6fa02d8c41cb8ef58f2e  protocol/elicitation.rs
+d7fbb2e93ac1eb7d2e905f53b36e5f044f78aa4f1f55c77642443666350344a3  protocol/elicitation.rs
 
 36f3df91c8e354e9b967392117104a90983946b4dcc5838f6d95ec7f3b49b1e0  protocol/explore.rs
 
