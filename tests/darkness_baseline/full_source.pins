@@ -607,7 +607,7 @@ de22a5e3f7c6594577388df3d08db47c06717faa75816f788d71f58e370e6ca1  protocol/stdio
 
 ea8af001eb43ac3050dac1b976cfe2046206f862f17c70decb3ce600e77c0ba1  protocol/tool_contract.rs
 
-1b45275711b3f304221f2c5ec5804297ecd5a1710e24c3d364a1259da9fe41de  protocol/tools.rs
+ad47227ac3eb11c39db57da8f4534b5f15e143f5be13c85aa7435f9384e96f29  protocol/tools.rs
 
 0eb7dcca3abac8755b17029b1c5330405770e49b5535c7e5bba1947cd277b853  protocol/tools/tests/find_references.rs
 

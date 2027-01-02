@@ -6102,9 +6102,10 @@ impl SymForgeServer {
                     // A successful reload is a full baseline. Do not drive the
                     // predecessor's cooperative cancellation tail: same-root
                     // handoffs would adopt the new generation and falsely latch
-                    // WatcherUnavailable on the rebuilt index.
-                    previous_watcher.stop_token.store(true, Ordering::Release);
+                    // WatcherUnavailable on the rebuilt index. Abort first: a
+                    // running watcher that sees the stop is then already aborted.
                     previous_watcher.task.abort();
+                    previous_watcher.stop_token.store(true, Ordering::Release);
                 }
                 if reset_report.is_some() {
                     self.index.data_plane().mark_index_folder_reset();
