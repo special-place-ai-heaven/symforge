@@ -256,7 +256,7 @@ c50e210b16b15ed885b838b4e4c5be4dca017775695327170f12a562fe3bbc9d  index_lifecycl
 
 cc524edf33b8bf7cc82cd2412b8d3dbd11c8804822608ce431daafba2df78841  index_lifecycle/guidance/filters.rs
 
-760ba3e891c2abc42b79dbd08e06e2708f283099b61162a5eee4807ecd67bab2  index_lifecycle/guidance/freshen.rs
+9b42a43266408d96bb81a0b8488a810c792a0d47b2decfb479385142bd89498c  index_lifecycle/guidance/freshen.rs
 
 271875cd448ac7a6d301bff0dd6f09a206c566a738e87850d6b58c9bd256cda3  index_lifecycle/guidance/health.rs
 
@@ -436,7 +436,7 @@ b0e3a5239865a01c71bf69e363602049da021309b1b29632c65c7927075eebf4  live_index/ran
 
 d3bfa8f6876d743dd4222f992e2f76a703183ca4c99e08ad5c7b7ec43970499b  live_index/single_file.rs
 
-7c37963eb8b98ada62b32d9f41191e6fa28dd58004811d9a4bf65b5ec74d38f3  live_index/store.rs
+85250db4bd3e71570d1965ec2ffbd1da97816f549488062091089eecf79703b9  live_index/store.rs
 
 3fd6cdd0e722f7b740cbd32e04367b21f5506533235297208b1780a76f40a8e5  live_index/trigram.rs
 
@@ -697,7 +697,7 @@ ca58b3ddfe0f011feecf72aefef9c4df752bc7770bdb01028ca9d07d9e329c8a  stel/surface.r
 
 2c7a6157ca3e486722db91bce3576d477eb9f0090b369d79017e9e13e8ca60d1  version_registry.rs
 
-e40f014e85abcffacebb56b0a1600fc49aaa9f465a666e84ac4960fa626ca8af  watcher/mod.rs
+7b1f20379318fb61ee299308f8b29e1196c2a9da402eb754f5fb2cb03e931004  watcher/mod.rs
 
 45ad83473a0c9d3ceea9ee9b56fc194b65d65a3d288c0175eb2fde30d8bfc81c  watcher_state.rs
 

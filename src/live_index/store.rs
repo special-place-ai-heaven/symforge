@@ -2643,6 +2643,9 @@ pub struct SharedIndexHandle {
     /// Typed freshness is kept beside the live/scout generation until Gate E
     /// folds both into the final single publication bundle.
     freshness_status: ArcSwap<FreshnessStatus>,
+    /// The project generation whose root cannot be reached right now. Freshness
+    /// reports `ReconciliationPending` until a complete sweep clears it.
+    root_unreachable: Mutex<Option<u64>>,
     /// Serializes writers — only one mutation in flight at a time.
     write_mutex: Mutex<()>,
     /// Serializes the MCP `analyze_file_impact` path. Watcher publications and
@@ -3022,6 +3025,7 @@ impl SharedIndexHandle {
             source_exclusions: ArcSwap::new(Arc::new(discovery::SourceExclusions::default())),
             scout_plan: ArcSwapOption::new(scout_plan),
             freshness_status: ArcSwap::new(Arc::new(freshness_status)),
+            root_unreachable: Mutex::new(None),
             write_mutex: Mutex::new(()),
             impact_mutex: tokio::sync::Mutex::new(()),
             publications: tokio::sync::watch::Sender::new(0),
@@ -3492,8 +3496,9 @@ impl SharedIndexHandle {
                 FileDisposition::Unreadable { .. } | FileDisposition::UnstableDuringRead
             )
         });
-        let reconciliation_pending =
-            scout_plan.is_some_and(|plan| plan.coverage == crate::domain::CoverageStatus::Degraded);
+        let reconciliation_pending = self.root_is_marked_unreachable()
+            || scout_plan
+                .is_some_and(|plan| plan.coverage == crate::domain::CoverageStatus::Degraded);
         let snapshot_verification_failed =
             matches!(
                 &live.snapshot_verify_state,
@@ -3970,6 +3975,30 @@ impl SharedIndexHandle {
         }
         self.latch_observer_gap_locked();
         true
+    }
+
+    fn root_is_marked_unreachable(&self) -> bool {
+        *self.root_unreachable.lock() == Some(self.project_generation.load(Ordering::Acquire))
+    }
+
+    /// Publish whether the root of `expected_project_generation` can be reached.
+    /// Unlike the observer gap this is reversible.
+    pub(crate) fn mark_root_unreachable_at_generation(
+        &self,
+        expected_project_generation: u64,
+        unreachable: bool,
+    ) {
+        let _wg = self.write_mutex.lock();
+        if self.project_generation.load(Ordering::Acquire) != expected_project_generation
+            || self.root_is_marked_unreachable() == unreachable
+        {
+            return;
+        }
+        *self.root_unreachable.lock() = unreachable.then_some(expected_project_generation);
+        let live = (*self.live.load_full()).clone();
+        let scout_plan = self.scout_plan.load_full();
+        self.recompute_freshness_locked(&live, scout_plan.as_deref());
+        self.swap_and_publish_retaining_content(live);
     }
 
     fn latch_observer_gap_locked(&self) {
@@ -6084,7 +6113,12 @@ impl SharedIndexHandle {
         };
         let freshness = self.freshness_status.load_full();
         let scout_plan = self.scout_plan.load_full();
-        let manifest = capture_published_manifest(&live, scout_plan.as_deref());
+        let manifest = if !content_changed && self.root_is_marked_unreachable() {
+            // The same content, so its last observed identity still names it.
+            previous.manifest.clone()
+        } else {
+            capture_published_manifest(&live, scout_plan.as_deref())
+        };
         let temporal = self.git_temporal.load_full();
         let history_coverage = capture_history_coverage(&live, &temporal.state);
         let source = manifest

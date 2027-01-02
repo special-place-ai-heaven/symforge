@@ -919,6 +919,10 @@ where
         delay = delay.saturating_mul(2).min(MAX_DEGRADED_DELAY);
     }
 
+    if !deferred && !still_degraded && !root_is_unreachable(repo_root) {
+        shared.mark_root_unreachable_at_generation(effective_generation, false);
+    }
+
     let now = SystemTime::now();
     {
         let mut info = watcher_info.lock();
@@ -994,6 +998,14 @@ pub(crate) static AFTER_FRESH_INSTANCE_SWEEP: Mutex<Option<Box<dyn FnOnce() + Se
 /// no proof of a deletion.
 fn root_is_unreachable(repo_root: &Path) -> bool {
     std::fs::metadata(repo_root).is_err()
+}
+
+/// [`root_is_unreachable`] for async callers: a dead network path can block.
+async fn root_is_unreachable_off_thread(repo_root: &Path) -> bool {
+    let root = repo_root.to_path_buf();
+    tokio::task::spawn_blocking(move || root_is_unreachable(&root))
+        .await
+        .unwrap_or(false)
 }
 
 /// Create a new debouncer watching `repo_root` recursively.
@@ -1309,6 +1321,9 @@ pub async fn run_watcher_with_stop(
     let mut consecutive_failures: u32 = 0;
     const MAX_FAILURES: u32 = 3;
     let mut cancelled = false;
+    const ROOT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+    let mut watched_before = false;
+    let mut paused = false;
 
     'watcher: loop {
         if stop_token.load(Ordering::Acquire) {
@@ -1316,10 +1331,38 @@ pub async fn run_watcher_with_stop(
             break;
         }
 
+        if watched_before && root_is_unreachable_off_thread(&repo_root).await {
+            if !paused {
+                paused = true;
+                warn!(
+                    root = %repo_root.display(),
+                    "watcher: the project root is missing or unreachable; pausing until it is back"
+                );
+                watcher_info.lock().state = WatcherState::Degraded;
+                shared.mark_root_unreachable_at_generation(
+                    effective_fence_generation(&shared, &repo_root, expected_gen),
+                    true,
+                );
+            }
+            tokio::time::sleep(ROOT_CHECK_INTERVAL).await;
+            continue;
+        }
+        if paused {
+            paused = false;
+            info!(
+                root = %repo_root.display(),
+                "watcher: the project root is back; watching it again"
+            );
+            watcher_info.lock().state = WatcherState::Starting;
+        }
+
         // Read the current recommended debounce window (updated by the burst tracker).
         let debounce_ms = watcher_info.lock().debounce_window_ms;
         match start_watcher(&repo_root, debounce_ms) {
             Err(e) => {
+                if watched_before && root_is_unreachable_off_thread(&repo_root).await {
+                    continue;
+                }
                 consecutive_failures += 1;
                 warn!(
                     "watcher: start_watcher failed (attempt {}): {}",
@@ -1351,6 +1394,7 @@ pub async fn run_watcher_with_stop(
             }
             Ok(handle) => {
                 consecutive_failures = 0;
+                watched_before = true;
 
                 // V11 observation lane (T029): each watcher instance is one
                 // observer incarnation. Registration is a drain-before-
@@ -1431,9 +1475,7 @@ pub async fn run_watcher_with_stop(
                 // waiting sweep covers every overflow that arrives before it
                 // scouts.
                 let overflow_queued = Arc::new(AtomicBool::new(false));
-                const ROOT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
                 let mut last_root_check = Instant::now();
-                let mut root_unreachable = false;
 
                 loop {
                     if stop_token.load(Ordering::Acquire) {
@@ -1450,38 +1492,12 @@ pub async fn run_watcher_with_stop(
                     }
 
                     if last_root_check.elapsed() >= ROOT_CHECK_INTERVAL {
-                        let root = repo_root.clone();
-                        let unreachable =
-                            tokio::task::spawn_blocking(move || root_is_unreachable(&root))
-                                .await
-                                .unwrap_or(root_unreachable);
-                        last_root_check = Instant::now();
-                        if unreachable && !root_unreachable {
-                            warn!(
-                                root = %repo_root.display(),
-                                "watcher: the project root is missing or unreachable; pausing until it is back"
-                            );
-                            watcher_info.lock().state = WatcherState::Degraded;
-                        } else if root_unreachable && !unreachable {
-                            info!(
-                                root = %repo_root.display(),
-                                "watcher: the project root is back; checking every file"
-                            );
-                            if crate::live_index::index_lifecycle::activation::
-                                project_source_authority(&repo_root)
-                            .report_gap(observer)
-                            .is_err()
-                            {
-                                debug!("watcher: stale incarnation's gap report refused");
-                            }
-                            watcher_info.lock().state = WatcherState::Active;
-                            sweep_after_verify = true;
+                        if root_is_unreachable_off_thread(&repo_root).await {
+                            // A watch does not survive every unmount.
+                            drop(handle);
+                            continue 'watcher;
                         }
-                        root_unreachable = unreachable;
-                    }
-                    if root_unreachable {
-                        tokio::time::sleep(Duration::from_millis(RECV_TIMEOUT_MS)).await;
-                        continue;
+                        last_root_check = Instant::now();
                     }
 
                     if sweep_after_verify
@@ -2289,9 +2305,27 @@ mod tests {
             Arc::clone(&stop),
         ));
         wait_until("active", || info.lock().state == WatcherState::Active).await;
+        let is_current = || {
+            matches!(
+                shared.published_generation().freshness.as_ref(),
+                crate::domain::FreshnessStatus::Current
+            )
+        };
+        assert!(is_current());
 
         rename_when_free(&root, &aside).await;
-        wait_until("paused", || info.lock().state == WatcherState::Degraded).await;
+        wait_until("the pause is published", || !is_current()).await;
+        assert_eq!(info.lock().state, WatcherState::Degraded);
+        let paused = shared.published_generation();
+        assert!(matches!(
+            paused.freshness.as_ref(),
+            crate::domain::FreshnessStatus::Degraded { reason_codes, .. }
+                if *reason_codes == [crate::domain::FreshnessReason::ReconciliationPending]
+        ));
+        assert!(
+            paused.manifest.is_some(),
+            "the retained text keeps its source"
+        );
         let before = shared.published_generation().content_generation;
         for path in ["src/a.rs", "src/b.rs"] {
             let removal = shared.remove_file_if_absent_at_publication_fence_with_receipt(
@@ -2324,7 +2358,16 @@ mod tests {
                 })
         })
         .await;
-        assert_eq!(info.lock().state, WatcherState::Active);
+        wait_until("current again", || {
+            is_current() && info.lock().state == WatcherState::Active
+        })
+        .await;
+
+        create_test_source(&root, "src/c.rs", b"fn c() {}\n");
+        wait_until("the new watch reports a file", || {
+            shared.read().get_file("src/c.rs").is_some()
+        })
+        .await;
 
         stop.store(true, Ordering::Release);
         tokio::time::timeout(Duration::from_secs(5), watcher)
