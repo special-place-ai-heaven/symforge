@@ -65,18 +65,17 @@ subsequence over lines, after the common head and tail):
 - a changed line paired with its old line keeps a run that sits at the same
   place relative to the line's unchanged start or end, or that keeps the same
   order and length of `*` runs, so renaming the key, adding `export` or editing
-  text after the value keeps the value. Old and new line are paired when the text
-  or separator before the run is the same, or when one line replaces one
-  line, every run is still whole and the two lines share a word. When
-  another changed line still misses a value of the same length, the pair also
-  has to be proven: the text before the run is the same as before and differs
-  from that other line's, or the new line holds all words of its old line in
-  order, and nothing points to the other line. Otherwise the write is refused;
+  text after the value keeps the value;
 - a line moved whole keeps its values when exactly one deleted line matches it;
 - when two lines show the same masked text but hold different values and the
   new text keeps one and deletes the other with no kept line between them, the
   result cannot show which value stays, so the write is refused with both line
   numbers; changing other text on the line to keep first makes them differ;
+- when none of these ties a run, it is still restored if the whole edit changed
+  exactly one line with masked runs into exactly one new line with such runs at
+  the same place, every run is whole, the text between the runs is the same, the
+  new line keeps all words of the old one in order, and no other line with a
+  value of the same length fits the new line as well;
 - a run replaced by other text is written as given.
 
 The write is refused, with the path, the line, the column and an exact
