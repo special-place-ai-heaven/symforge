@@ -18,6 +18,7 @@ pub struct MaskedRunRefusal {
     pub shape: String,
     pub copied: bool,
     pub twin_line: Option<u32>,
+    pub rival_line: Option<u32>,
     pub literal_hint: bool,
     pub undetected: bool,
 }
@@ -43,6 +44,19 @@ impl MaskedRunRefusal {
                  it), or replace the whole run of '*' with new text, for example an environment \
                  variable lookup. Nothing was written.",
                 self.new_line, self.column, self.mask_line, self.shape
+            );
+        }
+        if let Some(rival) = self.rival_line {
+            return format!(
+                "{relative_path}:{}:{}: the masked secret value{key} ({}) here can be the one \
+                 from line {} or the one from line {}. They hold different values of the same \
+                 length, and the edit does not show which one belongs here. Change or move only \
+                 one of these two lines and the text around it per edit. Nothing was written.",
+                self.new_line,
+                self.column,
+                self.shape,
+                self.mask_line.min(rival),
+                self.mask_line.max(rival)
             );
         }
         if let Some(twin) = self.twin_line {
@@ -135,6 +149,7 @@ pub fn undetected_restore(
             shape: mask.shape.clone(),
             copied: false,
             twin_line: None,
+            rival_line: None,
             literal_hint: false,
             undetected: true,
         });
@@ -385,6 +400,35 @@ fn holds_words_in_order(line: &[u8], part: &[u8]) -> bool {
     words(part).all(|word| line.any(|other| other == word))
 }
 
+fn crossed(moves: Option<&[(usize, Vec<usize>)]>, old: usize, new: usize) -> bool {
+    moves.is_none_or(|moves| {
+        moves.iter().any(|(from, to)| {
+            let mut before = to.iter().filter(|to| **to != new).map(|to| *to < new);
+            *from != old
+                && before
+                    .next()
+                    .is_some_and(|first| first != (*from < old) && before.all(|side| side == first))
+        })
+    })
+}
+
+/// The key of a value, or the declared name in `name: Type = value`.
+fn named_key(line: &[u8], start: usize) -> Option<&[u8]> {
+    let key = key_before(line, start)?;
+    let scope = line[..key.start]
+        .iter()
+        .rposition(|byte| matches!(byte, b';' | b'{' | b'('))
+        .map_or(0, |at| at + 1);
+    let colon = (scope..key.start).rev().find(|&at| {
+        line[at] == b':' && line.get(at + 1) != Some(&b':') && (at == 0 || line[at - 1] != b':')
+    });
+    match colon {
+        Some(at) if line[key.end..start].contains(&b'=') => key_before(line, at + 1),
+        _ => Some(key),
+    }
+    .map(|key| &line[key])
+}
+
 fn line_anchor(prefix: &[u8]) -> Option<&[u8]> {
     let prefix = prefix.trim_ascii();
     prefix
@@ -471,33 +515,119 @@ impl Restorer<'_> {
         }
     }
 
-    fn restore_paired(&mut self, old: usize, new: usize, open: &[bool]) {
+    fn restore_paired(
+        &mut self,
+        old: usize,
+        new: usize,
+        open: &[bool],
+        pairs: &[(usize, usize)],
+        moves: Option<&[(usize, Vec<usize>)]>,
+    ) -> Result<(), MaskedRunRefusal> {
         let on_line: Vec<_> = self.on_line(old).collect();
         let refs: Vec<&Segment> = on_line.iter().map(|at| &self.segments[*at]).collect();
         let targets = paired_targets(self.old_line(old), self.new_line(new), &refs);
-        let certain: Vec<(usize, Range<usize>)> = on_line
+        let found: Vec<(usize, Range<usize>)> = on_line
             .into_iter()
             .zip(targets)
             .filter_map(|(segment, target)| Some((segment, target?)))
-            .filter(|(segment, cols)| self.certain_source(*segment, new, cols.start, open))
             .collect();
-        for (segment, cols) in certain {
+        for (segment, cols) in &found {
+            if let Some(rival) = self.rival_line(*segment, new, cols.start, open, pairs, moves) {
+                return Err(self.rival_refusal(new, cols.start, &self.segments[*segment], rival));
+            }
+        }
+        for (segment, cols) in found {
             self.fill(segment, new, cols);
         }
+        Ok(())
     }
 
-    /// Whether no other line with a different value of the same length could
-    /// be the source of the run at `start` of `new`. Against a line that is
-    /// also changed or removed (`open`) the text before the run has to prove
-    /// it; an unchanged line counts only when the new line names it instead.
-    fn certain_source(&self, segment: usize, new: usize, start: usize, open: &[bool]) -> bool {
+    fn real_value(&self, segment: &Segment) -> &[u8] {
+        &self.real_line(segment.line)[segment.cols.clone()]
+    }
+
+    fn rival_refusal(
+        &self,
+        new: usize,
+        start: usize,
+        own: &Segment,
+        rival: usize,
+    ) -> MaskedRunRefusal {
+        let mut refusal = self.refusal(new, &(start..start), own, false);
+        refusal.rival_line = Some(u32::try_from(rival + 1).unwrap_or(u32::MAX));
+        refusal
+    }
+
+    /// Deleted lines with the inserted lines that hold the same text, or else
+    /// the same words. `None` when the edit is too large to compare.
+    fn moved_lines(
+        &self,
+        deleted: &[usize],
+        inserted: &[usize],
+    ) -> Option<Vec<(usize, Vec<usize>)>> {
+        if deleted.len().saturating_mul(inserted.len()) > LCS_MAX_CELLS {
+            return None;
+        }
+        let matching = |fits: &dyn Fn(&[u8]) -> bool| -> Vec<usize> {
+            inserted
+                .iter()
+                .copied()
+                .filter(|new| fits(self.new_line(*new).trim_ascii()))
+                .collect()
+        };
+        let moved = deleted.iter().filter_map(|old| {
+            let text = self.old_line(*old).trim_ascii();
+            words(text).next()?;
+            let mut news = matching(&|other| other == text);
+            if news.is_empty() {
+                news = matching(&|other| {
+                    holds_words_in_order(other, text)
+                        || (words(other).next().is_some() && holds_words_in_order(text, other))
+                });
+            }
+            (!news.is_empty()).then_some((*old, news))
+        });
+        Some(moved.collect())
+    }
+
+    /// A value kept on an unchanged line although another line moved across it
+    /// and a line that looks the same holds a different value.
+    fn swapped_section(&self, moves: Option<&[(usize, Vec<usize>)]>) -> Option<MaskedRunRefusal> {
+        self.segments
+            .iter()
+            .zip(&self.restored)
+            .find_map(|(own, restored)| {
+                let (new, start) = (*restored)?;
+                let twin = self.segments.iter().find(|twin| {
+                    twin.line != own.line
+                        && twin.cols.len() == own.cols.len()
+                        && self.real_value(twin) != self.real_value(own)
+                        && words(self.old_line(twin.line)).eq(words(self.old_line(own.line)))
+                })?;
+                crossed(moves, own.line, new)
+                    .then(|| self.rival_refusal(new, start, own, twin.line))
+            })
+    }
+
+    /// The other line with a different value of the same length that could be
+    /// the source of the run at `start` of `new`. Against a line that is also
+    /// changed or removed (`open`) the text around the run has to prove the
+    /// source; an unchanged line counts only when the new line names it instead.
+    fn rival_line(
+        &self,
+        segment: usize,
+        new: usize,
+        start: usize,
+        open: &[bool],
+        pairs: &[(usize, usize)],
+        moves: Option<&[(usize, Vec<usize>)]>,
+    ) -> Option<usize> {
         let own = &self.segments[segment];
-        let value = |of: &Segment| &self.real_line(of.line)[of.cols.clone()];
         let (old_line, new_line) = (self.old_line(own.line), self.new_line(new));
         let (old_text, new_text) = (&old_line[..own.cols.start], &new_line[..start]);
-        let old_key = key_before(old_line, own.cols.start).map(|key| &old_line[key]);
-        let new_key = key_before(new_line, start).map(|key| &new_line[key]);
+        let old_key = named_key(old_line, own.cols.start);
         let keeps_old = holds_words_in_order(new_text, old_text);
+        let keeps_line = holds_words_in_order(new_line, old_line);
         self.segments
             .iter()
             .zip(open)
@@ -505,19 +635,21 @@ impl Restorer<'_> {
                 rival.line != own.line
                     && rival.mask != own.mask
                     && rival.cols.len() == own.cols.len()
-                    && value(rival) != value(own)
+                    && self.real_value(rival) != self.real_value(own)
             })
-            .all(|(rival, open)| {
+            .find(|(rival, open)| {
                 let rival_line = self.old_line(rival.line);
                 let rival_text = &rival_line[..rival.cols.start];
                 let fits_rival = holds_words_in_order(new_text, rival_text);
-                if !*open {
-                    return keeps_old || !fits_rival || words(rival_text).next().is_none();
+                let names_rival = holds_words_in_order(new_line, rival_line)
+                    && words(rival_line).any(|word| !words(old_line).any(|other| other == word));
+                if !**open {
+                    return (fits_rival && !keeps_old && words(rival_text).next().is_some())
+                        || (names_rival && !keeps_line);
                 }
-                let rival_key =
-                    key_before(rival_line, rival.cols.start).map(|key| &rival_line[key]);
+                let rival_key = named_key(rival_line, rival.cols.start);
                 let same_key = old_key.is_some()
-                    && old_key == new_key
+                    && old_key == named_key(new_line, start)
                     && old_key != rival_key
                     && !rival_key.is_some_and(|key| {
                         words(key).next().is_some() && holds_words_in_order(new_text, key)
@@ -528,8 +660,16 @@ impl Restorer<'_> {
                 let only_added = keeps_old
                     && !fits_rival
                     && words(old_text).any(|word| !words(rival_text).any(|other| other == word));
-                same_key || same_start || only_added
+                let both_in_place = keeps_line
+                    && !names_rival
+                    && words(old_text).eq(words(rival_text))
+                    && pairs.iter().any(|(old, paired)| {
+                        *old == rival.line && (*old < own.line) == (*paired < new)
+                    })
+                    && !crossed(moves, own.line, new);
+                !(same_key || same_start || only_added || both_in_place)
             })
+            .map(|(rival, _)| rival.line)
     }
 
     fn restore_moved(&mut self, deleted: &[usize], inserted: &[usize]) {
@@ -684,6 +824,7 @@ impl Restorer<'_> {
                     shape: mask.shape.clone(),
                     copied: false,
                     twin_line: Some(u32::try_from(twin + 1).unwrap_or(u32::MAX)),
+                    rival_line: None,
                     literal_hint: false,
                     undetected: false,
                 });
@@ -752,6 +893,7 @@ impl Restorer<'_> {
             shape: mask.shape.clone(),
             copied,
             twin_line: None,
+            rival_line: None,
             literal_hint: false,
             undetected: false,
         }
@@ -764,6 +906,9 @@ pub fn restore_masked_runs(
     new: &[u8],
 ) -> Result<Option<Vec<u8>>, MaskedRunRefusal> {
     restore_tied_runs(current, masks, new).or_else(|refusal| {
+        if refusal.rival_line.is_some() {
+            return Err(refusal);
+        }
         restore_only_edited_line(current, masks, new)
             .map(Some)
             .ok_or(refusal)
@@ -918,6 +1063,10 @@ fn restore_tied_runs(
         .iter()
         .flat_map(|(_, new)| new.iter().copied())
         .collect();
+    let moves = restorer.moved_lines(&deleted, &inserted);
+    if let Some(refusal) = restorer.swapped_section(moves.as_deref()) {
+        return Err(refusal);
+    }
     restorer.restore_moved(&deleted, &inserted);
     let mut pairs = Vec::new();
     for (old, new) in &hunks {
@@ -925,7 +1074,7 @@ fn restore_tied_runs(
     }
     let open: Vec<bool> = restorer.restored.iter().map(Option::is_none).collect();
     for (old, new) in &pairs {
-        restorer.restore_paired(*old, *new, &open);
+        restorer.restore_paired(*old, *new, &open, &pairs, moves.as_deref())?;
     }
     let equal_olds: Vec<usize> = equal.iter().map(|(old, _)| *old).collect();
     let kept: Vec<(usize, usize)> = equal.iter().chain(&pairs).copied().collect();
@@ -1181,8 +1330,91 @@ mod tests {
     }
 
     #[test]
+    fn mask_restore_refuses_values_of_swapped_sections() {
+        for (old, new) in [
+            (
+                "dev:\n  pw: @1\n\nprod:\n  pw: @2\n",
+                "prod:\n  pw: @2\n\ndev:\n  pw: @1\n",
+            ),
+            (
+                "dev:\n  pw: @1\n\nprod:\n  pw: @2\n",
+                "prod: # p\n  pw: @2\n\ndev: # d\n  pw: @1\n",
+            ),
+            (
+                "app:\n  pw: @1\n\napp dev:\n  pw: @2\n",
+                "app dev:\n  pw: @2\n\napp:\n  pw: @1\n",
+            ),
+            (
+                "[dev]\npw = \"@1\"\n\n[prod]\npw = \"@2\"\n",
+                "[prod]\npw = \"@2\"\n\n[dev]\npw = \"@1\"\n",
+            ),
+            (
+                "{\n\"dev\": {\n\"pw\": \"@1\"\n},\n\"prod\": {\n\"pw\": \"@2\"\n}\n}\n",
+                "{\n\"prod\": {\n\"pw\": \"@2\"\n},\n\"dev\": {\n\"pw\": \"@1\"\n}\n}\n",
+            ),
+            (
+                "dev:\n  pw: @1\n\nprod:\n  pw: @2\n",
+                "prod:\n    pw: @2\n\ndev:\n    pw: @1\n",
+            ),
+            ("pw: @1\n\npw: @2\n", "  pw: @2\n\n"),
+            ("pw: @1\n\npw: @2 # old\n", "pw: @2 # old x\n\n  pw: @1\n"),
+            (
+                "login(\"@1\") # dev\nlogin(\"@2\") # prod\n",
+                "login(\"@2\") # prod\nlogin(\"@2\") # prod\n",
+            ),
+            (
+                "const A: &str = \"@1\";\n\nlet b: String = \"@2\";\n",
+                "const b: &str = \"@2\";\n\n",
+            ),
+            (
+                "const A: &'static str = \"@1\";\n\nlet b: String = \"@2\";\n",
+                "static b: &'static str = \"@2\";\n\n",
+            ),
+        ] {
+            let refusal = restore_numbered(old, new).expect_err(new);
+            assert!(refusal.rival_line.is_some(), "{new}: {refusal:?}");
+        }
+    }
+
+    #[test]
+    fn mask_restore_names_both_lines_that_could_own_the_value() {
+        let message = restore_numbered(
+            "dev:\n  pw: @1\n\nprod:\n  pw: @2\n",
+            "prod:\n  pw: @2\n\ndev:\n  pw: @1\n",
+        )
+        .expect_err("the sections are swapped")
+        .render("app.yml");
+        assert!(message.contains("from line 2 or"), "{message}");
+        assert!(message.contains("from line 5"), "{message}");
+        assert!(message.contains("per edit"), "{message}");
+        assert!(message.contains("Nothing was written"), "{message}");
+        assert!(!message.contains("fixture-"), "{message}");
+    }
+
+    #[test]
     fn mask_restore_keeps_values_their_own_line_still_names() {
         for (old, new) in [
+            (
+                "dev:\n  pw: @1\n\nprod:\n  pw: @2\n",
+                "dev:\n    pw: @1\n\nprod:\n    pw: @2\n",
+            ),
+            (
+                "dev:\n  pw: @1\n\nprod:\n  pw: @2\n",
+                "dev:\n#  pw: @1\n\nprod:\n#  pw: @2\n",
+            ),
+            (
+                "dev:\n  pw: @1\n\nprod:\n  pw: @2\n",
+                "dev: # d\n  pw: @1\n\nprod: # p\n  pw: @2\n",
+            ),
+            ("dev:\n  pw: @1\n\nprod:\n  pw: @2\n", "prod:\n  pw: @2\n"),
+            (
+                "login(\"@1\") # dev\nlogin(\"@2\") # prod\n",
+                "login(\"@1\") # test\nlogin(\"@2\") # prod\n",
+            ),
+            (
+                "const A: &str = \"@1\";\n\nlet b: String = \"@2\";\n",
+                "const A: Key = \"@1\";\n\nlet b: Key = \"@2\";\n",
+            ),
             (
                 "A = \"@1\"\n\nB = \"@2\"\n",
                 "export A = \"@1\"\n\nexport B = \"@2\" # b\n",
