@@ -568,6 +568,18 @@ impl<'a> Proof<'a> {
         })
     }
 
+    /// Whether a Python `from x import *` may rebind any name in the file.
+    fn has_wildcard_import(&self) -> bool {
+        let mut pending = vec![self.root];
+        while let Some(node) = pending.pop() {
+            if node.kind() == "wildcard_import" {
+                return true;
+            }
+            pending.extend(node.children(&mut node.walk()));
+        }
+        false
+    }
+
     /// `Item::name` at `at`, where the nearest `Item` is a type parameter bound
     /// by the owner trait.
     fn type_parameter(&self, at: usize) -> bool {
@@ -914,7 +926,13 @@ impl Project {
         let in_import = imports
             .iter()
             .any(|(_, statement)| statement.contains(&start));
+        // In `app.Conn::class` the name is a type, not a call.
+        let before_path = file
+            .content
+            .get(start + name.len()..)
+            .is_some_and(|after| after.trim_ascii_start().starts_with(b"::"));
         if file.language == LanguageId::Kotlin
+            && !before_path
             && syntax(file, tree).is_none_or(|tree| {
                 tree.root_node()
                     .named_descendant_for_byte_range(start, start + name.len())
@@ -1052,9 +1070,7 @@ impl Project {
         let mut bindings = imports
             .iter()
             .map(|(_, statement)| String::from_utf8_lossy(&file.content[statement.clone()]))
-            .filter(|statement| {
-                binds(statement.as_bytes(), owner) || statement.trim_end().ends_with('*')
-            })
+            .filter(|statement| binds(statement.as_bytes(), owner))
             .peekable();
         let trusted = if own_file {
             declared == 1 && bindings.peek().is_none()
@@ -1074,6 +1090,9 @@ impl Project {
             root: tree.root_node(),
             owner,
         };
+        if proof.has_wildcard_import() {
+            return false;
+        }
         match file.language {
             LanguageId::Rust => self.target_in_trait && proof.type_parameter(start),
             LanguageId::Python | LanguageId::JavaScript | LanguageId::TypeScript => {
@@ -1599,6 +1618,46 @@ class Conn {
 }
 "#,
             )],
+            listed: &[],
+        },
+        Case {
+            name: "put",
+            files: &[
+                (
+                    "jobs.py",
+                    r#"class JobQueue:
+    def ^put(self, item):
+        pass
+"#,
+                ),
+                (
+                    "main.py",
+                    r#"from queue import Empty
+from jobs import JobQueue
+from lib import *  # noqa
+queue = JobQueue()
+queue.put(1)
+"#,
+                ),
+            ],
+            listed: &["main.py:5"],
+        },
+        Case {
+            name: "Conn",
+            files: &[
+                (
+                    "Conn.kt",
+                    r#"package app
+class ^Conn
+"#,
+                ),
+                (
+                    "Main.kt",
+                    r#"package app
+val k = app.^Conn::class
+"#,
+                ),
+            ],
             listed: &[],
         },
         Case {

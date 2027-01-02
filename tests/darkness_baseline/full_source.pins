@@ -80,7 +80,7 @@ b928da31c4e2c78c05730b04b758e6faf46e5e3765347c4cc37facc1cfadcd18  edit_safety/mo
 
 cbb2474fa0eb3c622186dd6c2393f9c547ec73308d835864e3f9e0ac878ed63e  edit_safety/preview.rs
 
-84168600da61489beea2efe4389c13abcae02ad4a358421383ebb0866806d30c  edit_safety/rename.rs
+483ac1f0f1cd9d82a76b12f1040b8b4968d578874147b85034636631672de0a5  edit_safety/rename.rs
 
 07c6783a51d7f75468e0c58703c70cfa597f7b77760a2ad7eac833d3e4ddd2c8  edit_safety/secret_remediation.rs
 
@@ -428,7 +428,7 @@ e95940dbdd942c1bbdca1a9db187a8e3df069872cd58804ddb2e0b4af4be3e36  live_index/per
 
 e9bded0e817f58d773b483af7d58856c956096eb8f4ff71130bd3e47d7b3208f  live_index/qualified_usages.rs
 
-62a8e6f079bf56c7d9af86b1922f6f77d8f8f065e2c4e8fe9996ad3092a1b60e  live_index/query.rs
+41fb645e540854fb510cb028215c8b766d2838cefc240531ade6c7f8acabeafb  live_index/query.rs
 
 b0e3a5239865a01c71bf69e363602049da021309b1b29632c65c7927075eebf4  live_index/rank_signals.rs
 
