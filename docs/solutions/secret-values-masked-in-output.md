@@ -73,8 +73,9 @@ subsequence over lines, after the common head and tail):
   changing such another line need two edits. An unchanged line blocks the pair
   only when the new line names it instead of the old line. Lines with the same
   key in two sections may both change in place when each keeps its words;
-- a run on an unchanged line is refused when another line moved across it and a
-  line with the same words holds a different value of the same length, as when
+- however its line was found, a run is refused when another line moved across it
+  or past the lines that head it, and a line with the same words holds a
+  different value of the same length, as when
   two sections with the same key are swapped. These refusals name both lines;
 - a line moved whole keeps its values when exactly one deleted line matches it;
 - when two lines show the same masked text but hold different values and the
