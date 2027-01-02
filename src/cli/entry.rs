@@ -375,6 +375,7 @@ fn run_serve(args: cli::serve::ServeCliArgs) -> anyhow::Result<MainExit> {
 }
 
 fn run_mcp_server() -> anyhow::Result<()> {
+    std::thread::spawn(cli::update::remove_update_leftovers);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
