@@ -199,15 +199,19 @@ pub(crate) fn current_project_evidence_set() -> Vec<ProjectEvidence> {
 /// Move the in-scope evidence to the publication a `status` or `health` body
 /// was rendered from, which can be newer than the one the call was seeded with,
 /// so `structuredContent` and the daemon receipt carry the secrets headline the
-/// body led with. No-op outside a dispatch scope or for another project.
+/// body led with. A call seeded before the index had a root names no project,
+/// so it takes the rendered one. No-op outside a dispatch scope or for another
+/// project.
 pub fn record_rendered_evidence(rendered: ProjectEvidence) {
     let _ = PROJECT_EVIDENCE.try_with(|cell| {
         if let Some(evidence) = cell.borrow_mut().project.as_mut()
-            && evidence.project_id == rendered.project_id
+            && (evidence.project_id == rendered.project_id
+                || (evidence.project_id == super::repeat::UNBOUND_PROJECT_ID
+                    && evidence.canonical_root.is_none()))
         {
             *evidence = ProjectEvidence {
                 project_name: std::mem::take(&mut evidence.project_name),
-                canonical_root: evidence.canonical_root.take(),
+                canonical_root: evidence.canonical_root.take().or(rendered.canonical_root),
                 ..rendered
             };
         }

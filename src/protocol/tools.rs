@@ -5616,7 +5616,7 @@ impl SymForgeServer {
         Some(crate::protocol::result_status::ProjectEvidence {
             project_id: root
                 .map(crate::daemon::project_key)
-                .unwrap_or_else(|| "unbound".to_string()),
+                .unwrap_or_else(|| super::repeat::UNBOUND_PROJECT_ID.to_string()),
             project_name: self.project_name.clone(),
             canonical_root: root.and_then(|root| {
                 let exact = dunce::simplified(root).to_str()?;
@@ -15678,8 +15678,26 @@ mod tests {
             Some(repo.path().to_path_buf()),
             None,
         );
-        for surface in ["status", "health"] {
-            let seed = server.local_project_evidence().expect("seed evidence");
+        let unloaded = SymForgeServer::new(
+            crate::live_index::LiveIndex::empty(),
+            "late-publication".to_string(),
+            std::sync::Arc::new(parking_lot::Mutex::new(
+                crate::watcher::WatcherInfo::default(),
+            )),
+            Some(repo.path().to_path_buf()),
+            None,
+        )
+        .local_project_evidence()
+        .expect("unloaded seed");
+        assert_eq!(unloaded.project_id, "unbound");
+        assert!(unloaded.canonical_root.is_none());
+        let bound = server.local_project_evidence().expect("bound seed");
+        for (surface, seed) in [
+            ("status", bound.clone()),
+            ("health", bound.clone()),
+            ("status", unloaded.clone()),
+            ("health", unloaded),
+        ] {
             let seeded = seed.generation;
             index.set_freshness_status(crate::domain::FreshnessStatus::Current);
             let (body, evidence) =
@@ -15697,6 +15715,8 @@ mod tests {
                 })
                 .await;
             assert!(evidence.generation > seeded, "{surface}: {evidence:?}");
+            assert_eq!(evidence.project_id, bound.project_id, "{surface}");
+            assert_eq!(evidence.canonical_root, bound.canonical_root, "{surface}");
             let warning = evidence
                 .secrets_warning
                 .unwrap_or_else(|| panic!("{surface}: no secrets_warning: {body}"));
