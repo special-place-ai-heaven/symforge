@@ -92,7 +92,7 @@ dbecf5c040fc2d55444a55fb31973cd0a090695b82bc17edb2027b240c2d2071  edit_safety/st
 
 a071439cbe140095e0aaac29de23fba8b08363fb4620a2a7308f2b97e33e8811  edit_safety/trust.rs
 
-4dbafeb5832b15b8a8a7785eee117abbfe2e374a695123e17ba484cb8ac4daff  embed.rs
+e49b4cb3546220bfe519fb946e0991248893990cfdf211bfbf6f66baa1656a29  embed.rs
 
 6c10f1f00cf6791a1a8f7dc8eb66862dbca92eb4992a324c50f8ccb720c6cc0e  embed/parity.rs
 
@@ -112,7 +112,7 @@ aec191c3ffa30398a52a6dcc8893cb0e96ec77509be798566464962dc8313290  embed/parity/f
 
 0b9fca4d011d5952469ca24096e5c421ca2a83f0041186d353fa8edfcfc44f97  embed/parity/guidance.rs
 
-8a035fa9e68555b162dea0247c12b611993cea894c9241ff4e1e390020deec21  embed/parity/host.rs
+884067da322ee38cdb8bea974c5e0c0d0fc969a6fc029a0042211a56f288c2a0  embed/parity/host.rs
 
 1df1f981de0625c51ee3b520b6f8e2ead085de4e55b1ce4a81dc179904752c0d  embed/parity/host/request_check.rs
 

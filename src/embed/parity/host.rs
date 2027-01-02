@@ -1973,6 +1973,12 @@ impl HostRoom {
         self.source.publication_generations_for_test()
     }
 
+    /// Test-only: park this room's disk poll; an explicit refresh still runs.
+    #[cfg(feature = "__test-internals")]
+    pub fn hold_observer_for_test(&self) -> crate::embed::lifecycle::ObserverHoldForTest {
+        self.source.hold_observer_for_test()
+    }
+
     /// Test-only: wait for the deferred knowledge bridge to leave `Loading`,
     /// then return the current generations.
     #[cfg(feature = "__test-internals")]
