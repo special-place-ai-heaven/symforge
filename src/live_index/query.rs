@@ -603,10 +603,7 @@ fn container_has_generic_params(
 
 /// Return `(type_name, has_generic_params)` for the innermost type/impl container
 /// enclosing `symbol` (including Go method receivers `func (r *Type) Name`).
-pub(crate) fn enclosing_container_type(
-    file: &IndexedFile,
-    symbol: &SymbolRecord,
-) -> Option<(String, bool)> {
+fn enclosing_container_type(file: &IndexedFile, symbol: &SymbolRecord) -> Option<(String, bool)> {
     if file.language == LanguageId::Go && symbol.kind == SymbolKind::Method {
         let start = (symbol.byte_range.0 as usize).min(file.content.len());
         let end = (symbol.byte_range.1 as usize)
@@ -1226,63 +1223,6 @@ fn matches_target_import(
             })
             .unwrap_or(false)
         || matches_target_module(target_language, &reference.name, module_path)
-}
-
-/// Whether `reference`, an import in `importer`, leads to an indexed file other
-/// than the importer itself; with `wanted`, to that file.
-pub(crate) fn import_leads_into_project(
-    files: &HashMap<String, Arc<IndexedFile>>,
-    importer: &IndexedFile,
-    reference: &ReferenceRecord,
-    wanted: Option<&str>,
-) -> bool {
-    let text = importer
-        .content
-        .get(reference.byte_range.0 as usize..reference.byte_range.1 as usize)
-        .map(String::from_utf8_lossy)
-        .unwrap_or_default();
-    let spec = text
-        .trim_start_matches(['"', '\''])
-        .trim_end_matches(['"', '\'']);
-    // The project's own forms need no file to be found.
-    let own: &[&str] = match importer.language {
-        LanguageId::Rust => &["crate::", "self::", "super::"],
-        LanguageId::Python => &["."],
-        LanguageId::JavaScript | LanguageId::TypeScript => &[".", "@/", "~"],
-        _ => &[],
-    };
-    if wanted.is_none() && own.iter().any(|prefix| spec.starts_with(prefix)) {
-        return true;
-    }
-    let mut candidates = files.iter().filter(|(path, _)| {
-        path.as_str() != importer.relative_path && wanted.is_none_or(|w| w == path.as_str())
-    });
-    if importer.language == LanguageId::Go {
-        // A package is a directory; `"errors"` alone is the standard library
-        // unless the package at the repository root is called that.
-        let last = spec.rsplit('/').next().unwrap_or(spec);
-        return candidates.any(|(path, file)| match path.rsplit_once('/') {
-            Some((dir, _)) => spec.contains('/') && dir.rsplit('/').next() == Some(last),
-            None => String::from_utf8_lossy(&file.content)
-                .lines()
-                .any(|line| line.strip_prefix("package ").map(str::trim) == Some(last)),
-        });
-    }
-    candidates.any(|(path, file)| {
-        let stem = std::path::Path::new(path)
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or_default();
-        matches_target_import(
-            files,
-            importer,
-            &file.language,
-            reference,
-            stem,
-            resolve_module_path(path, &file.language).as_deref(),
-            path,
-        )
-    })
 }
 
 fn rust_root_import_matches_module(
