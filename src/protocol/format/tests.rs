@@ -572,6 +572,7 @@ fn test_search_text_result_view_group_by_symbol_keeps_duplicate_names_separate()
                 callers: None,
             }],
             suppressed_by_noise: 0,
+            suppressed_files: Vec::new(),
             overflow_count: 0,
             excluded_knowledge_files: 0,
             withheld_policy_files: 0,

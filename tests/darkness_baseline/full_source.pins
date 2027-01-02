@@ -48,7 +48,7 @@ c2446598216f6c1fcb2191bd63cffb7a0baf053f19960da7712e7a7969d02d77  cli/update.rs
 
 1aaefff51da5761b6d7bba38ea59e2c2cfa78dc4beee11246042ba6ea600d604  cli/version.rs
 
-98e16884660cff3b2ff68c0b21fd35f50cc78abce01acc16305b88c1a1dd7071  codemode/backend.rs
+e664dffd2f290c5d452de7fc2ddd6686ded1659a00d873c81c106983c0f06d15  codemode/backend.rs
 
 91b79ec8c8c81a9c07607e1d5f32ac30319aa3d43115bb783a2d50224ca3b7c3  codemode/catalog.rs
 
@@ -64,7 +64,7 @@ cc79c99d32aae0b565f0e3afe276405f86711fa4369f27886ad5b9b82e26c1be  codemode/runne
 
 636244942cd8d1f7a75b59bdad7feef1dd73e04c12fab34ea7dd99c08327db78  daemon.rs
 
-0e5c0f3417f118d03436c4173d84afeb881c53c1a709aac458aa85aee2f830b3  discovery/mod.rs
+fc11ccc41c34f7ab2713b138b70112ad26802aee5e440fb888278bd4f17fb675  discovery/mod.rs
 
 20281b9543c2297f9b22ab4a1440d9ac264321cf08c3a9bf4fd8965344d3a133  discovery/os_response.rs
 
@@ -424,7 +424,7 @@ fe062e58c7da2ce6def721e0ca804be49181b396bfa32d88cbd04d5720ffce60  live_index/kno
 
 31c8bdec782769fd3ac350aff34a56a62f015c05abcdda9da4ba40eca26622b1  live_index/mod.rs
 
-491bd9c63d9b46bee7bd706269afd7a0e3663a0f7a4e5f8813a651789e74f080  live_index/persist.rs
+6f4df9c6026616a65ef6b44dce8b74237763c0771941962897e4005224366390  live_index/persist.rs
 
 e9bded0e817f58d773b483af7d58856c956096eb8f4ff71130bd3e47d7b3208f  live_index/qualified_usages.rs
 
@@ -560,7 +560,7 @@ fbe8d1802f2367b7efcba6a45571995734aabcaa824f820bad18cbaf356c88d3  protocol/edit.
 
 ab7c1755b04517f08686e40dd5b47324ecfcf5822f249189da0508cf1ffa856c  protocol/format.rs
 
-42c075974756ea78d8dc9268b2cf936f90c66a02e2ce6378400a90b39a9b72f7  protocol/format/tests.rs
+02b216dc6a01007cd09eeac6d05e82caff714c0a9ec6317fd72b0f6e69832c40  protocol/format/tests.rs
 
 a35b53d32bfd7cb79ea6f8e76c2d8fb348924abaa74afe95a23dab0b000d940e  protocol/investigation.rs
 

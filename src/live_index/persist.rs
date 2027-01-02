@@ -8954,6 +8954,46 @@ mod tests {
         (restored, snapshot_mtimes)
     }
 
+    /// A restart proves tracked files below an ignored folder like any other: it
+    /// keeps, re-reads and discovers them, and still skips their untracked neighbour.
+    #[test]
+    fn a_restored_index_keeps_tracked_files_a_git_rule_matches() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let git = |args: &[&str]| {
+            let run = crate::process_util::hidden_command("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("git");
+            assert!(run.status.success(), "{args:?}: {run:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::create_dir(root.join(".agent")).unwrap();
+        let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
+        write(".gitignore", "/.*/\n");
+        write(".agent/kept.rs", "pub fn kept() {}\n");
+        write(".agent/edited.rs", "pub fn before() {}\n");
+        git(&["add", "-f", ".agent"]);
+        let (restored, snapshot_mtimes) = restored_with_offline_edits(root, 1, 0);
+        assert!(restored.read().get_file(".agent/kept.rs").is_some());
+        write(".agent/edited.rs", "pub fn after_the_restart() {}\n");
+        write(".agent/added.rs", "pub fn added() {}\n");
+        git(&["add", "-f", ".agent"]);
+        write(".agent/scratch.rs", "pub fn scratch() {}\n");
+
+        block_on_background_verify_for_test(restored.clone(), root, snapshot_mtimes);
+
+        let index = restored.read();
+        assert!(index.get_file(".agent/kept.rs").is_some());
+        assert_eq!(
+            index.get_file(".agent/edited.rs").expect("edited").content,
+            b"pub fn after_the_restart() {}\n"
+        );
+        assert!(index.get_file(".agent/added.rs").is_some());
+        assert!(index.get_file(".agent/scratch.rs").is_none());
+    }
+
     /// While the verify is pending the sweep leaves every restored row to it,
     /// without waiting on it, instead of admitting the changed rows itself
     /// one whole-index publication each.

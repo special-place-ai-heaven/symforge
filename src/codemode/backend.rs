@@ -5375,7 +5375,11 @@ fn left_out_note(
                 "include_generated=True",
             ),
             (class.is_vendor, input.include_vendor, "include_vendor=True"),
-            (class.is_test, input.include_tests, "include_tests=True"),
+            (
+                class.is_test && input.include_tests == Some(false),
+                input.include_tests,
+                "include_tests=True",
+            ),
             (
                 personal,
                 input.include_personal_tooling,
