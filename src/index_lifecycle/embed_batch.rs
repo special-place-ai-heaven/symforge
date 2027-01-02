@@ -1331,8 +1331,13 @@ impl BatchIo for RoutedBatchIo {
         self.io(image)?.matches(image, expected)
     }
 
-    fn write(&mut self, image: &StagedImage, bytes: &[u8]) -> Result<Self::Report, String> {
-        self.io(image)?.write(image, bytes)
+    fn write(
+        &mut self,
+        image: &StagedImage,
+        before: Option<&[u8]>,
+        bytes: &[u8],
+    ) -> Result<Self::Report, String> {
+        self.io(image)?.write(image, before, bytes)
     }
 
     fn read_real(&mut self, image: &StagedImage) -> Result<Vec<u8>, String> {
