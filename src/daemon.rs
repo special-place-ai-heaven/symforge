@@ -10748,11 +10748,18 @@ fn execute_cross_project_knowledge(
     let mut any_found = false;
     let mut any_empty = false;
     let mut any_error = false;
+    let mut unread: Option<bool> = None;
     for (project_id, source_set) in captured {
         let projected =
             crate::protocol::knowledge_search::search_scoped_projection(&source_set, &input);
         let result = match &projected {
             Ok(projection) => {
+                unread = unread.max(
+                    projection
+                        .retrieval
+                        .as_ref()
+                        .and_then(|retrieval| retrieval.unread_retryable()),
+                );
                 match &projection.retrieval {
                     None => {}
                     Some(retrieval) if retrieval.absence.is_some() => any_empty = true,
@@ -10775,6 +10782,8 @@ fn execute_cross_project_knowledge(
         crate::protocol::result_status::ReadOutcome::Found
     } else if any_error {
         crate::protocol::result_status::ReadOutcome::InvalidRequest
+    } else if let Some(retryable) = unread {
+        crate::protocol::result_status::ReadOutcome::Unavailable { retryable }
     } else if any_empty {
         crate::protocol::result_status::ReadOutcome::Empty
     } else {
@@ -10847,11 +10856,23 @@ fn execute_cross_project_review(
         .collect();
 
     record_knowledge_source_evidence(&captured, is_set, input.source_scope);
+    let multi = captured.len() > 1;
     let mut plans = Vec::with_capacity(captured.len());
     let mut any_dossiers = false;
+    let mut unread: Option<bool> = None;
+    let mut not_reviewed = Vec::new();
     for (project_id, source_set) in captured {
-        let output = crate::protocol::knowledge_review::review_scoped(&source_set, &input)
-            .map_err(anyhow::Error::msg)?;
+        let project_unread =
+            crate::protocol::knowledge_review::unread_retryable(&source_set, input.source_scope);
+        unread = unread.max(project_unread);
+        let output = match crate::protocol::knowledge_review::review_scoped(&source_set, &input) {
+            Ok(output) => output,
+            Err(readiness) if project_unread.is_some() => {
+                not_reviewed.push((project_id, readiness));
+                continue;
+            }
+            Err(error) => return Err(anyhow::Error::msg(error)),
+        };
         if review_output_has_dossiers(&output.source_section) {
             any_dossiers = true;
         }
@@ -10859,20 +10880,33 @@ fn execute_cross_project_review(
     }
     crate::protocol::result_status::record_read_outcome(if any_dossiers {
         crate::protocol::result_status::ReadOutcome::Found
+    } else if let Some(retryable) = unread {
+        crate::protocol::result_status::ReadOutcome::Unavailable { retryable }
     } else {
         crate::protocol::result_status::ReadOutcome::Empty
     });
-    let top_result_hash = if plans.len() == 1 {
+    let not_reviewed_text = not_reviewed
+        .iter()
+        .map(|(project_id, readiness)| {
+            format!("Not reviewed: project '{project_id}': {readiness}\n")
+        })
+        .collect::<String>();
+    if plans.is_empty() {
+        return Ok(not_reviewed_text.trim_end().to_owned());
+    }
+    let top_result_hash = if !multi {
         plans[0].1.result_hash.clone()
     } else {
         crate::protocol::knowledge_review::combined_result_hash(
             &plans
                 .iter()
                 .map(|(_, output)| (output.source_key.clone(), output.review_hash.clone()))
+                .chain(not_reviewed.iter().map(|(project_id, readiness)| {
+                    (project_id.clone(), format!("unavailable:{readiness}"))
+                }))
                 .collect::<Vec<_>>(),
         )
     };
-    let multi = plans.len() > 1;
     let sections = plans
         .iter()
         .map(|(project_id, output)| {
@@ -10898,8 +10932,9 @@ fn execute_cross_project_review(
         })
         .collect::<Vec<_>>()
         .join("\n\n");
-    let body = format!("top_result_hash={top_result_hash}\n{sections}");
-    let budget_body = format!("top_result_hash={top_result_hash}\n{budget_sections}");
+    let body = format!("top_result_hash={top_result_hash}\n{not_reviewed_text}{sections}");
+    let budget_body =
+        format!("top_result_hash={top_result_hash}\n{not_reviewed_text}{budget_sections}");
     Ok(ccr_server.apply_ccr_budget_with_summary("review_knowledge", body, budget_body, max_tokens))
 }
 
@@ -16446,6 +16481,97 @@ mod tests {
             );
             assert_eq!(outcome, ReadOutcome::Found, "{tool}: {text}");
         }
+    }
+
+    #[tokio::test]
+    async fn knowledge_tools_name_a_project_that_is_still_verifying() {
+        use crate::live_index::store::{IndexLoadSource, SnapshotVerifyState};
+        use crate::protocol::result_status::{ReadOutcome, with_read_outcome_scope};
+        let project_a = project_dir("symforge-knowledge-verify-a");
+        let project_b = project_dir("symforge-knowledge-verify-b");
+        for root in [project_a.path(), project_b.path()] {
+            std::fs::create_dir_all(root.join("docs")).unwrap();
+            std::fs::write(
+                root.join("docs/recovery.md"),
+                "# Recovery\nRetained evidence remains available.\n",
+            )
+            .unwrap();
+        }
+        let state = DaemonState::new();
+        let opened = idle_open(&state, project_a.path());
+        let session_id = opened.session_id.as_str();
+        let (b, _) = idle_add(&state, session_id, project_b.path());
+        let runtime = state.runtime_for_target(session_id, None).unwrap();
+
+        let search = |query: &str, targets| {
+            let input: SearchKnowledgeInput =
+                serde_json::from_value(serde_json::json!({ "query": query })).unwrap();
+            let runtime = &runtime;
+            async move {
+                let (text, outcome) = with_read_outcome_scope(async {
+                    execute_cross_project_knowledge(
+                        input,
+                        targets,
+                        &runtime.project_indexes,
+                        &runtime.server,
+                    )
+                })
+                .await;
+                (text.expect("search_knowledge"), outcome.unwrap())
+            }
+        };
+        let review = |targets| {
+            let input: ReviewKnowledgeInput =
+                serde_json::from_value(serde_json::json!({ "mode": "summary" })).unwrap();
+            let runtime = &runtime;
+            async move {
+                let (text, outcome) = with_read_outcome_scope(async {
+                    execute_cross_project_review(
+                        input,
+                        targets,
+                        &runtime.project_indexes,
+                        &runtime.server,
+                    )
+                })
+                .await;
+                (text.expect("review_knowledge"), outcome.unwrap())
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while search("retained evidence", Targets::One(opened.project_id.clone()))
+            .await
+            .1
+            != ReadOutcome::Found
+        {
+            assert!(Instant::now() < deadline, "project A never became readable");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        {
+            let shared = runtime.project_indexes[&b].shared();
+            let mut live = shared.write();
+            live.load_source = IndexLoadSource::SnapshotRestore;
+            live.snapshot_verify_state = SnapshotVerifyState::Pending;
+        }
+
+        let unavailable = ReadOutcome::Unavailable { retryable: true };
+        let (text, outcome) = search("orbital zebra lattice", Targets::All).await;
+        assert!(text.contains("index_scouting_or_verifying"), "{text}");
+        assert_eq!(outcome, unavailable, "{text}");
+        let (text, outcome) = search("retained evidence", Targets::All).await;
+        assert_eq!(outcome, ReadOutcome::Found, "{text}");
+
+        let not_reviewed =
+            format!("Not reviewed: project '{b}': Readiness: index_scouting_or_verifying");
+        let (text, outcome) = review(Targets::All).await;
+        assert!(
+            text.contains(&not_reviewed)
+                && text.contains(&format!("── project: {} ──", opened.project_id)),
+            "{text}"
+        );
+        assert_eq!(outcome, ReadOutcome::Found, "{text}");
+        let (text, outcome) = review(Targets::One(b.clone())).await;
+        assert!(text.contains(&not_reviewed), "{text}");
+        assert_eq!(outcome, unavailable, "{text}");
     }
 
     #[test]
