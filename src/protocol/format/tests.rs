@@ -605,6 +605,7 @@ fn empty_text_search_result(
         total_matches: 0,
         files: vec![],
         suppressed_by_noise: 0,
+        suppressed_files: Vec::new(),
         overflow_count: 0,
         excluded_knowledge_files: 0,
         withheld_policy_files: 0,

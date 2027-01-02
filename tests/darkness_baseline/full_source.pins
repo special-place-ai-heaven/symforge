@@ -48,7 +48,7 @@ c2446598216f6c1fcb2191bd63cffb7a0baf053f19960da7712e7a7969d02d77  cli/update.rs
 
 1aaefff51da5761b6d7bba38ea59e2c2cfa78dc4beee11246042ba6ea600d604  cli/version.rs
 
-a00305b09884e0671b41b93264c29f0da4fce781625a940e3f4dd1f40a2075ec  codemode/backend.rs
+98e16884660cff3b2ff68c0b21fd35f50cc78abce01acc16305b88c1a1dd7071  codemode/backend.rs
 
 91b79ec8c8c81a9c07607e1d5f32ac30319aa3d43115bb783a2d50224ca3b7c3  codemode/catalog.rs
 
@@ -62,9 +62,9 @@ cc79c99d32aae0b565f0e3afe276405f86711fa4369f27886ad5b9b82e26c1be  codemode/runne
 
 371981b6ba6e25774abae058deec8ea039b3b01f067d08a83bea8c3879c06489  codemode/value.rs
 
-4e54f3986aadbbe6708b481af906d17d03762c3c717bc1a26ad1661fed6af2ec  daemon.rs
+636244942cd8d1f7a75b59bdad7feef1dd73e04c12fab34ea7dd99c08327db78  daemon.rs
 
-30a0dc7038a6a194b2937adc667bf223f06f52779b2e49a28f8c111218bccb55  discovery/mod.rs
+0e5c0f3417f118d03436c4173d84afeb881c53c1a709aac458aa85aee2f830b3  discovery/mod.rs
 
 20281b9543c2297f9b22ab4a1440d9ac264321cf08c3a9bf4fd8965344d3a133  discovery/os_response.rs
 
@@ -144,7 +144,7 @@ d84f77bf3c4d914e52dd414d8afd7c817b178071ed5d427ec97a22dc6b7f2d82  embed/parity/s
 
 a15a0522e52b2c92a07c349edda95ec02633b1ae31ac83076f86703da13a0f2f  embed/parity/symbol_context.rs
 
-a6bebe691acc46bf312f80fad87db6b6db7770c06089774daca2617de09e0bfc  git.rs
+2b87abe10f1ef0ecedca9d2aabd0d8622ac2ace93f465a36641ce248de7a5ef4  git.rs
 
 55f8700801d2379d989676c88aafe4b15975aa2c5ce31ea0d1bad2092a7d6bbd  git/test_helpers.rs
 
@@ -164,7 +164,7 @@ b53cb7399cfa3ad453082db2f23b7c31e8e6b0b84fb383ed218f4ea6e02337a6  index_lifecycl
 
 f7ffe6a7c4907820e1b900cfede6afd938ce082c06611565e350fde8021ff096  index_lifecycle/capacity.rs
 
-10bdec815091802fe828cf3af65f4cf12974892c965ff1fb67fb76aeaaba7da1  index_lifecycle/embed_ask.rs
+b76770d3ad6f9cd5b8d51ef3e67f87e72211cb71a4e8fd826ded2f3241a65fd9  index_lifecycle/embed_ask.rs
 
 2b1bfd5107f8a3d1fcfd43bf1efa4d9db2ff368c8b9d9ea406d84e92c835ddeb  index_lifecycle/embed_batch.rs
 
@@ -234,7 +234,7 @@ d81e6848e2b8c4ebea098d5a91c21dc9dc4f3aa817d601477477b4e17d7c6f0a  index_lifecycl
 
 69c2779a3c272c092ec213af5b17ea49f7427d66edd9de7bff3d8db080456633  index_lifecycle/guidance/changes.rs
 
-d3f31c7f53c79fad40e60991327c901c6e51bbb8bc2925307f4b1983303e3b8e  index_lifecycle/guidance/compression.rs
+43219935a9114f645caae3d61b95eecb1c4748adcfea594dee4e98c2eb14aeb3  index_lifecycle/guidance/compression.rs
 
 12126564da386d6efceec7c447123df3e5d5cd0b917b4da15993e314908f042e  index_lifecycle/guidance/conventions.rs
 
@@ -290,7 +290,7 @@ eaf7e1efc6ba027905e2f2b14a5da6b07271723094e5f8dd52303c7156b51f24  index_lifecycl
 
 63e900785b73a956cc5f505546f684febaaf12686c2d774befa15237f257d283  index_lifecycle/guidance/search_contract.rs
 
-4ddd553346d57f258bec10819e3fe50482f831d84c95b4a4724bc741b094fb8b  index_lifecycle/guidance/search_envelope.rs
+4295549033efa50f3d46c2fd034cdce56ea2135bee5687c05cccfdb1254d9a90  index_lifecycle/guidance/search_envelope.rs
 
 aba83cf307a941027d7fa7cb1ba29d9e6b2002e32778410ac224e9bff17d2238  index_lifecycle/guidance/search_render.rs
 
@@ -432,7 +432,7 @@ e9bded0e817f58d773b483af7d58856c956096eb8f4ff71130bd3e47d7b3208f  live_index/qua
 
 b0e3a5239865a01c71bf69e363602049da021309b1b29632c65c7927075eebf4  live_index/rank_signals.rs
 
-0bac0bb7310302f5eb236f0808e2dde19d6b1bf25d54839a368196a203eb7c3f  live_index/search.rs
+cb064c128481d649cb0b7205cd00308eac323e9afa6bc9961d604c6d3091eb6f  live_index/search.rs
 
 d3bfa8f6876d743dd4222f992e2f76a703183ca4c99e08ad5c7b7ec43970499b  live_index/single_file.rs
 
@@ -560,7 +560,7 @@ fbe8d1802f2367b7efcba6a45571995734aabcaa824f820bad18cbaf356c88d3  protocol/edit.
 
 ab7c1755b04517f08686e40dd5b47324ecfcf5822f249189da0508cf1ffa856c  protocol/format.rs
 
-859e2277ed71d981f5683313e8345cb57c7e24de4cf314f2b3103c84319021c3  protocol/format/tests.rs
+42c075974756ea78d8dc9268b2cf936f90c66a02e2ce6378400a90b39a9b72f7  protocol/format/tests.rs
 
 a35b53d32bfd7cb79ea6f8e76c2d8fb348924abaa74afe95a23dab0b000d940e  protocol/investigation.rs
 
@@ -607,7 +607,7 @@ de22a5e3f7c6594577388df3d08db47c06717faa75816f788d71f58e370e6ca1  protocol/stdio
 
 ea8af001eb43ac3050dac1b976cfe2046206f862f17c70decb3ce600e77c0ba1  protocol/tool_contract.rs
 
-c804694dfdc55ac19282da165d5c3ffa0773934479c211927ccaed42f32d210f  protocol/tools.rs
+a6e6bdfe6cc9abfd132a3fbbdd50ae20d9ea148887a916ff7f52b3cda332d2c8  protocol/tools.rs
 
 0eb7dcca3abac8755b17029b1c5330405770e49b5535c7e5bba1947cd277b853  protocol/tools/tests/find_references.rs
 

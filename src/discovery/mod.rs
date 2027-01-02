@@ -903,6 +903,8 @@ struct RepositoryMatcher {
     directories: std::collections::HashMap<PathBuf, std::sync::Arc<IgnoreContext>>,
     parents: std::collections::HashMap<PathBuf, bool>,
     global_source: Option<PathBuf>,
+    /// Sorted. Git rules never apply to these files.
+    tracked: Vec<String>,
     errors: Vec<ignore::Error>,
 }
 
@@ -920,6 +922,9 @@ impl RepositoryMatcher {
             directories: Default::default(),
             parents: Default::default(),
             global_source,
+            tracked: crate::git::GitRepo::open_worktree_root(root)
+                .and_then(|repo| repo.tracked_paths().ok())
+                .unwrap_or_default(),
             errors: Vec::new(),
         };
         let mut context = matcher.context(Path::new(""));
@@ -1028,6 +1033,36 @@ impl RepositoryMatcher {
     }
 
     fn matched(&mut self, relative: &Path, is_dir: bool) -> (bool, Option<ignore::Error>) {
+        let (matched, error) = self.matched_by_rules(relative, is_dir);
+        (
+            matched && !self.tracked_past_git_rules(relative, is_dir),
+            error,
+        )
+    }
+
+    /// Whether only Git rules ignore this tracked file, or this directory that
+    /// holds one. A `.ignore` rule still applies to tracked files.
+    fn tracked_past_git_rules(&mut self, relative: &Path, is_dir: bool) -> bool {
+        let path = relative.to_string_lossy().replace('\\', "/");
+        let below = format!("{path}/");
+        let first_below = self.tracked.partition_point(|tracked| *tracked < below);
+        let tracked = self.tracked.binary_search(&path).is_ok()
+            || is_dir
+                && self
+                    .tracked
+                    .get(first_below)
+                    .is_some_and(|tracked| tracked.starts_with(&below));
+        tracked
+            && !relative.ancestors().enumerate().any(|(depth, path)| {
+                path.parent().is_some_and(|parent| {
+                    self.context(parent).is_some_and(|context| {
+                        context.ignore_file_excludes(&self.root.join(path), is_dir || depth > 0)
+                    })
+                })
+            })
+    }
+
+    fn matched_by_rules(&mut self, relative: &Path, is_dir: bool) -> (bool, Option<ignore::Error>) {
         let mut errors = std::mem::take(&mut self.errors);
         if relative.as_os_str().is_empty() {
             return (
@@ -1355,6 +1390,13 @@ impl IgnoreContext {
             context = directory.parent.as_deref();
         }
         !saw_git || (git_complete && self.global_complete)
+    }
+
+    fn ignore_file_excludes(&self, absolute: &Path, is_dir: bool) -> bool {
+        std::iter::successors(Some(self), |context| context.parent.as_deref())
+            .map(|context| context.ignore.matched(absolute, is_dir))
+            .find(|matched| !matched.is_none())
+            .is_some_and(|matched| matched.is_ignore())
     }
 
     pub(crate) fn is_ignored(&self, absolute: &Path, is_dir: bool) -> bool {
@@ -5384,6 +5426,64 @@ mod tests {
             }
         }
         assert!(disagreements.is_empty(), "{disagreements:#?}");
+    }
+
+    /// Git never ignores a file it tracks. Its untracked neighbours stay ignored,
+    /// and a `.ignore` rule, which is not Git's, still applies.
+    #[test]
+    fn a_tracked_file_is_found_although_a_git_rule_matches_it() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let git = |args: &[&str]| {
+            let run = crate::process_util::hidden_command("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("git");
+            assert!(run.status.success(), "{args:?}: {run:?}");
+        };
+        git(&["init", "-q"]);
+        create_file(root, ".gitignore", "/.*/\n*.log\n");
+        create_file(root, "private/.ignore", "secret.md\n");
+        for path in [
+            ".agent/deep/note.md",
+            "kept.log",
+            "private/secret.md",
+            "private/open.md",
+        ] {
+            create_file(root, path, "needle\n");
+        }
+        git(&["add", "-f", "."]);
+        for path in [".agent/deep/scratch.md", ".cache/junk.md", "loose.log"] {
+            create_file(root, path, "needle\n");
+        }
+
+        let found: Vec<String> = discover_all_files(root)
+            .expect("discovery")
+            .into_iter()
+            .map(|file| file.relative_path)
+            .collect();
+        for path in [".agent/deep/note.md", "kept.log", "private/open.md"] {
+            assert!(found.iter().any(|found| found == path), "{path}: {found:?}");
+        }
+        for path in [
+            ".agent/deep/scratch.md",
+            ".cache/junk.md",
+            "loose.log",
+            "private/secret.md",
+        ] {
+            assert!(
+                !found.iter().any(|found| found == path),
+                "{path}: {found:?}"
+            );
+        }
+        let rules = load_ignore_matcher(root).expect("rules");
+        let ignored = |path: &str| rules.admission.lock().is_ignored(Path::new(path), false);
+        assert!(
+            !ignored(".agent/deep/note.md"),
+            "the watcher uses the same rule"
+        );
+        assert!(ignored(".agent/deep/scratch.md"));
     }
 
     /// Git applies a nested `.gitignore` whether or not the root has one.
