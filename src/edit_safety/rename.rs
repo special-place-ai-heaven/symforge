@@ -520,6 +520,8 @@ struct Project {
     /// Declared packages and namespaces, separated by `/`.
     declared: HashSet<String>,
     target_is_member: bool,
+    /// An extension is called on values of types the project does not declare.
+    target_is_extension: bool,
 }
 
 impl Project {
@@ -579,7 +581,15 @@ impl Project {
                 }
             }
         }
+        let target_is_extension = file.language == LanguageId::CSharp
+            && file
+                .content
+                .get(sym.byte_range.0 as usize..sym.byte_range.1 as usize)
+                .is_some_and(|text| {
+                    String::from_utf8_lossy(text).contains(&format!("{}(this ", sym.name))
+                });
         Self {
+            target_is_extension,
             names,
             values,
             paths,
@@ -698,6 +708,9 @@ impl Project {
         ) {
             return false;
         }
+        if self.target_is_extension {
+            return false;
+        }
         if let Some(own) = bound(&root) {
             return !own;
         }
@@ -736,7 +749,7 @@ impl Project {
         // property written like a type included.
         let property = || {
             text.match_indices(&root).any(|(at, _)| {
-                text[..at].ends_with(' ')
+                (at == 0 || text[..at].ends_with([' ', '\t', '\n']))
                     && text[at + root.len()..]
                         .trim_start()
                         .starts_with(['{', '=', ';'])
@@ -1769,6 +1782,41 @@ void main() { u.^parse(); }
 "#,
                 ),
             ],
+            listed: &[],
+        },
+        Case {
+            name: "GetTenantId",
+            files: &[
+                (
+                    "Ext.cs",
+                    r#"public static class Ext {
+    public static string ^GetTenantId(this HttpContext c) { return null; }
+}
+"#,
+                ),
+                (
+                    "Home.cs",
+                    r#"using Microsoft.AspNetCore.Mvc;
+class Home : Controller {
+    void F() { HttpContext.^GetTenantId(); }
+}
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "save",
+            files: &[(
+                "db.py",
+                r#"class Database:
+    def ^save(self):
+        pass
+
+DB = Database()
+DB.^save()
+"#,
+            )],
             listed: &[],
         },
     ];
