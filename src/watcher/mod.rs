@@ -1691,6 +1691,10 @@ pub async fn run_watcher_with_stop(
     }
 
     if cancelled {
+        // An owner that aborts before it raises the stop token reports the gap
+        // itself. If the abort landed while this task was running, the task
+        // ends at this await instead of latching a gap the owner's reload covers.
+        tokio::task::yield_now().await;
         {
             let mut info = watcher_info.lock();
             info.state = WatcherState::Off;
@@ -2206,6 +2210,49 @@ mod tests {
             ),
             "an unavailable watcher must not leave the index reporting Current"
         );
+    }
+
+    #[tokio::test]
+    async fn watcher_aborted_while_running_does_not_latch_its_own_gap() {
+        let project = TempDir::new().unwrap();
+        create_test_source(project.path(), "src/main.rs", b"fn main() {}\n");
+        let shared = crate::live_index::store::LiveIndex::load(project.path()).unwrap();
+        let stop_token = Arc::new(AtomicBool::new(false));
+        let abort = Arc::new(std::sync::OnceLock::<tokio::task::AbortHandle>::new());
+        let run = run_watcher_with_stop(
+            project.path().to_path_buf(),
+            shared.clone(),
+            Arc::new(Mutex::new(WatcherInfo::default())),
+            Arc::clone(&stop_token),
+        );
+        let abort_inside = Arc::clone(&abort);
+        let watcher = tokio::spawn(async move {
+            let mut run = std::pin::pin!(run);
+            let mut started = false;
+            std::future::poll_fn(|cx| {
+                // The daemon's order, abort then stop, inside one running poll.
+                if std::mem::replace(&mut started, true) {
+                    abort_inside.get().expect("abort handle").abort();
+                    stop_token.store(true, Ordering::Release);
+                }
+                run.as_mut().poll(cx)
+            })
+            .await;
+        });
+        assert!(abort.set(watcher.abort_handle()).is_ok());
+
+        let ended = tokio::time::timeout(Duration::from_secs(30), watcher)
+            .await
+            .expect("the aborted watcher must end");
+        assert!(
+            !matches!(
+                shared.freshness_status().as_ref(),
+                crate::domain::FreshnessStatus::Degraded { reason_codes, .. }
+                    if reason_codes.contains(&crate::domain::FreshnessReason::WatcherUnavailable)
+            ),
+            "an aborted watcher must leave the gap report to the owner that aborted it"
+        );
+        assert!(ended.is_err_and(|error| error.is_cancelled()));
     }
 
     #[tokio::test]
