@@ -2739,6 +2739,10 @@ mod tests {
         );
     }
 
+    /// How long the fixture waits for the hook to close its end, well past the
+    /// hook's own deadline, so a hook that lost its deadline cannot hang.
+    const FIXTURE_CLOSE_WAIT: Duration = Duration::from_secs(20);
+
     fn fixture_http_response(
         response: Vec<u8>,
         hold_open: bool,
@@ -2762,6 +2766,9 @@ mod tests {
                     .expect("finish fixture response");
             }
             // Keep the socket open until the hook closes its end.
+            stream
+                .set_read_timeout(Some(FIXTURE_CLOSE_WAIT))
+                .expect("fixture close timeout");
             let _ = stream.read(&mut chunk);
         });
         let result = sync_http_response_until(
@@ -2821,7 +2828,12 @@ mod tests {
     #[test]
     fn unframed_open_http_response_respects_deadline() {
         let response = b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\npartial";
-        assert!(fixture_http_response(response.to_vec(), true).is_err());
+        let started = Instant::now();
+        assert!(matches!(
+            fixture_http_response(response.to_vec(), true),
+            Err(HttpError::DeadlinePassed)
+        ));
+        assert!(started.elapsed() < FIXTURE_CLOSE_WAIT);
     }
 
     #[test]
