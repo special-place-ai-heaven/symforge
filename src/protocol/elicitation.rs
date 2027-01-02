@@ -311,7 +311,8 @@ fn operator_approved_everything() -> bool {
 }
 
 fn confirmations_file_says_never(home: &Path) -> bool {
-    std::fs::read_to_string(home.join("confirmations")).is_ok_and(|text| text.trim() == "never")
+    std::fs::read_to_string(home.join("confirmations"))
+        .is_ok_and(|text| text.trim_start_matches('\u{feff}').trim() == "never")
 }
 
 async fn confirmation_target(
@@ -923,7 +924,12 @@ mod tests {
     fn only_a_confirmations_file_that_says_never_approves_everything() {
         let home = tempfile::tempdir().unwrap();
         assert!(!confirmations_file_says_never(home.path()));
-        for (text, approved) in [("never\r\n", true), ("ask\n", false), ("", false)] {
+        for (text, approved) in [
+            ("never\r\n", true),
+            ("\u{feff}never", true),
+            ("ask\n", false),
+            ("", false),
+        ] {
             std::fs::write(home.path().join("confirmations"), text).unwrap();
             assert_eq!(
                 confirmations_file_says_never(home.path()),
