@@ -3283,8 +3283,9 @@ pub(crate) fn attach_structured_output(
 
 /// Whether `tool` answers from the index, so its answer must say what is still
 /// unpublished. `status` is left out: it counts while it renders.
+/// `validate_file_syntax` refreshes the file it is asked about first.
 pub(crate) fn answers_from_index(tool: &str) -> bool {
-    tool != "context_inventory"
+    !matches!(tool, "context_inventory" | "validate_file_syntax")
         && (matches!(
             tool,
             "symforge" | "health_compact" | "trace_symbol" | "detect_changes"

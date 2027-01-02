@@ -29646,6 +29646,11 @@ mod tests {
         }
     }
 
+    /// #874: in the stdio-plus-daemon topology the front end forwards `ask`
+    /// before its own gate, so the daemon-side check bound from
+    /// `CONNECTION_TOOLS_HEADER` is the only gate for `ask` routes. Raw requests
+    /// prove the daemon binds the header (with this process's env unset, an unbound
+    /// header would serve the route); the real adapter client proves it sends one.
     #[tokio::test]
     async fn test_daemon_ask_obeys_the_forwarded_tool_allow_list_header() {
         use crate::protocol::surface_probe::CONNECTION_TOOLS_HEADER;
