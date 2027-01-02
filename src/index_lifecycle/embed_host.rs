@@ -343,11 +343,7 @@ pub(crate) fn checkpoint(
                     error.downcast_ref::<crate::live_index::persist::SnapshotVerificationFailure>()
                 {
                     return Ok(HostCheckpointReceipt {
-                        outcome: if same_publication(source, &shared, &snapshot) {
-                            HostCheckpointOutcome::VerificationFailed
-                        } else {
-                            HostCheckpointOutcome::WrittenButSourceMoved
-                        },
+                        outcome: HostCheckpointOutcome::VerificationFailed,
                         written_files: failure.written_files,
                         written_bytes: failure.written_bytes,
                         artifact: HostArtifactOutcome::NotRequested,
@@ -390,7 +386,8 @@ pub(crate) fn checkpoint(
                 && written.source_version == expected.source_version
         });
         if !verified {
-            receipt.outcome = HostCheckpointOutcome::VerificationFailed;
+            // The writer verified and activated a later state than the captured one.
+            receipt.outcome = HostCheckpointOutcome::WrittenButSourceMoved;
             receipt.proof = None;
             return Ok(receipt);
         }
