@@ -230,6 +230,13 @@ fn persist_named_tmp(
     if let Some(hook) = BEFORE_PERSIST_RENAME.take() {
         hook(tmp_path);
     }
+    #[cfg(all(test, feature = "server"))]
+    {
+        let mutate = TEST_MUTATE_WRITTEN_SNAPSHOT.lock().remove(final_path);
+        if let Some(mutate) = mutate {
+            mutate(tmp_path);
+        }
+    }
     if let Err(error) = before_rename() {
         cleanup_snapshot_temp(tmp_path);
         return Err(error);
@@ -239,13 +246,6 @@ fn persist_named_tmp(
         return Err(error.into());
     }
     note_persist_stage("rename");
-    #[cfg(all(test, feature = "server"))]
-    {
-        let mutate = TEST_MUTATE_WRITTEN_SNAPSHOT.lock().remove(final_path);
-        if let Some(mutate) = mutate {
-            mutate(final_path);
-        }
-    }
     #[cfg(unix)]
     {
         let parent = final_path.parent().ok_or_else(|| {
@@ -314,6 +314,12 @@ pub(crate) fn before_snapshot_write_for_test(path: PathBuf, hook: impl FnOnce() 
     TEST_BEFORE_SNAPSHOT_WRITE
         .lock()
         .insert(path, Box::new(hook));
+}
+
+/// Change the written temp file, or what it is checked against, before verification.
+#[cfg(all(test, feature = "server"))]
+pub(crate) fn mutate_written_snapshot_for_test(path: PathBuf, mutate: fn(&Path)) {
+    TEST_MUTATE_WRITTEN_SNAPSHOT.lock().insert(path, mutate);
 }
 
 fn resolved_snapshot_state<'a>(
@@ -2143,10 +2149,35 @@ fn write_snapshot(
     }
 
     refuse_snapshot_paths(git_visibility.as_ref(), &final_path, &tmp_path)?;
+    let trigram_postings = snapshot.trigrams.posting_count();
+    let source_identity = snapshot.source_identity.clone();
+    let dismissal_store_digest = snapshot.dismissal_store_digest.clone();
+    drop(snapshot);
     if let Err(error) = persist_named_tmp(&tmp_path, &final_path, &bytes, true, || {
+        // Verify before the rename: a snapshot that fails here never becomes the
+        // active file, so no later start can restore it and the earlier one stays.
+        if verify_after_write
+            && let Err((reason, detail)) = verify_written_snapshot(&tmp_path, &bytes, project_root)
+        {
+            let message = format!(
+                "checkpoint verification failed: {reason}: {detail}; the new snapshot was not activated and any earlier snapshot is unchanged"
+            );
+            warn!(
+                reason,
+                detail = %detail,
+                path = %final_path.display(),
+                "checkpoint verification rejected the written snapshot: {message}"
+            );
+            return Err(SnapshotVerificationFailure {
+                message,
+                written_files: file_count as u64,
+                written_bytes: bytes.len() as u64,
+            }
+            .into());
+        }
         refuse_snapshot_paths(git_visibility.as_ref(), &final_path, &tmp_path)?;
         if fence.is_some()
-            && snapshot.dismissal_store_digest
+            && dismissal_store_digest
                 != crate::knowledge::secret_dismissals::dismissal_store_digest(project_root)
         {
             anyhow::bail!("secret dismissal store changed during checkpoint");
@@ -2154,69 +2185,15 @@ fn write_snapshot(
         write_lock.revision.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }) {
+        if error.is::<SnapshotVerificationFailure>() {
+            return Err(error);
+        }
         return Err(error.context(format!(
             "writing index snapshot tmp at {}",
             tmp_path.display()
         )));
     }
-
-    let trigram_postings = snapshot.trigrams.posting_count();
-    let verified_identity = if verify_after_write {
-        let source_identity = snapshot.source_identity.clone();
-        drop(snapshot);
-        let verification = (|| -> Result<(), (&'static str, String)> {
-            verify_written_snapshot_bytes(&final_path, &bytes)
-                .map_err(|detail| ("written-bytes-mismatch", detail))?;
-            let canonical_root = dunce::canonicalize(project_root).map_err(|error| {
-                (
-                    "source-identity-mismatch",
-                    format!(
-                        "canonicalizing project root {}: {error}",
-                        project_root.display()
-                    ),
-                )
-            })?;
-            let expected_project_id =
-                crate::discovery::project_id_for_canonical_root(&canonical_root);
-            let current_dismissal_digest = || {
-                Some(crate::knowledge::secret_dismissals::dismissal_store_digest(
-                    project_root,
-                ))
-            };
-            validate_snapshot_restore_compatibility(
-                &bytes,
-                &expected_project_id,
-                project_root,
-                current_dismissal_digest,
-            )
-            .map_err(|failure| failure.into_reason_detail(&expected_project_id))?;
-            Ok(())
-        })();
-        match verification {
-            Ok(()) => Some(source_identity),
-            Err((reason, detail)) => {
-                let rejection = reject_bad_snapshot_locked(&final_path, &bytes, reason, &detail);
-                let message = format!(
-                    "checkpoint verification failed: {reason}: {detail}{}",
-                    rejection.describe_actions(&final_path)
-                );
-                warn!(
-                    reason,
-                    detail = %detail,
-                    path = %final_path.display(),
-                    "checkpoint verification rejected the written snapshot: {message}"
-                );
-                return Err(SnapshotVerificationFailure {
-                    message,
-                    written_files: file_count as u64,
-                    written_bytes: bytes.len() as u64,
-                }
-                .into());
-            }
-        }
-    } else {
-        None
-    };
+    let verified_identity = verify_after_write.then_some(source_identity);
     clear_rejected_snapshot_marker_locked(&final_path);
     info!(
         bytes = bytes.len(),
@@ -2235,6 +2212,39 @@ fn write_snapshot(
         },
         verified_identity,
     ))
+}
+
+/// The exact bytes at `path` and everything a restore of them would check.
+fn verify_written_snapshot(
+    path: &Path,
+    bytes: &[u8],
+    project_root: &Path,
+) -> Result<(), (&'static str, String)> {
+    verify_written_snapshot_bytes(path, bytes)
+        .map_err(|detail| ("written-bytes-mismatch", detail))?;
+    let canonical_root = dunce::canonicalize(project_root).map_err(|error| {
+        (
+            "source-identity-mismatch",
+            format!(
+                "canonicalizing project root {}: {error}",
+                project_root.display()
+            ),
+        )
+    })?;
+    let expected_project_id = crate::discovery::project_id_for_canonical_root(&canonical_root);
+    let current_dismissal_digest = || {
+        Some(crate::knowledge::secret_dismissals::dismissal_store_digest(
+            project_root,
+        ))
+    };
+    validate_snapshot_restore_compatibility(
+        bytes,
+        &expected_project_id,
+        project_root,
+        current_dismissal_digest,
+    )
+    .map_err(|failure| failure.into_reason_detail(&expected_project_id))?;
+    Ok(())
 }
 
 fn verify_written_snapshot_bytes(path: &Path, expected: &[u8]) -> Result<(), String> {
@@ -6487,149 +6497,6 @@ mod tests {
     }
 
     #[cfg(feature = "server")]
-    #[tokio::test]
-    async fn checkpoint_verification_rejects_dismissal_store_drift() {
-        use crate::protocol::SymForgeServer;
-        use crate::protocol::tools::CheckpointNowInput;
-        use rmcp::handler::server::wrapper::Parameters;
-
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        std::fs::write(root.join("lib.rs"), "pub fn probe() {}\n").unwrap();
-        let placement = project_local_placement(root);
-        let index = LiveIndex::load_for_state_placement(root, &placement).unwrap();
-        let server = SymForgeServer::new_with_state_placement(
-            index,
-            "fixture".to_string(),
-            Arc::new(parking_lot::Mutex::new(
-                crate::watcher::WatcherInfo::default(),
-            )),
-            Some(root.to_path_buf()),
-            Some(placement.clone()),
-            None,
-        );
-        std::fs::create_dir_all(placement.directory().unwrap().as_path()).unwrap();
-        let active = std::fs::canonicalize(placement.directory().unwrap().as_path())
-            .unwrap()
-            .join(INDEX_FILENAME);
-        super::TEST_MUTATE_WRITTEN_SNAPSHOT
-            .lock()
-            .insert(active.clone(), |path| {
-                std::fs::write(
-                    path.parent().unwrap().join("secret-dismissals.json"),
-                    b"changed",
-                )
-                .unwrap();
-            });
-
-        let receipt = server
-            .checkpoint_now(Parameters(CheckpointNowInput {
-                verify_after_write: Some(true),
-                export_artifact: None,
-            }))
-            .await;
-
-        assert!(
-            !super::TEST_MUTATE_WRITTEN_SNAPSHOT
-                .lock()
-                .contains_key(&active)
-        );
-        assert!(
-            receipt.contains("checkpoint verification failed"),
-            "a snapshot incompatible with the current dismissal store must fail verification: {receipt}"
-        );
-        assert!(
-            super::load_snapshot(root, &placement).is_none(),
-            "the same written bytes must fail the real restore compatibility path"
-        );
-    }
-
-    #[cfg(feature = "server")]
-    #[tokio::test]
-    async fn checkpoint_verification_removes_rejected_snapshot_immediately() {
-        use crate::live_index::store::IndexLoadSource;
-        use crate::protocol::SymForgeServer;
-        use crate::protocol::tools::CheckpointNowInput;
-        use rmcp::handler::server::wrapper::Parameters;
-
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        let source = "pub fn ix25_rejected_snapshot_probe() -> i32 { 25 }\n";
-        std::fs::write(root.join("lib.rs"), source).unwrap();
-        let placement = project_local_placement(root);
-        let index = LiveIndex::load_for_state_placement(root, &placement).unwrap();
-        let server = SymForgeServer::new_with_state_placement(
-            index,
-            "fixture".to_string(),
-            Arc::new(parking_lot::Mutex::new(
-                crate::watcher::WatcherInfo::default(),
-            )),
-            Some(root.to_path_buf()),
-            Some(placement.clone()),
-            None,
-        );
-        let state = placement.directory().unwrap().as_path();
-        std::fs::create_dir_all(state).unwrap();
-        let active = std::fs::canonicalize(state).unwrap().join(INDEX_FILENAME);
-        let store = active.parent().unwrap().join("secret-dismissals.json");
-        super::TEST_MUTATE_WRITTEN_SNAPSHOT
-            .lock()
-            .insert(active.clone(), |path| {
-                std::fs::write(
-                    path.parent().unwrap().join("secret-dismissals.json"),
-                    b"{\"records\":[]}",
-                )
-                .unwrap();
-            });
-
-        let receipt = server
-            .checkpoint_now(Parameters(CheckpointNowInput {
-                verify_after_write: Some(true),
-                export_artifact: None,
-            }))
-            .await;
-
-        assert!(
-            !super::TEST_MUTATE_WRITTEN_SNAPSHOT
-                .lock()
-                .contains_key(&active)
-        );
-        assert!(
-            receipt.contains("checkpoint verification failed"),
-            "snapshot verification must fail for the changed dismissal store: {receipt}"
-        );
-
-        // The rejected snapshot must be gone at once, not left at the active
-        // restore path for a later process to restore, and no copy is kept.
-        assert!(!active.exists(), "{receipt}");
-        assert!(!active.parent().unwrap().join("quarantine").exists());
-
-        // Restore the original compatible dismissal state (the store did not
-        // exist before the write). A fresh load must cold-load from source and
-        // must not restore the rejected snapshot.
-        std::fs::remove_file(&store).unwrap();
-        assert!(
-            super::load_snapshot(root, &placement).is_none(),
-            "a rejected snapshot must not become a valid restore source once compatibility returns"
-        );
-        assert!(
-            !active.exists(),
-            "fresh restore must not find an active rejected snapshot"
-        );
-        let fresh = LiveIndex::load_for_state_placement(root, &placement)
-            .expect("cold load after rejected snapshot");
-        {
-            let live = fresh.read();
-            assert_ne!(
-                live.load_source(),
-                IndexLoadSource::SnapshotRestore,
-                "fresh cold load must not restore the rejected snapshot"
-            );
-            assert!(live.get_file("lib.rs").is_some());
-        }
-    }
-
-    #[cfg(feature = "server")]
     fn ix25_server_fixture(
         source: &str,
     ) -> (
@@ -6679,43 +6546,12 @@ mod tests {
     }
 
     #[cfg(feature = "server")]
-    fn ix25_read_marker(active: &Path) -> serde_json::Value {
-        let marker_path = ix25_rejected_marker_path(active);
-        let bytes = std::fs::read(&marker_path).unwrap_or_else(|error| {
-            panic!("reading rejected marker {}: {error}", marker_path.display())
-        });
-        serde_json::from_slice(&bytes).expect("rejected marker must be JSON")
-    }
-
-    #[cfg(feature = "server")]
     fn ix25_drift_store_hook(path: &Path) {
         std::fs::write(
             path.parent().unwrap().join("secret-dismissals.json"),
             b"{\"records\":[]}",
         )
         .unwrap();
-    }
-
-    #[cfg(feature = "server")]
-    fn ix25_block_active_hook(path: &Path) {
-        let holding = path.parent().unwrap().join("rejected-active.bin");
-        std::fs::write(&holding, std::fs::read(path).unwrap()).unwrap();
-        ix25_drift_store_hook(path);
-        std::fs::remove_file(path).unwrap();
-        std::fs::create_dir(path).unwrap();
-    }
-
-    #[cfg(feature = "server")]
-    fn ix25_restore_rejected_active(active: &Path) -> Vec<u8> {
-        let holding = active.parent().unwrap().join("rejected-active.bin");
-        let rejected = std::fs::read(&holding).expect("hook must preserve rejected active bytes");
-        if active.is_dir() {
-            std::fs::remove_dir(active).unwrap();
-        } else if active.exists() {
-            std::fs::remove_file(active).unwrap();
-        }
-        std::fs::rename(&holding, active).unwrap();
-        rejected
     }
 
     #[cfg(feature = "server")]
@@ -6736,281 +6572,103 @@ mod tests {
 
     #[cfg(feature = "server")]
     #[tokio::test]
-    async fn checkpoint_rejection_removes_active_and_reports_it() {
+    async fn checkpoint_rejection_keeps_the_earlier_good_snapshot() {
         let (tmp, placement, active, store, server) =
-            ix25_server_fixture("pub fn ix25_quarantine_dir_failure() -> i32 { 1 }\n");
-        let root = tmp.path();
-        super::TEST_MUTATE_WRITTEN_SNAPSHOT
-            .lock()
-            .insert(active.clone(), ix25_drift_store_hook);
+            ix25_server_fixture("pub fn ix25_earlier_good_snapshot() -> i32 { 7 }\n");
+        let first = ix25_checkpoint(&server).await;
+        assert!(first.contains("Checkpoint complete"), "{first}");
+        let good = std::fs::read(&active).unwrap();
+        super::mutate_written_snapshot_for_test(active.clone(), ix25_drift_store_hook);
 
         let receipt = ix25_checkpoint(&server).await;
 
-        assert!(
-            !super::TEST_MUTATE_WRITTEN_SNAPSHOT
-                .lock()
-                .contains_key(&active)
-        );
         assert!(
             receipt.contains("checkpoint verification failed"),
             "{receipt}"
         );
-        assert!(!receipt.contains("quarantin"), "{receipt}");
+        assert_eq!(std::fs::read(&active).unwrap(), good, "{receipt}");
+        std::fs::remove_file(&store).unwrap();
         assert!(
-            receipt.contains("active rejected snapshot removed"),
-            "receipt must report that active removal still succeeded: {receipt}"
+            super::load_snapshot(tmp.path(), &placement).is_some(),
+            "the earlier good snapshot must still restore"
+        );
+    }
+
+    /// Another Windows program can hold the file open, so it cannot be deleted.
+    #[cfg(all(windows, feature = "server"))]
+    fn hold_undeletable(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+            .unwrap()
+    }
+
+    #[cfg(all(windows, feature = "server"))]
+    #[tokio::test]
+    async fn refused_snapshot_that_cannot_be_deleted_stays_refused_until_a_good_one_replaces_it() {
+        let (tmp, placement, active, store, server) =
+            ix25_server_fixture("pub fn refused_then_replaced() -> i32 { 3 }\n");
+        let root = tmp.path();
+        let receipt = ix25_checkpoint(&server).await;
+        assert!(receipt.contains("Checkpoint complete"), "{receipt}");
+
+        ix25_drift_store_hook(&active);
+        let held = hold_undeletable(&active);
+        assert!(super::load_snapshot(root, &placement).is_none());
+        drop(held);
+        std::fs::remove_file(&store).unwrap();
+        assert!(active.is_file(), "the held snapshot must still be there");
+        assert!(
+            super::load_snapshot(root, &placement).is_none(),
+            "a refused snapshot must not restore once the dismissals match again"
+        );
+        ix25_assert_cold_load(root, &placement);
+
+        let receipt = ix25_checkpoint(&server).await;
+        assert!(receipt.contains("Checkpoint complete"), "{receipt}");
+        assert!(super::load_snapshot(root, &placement).is_some());
+    }
+
+    #[cfg(all(windows, feature = "server"))]
+    #[tokio::test]
+    async fn checkpoint_says_when_an_invalid_snapshot_can_be_neither_deleted_nor_marked() {
+        let (_tmp, _placement, active, _store, server) =
+            ix25_server_fixture("pub fn invalid_and_stuck() -> i32 { 4 }\n");
+        std::fs::write(&active, b"damaged").unwrap();
+        std::fs::create_dir(ix25_rejected_marker_path(&active)).unwrap();
+        let _held = hold_undeletable(&active);
+
+        let receipt = ix25_checkpoint(&server).await;
+
+        assert!(receipt.contains("could not be removed"), "{receipt}");
+        assert!(receipt.contains("cannot be marked at rest"), "{receipt}");
+        assert!(!receipt.contains("refuses future restores"), "{receipt}");
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn checkpoint_that_fails_verification_is_never_restored() {
+        let (tmp, placement, active, store, server) =
+            ix25_server_fixture("pub fn never_restored() -> i32 { 6 }\n");
+        super::mutate_written_snapshot_for_test(active.clone(), ix25_drift_store_hook);
+
+        let receipt = ix25_checkpoint(&server).await;
+
+        assert!(
+            receipt.contains("checkpoint verification failed"),
+            "{receipt}"
+        );
+        assert!(
+            receipt.contains("the new snapshot was not activated"),
+            "{receipt}"
         );
         assert!(!active.exists(), "{receipt}");
-        assert!(
-            !ix25_rejected_marker_path(&active).exists(),
-            "no rejection marker is needed after active removal succeeds"
-        );
         std::fs::remove_file(&store).unwrap();
-        assert!(
-            super::load_snapshot(root, &placement).is_none(),
-            "removed rejected snapshot must not become restorable after compatibility returns"
-        );
-        ix25_assert_cold_load(root, &placement);
-    }
-
-    #[cfg(feature = "server")]
-    #[tokio::test]
-    async fn checkpoint_rejection_keeps_marker_when_active_cannot_be_removed() {
-        let (tmp, placement, active, store, server) =
-            ix25_server_fixture("pub fn ix25_active_removal_failure() -> i32 { 2 }\n");
-        let root = tmp.path();
-        super::TEST_MUTATE_WRITTEN_SNAPSHOT
-            .lock()
-            .insert(active.clone(), ix25_block_active_hook);
-
-        let receipt = ix25_checkpoint(&server).await;
-
-        assert!(
-            !super::TEST_MUTATE_WRITTEN_SNAPSHOT
-                .lock()
-                .contains_key(&active)
-        );
-        assert!(
-            receipt.contains("checkpoint verification failed"),
-            "active removal failure must still report verification rejection: {receipt}"
-        );
-        assert!(
-            receipt.contains("could not confirm active snapshot removal"),
-            "receipt must report the active snapshot could not be removed: {receipt}"
-        );
-        assert!(
-            receipt.contains("refuses future restores of these exact bytes"),
-            "receipt must report the durable rejection marker protects future restores: {receipt}"
-        );
-
-        let rejected = std::fs::read(active.parent().unwrap().join("rejected-active.bin")).unwrap();
-        assert!(
-            ix25_rejected_marker_path(&active).is_file(),
-            "active removal failure must persist a rejection marker at {}",
-            ix25_rejected_marker_path(&active).display()
-        );
-        let marker = ix25_read_marker(&active);
-        assert_eq!(
-            marker["sha256"].as_str(),
-            Some(crate::hash::digest_hex(&rejected).as_str()),
-            "marker must bind the exact rejected SHA-256: {marker}"
-        );
-        assert_eq!(
-            marker["bytes"].as_u64(),
-            Some(rejected.len() as u64),
-            "marker byte count must match the rejected bytes: {marker}"
-        );
-        assert!(
-            marker["reason"]
-                .as_str()
-                .is_some_and(|reason| !reason.is_empty()),
-            "marker must record a reason: {marker}"
-        );
-        assert!(
-            marker["detail"]
-                .as_str()
-                .is_some_and(|detail| !detail.is_empty()),
-            "marker must record a detail: {marker}"
-        );
-        assert!(
-            marker["source_path"]
-                .as_str()
-                .is_some_and(|path| path.ends_with("index.bin")),
-            "marker must name its active snapshot source: {marker}"
-        );
-
-        std::fs::remove_file(&store).unwrap();
-        assert_eq!(ix25_restore_rejected_active(&active), rejected);
-        assert!(
-            super::load_snapshot(root, &placement).is_none(),
-            "marker must reject the exact rejected bytes after compatibility is restored"
-        );
-        ix25_assert_cold_load(root, &placement);
-    }
-
-    #[cfg(feature = "server")]
-    #[tokio::test]
-    async fn checkpoint_rejection_marker_forces_cold_load_until_good_snapshot_replaces_it() {
-        let (tmp, placement, active, store, server) =
-            ix25_server_fixture("pub fn ix25_both_fail_snapshot_probe() -> i32 { 3 }\n");
-        let root = tmp.path();
-        super::TEST_MUTATE_WRITTEN_SNAPSHOT
-            .lock()
-            .insert(active.clone(), ix25_block_active_hook);
-
-        let receipt = ix25_checkpoint(&server).await;
-
-        assert!(
-            !super::TEST_MUTATE_WRITTEN_SNAPSHOT
-                .lock()
-                .contains_key(&active)
-        );
-        assert!(
-            receipt.contains("checkpoint verification failed"),
-            "rejection must report verification failure: {receipt}"
-        );
-        assert!(
-            receipt.contains("could not confirm active snapshot removal"),
-            "receipt must report the unconfirmed active snapshot: {receipt}"
-        );
-        assert!(
-            receipt.contains("refuses future restores of these exact bytes"),
-            "receipt must report the durable marker: {receipt}"
-        );
-        std::fs::remove_file(&store).unwrap();
-        let rejected = ix25_restore_rejected_active(&active);
-        let rejected_hash = crate::hash::digest_hex(&rejected);
-        let marker = ix25_read_marker(&active);
-        assert_eq!(
-            marker["sha256"].as_str(),
-            Some(rejected_hash.as_str()),
-            "marker must bind the exact rejected bytes when removal failed: {marker}"
-        );
-        assert!(
-            super::load_snapshot(root, &placement).is_none(),
-            "marker must enforce a cold load when active removal failed"
-        );
-        ix25_assert_cold_load(root, &placement);
-
-        // A newer good snapshot must clear the marker and restore normally.
-        std::fs::write(
-            root.join("lib.rs"),
-            "pub fn ix25_newer_good_snapshot() -> i32 { 260 }\n",
-        )
-        .unwrap();
-        let newer_index = LiveIndex::load_for_state_placement(root, &placement)
-            .expect("cold load of newer source");
-        let newer_server = crate::protocol::SymForgeServer::new_with_state_placement(
-            newer_index,
-            "fixture".to_string(),
-            Arc::new(parking_lot::Mutex::new(
-                crate::watcher::WatcherInfo::default(),
-            )),
-            Some(root.to_path_buf()),
-            Some(placement.clone()),
-            None,
-        );
-        let good_receipt = ix25_checkpoint(&newer_server).await;
-        assert!(
-            good_receipt.contains("Checkpoint complete"),
-            "newer good snapshot checkpoint must succeed: {good_receipt}"
-        );
-        assert!(
-            !ix25_rejected_marker_path(&active).exists(),
-            "saving a good snapshot must clear the rejected marker"
-        );
-        let newer_bytes = std::fs::read(&active).unwrap();
-        assert_ne!(
-            crate::hash::digest_hex(&newer_bytes),
-            rejected_hash,
-            "replacement snapshot bytes must differ from the rejected snapshot"
-        );
-        let restored = super::load_snapshot(root, &placement)
-            .expect("newer good snapshot must load after marker is cleared");
-        assert!(
-            restored.files.contains_key("lib.rs"),
-            "restored snapshot must contain the indexed source"
-        );
-        let restored_index = super::snapshot_to_live_index(restored, root);
-        assert_eq!(
-            restored_index.load_source(),
-            IndexLoadSource::SnapshotRestore,
-            "subsequent load must restore the newer good snapshot"
-        );
-        assert!(
-            restored_index.files.contains_key("lib.rs"),
-            "restored snapshot must contain the indexed source file"
-        );
-    }
-
-    #[cfg(feature = "server")]
-    #[tokio::test]
-    async fn checkpoint_rejection_reports_marker_write_failure() {
-        let (tmp, placement, active, store, server) =
-            ix25_server_fixture("pub fn ix25_marker_blocked_probe() -> i32 { 4 }\n");
-        let root = tmp.path();
-        let marker_path = ix25_rejected_marker_path(&active);
-        std::fs::create_dir(&marker_path).unwrap();
-        super::TEST_MUTATE_WRITTEN_SNAPSHOT
-            .lock()
-            .insert(active.clone(), ix25_block_active_hook);
-
-        let receipt = ix25_checkpoint(&server).await;
-
-        assert!(
-            !super::TEST_MUTATE_WRITTEN_SNAPSHOT
-                .lock()
-                .contains_key(&active)
-        );
-        assert!(
-            receipt.contains("checkpoint verification failed"),
-            "marker-blocked rejection must report verification failure: {receipt}"
-        );
-        assert!(
-            receipt.contains("could not confirm active snapshot removal"),
-            "marker-blocked rejection must report the active snapshot remains: {receipt}"
-        );
-        assert!(
-            receipt.contains("writing rejected snapshot marker at"),
-            "receipt must report the marker write path failure: {receipt}"
-        );
-        assert!(
-            receipt.contains("rejected snapshot cannot be marked at rest"),
-            "receipt must state the snapshot cannot be marked at rest: {receipt}"
-        );
-        assert!(
-            !receipt.contains("refuses future restores"),
-            "receipt must not claim a marker protects restores when marker write failed: {receipt}"
-        );
-
-        assert!(
-            marker_path.is_dir(),
-            "blocked marker path must remain a directory"
-        );
-        let marker_tmp_leftovers: Vec<PathBuf> = std::fs::read_dir(active.parent().unwrap())
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name().is_some_and(|name| {
-                    name.to_string_lossy().starts_with("index.bin.rejected.tmp")
-                })
-            })
-            .collect();
-        assert!(
-            marker_tmp_leftovers.is_empty(),
-            "failed marker write must not leave marker temp files: {marker_tmp_leftovers:?}"
-        );
-
-        // Honest gap: the marker was never written, so no at-rest marker can
-        // reject these bytes if the blocking directory is later removed. Leave
-        // the blocker in place; the unreadable marker path fails closed here.
-        std::fs::remove_file(&store).unwrap();
-        assert!(
-            super::load_snapshot(root, &placement).is_none(),
-            "unreadable marker path must not allow a snapshot restore"
-        );
-        ix25_assert_cold_load(root, &placement);
+        assert!(super::load_snapshot(tmp.path(), &placement).is_none());
+        ix25_assert_cold_load(tmp.path(), &placement);
     }
 
     #[cfg(feature = "server")]

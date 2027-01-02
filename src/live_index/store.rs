@@ -14698,6 +14698,33 @@ mod tests {
     #[cfg(all(feature = "embed", feature = "server"))]
     #[test]
     fn real_edit_during_checkpoint_still_reports_source_moved() {
+        let (outcome, replaced) = outcome_of_checkpoint_with_a_real_edit(None);
+        assert_eq!(
+            outcome,
+            crate::embed::parity::host::HostCheckpointOutcome::WrittenButSourceMoved
+        );
+        assert!(replaced, "the new snapshot must be the active one");
+    }
+
+    #[cfg(all(feature = "embed", feature = "server"))]
+    #[test]
+    fn failed_verification_is_not_reported_as_written_when_the_source_moved() {
+        let (outcome, replaced) =
+            outcome_of_checkpoint_with_a_real_edit(Some(|path: &std::path::Path| {
+                std::fs::write(path, b"damaged").unwrap();
+            }));
+        assert!(!replaced, "the earlier snapshot must stay active");
+        assert_eq!(
+            outcome,
+            crate::embed::parity::host::HostCheckpointOutcome::VerificationFailed
+        );
+    }
+
+    /// The reported outcome, and whether the active snapshot file changed.
+    #[cfg(all(feature = "embed", feature = "server"))]
+    fn outcome_of_checkpoint_with_a_real_edit(
+        mutate: Option<fn(&std::path::Path)>,
+    ) -> (crate::embed::parity::host::HostCheckpointOutcome, bool) {
         use crate::embed::ProcessIndexRuntime;
         use crate::embed::parity::host::{
             HostCheckpointOutcome, HostLimits, HostPhase, HostRequest, HostResponse, HostRights,
@@ -14798,7 +14825,11 @@ mod tests {
 
         let (hook_reached_tx, hook_reached_rx) = std::sync::mpsc::channel();
         let (release_hook_tx, release_hook_rx) = std::sync::mpsc::channel::<()>();
-        crate::live_index::persist::before_snapshot_write_for_test(active, move || {
+        let earlier = std::fs::read(&active).unwrap();
+        if let Some(mutate) = mutate {
+            crate::live_index::persist::mutate_written_snapshot_for_test(active.clone(), mutate);
+        }
+        crate::live_index::persist::before_snapshot_write_for_test(active.clone(), move || {
             hook_reached_tx.send(()).unwrap();
             release_hook_rx
                 .recv_timeout(Duration::from_secs(10))
@@ -14849,13 +14880,10 @@ mod tests {
         let HostResponse::Checkpoint(receipt) = response else {
             panic!("checkpoint response");
         };
-        assert_eq!(
-            receipt.outcome,
-            HostCheckpointOutcome::WrittenButSourceMoved,
-            "a real edit during checkpoint must still count as source moved: {receipt:?}"
-        );
+        let replaced = std::fs::read(&active).unwrap() != earlier;
         let _ = reopened.close(&control);
         let _ = reopened.shutdown(&control);
+        (receipt.outcome, replaced)
     }
 
     #[cfg(all(feature = "embed", feature = "server"))]
