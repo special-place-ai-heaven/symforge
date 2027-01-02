@@ -86,6 +86,7 @@ server = [
     # the same gate rather than rely on a transitive dependency's feature set.
     "tokio/net",
     "tokio/io-util",
+    "tokio/process",
     # Issue #876: jemalloc for the binary on Linux glibc (target-gated below).
     "dep:tikv-jemallocator",
     "dep:tikv-jemalloc-sys",

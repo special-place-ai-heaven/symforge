@@ -116,7 +116,7 @@ impl DeferredStdioServer {
             .unwrap_or_else(|| project_root.display().to_string());
         let front = Self {
             shell: Arc::new(shell),
-            project_root: project_root.display().to_string().into(),
+            project_root: dunce::simplified(project_root).display().to_string().into(),
             project_name: project_name.into(),
             opened_at: Instant::now(),
             readiness_wait: TOOL_READINESS_WAIT,

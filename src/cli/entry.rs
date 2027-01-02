@@ -12,7 +12,7 @@ use crate::{
     watcher,
 };
 use clap::Parser;
-use rmcp::{serve_server, transport};
+use rmcp::serve_server;
 use std::ffi::OsString;
 
 /// How a completed dispatch ended, for the `server_api::run` mapping. The
@@ -378,8 +378,12 @@ fn run_mcp_server() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let served = runtime.block_on(async { run_mcp_server_async().await });
-    if protocol::stale_connector::is_stale() {
+    protocol::stdio_relay::remember_executable();
+    let (served, relayed) = runtime.block_on(async {
+        let served = run_mcp_server_async().await;
+        (served, protocol::stdio_relay::finished().await)
+    });
+    if relayed || protocol::stale_connector::is_stale() {
         // The client still holds stdin open, and dropping the runtime would wait
         // for that read.
         runtime.shutdown_background();
@@ -479,6 +483,9 @@ enum StdioServe {
 /// End the stdio service once a stale connector has answered its last open call.
 /// The service sends the answers still in progress before it closes.
 fn end_when_stale(service: rmcp::service::RunningServiceCancellationToken) {
+    if protocol::stdio_relay::is_relayed() {
+        return;
+    }
     tokio::spawn(async move {
         protocol::stale_connector::leave().await;
         service.cancel();
@@ -488,7 +495,11 @@ fn end_when_stale(service: rmcp::service::RunningServiceCancellationToken) {
 async fn serve_stdio(server: protocol::SymForgeServer, serve: StdioServe) -> anyhow::Result<()> {
     match serve {
         StdioServe::Direct => {
-            let service = serve_server(server, transport::stdio()).await?;
+            // Boxed: rustc cannot prove a task holding the transport's trait
+            // objects `Send` through this call.
+            let serving: std::pin::Pin<Box<dyn Future<Output = _> + Send>> =
+                Box::pin(serve_server(server, protocol::stdio_relay::transport()));
+            let service = serving.await?;
             end_when_stale(service.cancellation_token());
             // Wait for either MCP server shutdown (stdin EOF) or Ctrl+C/SIGTERM.
             tokio::select! {
@@ -522,6 +533,7 @@ async fn run_deferred_mcp_server_async(
 ) -> anyhow::Result<()> {
     let (front, startup) = protocol::deferred_stdio::DeferredStdioServer::new(&root);
     let publish = Arc::new(startup);
+    let mut started = publish.subscribe();
     let (shutdown, shutdown_signal) = tokio::sync::watch::channel(false);
     let runtime = tokio::spawn(async move {
         let _unpublished =
@@ -543,13 +555,33 @@ async fn run_deferred_mcp_server_async(
                 _ = client_left.wait_for(|stop| *stop) => return Ok(()),
             };
             match connected {
-                Ok(session) => {
-                    daemon::run_then_close_session(session.clone(), async |slot| {
-                        run_remote_mcp_server_async(session, serve, slot).await
-                    })
-                    .await
+                Ok(session) => match tokio::select! {
+                    restored = daemon::restore_handed_over(session) => restored,
+                    _ = client_left.wait_for(|stop| *stop) => return Ok(()),
+                } {
+                    Ok(session) => {
+                        // From here on an update can hand this session over.
+                        session.save_handover();
+                        daemon::run_then_close_session(session.clone(), async |slot| {
+                            run_remote_mcp_server_async(session, serve, slot).await
+                        })
+                        .await
+                    }
+                    Err(error) => Err(error),
+                },
+                Err(_)
+                    if !protocol::stdio_relay::is_relayed()
+                        && protocol::stale_connector::refusal(None).await.is_some() =>
+                {
+                    Ok(())
                 }
-                Err(_) if protocol::stale_connector::refusal(None).await.is_some() => Ok(()),
+                // The local index would not hold the projects handed over.
+                Err(error)
+                    if protocol::stdio_relay::is_relayed()
+                        && daemon::handover_file().is_some_and(|path| path.exists()) =>
+                {
+                    Err(error)
+                }
                 Err(error) => {
                     tracing::warn!(
                         root = %root.display(),
@@ -561,6 +593,14 @@ async fn run_deferred_mcp_server_async(
         } else {
             run_local_mcp_server_async(should_auto_index, Some(root), serve).await
         };
+        if let Err(error) = &result
+            && protocol::stdio_relay::is_relayed()
+        {
+            // Before `initialize` the relay keeps the old service; after it, the
+            // relay answers what is open. Staying would fail every later call.
+            tracing::error!("the server started by the relay cannot serve: {error:#}");
+            std::process::exit(1);
+        }
         // A runtime that never came up must say so; one that was already
         // serving keeps its Ready state for the rest of the shutdown.
         if let Err(error) = &result {
@@ -576,8 +616,20 @@ async fn run_deferred_mcp_server_async(
         result
     });
 
+    // A server the relay started answers `initialize` only once it holds its
+    // session: failing before that leaves the relay with the old service.
+    if protocol::stdio_relay::is_relayed() {
+        let _ = tokio::time::timeout(
+            protocol::stdio_relay::RESTORE_WAIT,
+            started.wait_for(|state| {
+                !matches!(state, protocol::deferred_stdio::StdioStartup::Starting)
+            }),
+        )
+        .await;
+    }
+
     tracing::info!("serving MCP on stdio while the project runtime starts");
-    let service = match serve_server(front, transport::stdio()).await {
+    let service = match serve_server(front, protocol::stdio_relay::transport()).await {
         Ok(service) => service,
         Err(error) => {
             // The runtime task may already hold a daemon session; let it

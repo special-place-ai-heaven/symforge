@@ -1025,7 +1025,8 @@ const CONNECTOR_EXIT_WAIT: Duration = Duration::from_secs(5);
 /// The candidates are the connectors recorded in this state home. One is
 /// stopped only when the OS says its program is a symforge binary under
 /// `installation` and not one of `live_binaries`, and its recorded version is
-/// older (records before #1175 name none, and are older).
+/// older (records before #1175 name none, and are older). One whose record says
+/// it hands its session over is left running.
 fn stop_old_connectors_at(
     control_state_dir: &crate::domain::ControlStateDir,
     installation: &[&Path],
@@ -1033,6 +1034,7 @@ fn stop_old_connectors_at(
     version: &str,
 ) -> Vec<String> {
     let mut stopped = 0;
+    let mut switching = 0;
     let mut notes = Vec::new();
     for connector in crate::sidecar::port_file::live_connectors(control_state_dir) {
         let pid = connector.pid;
@@ -1059,6 +1061,10 @@ fn stop_old_connectors_at(
                 .file_name()
                 .is_some_and(|name| name.to_string_lossy().starts_with("symforge"));
         if !ours {
+            continue;
+        }
+        if connector.hands_over {
+            switching += 1;
             continue;
         }
         if may_run_a_live_binary(&connector, &program, live_binaries) {
@@ -1088,10 +1094,17 @@ fn stop_old_connectors_at(
         notes.insert(
             0,
             format!(
-                "stopped {stopped} session process(es) still running an older version; reconnect the \
-                 symforge MCP server in those sessions (in Claude Code: /mcp) or restart them"
+                "stopped {stopped} session process(es) still running an older version that cannot \
+                 switch by themselves; reconnect the symforge MCP server in those sessions (in \
+                 Claude Code: /mcp) or restart them"
             ),
         );
+    }
+    if switching > 0 {
+        notes.push(format!(
+            "left {switching} session process(es) running; each moves to the installed version at \
+             a later tool call if it can, and otherwise keeps its old version until reconnected"
+        ));
     }
     notes
 }
@@ -3557,6 +3570,7 @@ mod tests {
             let mut value: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
             value["version"] = version.into();
+            value["hands_over"] = (version == Some("1.5.0")).into();
             if recorded_before_it {
                 value["updated_at_unix_secs"] = 1.into();
             }
@@ -3574,6 +3588,7 @@ mod tests {
         let old = start(&live, Some("1.0.0"), false);
         let unversioned = start(&live, None, false);
         let newer = start(&live, Some("3.0.0"), false);
+        let capable = start(&live, Some("1.5.0"), false);
         replace_file(&staged, &live, &aside, &mut Vec::new(), |src, dst| {
             std::fs::rename(src, dst)
         })
@@ -3598,6 +3613,11 @@ mod tests {
             assert!(alive(left) && skipped(left), "{notes:?}");
         }
         assert!(alive(&newer) && alive(&foreign));
+        assert!(alive(&capable) && !skipped(&capable), "{notes:?}");
+        assert!(
+            notes.iter().any(|note| note.starts_with("left 1 session")),
+            "{notes:?}"
+        );
         assert!(!skipped(&newer) && !skipped(&foreign), "{notes:?}");
         // macOS may not tell a replaced program from the installed one; such a
         // connector is left running and named.
@@ -3620,7 +3640,7 @@ mod tests {
         }
         assert_eq!(
             crate::sidecar::port_file::live_connectors(&home).len(),
-            6 - stopped,
+            7 - stopped,
             "only the stopped connectors lose their record"
         );
     }

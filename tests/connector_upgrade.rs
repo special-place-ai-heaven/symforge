@@ -49,6 +49,16 @@ fn serve_newer_daemon(
     started_at: u64,
     delay: Duration,
 ) -> Arc<AtomicUsize> {
+    serve_daemon_of(NEWER, listener, home, started_at, delay)
+}
+
+fn serve_daemon_of(
+    version: &'static str,
+    listener: TcpListener,
+    home: &Path,
+    started_at: u64,
+    delay: Duration,
+) -> Arc<AtomicUsize> {
     let port = listener.local_addr().unwrap().port();
     let asked = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&asked);
@@ -65,7 +75,7 @@ fn serve_newer_daemon(
                     let health = json!({
                         "project_count": 0,
                         "session_count": 0,
-                        "daemon_version": NEWER,
+                        "daemon_version": version,
                         "executable_path": SYMFORGE,
                         "pid": std::process::id(),
                         "started_at_unix_secs": started_at,
@@ -127,11 +137,16 @@ struct Session {
     stdin: ChildStdin,
     replies: Receiver<Value>,
     next_id: u64,
+    initialized: Value,
 }
 
 impl Session {
     fn start(workspace: &Path, home: &Path, env: &[(&str, &str)]) -> Self {
-        let mut child = hidden_command(SYMFORGE)
+        Self::start_binary(Path::new(SYMFORGE), workspace, home, env)
+    }
+
+    fn start_binary(binary: &Path, workspace: &Path, home: &Path, env: &[(&str, &str)]) -> Self {
+        let mut child = hidden_command(binary)
             .current_dir(workspace)
             .env("SYMFORGE_HOME", home)
             .env("SYMFORGE_SURFACE", "code")
@@ -161,8 +176,9 @@ impl Session {
             process: Process(child),
             replies,
             next_id: 0,
+            initialized: Value::Null,
         };
-        session.request(
+        session.initialized = session.request(
             "initialize",
             json!({
                 "protocolVersion": "2025-06-18",
@@ -180,6 +196,11 @@ impl Session {
     }
 
     fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params);
+        self.reply(id)
+    }
+
+    fn send(&mut self, method: &str, params: Value) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
         writeln!(
@@ -188,11 +209,15 @@ impl Session {
             json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
         )
         .unwrap();
+        id
+    }
+
+    fn reply(&mut self, id: u64) -> Value {
         loop {
             let reply = self
                 .replies
                 .recv_timeout(BOUND)
-                .unwrap_or_else(|error| panic!("no reply to {method}: {error}"));
+                .unwrap_or_else(|error| panic!("no reply to request {id}: {error}"));
             if reply["id"] == id {
                 return reply;
             }
@@ -338,5 +363,336 @@ fn an_upgrade_under_a_live_session_refuses_the_next_call_and_ends() {
 
             session.expect_refusal_and_exit(tool);
         }
+    }
+}
+
+/// Build the std-only program `source` as `<name>` in `dir`.
+fn compile(dir: &Path, name: &str, source: &str) -> PathBuf {
+    let file = dir.join(format!("{name}.rs"));
+    std::fs::write(&file, source).unwrap();
+    let program = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let compiled = hidden_command(rustc)
+        .args(["--edition", "2021", "-o"])
+        .arg(&program)
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(compiled.success(), "{compiled}");
+    program
+}
+
+/// Stands in for the updated binary: answers with the promised capabilities and
+/// leaves `exited` behind once its stdin closes.
+const UPDATED_BINARY: &str = r##"
+use std::io::{BufRead, Write};
+
+fn main() {
+    if std::env::args().any(|arg| arg == "--version") {
+        println!("symforge 99.0.0");
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    let capabilities = std::fs::read_to_string(dir.join("capabilities.json")).unwrap();
+    let mut out = std::io::stdout();
+    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        let Some(rest) = line.split("\"id\":").nth(1) else {
+            continue;
+        };
+        let id: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        let result = if line.contains("\"method\":\"initialize\"") {
+            format!(r#"{{"protocolVersion":"2025-06-18","capabilities":{capabilities},"serverInfo":{{"name":"symforge","version":"99.0.0"}}}}"#)
+        } else {
+            r#"{"content":[{"type":"text","text":"answered by 99.0.0"}]}"#.to_string()
+        };
+        writeln!(out, r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#).unwrap();
+        out.flush().unwrap();
+    }
+    std::fs::write(dir.join("exited"), "").unwrap();
+}
+"##;
+
+#[test]
+fn an_upgrade_under_a_live_session_hands_it_to_the_new_binary() {
+    swap_in_the_fake_binary(true, true);
+}
+
+#[test]
+fn an_update_followed_by_no_running_daemon_still_switches() {
+    swap_in_the_fake_binary(true, false);
+}
+
+#[test]
+fn a_local_session_is_not_handed_over() {
+    swap_in_the_fake_binary(false, false);
+}
+
+/// Replace a live session's binary with the fake one. `daemon`: the session is
+/// daemon-backed, else local. `newer_daemon`: a newer daemon starts afterwards.
+fn swap_in_the_fake_binary(with_daemon: bool, newer_daemon: bool) {
+    let (root, workspace, home) = project();
+    let install = root.path().join("install");
+    std::fs::create_dir_all(&install).unwrap();
+    let binary = install.join(format!("symforge{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(SYMFORGE, &binary).unwrap();
+    let daemon = with_daemon.then(|| start_daemon(&home));
+    let mut session = Session::start_binary(&binary, &workspace, &home, &[]);
+    session.wait_until_serving();
+
+    std::fs::rename(&binary, install.join("symforge.old")).unwrap();
+    std::fs::write(
+        install.join("capabilities.json"),
+        session.initialized["result"]["capabilities"].to_string(),
+    )
+    .unwrap();
+    std::fs::rename(compile(&install, "updated", UPDATED_BINARY), &binary).unwrap();
+
+    drop(daemon);
+    if newer_daemon {
+        serve_newer_daemon(
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            &home,
+            now() + 1,
+            Duration::ZERO,
+        );
+    }
+    if !with_daemon {
+        let reply = session.call("code_execute").to_string();
+        assert!(reply.contains("fixture"), "{reply}");
+        assert!(!reply.contains("answered by 99.0.0"), "{reply}");
+        assert!(!install.join("exited").exists());
+        return;
+    }
+
+    session.next_id += 1;
+    let id = session.next_id;
+    writeln!(
+        session.stdin,
+        "{}",
+        json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": "status", "arguments": {} } })
+    )
+    .unwrap();
+    let reply = loop {
+        let reply = session.replies.recv_timeout(BOUND).expect("no reply");
+        assert_ne!(reply["id"], 1, "a second initialize response: {reply}");
+        if reply["id"] == id {
+            break reply;
+        }
+    };
+    assert!(reply.to_string().contains("answered by 99.0.0"), "{reply}");
+    assert!(session.process.0.try_wait().unwrap().is_none());
+
+    let Session {
+        mut process,
+        stdin,
+        replies,
+        ..
+    } = session;
+    drop(stdin);
+    let closed = Instant::now();
+    let status = loop {
+        if let Some(status) = process.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            closed.elapsed() < Duration::from_secs(20),
+            "the relay still runs"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "{status}");
+    assert!(
+        install.join("exited").exists(),
+        "the new binary was not waited for"
+    );
+    assert!(replies.iter().all(|reply| reply["id"] != 1));
+}
+
+/// Stands in for an updated binary that really serves: it names the version in
+/// `version`, waits for `go`, then runs the built binary on its own stdio.
+const UPDATED_WRAPPER: &str = r##"
+use std::process::Command;
+
+fn main() {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+    if std::env::args().any(|arg| arg == "--version") {
+        println!("symforge {}", read("version"));
+        return;
+    }
+    std::fs::write(dir.join("started"), "").unwrap();
+    if dir.join("break").exists() {
+        let handover = std::env::var_os("SYMFORGE_HANDOVER_FILE").unwrap();
+        std::fs::write(handover, "not json").unwrap();
+    }
+    while !dir.join("go").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let mut real = Command::new(read("real"));
+    real.args(std::env::args_os().skip(1));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        real.creation_flags(0x0800_0000);
+    }
+    std::process::exit(real.status().unwrap().code().unwrap_or(1));
+}
+"##;
+
+/// `search` for the `fn in_*` fixtures until the reply names `expected`.
+fn wait_for_symbol(session: &mut Session, project: Option<&str>, expected: &str) {
+    let mut arguments = json!({ "code": "search_symbols(query=\"in_\")" });
+    if let Some(project) = project {
+        arguments["project"] = project.into();
+    }
+    let started = Instant::now();
+    loop {
+        let reply = session
+            .request(
+                "tools/call",
+                json!({ "name": "code_execute", "arguments": arguments }),
+            )
+            .to_string();
+        if reply.contains(expected) && !reply.contains("\"isError\":true") {
+            return;
+        }
+        assert!(started.elapsed() < BOUND, "{reply}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// The ids of the projects this session has open.
+fn project_ids(session: &mut Session) -> std::collections::BTreeSet<String> {
+    let reply = session.request(
+        "tools/call",
+        json!({ "name": "status", "arguments": { "detail": "projects" } }),
+    );
+    let ids = reply
+        .to_string()
+        .split("project-v1-")
+        .skip(1)
+        .map(|rest| rest.chars().take_while(char::is_ascii_hexdigit).collect())
+        .collect::<std::collections::BTreeSet<String>>();
+    assert!(!ids.is_empty(), "{reply}");
+    ids
+}
+
+#[test]
+fn two_updates_keep_the_active_and_the_added_project() {
+    let (root, workspace, home) = project();
+    let folder = |name: &str| {
+        let folder = root.path().join(name);
+        std::fs::create_dir_all(folder.join(".git")).unwrap();
+        std::fs::write(folder.join("lib.rs"), format!("pub fn in_{name}() {{}}\n")).unwrap();
+        folder
+    };
+    let (active, added) = (folder("active"), folder("added"));
+    let install = root.path().join("install");
+    std::fs::create_dir_all(&install).unwrap();
+    let binary = install.join(format!("symforge{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(SYMFORGE, &binary).unwrap();
+    std::fs::write(install.join("real"), SYMFORGE).unwrap();
+    let wrapper = compile(&install, "wrapper", UPDATED_WRAPPER);
+
+    let (mut daemon, _) = start_daemon(&home);
+    let mut session =
+        Session::start_binary(&binary, &workspace, &home, &[("SYMFORGE_SURFACE", "full")]);
+    session.wait_until_serving();
+    for arguments in [
+        json!({ "path": added, "add": true }),
+        json!({ "path": active }),
+    ] {
+        let reply = session.request(
+            "tools/call",
+            json!({ "name": "index_folder", "arguments": arguments }),
+        );
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+    }
+    wait_for_symbol(&mut session, None, "in_active");
+    let ids = project_ids(&mut session);
+
+    for (round, version) in ["99.0.0", "99.1.0"].into_iter().enumerate() {
+        std::fs::rename(&binary, install.join(format!("symforge.old{round}"))).unwrap();
+        std::fs::copy(&wrapper, &binary).unwrap();
+        std::fs::write(install.join("version"), version).unwrap();
+        let _ = std::fs::remove_file(install.join("started"));
+        let _ = std::fs::remove_file(install.join("go"));
+        drop(daemon);
+        serve_daemon_of(
+            version,
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            &home,
+            now() + 1,
+            Duration::ZERO,
+        );
+
+        let id = session.send("tools/call", json!({ "name": "status", "arguments": {} }));
+        let sent = Instant::now();
+        while !install.join("started").exists() {
+            assert!(sent.elapsed() < BOUND, "round {round}: no new server");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::remove_file(record(&home, "port")).unwrap();
+        std::fs::remove_file(record(&home, "pid")).unwrap();
+        daemon = start_daemon(&home).0;
+        std::fs::write(install.join("go"), "").unwrap();
+        let reply = session.reply(id);
+        assert!(!reply.to_string().contains("nothing was run"), "{reply}");
+
+        wait_for_symbol(&mut session, None, "in_active");
+        wait_for_symbol(&mut session, Some("added"), "in_added");
+        assert_eq!(project_ids(&mut session), ids, "round {round}");
+    }
+    drop(daemon);
+}
+
+#[test]
+fn a_new_server_that_cannot_restore_ends_with_an_answer() {
+    let (root, workspace, home) = project();
+    let install = root.path().join("install");
+    std::fs::create_dir_all(&install).unwrap();
+    let binary = install.join(format!("symforge{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(SYMFORGE, &binary).unwrap();
+    let wrapper = compile(&install, "wrapper", UPDATED_WRAPPER);
+    let (daemon, _) = start_daemon(&home);
+    let mut session = Session::start_binary(&binary, &workspace, &home, &[]);
+    session.wait_until_serving();
+
+    std::fs::rename(&binary, install.join("symforge.old")).unwrap();
+    std::fs::copy(&wrapper, &binary).unwrap();
+    for (name, text) in [("real", SYMFORGE), ("version", "99.0.0"), ("break", "")] {
+        std::fs::write(install.join(name), text).unwrap();
+    }
+
+    // The new server fails before it answers `initialize`, so the held call
+    // goes to the old one, which refuses it and ends.
+    drop(daemon);
+    serve_newer_daemon(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        &home,
+        now() + 1,
+        Duration::ZERO,
+    );
+    let id = session.send("tools/call", json!({ "name": "status", "arguments": {} }));
+    let sent = Instant::now();
+    while !install.join("started").exists() {
+        assert!(sent.elapsed() < BOUND, "no new server");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::remove_file(record(&home, "port")).unwrap();
+    std::fs::remove_file(record(&home, "pid")).unwrap();
+    let _daemon = start_daemon(&home);
+    std::fs::write(install.join("go"), "").unwrap();
+
+    let reply = session.reply(id).to_string();
+    assert!(reply.contains("nothing was run"), "{reply}");
+    assert!(reply.contains("Reconnect"), "{reply}");
+    let answered = Instant::now();
+    while session.process.0.try_wait().unwrap().is_none() {
+        assert!(answered.elapsed() < BOUND, "the session stayed broken");
+        std::thread::sleep(Duration::from_millis(50));
     }
 }

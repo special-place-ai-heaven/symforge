@@ -151,6 +151,11 @@ mod tests {
                         // DETACHED_PROCESS | CREATE_NO_WINDOW flags.
                         offenders.pop();
                     }
+                    if tree == "tests" && relative == "connector_upgrade.rs" && hits == 1 {
+                        // The source of a separate program, which sets
+                        // CREATE_NO_WINDOW itself.
+                        offenders.pop();
+                    }
                     if tree == "src" && relative == "daemon.rs" && direct_starts.len() == 1 {
                         // So does the single spawn_daemon_from_relay site.
                         direct_starts.clear();

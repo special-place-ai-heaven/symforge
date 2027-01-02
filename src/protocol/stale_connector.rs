@@ -100,6 +100,38 @@ fn took_over(daemon_version: &str, daemon_started: Option<u64>, connector_starte
 
 static CONNECTOR: OnceLock<Connector> = OnceLock::new();
 
+/// Whether a daemon newer than a server of `version`, started at `started`,
+/// started after it. Nothing is latched; `asked` spares a daemon already judged.
+pub(crate) async fn took_over_since(
+    asked: &mut Option<(u16, Option<u32>)>,
+    started: u64,
+    version: &str,
+) -> bool {
+    let Some(daemon) = crate::daemon::recorded_daemon() else {
+        return false;
+    };
+    if *asked == Some(daemon) {
+        return false;
+    }
+    let health = crate::daemon::daemon_health(daemon.0);
+    let Ok(Some(health)) = tokio::time::timeout(FIRST_ANSWER_WAIT, health).await else {
+        return false;
+    };
+    let newer = health.started_at_unix_secs.is_some_and(|at| at > started)
+        && crate::cli::version::is_newer_version(&health.daemon_version, version);
+    if !newer {
+        *asked = Some(daemon);
+    }
+    newer
+}
+
+/// This process no longer serves its session: a server of `version` does.
+pub(crate) fn superseded(version: &str) {
+    if let Some(connector) = CONNECTOR.get() {
+        let _ = connector.newer.set(version.to_owned());
+    }
+}
+
 /// Called once by a stdio connector that uses the shared daemon. No other
 /// process is ever stale.
 pub(crate) fn watch() {
