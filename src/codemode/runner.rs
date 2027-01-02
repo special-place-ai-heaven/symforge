@@ -96,6 +96,7 @@ pub struct CodeToolResult {
     pub value: Value,
     pub invalidate_generation: bool,
     pub rebinds_project: bool,
+    pub notes: Vec<String>,
 }
 
 pub trait CodeToolBackend: Send + Sync {
@@ -167,9 +168,9 @@ const DAEMON_TRANSPORT_PREFIX: &str = "daemon_transport: ";
 
 struct CallNote {
     call: usize,
-    op: CodeReadOp,
+    op: &'static str,
     more: usize,
-    others: Vec<CodeReadOp>,
+    others: Vec<&'static str>,
     text: String,
 }
 
@@ -217,7 +218,7 @@ impl Trail {
         }
     }
 
-    fn note(&mut self, call: usize, op: CodeReadOp, text: String) {
+    fn note(&mut self, call: usize, op: &'static str, text: String) {
         // The catching-up count moves between calls; it is still one note.
         let catching_up = text.starts_with(CATCHING_UP);
         if let Some(seen) = self
@@ -306,7 +307,7 @@ impl Trail {
             _ if message.starts_with(&format!("{kind}:")) => message.to_owned(),
             _ => format!("{kind}: {message}"),
         };
-        self.note(call, op, text);
+        self.note(call, op.as_str(), text);
         let value = failure_value(op, kind, message);
         self.keep(call, op, &value, budget);
         value
@@ -318,12 +319,7 @@ impl Trail {
             .iter()
             .take(MAX_NOTE_LINES)
             .map(|note| {
-                let also = note
-                    .others
-                    .iter()
-                    .map(|op| op.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let also = note.others.join(", ");
                 let more = match (note.more, also.is_empty()) {
                     (0, _) => String::new(),
                     (1, true) => " (+1 more call)".to_owned(),
@@ -331,12 +327,7 @@ impl Trail {
                     (n, true) => format!(" (+{n} more calls)"),
                     (n, false) => format!(" (+{n} more calls, also {also})"),
                 };
-                format!(
-                    "call {} {}{more}: {}",
-                    note.call,
-                    note.op.as_str(),
-                    note.text
-                )
+                format!("call {} {}{more}: {}", note.call, note.op, note.text)
             })
             .collect();
         let execution = std::mem::take(&mut outcome.notes);
@@ -945,11 +936,17 @@ fn execute_script_inner(
                                         backend.invalidate_cached_generation();
                                     }
                                     project_rebound |= result.rebinds_project;
+                                    for note in result.notes {
+                                        trail.note(call_no, op.as_str(), note);
+                                    }
                                     result.value
                                 }
                                 Err(err) => {
                                     trail.failed_calls += 1;
                                     trail.count_kind(&err.kind);
+                                    for note in &err.notes {
+                                        trail.note(call_no, op.as_str(), note.clone());
+                                    }
                                     let action = if op == CodeToolOp::IndexFolder
                                         && err.kind == "operator_policy"
                                     {
@@ -1073,7 +1070,7 @@ fn execute_script_inner(
                         if let Some(alias) = &alias {
                             trail.note(
                                 call_no,
-                                op,
+                                op.as_str(),
                                 format!("{alias} is {} in code mode.", op.as_str()),
                             );
                         }
@@ -1082,7 +1079,7 @@ fn execute_script_inner(
                                 bound.iter().map(|name| format!("\"{name}\"")).collect();
                             trail.note(
                                 call_no,
-                                op,
+                                op.as_str(),
                                 format!("Bound positional arguments to {}.", names.join(", ")),
                             );
                         }
@@ -1242,7 +1239,7 @@ fn execute_script_inner(
                                     }
                                 }
                                 for note in result.notes {
-                                    trail.note(call_no, op, note);
+                                    trail.note(call_no, op.as_str(), note);
                                 }
                                 let val = result.value;
                                 let converted = json_to_monty(&val);
@@ -1295,7 +1292,7 @@ fn execute_script_inner(
                                     });
                                 }
                                 for note in std::mem::take(&mut backend_err.notes) {
-                                    trail.note(call_no, op, note);
+                                    trail.note(call_no, op.as_str(), note);
                                 }
                                 let failed = trail.fail(
                                     call_no,
@@ -1471,7 +1468,7 @@ mod tests {
         let mut trail = Trail::new(Duration::ZERO);
         for (call, count) in [(1, 5), (2, 2)] {
             let text = format!("{CATCHING_UP}{count} changed path(s)");
-            trail.note(call, CodeReadOp::SearchText, text);
+            trail.note(call, "search_text", text);
         }
 
         assert_eq!(trail.notes.len(), 1);

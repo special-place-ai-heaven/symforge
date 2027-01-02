@@ -9537,6 +9537,7 @@ async fn run_tool_call(
                     async move {
                         // A read tool's typed outcome rides back out-of-band
                         // beside the evidence receipt (`READ_OUTCOME_HEADER`).
+                        let pending = runtime.index.data_plane().pending_paths().len();
                         let (result, outcome) =
                             crate::protocol::result_status::with_read_outcome_scope(
                                 crate::protocol::surface_probe::with_connection_tools(
@@ -9548,6 +9549,9 @@ async fn run_tool_call(
                                 ),
                             )
                             .await;
+                        if pending > 0 {
+                            crate::protocol::result_status::record_pending_changes(pending);
+                        }
                         let evidence = crate::protocol::result_status::current_project_evidence();
                         let projects =
                             crate::protocol::result_status::current_project_evidence_set();
@@ -29361,6 +29365,53 @@ mod tests {
             LEGACY_DAEMON_PORT_FILE,
         ))
         .await;
+    }
+
+    #[tokio::test]
+    async fn test_daemon_explore_says_while_the_index_is_catching_up() {
+        let _env_lock = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let _home = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+        let _surface = EnvVarGuard::unset("SYMFORGE_SURFACE");
+        let _tools = EnvVarGuard::unset("SYMFORGE_TOOLS");
+        let project = project_dir("symforge-catching-up");
+        std::fs::write(project.path().join("lib.rs"), "pub fn ready() {}\n").expect("source");
+        let handle = spawn_test_daemon("127.0.0.1", daemon_home.path())
+            .await
+            .expect("spawn daemon");
+        let opened = authed_client(&handle)
+            .post(format!("http://127.0.0.1:{}/v1/sessions/open", handle.port))
+            .json(&OpenProjectRequest {
+                project_root: project.path().display().to_string(),
+                client_name: "catching-up".to_string(),
+                pid: Some(std::process::id()),
+            })
+            .send()
+            .await
+            .expect("open request")
+            .json::<OpenProjectResponse>()
+            .await
+            .expect("open body");
+        let runtime = handle
+            .state
+            .session_runtime(&opened.session_id)
+            .expect("session runtime");
+        let index = runtime.index.data_plane();
+        index.mark_pending(index.current_project_generation(), ["never.rs"]);
+        let client = DaemonSessionClient::new_for_test_at(
+            format!("http://127.0.0.1:{}", handle.port),
+            opened.project_id.clone(),
+            opened.session_id.clone(),
+            opened.project_name.clone(),
+            test_control_state(daemon_home.path()),
+        )
+        .with_project_root(project.path().to_path_buf());
+
+        crate::protocol::tests::assert_explore_says_catching_up(
+            crate::protocol::SymForgeServer::new_daemon_proxy(client),
+        )
+        .await;
+        let _ = handle.shutdown_tx.send(());
     }
 
     /// #874: in the stdio-plus-daemon topology the front end forwards `ask`

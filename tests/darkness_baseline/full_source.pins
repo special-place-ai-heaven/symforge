@@ -58,11 +58,11 @@ d9f5eee3ad7b88ccd0c83fccc383705fc120d7ca1a9c7b920f144447f79f9f27  codemode/backe
 
 f5a77bc55fa26638b3eff1ec515091503b9063a0b8caa117f7ddb68edf227d02  codemode/read_routes.rs
 
-5dadbcd71381e81068e9032923556eb2fc85e55bb77763c1a6dbfc55f7e381eb  codemode/runner.rs
+5cb07ee53b203e99e23bdf9f192e12e1350d6e34124014e09326382dc8f0b1ab  codemode/runner.rs
 
 371981b6ba6e25774abae058deec8ea039b3b01f067d08a83bea8c3879c06489  codemode/value.rs
 
-60b9108c2307c9b9d5e47772b611c0488b0a4346e3ceca5fffc48ec86faaccf0  daemon.rs
+02569ffa840d09fca693b88d58bb4ccf2345c83b1b2b7159587a9226d8d8143d  daemon.rs
 
 c0656eb04a5fc21cd5309b807e1c9f4b3d2a609de45dfa6e776069be0337fc14  discovery/mod.rs
 
@@ -436,7 +436,7 @@ b0e3a5239865a01c71bf69e363602049da021309b1b29632c65c7927075eebf4  live_index/ran
 
 1d084a6b64d0c8a329c4b583ae950ac816d3dd8dc2a2f11f5c63c4066958f7ef  live_index/single_file.rs
 
-c4f656657f4373c1230eb73217f0e444ce833273eb8ed38b5719467ae13da555  live_index/store.rs
+e8d185fb828a8ee127864bdd64994f6245a0510ec74ceebc559f6ed696d095eb  live_index/store.rs
 
 3fd6cdd0e722f7b740cbd32e04367b21f5506533235297208b1780a76f40a8e5  live_index/trigram.rs
 
@@ -538,7 +538,7 @@ b3a33c9e3fe095810aaa6ffb6ba477dbe68811593ae687c28219078d1e2de0ff  protocol/ccr.r
 
 0f188f34cfe1bd81085893403ba646b994c1e29e5c3c514b737a33bd7c8aa3b2  protocol/claim_provenance.rs
 
-ea62fd1c00ae669782fc2757126640c55cee87b1422307fdbdd22011b2373cde  protocol/code_mode_tools.rs
+c3d5f55aa24fd418c6ffaad74974c2ab07f3a36c09e4d50a6543ed0e93e1f151  protocol/code_mode_tools.rs
 
 c0e9d9801b08df63b39366eb24fb8d0c69ee329f796c7a8c2c468b088b8785cd  protocol/conventions.rs
 
@@ -572,7 +572,7 @@ d0d7c6f216f3019eb748be589506fe132e876774e1a36499e92c54c68e436bb2  protocol/knowl
 
 fb8d3001da482e94e2232328d2319dfe03ca5862ba3f0ee52777d9ba7c364e5c  protocol/knowledge_search.rs
 
-3932f571893db5d651fd6a5ad8e7c932efdcdb0c0509e53c18e97fb7c88aa56d  protocol/mod.rs
+8b8771ac7813a0c7cbe792a6565294dd261a82c61a74e72adb3592c8b1bb2285  protocol/mod.rs
 
 82d82bb30549478ff48a6efd671cf6e2a6abdf9f5bfb7a490fc38f232bf9654e  protocol/prompts.rs
 
@@ -584,7 +584,7 @@ e7bfb83ee5ad80481d08ec56ed0c06fb01869e0b517d48b471cbc6ba64e57b6b  protocol/read_
 
 c042f180c47c6427359bd160a86edcfae56e00b5d81ba49963b9711154bb30cc  protocol/resources.rs
 
-99df17a6d97b501e492831c82fc4be7b1d7da88378b53f496528f9a4f6ba787f  protocol/result_status.rs
+f983c352417a12a06c51b161ac4cb023ebcf672698f80fb5bc145c4f67b2547e  protocol/result_status.rs
 
 4420dbf6ff80dd68ab0d7fc89db32b513009fcc93e68bd5e673cb38b8ff24bb3  protocol/search_format.rs
 

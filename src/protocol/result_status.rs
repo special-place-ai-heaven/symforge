@@ -82,7 +82,7 @@ pub struct ProjectEvidence {
     pub stale_because: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets_warning: Option<String>,
-    /// Changed paths not yet published, as a `status` render counted them.
+    /// Changed paths not yet published, as counted for this answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_changes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -212,7 +212,7 @@ pub fn record_secrets_warning(publication_generation: u64, warning: Option<Strin
     });
 }
 
-/// Put the count of unpublished paths a `status` render saw on the in-scope
+/// Put the count of unpublished paths an answer saw on the in-scope
 /// evidence, which is what `structuredContent` copies. Zero is left out.
 pub fn record_pending_changes(count: usize) {
     let _ = PROJECT_EVIDENCE.try_with(|cell| {
@@ -220,6 +220,26 @@ pub fn record_pending_changes(count: usize) {
             evidence.pending_changes = (count > 0).then_some(count);
         }
     });
+}
+
+pub(crate) fn pending_changes_in(meta: Option<&MetaObject>) -> usize {
+    meta.and_then(|meta| {
+        meta.0
+            .get(PROJECT_EVIDENCE_META_KEY)?
+            .get("pending_changes")?
+            .as_u64()
+    })
+    .map_or(0, |count| count as usize)
+}
+
+pub(crate) fn set_pending_changes(meta: &mut Option<MetaObject>, count: usize) {
+    if let Some(evidence) = meta
+        .as_mut()
+        .and_then(|meta| meta.0.get_mut(PROJECT_EVIDENCE_META_KEY))
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        evidence.insert("pending_changes".to_owned(), count.into());
+    }
 }
 
 /// Clear any previously seeded or recorded evidence in the current dispatch.

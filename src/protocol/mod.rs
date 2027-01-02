@@ -3295,6 +3295,35 @@ impl SymForgeServer {
     /// after `enforce_compact_surface`, directly or through serve routing.
     pub(crate) async fn dispatch_gated_tool_call(
         &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        let tool = request.name.as_ref();
+        if !(matches!(tool, "symforge" | "health_compact")
+            || crate::codemode::read_routes::compatibility_read_op(tool).is_some()
+            || crate::codemode::CodeToolOp::from_name(tool).is_some_and(|op| !op.is_mutating()))
+        {
+            return self.dispatch_checked_tool_call(request, context).await;
+        }
+        // Sampled before the handler loads its generation, as `read_noting_pending` does.
+        let before = self.index.data_plane().pending_paths().len();
+        let mut response = self.dispatch_checked_tool_call(request, context).await?;
+        if let rmcp::model::CallToolResponse::Complete(result) = &mut response {
+            let count = before.max(result_status::pending_changes_in(result.meta.as_ref()));
+            if let Some(note) = crate::live_index::store::SharedIndexHandle::pending_note_for(count)
+            {
+                result_status::set_pending_changes(&mut result.meta, count);
+                // A nested call hands its count to the script, which owns the one note line.
+                if !code_mode_tools::nested_dispatch_active() {
+                    result.content.push(rmcp::model::ContentBlock::text(note));
+                }
+            }
+        }
+        Ok(response)
+    }
+
+    async fn dispatch_checked_tool_call(
+        &self,
         mut request: rmcp::model::CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
@@ -3571,7 +3600,7 @@ fn append_required_fields_hint(tool: Option<&Tool>, result: &mut rmcp::model::Ca
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::extract::{Path as AxumPath, State};
     use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -4027,6 +4056,86 @@ mod tests {
         tokio::task::JoinHandle<()>,
     ) {
         spawn_project_echo_tool_server_with_policy(None, None, None, None, None).await
+    }
+
+    /// Calls `explore` directly and through `code_execute` on `server`, and
+    /// checks both answers carry the catching-up note exactly once.
+    pub(crate) async fn assert_explore_says_catching_up(server: SymForgeServer) {
+        use serde_json::json;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (reader, mut writer) = tokio::io::split(client_io);
+        let mut lines = BufReader::new(reader).lines();
+        let initialize = async {
+            let request = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "fixture", "version": "0.1.0"}
+                }
+            });
+            writer
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            let _ = lines.next_line().await.unwrap().unwrap();
+            writer
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+                .await
+                .unwrap();
+        };
+        let (service, ()) = tokio::join!(rmcp::serve_server(server, server_io), initialize);
+        let service = service.unwrap();
+        for (tool, arguments) in [
+            ("explore", json!({"query": "ready"})),
+            ("code_execute", json!({"code": "explore(query='ready')"})),
+        ] {
+            let context = rmcp::service::RequestContext::new(
+                rmcp::model::RequestId::Number(2),
+                service.peer().clone(),
+            );
+            let request = rmcp::model::CallToolRequestParams::new(tool)
+                .with_arguments(arguments.as_object().unwrap().clone());
+            let response = service
+                .service()
+                .dispatch_gated_tool_call(request, context)
+                .await
+                .unwrap();
+            let rmcp::model::CallToolResponse::Complete(result) = response else {
+                panic!("{tool} did not complete");
+            };
+            let text = result
+                .content
+                .iter()
+                .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(
+                text.matches("Index catching up: 1 changed").count(),
+                1,
+                "{tool}: {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn explore_says_while_the_index_is_catching_up() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        std::fs::write(root.join("lib.rs"), "pub fn ready() {}\n").unwrap();
+        let server = SymForgeServer::new(
+            crate::live_index::LiveIndex::load(&root).unwrap(),
+            "fixture".to_owned(),
+            Arc::new(Mutex::new(WatcherInfo::default())),
+            Some(root),
+            None,
+        );
+        let index = server.index.data_plane();
+        index.mark_pending(index.current_project_generation(), ["never.rs"]);
+
+        assert_explore_says_catching_up(server).await;
     }
 
     async fn spawn_project_echo_tool_server_with_evidence_project(
