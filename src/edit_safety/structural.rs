@@ -8,23 +8,32 @@ pub(crate) struct PreparedReplace {
 }
 
 pub(crate) fn prepare_replace(
-    file_content: &[u8],
+    source: &SourceTree<'_>,
     symbol: &SymbolRecord,
     new_body: &str,
     member: Option<ListMember>,
 ) -> Result<PreparedReplace, &'static str> {
+    let file_content = source.content;
     let (start, end) = symbol.byte_range;
-    let (splice_start, _) = replacement_splice_range(file_content, symbol, new_body, member)?;
+    let (splice_start, splice_end) = replacement_splice_range(source, symbol, new_body, member)?;
     let indent = detect_indentation(file_content, start);
     let line_ending = detect_line_ending(file_content);
     let normalized = normalize_line_endings(new_body.as_bytes(), line_ending);
     let normalized_str = std::str::from_utf8(&normalized).unwrap_or(new_body);
-    let indented = if member.is_some() {
+    let mut indented = if member.is_some() {
         normalized
     } else {
         indent_replacement(file_content, symbol, normalized_str, &indent, line_ending)
     };
-    let new_content = apply_splice(file_content, (splice_start, end), &indented);
+    let mid_line = file_content[..splice_start as usize]
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte != b'\n')
+        .any(|byte| !byte.is_ascii_whitespace());
+    if mid_line && member.is_none() {
+        indented = indented.trim_ascii_start().to_vec();
+    }
+    let new_content = apply_splice(file_content, (splice_start, splice_end), &indented);
     Ok(PreparedReplace {
         new_content,
         old_bytes: (end - start) as usize,
@@ -33,15 +42,15 @@ pub(crate) fn prepare_replace(
 }
 
 /// The physical source bytes consumed by `prepare_replace`, including any
-/// leading modifiers, indentation, or orphaned docs it actually removes.
+/// leading modifiers, indentation, or attached docs it actually removes.
 pub(crate) fn replacement_splice_range(
-    file_content: &[u8],
+    source: &SourceTree<'_>,
     symbol: &SymbolRecord,
     new_body: &str,
     member: Option<ListMember>,
 ) -> Result<(u32, u32), &'static str> {
     let (start, end) = symbol.byte_range;
-    if start > end || end as usize > file_content.len() || symbol.effective_start() > start {
+    if start > end || end as usize > source.content.len() || symbol.effective_start() > start {
         return Err("symbol span is outside the captured file");
     }
     if member.is_some() {
@@ -52,21 +61,41 @@ pub(crate) fn replacement_splice_range(
         };
         return Ok((start, end));
     }
-    let new_body_supplies_docs = body_starts_with_doc_comment(new_body);
-    let effective = if new_body_supplies_docs {
-        symbol.effective_start() as usize
+    let boundary = if body_starts_with_doc_comment(new_body) {
+        symbol.effective_start()
     } else {
-        start as usize
-    };
-    let raw_line_start = file_content[..effective]
-        .iter()
-        .rposition(|&byte| byte == b'\n')
-        .map(|position| position + 1)
-        .unwrap_or(0);
-    let splice_start = if new_body_supplies_docs {
-        extend_past_orphaned_docs(file_content, raw_line_start, symbol)
+        start
+    } as usize;
+    let (mut from, mut end) = (boundary, end);
+    if let Some((item, node)) = unit(source, symbol, true)? {
+        let parts = wrapper_parts(item, node);
+        let line = line_start_of(source.content, start as usize);
+        let lead = leading_word(first_code(new_body).as_bytes());
+        // What precedes the symbol on its line is replaced with it; what
+        // stands on lines above only when the new text starts with it.
+        if boundary == start as usize {
+            from = declaration_start(source, boundary)?;
+        }
+        from = parts
+            .iter()
+            .find(|part| {
+                part.start_byte() < line
+                    && lead.is_some()
+                    && leading_word(&source.content[part.byte_range()]) == lead
+            })
+            .map_or(from, |part| from.min(part.start_byte()));
+        // Dart keeps the body beside the signature; a whole declaration replaces both.
+        if *source.language == crate::domain::LanguageId::Dart
+            && new_body.trim_end().ends_with(['}', ';'])
+        {
+            end = end.max(item.end_byte() as u32);
+        }
+    }
+    let line = line_start_of(source.content, from);
+    let splice_start = if source.content[line..from].trim_ascii().is_empty() {
+        line
     } else {
-        docless_replacement_splice_start(file_content, raw_line_start, start as usize)
+        from
     };
     Ok((splice_start as u32, end))
 }
@@ -680,7 +709,8 @@ pub(crate) fn insert_before_position(
         })?;
         crate::parsing::languages::rust_insertion_prefix_start(source, sym)?
     } else {
-        sym.effective_start()
+        let tree = SourceTree::new(file_content, language, "");
+        owned_start(&tree, sym, sym.effective_start() as usize)? as u32
     } as usize;
     let prefix = file_content
         .get(..sym_start)
@@ -695,6 +725,13 @@ pub(crate) fn insert_before_position(
         return Err(
             "Cannot insert before a Rust item sharing its line with preceding code".to_string(),
         );
+    }
+    let source = SourceTree::new(file_content, language, "");
+    if has_grammar(&source)
+        && comment_at(source.tree()?, line_start)
+            .is_some_and(|comment| comment.start_byte() < line_start)
+    {
+        return Err("Cannot insert before a symbol whose line is inside a comment".to_string());
     }
     Ok(line_start as u32)
 }
@@ -748,86 +785,6 @@ fn skip_trailing_semicolon(content: &[u8], pos: usize) -> usize {
 // Delete helper
 // ---------------------------------------------------------------------------
 
-/// Build file content with the symbol removed, including leading whitespace and trailing newlines.
-/// Collapses runs of 3+ consecutive blank lines down to 1 after deletion.
-/// Scan upward from `line_start` to include orphaned doc comments when
-/// `doc_byte_range` is `None`. Returns the (possibly earlier) byte offset
-/// that includes the orphaned comments. Used by `build_delete` and
-/// `replace_symbol_body` to handle blank-line-separated doc comments.
-pub(crate) fn extend_past_orphaned_docs(
-    file_content: &[u8],
-    line_start: usize,
-    sym: &SymbolRecord,
-) -> usize {
-    if sym.doc_byte_range.is_some() {
-        return line_start;
-    }
-    let above = &file_content[..line_start];
-    let lines: Vec<&[u8]> = above.split(|&b| b == b'\n').collect();
-    let mut i = lines.len();
-    // Skip trailing empty element from split
-    if i > 0 && lines[i - 1].is_empty() {
-        i -= 1;
-    }
-    // Skip exactly one blank line
-    if i > 0 && lines[i - 1].iter().all(|b| b.is_ascii_whitespace()) {
-        i -= 1;
-        // Collect consecutive comment lines above the blank line
-        let mut found_comments = false;
-        while i > 0 {
-            let line_text = std::str::from_utf8(lines[i - 1]).unwrap_or("");
-            let trimmed = line_text.trim_start();
-            if trimmed.starts_with("///")
-                || trimmed.starts_with("//!")
-                || trimmed.starts_with("/**")
-                || trimmed.starts_with("* ")
-                || trimmed == "*/"
-                || trimmed.starts_with("# ")
-                || trimmed == "#"
-            {
-                found_comments = true;
-                i -= 1;
-            } else {
-                break;
-            }
-        }
-        if found_comments {
-            // split('\n') leaves \r in slices for CRLF; +1 accounts for the \n separator
-            return lines[..i].iter().map(|l| l.len() + 1).sum();
-        }
-    }
-    line_start
-}
-
-/// Walk upward from `line_start` (the first byte of the symbol's opening
-/// line) and include contiguous Rust outer-attribute lines (`#[...]`) that sit
-/// directly above the item with no blank line between. Attributes belong to
-/// the item; leaving them behind on a delete orphans them onto the following
-/// item — for example a stray `#[test]` that then fails to compile. Inner
-/// attributes (`#![...]`) are not consumed (they belong to the enclosing
-/// scope), and only the leading line of a multi-line attribute is recognized,
-/// which is never worse than the previous behaviour of consuming none.
-fn extend_past_leading_attributes(file_content: &[u8], line_start: usize) -> usize {
-    let mut start = line_start;
-    while start > 0 {
-        // `start` sits just past a '\n'; find the bounds of the line above it.
-        let prev_line_end = start - 1;
-        let prev_line_start = file_content[..prev_line_end]
-            .iter()
-            .rposition(|&b| b == b'\n')
-            .map(|p| p + 1)
-            .unwrap_or(0);
-        let line = &file_content[prev_line_start..prev_line_end];
-        let trimmed = std::str::from_utf8(line).unwrap_or("").trim();
-        if trimmed.starts_with("#[") {
-            start = prev_line_start;
-        } else {
-            break;
-        }
-    }
-    start
-}
-
 /// Whether `body` begins (first non-blank line) with a doc-comment marker.
 ///
 /// Used by `replace_symbol_body` to decide whether the caller intends to
@@ -851,121 +808,332 @@ pub(crate) fn body_starts_with_doc_comment(body: &str) -> bool {
         || trimmed.starts_with("#[doc")
 }
 
-/// Return the splice start for a docless replacement.
-///
-/// Normally this is the start of the symbol's source line. When a doc marker
-/// shares the line with the symbol, preserve the marker and its separator, then
-/// replace the old modifiers/signature with the caller's `new_body`.
-pub(crate) fn docless_replacement_splice_start(
-    file_content: &[u8],
-    raw_line_start: usize,
-    symbol_start: usize,
-) -> usize {
-    if raw_line_start >= symbol_start || symbol_start > file_content.len() {
-        return raw_line_start;
-    }
-
-    let prefix = &file_content[raw_line_start..symbol_start];
-    same_line_doc_prefix_end(prefix)
-        .map(|end| raw_line_start + end)
-        .unwrap_or(raw_line_start)
+fn line_start_of(content: &[u8], at: usize) -> usize {
+    content[..at]
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |position| position + 1)
 }
 
-fn same_line_doc_prefix_end(prefix: &[u8]) -> Option<usize> {
-    let Ok(text) = std::str::from_utf8(prefix) else {
-        return None;
+fn has_grammar(source: &SourceTree<'_>) -> bool {
+    crate::parsing::has_source_grammar(source.language, source.tsx())
+}
+
+fn comment_at(tree: &tree_sitter::Tree, at: usize) -> Option<tree_sitter::Node<'_>> {
+    std::iter::successors(
+        tree.root_node().descendant_for_byte_range(at, at + 1),
+        |node| node.parent(),
+    )
+    .find(|node| node.kind().contains("comment"))
+}
+
+/// Nodes that only wrap one declaration, so their keywords belong to it.
+const WRAPPERS: [&str; 11] = [
+    "export_statement",
+    "lexical_declaration",
+    "variable_declaration",
+    "decorated_definition",
+    "template_declaration",
+    "linkage_specification",
+    "ambient_declaration",
+    "type_declaration",
+    "type_definition",
+    "const_declaration",
+    "var_declaration",
+];
+
+/// Dart declarations: a signature followed by its body.
+const DART_WRAPPERS: [&str; 4] = [
+    "function_declaration",
+    "method_declaration",
+    "getter_declaration",
+    "setter_declaration",
+];
+
+/// The symbol's node and the outermost node that is the same declaration.
+/// `any_line` also takes wrappers that start above the symbol's line.
+fn unit<'t>(
+    source: &'t SourceTree<'_>,
+    symbol: &SymbolRecord,
+    any_line: bool,
+) -> Result<Option<(tree_sitter::Node<'t>, tree_sitter::Node<'t>)>, &'static str> {
+    use crate::domain::LanguageId;
+    if !has_grammar(source) {
+        return Ok(None);
+    }
+    let content = source.content;
+    let (start, end) = (symbol.byte_range.0 as usize, symbol.byte_range.1 as usize);
+    let node = std::iter::successors(
+        source
+            .tree()?
+            .root_node()
+            .descendant_for_byte_range(start, end),
+        |node| node.parent(),
+    )
+    .take_while(|node| node.start_byte() == start && node.end_byte() == end)
+    .filter(|node| node.parent().is_some())
+    .last();
+    let Some(node) = node else {
+        return Ok(None);
     };
-    let leading = text.len() - text.trim_start().len();
-    let trimmed = &text[leading..];
-
-    if trimmed.starts_with("/**") || trimmed.starts_with("/*!") {
-        let marker_end = trimmed.find("*/")? + 2;
-        let after_padding = trimmed[marker_end..]
-            .find(|c: char| !c.is_whitespace())
-            .map(|pos| marker_end + pos)
-            .unwrap_or(trimmed.len());
-        return Some(leading + after_padding);
+    let mut item = node;
+    while let Some(parent) = item.parent() {
+        let kind = parent.kind();
+        let only_separators = || {
+            content[item.end_byte()..parent.end_byte()]
+                .iter()
+                .all(|&byte| byte == b';' || byte.is_ascii_whitespace())
+        };
+        let wraps = match source.language {
+            LanguageId::Dart => DART_WRAPPERS.contains(&kind),
+            LanguageId::Ruby => {
+                matches!(kind, "argument_list" | "call")
+                    && (kind == "call" || parent.named_child_count() == 1)
+                    && only_separators()
+            }
+            _ => WRAPPERS.contains(&kind) && only_separators(),
+        };
+        let same_line =
+            line_start_of(content, parent.start_byte()) == line_start_of(content, start);
+        if !wraps || !(any_line || same_line) {
+            break;
+        }
+        item = parent;
     }
+    Ok(Some((item, node)))
+}
 
-    if trimmed.starts_with("#[doc") {
-        let marker_end = trimmed.find(']')? + 1;
-        let after_padding = trimmed[marker_end..]
-            .find(|c: char| !c.is_whitespace())
-            .map(|pos| marker_end + pos)
-            .unwrap_or(trimmed.len());
-        return Some(leading + after_padding);
+/// What stands in front of `node` as part of its declaration, in source order.
+fn wrapper_parts<'t>(
+    item: tree_sitter::Node<'t>,
+    node: tree_sitter::Node<'t>,
+) -> Vec<tree_sitter::Node<'t>> {
+    let mut parts = Vec::new();
+    let mut previous = item.prev_named_sibling();
+    while let Some(sibling) = previous {
+        match sibling.kind() {
+            "decorator" => parts.push(sibling),
+            kind if kind.contains("comment") => {}
+            _ => break,
+        }
+        previous = sibling.prev_named_sibling();
     }
+    let mut current = node;
+    while current.id() != item.id() {
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        parts.extend(
+            parent
+                .children(&mut parent.walk())
+                .filter(|child| child.end_byte() <= current.start_byte()),
+        );
+        current = parent;
+    }
+    parts.sort_by_key(|part| part.start_byte());
+    parts
+}
 
-    None
+fn leading_word(text: &[u8]) -> Option<&str> {
+    if text.starts_with(b"@") {
+        return Some("@");
+    }
+    let length = text
+        .iter()
+        .take_while(|&&byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        .count();
+    std::str::from_utf8(&text[..length])
+        .ok()
+        .filter(|word| !word.is_empty())
+}
+
+/// `body` past its leading comments.
+fn first_code(body: &str) -> &str {
+    let mut rest = body.trim_start();
+    loop {
+        let after = if let Some(block) = rest.strip_prefix("/*") {
+            block.split_once("*/").map(|(_, after)| after)
+        } else if rest.starts_with("//") || (rest.starts_with('#') && !rest.starts_with("#[")) {
+            rest.split_once('\n').map(|(_, after)| after)
+        } else {
+            None
+        };
+        let Some(after) = after else {
+            return rest;
+        };
+        rest = after.trim_start();
+    }
+}
+
+/// Start of the declaration at `at`: every token before it on its line belongs
+/// to it, back to a finished statement or block, an open bracket, or a doc
+/// attribute. Comments in front of those tokens stay.
+fn declaration_start(source: &SourceTree<'_>, at: usize) -> Result<usize, &'static str> {
+    if !has_grammar(source) {
+        return Ok(at);
+    }
+    let line = line_start_of(source.content, at);
+    let mut leaves = Vec::new();
+    let mut pending = vec![source.tree()?.root_node()];
+    while let Some(node) = pending.pop() {
+        if node.end_byte() <= line || node.start_byte() >= at || node.byte_range().is_empty() {
+            continue;
+        }
+        if node.child_count() == 0 || node.kind().contains("comment") {
+            leaves.push(node);
+        } else {
+            pending.extend(node.children(&mut node.walk()));
+        }
+    }
+    leaves.sort_by_key(|leaf| std::cmp::Reverse(leaf.start_byte()));
+    let (mut start, mut depth) = (at, 0usize);
+    for leaf in leaves {
+        let doc_attribute = leaf.parent().is_some_and(|parent| {
+            parent.kind() == "attribute_item"
+                && source.content[parent.byte_range()].starts_with(b"#[doc")
+        });
+        if leaf.start_byte() < line || doc_attribute {
+            break;
+        }
+        // Elsewhere `<` and `>` compare.
+        let angle = leaf.parent().is_some_and(|parent| {
+            parent.kind().contains("parameter") || parent.kind().contains("argument")
+        });
+        match leaf.kind() {
+            "<" | ">" if !angle => {}
+            ";" | "," | ":" | "}" if depth == 0 => break,
+            ")" | "]" | "}" | ">" => depth += 1,
+            "(" | "[" | "{" | "${" | "#{" | "<" if depth == 0 => break,
+            "(" | "[" | "{" | "${" | "#{" | "<" => depth -= 1,
+            kind if kind.contains("comment") => continue,
+            _ => {}
+        }
+        if depth == 0 {
+            start = leaf.start_byte();
+        }
+    }
+    Ok(start)
+}
+
+/// First byte an edit of `symbol` may remove, read from the syntax tree.
+/// Indentation is included; any other text sharing the line stays.
+fn owned_start(
+    source: &SourceTree<'_>,
+    symbol: &SymbolRecord,
+    boundary: usize,
+) -> Result<usize, &'static str> {
+    let content = source.content;
+    let mut owned = boundary;
+    if let Some((item, _)) = unit(source, symbol, true)? {
+        owned = owned.min(item.start_byte());
+        let mut previous = item.prev_named_sibling();
+        while let Some(sibling) = previous {
+            match sibling.kind() {
+                "attribute_item" | "decorator" => owned = owned.min(sibling.start_byte()),
+                kind if kind.contains("comment") => {}
+                _ => break,
+            }
+            previous = sibling.prev_named_sibling();
+        }
+    }
+    owned = declaration_start(source, owned)?;
+    let line = line_start_of(content, owned);
+    Ok(if content[line..owned].trim_ascii().is_empty() {
+        line
+    } else {
+        owned
+    })
 }
 
 pub(crate) fn build_delete(
-    file_content: &[u8],
+    source: &SourceTree<'_>,
     sym: &SymbolRecord,
     line_ending: LineEnding,
     member: Option<ListMember>,
-) -> Vec<u8> {
-    let (start, end) = delete_source_range(file_content, sym, line_ending, member);
-    let spliced = apply_splice(file_content, (start, end), b"");
-    collapse_blank_lines(&spliced, line_ending)
+) -> Result<Vec<u8>, &'static str> {
+    let (start, end) = delete_source_range(source, sym, line_ending, member)?;
+    let spliced = apply_splice(source.content, (start, end), b"");
+    let extra = extra_blank_bytes(&spliced, start as usize, line_ending);
+    Ok(apply_splice(&spliced, (start, start + extra as u32), b""))
 }
 
 pub(crate) fn delete_source_range(
-    file_content: &[u8],
+    source: &SourceTree<'_>,
     sym: &SymbolRecord,
     line_ending: LineEnding,
     member: Option<ListMember>,
-) -> (u32, u32) {
+) -> Result<(u32, u32), &'static str> {
     if let Some(member) = member {
-        return member.delete;
+        return Ok(member.delete);
     }
-    // Extend to start of line (include leading whitespace, attached attributes,
-    // and orphaned doc comments).
-    let start = {
-        let s = sym.effective_start() as usize;
-        let line_start = file_content[..s]
-            .iter()
-            .rposition(|&b| b == b'\n')
-            .map(|p| p + 1)
-            .unwrap_or(0);
-        // Consume contiguous outer-attribute lines (`#[...]`) directly above the
-        // item so they are removed with it instead of being orphaned onto the
-        // next item (e.g. a stray `#[test]`, which then fails to compile).
-        let after_attrs = extend_past_leading_attributes(file_content, line_start);
-        extend_past_orphaned_docs(file_content, after_attrs, sym) as u32
-    };
-    // Extend past trailing newlines (consume up to one blank line).
-    // CRLF-aware: on CRLF files, a line ending is \r\n not just \n.
-    let end = {
-        let e = sym.byte_range.1 as usize;
-        let mut pos = e;
-        // Skip to end of current line (past any trailing non-newline chars).
-        while pos < file_content.len() && file_content[pos] != b'\n' {
-            pos += 1;
-        }
-        // Consume the \n (or \r\n).
-        if pos < file_content.len() && file_content[pos] == b'\n' {
-            pos += 1;
-        }
-        // Consume one more blank line if present.
-        match line_ending {
-            LineEnding::CrLf => {
-                if pos + 1 < file_content.len()
-                    && file_content[pos] == b'\r'
-                    && file_content[pos + 1] == b'\n'
-                {
-                    pos += 2;
-                }
+    let content = source.content;
+    let start = owned_start(source, sym, sym.effective_start() as usize)?;
+
+    let unit = unit(source, sym, true)?;
+    // `struct S { .. } s;` declares both, and neither stands without the other.
+    let declared_with_type = unit.and_then(|(_, node)| {
+        node.parent()
+            .filter(|parent| parent.child_by_field_name("type") == Some(node))
+            .filter(|parent| {
+                matches!(
+                    parent.kind(),
+                    "declaration" | "type_definition" | "field_declaration"
+                )
+            })
+    });
+    let mut end = unit
+        .map_or(0, |(item, _)| item.end_byte())
+        .max(declared_with_type.map_or(0, |declaration| declaration.end_byte()))
+        .max(sym.byte_range.1 as usize);
+    let mut whole_line = true;
+    let owns_line = start == line_start_of(content, start);
+    if has_grammar(source) {
+        let tree = source.tree()?;
+        let blanks = |mut at: usize| {
+            while matches!(content.get(at), Some(b' ' | b'\t' | b'\r')) {
+                at += 1;
             }
-            LineEnding::Lf => {
-                if pos < file_content.len() && file_content[pos] == b'\n' {
-                    pos += 1;
+            at
+        };
+        while matches!(content.get(blanks(end)), Some(b';' | b',')) {
+            end = blanks(end) + 1;
+        }
+        let mut at = end;
+        // A node that ends with its newline already owns the whole line.
+        if !content[..end].ends_with(b"\n") {
+            loop {
+                at = blanks(at);
+                if matches!(content.get(at), None | Some(b'\n')) {
+                    break;
                 }
+                let comment = comment_at(tree, at)
+                    .filter(|comment| comment.start_byte() == at)
+                    .map(|comment| content[at..comment.end_byte()].trim_ascii_end())
+                    .filter(|text| !text.contains(&b'\n'));
+                let Some(comment) = comment else {
+                    whole_line = false;
+                    break;
+                };
+                at += comment.len();
+            }
+            if whole_line {
+                at = (at + 1).min(content.len());
             }
         }
-        pos as u32
-    };
-    (start, end)
+        if whole_line && owns_line {
+            end = at;
+        }
+    } else {
+        while end < content.len() && content[end] != b'\n' {
+            end += 1;
+        }
+        end = (end + 1).min(content.len());
+    }
+    // Consume one more blank line (CRLF-aware).
+    if whole_line && owns_line && content[end..].starts_with(line_ending.as_bytes()) {
+        end += line_ending.as_bytes().len();
+    }
+    Ok((start as u32, end as u32))
 }
 
 fn inline_member_delete_range(file_content: &[u8], sym: &SymbolRecord) -> (u32, u32) {
@@ -1012,78 +1180,19 @@ pub(crate) fn splice_footprints_overlap(left: SpliceFootprint, right: SpliceFoot
 /// cleanup, expressed in the same original byte coordinates as the main
 /// deletion. A batch must account for these before applying cached spans.
 pub(crate) fn delete_cleanup_ranges(
-    file_content: &[u8],
+    source: &SourceTree<'_>,
     sym: &SymbolRecord,
     line_ending: LineEnding,
     member: Option<ListMember>,
-) -> Vec<(u32, u32)> {
-    let (start, end) = delete_source_range(file_content, sym, line_ending, member);
-    let spliced = apply_splice(file_content, (start, end), b"");
-    let mut removed = Vec::new();
-    match line_ending {
-        LineEnding::Lf => {
-            let mut consecutive = 0;
-            for (position, byte) in spliced.iter().enumerate() {
-                if *byte == b'\n' {
-                    consecutive += 1;
-                    if consecutive > 2 {
-                        push_cleanup_range(&mut removed, position, position + 1, start, end);
-                    }
-                } else {
-                    consecutive = 0;
-                }
-            }
-        }
-        LineEnding::CrLf => {
-            let mut consecutive = 0;
-            let mut position = 0;
-            while position < spliced.len() {
-                if spliced.get(position..position + 2) == Some(b"\r\n") {
-                    consecutive += 1;
-                    if consecutive > 2 {
-                        push_cleanup_range(&mut removed, position, position + 2, start, end);
-                    }
-                    position += 2;
-                } else {
-                    consecutive = 0;
-                    position += 1;
-                }
-            }
-        }
-    }
-    removed
-}
-
-fn push_cleanup_range(
-    removed: &mut Vec<(u32, u32)>,
-    spliced_start: usize,
-    spliced_end: usize,
-    main_start: u32,
-    main_end: u32,
-) {
-    let boundary = main_start as usize;
-    for (start, end) in [
-        (spliced_start, spliced_end.min(boundary)),
-        (spliced_start.max(boundary), spliced_end),
-    ] {
-        if start >= end {
-            continue;
-        }
-        let shift = if start >= boundary {
-            (main_end - main_start) as usize
-        } else {
-            0
-        };
-        let source_start = (start + shift) as u32;
-        let source_end = (end + shift) as u32;
-        if let Some(last) = removed.last_mut()
-            && last.1 == source_start
-        {
-            last.1 = source_end;
-        } else {
-            removed.push((source_start, source_end));
-        }
-    }
+) -> Result<Vec<(u32, u32)>, &'static str> {
+    let (start, end) = delete_source_range(source, sym, line_ending, member)?;
+    let spliced = apply_splice(source.content, (start, end), b"");
+    let extra = extra_blank_bytes(&spliced, start as usize, line_ending) as u32;
+    Ok(if extra == 0 {
+        Vec::new()
+    } else {
+        vec![(end, end + extra)]
+    })
 }
 
 /// Any removed byte before an unprocessed splice shifts its captured offset;
@@ -1096,46 +1205,19 @@ pub(crate) fn cleanup_invalidates_splice(cleanup: &[(u32, u32)], other: SpliceFo
     cleanup.iter().any(|(start, _)| *start < last_target_byte)
 }
 
-/// Collapse runs of 3+ consecutive newlines down to 2 (one blank line).
-/// On CRLF files, counts `\r\n` pairs; on LF files, counts `\n` bytes.
-pub(crate) fn collapse_blank_lines(content: &[u8], line_ending: LineEnding) -> Vec<u8> {
-    let mut result = Vec::with_capacity(content.len());
-    match line_ending {
-        LineEnding::Lf => {
-            let mut consecutive_newlines = 0u32;
-            for &b in content {
-                if b == b'\n' {
-                    consecutive_newlines += 1;
-                    if consecutive_newlines <= 2 {
-                        result.push(b);
-                    }
-                } else {
-                    consecutive_newlines = 0;
-                    result.push(b);
-                }
-            }
-        }
-        LineEnding::CrLf => {
-            // Count \r\n pairs as line endings; threshold at 2 pairs (one blank line).
-            let mut consecutive_line_endings = 0u32;
-            let mut i = 0;
-            while i < content.len() {
-                if i + 1 < content.len() && content[i] == b'\r' && content[i + 1] == b'\n' {
-                    consecutive_line_endings += 1;
-                    if consecutive_line_endings <= 2 {
-                        result.push(b'\r');
-                        result.push(b'\n');
-                    }
-                    i += 2;
-                } else {
-                    consecutive_line_endings = 0;
-                    result.push(content[i]);
-                    i += 1;
-                }
-            }
-        }
+/// Bytes of blank lines after `cut` that a deletion there left over: the gap
+/// keeps the larger of the blank runs above and below, never their sum.
+fn extra_blank_bytes(content: &[u8], cut: usize, line_ending: LineEnding) -> usize {
+    let ending = line_ending.as_bytes();
+    let mut above = 0;
+    while content[..cut - above * ending.len()].ends_with(ending) {
+        above += 1;
     }
-    result
+    let mut below = 0;
+    while content[cut + below * ending.len()..].starts_with(ending) {
+        below += 1;
+    }
+    above.saturating_sub(1).min(below) * ending.len()
 }
 
 // ---------------------------------------------------------------------------
@@ -1502,10 +1584,21 @@ mod rust_insert_boundary_tests {
                 &symbol,
             );
             assert!(member_of.is_some(), "{path}");
-            let prepared =
-                prepare_replace(source.as_bytes(), &symbol, replacement, member_of).unwrap();
+            let prepared = prepare_replace(
+                &SourceTree::new(source.as_bytes(), &language, path),
+                &symbol,
+                replacement,
+                member_of,
+            )
+            .unwrap();
             assert_eq!(String::from_utf8(prepared.new_content).unwrap(), replaced);
-            let removed = build_delete(source.as_bytes(), &symbol, LineEnding::Lf, member_of);
+            let removed = build_delete(
+                &SourceTree::new(source.as_bytes(), &language, path),
+                &symbol,
+                LineEnding::Lf,
+                member_of,
+            )
+            .unwrap();
             assert_eq!(String::from_utf8(removed).unwrap(), deleted);
         }
     }
@@ -1517,6 +1610,441 @@ mod rust_insert_boundary_tests {
             .into_iter()
             .find(|symbol| symbol.name == "target")
             .unwrap()
+    }
+
+    #[test]
+    fn edits_never_split_a_comment_or_touch_a_neighbour() {
+        use LanguageId::{
+            C, Cpp, Dart, Go, JavaScript as Js, Python, Ruby, Rust, TypeScript as Ts,
+        };
+        // (language, source, new body, after delete, after replace)
+        let table = [
+            (
+                Rust,
+                "/** Doc.\n */ fn target() {}\n",
+                "fn target() { new(); }",
+                None,
+                Some("/** Doc.\n */ fn target() { new(); }\n"),
+            ),
+            (
+                Js,
+                "/* licence\n */ function target() {}\n",
+                "function target() { go(); }",
+                Some("/* licence\n */ \n"),
+                Some("/* licence\n */ function target() { go(); }\n"),
+            ),
+            (
+                C,
+                "/* licence\n */ void target(void) {}\n",
+                "void target(void) { go(); }",
+                Some("/* licence\n */ \n"),
+                Some("/* licence\n */ void target(void) { go(); }\n"),
+            ),
+            (
+                Js,
+                "/* licence\r\n */ function target() {}\r\nfunction after() {}\r\n",
+                "function target() { go(); }",
+                Some("/* licence\r\n */ \r\nfunction after() {}\r\n"),
+                Some("/* licence\r\n */ function target() { go(); }\r\nfunction after() {}\r\n"),
+            ),
+            (
+                Js,
+                "function target() {} /* a\n b */\n",
+                "function target() { go(); }",
+                Some(" /* a\n b */\n"),
+                Some("function target() { go(); } /* a\n b */\n"),
+            ),
+            (
+                C,
+                "void target(void) {} /* a\r\n b */\r\n",
+                "void target(void) { go(); }",
+                Some(" /* a\r\n b */\r\n"),
+                Some("void target(void) { go(); } /* a\r\n b */\r\n"),
+            ),
+            (
+                Ts,
+                "/* istanbul ignore next */ function target() {}\n",
+                "function target() { go(); }",
+                Some("/* istanbul ignore next */ \n"),
+                Some("/* istanbul ignore next */ function target() { go(); }\n"),
+            ),
+            (
+                Rust,
+                "#[inline] fn before() {}\nfn target() {}\n",
+                "fn target() { new(); }",
+                Some("#[inline] fn before() {}\n"),
+                Some("#[inline] fn before() {}\nfn target() { new(); }\n"),
+            ),
+            (
+                Rust,
+                "fn before() {} fn target() {}\n",
+                "fn target() { new(); }",
+                Some("fn before() {} \n"),
+                Some("fn before() {} fn target() { new(); }\n"),
+            ),
+            (
+                Rust,
+                "fn target() {} fn after() {}\n",
+                "fn target() { new(); }",
+                Some(" fn after() {}\n"),
+                Some("fn target() { new(); } fn after() {}\n"),
+            ),
+            (
+                Js,
+                "const a=1;function target(){}\n",
+                "function target() { go(); }",
+                Some("const a=1;\n"),
+                Some("const a=1;function target() { go(); }\n"),
+            ),
+            (
+                Rust,
+                "fn before(){}fn target(){}\n",
+                "fn target() { new(); }",
+                Some("fn before(){}\n"),
+                Some("fn before(){}fn target() { new(); }\n"),
+            ),
+            (
+                Js,
+                "register({ other() {}, target() {} });\n",
+                "target() { go(); }",
+                Some("register({ other() {},  });\n"),
+                Some("register({ other() {}, target() { go(); } });\n"),
+            ),
+            (
+                Js,
+                "const s = \":(\"; function target() {}\n",
+                "function target() { go(); }",
+                Some("const s = \":(\"; \n"),
+                Some("const s = \":(\"; function target() { go(); }\n"),
+            ),
+            (
+                Js,
+                "run(() => {\n}); function target() {}\n",
+                "function target() { go(); }",
+                Some("run(() => {\n}); \n"),
+                Some("run(() => {\n}); function target() { go(); }\n"),
+            ),
+            (
+                Js,
+                "const s = \"*/\"; function target() {}\n",
+                "function target() { go(); }",
+                Some("const s = \"*/\"; \n"),
+                Some("const s = \"*/\"; function target() { go(); }\n"),
+            ),
+            (
+                Rust,
+                "#[must_use = \"lazy; poll it\"] fn target() {}\n",
+                "fn target() { new(); }",
+                Some(""),
+                Some("fn target() { new(); }\n"),
+            ),
+            (
+                Rust,
+                "#[test]\n/* slow */ fn target() {}\nfn after() {}\n",
+                "fn target() { new(); }",
+                Some("fn after() {}\n"),
+                Some("#[test]\n/* slow */ fn target() { new(); }\nfn after() {}\n"),
+            ),
+            (
+                Rust,
+                "#[should_panic(expected = \"]\")]\nfn target() {}\n",
+                "fn target() { new(); }",
+                Some(""),
+                Some("#[should_panic(expected = \"]\")]\nfn target() { new(); }\n"),
+            ),
+            (
+                Rust,
+                "fn target() {} /* a /* b */\n c */\n",
+                "fn target() { new(); }",
+                Some(" /* a /* b */\n c */\n"),
+                Some("fn target() { new(); } /* a /* b */\n c */\n"),
+            ),
+            (
+                Js,
+                "class C {\n    target() {} #count = 0;\n}\n",
+                "target() { go(); }",
+                Some("class C {\n #count = 0;\n}\n"),
+                Some("class C {\n    target() { go(); } #count = 0;\n}\n"),
+            ),
+            (
+                Ts,
+                "export class target {}\n",
+                "export class target { x = 1; }",
+                Some(""),
+                Some("export class target { x = 1; }\n"),
+            ),
+            (
+                Ts,
+                "@Dec\nexport class target {}\n",
+                "export class target { x = 1; }",
+                Some(""),
+                Some("@Dec\nexport class target { x = 1; }\n"),
+            ),
+            (
+                Python,
+                "@dec\ndef target():\n    pass\n",
+                "def target():\n    return 1",
+                Some(""),
+                Some("def target():\n    return 1\n"),
+            ),
+            (
+                Python,
+                "@dec\ndef target():\n    pass\n",
+                "@dec\ndef target():\n    return 1",
+                Some(""),
+                Some("@dec\ndef target():\n    return 1\n"),
+            ),
+            (
+                Cpp,
+                "template <class T>\nvoid target(T a) {}\n",
+                "template <class T>\nvoid target(T b) {}",
+                Some(""),
+                Some("template <class T>\nvoid target(T b) {}\n"),
+            ),
+            (
+                Cpp,
+                "extern \"C\" void target() {}\n",
+                "void target() { go(); }",
+                Some(""),
+                Some("void target() { go(); }\n"),
+            ),
+            (
+                Ruby,
+                "private def target\nend\n",
+                "def target\n  1\nend",
+                Some(""),
+                Some("def target\n  1\nend\n"),
+            ),
+            (
+                Dart,
+                "int target() => 1;\nint after() => 2;\n",
+                "int target() => 3;",
+                Some("int after() => 2;\n"),
+                Some("int target() => 3;\nint after() => 2;\n"),
+            ),
+            (
+                Python,
+                "def a():\n    pass\n\n\ndef target():\n    pass\n\n\nS = \"\"\"\n\n\n\n\"\"\"\n",
+                "def target():\n    return 1",
+                Some("def a():\n    pass\n\n\nS = \"\"\"\n\n\n\n\"\"\"\n"),
+                Some(
+                    "def a():\n    pass\n\n\ndef target():\n    return 1\n\n\nS = \"\"\"\n\n\n\n\"\"\"\n",
+                ),
+            ),
+            (
+                Ts,
+                "class C {\n  @Input()\n  /** old */\n  target() {}\n}\n",
+                "/** new */\ntarget() { go(); }",
+                None,
+                Some("class C {\n  @Input()\n  /** new */\n  target() { go(); }\n}\n"),
+            ),
+            (
+                Ts,
+                "export function target() {}\n",
+                "function target() { go(); }",
+                Some(""),
+                Some("function target() { go(); }\n"),
+            ),
+            (
+                Ts,
+                "export default function target() {}\n",
+                "export function target() {}",
+                Some(""),
+                Some("export function target() {}\n"),
+            ),
+            (
+                Ts,
+                "/** d */\nexport function target() {}\n",
+                "export function target() { go(); }",
+                Some(""),
+                Some("/** d */\nexport function target() { go(); }\n"),
+            ),
+            (
+                Ts,
+                "@A()\nexport class target {}\n",
+                "@B()\nexport class target {}",
+                Some(""),
+                Some("@B()\nexport class target {}\n"),
+            ),
+            (
+                Ts,
+                "@A({\n}) export class target {}\n",
+                "export class target { x = 1; }",
+                Some(""),
+                Some("@A({\n}) export class target { x = 1; }\n"),
+            ),
+            (
+                Ruby,
+                "private def target\nend\n",
+                "public def target\nend",
+                Some(""),
+                Some("public def target\nend\n"),
+            ),
+            (
+                Cpp,
+                "extern \"C\" void target() {}\n",
+                "extern \"C\" void target() { go(); }",
+                Some(""),
+                Some("extern \"C\" void target() { go(); }\n"),
+            ),
+            (
+                Go,
+                "package p\n\nvar target = 1\n",
+                "const target = 1",
+                None,
+                Some("package p\n\nconst target = 1\n"),
+            ),
+            (
+                Rust,
+                "#[inline] fn target() {}\n",
+                "#[inline] fn target() { new(); }",
+                Some(""),
+                Some("#[inline] fn target() { new(); }\n"),
+            ),
+            (
+                Cpp,
+                "class A {\n  friend void target(A& a) { }\n  int b;\n};\n",
+                "friend void target(A& a) { go(); }",
+                Some("class A {\n  int b;\n};\n"),
+                Some("class A {\n  friend void target(A& a) { go(); }\n  int b;\n};\n"),
+            ),
+            (
+                Cpp,
+                "class A {\n  friend void target(A& a) { }\n};\n",
+                "void target(A& a) { go(); }",
+                None,
+                Some("class A {\n  void target(A& a) { go(); }\n};\n"),
+            ),
+            (
+                Cpp,
+                "UFUNCTION(Exec) void target() { old(); }\nint b;\n",
+                "UFUNCTION(Exec) void target() { go(); }",
+                Some("int b;\n"),
+                Some("UFUNCTION(Exec) void target() { go(); }\nint b;\n"),
+            ),
+            (
+                Cpp,
+                "static struct target { int a; } foo;\n",
+                "static struct target { int b; }",
+                Some(""),
+                Some("static struct target { int b; } foo;\n"),
+            ),
+            (
+                Cpp,
+                "template <class T, class U> void target(T a) {}\n",
+                "template <class T, class U> void target(U a) {}",
+                Some(""),
+                Some("template <class T, class U> void target(U a) {}\n"),
+            ),
+            (
+                Ts,
+                "label: function target() {}\n",
+                "function target() { go(); }",
+                None,
+                Some("label: function target() { go(); }\n"),
+            ),
+            (
+                Ts,
+                "class C {\n  @Input() /* c */ target() {}\n}\n",
+                "@Input() target() { go(); }",
+                None,
+                Some("class C {\n  @Input() target() { go(); }\n}\n"),
+            ),
+            (
+                Js,
+                "const a = 1, target = 2;\n",
+                "target = 3",
+                None,
+                Some("const a = 1, target = 3;\n"),
+            ),
+            (
+                Cpp,
+                "typedef struct target {\n  int old;\n} foo_t;\n\nint b;\n",
+                "typedef struct target {\n  int neu;\n}",
+                Some("int b;\n"),
+                Some("typedef struct target {\n  int neu;\n} foo_t;\n\nint b;\n"),
+            ),
+            (
+                C,
+                "struct target { int a; } foo;\nint b;\n",
+                "struct target { int c; }",
+                Some("int b;\n"),
+                Some("struct target { int c; } foo;\nint b;\n"),
+            ),
+            (
+                Cpp,
+                "template <int N> requires (N > 0) int target(int a) { old(); }\n",
+                "template <int N> requires (N > 0) int target(int a) { neu(); }",
+                Some(""),
+                Some("template <int N> requires (N > 0) int target(int a) { neu(); }\n"),
+            ),
+            (
+                Ts,
+                "class C {\n  @Dec((a) => a > 1) target() {}\n}\n",
+                "@Dec((a) => a > 2) target() {}",
+                Some("class C {\n}\n"),
+                Some("class C {\n  @Dec((a) => a > 2) target() {}\n}\n"),
+            ),
+            (
+                Ts,
+                "class C {\n  @Dec(`${x}`) target() {}\n}\n",
+                "@Dec(`${y}`) target() {}",
+                Some("class C {\n}\n"),
+                Some("class C {\n  @Dec(`${y}`) target() {}\n}\n"),
+            ),
+            (
+                Rust,
+                "#[case(1 > 0)] fn target() {}\n",
+                "#[case(1 > 0)] fn target() { new(); }",
+                Some(""),
+                Some("#[case(1 > 0)] fn target() { new(); }\n"),
+            ),
+            (
+                Js,
+                "const target = 1, b = 2;\n",
+                "target = 3",
+                Some("const b = 2;\n"),
+                None,
+            ),
+        ];
+
+        let mut wrong = Vec::new();
+        for (language, source, new_body, deleted, replaced) in table {
+            let (symbols, _, _, _, _) =
+                crate::parsing::parse_source(source, &language, false).unwrap();
+            let Some(symbol) = symbols.iter().find(|s| s.name == "target") else {
+                wrong.push(format!("{source:?}: no symbol"));
+                continue;
+            };
+            let bytes = source.as_bytes();
+            let tree = SourceTree::new(bytes, &language, "test");
+            let member = list_member(&tree, symbol);
+            let ending = detect_line_ending(bytes);
+            let removed = build_delete(&tree, symbol, ending, member);
+            let prepared = prepare_replace(&tree, symbol, new_body, member);
+            for (expected, got) in [
+                (deleted, removed),
+                (replaced, prepared.map(|prepared| prepared.new_content)),
+            ] {
+                let got = got.map(|bytes| String::from_utf8(bytes).unwrap());
+                if expected.is_some_and(|expected| got.as_deref() != Ok(expected)) {
+                    wrong.push(format!("{source:?}: {got:?}, not {expected:?}"));
+                }
+            }
+            let inserted = build_insert_before(bytes, symbol, "x();", ending, &language);
+            if deleted == Some("") {
+                assert!(
+                    inserted.as_ref().unwrap().starts_with(b"x();"),
+                    "{source:?}"
+                );
+            }
+            if source.starts_with("/* licence") && language != Rust {
+                assert!(inserted.is_err(), "{source:?}");
+            } else if source.contains("\"*/\"") {
+                assert!(inserted.is_ok(), "{source:?}");
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]

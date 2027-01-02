@@ -1224,7 +1224,7 @@ impl SymForgeServer {
             &params.0.path,
         );
         let prepared = match crate::edit_safety::structural::prepare_replace(
-            &file.content,
+            &source,
             &sym,
             &params.0.new_body,
             crate::edit_safety::structural::list_member(&source, &sym),
@@ -1798,7 +1798,15 @@ impl SymForgeServer {
         );
         let line_ending = edit::detect_line_ending(&file.content);
         let member = crate::edit_safety::structural::list_member(&source, &sym);
-        let new_content = edit::build_delete(&file.content, &sym, line_ending, member);
+        let new_content = match edit::build_delete(&source, &sym, line_ending, member) {
+            Ok(new_content) => new_content,
+            Err(error) => {
+                return fail_and_return_bound_mutation_replay(
+                    &idempotency,
+                    format!("Error: {error}"),
+                );
+            }
+        };
         let syntax = match crate::edit_safety::structural::syntax_check(
             &source,
             &new_content,
