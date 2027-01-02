@@ -51,6 +51,7 @@ pub use query::{
     SearchFilesView, SiblingSymbolView, SymbolDetailView, TraceSymbolView, TypeDependencyView,
     WhatChangedTimestampView,
 };
+pub(crate) use query::{enclosing_container_type, resolve_module_path};
 pub use store::{
     AuthorityPublicationFence, CircuitBreakerState, CodeSignalsSnapshot,
     GitTemporalPublicationFence, IndexLoadSource, IndexState, IndexedFile, LiveIndex, ParseStatus,

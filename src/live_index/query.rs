@@ -60,7 +60,7 @@ const MAX_REFERENCE_TARGET_BYTES: usize = 6 * 1024;
 /// Examples (JS/TS):
 ///   "src/index.js"            → Some("src")
 ///   "src/utils/index.ts"      → Some("src/utils")
-pub(super) fn resolve_module_path(file_path: &str, language: &LanguageId) -> Option<String> {
+pub(crate) fn resolve_module_path(file_path: &str, language: &LanguageId) -> Option<String> {
     let path = std::path::Path::new(file_path);
 
     match language {
@@ -603,7 +603,10 @@ fn container_has_generic_params(
 
 /// Return `(type_name, has_generic_params)` for the innermost type/impl container
 /// enclosing `symbol` (including Go method receivers `func (r *Type) Name`).
-fn enclosing_container_type(file: &IndexedFile, symbol: &SymbolRecord) -> Option<(String, bool)> {
+pub(crate) fn enclosing_container_type(
+    file: &IndexedFile,
+    symbol: &SymbolRecord,
+) -> Option<(String, bool)> {
     if file.language == LanguageId::Go && symbol.kind == SymbolKind::Method {
         let start = (symbol.byte_range.0 as usize).min(file.content.len());
         let end = (symbol.byte_range.1 as usize)
