@@ -1617,9 +1617,23 @@ async fn a_project_whose_index_folder_answer_was_lost_is_readable_by_id_and_name
         .to_owned();
     let inventory = fixture.inventory().await;
 
+    let preview = fixture
+        .client
+        .call(
+            "symforge_edit",
+            json!({
+                "project": folder_name(&b),
+                "path": "src/lib.rs",
+                "symbol": "second_checkout_marker",
+                "op": "replace",
+                "body": "pub fn second_checkout_marker() -> u8 { 2 }",
+            }),
+        )
+        .await;
+
     let code = "file_content(path='src/lib.rs')['content']";
     let mut answers = Vec::new();
-    for project in [id, folder_name(&b), "never-opened".to_owned()] {
+    for project in [id.clone(), folder_name(&b), "never-opened".to_owned()] {
         let answer = fixture
             .client
             .call("code_execute", json!({"project": project, "code": code}))
@@ -1630,6 +1644,13 @@ async fn a_project_whose_index_folder_answer_was_lost_is_readable_by_id_and_name
     fixture.finish().await;
 
     assert_eq!(inventory.len(), 2, "{inventory:?}");
+    assert_eq!(preview["isError"], false, "{preview}");
+    assert!(
+        preview["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains(&format!("Target project: {id} root="))),
+        "the preview names B: {preview}"
+    );
     for answer in &answers[..2] {
         assert!(answer.contains("second_checkout_marker"), "{answer}");
     }
