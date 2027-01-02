@@ -868,6 +868,7 @@ where
     let previous_degraded_publication = watcher_info.lock().last_degraded_publication;
     // All retry attempts below are one sweep for the unreadable settle count.
     let _sweep = shared.begin_reconcile_sweep();
+    let outage_before = shared.root_outage();
     let mut repaired = 0usize;
     let mut deferred = false;
     let mut still_degraded = false;
@@ -919,8 +920,12 @@ where
         delay = delay.saturating_mul(2).min(MAX_DEGRADED_DELAY);
     }
 
-    if !deferred && !still_degraded && !root_is_unreachable(repo_root) {
-        shared.mark_root_unreachable_at_generation(effective_generation, false);
+    if let Some(outage) = outage_before
+        && !deferred
+        && !still_degraded
+        && !root_is_unreachable(repo_root)
+    {
+        shared.clear_root_outage(outage);
     }
 
     let now = SystemTime::now();
@@ -1339,10 +1344,11 @@ pub async fn run_watcher_with_stop(
                     "watcher: the project root is missing or unreachable; pausing until it is back"
                 );
                 watcher_info.lock().state = WatcherState::Degraded;
-                shared.mark_root_unreachable_at_generation(
-                    effective_fence_generation(&shared, &repo_root, expected_gen),
-                    true,
-                );
+                shared.mark_root_unreachable_at_generation(effective_fence_generation(
+                    &shared,
+                    &repo_root,
+                    expected_gen,
+                ));
             }
             tokio::time::sleep(ROOT_CHECK_INTERVAL).await;
             continue;
@@ -2285,6 +2291,65 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out: {what}");
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+    }
+
+    #[test]
+    fn only_a_sweep_started_after_the_last_outage_clears_its_mark() {
+        let project = TempDir::new().unwrap();
+        create_test_source(project.path(), "src/a.rs", b"fn a() {}\n");
+        let shared = crate::live_index::store::LiveIndex::load(project.path()).unwrap();
+        let info = Arc::new(Mutex::new(WatcherInfo::default()));
+        let stop = AtomicBool::new(false);
+        let generation = shared.current_project_generation();
+        let sweep = |outage_during_it: bool| {
+            reconcile_for_cause_with(
+                project.path(),
+                &shared,
+                &info,
+                &stop,
+                generation,
+                ReconciliationCause::Periodic,
+                || {
+                    if outage_during_it {
+                        shared.mark_root_unreachable_at_generation(generation);
+                    }
+                    0usize
+                },
+                |_| {},
+            );
+            matches!(
+                shared.published_generation().freshness.as_ref(),
+                crate::domain::FreshnessStatus::Current
+            )
+        };
+        assert!(!sweep(true), "the sweep scouted before the outage");
+        assert!(!sweep(true), "a second outage began during this sweep");
+        assert!(sweep(false));
+    }
+
+    #[test]
+    fn a_marked_root_that_is_back_publishes_its_new_commit() {
+        let project = TempDir::new().unwrap();
+        create_test_source(project.path(), "src/a.rs", b"fn a() {}\n");
+        let repo = git2::Repository::init(project.path()).unwrap();
+        let shared = crate::live_index::store::LiveIndex::load(project.path()).unwrap();
+        shared.mark_root_unreachable_at_generation(shared.current_project_generation());
+
+        let tree = repo
+            .find_tree(repo.index().unwrap().write_tree().unwrap())
+            .unwrap();
+        let author = git2::Signature::now("Test", "test@example.invalid").unwrap();
+        let commit = repo
+            .commit(Some("HEAD"), &author, &author, "first", &tree, &[])
+            .unwrap();
+        shared.set_local_empty_reason(None);
+
+        assert!(shared.root_outage().is_some());
+        let published = shared.published_generation();
+        assert_eq!(
+            published.source_version.as_ref().unwrap().commit,
+            Some(commit.to_string())
+        );
     }
 
     #[tokio::test]
