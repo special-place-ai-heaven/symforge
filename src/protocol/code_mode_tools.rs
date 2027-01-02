@@ -934,8 +934,6 @@ impl SymForgeServer {
             let was_degraded = self.daemon_degraded.lock().degraded;
             let (local_fallback_refusal, pinned_project_id, known_daemon_project) = {
                 let client = daemon_lock.read().await;
-                let has_topology =
-                    client.project_root().is_some() || client.activated_root().is_some();
                 match selector.as_deref() {
                     Some(sel) => match client.opened_project_for_selector(Some(sel)) {
                         Some((project_id, _, true)) => (None, Some(project_id), true),
@@ -954,11 +952,9 @@ impl SymForgeServer {
                                 "Error: project_routing: project selector '{sel}' cannot be resolved \
                                  for safe HOME fallback. Restore daemon routing and retry."
                             )),
-                            Some(if has_topology {
-                                "\0unresolved-project-selector".to_string()
-                            } else {
-                                sel.to_string()
-                            }),
+                            // The daemon decides: this client misses a project whose
+                            // `index_folder` answer was lost.
+                            Some(sel.to_string()),
                             false,
                         ),
                     },
@@ -1050,9 +1046,7 @@ impl SymForgeServer {
             let recovery_project = {
                 let client = daemon_lock.read().await;
                 let project_id = pinned_project_id
-                    .as_deref()
-                    .filter(|id| !id.starts_with('\0'))
-                    .map(str::to_owned)
+                    .clone()
                     .unwrap_or_else(|| client.active_project_id());
                 let project_name = client.project_name_for_id(&project_id);
                 (project_id, project_name)

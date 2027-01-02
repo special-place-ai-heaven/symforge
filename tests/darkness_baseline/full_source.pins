@@ -538,7 +538,7 @@ b3a33c9e3fe095810aaa6ffb6ba477dbe68811593ae687c28219078d1e2de0ff  protocol/ccr.r
 
 0f188f34cfe1bd81085893403ba646b994c1e29e5c3c514b737a33bd7c8aa3b2  protocol/claim_provenance.rs
 
-ea62fd1c00ae669782fc2757126640c55cee87b1422307fdbdd22011b2373cde  protocol/code_mode_tools.rs
+e459d16c3ce63b22432ee909316e2a522a71cad15f21877fb0cd370132d73a5d  protocol/code_mode_tools.rs
 
 c0e9d9801b08df63b39366eb24fb8d0c69ee329f796c7a8c2c468b088b8785cd  protocol/conventions.rs
 

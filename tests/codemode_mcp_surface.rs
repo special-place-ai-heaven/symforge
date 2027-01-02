@@ -1596,6 +1596,57 @@ fn folder_name(dir: &TempDir) -> String {
 }
 
 #[tokio::test]
+async fn a_project_whose_index_folder_answer_was_lost_is_readable_by_id_and_name() {
+    let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
+    let _surface = stel_surface_env::set_symforge_surface("code");
+    let _tools = stel_surface_env::EnvVarGuard::unset("SYMFORGE_TOOLS");
+    let _output = stel_surface_env::EnvVarGuard::set("SYMFORGE_CODE_OUTPUT", "json");
+    let a = git_checkout("home_checkout_marker");
+    let b = git_checkout("second_checkout_marker");
+    let mut fixture = DaemonScripts::start(a.path()).await;
+    // Sent past the MCP server, so it never sees the answer.
+    let opened = fixture
+        .session
+        .call_tool_value("index_folder", json!({"path": b.path(), "add": true}))
+        .await
+        .expect("the daemon opens B");
+    let id = opened
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("project_id="))
+        .unwrap_or_else(|| panic!("no project id: {opened}"))
+        .to_owned();
+    let inventory = fixture.inventory().await;
+
+    let code = "file_content(path='src/lib.rs')['content']";
+    let mut answers = Vec::new();
+    for project in [id, folder_name(&b), "never-opened".to_owned()] {
+        let answer = fixture
+            .client
+            .call("code_execute", json!({"project": project, "code": code}))
+            .await;
+        answers.push(answer["content"][0]["text"].as_str().unwrap().to_owned());
+    }
+    let home = fixture.script(code).await;
+    fixture.finish().await;
+
+    assert_eq!(inventory.len(), 2, "{inventory:?}");
+    for answer in &answers[..2] {
+        assert!(answer.contains("second_checkout_marker"), "{answer}");
+    }
+    assert!(
+        answers[2].contains("project 'never-opened' is not open in this session"),
+        "{}",
+        answers[2]
+    );
+    assert!(
+        home["value"]
+            .as_str()
+            .is_some_and(|text| text.contains("home_checkout_marker")),
+        "A stays active: {home}"
+    );
+}
+
+#[tokio::test]
 async fn code_only_session_adds_a_second_git_checkout_and_is_told_the_edit_call() {
     let _serialize = stel_surface_env::COMPACT_ENV_LOCK.lock().await;
     let _surface = stel_surface_env::set_symforge_surface("code");
