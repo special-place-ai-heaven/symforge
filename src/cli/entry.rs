@@ -555,7 +555,10 @@ async fn run_deferred_mcp_server_async(
                 _ = client_left.wait_for(|stop| *stop) => return Ok(()),
             };
             match connected {
-                Ok(session) => match daemon::restore_handed_over(session).await {
+                Ok(session) => match tokio::select! {
+                    restored = daemon::restore_handed_over(session) => restored,
+                    _ = client_left.wait_for(|stop| *stop) => return Ok(()),
+                } {
                     Ok(session) => {
                         // From here on an update can hand this session over.
                         session.save_handover();

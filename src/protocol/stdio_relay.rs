@@ -169,6 +169,8 @@ struct Upgrade {
     asked: Option<(u16, Option<u32>)>,
     /// The installed file as last judged.
     seen: Option<Stamp>,
+    /// A successor was tried since the last answer to `handed_over`.
+    tried: bool,
     /// Version, start time and file of the successor now starting.
     starting: Option<(String, u64, Option<Stamp>)>,
 }
@@ -179,6 +181,7 @@ impl Upgrade {
             child: None,
             asked: None,
             seen: EXECUTABLE.get().and_then(|(_, stamp)| stamp.clone()),
+            tried: false,
             starting: None,
         }
     }
@@ -220,6 +223,7 @@ impl Host for Upgrade {
     }
 
     async fn successor(&mut self) -> Option<Successor> {
+        self.tried = true;
         if !can_be_handed_over() {
             return None;
         }
@@ -257,9 +261,13 @@ impl Host for Upgrade {
 
     fn handed_over(&mut self, done: bool) {
         let starting = self.starting.take();
+        let tried = std::mem::take(&mut self.tried);
         if !done {
-            // Not tried again until the file changes once more.
-            self.seen = EXECUTABLE.get().and_then(|(path, _)| stamp(path));
+            // A call that ran too long only puts the switch off. A successor
+            // that failed is not tried again until the file changes once more.
+            if tried {
+                self.seen = EXECUTABLE.get().and_then(|(path, _)| stamp(path));
+            }
         } else if let Some((version, started, file)) = starting {
             if self.child.is_none() {
                 // The old service must not write over what the successor writes.
