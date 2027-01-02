@@ -740,12 +740,12 @@ pub(crate) fn find_references_completeness_label(
         ""
     };
     if omitted_refs == 0 && omitted_files == 0 {
-        let unproven = if view.unproven_uses.is_empty() {
-            ""
+        let scope = if view.unproven_uses.is_empty() && view.unlinked_uses == 0 {
+            "full for current scope"
         } else {
-            "; same-name uses not tied to this definition apply (see below)"
+            "partial; same-name uses not tied to this definition (see below)"
         };
-        return format!("full for current scope{recall_caveat}{unproven}");
+        return format!("{scope}{recall_caveat}");
     }
     let mut parts = vec!["truncated by result cap".to_string()];
     if omitted_refs > 0 {
@@ -889,37 +889,54 @@ fn no_references_line(view: &FindReferencesView, name: &str) -> String {
     }
 }
 
-pub(crate) fn unproven_use_lines<'a>(
+pub(crate) fn record_unproven_uses(
+    view: &mut FindReferencesView,
     index: &LiveIndex,
     include_tests: Option<bool>,
-    mut uses: Vec<(&'a str, &'a ReferenceRecord)>,
-) -> Vec<(String, u32)> {
-    drop_test_file_references(index, include_tests, &mut uses, &mut Vec::new());
-    uses.iter()
+    mut unproven: crate::live_index::query::UnprovenUses<'_>,
+) {
+    for refs in [&mut unproven.uses, &mut unproven.unlinked] {
+        drop_test_file_references(index, include_tests, refs, &mut Vec::new());
+    }
+    view.unproven_uses = unproven
+        .uses
+        .iter()
         .map(|(path, reference)| ((*path).to_owned(), reference.line_range.0 + 1))
-        .collect()
+        .collect();
+    view.unlinked_uses = unproven.unlinked.len();
 }
 
 pub(crate) fn unproven_uses_note(view: &FindReferencesView, name: &str) -> Option<String> {
     const SHOWN: usize = 5;
     let uses = &view.unproven_uses;
-    if uses.is_empty() {
+    if uses.is_empty() && view.unlinked_uses == 0 {
         return None;
     }
-    let sites = uses
-        .iter()
-        .take(SHOWN)
-        .map(|(path, line)| format!("{path}:{line}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let more = match uses.len().saturating_sub(SHOWN) {
-        0 => String::new(),
-        more => format!(", … (+{more} more)"),
-    };
-    Some(format!(
-        "\n\nNote: {} more use(s) of \"{name}\" could not be tied to this definition or ruled out (unknown receiver type, glob import or re-export): {sites}{more}. Call without `path` to list every use of the name.",
-        uses.len()
-    ))
+    let mut note = "\n\nNote:".to_string();
+    if !uses.is_empty() {
+        let sites = uses
+            .iter()
+            .take(SHOWN)
+            .map(|(path, line)| format!("{path}:{line}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = match uses.len().saturating_sub(SHOWN) {
+            0 => String::new(),
+            more => format!(", … (+{more} more)"),
+        };
+        note.push_str(&format!(
+            " {} more use(s) of \"{name}\" could not be tied to this definition or ruled out (unknown receiver type, glob import or re-export): {sites}{more}.",
+            uses.len()
+        ));
+    }
+    if view.unlinked_uses > 0 {
+        note.push_str(&format!(
+            " {} more call(s) of \"{name}\" on receivers of unknown type, in files with no link to this definition, are left out.",
+            view.unlinked_uses
+        ));
+    }
+    note.push_str(" Call without `path` to list every use of the name.");
+    Some(note)
 }
 
 pub(crate) fn text_search_fallback_note(

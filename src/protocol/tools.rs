@@ -1390,7 +1390,7 @@ use crate::index_lifecycle::guidance::reference_read::merge_qualified_usages_int
 
 use crate::index_lifecycle::guidance::reference_read::{
     drop_test_file_implementations, drop_test_file_references, no_implementations_line,
-    text_search_fallback_note, unproven_use_lines, unproven_uses_note,
+    record_unproven_uses, text_search_fallback_note, unproven_uses_note,
 };
 
 use crate::index_lifecycle::guidance::reference_read::implementations_parse_state_for_paths;
@@ -7567,13 +7567,13 @@ impl SymForgeServer {
                             kind_filter,
                         )
                         .map(|mut refs| {
-                            let unproven = guard.unproven_rust_uses(
+                            let unproven = guard.split_unproven_uses(
                                 path,
                                 &input.name,
                                 input.symbol_kind.as_deref(),
                                 input.symbol_line,
                                 kind_filter,
-                                &refs,
+                                &mut refs,
                             );
                             let excluded = drop_test_file_references(
                                 &guard,
@@ -7582,8 +7582,7 @@ impl SymForgeServer {
                                 &mut Vec::new(),
                             );
                             let mut view = build(&refs, excluded);
-                            view.unproven_uses =
-                                unproven_use_lines(&guard, input.include_tests, unproven);
+                            record_unproven_uses(&mut view, &guard, input.include_tests, unproven);
                             view
                         }),
                     HashSet::new(),

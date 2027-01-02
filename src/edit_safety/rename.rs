@@ -511,38 +511,27 @@ fn qualifier(file: &IndexedFile, start: usize) -> Option<(String, bool)> {
     }
 }
 
-/// The packages or namespaces `file` declares.
+/// The C# namespaces `file` declares.
 fn scopes(file: &IndexedFile) -> Vec<String> {
     String::from_utf8_lossy(&file.content)
         .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            line.strip_prefix("package ")
-                .or_else(|| line.strip_prefix("namespace "))
-        })
+        .filter_map(|line| line.trim().strip_prefix("namespace "))
         .filter_map(|name| name.split([';', '{', ' ']).next().map(str::to_string))
         .collect()
 }
 
-/// The type a Kotlin extension function extends.
-fn kotlin_receiver_type(file: &IndexedFile, sym: &SymbolRecord) -> Option<String> {
-    if file.language != LanguageId::Kotlin {
-        return None;
-    }
-    let source = std::str::from_utf8(&file.content).ok()?;
-    let tree = crate::parsing::parse_source_tree(source, &file.language, false).ok()?;
-    let receiver = tree
-        .root_node()
-        .descendant_for_byte_range(sym.byte_range.0 as usize, sym.byte_range.1 as usize)
-        .filter(|node| node.kind() == "function_declaration")?
-        .child_by_field_name("receiver")?;
-    source
-        .get(receiver.byte_range())
-        .map(|text| text.trim_end_matches('?').to_string())
+/// The syntax tree of `file`, parsed once into `tree`.
+fn syntax<'t>(file: &IndexedFile, tree: &'t OnceCell<Option<Tree>>) -> Option<&'t Tree> {
+    tree.get_or_init(|| {
+        let source = std::str::from_utf8(&file.content).ok()?;
+        let tsx = LanguageId::is_tsx_path(&file.relative_path);
+        crate::parsing::parse_source_tree(source, &file.language, tsx).ok()
+    })
+    .as_ref()
 }
 
-/// Nodes that bound where a local name, parameter or property is visible.
-const SCOPES: [&str; 23] = [
+/// Nodes that bound where a local name or parameter is visible.
+const SCOPES: [&str; 15] = [
     "function_definition",
     "lambda",
     "module",
@@ -558,14 +547,6 @@ const SCOPES: [&str; 23] = [
     "for_statement",
     "for_in_statement",
     "switch_body",
-    "class_declaration",
-    "object_declaration",
-    "companion_object",
-    "object_literal",
-    "lambda_literal",
-    "anonymous_function",
-    "control_structure_body",
-    "source_file",
 ];
 
 /// Reads from a syntax tree whether a call is made on the type `owner`.
@@ -580,14 +561,10 @@ impl<'a> Proof<'a> {
         self.content.get(node.byte_range()) == Some(text.as_bytes())
     }
 
-    /// Whether `node` is a type written as the owner, `: Owner` and `Owner?` included.
+    /// Whether `node` is a type written as the owner, `: Owner` included.
     fn names_owner(&self, node: Node<'_>) -> bool {
         self.content.get(node.byte_range()).is_some_and(|text| {
-            String::from_utf8_lossy(text)
-                .trim_start_matches(':')
-                .trim_end_matches('?')
-                .trim()
-                == self.owner
+            String::from_utf8_lossy(text).trim_start_matches(':').trim() == self.owner
         })
     }
 
@@ -640,45 +617,13 @@ impl<'a> Proof<'a> {
             .and_then(|name| name.parent())
             .and_then(|parent| match parent.kind() {
                 "attribute" | "member_expression" => parent.child_by_field_name("object"),
-                "navigation_suffix" => parent.parent()?.named_child(0),
                 _ => None,
             })
             .filter(|object| object.end_byte() <= start)
         else {
             return false;
         };
-        match object.kind() {
-            "this_expression" => self.is(object, "this") && self.this_is_owner(object),
-            "simple_identifier" if self.is(object, self.owner) => true,
-            "identifier" | "simple_identifier" => self.variable(object, start),
-            _ => false,
-        }
-    }
-
-    /// Whether a Kotlin `this` is the owner; a lambda may have its own.
-    fn this_is_owner(&self, this: Node<'a>) -> bool {
-        let mut scope = this.parent();
-        while let Some(node) = scope {
-            match node.kind() {
-                "lambda_literal" | "anonymous_function" | "object_literal" | "companion_object" => {
-                    return false;
-                }
-                "function_declaration" => {
-                    if let Some(receiver) = node.child_by_field_name("receiver") {
-                        return self.names_owner(receiver);
-                    }
-                }
-                "class_declaration" | "object_declaration" => {
-                    return node
-                        .named_children(&mut node.walk())
-                        .find(|child| child.kind() == "type_identifier")
-                        .is_some_and(|name| self.is(name, self.owner));
-                }
-                _ => {}
-            }
-            scope = node.parent();
-        }
-        false
+        object.kind() == "identifier" && self.variable(object, start)
     }
 
     /// Whether every binding of `variable` in the file gives it the owner type
@@ -692,7 +637,6 @@ impl<'a> Proof<'a> {
             if !matches!(
                 node.kind(),
                 "identifier"
-                    | "simple_identifier"
                     | "shorthand_property_identifier"
                     | "shorthand_property_identifier_pattern"
             ) || self.content.get(node.byte_range()) != wanted
@@ -703,20 +647,11 @@ impl<'a> Proof<'a> {
                 return false;
             };
             let only_read = match parent.kind() {
-                "attribute"
-                | "member_expression"
-                | "argument_list"
-                | "arguments"
-                | "navigation_expression"
-                | "navigation_suffix"
-                | "value_argument" => true,
+                "attribute" | "member_expression" | "argument_list" | "arguments" => true,
                 "dotted_name" => parent.parent().is_some_and(|import| {
                     import.child_by_field_name("module_name") == Some(parent)
                 }),
-                // Kotlin's dotted `identifier` in an import binds its last step.
-                "identifier" => node.next_named_sibling().is_some(),
-                // The Kotlin wrapper of a one-step path repeats its only child.
-                _ => node.kind() == "identifier" && node.named_child_count() > 0,
+                _ => false,
             };
             if only_read {
                 continue;
@@ -762,34 +697,6 @@ impl<'a> Proof<'a> {
                 field("value") != Some(name)
                     && field("type").is_some_and(|declared| self.names_owner(declared))
             }
-            "parameter" | "class_parameter" | "variable_declaration" => {
-                let children: Vec<_> = declaration
-                    .named_children(&mut declaration.walk())
-                    .collect();
-                if children
-                    .iter()
-                    .find(|child| child.kind() == "simple_identifier")
-                    != Some(&name)
-                {
-                    return false;
-                }
-                let declared = children
-                    .iter()
-                    .find(|child| child.kind().ends_with("_type"));
-                match declared {
-                    Some(declared) => self.names_owner(*declared),
-                    None => {
-                        declaration
-                            .parent()
-                            .is_some_and(|parent| parent.kind() == "property_declaration")
-                            && declaration
-                                .next_named_sibling()
-                                .filter(|value| value.kind() == "call_expression")
-                                .and_then(|value| value.named_child(0))
-                                .is_some_and(|made| self.is(made, self.owner))
-                    }
-                }
-            }
             _ => false,
         }
     }
@@ -808,10 +715,9 @@ struct Project {
     /// Declared packages and namespaces, separated by `/`.
     declared: HashSet<String>,
     target_is_member: bool,
-    target_is_callable: bool,
     target_in_trait: bool,
     target_path: String,
-    /// The packages or namespaces the target's file declares.
+    /// The C# namespaces the target's file declares.
     scopes: Vec<String>,
     /// The project type the target is called on.
     owner: Option<String>,
@@ -892,32 +798,19 @@ impl Project {
                     && outer.kind != SymbolKind::Variable
             })
             .max_by_key(|outer| outer.byte_range.0);
-        let is_type = |symbol: &SymbolRecord| {
-            matches!(
-                symbol.kind,
-                SymbolKind::Class
-                    | SymbolKind::Struct
-                    | SymbolKind::Enum
-                    | SymbolKind::Interface
-                    | SymbolKind::Trait
-            ) || symbol.kind == SymbolKind::Module && file.language == LanguageId::Kotlin
-        };
-        let owner = match kotlin_receiver_type(file, sym) {
-            Some(receiver) => live
-                .files
-                .values()
-                .any(|file| {
-                    file.symbols
-                        .iter()
-                        .any(|symbol| symbol.name == receiver && is_type(symbol))
-                })
-                .then_some(receiver),
-            None => enclosing
-                .filter(|outer| is_type(outer))
-                .map(|outer| outer.name.clone()),
-        };
+        let owner = enclosing
+            .filter(|outer| {
+                matches!(
+                    outer.kind,
+                    SymbolKind::Class
+                        | SymbolKind::Struct
+                        | SymbolKind::Enum
+                        | SymbolKind::Interface
+                        | SymbolKind::Trait
+                )
+            })
+            .map(|outer| outer.name.clone());
         Self {
-            target_is_callable: matches!(sym.kind, SymbolKind::Function | SymbolKind::Method),
             target_in_trait: enclosing.is_some_and(|outer| outer.kind == SymbolKind::Trait),
             target_path: file.relative_path.clone(),
             scopes: scopes(file),
@@ -1008,8 +901,8 @@ impl Project {
     }
 
     /// Whether the hit at `start` is listed instead of written: `file` shows that
-    /// it leads elsewhere, or it is a Kotlin receiver call, and nothing in the
-    /// file proves it to be the target.
+    /// it leads elsewhere and nothing in it proves it to be the target, or it is
+    /// a Kotlin call on a receiver, whose type a file does not settle.
     fn goes_elsewhere(
         &self,
         file: &IndexedFile,
@@ -1021,11 +914,17 @@ impl Project {
         let in_import = imports
             .iter()
             .any(|(_, statement)| statement.contains(&start));
-        let receiver_call = file.language == LanguageId::Kotlin
-            && self.target_is_callable
-            && !in_import
-            && qualifier(file, start).is_some();
-        (receiver_call || self.seems_elsewhere(file, imports, name, start))
+        if file.language == LanguageId::Kotlin
+            && syntax(file, tree).is_none_or(|tree| {
+                tree.root_node()
+                    .descendant_for_byte_range(start, start + name.len())
+                    .and_then(|node| node.parent())
+                    .is_some_and(|parent| parent.kind() == "navigation_suffix")
+            })
+        {
+            return true;
+        }
+        self.seems_elsewhere(file, imports, name, start)
             && (in_import || !self.is_proven(file, imports, tree, name, start))
     }
 
@@ -1051,19 +950,13 @@ impl Project {
         let Some(owner) = self.owner.as_deref() else {
             return false;
         };
-        let trusted = self.bound(file, imports, owner).unwrap_or_else(|| {
-            file.relative_path == self.target_path
-                || file.language == LanguageId::Kotlin && self.shares_scope(file)
-        });
+        let trusted = self
+            .bound(file, imports, owner)
+            .unwrap_or(file.relative_path == self.target_path);
         if !trusted {
             return false;
         }
-        let tree = tree.get_or_init(|| {
-            let source = std::str::from_utf8(&file.content).ok()?;
-            let tsx = LanguageId::is_tsx_path(&file.relative_path);
-            crate::parsing::parse_source_tree(source, &file.language, tsx).ok()
-        });
-        let Some(tree) = tree else {
+        let Some(tree) = syntax(file, tree) else {
             return false;
         };
         let proof = Proof {
@@ -1073,10 +966,9 @@ impl Project {
         };
         match file.language {
             LanguageId::Rust => self.target_in_trait && proof.type_parameter(start),
-            LanguageId::Python
-            | LanguageId::JavaScript
-            | LanguageId::TypeScript
-            | LanguageId::Kotlin => proof.receiver(start, start + name.len()),
+            LanguageId::Python | LanguageId::JavaScript | LanguageId::TypeScript => {
+                proof.receiver(start, start + name.len())
+            }
             _ => false,
         }
     }
@@ -1365,7 +1257,7 @@ fun f(name: String) {
                     r#"package app
 class Box {
     fun ^open() {}
-    fun again() { this.^open() }
+    fun again() { this.open() }
 }
 "#,
                 ),
@@ -1374,13 +1266,13 @@ class Box {
                     r#"package app
 import java.nio.file.Files
 fun f(b: Box) {
-    b.^open()
+    b.open()
     Files.open()
 }
 "#,
                 ),
             ],
-            listed: &["Main.kt:5"],
+            listed: &["Box.kt:4", "Main.kt:4", "Main.kt:5"],
         },
         Case {
             name: "show",
@@ -1440,13 +1332,96 @@ fun Conn.^close() {}
                     r#"package app
 fun f(s: InputStream) {
     val conn = Conn()
-    conn.^close()
+    conn.close()
     s.close()
 }
 "#,
                 ),
             ],
-            listed: &["Main.kt:5"],
+            listed: &["Main.kt:4", "Main.kt:5"],
+        },
+        Case {
+            name: "close",
+            files: &[
+                (
+                    "Conn.kt",
+                    r#"package app
+class Conn {
+    fun ^close() {}
+}
+"#,
+                ),
+                (
+                    "Main.kt",
+                    r#"package app
+import java.sql.*
+fun f(conn: Conn) {
+    conn.close()
+}
+"#,
+                ),
+            ],
+            listed: &["Main.kt:4"],
+        },
+        Case {
+            name: "close",
+            files: &[(
+                "Conn.kt",
+                r#"package app
+class Conn {
+    fun ^close() {}
+    val other = object : Closeable { fun g() { this.close() } }
+    companion object { fun h() { this.close() } }
+}
+"#,
+            )],
+            listed: &["Conn.kt:4", "Conn.kt:5"],
+        },
+        Case {
+            name: "close",
+            files: &[
+                (
+                    "Conn.kt",
+                    r#"package app
+class Conn {
+    fun ^close() {}
+}
+"#,
+                ),
+                (
+                    "Main.kt",
+                    r#"package app
+fun f(h: Holder, conn: Conn) {
+    with(h) { conn.close() }
+    h.let { it.close() }
+}
+"#,
+                ),
+            ],
+            listed: &["Main.kt:3", "Main.kt:4"],
+        },
+        Case {
+            name: "Builder",
+            files: &[
+                (
+                    "Req.kt",
+                    r#"package app
+class Req {
+    class ^Builder
+}
+"#,
+                ),
+                (
+                    "Main.kt",
+                    r#"package app
+fun f() {
+    Req.Builder()
+    Request.Builder()
+}
+"#,
+                ),
+            ],
+            listed: &["Main.kt:3", "Main.kt:4"],
         },
         Case {
             name: "get",

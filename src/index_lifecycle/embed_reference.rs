@@ -168,13 +168,13 @@ fn capture(
                 shared::find_references_kind_filter(request.kind.as_deref()),
             )
             .map_err(|_| QueryRefusalKind::InvalidRequest)?;
-        let unproven = live.unproven_rust_uses(
+        let unproven = live.split_unproven_uses(
             path,
             &request.name,
             request.symbol_kind.as_deref(),
             request.symbol_line,
             shared::find_references_kind_filter(request.kind.as_deref()),
-            &refs,
+            &mut refs,
         );
         let excluded = shared::drop_test_file_references(
             live,
@@ -189,7 +189,7 @@ fn capture(
             crate::live_index::query::REFERENCE_CONTEXT_LINES,
         );
         view.test_references_excluded = excluded;
-        view.unproven_uses = shared::unproven_use_lines(live, request.include_tests, unproven);
+        shared::record_unproven_uses(&mut view, live, request.include_tests, unproven);
         return Ok(view);
     }
     let kind = shared::find_references_kind_filter(request.kind.as_deref());
