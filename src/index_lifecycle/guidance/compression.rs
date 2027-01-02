@@ -801,6 +801,7 @@ mod tests {
                 callers: None,
             }],
             suppressed_by_noise: 0,
+            suppressed_files: Vec::new(),
             overflow_count: 0,
             excluded_knowledge_files: 0,
             withheld_policy_files: 0,
