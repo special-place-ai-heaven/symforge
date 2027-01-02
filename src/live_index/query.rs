@@ -3333,7 +3333,7 @@ impl LiveIndex {
         }
     }
 
-    /// Same-name Rust uses in other files that are not in `exact` and are not shown
+    /// Same-name Rust uses that are not in `exact` and are not shown
     /// by their own text to mean something else. Kotlin calls on a receiver other
     /// than `this` move here out of `exact`: their type is not known.
     pub(crate) fn split_unproven_uses<'a>(
@@ -3396,9 +3396,7 @@ impl LiveIndex {
                 (is_unproven_kotlin_call(ref_file, reference), !listed)
             } else {
                 (
-                    ref_path != path
-                        && !listed
-                        && is_possible_rust_use(ref_file, reference, name, container.as_ref()),
+                    !listed && is_possible_rust_use(ref_file, reference, name, container.as_ref()),
                     is_receiver_method_call(ref_file, reference),
                 )
             };
@@ -8736,6 +8734,20 @@ impl Actor for MyActor {
             assert_eq!(uses, [site], "{name}");
             assert_eq!(unproven.unlinked.len(), usize::from(name == "offers"));
         }
+    }
+
+    #[test]
+    fn test_untied_rust_uses_in_the_own_file_are_counted() {
+        let source = "struct H { next: Box<H> }\nimpl H {\n    fn offers(&self) -> bool {\n        self.next.offers()\n    }\n}\n";
+        let parsed = crate::parsing::process_file("src/h.rs", source.as_bytes(), LanguageId::Rust);
+        let file = IndexedFile::from_parse_result(parsed, source.as_bytes().to_vec());
+        let index = make_index(vec![("src/h.rs", file)], false);
+        let mut exact = index
+            .find_exact_references_for_symbol("src/h.rs", "offers", None, None, None)
+            .unwrap();
+        let unproven =
+            index.split_unproven_uses("src/h.rs", "offers", None, None, None, &mut exact);
+        assert_eq!(exact.len() + unproven.uses.len(), 1);
     }
 
     #[test]

@@ -919,13 +919,106 @@ impl Project {
                 tree.root_node()
                     .descendant_for_byte_range(start, start + name.len())
                     .and_then(|node| node.parent())
-                    .is_some_and(|parent| parent.kind() == "navigation_suffix")
+                    .is_some_and(|parent| {
+                        parent.kind() == "navigation_suffix"
+                            && parent
+                                .children(&mut parent.walk())
+                                .all(|child| child.kind() != "::")
+                    })
             })
         {
             return true;
         }
         self.seems_elsewhere(file, imports, name, start)
             && (in_import || !self.is_proven(file, imports, tree, name, start))
+    }
+
+    /// Whether the import `statement` in `importer` takes `owner`, under its own
+    /// name, from the target's file. A re-export or an alias is no proof.
+    fn imports_owner(&self, importer: &IndexedFile, statement: &str, owner: &str) -> bool {
+        let statement = statement.trim();
+        let stem = self
+            .target_path
+            .rsplit_once('.')
+            .map_or(self.target_path.as_str(), |(stem, _)| stem);
+        // `a.ts` beside `a.js` leaves open which of them is meant.
+        if self.paths.get(stem) != Some(&Some(self.target_path.clone()))
+            || statement.contains(&format!(" as {owner}"))
+        {
+            return false;
+        }
+        let dir = importer
+            .relative_path
+            .rsplit_once('/')
+            .map_or("", |(dir, _)| dir);
+        let below = |dir: &str, spec: &str| {
+            let mut steps: Vec<&str> = dir.split('/').filter(|step| !step.is_empty()).collect();
+            for step in spec.split('/') {
+                match step {
+                    "" | "." => {}
+                    ".." => {
+                        steps.pop()?;
+                    }
+                    step => steps.push(step),
+                }
+            }
+            Some(steps.join("/"))
+        };
+        match importer.language {
+            LanguageId::Python => {
+                let Some(spec) = statement
+                    .strip_prefix("from ")
+                    .and_then(|rest| rest.split_whitespace().next())
+                else {
+                    return false;
+                };
+                let module = stem.strip_suffix("/__init__").unwrap_or(stem);
+                let steps = spec.trim_start_matches('.');
+                let path = steps.replace('.', "/");
+                match spec.len() - steps.len() {
+                    0 => module == path || module.strip_prefix("src/") == Some(path.as_str()),
+                    dots => {
+                        below(dir, &format!("{}{path}", "../".repeat(dots - 1))).as_deref()
+                            == Some(module)
+                    }
+                }
+            }
+            LanguageId::JavaScript | LanguageId::TypeScript => {
+                let parts: Vec<&str> = statement.split(['"', '\'']).collect();
+                let &[names, spec, _] = parts.as_slice() else {
+                    return false;
+                };
+                let braced = names
+                    .split_once('{')
+                    .and_then(|(_, names)| names.split_once('}'))
+                    .is_some_and(|(names, _)| {
+                        !names.contains(':') && binds(names.as_bytes(), owner)
+                    });
+                let spec = [".js", ".jsx", ".ts", ".tsx", ".mjs", ".mts"]
+                    .iter()
+                    .find_map(|extension| spec.strip_suffix(extension))
+                    .unwrap_or(spec);
+                let module = stem.strip_suffix("/index").unwrap_or(stem);
+                braced
+                    && spec.starts_with('.')
+                    && below(dir, spec).is_some_and(|path| path == stem || path == module)
+            }
+            LanguageId::Rust => {
+                let Some(steps) = statement
+                    .strip_prefix("use crate::")
+                    .and_then(|rest| rest.strip_suffix(&format!("::{owner};")))
+                else {
+                    return false;
+                };
+                let root = importer
+                    .relative_path
+                    .find("src/")
+                    .map_or("", |at| &importer.relative_path[..at + 4]);
+                let module = stem.strip_suffix("/mod").unwrap_or(stem);
+                !root.is_empty() && module == format!("{root}{}", steps.replace("::", "/"))
+            }
+            _ => false,
+        }
     }
 
     fn is_proven(
@@ -950,9 +1043,26 @@ impl Project {
         let Some(owner) = self.owner.as_deref() else {
             return false;
         };
-        let trusted = self
-            .bound(file, imports, owner)
-            .unwrap_or(file.relative_path == self.target_path);
+        let declared = file
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.name == owner)
+            .count();
+        let own_file = file.relative_path == self.target_path;
+        let mut bindings = imports
+            .iter()
+            .map(|(_, statement)| String::from_utf8_lossy(&file.content[statement.clone()]))
+            .filter(|statement| {
+                binds(statement.as_bytes(), owner) || statement.trim_end().ends_with('*')
+            })
+            .peekable();
+        let trusted = if own_file {
+            declared == 1 && bindings.peek().is_none()
+        } else {
+            declared == 0
+                && bindings.peek().is_some()
+                && bindings.all(|statement| self.imports_owner(file, &statement, owner))
+        };
         if !trusted {
             return false;
         }
@@ -1422,6 +1532,74 @@ fun f() {
                 ),
             ],
             listed: &["Main.kt:3", "Main.kt:4"],
+        },
+        Case {
+            name: "put",
+            files: &[
+                (
+                    "jobs.py",
+                    r#"class JobQueue:
+    def ^put(self, item):
+        pass
+"#,
+                ),
+                (
+                    "b.py",
+                    r#"from queue import Queue
+class JobQueue(Queue):
+    pass
+"#,
+                ),
+                (
+                    "main.py",
+                    r#"from queue import Empty
+from b import JobQueue
+queue = JobQueue()
+queue.put(1)
+"#,
+                ),
+            ],
+            listed: &["main.py:4"],
+        },
+        Case {
+            name: "publish",
+            files: &[
+                (
+                    "bus.ts",
+                    r#"export class Bus {
+  ^publish(): void {}
+}
+"#,
+                ),
+                (
+                    "other.ts",
+                    r#"import { EventEmitter } from "events";
+export class Bus extends EventEmitter {}
+"#,
+                ),
+                (
+                    "main.ts",
+                    r#"import { once } from "events";
+import { Bus } from "./other";
+const events = new Bus();
+events.publish();
+"#,
+                ),
+            ],
+            listed: &["main.ts:4"],
+        },
+        Case {
+            name: "close",
+            files: &[(
+                "Conn.kt",
+                r#"package app
+class Conn {
+    fun ^close() {}
+    fun all(list: List<Int>) { list.forEach(this::^close) }
+}
+"#,
+            )],
+            listed: &[],
         },
         Case {
             name: "get",
