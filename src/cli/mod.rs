@@ -339,6 +339,12 @@ mod tests {
     }
 
     #[test]
+    fn the_index_format_command_the_updater_asks_for_parses() {
+        let cli = Cli::parse_from(["symforge", "index-format"]);
+        assert!(matches!(cli.command, Some(Commands::IndexFormat)));
+    }
+
+    #[test]
     fn test_daemon_command_parses() {
         let cli = Cli::parse_from(["symforge", "daemon"]);
 

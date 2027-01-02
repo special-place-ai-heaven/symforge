@@ -1436,6 +1436,7 @@ fn sweep_stale_dir(dir: &Path, holders: impl Fn(u64) -> Vec<u32>) -> Vec<String>
     };
     let mut removed = 0usize;
     let mut kept = Vec::new();
+    let mut reason = String::new();
     let mut newest = 0;
     let mut lines = Vec::new();
     for entry in entries {
@@ -1452,8 +1453,9 @@ fn sweep_stale_dir(dir: &Path, holders: impl Fn(u64) -> Vec<u32>) -> Vec<String>
         };
         match std::fs::remove_file(entry.path()) {
             Ok(()) => removed += 1,
-            Err(_) => {
+            Err(error) => {
                 newest = newest.max(at);
+                reason = format!("{name}: {error}");
                 kept.push(name);
             }
         }
@@ -1486,7 +1488,7 @@ fn sweep_stale_dir(dir: &Path, holders: impl Fn(u64) -> Vec<u32>) -> Vec<String>
         Err(error) => format!("a later update removes them (listing them failed: {error})"),
     };
     lines.push(format!(
-        "skipped: {} leftover(s) in {} could not be removed, likely still run by {held_by}; {later}",
+        "skipped: {} leftover(s) in {} could not be removed ({reason}), likely still run by {held_by}; {later}",
         kept.len(),
         dir.display()
     ));
