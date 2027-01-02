@@ -6065,8 +6065,7 @@ mod refusal_predicate_tests {
                     .clone(),
                 &BTreeSet::new(),
             )
-            .err()
-            .expect("new.rs is not published");
+            .expect_err("new.rs is not published");
 
         assert!(
             error
@@ -6101,7 +6100,6 @@ mod refusal_predicate_tests {
                 &|_| {},
             )
         })
-        .ok()
         .expect("read");
 
         assert!(answer.notes.iter().any(|note| note.contains("catching up")));

@@ -48,7 +48,7 @@ c2446598216f6c1fcb2191bd63cffb7a0baf053f19960da7712e7a7969d02d77  cli/update.rs
 
 1aaefff51da5761b6d7bba38ea59e2c2cfa78dc4beee11246042ba6ea600d604  cli/version.rs
 
-2c80f9cea11b4619a3cfe8997fa5355a2e1cd9769e44a34c250b5d8f57df5d7d  codemode/backend.rs
+c62ca8edfc95048ebee236f9ad5173507fefafb793dd74cb6a8347b9042f0bf0  codemode/backend.rs
 
 91b79ec8c8c81a9c07607e1d5f32ac30319aa3d43115bb783a2d50224ca3b7c3  codemode/catalog.rs
 
