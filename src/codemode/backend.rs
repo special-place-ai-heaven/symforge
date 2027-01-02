@@ -3051,16 +3051,17 @@ fn execute_value_on_generation(
                     .iter()
                     .filter(|(path, _)| readable(path))
                     .count();
-                if let Some(note) = crate::index_lifecycle::guidance::reference_read::unproven_note(
-                    &uses,
-                    unlinked,
-                    &input.name,
-                ) {
-                    notes.push(format!(
-                        "{}: {note}",
-                        crate::index_lifecycle::guidance::reference_read::UNPROVEN_SCOPE
-                    ));
-                }
+                // The runner cuts long notes, so each stands alone and names few sites.
+                notes.extend(
+                    crate::index_lifecycle::guidance::reference_read::unproven_notes(
+                        &uses,
+                        unlinked,
+                        &input.name,
+                        2,
+                    )
+                    .into_iter()
+                    .map(|note| format!("partial; {note}")),
+                );
                 refs
             } else {
                 live.find_references_for_name(&input.name, kind, false)

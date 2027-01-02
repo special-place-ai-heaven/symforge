@@ -573,7 +573,7 @@ impl<'a> Proof<'a> {
     fn type_parameter(&self, at: usize) -> bool {
         let Some(path) = self
             .root
-            .descendant_for_byte_range(at, at + 1)
+            .named_descendant_for_byte_range(at, at + 1)
             .and_then(|node| node.parent())
             .filter(|parent| parent.kind() == "scoped_identifier")
             .and_then(|parent| parent.child_by_field_name("path"))
@@ -613,7 +613,7 @@ impl<'a> Proof<'a> {
     fn receiver(&self, start: usize, end: usize) -> bool {
         let Some(object) = self
             .root
-            .descendant_for_byte_range(start, end)
+            .named_descendant_for_byte_range(start, end)
             .and_then(|name| name.parent())
             .and_then(|parent| match parent.kind() {
                 "attribute" | "member_expression" => parent.child_by_field_name("object"),
@@ -917,7 +917,7 @@ impl Project {
         if file.language == LanguageId::Kotlin
             && syntax(file, tree).is_none_or(|tree| {
                 tree.root_node()
-                    .descendant_for_byte_range(start, start + name.len())
+                    .named_descendant_for_byte_range(start, start + name.len())
                     .and_then(|node| node.parent())
                     .is_some_and(|parent| {
                         parent.kind() == "navigation_suffix"

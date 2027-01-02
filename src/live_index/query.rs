@@ -597,6 +597,7 @@ fn is_possible_rust_use(
     reference: &ReferenceRecord,
     name: &str,
     container: Option<&(String, bool)>,
+    modules: &HashMap<String, Vec<&IndexedFile>>,
 ) -> bool {
     if !matches!(
         reference.kind,
@@ -615,20 +616,70 @@ fn is_possible_rust_use(
             ReceiverCheck::Contradicted
         );
     }
-    match used.rsplit_once("::") {
-        Some((owner, _)) => !owner
-            .rsplit("::")
-            .next()
-            .unwrap_or(owner)
-            .starts_with(char::is_uppercase),
-        None => {
-            !by_receiver
-                && !ref_file
-                    .symbols
-                    .iter()
-                    .any(|symbol| symbol.name == name && symbol.kind == SymbolKind::Function)
-        }
+    let owner = used
+        .rsplit_once("::")
+        .map(|(owner, _)| owner.rsplit("::").next().unwrap_or(owner));
+    if by_receiver || owner.is_some_and(|owner| owner.starts_with(char::is_uppercase)) {
+        return false;
     }
+    let first = used.split("::").next().unwrap_or(used);
+    let rest = &used[first.len()..];
+    let imported: Vec<String> = ref_file
+        .references
+        .iter()
+        .filter(|import| import.kind == ReferenceKind::Import)
+        .filter_map(|import| import.qualified_name.as_deref())
+        .map(|path| path.strip_suffix("::self").unwrap_or(path))
+        .filter(|path| path.rsplit("::").next() == Some(first))
+        .map(|path| format!("{path}{rest}"))
+        .collect();
+    let leads = |path: &str| rust_path_may_reexport(ref_file, reference, path, modules);
+    if !imported.is_empty() {
+        return imported.iter().any(|path| leads(path));
+    }
+    if rest.is_empty() {
+        return !ref_file
+            .symbols
+            .iter()
+            .any(|symbol| symbol.name == name && symbol.kind == SymbolKind::Function)
+            && has_rust_glob(ref_file);
+    }
+    if ref_file
+        .symbols
+        .iter()
+        .any(|symbol| symbol.kind == SymbolKind::Module && symbol.name == first)
+    {
+        return leads(&format!("self::{used}"));
+    }
+    leads(used)
+}
+
+fn has_rust_glob(file: &IndexedFile) -> bool {
+    file.content.windows(3).any(|text| text == b"::*")
+}
+
+/// Whether the module that `path`, written at `reference` in `file`, names could
+/// pass on a function of another module. A module the index cannot find could.
+fn rust_path_may_reexport(
+    file: &IndexedFile,
+    reference: &ReferenceRecord,
+    path: &str,
+    modules: &HashMap<String, Vec<&IndexedFile>>,
+) -> bool {
+    let absolute = super::disambiguation::resolve_rust_relative_path(file, reference, path)
+        .unwrap_or_else(|| path.to_string());
+    let Some((module, leaf)) = absolute.rsplit_once("::") else {
+        return true;
+    };
+    modules.get(module).is_none_or(|files| {
+        files.iter().any(|file| {
+            has_rust_glob(file)
+                || file
+                    .references
+                    .iter()
+                    .any(|import| import.kind == ReferenceKind::Import && import.name == leaf)
+        })
+    })
 }
 
 /// Whether `path` in `file` leads into `std`, `core` or `alloc`. What the file
@@ -3365,6 +3416,16 @@ impl LiveIndex {
             .into_iter()
             .map(|(path, _)| path)
             .collect();
+        let mut modules: HashMap<String, Vec<&IndexedFile>> = HashMap::new();
+        if !kotlin {
+            for (path, file) in self.all_files() {
+                if file.language == LanguageId::Rust
+                    && let Some(module) = resolve_module_path(path, &file.language)
+                {
+                    modules.entry(module).or_default().push(file);
+                }
+            }
+        }
         let has_link = |ref_path: &str, ref_file: &IndexedFile| {
             ref_path == path
                 || linked.contains(ref_path)
@@ -3396,7 +3457,14 @@ impl LiveIndex {
                 (is_unproven_kotlin_call(ref_file, reference), !listed)
             } else {
                 (
-                    !listed && is_possible_rust_use(ref_file, reference, name, container.as_ref()),
+                    !listed
+                        && is_possible_rust_use(
+                            ref_file,
+                            reference,
+                            name,
+                            container.as_ref(),
+                            &modules,
+                        ),
                     is_receiver_method_call(ref_file, reference),
                 )
             };
@@ -8737,6 +8805,35 @@ impl Actor for MyActor {
     }
 
     #[test]
+    fn test_rust_uses_that_resolve_to_another_module_are_ruled_out() {
+        let sources = [
+            ("src/a.rs", "pub fn run() {}\n"),
+            ("src/own.rs", "fn f() { self::run(); }\n"),
+            ("src/bare.rs", "fn f() { run(); }\n"),
+            ("src/b.rs", "pub fn run() {}\n"),
+            ("src/other.rs", "use crate::b;\nfn f() { b::run(); }\n"),
+            ("src/named.rs", "use crate::b::run;\nfn f() { run(); }\n"),
+            ("src/hub.rs", "pub use crate::a::run;\n"),
+            ("src/glob.rs", "use crate::hub::*;\nfn f() { run(); }\n"),
+            (
+                "src/through.rs",
+                "use crate::hub;\nfn f() { hub::run(); }\n",
+            ),
+        ];
+        let files = sources
+            .iter()
+            .map(|(path, source)| (*path, make_parsed_rust_file(path, source)))
+            .collect();
+        let index = make_index(files, false);
+        let mut exact = index
+            .find_exact_references_for_symbol("src/a.rs", "run", None, None, None)
+            .unwrap();
+        let unproven = index.split_unproven_uses("src/a.rs", "run", None, None, None, &mut exact);
+        let paths: Vec<&str> = unproven.uses.iter().map(|(path, _)| *path).collect();
+        assert_eq!(paths, ["src/glob.rs", "src/through.rs"]);
+    }
+
+    #[test]
     fn test_untied_rust_uses_in_the_own_file_are_counted() {
         let source = "struct H { next: Box<H> }\nimpl H {\n    fn offers(&self) -> bool {\n        self.next.offers()\n    }\n}\n";
         let parsed = crate::parsing::process_file("src/h.rs", source.as_bytes(), LanguageId::Rust);
@@ -8768,7 +8865,11 @@ impl Actor for MyActor {
             ("use crate::core;\n", "::core::run", true),
         ] {
             let file = make_parsed_rust_file("src/a.rs", source);
-            assert_eq!(is_rust_library_path(&file, path), library, "{source}");
+            assert_eq!(
+                super::is_rust_library_path(&file, path),
+                library,
+                "{source}"
+            );
         }
     }
 

@@ -743,7 +743,7 @@ pub(crate) fn find_references_completeness_label(
         let scope = if view.unproven_uses.is_empty() && view.unlinked_uses == 0 {
             "full for current scope"
         } else {
-            UNPROVEN_SCOPE
+            "partial; same-name uses not tied to this definition (see below)"
         };
         return format!("{scope}{recall_caveat}");
     }
@@ -889,9 +889,6 @@ fn no_references_line(view: &FindReferencesView, name: &str) -> String {
     }
 }
 
-pub(crate) const UNPROVEN_SCOPE: &str =
-    "partial; same-name uses not tied to this definition (see below)";
-
 pub(crate) fn record_unproven_uses(
     view: &mut FindReferencesView,
     index: &LiveIndex,
@@ -910,39 +907,44 @@ pub(crate) fn record_unproven_uses(
 }
 
 pub(crate) fn unproven_uses_note(view: &FindReferencesView, name: &str) -> Option<String> {
-    unproven_note(&view.unproven_uses, view.unlinked_uses, name)
-        .map(|note| format!("\n\nNote: {note}"))
+    let notes = unproven_notes(&view.unproven_uses, view.unlinked_uses, name, 5);
+    (!notes.is_empty()).then(|| {
+        format!(
+            "\n\nNote: {} Call without `path` to list every use of the name.",
+            notes.join(" ")
+        )
+    })
 }
 
-pub(crate) fn unproven_note(uses: &[(String, u32)], unlinked: usize, name: &str) -> Option<String> {
-    const SHOWN: usize = 5;
-    if uses.is_empty() && unlinked == 0 {
-        return None;
-    }
-    let mut note = String::new();
+pub(crate) fn unproven_notes(
+    uses: &[(String, u32)],
+    unlinked: usize,
+    name: &str,
+    shown: usize,
+) -> Vec<String> {
+    let mut notes = Vec::new();
     if !uses.is_empty() {
         let sites = uses
             .iter()
-            .take(SHOWN)
+            .take(shown)
             .map(|(path, line)| format!("{path}:{line}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let more = match uses.len().saturating_sub(SHOWN) {
+        let more = match uses.len().saturating_sub(shown) {
             0 => String::new(),
             more => format!(", … (+{more} more)"),
         };
-        note.push_str(&format!(
-            "{} more use(s) of \"{name}\" could not be tied to this definition or ruled out (unknown receiver type, glob import or re-export): {sites}{more}. ",
+        notes.push(format!(
+            "{} more use(s) of \"{name}\" could not be tied to this definition or ruled out: {sites}{more}.",
             uses.len()
         ));
     }
     if unlinked > 0 {
-        note.push_str(&format!(
-            "{unlinked} more call(s) of \"{name}\" on receivers of unknown type, in files with no link to this definition, are left out. "
+        notes.push(format!(
+            "{unlinked} more call(s) of \"{name}\" on receivers of unknown type, in files with no link to this definition, are left out."
         ));
     }
-    note.push_str("Call without `path` to list every use of the name.");
-    Some(note)
+    notes
 }
 
 pub(crate) fn text_search_fallback_note(
