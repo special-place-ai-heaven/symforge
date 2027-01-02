@@ -34,7 +34,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::adapters::{AdapterRefusal, execute_plan_with_outcome, plan_admission};
 use super::authority::{
@@ -328,6 +329,8 @@ pub struct ProjectSourceAuthority {
     /// path still absent records absent without remint.
     path_absent_pending: AtomicBool,
     inner: Mutex<AuthorityInner>,
+    /// Signalled under `inner` whenever a permit retires.
+    permit_retired: Condvar,
     // Separate mutex, strict ordering: lane state is always taken and
     // RELEASED before `inner` is locked (see `reconcile_returned`), so the
     // watcher thread's observations never deadlock against a writer.
@@ -374,6 +377,10 @@ struct ObservationLane {
 /// Bounded distinct pending sources before the accumulator latches the
 /// capacity-exhausted full baseline.
 const OBSERVATION_ACCUMULATOR_BOUND: usize = 4096;
+
+/// How long a writer waits for the write cycle that holds the source
+/// `Refreshing` before it is refused (#1109).
+pub(crate) const SIBLING_WRITE_WAIT: Duration = Duration::from_secs(10);
 
 /// Dark capacity budget for the observation lane's candidate builds. Real
 /// derivation payloads (and the C8 conservation oracle) replace this.
@@ -434,6 +441,7 @@ impl ProjectSourceAuthority {
                 // drained rather than as an optional check.
                 outstanding: Arc::new(PermitDrainSignal::new()),
             }),
+            permit_retired: Condvar::new(),
             lane: Mutex::new(ObservationLane {
                 slot: ObserverSlot::new(ObserverId(1)),
                 active_token: seed_token,
@@ -820,7 +828,7 @@ impl ProjectSourceAuthority {
     /// live `Current` publication (which publishes non-`Current` before the
     /// permit exists), then mint the permit pinned to this root's lease.
     pub fn acquire_write(self: &Arc<Self>) -> Result<WriteAuthority, AuthorityRefusal> {
-        self.acquire_write_if_publication(None)
+        self.acquire_write_if_publication(None, Duration::ZERO)
     }
 
     /// The embedded edit lane presents the publication it planned against.
@@ -830,21 +838,34 @@ impl ProjectSourceAuthority {
         self: &Arc<Self>,
         expected: PublicationIdentity,
     ) -> Result<WriteAuthority, AuthorityRefusal> {
-        self.acquire_write_if_publication(Some(expected))
+        self.acquire_write_if_publication(Some(expected), Duration::ZERO)
     }
 
-    fn acquire_write_if_publication(
+    /// Waits up to `wait` only while an outstanding permit holds the source,
+    /// because only that state ends by itself. `Loading`, `Blocked`,
+    /// `Stopping` and a stranded `Refreshing` without a permit refuse at once.
+    pub(crate) fn acquire_write_if_publication(
         self: &Arc<Self>,
         expected: Option<PublicationIdentity>,
+        wait: Duration,
     ) -> Result<WriteAuthority, AuthorityRefusal> {
+        let started = Instant::now();
         let mut inner = self.inner.lock().expect("project source authority lock");
-        let presented = match inner.runtime.live_publication() {
-            Some(publication) => publication.publication(),
-            None => {
+        let presented = loop {
+            if let Some(publication) = inner.runtime.live_publication() {
+                break publication.publication();
+            }
+            let left = wait.saturating_sub(started.elapsed());
+            if left.is_zero() || inner.runtime.active_permits().is_drained() {
                 return Err(AuthorityRefusal::PhaseNotCurrent {
                     phase: inner.runtime.phase(),
                 });
             }
+            inner = self
+                .permit_retired
+                .wait_timeout(inner, left)
+                .expect("project source authority lock")
+                .0;
         };
         if let Some(expected) = expected
             && expected != presented
@@ -873,26 +894,9 @@ impl ProjectSourceAuthority {
         })
     }
 
-    /// [`Self::acquire_write`] with bounded patience for a sibling writer:
-    /// retries `PhaseNotCurrent` (~2s at 25ms steps) before surfacing the
-    /// refusal honestly. C4 replaces cross-lane patience with structural
-    /// serialization at bootstrap; until then every writer lane shares this
-    /// policy (protocol/edit.rs carries its own identical C2 loop).
+    /// [`Self::acquire_write`] with bounded patience for a sibling writer.
     pub fn acquire_write_serialized(self: &Arc<Self>) -> Result<WriteAuthority, AuthorityRefusal> {
-        let mut attempts = 0u32;
-        loop {
-            match self.acquire_write() {
-                Ok(write) => return Ok(write),
-                Err(refusal @ AuthorityRefusal::PhaseNotCurrent { .. }) => {
-                    attempts += 1;
-                    if attempts >= 80 {
-                        return Err(refusal);
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                Err(refusal) => return Err(refusal),
-            }
-        }
+        self.acquire_write_if_publication(None, SIBLING_WRITE_WAIT)
     }
 
     /// Return the source to `Current` through a fresh publication after its
@@ -925,6 +929,7 @@ impl ProjectSourceAuthority {
         let mut guard = self.inner.lock().expect("project source authority lock");
         let inner = &mut *guard;
         inner.runtime.retire_permit(frozen_publication);
+        self.permit_retired.notify_all();
         let outstanding = inner.outstanding.clone();
         // The incoming lease is stored DORMANT: its capability opens at the
         // next permit cycle's acquire, so the returned-to-`Current` root is
@@ -2183,6 +2188,70 @@ mod write_authority_oracles {
             .acquire_write()
             .expect("after the return to Current a fresh grant succeeds");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_guarded_write_waits_for_a_slow_sibling_write_to_finish() {
+        let dir = tempfile::tempdir().expect("oracle root");
+        let root = dir.path().to_path_buf();
+        let sibling = super::project_source_authority(&root)
+            .acquire_write()
+            .expect("grant on Current");
+        let (done, finished) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn({
+            let root = root.clone();
+            move || {
+                let result = crate::edit_safety::atomic_write::atomic_write_file(
+                    &root,
+                    None,
+                    &root.join("waited.txt"),
+                    b"written after the wait",
+                );
+                done.send(()).expect("the test still listens");
+                result
+            }
+        });
+        assert_eq!(
+            finished.recv_timeout(std::time::Duration::from_secs(3)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "the write neither lands nor is refused while the sibling still writes"
+        );
+        assert!(!root.join("waited.txt").exists());
+
+        sibling.finish_no_side_effect().expect("sibling returns");
+        writer
+            .join()
+            .expect("writer thread")
+            .expect("the waiting write lands");
+        assert_eq!(
+            std::fs::read(root.join("waited.txt")).expect("written file"),
+            b"written after the wait"
+        );
+    }
+
+    #[test]
+    fn the_wait_is_bounded_and_skipped_when_no_permit_will_end_it() {
+        let dir = tempfile::tempdir().expect("oracle root");
+        let authority = ProjectSourceAuthority::for_root(dir.path());
+        let write = authority.acquire_write().expect("grant on Current");
+        let refusal = authority
+            .acquire_write_if_publication(None, std::time::Duration::from_millis(20))
+            .expect_err("a sibling that never finishes is not waited for forever");
+        assert!(matches!(refusal, AuthorityRefusal::PhaseNotCurrent { .. }));
+
+        authority
+            .inner
+            .lock()
+            .expect("authority lock")
+            .runtime
+            .retire_permit(write.frozen_publication);
+        let started = std::time::Instant::now();
+        let hour = std::time::Duration::from_secs(3600);
+        let refusal = authority
+            .acquire_write_if_publication(None, hour)
+            .expect_err("a stranded source refuses instead of waiting");
+        assert!(matches!(refusal, AuthorityRefusal::PhaseNotCurrent { .. }));
+        assert!(started.elapsed() < hour);
     }
 
     #[test]

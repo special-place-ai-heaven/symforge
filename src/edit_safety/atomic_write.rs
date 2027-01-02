@@ -214,30 +214,12 @@ pub(crate) fn atomic_write_real_bytes(
             // C4 root commit makes structural.
             let authority =
                 crate::live_index::index_lifecycle::activation::project_source_authority(repo_root);
-            let mut write = {
-                let mut attempts = 0u32;
-                loop {
-                    let acquisition = match expected_publication {
-                        Some(expected) => authority.acquire_write_expected(expected),
-                        None => authority.acquire_write(),
-                    };
-                    match acquisition {
-                        Ok(write) => break write,
-                        Err(
-                            refusal @ crate::live_index::index_lifecycle::authority::AuthorityRefusal::PhaseNotCurrent { .. },
-                        ) => {
-                            attempts += 1;
-                            if attempts >= 80 {
-                                // ~2s of sibling-writer patience, then the
-                                // refusal surfaces honestly.
-                                return Err(authority_refused(refusal));
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(25));
-                        }
-                        Err(refusal) => return Err(authority_refused(refusal)),
-                    }
-                }
-            };
+            let mut write = authority
+                .acquire_write_if_publication(
+                    expected_publication,
+                    crate::live_index::index_lifecycle::activation::SIBLING_WRITE_WAIT,
+                )
+                .map_err(authority_refused)?;
             let receipt = write.write(relative, content).map_err(authority_refused)?;
             write.finish_committed(receipt).map_err(authority_refused)?;
         }
