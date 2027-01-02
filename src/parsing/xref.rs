@@ -340,6 +340,8 @@ const KOTLIN_XREF_QUERY: &str = r#"
 ; Function/method calls: foo() or obj.method()
 (call_expression (simple_identifier) @ref.call)
 (navigation_expression (simple_identifier) @ref.method_call)
+(call_expression
+  (navigation_expression (navigation_suffix (simple_identifier) @ref.method_call)))
 
 ; Import directives
 (import_header (identifier) @ref.import)
@@ -995,12 +997,12 @@ fn extract_python_string_type_refs(
     out
 }
 
-/// Same-file free functions passed as values (`v.is_some_and(target)`).
+/// Same-file or imported free functions used as values (`v.is_some_and(target)`).
 ///
 /// `batch_rename` rewrites every hit, so anything doubtful is dropped: a name
 /// that the enclosing function also uses anywhere other than as a callee or a
 /// passed value may be a local binding there. Attributes, `macro_rules!`,
-/// `use` declarations, imported names and module names never count.
+/// `use` declarations and module names never count.
 fn extract_rust_fn_value_refs(
     root: &Node,
     source: &str,
@@ -1043,11 +1045,40 @@ fn extract_rust_fn_value_refs(
                     mod_names.insert(name);
                 }
                 "scoped_identifier" => {}
-                "call_expression" | "generic_function" if field == Some("function") => {}
-                "arguments" | "array_expression" | "tuple_expression" => {
+                "call_expression" if field == Some("function") => {}
+                "generic_function" if field == Some("function") => {
+                    let called = ancestors
+                        .iter()
+                        .nth_back(1)
+                        .is_some_and(|outer| outer.kind() == "call_expression");
+                    if !called {
+                        passed.push((scope, name, node));
+                    }
+                }
+                "arguments"
+                | "array_expression"
+                | "tuple_expression"
+                | "return_expression"
+                | "reference_expression"
+                | "parenthesized_expression"
+                | "block"
+                | "shorthand_field_initializer" => {
                     passed.push((scope, name, node));
                 }
-                "field_initializer" | "let_declaration" if field == Some("value") => {
+                "field_initializer"
+                | "let_declaration"
+                | "static_item"
+                | "const_item"
+                | "match_arm"
+                | "type_cast_expression"
+                    if field == Some("value") =>
+                {
+                    passed.push((scope, name, node));
+                }
+                "assignment_expression" if field == Some("right") => {
+                    passed.push((scope, name, node));
+                }
+                "closure_expression" if field == Some("body") => {
                     passed.push((scope, name, node));
                 }
                 "token_tree" if after.starts_with('(') => {}
@@ -1092,9 +1123,10 @@ fn extract_rust_fn_value_refs(
     passed
         .into_iter()
         .filter(|(scope, name, _)| {
-            fn_names.contains(name)
+            // Declared here or imported; both at once says nothing about which.
+            fn_names.contains(name) != imported.contains(name)
+                && name.starts_with(|c: char| c.is_lowercase() || c == '_')
                 && !mod_names.contains(name)
-                && !imported.contains(name)
                 && !doubtful.contains(&(*scope, *name))
         })
         .filter_map(|(_, name, node)| {
@@ -2507,10 +2539,26 @@ fn unrelated(foo: u32) -> u32 {
             "let f = port;",
             "S { x: port };",
             "map([port, other]);",
+            "return port;",
+            "let f = &port;",
+            "let f = (port);",
+            "let f = port as fn();",
+            "let f = S { port };",
+            "f = port;",
+            "match x { 1 => port, _ => other }",
+            "v.map(|_| port);",
+            "v.map(port::<u32>);",
+            "port",
         ] {
             let source = format!("fn port() {{}}\nfn run() {{ {body} }}\n");
             assert_eq!(value_uses(&source, "port"), 1, "{body}");
         }
+        for item in ["static", "const"] {
+            let source = format!("fn port() {{}}\n{item} F: fn() = port;\n");
+            assert_eq!(value_uses(&source, "port"), 1, "{item}");
+        }
+        let called = "fn port<T>() {}\nfn run() { port::<u32>(); }\n";
+        assert_eq!(value_uses(called, "port"), 0);
     }
 
     #[test]
@@ -2535,6 +2583,11 @@ fn unrelated(foo: u32) -> u32 {
             "assert!(v.map(|port| listen(port)));",
             "m! { let (port, b) = c; listen(port) }",
             "let Config { port } = c; assert!(listen(port));",
+            "let port = 1; S { port };",
+            "if let Some(port) = c { return port; }",
+            "for port in c { x = port; }",
+            "v.map(|port| port);",
+            "match c { port => port }",
         ] {
             let source = format!("fn port() {{}}\nfn run() {{ {body} }}\n");
             assert_eq!(value_uses(&source, "port"), 0, "{body}");
@@ -2542,9 +2595,17 @@ fn unrelated(foo: u32) -> u32 {
     }
 
     #[test]
-    fn test_rust_fn_value_ref_ignores_imported_and_module_names() {
+    fn test_rust_fn_value_ref_counts_imported_functions() {
+        let used = "use a::port;\nfn run() { listen(port); }\n";
+        assert_eq!(value_uses(used, "port"), 1);
+        let local = "use a::port;\nfn run(port: u32) { listen(port); }\n";
+        assert_eq!(value_uses(local, "port"), 0);
+    }
+
+    #[test]
+    fn test_rust_fn_value_ref_ignores_ambiguous_and_module_names() {
         for source in [
-            "use a::port;\nfn run() { listen(port); }\n",
+            "use a::port;\nfn port() {}\nfn run() { listen(port); }\n",
             "mod port {}\nfn port() {}\nfn run() { listen(port); }\n",
         ] {
             assert_eq!(value_uses(source, "port"), 0, "{source}");
@@ -3433,6 +3494,18 @@ public class PacketsController
             "should have at least one Call ref, refs: {:?}",
             refs
         );
+    }
+
+    #[test]
+    fn test_kotlin_method_call_ref() {
+        let source = "fun f(s: String) { s.shout(); s?.shout(); \"x\".shout(); s.size }";
+        let (refs, _) = parse_and_extract(source, LanguageId::Kotlin);
+        let calls = |name: &str| {
+            refs.iter()
+                .filter(|r| r.kind == ReferenceKind::Call && r.name == name)
+                .count()
+        };
+        assert_eq!((calls("shout"), calls("size")), (3, 0), "{refs:?}");
     }
 
     #[test]

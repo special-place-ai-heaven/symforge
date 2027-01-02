@@ -1390,7 +1390,7 @@ use crate::index_lifecycle::guidance::reference_read::merge_qualified_usages_int
 
 use crate::index_lifecycle::guidance::reference_read::{
     drop_test_file_implementations, drop_test_file_references, no_implementations_line,
-    text_search_fallback_note,
+    record_unproven_uses, text_search_fallback_note, unproven_uses_note,
 };
 
 use crate::index_lifecycle::guidance::reference_read::implementations_parse_state_for_paths;
@@ -7608,13 +7608,23 @@ impl SymForgeServer {
                             kind_filter,
                         )
                         .map(|mut refs| {
+                            let unproven = guard.split_unproven_uses(
+                                path,
+                                &input.name,
+                                input.symbol_kind.as_deref(),
+                                input.symbol_line,
+                                kind_filter,
+                                &mut refs,
+                            );
                             let excluded = drop_test_file_references(
                                 &guard,
                                 input.include_tests,
                                 &mut refs,
                                 &mut Vec::new(),
                             );
-                            build(&refs, excluded)
+                            let mut view = build(&refs, excluded);
+                            record_unproven_uses(&mut view, &guard, input.include_tests, unproven);
+                            view
                         }),
                     HashSet::new(),
                     Vec::new(),
@@ -7880,6 +7890,9 @@ impl SymForgeServer {
                             tr.files.len(),
                         ));
                     }
+                }
+                if let Some(note) = unproven_uses_note(&view, &input.name) {
+                    output.push_str(&note);
                 }
 
                 // Tier-2 honesty sweep (dogfood #1): the disclosure rides the

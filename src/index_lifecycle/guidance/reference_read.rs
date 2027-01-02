@@ -740,7 +740,12 @@ pub(crate) fn find_references_completeness_label(
         ""
     };
     if omitted_refs == 0 && omitted_files == 0 {
-        return format!("full for current scope{recall_caveat}");
+        let scope = if view.unproven_uses.is_empty() && view.unlinked_uses == 0 {
+            "full for current scope"
+        } else {
+            "partial; same-name uses not tied to this definition (see below)"
+        };
+        return format!("{scope}{recall_caveat}");
     }
     let mut parts = vec!["truncated by result cap".to_string()];
     if omitted_refs > 0 {
@@ -882,6 +887,64 @@ fn no_references_line(view: &FindReferencesView, name: &str) -> String {
             tests_excluded_clause(dropped, "reference")
         ),
     }
+}
+
+pub(crate) fn record_unproven_uses(
+    view: &mut FindReferencesView,
+    index: &LiveIndex,
+    include_tests: Option<bool>,
+    mut unproven: crate::live_index::query::UnprovenUses<'_>,
+) {
+    for refs in [&mut unproven.uses, &mut unproven.unlinked] {
+        drop_test_file_references(index, include_tests, refs, &mut Vec::new());
+    }
+    view.unproven_uses = unproven
+        .uses
+        .iter()
+        .map(|(path, reference)| ((*path).to_owned(), reference.line_range.0 + 1))
+        .collect();
+    view.unlinked_uses = unproven.unlinked.len();
+}
+
+pub(crate) fn unproven_uses_note(view: &FindReferencesView, name: &str) -> Option<String> {
+    let notes = unproven_notes(&view.unproven_uses, view.unlinked_uses, name, 5);
+    (!notes.is_empty()).then(|| {
+        format!(
+            "\n\nNote: {} Call without `path` to list every use of the name.",
+            notes.join(" ")
+        )
+    })
+}
+
+pub(crate) fn unproven_notes(
+    uses: &[(String, u32)],
+    unlinked: usize,
+    name: &str,
+    shown: usize,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    if !uses.is_empty() {
+        let sites = uses
+            .iter()
+            .take(shown)
+            .map(|(path, line)| format!("{path}:{line}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = match uses.len().saturating_sub(shown) {
+            0 => String::new(),
+            more => format!(", … (+{more} more)"),
+        };
+        notes.push(format!(
+            "{} more use(s) of \"{name}\" could not be tied to this definition or ruled out: {sites}{more}.",
+            uses.len()
+        ));
+    }
+    if unlinked > 0 {
+        notes.push(format!(
+            "{unlinked} more call(s) of \"{name}\" on receivers of unknown type, in files with no link to this definition, are left out."
+        ));
+    }
+    notes
 }
 
 pub(crate) fn text_search_fallback_note(

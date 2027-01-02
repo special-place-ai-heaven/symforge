@@ -560,6 +560,247 @@ fn csharp_namespace_in_scope(
         .any(|s| s == ns)
 }
 
+/// Same-name uses a `path`-scoped query could neither tie to its symbol nor rule out.
+#[derive(Default)]
+pub(crate) struct UnprovenUses<'a> {
+    pub(crate) uses: Vec<(&'a str, &'a ReferenceRecord)>,
+    /// Calls on a receiver in files with no link to the symbol.
+    pub(crate) unlinked: Vec<(&'a str, &'a ReferenceRecord)>,
+}
+
+/// A Kotlin call on a receiver other than `this`.
+fn is_unproven_kotlin_call(file: &IndexedFile, reference: &ReferenceRecord) -> bool {
+    if file.language != LanguageId::Kotlin || reference.kind != ReferenceKind::Call {
+        return false;
+    }
+    let receiver = file
+        .content
+        .get(..reference.byte_range.0 as usize)
+        .and_then(|before| before.trim_ascii_end().strip_suffix(b"."))
+        // `0..count()` is a range, not a receiver.
+        .filter(|before| !before.ends_with(b"."));
+    receiver.is_some_and(|receiver| {
+        receiver
+            .trim_ascii_end()
+            .strip_suffix(b"this")
+            .is_none_or(|before| {
+                before
+                    .last()
+                    .is_some_and(|&byte| is_ident_byte(byte) || !byte.is_ascii() || byte == b'.')
+            })
+    })
+}
+
+/// Whether the Rust use `reference` of `name` could be the symbol in `container`,
+/// which declares or implements `target_trait`.
+fn is_possible_rust_use(
+    ref_file: &IndexedFile,
+    reference: &ReferenceRecord,
+    name: &str,
+    container: Option<&(String, bool)>,
+    target_trait: Option<&str>,
+    modules: &HashMap<String, Vec<&IndexedFile>>,
+) -> bool {
+    if !matches!(
+        reference.kind,
+        ReferenceKind::Call | ReferenceKind::ValueUse
+    ) {
+        return false;
+    }
+    let by_receiver = is_receiver_method_call(ref_file, reference);
+    let used = reference.qualified_name.as_deref().unwrap_or(name);
+    let owner = used
+        .rsplit_once("::")
+        .map(|(owner, _)| owner.rsplit("::").next().unwrap_or(owner));
+    if let Some((target_type, generic)) = container {
+        // A trait or a type parameter as qualifier reaches any implementation.
+        let through_trait = || {
+            let (Some(owner), Some(target_trait)) = (owner, target_trait) else {
+                return false;
+            };
+            let owner = ref_file.alias_map.get(owner).map_or(owner, String::as_str);
+            target_trait
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|word| word == owner)
+                || is_rust_type_parameter(ref_file, reference, owner)
+        };
+        return !matches!(
+            classify_call_receiver(ref_file, reference, target_type, *generic),
+            ReceiverCheck::Contradicted
+        ) || through_trait();
+    }
+    if by_receiver || owner.is_some_and(|owner| owner.starts_with(char::is_uppercase)) {
+        return false;
+    }
+    let leads = |path: &str, at: &ReferenceRecord| {
+        let root = path.split("::").next();
+        !matches!(root, Some("std" | "core" | "alloc"))
+            && rust_path_may_reexport(ref_file, at, path, modules)
+    };
+    if let Some(external) = used.strip_prefix("::") {
+        return leads(external, reference);
+    }
+    let first = used.split("::").next().unwrap_or(used);
+    let rest = &used[first.len()..];
+    let original = ref_file.alias_map.get(first);
+    let root = original.map_or(first, String::as_str);
+    let contains = |outer: (u32, u32), inner: (u32, u32)| outer.0 <= inner.0 && inner.1 <= outer.1;
+    let enclosing = super::disambiguation::inline_modules(ref_file, reference.byte_range);
+    let globs = rust_globs(ref_file);
+    // An item is visible in its own module and function only; `use super::*`
+    // adds what the module around declares.
+    for depth in (0..=enclosing.len()).rev() {
+        let visible = |range: (u32, u32)| {
+            super::disambiguation::inline_modules(ref_file, range) == enclosing[..depth]
+                && ref_file
+                    .symbols
+                    .iter()
+                    .filter(|outer| {
+                        matches!(outer.kind, SymbolKind::Function | SymbolKind::Method)
+                            && outer.byte_range != range
+                            && contains(outer.byte_range, range)
+                    })
+                    .all(|outer| contains(outer.byte_range, reference.byte_range))
+        };
+        let mut imports = ref_file
+            .references
+            .iter()
+            .filter(|import| import.kind == ReferenceKind::Import && visible(import.byte_range))
+            .filter_map(|import| {
+                let path = import.qualified_name.as_deref().unwrap_or(&import.name);
+                let path = path.strip_suffix("::self").unwrap_or(path);
+                (path.rsplit("::").next() == Some(root)).then_some((import, path))
+            })
+            .peekable();
+        if imports.peek().is_some() {
+            return imports.any(|(import, path)| leads(&format!("{path}{rest}"), import));
+        }
+        let declares = |kind: SymbolKind, name: &str| {
+            ref_file.symbols.iter().any(|symbol| {
+                symbol.kind == kind
+                    && symbol.name == name
+                    && visible(symbol.byte_range)
+                    && enclosing_container_type(ref_file, symbol).is_none()
+            })
+        };
+        if rest.is_empty() {
+            if declares(SymbolKind::Function, name) {
+                return false;
+            }
+        } else if declares(SymbolKind::Module, first) {
+            let up = "super::".repeat(enclosing.len() - depth);
+            return leads(&format!("self::{up}{used}"), reference);
+        }
+        if !globs.contains(&"super") {
+            break;
+        }
+    }
+    if rest.is_empty() {
+        return globs.iter().any(|path| *path != "super");
+    }
+    original.is_some() || leads(used, reference)
+}
+
+/// Whether an item around `reference` declares the type parameter `name`.
+fn is_rust_type_parameter(file: &IndexedFile, reference: &ReferenceRecord, name: &str) -> bool {
+    file.symbols.iter().any(|item| {
+        let keyword = match item.kind {
+            SymbolKind::Function | SymbolKind::Method => "fn ",
+            SymbolKind::Impl => "impl",
+            SymbolKind::Trait => "trait ",
+            _ => return false,
+        };
+        if item.byte_range.0 > reference.byte_range.0 || reference.byte_range.1 > item.byte_range.1
+        {
+            return false;
+        }
+        let source = file
+            .content
+            .get(item.byte_range.0 as usize..item.byte_range.1 as usize)
+            .map(String::from_utf8_lossy)
+            .unwrap_or_default();
+        let header = source.split('{').next().unwrap_or_default();
+        let Some(parameters) = header.split_once(keyword).and_then(|(_, rest)| {
+            rest.trim_start()
+                .trim_start_matches(|c: char| c.is_alphanumeric() || c == '_')
+                .strip_prefix('<')
+        }) else {
+            return false;
+        };
+        let mut depth = 0usize;
+        let mut previous = ' ';
+        let mut starts = true;
+        for (at, c) in parameters.char_indices() {
+            if starts && !c.is_whitespace() {
+                starts = false;
+                let declared = parameters[at..]
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .next();
+                if declared == Some(name) {
+                    return true;
+                }
+            }
+            match c {
+                '<' | '(' | '[' => depth += 1,
+                '>' if previous == '-' => {}
+                '>' | ')' | ']' if depth == 0 => break,
+                '>' | ')' | ']' => depth -= 1,
+                ',' if depth == 0 => starts = true,
+                _ => {}
+            }
+            previous = c;
+        }
+        false
+    })
+}
+
+/// The path step before each `::*` in `file`; the index keeps no glob imports.
+fn rust_globs(file: &IndexedFile) -> Vec<&str> {
+    let text = std::str::from_utf8(&file.content).unwrap_or_default();
+    text.match_indices("::*")
+        .map(|(at, _)| {
+            let before = &text[..at];
+            let head = before.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_');
+            let step = &before[head.len()..];
+            let at = at as u32;
+            // `super::super::*`, or `super::*` outside an inline module, opens
+            // a module of another file.
+            if step == "super"
+                && (head.ends_with("::")
+                    || super::disambiguation::inline_modules(file, (at, at + 1)).is_empty())
+            {
+                ""
+            } else {
+                step
+            }
+        })
+        .collect()
+}
+
+/// Whether the module that `path`, written at `reference` in `file`, names could
+/// pass on a function of another module. A module the index cannot find could.
+fn rust_path_may_reexport(
+    file: &IndexedFile,
+    reference: &ReferenceRecord,
+    path: &str,
+    modules: &HashMap<String, Vec<&IndexedFile>>,
+) -> bool {
+    let absolute = super::disambiguation::resolve_rust_relative_path(file, reference, path)
+        .unwrap_or_else(|| path.to_string());
+    let Some((module, leaf)) = absolute.rsplit_once("::") else {
+        return true;
+    };
+    modules.get(module).is_none_or(|files| {
+        files.iter().any(|file| {
+            !rust_globs(file).is_empty()
+                || file
+                    .references
+                    .iter()
+                    .any(|import| import.kind == ReferenceKind::Import && import.name == leaf)
+        })
+    })
+}
+
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -2012,6 +2253,10 @@ pub struct FindReferencesView {
     pub target_candidates: Vec<ReferenceTargetCandidateView>,
     pub target_indexed_file_parse_coverage_complete: bool,
     pub test_references_excluded: Option<usize>,
+    /// Same-name uses a `path`-scoped query could not tie to its symbol.
+    pub unproven_uses: Vec<(String, u32)>,
+    /// How many more were left out: receiver calls in files with no link to it.
+    pub unlinked_uses: usize,
 }
 
 /// One entry in an implementations-mode `find_references` result.
@@ -3223,6 +3468,116 @@ impl LiveIndex {
         }
     }
 
+    /// Same-name Rust uses that are not in `exact` and are not shown
+    /// by their own text to mean something else. Kotlin calls on a receiver other
+    /// than `this` move here out of `exact`: their type is not known.
+    pub(crate) fn split_unproven_uses<'a>(
+        &'a self,
+        path: &str,
+        name: &str,
+        symbol_kind: Option<&str>,
+        symbol_line: Option<u32>,
+        kind_filter: Option<ReferenceKind>,
+        exact: &mut Vec<(&str, &ReferenceRecord)>,
+    ) -> UnprovenUses<'a> {
+        let mut unproven = UnprovenUses::default();
+        let Some(file) = self.get_file(path) else {
+            return unproven;
+        };
+        let SymbolSelectorMatch::Selected(_, target) =
+            resolve_symbol_selector(file, name, symbol_kind, symbol_line)
+        else {
+            return unproven;
+        };
+        let kotlin = file.language == LanguageId::Kotlin;
+        let callable = matches!(target.kind, SymbolKind::Function | SymbolKind::Method);
+        if !kotlin && !(file.language == LanguageId::Rust && callable) {
+            return unproven;
+        }
+        let container = enclosing_container_type(file, target);
+        let linked: HashSet<&str> = self
+            .find_dependents_for_file(path)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        let target_trait = file
+            .symbols
+            .iter()
+            .filter(|outer| {
+                matches!(outer.kind, SymbolKind::Trait | SymbolKind::Impl)
+                    && outer.byte_range.0 <= target.byte_range.0
+                    && target.byte_range.1 <= outer.byte_range.1
+            })
+            .max_by_key(|outer| outer.byte_range.0)
+            .and_then(|outer| match outer.kind {
+                SymbolKind::Trait => Some(outer.name.as_str()),
+                _ => outer.name.rsplit_once(" for ").map(|(left, _)| left),
+            });
+        let mut modules: HashMap<String, Vec<&IndexedFile>> = HashMap::new();
+        if !kotlin {
+            for (path, file) in self.all_files() {
+                if file.language == LanguageId::Rust
+                    && let Some(module) = resolve_module_path(path, &file.language)
+                {
+                    modules.entry(module).or_default().push(file);
+                }
+            }
+        }
+        let has_link = |ref_path: &str, ref_file: &IndexedFile| {
+            ref_path == path
+                || linked.contains(ref_path)
+                || container.as_ref().is_none_or(|(target_type, generic)| {
+                    file_mentions_type_token(ref_file, target_type, *generic)
+                })
+        };
+        let known: HashSet<_> = exact
+            .iter()
+            .map(|(path, reference)| (path.to_string(), reference.byte_range))
+            .collect();
+        if kotlin {
+            exact.retain(|(ref_path, reference)| {
+                self.get_file(ref_path)
+                    .is_none_or(|file| !is_unproven_kotlin_call(file, reference))
+            });
+        }
+        let mut uses = self.find_references_for_name(name, kind_filter, false);
+        uses.sort_by_key(|(path, reference)| (*path, reference.byte_range));
+        for (ref_path, reference) in uses {
+            let Some(ref_file) = self
+                .get_file(ref_path)
+                .filter(|ref_file| ref_file.language == file.language)
+            else {
+                continue;
+            };
+            let listed = known.contains(&(ref_path.to_string(), reference.byte_range));
+            let (possible, by_receiver) = if kotlin {
+                (is_unproven_kotlin_call(ref_file, reference), !listed)
+            } else {
+                (
+                    !listed
+                        && is_possible_rust_use(
+                            ref_file,
+                            reference,
+                            name,
+                            container.as_ref(),
+                            target_trait,
+                            &modules,
+                        ),
+                    is_receiver_method_call(ref_file, reference),
+                )
+            };
+            if !possible {
+                continue;
+            }
+            if by_receiver && !has_link(ref_path, ref_file) {
+                unproven.unlinked.push((ref_path, reference));
+            } else {
+                unproven.uses.push((ref_path, reference));
+            }
+        }
+        unproven
+    }
+
     pub(super) fn collect_exact_symbol_references<'a>(
         &'a self,
         path: &'a str,
@@ -3489,6 +3844,15 @@ impl LiveIndex {
             if let Some(conf) = evaluate_cross_file(ref_path, ref_record) {
                 seen.insert(key);
                 refs.push((ref_path, ref_record, conf));
+            }
+        }
+
+        for (ref_path, reference, confidence) in &mut refs {
+            if self
+                .get_file(ref_path)
+                .is_some_and(|file| is_unproven_kotlin_call(file, reference))
+            {
+                *confidence = "heuristic_receiver";
             }
         }
 
@@ -3783,6 +4147,8 @@ impl LiveIndex {
             target_candidates: visible_target_candidates,
             target_indexed_file_parse_coverage_complete,
             test_references_excluded: None,
+            unproven_uses: Vec::new(),
+            unlinked_uses: 0,
         }
     }
 
@@ -8498,6 +8864,195 @@ impl Actor for MyActor {
             make_file_with_refs_and_content(path, LanguageId::Rust, source, references, symbols);
         file.alias_map = alias_map;
         file
+    }
+
+    #[test]
+    fn test_unproven_rust_uses_are_those_neither_tied_nor_refuted() {
+        let target = "pub struct H;\nimpl H { pub fn offers(&self) -> bool { true } }\npub fn free() {}\npub fn make() {}\n";
+        let link = "use crate::h::make;\nfn a() -> bool { make().offers() }\n";
+        let library = "use std::mem::free;\nfn s() { free(); std::fs::free(); }\n";
+        let user = "fn a(w: &W) -> bool { w.inner().offers() }\nfn b() { O::offers(&O); }\nfn c() { prelude::free(); }\nfn d(w: &W) { w.free(); O::free(); }\n";
+        let own = "fn free() {}\nfn e() { free(); }\n";
+        let index = make_index(
+            vec![
+                ("src/h.rs", make_parsed_rust_file("src/h.rs", target)),
+                ("src/user.rs", make_parsed_rust_file("src/user.rs", user)),
+                ("src/own.rs", make_parsed_rust_file("src/own.rs", own)),
+                ("src/link.rs", make_parsed_rust_file("src/link.rs", link)),
+                (
+                    "src/library.rs",
+                    make_parsed_rust_file("src/library.rs", library),
+                ),
+            ],
+            false,
+        );
+        for (name, site) in [("offers", ("src/link.rs", 1)), ("free", ("src/user.rs", 2))] {
+            let mut exact = index
+                .find_exact_references_for_symbol("src/h.rs", name, None, None, None)
+                .unwrap();
+            let unproven =
+                index.split_unproven_uses("src/h.rs", name, None, None, None, &mut exact);
+            let uses: Vec<_> = unproven
+                .uses
+                .iter()
+                .map(|(path, reference)| (*path, reference.line_range.0))
+                .collect();
+            assert_eq!(uses, [site], "{name}");
+            assert_eq!(unproven.unlinked.len(), usize::from(name == "offers"));
+        }
+    }
+
+    #[test]
+    fn test_rust_uses_that_resolve_to_another_module_are_ruled_out() {
+        let sources = [
+            ("src/a.rs", "pub fn run() {}\n"),
+            ("src/own.rs", "fn f() { self::run(); }\n"),
+            ("src/bare.rs", "fn f() { run(); }\n"),
+            ("src/b.rs", "pub fn run() {}\n"),
+            ("src/other.rs", "use crate::b;\nfn f() { b::run(); }\n"),
+            ("src/named.rs", "use crate::b::run;\nfn f() { run(); }\n"),
+            ("src/hub.rs", "pub use crate::a::run;\n"),
+            (
+                "src/scoped.rs",
+                "use crate::hub::*;\nfn main() { run(); }\nmod tests {\n    use crate::b::run;\n    fn t() { run(); }\n}\n",
+            ),
+            (
+                "src/shadow.rs",
+                "use crate::hub::*;\nfn main() { run(); }\nmod tests { fn run() {} }\n",
+            ),
+            (
+                "src/outer.rs",
+                "fn run() {}\nmod tests {\n    use super::*;\n    fn t() { run(); }\n}\n",
+            ),
+            ("src/glob.rs", "use crate::hub::*;\nfn f() { run(); }\n"),
+            ("src/up/mod.rs", "use crate::hub::run;\n"),
+            ("src/up/down.rs", "use super::*;\nfn f() { run(); }\n"),
+            (
+                "src/through.rs",
+                "use crate::hub;\nfn f() { hub::run(); }\n",
+            ),
+        ];
+        let files = sources
+            .iter()
+            .map(|(path, source)| (*path, make_parsed_rust_file(path, source)))
+            .collect();
+        let index = make_index(files, false);
+        let mut exact = index
+            .find_exact_references_for_symbol("src/a.rs", "run", None, None, None)
+            .unwrap();
+        let unproven = index.split_unproven_uses("src/a.rs", "run", None, None, None, &mut exact);
+        let paths: Vec<&str> = unproven.uses.iter().map(|(path, _)| *path).collect();
+        assert_eq!(
+            paths,
+            [
+                "src/glob.rs",
+                "src/scoped.rs",
+                "src/shadow.rs",
+                "src/through.rs",
+                "src/up/down.rs"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_trait_and_type_parameter_qualifiers_are_unproven() {
+        let sources = [
+            ("src/shape.rs", "pub trait Shape { fn area(&self) {} }\n"),
+            (
+                "src/sq.rs",
+                "pub struct Sq;\nimpl Shape for Sq { fn area(&self) {} }\nimpl Sq { fn own() {} }\n",
+            ),
+            (
+                "src/uses.rs",
+                "fn f<T: Shape>() { T::area(); T::own(); }\nfn g(sq: Sq) { Shape::area(&sq); }\nfn h() { Other::area(); }\n",
+            ),
+        ];
+        let files = sources
+            .iter()
+            .map(|(path, source)| (*path, make_parsed_rust_file(path, source)))
+            .collect();
+        let index = make_index(files, false);
+        for (path, name, expected) in [
+            ("src/shape.rs", "area", vec![0, 1]),
+            ("src/sq.rs", "area", vec![0, 1]),
+            ("src/sq.rs", "own", vec![]),
+        ] {
+            let mut exact = index
+                .find_exact_references_for_symbol(path, name, None, None, None)
+                .unwrap();
+            let unproven = index.split_unproven_uses(path, name, None, None, None, &mut exact);
+            let lines: Vec<u32> = unproven
+                .uses
+                .iter()
+                .map(|(_, reference)| reference.line_range.0)
+                .collect();
+            assert_eq!(lines, expected, "{path} {name}");
+        }
+    }
+
+    #[test]
+    fn test_untied_rust_uses_in_the_own_file_are_counted() {
+        let source = "struct H { next: Box<H> }\nimpl H {\n    fn offers(&self) -> bool {\n        self.next.offers()\n    }\n}\n";
+        let parsed = crate::parsing::process_file("src/h.rs", source.as_bytes(), LanguageId::Rust);
+        let file = IndexedFile::from_parse_result(parsed, source.as_bytes().to_vec());
+        let index = make_index(vec![("src/h.rs", file)], false);
+        let mut exact = index
+            .find_exact_references_for_symbol("src/h.rs", "offers", None, None, None)
+            .unwrap();
+        let unproven =
+            index.split_unproven_uses("src/h.rs", "offers", None, None, None, &mut exact);
+        assert_eq!(exact.len() + unproven.uses.len(), 1);
+    }
+
+    #[test]
+    fn test_rust_library_paths_follow_the_imports_of_the_file() {
+        for (source, path, library) in [
+            (
+                "use crate::core;\nfn f() { core::run(); }\n",
+                "core::run",
+                false,
+            ),
+            ("mod core;\nfn f() { core::run(); }\n", "core::run", false),
+            ("fn f() { core::run(); }\n", "core::run", true),
+            (
+                "use std::mem;\nfn f() { mem::take(); }\n",
+                "mem::take",
+                true,
+            ),
+            (
+                "use crate::core;\nfn f() { ::core::run(); }\n",
+                "::core::run",
+                true,
+            ),
+        ] {
+            let file = make_parsed_rust_file("src/a.rs", source);
+            let call = file
+                .references
+                .iter()
+                .find(|reference| reference.kind == ReferenceKind::Call)
+                .unwrap();
+            assert_eq!(call.qualified_name.as_deref(), Some(path), "{source}");
+            let possible =
+                super::is_possible_rust_use(&file, call, &call.name, None, None, &HashMap::new());
+            assert_eq!(possible, !library, "{source}");
+        }
+    }
+
+    #[test]
+    fn test_kotlin_receiver_calls_are_unproven_unless_on_this() {
+        let source = "class Conn {\n    fun close() {}\n    fun a() { this.close() }\n    fun b() { close() }\n    fun c(s: Stream) { s.close() }\n    fun d(s: Stream) { s?.close() }\n}\n";
+        let parsed = crate::parsing::process_file("Conn.kt", source.as_bytes(), LanguageId::Kotlin);
+        let file = IndexedFile::from_parse_result(parsed, source.as_bytes().to_vec());
+        let index = make_index(vec![("Conn.kt", file)], false);
+        let mut exact = index
+            .find_exact_references_for_symbol("Conn.kt", "close", None, None, None)
+            .unwrap();
+        let unproven = index.split_unproven_uses("Conn.kt", "close", None, None, None, &mut exact);
+        let lines = |refs: &[(&str, &ReferenceRecord)]| -> Vec<u32> {
+            refs.iter().map(|(_, r)| r.line_range.0).collect()
+        };
+        assert_eq!(lines(&exact), [2, 3]);
+        assert_eq!(lines(&unproven.uses), [4, 5]);
     }
 
     #[test]

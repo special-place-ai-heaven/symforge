@@ -78,6 +78,10 @@ pub(crate) fn replacement_splice_range(
         }
         from = parts
             .iter()
+            .find(|part| part.start_byte() >= line && !part.kind().contains("comment"))
+            .map_or(from, |part| from.min(part.start_byte()));
+        from = parts
+            .iter()
             .find(|part| {
                 part.start_byte() < line
                     && lead.is_some()
@@ -1070,6 +1074,14 @@ pub(crate) fn delete_source_range(
     let start = owned_start(source, sym, sym.effective_start() as usize)?;
 
     let unit = unit(source, sym, true)?;
+    if unit.is_some_and(|(_, node)| {
+        node.parent().is_some_and(|parent| {
+            parent.kind() == "function_definition"
+                && parent.child_by_field_name("type") == Some(node)
+        })
+    }) {
+        return Err("a function's return type declares it; delete or edit that function instead");
+    }
     // `struct S { .. } s;` declares both, and neither stands without the other.
     let declared_with_type = unit.and_then(|(_, node)| {
         node.parent()
@@ -1979,6 +1991,15 @@ mod rust_insert_boundary_tests {
                 Some("template <int N> requires (N > 0) int target(int a) { neu(); }\n"),
             ),
             (
+                Cpp,
+                "template <typename T> requires requires(T t) { t.go(); } int target(int a) { old(); }\n",
+                "template <typename T> requires requires(T t) { t.go(); } int target(int a) { neu(); }",
+                Some(""),
+                Some(
+                    "template <typename T> requires requires(T t) { t.go(); } int target(int a) { neu(); }\n",
+                ),
+            ),
+            (
                 Ts,
                 "class C {\n  @Dec((a) => a > 1) target() {}\n}\n",
                 "@Dec((a) => a > 2) target() {}",
@@ -2045,6 +2066,18 @@ mod rust_insert_boundary_tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_type_declared_in_a_return_type_is_not_deleted() {
+        let source = "struct target { int old; } f(void) { return g; }\n";
+        for language in [LanguageId::C, LanguageId::Cpp] {
+            let (symbols, _, _, _, _) =
+                crate::parsing::parse_source(source, &language, false).unwrap();
+            let symbol = symbols.iter().find(|s| s.name == "target").unwrap();
+            let tree = SourceTree::new(source.as_bytes(), &language, "test");
+            assert!(build_delete(&tree, symbol, LineEnding::Lf, None).is_err());
+        }
     }
 
     #[test]

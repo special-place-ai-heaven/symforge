@@ -68,7 +68,7 @@ pub(super) fn inline_modules(file: &IndexedFile, range: (u32, u32)) -> Vec<Strin
 /// in `file` denotes: the file's module path, plus the inline `mod` blocks enclosing the
 /// reference, with one module dropped per `super`. `None` for any other qualified name
 /// (or when the file's module path cannot be derived).
-fn resolve_rust_relative_path(
+pub(super) fn resolve_rust_relative_path(
     file: &IndexedFile,
     reference: &ReferenceRecord,
     qualified_name: &str,
