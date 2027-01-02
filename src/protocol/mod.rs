@@ -3289,6 +3289,17 @@ pub(crate) fn attach_structured_output(
         .cloned();
 }
 
+/// Whether `tool` answers from the index, so its answer must say what is still
+/// unpublished. `status` is left out: it counts while it renders.
+pub(crate) fn answers_from_index(tool: &str) -> bool {
+    tool != "context_inventory"
+        && (matches!(
+            tool,
+            "symforge" | "health_compact" | "trace_symbol" | "detect_changes"
+        ) || crate::codemode::read_routes::compatibility_read_op(tool).is_some()
+            || crate::codemode::CodeToolOp::from_name(tool).is_some_and(|op| !op.is_mutating()))
+}
+
 impl SymForgeServer {
     /// The `tools/call` body behind the surface gate: argument checks, evidence,
     /// dispatch, result typing and the repeat notice. Reached from `call_tool`
@@ -3298,18 +3309,21 @@ impl SymForgeServer {
         request: rmcp::model::CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
-        let tool = request.name.as_ref();
-        if !(matches!(tool, "symforge" | "health_compact")
-            || crate::codemode::read_routes::compatibility_read_op(tool).is_some()
-            || crate::codemode::CodeToolOp::from_name(tool).is_some_and(|op| !op.is_mutating()))
-        {
+        if !answers_from_index(request.name.as_ref()) {
             return self.dispatch_checked_tool_call(request, context).await;
         }
         // Sampled before the handler loads its generation, as `read_noting_pending` does.
         let before = self.index.data_plane().pending_paths().len();
         let mut response = self.dispatch_checked_tool_call(request, context).await?;
         if let rmcp::model::CallToolResponse::Complete(result) = &mut response {
-            let count = before.max(result_status::pending_changes_in(result.meta.as_ref()));
+            // A refused argument list never reached the index.
+            let count = if result_status::observed_outcome_class(result.meta.as_ref())
+                == Some(result_status::OutcomeClass::InvalidRequest)
+            {
+                0
+            } else {
+                before.max(result_status::pending_changes_in(result.meta.as_ref()))
+            };
             if let Some(note) = crate::live_index::store::SharedIndexHandle::pending_note_for(count)
             {
                 result_status::set_pending_changes(&mut result.meta, count);
@@ -4058,9 +4072,12 @@ pub(crate) mod tests {
         spawn_project_echo_tool_server_with_policy(None, None, None, None, None).await
     }
 
-    /// Calls `explore` directly and through `code_execute` on `server`, and
-    /// checks both answers carry the catching-up note exactly once.
-    pub(crate) async fn assert_explore_says_catching_up(server: SymForgeServer) {
+    /// Runs each call on `server` and returns its text with the
+    /// `pending_changes` its project evidence carries.
+    pub(crate) async fn call_each(
+        server: SymForgeServer,
+        calls: &[(&'static str, serde_json::Value)],
+    ) -> Vec<(String, Option<u64>)> {
         use serde_json::json;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -4088,15 +4105,13 @@ pub(crate) mod tests {
         };
         let (service, ()) = tokio::join!(rmcp::serve_server(server, server_io), initialize);
         let service = service.unwrap();
-        for (tool, arguments) in [
-            ("explore", json!({"query": "ready"})),
-            ("code_execute", json!({"code": "explore(query='ready')"})),
-        ] {
+        let mut answers = Vec::new();
+        for (tool, arguments) in calls {
             let context = rmcp::service::RequestContext::new(
                 rmcp::model::RequestId::Number(2),
                 service.peer().clone(),
             );
-            let request = rmcp::model::CallToolRequestParams::new(tool)
+            let request = rmcp::model::CallToolRequestParams::new(*tool)
                 .with_arguments(arguments.as_object().unwrap().clone());
             let response = service
                 .service()
@@ -4112,16 +4127,49 @@ pub(crate) mod tests {
                 .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
                 .collect::<Vec<_>>()
                 .join("\n");
+            let pending = result.meta.as_ref().and_then(|meta| {
+                meta.0
+                    .get(result_status::PROJECT_EVIDENCE_META_KEY)?
+                    .get("pending_changes")?
+                    .as_u64()
+            });
+            answers.push((text, pending));
+        }
+        answers
+    }
+
+    /// Every route that reads the index says so once; `status` with the same
+    /// count in its evidence; answers that read nothing say nothing.
+    pub(crate) async fn assert_answers_say_catching_up(server: SymForgeServer) {
+        use serde_json::json;
+
+        let calls = [
+            ("explore", json!({"query": "ready"})),
+            ("ask", json!({"query": "who calls ready"})),
+            ("edit_plan", json!({"target": "ready"})),
+            ("health", json!({})),
+            ("get_symbol", json!({"path": "lib.rs", "name": "ready"})),
+            ("code_execute", json!({"code": "explore(query='ready')"})),
+            ("status", json!({})),
+            ("context_inventory", json!({})),
+            ("get_symbol", json!({"no_such_argument": 1})),
+        ];
+        let answers = call_each(server, &calls).await;
+        for (index, ((tool, _), (text, pending))) in calls.iter().zip(&answers).enumerate() {
+            let expected = usize::from(index < 7);
             assert_eq!(
                 text.matches("Index catching up: 1 changed").count(),
-                1,
+                expected,
                 "{tool}: {text}"
             );
+            if *tool == "status" {
+                assert_eq!(*pending, Some(1), "{text}");
+            }
         }
     }
 
     #[tokio::test]
-    async fn explore_says_while_the_index_is_catching_up() {
+    async fn index_answers_say_while_the_index_is_catching_up() {
         let project = tempfile::tempdir().unwrap();
         let root = project.path().canonicalize().unwrap();
         std::fs::write(root.join("lib.rs"), "pub fn ready() {}\n").unwrap();
@@ -4135,7 +4183,7 @@ pub(crate) mod tests {
         let index = server.index.data_plane();
         index.mark_pending(index.current_project_generation(), ["never.rs"]);
 
-        assert_explore_says_catching_up(server).await;
+        assert_answers_say_catching_up(server).await;
     }
 
     async fn spawn_project_echo_tool_server_with_evidence_project(

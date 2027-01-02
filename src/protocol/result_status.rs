@@ -223,13 +223,21 @@ pub fn record_pending_changes(count: usize) {
 }
 
 pub(crate) fn pending_changes_in(meta: Option<&MetaObject>) -> usize {
-    meta.and_then(|meta| {
-        meta.0
-            .get(PROJECT_EVIDENCE_META_KEY)?
-            .get("pending_changes")?
-            .as_u64()
-    })
-    .map_or(0, |count| count as usize)
+    let Some(meta) = meta else { return 0 };
+    let count = |evidence: &serde_json::Value| evidence.get("pending_changes")?.as_u64();
+    let total: u64 = match meta
+        .0
+        .get(PROJECT_EVIDENCE_SET_META_KEY)
+        .and_then(serde_json::Value::as_array)
+    {
+        Some(set) => set.iter().filter_map(count).sum(),
+        None => meta
+            .0
+            .get(PROJECT_EVIDENCE_META_KEY)
+            .and_then(count)
+            .unwrap_or(0),
+    };
+    total as usize
 }
 
 pub(crate) fn set_pending_changes(meta: &mut Option<MetaObject>, count: usize) {
@@ -240,6 +248,19 @@ pub(crate) fn set_pending_changes(meta: &mut Option<MetaObject>, count: usize) {
     {
         evidence.insert("pending_changes".to_owned(), count.into());
     }
+}
+
+/// Stamp each in-scope evidence entry with its own project's unpublished count.
+pub(crate) fn record_pending_by_project(counts: &[(String, usize)]) {
+    let _ = PROJECT_EVIDENCE.try_with(|cell| {
+        let mut evidence = cell.borrow_mut();
+        let ResponseEvidence { project, projects } = &mut *evidence;
+        for entry in project.iter_mut().chain(projects) {
+            if let Some((_, count)) = counts.iter().find(|(id, _)| *id == entry.project_id) {
+                entry.pending_changes = (*count > 0).then_some(*count);
+            }
+        }
+    });
 }
 
 /// Clear any previously seeded or recorded evidence in the current dispatch.

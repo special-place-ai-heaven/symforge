@@ -9566,8 +9566,10 @@ impl SymForgeServer {
         {
             trailing_lines.push(super::code_mode_tools::index_recovery_hint(Some(self)));
         }
-        trailing_lines.extend(self.index.data_plane().pending_note());
-        super::result_status::record_pending_changes(self.index.data_plane().pending_paths().len());
+        let pending = self.index.data_plane().pending_paths().len();
+        trailing_lines
+            .extend(crate::live_index::store::SharedIndexHandle::pending_note_for(pending));
+        super::result_status::record_pending_changes(pending);
         trailing_lines.push(Self::secret_dismissals_line(
             self.capture_repo_root().as_deref(),
         ));
