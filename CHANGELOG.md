@@ -48,6 +48,13 @@ AAP S14-S16 add opt-in refresh-safe snapshot reads for Graph, File, SymbolSearch
 
 `SourceRefusal::detail` and `parity::QueryRefusal::detail` return the global Git configuration problem that blocks a source, when it is known, and `None` otherwise. The `Display` text of `SourceRefusal` ends with that detail when there is one. `QueryRefusal::message`, its `Display` text, the refusal kinds and the retry advice are unchanged. `parity::API_VERSION` stays 1.
 
+## [13.4.1](https://github.com/special-place-ai-heaven/symforge/compare/v13.4.0...v13.4.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* **rename:** leave library calls that share the name alone ([#1212](https://github.com/special-place-ai-heaven/symforge/issues/1212)) ([101ce52](https://github.com/special-place-ai-heaven/symforge/commit/101ce52a54d1ec5983aa1a0384528f206bf1ffd1))
+
 ## [13.4.0](https://github.com/special-place-ai-heaven/symforge/compare/v13.3.5...v13.4.0) (2027-01-02)
 
 
