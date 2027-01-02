@@ -67,7 +67,11 @@ subsequence over lines, after the common head and tail):
   order and length of `*` runs, so renaming the key, adding `export` or editing
   text after the value keeps the value. Old and new line are paired when the text
   or separator before the run is the same, or when one line replaces one
-  line, every run is still whole and the two lines share a word;
+  line, every run is still whole and the two lines share a word. When
+  another changed line still misses a value of the same length, the pair also
+  has to be proven: the text before the run is the same as before and differs
+  from that other line's, or the new line holds all words of its old line in
+  order, and nothing points to the other line. Otherwise the write is refused;
 - a line moved whole keeps its values when exactly one deleted line matches it;
 - when two lines show the same masked text but hold different values and the
   new text keeps one and deletes the other with no kept line between them, the
