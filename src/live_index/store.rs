@@ -5404,7 +5404,19 @@ impl SharedIndexHandle {
         }
         let needs_exclusion = if let Some(absolute_path) = expected_absent_path {
             match std::fs::symlink_metadata(absolute_path) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let live = self.live.load();
+                    if let Some(root) = live.indexed_root.as_deref()
+                        && std::fs::metadata(root).is_err()
+                    {
+                        tracing::trace!(
+                            path,
+                            "rejecting file removal because the project root is unreachable"
+                        );
+                        return FencedRemoval::Rejected;
+                    }
+                    false
+                }
                 Ok(metadata) => {
                     !(expected_scout_entry.is_some() && is_excluded.is_some())
                         || metadata.file_type().is_file()

@@ -873,6 +873,9 @@ where
     let mut still_degraded = false;
     let mut delay = INITIAL_DEGRADED_DELAY;
     for attempt in 1..=MAX_DEGRADED_ATTEMPTS {
+        if root_is_unreachable(repo_root) {
+            return repaired;
+        }
         let outcome: ReconciliationAttempt = reconcile_once().into();
         repaired = repaired.saturating_add(outcome.repaired);
         deferred = outcome.deferred;
@@ -986,6 +989,12 @@ static FORCE_WATCHER_SESSION_EXIT_AFTER_ACTIVE: Mutex<Option<PathBuf>> = Mutex::
 #[cfg(test)]
 pub(crate) static AFTER_FRESH_INSTANCE_SWEEP: Mutex<Option<Box<dyn FnOnce() + Send>>> =
     Mutex::new(None);
+
+/// Nothing below an unreachable root can be read, so a missing file there is
+/// no proof of a deletion.
+fn root_is_unreachable(repo_root: &Path) -> bool {
+    std::fs::metadata(repo_root).is_err()
+}
 
 /// Create a new debouncer watching `repo_root` recursively.
 ///
@@ -1422,6 +1431,9 @@ pub async fn run_watcher_with_stop(
                 // waiting sweep covers every overflow that arrives before it
                 // scouts.
                 let overflow_queued = Arc::new(AtomicBool::new(false));
+                const ROOT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+                let mut last_root_check = Instant::now();
+                let mut root_unreachable = false;
 
                 loop {
                     if stop_token.load(Ordering::Acquire) {
@@ -1435,6 +1447,41 @@ pub async fn run_watcher_with_stop(
                             *forced = None;
                             break;
                         }
+                    }
+
+                    if last_root_check.elapsed() >= ROOT_CHECK_INTERVAL {
+                        let root = repo_root.clone();
+                        let unreachable =
+                            tokio::task::spawn_blocking(move || root_is_unreachable(&root))
+                                .await
+                                .unwrap_or(root_unreachable);
+                        last_root_check = Instant::now();
+                        if unreachable && !root_unreachable {
+                            warn!(
+                                root = %repo_root.display(),
+                                "watcher: the project root is missing or unreachable; pausing until it is back"
+                            );
+                            watcher_info.lock().state = WatcherState::Degraded;
+                        } else if root_unreachable && !unreachable {
+                            info!(
+                                root = %repo_root.display(),
+                                "watcher: the project root is back; checking every file"
+                            );
+                            if crate::live_index::index_lifecycle::activation::
+                                project_source_authority(&repo_root)
+                            .report_gap(observer)
+                            .is_err()
+                            {
+                                debug!("watcher: stale incarnation's gap report refused");
+                            }
+                            watcher_info.lock().state = WatcherState::Active;
+                            sweep_after_verify = true;
+                        }
+                        root_unreachable = unreachable;
+                    }
+                    if root_unreachable {
+                        tokio::time::sleep(Duration::from_millis(RECV_TIMEOUT_MS)).await;
+                        continue;
                     }
 
                     if sweep_after_verify
@@ -2206,6 +2253,84 @@ mod tests {
             ),
             "an unavailable watcher must not leave the index reporting Current"
         );
+    }
+
+    async fn rename_when_free(from: &Path, to: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Err(error) = std::fs::rename(from, to) {
+            assert!(Instant::now() < deadline, "rename the root: {error}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unreachable_root_pauses_the_watcher_and_keeps_the_index_until_it_is_back() {
+        let fixture = TempDir::new().unwrap();
+        let root = fixture.path().join("project");
+        let aside = fixture.path().join("aside");
+        create_test_source(&root, "src/a.rs", b"fn a() {}\n");
+        create_test_source(&root, "src/b.rs", b"fn b() {}\n");
+        let root = dunce::canonicalize(&root).unwrap();
+        let shared = crate::live_index::store::LiveIndex::load(&root).unwrap();
+        let info = Arc::new(Mutex::new(WatcherInfo::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let watcher = tokio::spawn(run_watcher_with_stop(
+            root.clone(),
+            shared.clone(),
+            Arc::clone(&info),
+            Arc::clone(&stop),
+        ));
+        wait_until("active", || info.lock().state == WatcherState::Active).await;
+
+        rename_when_free(&root, &aside).await;
+        wait_until("paused", || info.lock().state == WatcherState::Degraded).await;
+        let before = shared.published_generation().content_generation;
+        for path in ["src/a.rs", "src/b.rs"] {
+            let removal = shared.remove_file_if_absent_at_publication_fence_with_receipt(
+                path,
+                &root.join(path),
+                shared.publication_fence(),
+            );
+            assert!(matches!(
+                removal,
+                crate::live_index::store::FencedRemoval::Rejected
+            ));
+            assert!(shared.read().get_file(path).is_some(), "{path} was dropped");
+        }
+        assert_eq!(
+            shared.published_generation().content_generation,
+            before,
+            "an unreachable root must not publish once per file"
+        );
+
+        create_test_source(&aside, "src/a.rs", b"fn a_changed_while_away() {}\n");
+        std::fs::remove_file(aside.join("src/b.rs")).unwrap();
+        rename_when_free(&aside, &root).await;
+        wait_until("swept after the return", || {
+            let live = shared.read();
+            live.get_file("src/b.rs").is_none()
+                && live.get_file("src/a.rs").is_some_and(|file| {
+                    file.symbols
+                        .iter()
+                        .any(|symbol| symbol.name == "a_changed_while_away")
+                })
+        })
+        .await;
+        assert_eq!(info.lock().state, WatcherState::Active);
+
+        stop.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(5), watcher)
+            .await
+            .expect("the watcher stops")
+            .unwrap();
     }
 
     #[tokio::test]
