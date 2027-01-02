@@ -48,6 +48,19 @@ AAP S14-S16 add opt-in refresh-safe snapshot reads for Graph, File, SymbolSearch
 
 `SourceRefusal::detail` and `parity::QueryRefusal::detail` return the global Git configuration problem that blocks a source, when it is known, and `None` otherwise. The `Display` text of `SourceRefusal` ends with that detail when there is one. `QueryRefusal::message`, its `Display` text, the refusal kinds and the retry advice are unchanged. `parity::API_VERSION` stays 1.
 
+## [13.5.0](https://github.com/special-place-ai-heaven/symforge/compare/v13.4.1...v13.5.0) (2027-01-02)
+
+
+### Features
+
+* find tracked files, approve prompts beforehand, clean up after updates ([#1217](https://github.com/special-place-ai-heaven/symforge/issues/1217)) ([92b0ce7](https://github.com/special-place-ai-heaven/symforge/commit/92b0ce7f48319d7e22e8a90c120b65f7b9598f28))
+
+
+### Bug Fixes
+
+* steadier edits, honest project states and a catching-up note everywhere ([#1218](https://github.com/special-place-ai-heaven/symforge/issues/1218)) ([a228358](https://github.com/special-place-ai-heaven/symforge/commit/a2283584db91165abd3c49011ab6130500d584e0))
+* **watcher:** say while changed files are not yet published ([#1214](https://github.com/special-place-ai-heaven/symforge/issues/1214)) ([6576a96](https://github.com/special-place-ai-heaven/symforge/commit/6576a9600060b608b39512851009144b30f58b01))
+
 ## [13.4.1](https://github.com/special-place-ai-heaven/symforge/compare/v13.4.0...v13.4.1) (2027-01-02)
 
 
