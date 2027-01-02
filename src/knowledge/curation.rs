@@ -1269,6 +1269,17 @@ impl KnowledgeCurationCoordinator {
                     "Error: source_authority_refused; the policy write could not acquire the source mutation permit ({refusal:?})."
                 )
             })?;
+            if cancel.is_some_and(|signal| signal.load(Ordering::Acquire)) {
+                write.finish_no_side_effect().map_err(|refusal| {
+                    format!(
+                        "Error: source_authority_refused; the cancelled policy write could not return the source to Current ({refusal:?})."
+                    )
+                })?;
+                return Err(
+                    "Error: curation_cancelled; pending policy write requires recovery."
+                        .to_string(),
+                );
+            }
             let lease = write.begin_delegated_lease().map_err(|refusal| {
                 format!(
                     "Error: source_authority_refused; the policy write could not begin its delegated side effect ({refusal:?})."
@@ -1421,6 +1432,15 @@ impl KnowledgeCurationCoordinator {
                             );
                         }
                     };
+                    if cancel.is_some_and(|signal| signal.load(Ordering::Acquire)) {
+                        if let Err(refusal) = write.finish_no_side_effect() {
+                            return format!(
+                                "Error: source_authority_refused; the cancelled policy recovery write could not return the source to Current ({refusal:?})."
+                            );
+                        }
+                        return "Error: curation_cancelled; pending policy write requires recovery."
+                            .to_string();
+                    }
                     let lease = match write.begin_delegated_lease() {
                         Ok(lease) => lease,
                         Err(refusal) => {

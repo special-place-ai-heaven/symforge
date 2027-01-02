@@ -379,8 +379,9 @@ struct ObservationLane {
 const OBSERVATION_ACCUMULATOR_BOUND: usize = 4096;
 
 /// How long a writer waits for the write cycle that holds the source
-/// `Refreshing` before it is refused (#1109).
-pub(crate) const SIBLING_WRITE_WAIT: Duration = Duration::from_secs(10);
+/// `Refreshing` before it is refused (#1109). It stays below the time another
+/// process waits for the project's `edit.lock`, which the writer may hold.
+pub(crate) const SIBLING_WRITE_WAIT: Duration = Duration::from_secs(4);
 
 /// Dark capacity budget for the observation lane's candidate builds. Real
 /// derivation payloads (and the C8 conservation oracle) replace this.
@@ -842,9 +843,10 @@ impl ProjectSourceAuthority {
     }
 
     /// Waits up to `wait` only while an outstanding permit holds the source,
-    /// because only that state ends by itself. `Loading`, `Blocked`,
+    /// because only that state ends by itself. An `expected` publication is
+    /// gone by then, so that writer never waits. `Loading`, `Blocked`,
     /// `Stopping` and a stranded `Refreshing` without a permit refuse at once.
-    pub(crate) fn acquire_write_if_publication(
+    fn acquire_write_if_publication(
         self: &Arc<Self>,
         expected: Option<PublicationIdentity>,
         wait: Duration,
@@ -856,7 +858,7 @@ impl ProjectSourceAuthority {
                 break publication.publication();
             }
             let left = wait.saturating_sub(started.elapsed());
-            if left.is_zero() || inner.runtime.active_permits().is_drained() {
+            if expected.is_some() || left.is_zero() || inner.runtime.active_permits().is_drained() {
                 return Err(AuthorityRefusal::PhaseNotCurrent {
                     phase: inner.runtime.phase(),
                 });
@@ -2212,7 +2214,7 @@ mod write_authority_oracles {
             }
         });
         assert_eq!(
-            finished.recv_timeout(std::time::Duration::from_secs(3)),
+            finished.recv_timeout(std::time::Duration::from_millis(2500)),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout),
             "the write neither lands nor is refused while the sibling still writes"
         );
@@ -2227,6 +2229,58 @@ mod write_authority_oracles {
             std::fs::read(root.join("waited.txt")).expect("written file"),
             b"written after the wait"
         );
+    }
+
+    #[test]
+    fn a_guarded_write_is_rejected_when_the_file_changes_during_its_wait() {
+        use crate::edit_safety::atomic_write::{GuardedWriteOutcome, guarded_atomic_write_file};
+
+        let dir = tempfile::tempdir().expect("oracle root");
+        let root = dir.path().to_path_buf();
+        let path = root.join("shared.txt");
+        std::fs::write(&path, b"old").expect("seed file");
+        let state = root.join(".symforge");
+        let sibling = super::project_source_authority(&root)
+            .acquire_write()
+            .expect("grant on Current");
+        let writer = std::thread::spawn({
+            let (root, path, state) = (root.clone(), path.clone(), state.clone());
+            move || {
+                guarded_atomic_write_file(
+                    &root,
+                    Some(&crate::domain::ProjectStateDir::new(state)),
+                    &path,
+                    b"old",
+                    b"new",
+                )
+            }
+        });
+        // The tee snapshot is taken after the compare and before the wait.
+        let compared = || {
+            std::fs::read_dir(state.join("tee")).is_ok_and(|mut entries| entries.next().is_some())
+        };
+        while !compared() {
+            assert!(!writer.is_finished(), "the writer must reach its wait");
+            std::thread::yield_now();
+        }
+        std::fs::write(&path, b"external").expect("external edit");
+        sibling.finish_no_side_effect().expect("sibling returns");
+
+        let outcome = writer.join().expect("writer thread").expect("no error");
+        assert!(matches!(outcome, GuardedWriteOutcome::Rejected));
+        assert_eq!(std::fs::read(&path).expect("shared file"), b"external");
+    }
+
+    #[test]
+    fn a_write_planned_from_a_publication_does_not_wait() {
+        let dir = tempfile::tempdir().expect("oracle root");
+        let authority = ProjectSourceAuthority::for_root(dir.path());
+        let planned = authority.current_publication().expect("Current");
+        let _write = authority.acquire_write().expect("grant on Current");
+        let refusal = authority
+            .acquire_write_if_publication(Some(planned), std::time::Duration::from_secs(3600))
+            .expect_err("its publication can never become current again");
+        assert!(matches!(refusal, AuthorityRefusal::PhaseNotCurrent { .. }));
     }
 
     #[test]

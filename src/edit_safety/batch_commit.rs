@@ -304,11 +304,13 @@ impl BatchIo for ProtocolBatchIo<'_> {
     }
 
     fn write(&mut self, image: &StagedImage, bytes: &[u8]) -> Result<Self::Report, String> {
+        let before = self.read_real(image)?;
         super::atomic_write::atomic_write_file_expected(
             self.repo_root,
             self.project_state_dir,
             &image.absolute,
             Some(image.relative.as_path()),
+            Some(&before),
             bytes,
             None,
         )
@@ -320,10 +322,12 @@ impl BatchIo for ProtocolBatchIo<'_> {
     }
 
     fn write_real(&mut self, image: &StagedImage, bytes: &[u8]) -> Result<(), String> {
+        let before = self.read_real(image)?;
         super::atomic_write::atomic_write_real_bytes(
             self.repo_root,
             self.project_state_dir,
             &image.absolute,
+            Some(&before),
             bytes,
             None,
         )
