@@ -762,8 +762,13 @@ fn rust_globs(file: &IndexedFile) -> Vec<&str> {
             let before = &text[..at];
             let head = before.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_');
             let step = &before[head.len()..];
-            // `super::super::*` opens a module further out.
-            if step == "super" && head.ends_with("::") {
+            let at = at as u32;
+            // `super::super::*`, or `super::*` outside an inline module, opens
+            // a module of another file.
+            if step == "super"
+                && (head.ends_with("::")
+                    || super::disambiguation::inline_modules(file, (at, at + 1)).is_empty())
+            {
                 ""
             } else {
                 step
@@ -8920,6 +8925,8 @@ impl Actor for MyActor {
                 "fn run() {}\nmod tests {\n    use super::*;\n    fn t() { run(); }\n}\n",
             ),
             ("src/glob.rs", "use crate::hub::*;\nfn f() { run(); }\n"),
+            ("src/up/mod.rs", "use crate::hub::run;\n"),
+            ("src/up/down.rs", "use super::*;\nfn f() { run(); }\n"),
             (
                 "src/through.rs",
                 "use crate::hub;\nfn f() { hub::run(); }\n",
@@ -8941,7 +8948,8 @@ impl Actor for MyActor {
                 "src/glob.rs",
                 "src/scoped.rs",
                 "src/shadow.rs",
-                "src/through.rs"
+                "src/through.rs",
+                "src/up/down.rs"
             ]
         );
     }

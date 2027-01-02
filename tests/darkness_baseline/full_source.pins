@@ -428,7 +428,7 @@ e95940dbdd942c1bbdca1a9db187a8e3df069872cd58804ddb2e0b4af4be3e36  live_index/per
 
 e9bded0e817f58d773b483af7d58856c956096eb8f4ff71130bd3e47d7b3208f  live_index/qualified_usages.rs
 
-41fb645e540854fb510cb028215c8b766d2838cefc240531ade6c7f8acabeafb  live_index/query.rs
+25f7650049f6c18be2ce84b7838cb7084bd6ed0c2a33204d4e7a5da516d73808  live_index/query.rs
 
 b0e3a5239865a01c71bf69e363602049da021309b1b29632c65c7927075eebf4  live_index/rank_signals.rs
 
