@@ -439,6 +439,29 @@ fn same_key_values_behind_the_same_text_each_keep_their_own_value() {
 }
 
 #[test]
+fn an_edit_beside_a_token_on_the_same_line_is_written() {
+    let token = github_token(91);
+    let text = format!("fn login() -> &'static str {{ \"{token}\" }}\n");
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("login.rs");
+    std::fs::write(&path, &text).unwrap();
+    let image = served(root.path(), &path);
+    assert_no_window(&image, &token);
+
+    let edited = image.replace("fn login", "pub fn login");
+    let error = write(root.path(), &path, &edited.replacen("**", "*", 1))
+        .expect_err("a cut value is still refused");
+    assert_no_window(&error.to_string(), &token);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+    write(root.path(), &path, &edited).expect("the token is whole on its line");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        text.replace("fn login", "pub fn login")
+    );
+}
+
+#[test]
 fn short_value_after_an_edited_line_is_kept() {
     let value = synthetic(32, 20);
     let text = format!("A={value}\nB=dev\n");
@@ -1118,6 +1141,7 @@ fn write_rerouted(
         None,
         target,
         Some(std::path::Path::new("src/app.py")),
+        None,
         text.as_bytes(),
         None,
     )

@@ -263,13 +263,15 @@ fn plan_of(
         .unwrap()
 }
 
-fn wait_current(handles: &[&EmbeddedSourceHandle]) {
+fn wait_refreshed(handle: &EmbeddedSourceHandle, after: u64) {
     let until = Instant::now() + Duration::from_secs(20);
-    for handle in handles {
-        while handle.runtime_view().phase != SourceRuntimePhase::Current {
-            assert!(Instant::now() < until, "source never returned to Current");
-            std::thread::sleep(Duration::from_millis(5));
+    loop {
+        let view = handle.runtime_view();
+        if view.phase == SourceRuntimePhase::Current && view.source_version > after {
+            return;
         }
+        assert!(Instant::now() < until, "source never published its refresh");
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -320,6 +322,14 @@ fn routed_batch_commits_across_two_worktrees_and_replays_verified_post_images() 
         },
     ];
 
+    // With the disk polls parked, the refresh each commit requests is the only
+    // reload, so a source that published it stays Current for the replays.
+    let _parked = [
+        main.hold_observer_for_test(),
+        linked.hold_observer_for_test(),
+    ];
+    let main_version = main.runtime_view().source_version;
+    let linked_version = linked.runtime_view().source_version;
     let applied = main
         .apply_routed_batch_edit(&main_authority, &parts, "routed-batch-1")
         .unwrap();
@@ -339,7 +349,8 @@ fn routed_batch_commits_across_two_worktrees_and_replays_verified_post_images() 
     assert_eq!(read_lf(&fixture.linked.join("src/lib.rs")), ORIGINAL);
 
     // An identical retry replays after verifying both post-images.
-    wait_current(&[&main, &linked]);
+    wait_refreshed(&main, main_version);
+    wait_refreshed(&linked, linked_version);
     let replayed = main
         .apply_routed_batch_edit(&main_authority, &parts, "routed-batch-1")
         .unwrap();
@@ -354,7 +365,6 @@ fn routed_batch_commits_across_two_worktrees_and_replays_verified_post_images() 
         "pub fn other() -> u32 { 5 }\n",
     )
     .unwrap();
-    wait_current(&[&main, &linked]);
     match main.apply_routed_batch_edit(&main_authority, &parts, "routed-batch-1") {
         Err(EditError::Edit(EditErrorKind::ReplayConflict)) => {}
         other => panic!("tampered replay must conflict: {other:?}"),

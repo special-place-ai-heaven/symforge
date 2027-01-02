@@ -2645,6 +2645,10 @@ pub struct SharedIndexHandle {
     /// Typed freshness is kept beside the live/scout generation until Gate E
     /// folds both into the final single publication bundle.
     freshness_status: ArcSwap<FreshnessStatus>,
+    /// The number of root outages so far, and the project generation whose root
+    /// was lost in the last one. Freshness reports `ReconciliationPending` until
+    /// a complete sweep clears the generation.
+    root_unreachable: Mutex<(u64, Option<u64>)>,
     /// Serializes writers — only one mutation in flight at a time.
     write_mutex: Mutex<()>,
     /// Serializes the MCP `analyze_file_impact` path. Watcher publications and
@@ -3027,6 +3031,7 @@ impl SharedIndexHandle {
             source_exclusions: ArcSwap::new(Arc::new(discovery::SourceExclusions::default())),
             scout_plan: ArcSwapOption::new(scout_plan),
             freshness_status: ArcSwap::new(Arc::new(freshness_status)),
+            root_unreachable: Mutex::new((0, None)),
             write_mutex: Mutex::new(()),
             impact_mutex: tokio::sync::Mutex::new(()),
             publications: tokio::sync::watch::Sender::new(0),
@@ -3498,8 +3503,9 @@ impl SharedIndexHandle {
                 FileDisposition::Unreadable { .. } | FileDisposition::UnstableDuringRead
             )
         });
-        let reconciliation_pending =
-            scout_plan.is_some_and(|plan| plan.coverage == crate::domain::CoverageStatus::Degraded);
+        let reconciliation_pending = self.root_outage().is_some()
+            || scout_plan
+                .is_some_and(|plan| plan.coverage == crate::domain::CoverageStatus::Degraded);
         let snapshot_verification_failed =
             matches!(
                 &live.snapshot_verify_state,
@@ -3976,6 +3982,46 @@ impl SharedIndexHandle {
         }
         self.latch_observer_gap_locked();
         true
+    }
+
+    /// The outage the published root is marked with, if any. Each pause has its
+    /// own number.
+    pub(crate) fn root_outage(&self) -> Option<u64> {
+        let (outage, generation) = *self.root_unreachable.lock();
+        (generation == Some(self.project_generation.load(Ordering::Acquire))).then_some(outage)
+    }
+
+    /// Publish that the root of `expected_project_generation` cannot be reached.
+    /// Unlike the observer gap this is reversible.
+    pub(crate) fn mark_root_unreachable_at_generation(&self, expected_project_generation: u64) {
+        let _wg = self.write_mutex.lock();
+        if self.project_generation.load(Ordering::Acquire) != expected_project_generation {
+            return;
+        }
+        let already_marked = self.root_outage().is_some();
+        {
+            let mut mark = self.root_unreachable.lock();
+            *mark = (mark.0 + 1, Some(expected_project_generation));
+        }
+        if !already_marked {
+            self.publish_root_mark_locked();
+        }
+    }
+
+    /// A complete sweep that started after `outage` ended saw the whole root.
+    pub(crate) fn clear_root_outage(&self, outage: u64) {
+        let _wg = self.write_mutex.lock();
+        if self.root_outage() == Some(outage) {
+            self.root_unreachable.lock().1 = None;
+            self.publish_root_mark_locked();
+        }
+    }
+
+    fn publish_root_mark_locked(&self) {
+        let live = (*self.live.load_full()).clone();
+        let scout_plan = self.scout_plan.load_full();
+        self.recompute_freshness_locked(&live, scout_plan.as_deref());
+        self.swap_and_publish_retaining_content(live);
     }
 
     fn latch_observer_gap_locked(&self) {
@@ -4545,7 +4591,10 @@ impl SharedIndexHandle {
     }
 
     pub(crate) fn pending_note(&self) -> Option<String> {
-        let count = self.pending_paths().len();
+        Self::pending_note_for(self.pending_paths().len())
+    }
+
+    pub(crate) fn pending_note_for(count: usize) -> Option<String> {
         (count > 0).then(|| {
             format!(
                 "{CATCHING_UP}{count} changed path(s) not yet published; answers may miss them."
@@ -5439,7 +5488,19 @@ impl SharedIndexHandle {
         }
         let needs_exclusion = if let Some(absolute_path) = expected_absent_path {
             match std::fs::symlink_metadata(absolute_path) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let live = self.live.load();
+                    if let Some(root) = live.indexed_root.as_deref()
+                        && std::fs::metadata(root).is_err()
+                    {
+                        tracing::trace!(
+                            path,
+                            "rejecting file removal because the project root is unreachable"
+                        );
+                        return FencedRemoval::Rejected;
+                    }
+                    false
+                }
                 Ok(metadata) => {
                     !(expected_scout_entry.is_some() && is_excluded.is_some())
                         || metadata.file_type().is_file()
@@ -6107,7 +6168,17 @@ impl SharedIndexHandle {
         };
         let freshness = self.freshness_status.load_full();
         let scout_plan = self.scout_plan.load_full();
-        let manifest = capture_published_manifest(&live, scout_plan.as_deref());
+        let root_lost = || {
+            live.indexed_root
+                .as_deref()
+                .is_some_and(|root| std::fs::metadata(root).is_err())
+        };
+        let manifest = if !content_changed && self.root_outage().is_some() && root_lost() {
+            // A capture would fail. The same content keeps its last identity.
+            previous.manifest.clone()
+        } else {
+            capture_published_manifest(&live, scout_plan.as_deref())
+        };
         let temporal = self.git_temporal.load_full();
         let history_coverage = capture_history_coverage(&live, &temporal.state);
         let source = manifest

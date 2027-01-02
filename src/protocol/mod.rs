@@ -1753,15 +1753,9 @@ impl SymForgeServer {
                                      for safe HOME fallback. Restore daemon routing and retry.",
                                     selector
                                 )),
-                                Some(if has_project_topology {
-                                    // NUL cannot occur in an OS path-derived project ID or
-                                    // name. Keep this non-empty so selector normalization can
-                                    // never reinterpret an unresolved explicit selector as
-                                    // omission.
-                                    "\0unresolved-project-selector".to_string()
-                                } else {
-                                    selector.to_string()
-                                }),
+                                // The daemon decides: this client misses a project whose
+                                // `index_folder` answer was lost.
+                                Some(selector.to_string()),
                                 false,
                             ),
                         }
@@ -1958,9 +1952,7 @@ impl SymForgeServer {
         let recovery_project = {
             let client = daemon_lock.read().await;
             let project_id = expected_daemon_project_id
-                .as_deref()
-                .filter(|id| !id.starts_with('\0'))
-                .map(str::to_owned)
+                .clone()
                 .unwrap_or_else(|| client.active_project_id());
             let project_name = client.project_name_for_id(&project_id);
             (project_id, project_name)
@@ -3289,11 +3281,55 @@ pub(crate) fn attach_structured_output(
         .cloned();
 }
 
+/// Whether `tool` answers from the index, so its answer must say what is still
+/// unpublished. `status` is left out: it counts while it renders.
+/// `validate_file_syntax` refreshes the file it is asked about first.
+pub(crate) fn answers_from_index(tool: &str) -> bool {
+    !matches!(tool, "context_inventory" | "validate_file_syntax")
+        && (matches!(
+            tool,
+            "symforge" | "health_compact" | "trace_symbol" | "detect_changes"
+        ) || crate::codemode::read_routes::compatibility_read_op(tool).is_some()
+            || crate::codemode::CodeToolOp::from_name(tool).is_some_and(|op| !op.is_mutating()))
+}
+
 impl SymForgeServer {
     /// The `tools/call` body behind the surface gate: argument checks, evidence,
     /// dispatch, result typing and the repeat notice. Reached from `call_tool`
     /// after `enforce_compact_surface`, directly or through serve routing.
     pub(crate) async fn dispatch_gated_tool_call(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        if !answers_from_index(request.name.as_ref()) {
+            return self.dispatch_checked_tool_call(request, context).await;
+        }
+        // Sampled before the handler loads its generation, as `read_noting_pending` does.
+        let before = self.index.data_plane().pending_paths().len();
+        let mut response = self.dispatch_checked_tool_call(request, context).await?;
+        if let rmcp::model::CallToolResponse::Complete(result) = &mut response {
+            // A refused argument list never reached the index.
+            let count = if result_status::observed_outcome_class(result.meta.as_ref())
+                == Some(result_status::OutcomeClass::InvalidRequest)
+            {
+                0
+            } else {
+                before.max(result_status::pending_changes_in(result.meta.as_ref()))
+            };
+            if let Some(note) = crate::live_index::store::SharedIndexHandle::pending_note_for(count)
+            {
+                result_status::set_pending_changes(&mut result.meta, count);
+                // A nested call hands its count to the script, which owns the one note line.
+                if !code_mode_tools::nested_dispatch_active() {
+                    result.content.push(rmcp::model::ContentBlock::text(note));
+                }
+            }
+        }
+        Ok(response)
+    }
+
+    async fn dispatch_checked_tool_call(
         &self,
         mut request: rmcp::model::CallToolRequestParams,
         context: RequestContext<RoleServer>,
@@ -3571,7 +3607,7 @@ fn append_required_fields_hint(tool: Option<&Tool>, result: &mut rmcp::model::Ca
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::extract::{Path as AxumPath, State};
     use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -4027,6 +4063,120 @@ mod tests {
         tokio::task::JoinHandle<()>,
     ) {
         spawn_project_echo_tool_server_with_policy(None, None, None, None, None).await
+    }
+
+    /// Runs each call on `server` and returns its text with the
+    /// `pending_changes` its project evidence carries.
+    pub(crate) async fn call_each(
+        server: SymForgeServer,
+        calls: &[(&'static str, serde_json::Value)],
+    ) -> Vec<(String, Option<u64>)> {
+        use serde_json::json;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (reader, mut writer) = tokio::io::split(client_io);
+        let mut lines = BufReader::new(reader).lines();
+        let initialize = async {
+            let request = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "fixture", "version": "0.1.0"}
+                }
+            });
+            writer
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            let _ = lines.next_line().await.unwrap().unwrap();
+            writer
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+                .await
+                .unwrap();
+        };
+        let (service, ()) = tokio::join!(rmcp::serve_server(server, server_io), initialize);
+        let service = service.unwrap();
+        let mut answers = Vec::new();
+        for (tool, arguments) in calls {
+            let context = rmcp::service::RequestContext::new(
+                rmcp::model::RequestId::Number(2),
+                service.peer().clone(),
+            );
+            let request = rmcp::model::CallToolRequestParams::new(*tool)
+                .with_arguments(arguments.as_object().unwrap().clone());
+            let response = service
+                .service()
+                .dispatch_gated_tool_call(request, context)
+                .await
+                .unwrap();
+            let rmcp::model::CallToolResponse::Complete(result) = response else {
+                panic!("{tool} did not complete");
+            };
+            let text = result
+                .content
+                .iter()
+                .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let pending = result.meta.as_ref().and_then(|meta| {
+                meta.0
+                    .get(result_status::PROJECT_EVIDENCE_META_KEY)?
+                    .get("pending_changes")?
+                    .as_u64()
+            });
+            answers.push((text, pending));
+        }
+        answers
+    }
+
+    /// Every route that reads the index says so once; `status` with the same
+    /// count in its evidence; answers that read nothing say nothing.
+    pub(crate) async fn assert_answers_say_catching_up(server: SymForgeServer) {
+        use serde_json::json;
+
+        let calls = [
+            ("explore", json!({"query": "ready"})),
+            ("ask", json!({"query": "who calls ready"})),
+            ("edit_plan", json!({"target": "ready"})),
+            ("health", json!({})),
+            ("get_symbol", json!({"path": "lib.rs", "name": "ready"})),
+            ("code_execute", json!({"code": "explore(query='ready')"})),
+            ("status", json!({})),
+            ("context_inventory", json!({})),
+            ("get_symbol", json!({"no_such_argument": 1})),
+        ];
+        let answers = call_each(server, &calls).await;
+        for (index, ((tool, _), (text, pending))) in calls.iter().zip(&answers).enumerate() {
+            let expected = usize::from(index < 7);
+            assert_eq!(
+                text.matches("Index catching up: 1 changed").count(),
+                expected,
+                "{tool}: {text}"
+            );
+            if *tool == "status" {
+                assert_eq!(*pending, Some(1), "{text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn index_answers_say_while_the_index_is_catching_up() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        std::fs::write(root.join("lib.rs"), "pub fn ready() {}\n").unwrap();
+        let server = SymForgeServer::new(
+            crate::live_index::LiveIndex::load(&root).unwrap(),
+            "fixture".to_owned(),
+            Arc::new(Mutex::new(WatcherInfo::default())),
+            Some(root),
+            None,
+        );
+        let index = server.index.data_plane();
+        index.mark_pending(index.current_project_generation(), ["never.rs"]);
+
+        assert_answers_say_catching_up(server).await;
     }
 
     async fn spawn_project_echo_tool_server_with_evidence_project(
@@ -5057,40 +5207,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daemon_proxy_rejects_a_coherent_receipt_for_an_unresolved_selector() {
-        let (base_url, shutdown, requests, server_task) = spawn_project_echo_tool_server().await;
-        let active = tempfile::TempDir::new().expect("active sibling root");
-        let client = crate::daemon::DaemonSessionClient::new_for_test(
-            base_url,
-            "home-project-id".to_string(),
-            "session-id".to_string(),
-            "home-project".to_string(),
-        );
-        client.record_opened_root(active.path().to_path_buf());
-        client.record_active_root(active.path().to_path_buf());
-        let server = SymForgeServer::new_daemon_proxy(client);
-
-        crate::protocol::result_status::with_project_evidence_scope(None, async {
-            let body = server
-                .proxy_tool_call(
-                    "search_text",
-                    &serde_json::json!({
-                        "query": "thing",
-                        "project": "not-an-open-project",
-                    }),
-                )
-                .await
-                .expect("fake daemon response");
-            assert!(body.contains("selected-project=not-an-open-project"));
-            assert!(
-                crate::protocol::result_status::current_project_evidence().is_none(),
-                "a syntactically coherent receipt cannot authorize an unresolved selector"
+    async fn daemon_proxy_checks_the_receipt_of_a_selector_only_the_daemon_knows() {
+        for (answered_by, accepted) in [(None, true), (Some("another-project"), false)] {
+            let (base_url, shutdown, requests, server_task) =
+                spawn_project_echo_tool_server_with_evidence_project(answered_by).await;
+            let active = tempfile::TempDir::new().expect("active sibling root");
+            let client = crate::daemon::DaemonSessionClient::new_for_test(
+                base_url,
+                "home-project-id".to_string(),
+                "session-id".to_string(),
+                "home-project".to_string(),
             );
-        })
-        .await;
-        assert_eq!(requests.lock().len(), 1);
-        let _ = shutdown.send(());
-        server_task.await.expect("fake daemon server task");
+            client.record_opened_root(active.path().to_path_buf());
+            client.record_active_root(active.path().to_path_buf());
+            let server = SymForgeServer::new_daemon_proxy(client);
+
+            crate::protocol::result_status::with_project_evidence_scope(None, async {
+                let body = server
+                    .proxy_tool_call(
+                        "search_text",
+                        &serde_json::json!({
+                            "query": "thing",
+                            "project": "known-to-the-daemon",
+                        }),
+                    )
+                    .await
+                    .expect("fake daemon response");
+                assert!(body.contains("selected-project=known-to-the-daemon"));
+                assert_eq!(
+                    crate::protocol::result_status::current_project_evidence().is_some(),
+                    accepted,
+                    "only a receipt naming the requested project counts: {answered_by:?}"
+                );
+            })
+            .await;
+            assert_eq!(requests.lock().len(), 1);
+            let _ = shutdown.send(());
+            server_task.await.expect("fake daemon server task");
+        }
     }
 
     #[tokio::test]

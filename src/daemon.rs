@@ -1956,6 +1956,27 @@ impl DaemonState {
         Some(self.intern_base(slot.base()))
     }
 
+    /// The unpublished-path count of each open project `targets` selects.
+    fn pending_counts(
+        &self,
+        working_set: &Arc<RwLock<WorkingSet>>,
+        targets: &Targets,
+    ) -> Vec<(String, usize)> {
+        let ids: Vec<String> = working_set
+            .read()
+            .iter()
+            .filter(|entry| targets_selects(targets, &entry.project_id))
+            .map(|entry| entry.project_id.clone())
+            .collect();
+        let projects = self.projects.read();
+        ids.into_iter()
+            .filter_map(|id| {
+                let index = projects.get(&id)?.metadata.read().index.shared();
+                Some((id, index.pending_paths().len()))
+            })
+            .collect()
+    }
+
     /// B2/D12 freshness refresh: lazily re-intern + replace the working-set base
     /// for every TARGETED project whose interned snapshot has gone stale relative
     /// to the project's CURRENT published index, BEFORE a cross-project read.
@@ -9490,6 +9511,9 @@ async fn run_tool_call(
         ))
     };
 
+    let sampled = scalar_target_runtime.as_ref().unwrap_or(&runtime);
+    let sampled_id = sampled.project_id.clone();
+    let sampled_index = Arc::clone(sampled.index.data_plane());
     let tool_name_owned = tool_name.clone();
     let tool_name_for_panic = tool_name.clone();
     let reported_project_id = runtime.project_id.clone();
@@ -9516,6 +9540,16 @@ async fn run_tool_call(
                 if let Err(abandoned) = refuse_abandoned_call(&caller, &tool_name_owned) {
                     return (Err(abandoned), (None, Vec::new(), None));
                 }
+                let targets =
+                    resolve_cross_project_targets(&tool_name_owned, &params, &runtime.project_id);
+                // Each target's count, sampled before its generation is loaded.
+                let pending = if !crate::protocol::answers_from_index(&tool_name_owned) {
+                    Vec::new()
+                } else if let Some(targets) = &targets {
+                    state_for_refresh.pending_counts(&runtime.working_set, targets)
+                } else {
+                    vec![(sampled_id, sampled_index.pending_paths().len())]
+                };
                 // B2/D12: on the CROSS-PROJECT read path ONLY, lazily refresh each
                 // targeted working-set base if the project's published index has
                 // advanced since intern, BEFORE the search. The gate is shared with
@@ -9524,11 +9558,7 @@ async fn run_tool_call(
                 // never compare/re-intern and stay frecency-neutral (SC-4). Errors
                 // and invalid targeting are surfaced by `execute_tool_call` itself.
                 if tool_name_owned != "search_knowledge"
-                    && let Some(targets) = resolve_cross_project_targets(
-                        &tool_name_owned,
-                        &params,
-                        &runtime.project_id,
-                    )
+                    && let Some(targets) = targets
                 {
                     state_for_refresh.refresh_working_set_bases(&runtime.working_set, &targets);
                 }
@@ -9548,6 +9578,7 @@ async fn run_tool_call(
                                 ),
                             )
                             .await;
+                        crate::protocol::result_status::record_pending_by_project(&pending);
                         let evidence = crate::protocol::result_status::current_project_evidence();
                         let projects =
                             crate::protocol::result_status::current_project_evidence_set();
@@ -10753,11 +10784,18 @@ fn execute_cross_project_knowledge(
     let mut any_found = false;
     let mut any_empty = false;
     let mut any_error = false;
+    let mut unread: Option<bool> = None;
     for (project_id, source_set) in captured {
         let projected =
             crate::protocol::knowledge_search::search_scoped_projection(&source_set, &input);
         let result = match &projected {
             Ok(projection) => {
+                unread = unread.max(
+                    projection
+                        .retrieval
+                        .as_ref()
+                        .and_then(|retrieval| retrieval.unread_retryable()),
+                );
                 match &projection.retrieval {
                     None => {}
                     Some(retrieval) if retrieval.absence.is_some() => any_empty = true,
@@ -10780,6 +10818,8 @@ fn execute_cross_project_knowledge(
         crate::protocol::result_status::ReadOutcome::Found
     } else if any_error {
         crate::protocol::result_status::ReadOutcome::InvalidRequest
+    } else if let Some(retryable) = unread {
+        crate::protocol::result_status::ReadOutcome::Unavailable { retryable }
     } else if any_empty {
         crate::protocol::result_status::ReadOutcome::Empty
     } else {
@@ -10852,11 +10892,23 @@ fn execute_cross_project_review(
         .collect();
 
     record_knowledge_source_evidence(&captured, is_set, input.source_scope);
+    let multi = captured.len() > 1;
     let mut plans = Vec::with_capacity(captured.len());
     let mut any_dossiers = false;
+    let mut unread: Option<bool> = None;
+    let mut not_reviewed = Vec::new();
     for (project_id, source_set) in captured {
-        let output = crate::protocol::knowledge_review::review_scoped(&source_set, &input)
-            .map_err(anyhow::Error::msg)?;
+        let project_unread =
+            crate::protocol::knowledge_review::unread_retryable(&source_set, input.source_scope);
+        unread = unread.max(project_unread);
+        let output = match crate::protocol::knowledge_review::review_scoped(&source_set, &input) {
+            Ok(output) => output,
+            Err(readiness) if project_unread.is_some() => {
+                not_reviewed.push((project_id, readiness));
+                continue;
+            }
+            Err(error) => return Err(anyhow::Error::msg(error)),
+        };
         if review_output_has_dossiers(&output.source_section) {
             any_dossiers = true;
         }
@@ -10864,20 +10916,33 @@ fn execute_cross_project_review(
     }
     crate::protocol::result_status::record_read_outcome(if any_dossiers {
         crate::protocol::result_status::ReadOutcome::Found
+    } else if let Some(retryable) = unread {
+        crate::protocol::result_status::ReadOutcome::Unavailable { retryable }
     } else {
         crate::protocol::result_status::ReadOutcome::Empty
     });
-    let top_result_hash = if plans.len() == 1 {
+    let not_reviewed_text = not_reviewed
+        .iter()
+        .map(|(project_id, readiness)| {
+            format!("Not reviewed: project '{project_id}': {readiness}\n")
+        })
+        .collect::<String>();
+    if plans.is_empty() {
+        return Ok(not_reviewed_text.trim_end().to_owned());
+    }
+    let top_result_hash = if !multi {
         plans[0].1.result_hash.clone()
     } else {
         crate::protocol::knowledge_review::combined_result_hash(
             &plans
                 .iter()
                 .map(|(_, output)| (output.source_key.clone(), output.review_hash.clone()))
+                .chain(not_reviewed.iter().map(|(project_id, readiness)| {
+                    (project_id.clone(), format!("unavailable:{readiness}"))
+                }))
                 .collect::<Vec<_>>(),
         )
     };
-    let multi = plans.len() > 1;
     let sections = plans
         .iter()
         .map(|(project_id, output)| {
@@ -10903,8 +10968,9 @@ fn execute_cross_project_review(
         })
         .collect::<Vec<_>>()
         .join("\n\n");
-    let body = format!("top_result_hash={top_result_hash}\n{sections}");
-    let budget_body = format!("top_result_hash={top_result_hash}\n{budget_sections}");
+    let body = format!("top_result_hash={top_result_hash}\n{not_reviewed_text}{sections}");
+    let budget_body =
+        format!("top_result_hash={top_result_hash}\n{not_reviewed_text}{budget_sections}");
     Ok(ccr_server.apply_ccr_budget_with_summary("review_knowledge", body, budget_body, max_tokens))
 }
 
@@ -16451,6 +16517,97 @@ mod tests {
             );
             assert_eq!(outcome, ReadOutcome::Found, "{tool}: {text}");
         }
+    }
+
+    #[tokio::test]
+    async fn knowledge_tools_name_a_project_that_is_still_verifying() {
+        use crate::live_index::store::{IndexLoadSource, SnapshotVerifyState};
+        use crate::protocol::result_status::{ReadOutcome, with_read_outcome_scope};
+        let project_a = project_dir("symforge-knowledge-verify-a");
+        let project_b = project_dir("symforge-knowledge-verify-b");
+        for root in [project_a.path(), project_b.path()] {
+            std::fs::create_dir_all(root.join("docs")).unwrap();
+            std::fs::write(
+                root.join("docs/recovery.md"),
+                "# Recovery\nRetained evidence remains available.\n",
+            )
+            .unwrap();
+        }
+        let state = DaemonState::new();
+        let opened = idle_open(&state, project_a.path());
+        let session_id = opened.session_id.as_str();
+        let (b, _) = idle_add(&state, session_id, project_b.path());
+        let runtime = state.runtime_for_target(session_id, None).unwrap();
+
+        let search = |query: &str, targets| {
+            let input: SearchKnowledgeInput =
+                serde_json::from_value(serde_json::json!({ "query": query })).unwrap();
+            let runtime = &runtime;
+            async move {
+                let (text, outcome) = with_read_outcome_scope(async {
+                    execute_cross_project_knowledge(
+                        input,
+                        targets,
+                        &runtime.project_indexes,
+                        &runtime.server,
+                    )
+                })
+                .await;
+                (text.expect("search_knowledge"), outcome.unwrap())
+            }
+        };
+        let review = |targets| {
+            let input: ReviewKnowledgeInput =
+                serde_json::from_value(serde_json::json!({ "mode": "summary" })).unwrap();
+            let runtime = &runtime;
+            async move {
+                let (text, outcome) = with_read_outcome_scope(async {
+                    execute_cross_project_review(
+                        input,
+                        targets,
+                        &runtime.project_indexes,
+                        &runtime.server,
+                    )
+                })
+                .await;
+                (text.expect("review_knowledge"), outcome.unwrap())
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while search("retained evidence", Targets::One(opened.project_id.clone()))
+            .await
+            .1
+            != ReadOutcome::Found
+        {
+            assert!(Instant::now() < deadline, "project A never became readable");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        {
+            let shared = runtime.project_indexes[&b].shared();
+            let mut live = shared.write();
+            live.load_source = IndexLoadSource::SnapshotRestore;
+            live.snapshot_verify_state = SnapshotVerifyState::Pending;
+        }
+
+        let unavailable = ReadOutcome::Unavailable { retryable: true };
+        let (text, outcome) = search("orbital zebra lattice", Targets::All).await;
+        assert!(text.contains("index_scouting_or_verifying"), "{text}");
+        assert_eq!(outcome, unavailable, "{text}");
+        let (text, outcome) = search("retained evidence", Targets::All).await;
+        assert_eq!(outcome, ReadOutcome::Found, "{text}");
+
+        let not_reviewed =
+            format!("Not reviewed: project '{b}': Readiness: index_scouting_or_verifying");
+        let (text, outcome) = review(Targets::All).await;
+        assert!(
+            text.contains(&not_reviewed)
+                && text.contains(&format!("── project: {} ──", opened.project_id)),
+            "{text}"
+        );
+        assert_eq!(outcome, ReadOutcome::Found, "{text}");
+        let (text, outcome) = review(Targets::One(b.clone())).await;
+        assert!(text.contains(&not_reviewed), "{text}");
+        assert_eq!(outcome, unavailable, "{text}");
     }
 
     #[test]
@@ -29361,6 +29518,132 @@ mod tests {
             LEGACY_DAEMON_PORT_FILE,
         ))
         .await;
+    }
+
+    /// A daemon session over project A, with B added to its working set. Both
+    /// watchers are stopped and the sweep is off, so nothing settles a mark.
+    async fn catching_up_fixture(
+        home: &Path,
+        a: &Path,
+        b: &Path,
+    ) -> (DaemonHandle, DaemonSessionClient, String, String) {
+        for root in [a, b] {
+            std::fs::write(root.join("lib.rs"), "pub fn ready() {}\n").expect("source");
+        }
+        let handle = spawn_test_daemon("127.0.0.1", home)
+            .await
+            .expect("spawn daemon");
+        let opened = authed_client(&handle)
+            .post(format!("http://127.0.0.1:{}/v1/sessions/open", handle.port))
+            .json(&OpenProjectRequest {
+                project_root: a.display().to_string(),
+                client_name: "catching-up".to_string(),
+                pid: Some(std::process::id()),
+            })
+            .send()
+            .await
+            .expect("open request")
+            .json::<OpenProjectResponse>()
+            .await
+            .expect("open body");
+        let client = DaemonSessionClient::new_for_test_at(
+            format!("http://127.0.0.1:{}", handle.port),
+            opened.project_id.clone(),
+            opened.session_id.clone(),
+            opened.project_name.clone(),
+            test_control_state(home),
+        )
+        .with_project_root(a.to_path_buf());
+        client
+            .call_tool_value(
+                "index_folder",
+                serde_json::json!({"path": b.display().to_string(), "add": true}),
+            )
+            .await
+            .expect("add B");
+        let mut other = String::new();
+        for (id, slot) in handle.state.projects.read().iter() {
+            let mut project = slot.metadata.write();
+            let project = &mut *project;
+            abort_watcher_task(&mut project.watcher_task, &project.stop_token);
+            if *id != opened.project_id {
+                other = id.clone();
+            }
+        }
+        assert!(!other.is_empty(), "B was not opened");
+        (handle, client, opened.project_id, other)
+    }
+
+    fn mark_never_settled(handle: &DaemonHandle, project_id: &str) {
+        let index = handle.state.projects.read()[project_id]
+            .metadata
+            .read()
+            .index
+            .shared();
+        index.mark_pending(index.current_project_generation(), ["never.rs"]);
+    }
+
+    #[tokio::test]
+    async fn test_daemon_answers_say_while_the_index_is_catching_up() {
+        let _env_lock = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let _home = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+        let _surface = EnvVarGuard::unset("SYMFORGE_SURFACE");
+        let _tools = EnvVarGuard::unset("SYMFORGE_TOOLS");
+        let _sweep = EnvVarGuard::set_str("SYMFORGE_RECONCILE_INTERVAL", "0");
+        let a = project_dir("symforge-catching-up-a");
+        let b = project_dir("symforge-catching-up-b");
+        let (handle, client, a_id, _) =
+            catching_up_fixture(daemon_home.path(), a.path(), b.path()).await;
+        mark_never_settled(&handle, &a_id);
+
+        crate::protocol::tests::assert_answers_say_catching_up(
+            crate::protocol::SymForgeServer::new_daemon_proxy(client),
+        )
+        .await;
+        let _ = handle.shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn test_daemon_catching_up_counts_the_target_project() {
+        let _env_lock = env_lock().await;
+        for only_a in [true, false] {
+            let daemon_home = TempDir::new().expect("daemon home");
+            let _home = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+            let _surface = EnvVarGuard::unset("SYMFORGE_SURFACE");
+            let _tools = EnvVarGuard::unset("SYMFORGE_TOOLS");
+            let _sweep = EnvVarGuard::set_str("SYMFORGE_RECONCILE_INTERVAL", "0");
+            let a = project_dir("symforge-catching-up-a");
+            let b = project_dir("symforge-catching-up-b");
+            let (handle, client, a_id, b_id) =
+                catching_up_fixture(daemon_home.path(), a.path(), b.path()).await;
+            mark_never_settled(&handle, if only_a { &a_id } else { &b_id });
+
+            let answers = crate::protocol::tests::call_each(
+                crate::protocol::SymForgeServer::new_daemon_proxy(client),
+                &[
+                    (
+                        "search_text",
+                        serde_json::json!({"query": "ready", "project": b_id}),
+                    ),
+                    (
+                        "search_text",
+                        serde_json::json!({"query": "ready", "projects": [a_id, b_id]}),
+                    ),
+                ],
+            )
+            .await;
+            let notes: Vec<usize> = answers
+                .iter()
+                .map(|(text, _)| text.matches("Index catching up: 1 changed").count())
+                .collect();
+            assert_eq!(
+                notes,
+                [usize::from(!only_a), 1],
+                "only_a={only_a}: {answers:?}"
+            );
+            let _ = handle.shutdown_tx.send(());
+        }
     }
 
     /// #874: in the stdio-plus-daemon topology the front end forwards `ask`

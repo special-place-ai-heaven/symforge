@@ -124,7 +124,7 @@ filter = "binary(daemon_recovery_bounds) and (test(=keyless_index_folder_joining
 success-output = "immediate"
 
 # Concurrent writer wait (#1109): these two lib tests print one line per writer
-# (elapsed_ms, refused or not, the ~2 s wait bound and its margin). Show it on
+# (elapsed_ms, refused or not, the wait bound and its margin). Show it on
 # passing runs too, so CI records how close a writer came to the
 # `PhaseNotCurrent` refusal instead of only seeing the rare failure.
 [[profile.default.overrides]]

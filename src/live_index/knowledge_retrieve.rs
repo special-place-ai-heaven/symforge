@@ -59,6 +59,15 @@ pub enum KnowledgeLaneReadiness {
     EvidenceWithheld,
 }
 
+impl KnowledgeLaneReadiness {
+    pub(crate) fn retryable(self) -> bool {
+        matches!(
+            self,
+            Self::IndexScoutingOrVerifying | Self::KnowledgeBridgeLoading
+        )
+    }
+}
+
 /// Why a successful search produced zero hits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KnowledgeRetrieveAbsence {
@@ -276,6 +285,18 @@ pub struct KnowledgeRetrieveResult {
     pub degraded: bool,
 }
 
+impl KnowledgeRetrieveResult {
+    /// Whether some source could not be read, and if so whether a retry can help.
+    pub(crate) fn unread_retryable(&self) -> Option<bool> {
+        self.sources
+            .iter()
+            .filter_map(|source| source.readiness)
+            .filter(|readiness| *readiness != KnowledgeLaneReadiness::EvidenceWithheld)
+            .map(KnowledgeLaneReadiness::retryable)
+            .reduce(|any, retryable| any | retryable)
+    }
+}
+
 struct LaneHits {
     source: KnowledgeRetrieveSource,
     hits: Vec<KnowledgeRetrieveHit>,
@@ -433,6 +454,42 @@ fn is_stopword(term: &str) -> bool {
     )
 }
 
+/// The envelope of a source that can be read, or why it cannot be read yet.
+pub(crate) fn lane_envelope(
+    generation: &PublishedGeneration,
+) -> Result<SourceResponseEnvelope, KnowledgeLaneReadiness> {
+    match generation.health.status {
+        PublishedIndexStatus::Loading => {
+            return Err(KnowledgeLaneReadiness::IndexScoutingOrVerifying);
+        }
+        PublishedIndexStatus::Empty if generation.manifest.is_none() => {
+            return Err(KnowledgeLaneReadiness::NoValidSource);
+        }
+        // A failed snapshot verify leaves the restored bridge unproven; it is
+        // degraded, not loading, so it needs its own refusal here.
+        _ if matches!(
+            generation.health.snapshot_verify_state,
+            crate::live_index::SnapshotVerifyState::Failed(_)
+        ) =>
+        {
+            return Err(KnowledgeLaneReadiness::NoValidSource);
+        }
+        _ => {}
+    }
+
+    // Code tools may already be Ready. An empty loading bridge is not a
+    // searched corpus: refuse rather than report a complete absence.
+    if matches!(generation.bridge.coverage, DerivedCoverage::Loading)
+        || matches!(generation.authority.coverage, DerivedCoverage::Loading)
+    {
+        return Err(KnowledgeLaneReadiness::KnowledgeBridgeLoading);
+    }
+
+    generation
+        .source_response_envelope()
+        .ok_or(KnowledgeLaneReadiness::EnvelopeUnavailable)
+}
+
 fn extract_lane(
     generation: &PublishedGeneration,
     label: &str,
@@ -461,60 +518,9 @@ fn extract_lane(
         }
     };
 
-    match generation.health.status {
-        PublishedIndexStatus::Loading => {
-            return empty(
-                Some(KnowledgeLaneReadiness::IndexScoutingOrVerifying),
-                None,
-                0,
-                Vec::new(),
-            );
-        }
-        PublishedIndexStatus::Empty if generation.manifest.is_none() => {
-            return empty(
-                Some(KnowledgeLaneReadiness::NoValidSource),
-                None,
-                0,
-                Vec::new(),
-            );
-        }
-        // A failed snapshot verify leaves the restored bridge unproven; it is
-        // degraded, not loading, so it needs its own refusal here.
-        _ if matches!(
-            generation.health.snapshot_verify_state,
-            crate::live_index::SnapshotVerifyState::Failed(_)
-        ) =>
-        {
-            return empty(
-                Some(KnowledgeLaneReadiness::NoValidSource),
-                None,
-                0,
-                Vec::new(),
-            );
-        }
-        _ => {}
-    }
-
-    // Code tools may already be Ready. An empty loading bridge is not a
-    // searched corpus: refuse rather than report a complete absence.
-    if matches!(generation.bridge.coverage, DerivedCoverage::Loading)
-        || matches!(generation.authority.coverage, DerivedCoverage::Loading)
-    {
-        return empty(
-            Some(KnowledgeLaneReadiness::KnowledgeBridgeLoading),
-            None,
-            0,
-            Vec::new(),
-        );
-    }
-
-    let Some(envelope) = generation.source_response_envelope() else {
-        return empty(
-            Some(KnowledgeLaneReadiness::EnvelopeUnavailable),
-            None,
-            0,
-            Vec::new(),
-        );
+    let envelope = match lane_envelope(generation) {
+        Ok(envelope) => envelope,
+        Err(readiness) => return empty(Some(readiness), None, 0, Vec::new()),
     };
     if !source_envelope_is_safe(&envelope) {
         return empty(

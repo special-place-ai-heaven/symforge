@@ -2739,6 +2739,10 @@ mod tests {
         );
     }
 
+    /// How long the fixture waits for the hook to close its end, well past the
+    /// hook's own deadline, so a hook that lost its deadline cannot hang.
+    const FIXTURE_CLOSE_WAIT: Duration = Duration::from_secs(20);
+
     fn fixture_http_response(
         response: Vec<u8>,
         hold_open: bool,
@@ -2747,9 +2751,6 @@ mod tests {
         let port = listener.local_addr().expect("fixture address").port();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept hook request");
-            stream
-                .set_read_timeout(Some(Duration::from_millis(200)))
-                .expect("fixture request timeout");
             let mut request = Vec::new();
             let mut chunk = [0_u8; 1024];
             while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
@@ -2759,21 +2760,22 @@ mod tests {
             }
             stream.write_all(&response).expect("write fixture response");
             stream.flush().expect("flush complete response");
-            if hold_open {
-                std::thread::sleep(Duration::from_millis(200));
-            } else {
+            if !hold_open {
                 stream
                     .shutdown(std::net::Shutdown::Write)
                     .expect("finish fixture response");
-                // Keep the read half alive until the hook consumes the FIN.
-                let _ = stream.read(&mut chunk);
             }
+            // Keep the socket open until the hook closes its end.
+            stream
+                .set_read_timeout(Some(FIXTURE_CLOSE_WAIT))
+                .expect("fixture close timeout");
+            let _ = stream.read(&mut chunk);
         });
         let result = sync_http_response_until(
             port,
             "/v1/context",
             String::new(),
-            Instant::now() + Duration::from_millis(50),
+            Instant::now() + Duration::from_secs(5),
         );
         server.join().expect("fixture server");
         result
@@ -2826,7 +2828,12 @@ mod tests {
     #[test]
     fn unframed_open_http_response_respects_deadline() {
         let response = b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\npartial";
-        assert!(fixture_http_response(response.to_vec(), true).is_err());
+        let started = Instant::now();
+        assert!(matches!(
+            fixture_http_response(response.to_vec(), true),
+            Err(HttpError::DeadlinePassed)
+        ));
+        assert!(started.elapsed() < FIXTURE_CLOSE_WAIT);
     }
 
     #[test]

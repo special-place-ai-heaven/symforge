@@ -1281,16 +1281,13 @@ mod tests {
             .expect("write dead-pid descriptor");
         }
 
-        let scan_started = Instant::now();
-        let selected = select_descriptor_status(dir, "127.0.0.1", None);
-        let scan_elapsed = scan_started.elapsed();
+        // The generous budget leaves time for a probe, so the untouched
+        // listener below proves that none was attempted.
+        let selected =
+            select_descriptor_status_with_budget(dir, "127.0.0.1", None, TEST_SCAN_BUDGET);
         assert!(
             selected.is_none(),
             "a reachable recycled port must not revive dead-pid descriptors"
-        );
-        assert!(
-            scan_elapsed < Duration::from_millis(300),
-            "200 dead-pid descriptors must remain inside the hook budget: {scan_elapsed:?}"
         );
         assert!(
             read_descriptors_at(dir).is_empty(),

@@ -4865,15 +4865,15 @@ fn uses_it() { Widget::default(); }
     /// nextest `success-output` override in `.config/nextest.toml` covers
     /// exactly the two tests that call it). `elapsed_ms` is the whole call, the
     /// wait for a `Current` source plus the write itself. A writer waits at most
-    /// 80 attempts x 25 ms for a non-`Current` source and then returns the
-    /// `PhaseNotCurrent` refusal (`atomic_write_file_expected` in
-    /// `src/edit_safety/atomic_write.rs`).
+    /// `SIBLING_WRITE_WAIT` for a sibling write to finish and then returns the
+    /// `PhaseNotCurrent` refusal.
     fn report_writer_wait<T>(
         label: &str,
         started: std::time::Instant,
         result: &std::io::Result<T>,
     ) {
-        const WRITER_WAIT_BOUND_MS: u128 = 80 * 25;
+        const WRITER_WAIT_BOUND_MS: u128 =
+            crate::live_index::index_lifecycle::activation::SIBLING_WRITE_WAIT.as_millis();
         let elapsed_ms = started.elapsed().as_millis();
         let refused = result
             .as_ref()

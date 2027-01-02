@@ -509,16 +509,28 @@ async fn drive_nested_tool_calls(
                                 .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
                                 .collect::<Vec<_>>()
                                 .join("\n");
+                            let pending =
+                                super::result_status::pending_changes_in(result.meta.as_ref());
+                            let notes: Vec<String> =
+                                crate::live_index::store::SharedIndexHandle::pending_note_for(
+                                    pending,
+                                )
+                                .into_iter()
+                                .collect();
                             if op == CodeToolOp::EditPlan
                                 && super::result_status::observed_outcome_class(
                                     result.meta.as_ref(),
                                 ) == Some(OutcomeClass::NotFound)
                             {
-                                Err(CodeBackendError::refusal("not_found", text))
+                                let mut error = CodeBackendError::refusal("not_found", text);
+                                error.notes = notes;
+                                Err(error)
                             } else if result.is_error == Some(true)
                                 || (op == CodeToolOp::IndexFolder && !text.starts_with("Indexed "))
                             {
-                                Err(CodeBackendError::refusal("tool_error", text))
+                                let mut error = CodeBackendError::refusal("tool_error", text);
+                                error.notes = notes;
+                                Err(error)
                             } else {
                                 if op.rebinds_project()
                                     && !rebinds_project
@@ -537,6 +549,7 @@ async fn drive_nested_tool_calls(
                                     invalidate_generation: op.invalidates_generation()
                                         || op.rebinds_project(),
                                     rebinds_project,
+                                    notes,
                                 })
                             }
                         }
@@ -934,8 +947,6 @@ impl SymForgeServer {
             let was_degraded = self.daemon_degraded.lock().degraded;
             let (local_fallback_refusal, pinned_project_id, known_daemon_project) = {
                 let client = daemon_lock.read().await;
-                let has_topology =
-                    client.project_root().is_some() || client.activated_root().is_some();
                 match selector.as_deref() {
                     Some(sel) => match client.opened_project_for_selector(Some(sel)) {
                         Some((project_id, _, true)) => (None, Some(project_id), true),
@@ -954,11 +965,9 @@ impl SymForgeServer {
                                 "Error: project_routing: project selector '{sel}' cannot be resolved \
                                  for safe HOME fallback. Restore daemon routing and retry."
                             )),
-                            Some(if has_topology {
-                                "\0unresolved-project-selector".to_string()
-                            } else {
-                                sel.to_string()
-                            }),
+                            // The daemon decides: this client misses a project whose
+                            // `index_folder` answer was lost.
+                            Some(sel.to_string()),
                             false,
                         ),
                     },
@@ -1050,9 +1059,7 @@ impl SymForgeServer {
             let recovery_project = {
                 let client = daemon_lock.read().await;
                 let project_id = pinned_project_id
-                    .as_deref()
-                    .filter(|id| !id.starts_with('\0'))
-                    .map(str::to_owned)
+                    .clone()
                     .unwrap_or_else(|| client.active_project_id());
                 let project_name = client.project_name_for_id(&project_id);
                 (project_id, project_name)
