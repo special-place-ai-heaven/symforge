@@ -471,15 +471,65 @@ impl Restorer<'_> {
         }
     }
 
-    fn restore_paired(&mut self, old: usize, new: usize) {
+    fn restore_paired(&mut self, old: usize, new: usize, open: &[bool]) {
         let on_line: Vec<_> = self.on_line(old).collect();
         let refs: Vec<&Segment> = on_line.iter().map(|at| &self.segments[*at]).collect();
         let targets = paired_targets(self.old_line(old), self.new_line(new), &refs);
-        for (segment, target) in on_line.into_iter().zip(targets) {
-            if let Some(cols) = target {
-                self.fill(segment, new, cols);
-            }
+        let certain: Vec<(usize, Range<usize>)> = on_line
+            .into_iter()
+            .zip(targets)
+            .filter_map(|(segment, target)| Some((segment, target?)))
+            .filter(|(segment, cols)| self.certain_source(*segment, new, cols.start, open))
+            .collect();
+        for (segment, cols) in certain {
+            self.fill(segment, new, cols);
         }
+    }
+
+    /// Whether no other line with a different value of the same length could
+    /// be the source of the run at `start` of `new`. Against a line that is
+    /// also changed or removed (`open`) the text before the run has to prove
+    /// it; an unchanged line counts only when the new line names it instead.
+    fn certain_source(&self, segment: usize, new: usize, start: usize, open: &[bool]) -> bool {
+        let own = &self.segments[segment];
+        let value = |of: &Segment| &self.real_line(of.line)[of.cols.clone()];
+        let (old_line, new_line) = (self.old_line(own.line), self.new_line(new));
+        let (old_text, new_text) = (&old_line[..own.cols.start], &new_line[..start]);
+        let old_key = key_before(old_line, own.cols.start).map(|key| &old_line[key]);
+        let new_key = key_before(new_line, start).map(|key| &new_line[key]);
+        let keeps_old = holds_words_in_order(new_text, old_text);
+        self.segments
+            .iter()
+            .zip(open)
+            .filter(|(rival, _)| {
+                rival.line != own.line
+                    && rival.mask != own.mask
+                    && rival.cols.len() == own.cols.len()
+                    && value(rival) != value(own)
+            })
+            .all(|(rival, open)| {
+                let rival_line = self.old_line(rival.line);
+                let rival_text = &rival_line[..rival.cols.start];
+                let fits_rival = holds_words_in_order(new_text, rival_text);
+                if !*open {
+                    return keeps_old || !fits_rival || words(rival_text).next().is_none();
+                }
+                let rival_key =
+                    key_before(rival_line, rival.cols.start).map(|key| &rival_line[key]);
+                let same_key = old_key.is_some()
+                    && old_key == new_key
+                    && old_key != rival_key
+                    && !rival_key.is_some_and(|key| {
+                        words(key).next().is_some() && holds_words_in_order(new_text, key)
+                    });
+                let same_start = line_anchor(new_text).is_some()
+                    && line_anchor(new_text) == line_anchor(old_text)
+                    && line_anchor(new_text) != line_anchor(rival_text);
+                let only_added = keeps_old
+                    && !fits_rival
+                    && words(old_text).any(|word| !words(rival_text).any(|other| other == word));
+                same_key || same_start || only_added
+            })
     }
 
     fn restore_moved(&mut self, deleted: &[usize], inserted: &[usize]) {
@@ -873,8 +923,9 @@ fn restore_tied_runs(
     for (old, new) in &hunks {
         pairs.extend(restorer.hunk_pairs(old, new)?);
     }
+    let open: Vec<bool> = restorer.restored.iter().map(Option::is_none).collect();
     for (old, new) in &pairs {
-        restorer.restore_paired(*old, *new);
+        restorer.restore_paired(*old, *new, &open);
     }
     let equal_olds: Vec<usize> = equal.iter().map(|(old, _)| *old).collect();
     let kept: Vec<(usize, usize)> = equal.iter().chain(&pairs).copied().collect();
@@ -1077,6 +1128,89 @@ mod tests {
             ("fn a() { \"@1\" }\n", "pub fn a() { b }\n// \"@1\"\n"),
         ] {
             assert!(restore_numbered(old, new).is_err(), "{new}");
+        }
+    }
+
+    #[test]
+    fn mask_restore_refuses_when_another_line_could_own_the_value() {
+        for (old, new) in [
+            (
+                "A = \"@1\"\n\nB = \"@2\"\n",
+                "export B = \"@2\"\n\nexport A = \"@1\"\n",
+            ),
+            (
+                "A: \"@1\"\n\nB: \"@2\"\n",
+                "B: \"@2\" # b\n\nA: \"@1\" # a\n",
+            ),
+            ("a(\"@1\")\n\nb(\"@2\")\n", "x.b(\"@2\")\n\nx.a(\"@1\")\n"),
+            (
+                "const A: &str = \"@1\";\n\nconst B: &str = \"@2\";\n",
+                "pub const B: &str = \"@2\";\n\npub const A: &str = \"@1\";\n",
+            ),
+            (
+                "const A: &str = \"@1\";\n\nlet b = \"@2\";\n",
+                "const b: &str = \"@2\";\n\n",
+            ),
+            (
+                "A = \"@1\"\n\nB = \"@2\"\n\nC = \"@3\"\n",
+                "export B = \"@2\"\n\nexport C = \"@3\"\n\nexport A = \"@1\"\n",
+            ),
+            ("A = \"@1\"\n\nB = \"@2\"\n", "B = \"@2\" # b\n\n"),
+            ("A = \"@1\"\n\nB = \"@2\"\n", "C = \"@2\"\n\nD = \"@1\"\n"),
+            ("A = \"@1\"\nB = \"@2\"\n", "B = \"@2\"\nB = \"@2\"\n"),
+            ("A = \"@1\"\nB = \"@2\"\n", "B = \"@2\" # b\nB = \"@2\"\n"),
+            (
+                "const A: &str = \"@1\";\nconst B: &str = \"@2\";\n",
+                "const B: &str = \"@2\";\nconst B: &str = \"@2\";\n",
+            ),
+            (
+                "return \"@1\" // a\nx\n\nreturn \"@2\" // b\ny\n",
+                "return \"@2\" // b c\nz\n\nreturn \"@1\" // a c\nw\n",
+            ),
+            (
+                "return \"@1\" // a\nx\n\nreturn \"@2\" // b\ny\n",
+                "return \"@2\" // b c\nz\n\nw\n",
+            ),
+            (
+                "A = \"@1\"\nx\nB = \"@2\"\n",
+                "B = \"@2\" # b\ny\nB = \"@2\"\n",
+            ),
+        ] {
+            assert!(restore_numbered(old, new).is_err(), "{new}");
+        }
+    }
+
+    #[test]
+    fn mask_restore_keeps_values_their_own_line_still_names() {
+        for (old, new) in [
+            (
+                "A = \"@1\"\n\nB = \"@2\"\n",
+                "export A = \"@1\"\n\nexport B = \"@2\" # b\n",
+            ),
+            (
+                "export A = \"@1\"\n\nexport B = \"@2\"\n",
+                "A = \"@1\"\n\nB = \"@2\"\n",
+            ),
+            ("a(\"@1\")\n\nb(\"@2\")\n", "x.a(\"@1\")\n\nx.b(\"@2\")\n"),
+            (
+                "const A: &str = \"@1\";\n\nconst B: &str = \"@2\";\n",
+                "pub const A: &str = \"@1\";\n\npub const B: &str = \"@2\";\n",
+            ),
+            ("A = \"@1\"\n\nB = \"@2\"\n", "B = \"@2\"\n\nA = \"@1\"\n"),
+            (
+                "A = \"@1\"\nB = \"@2\"\n",
+                "B = \"@2\" # b\nA = \"@1\" # a\n",
+            ),
+            ("A = \"@1\"\nB = \"@2\"\n", "C = \"@1\"\nB = \"@2\"\n"),
+            (
+                "K = \"@1\" # a\n\nK = \"@2\"\n",
+                "K = \"@1\" # c\n\nK = \"@2\"\n",
+            ),
+        ] {
+            let restored = restore_numbered(old, new)
+                .expect("each value is named by its own line")
+                .expect("the values were retained");
+            assert_eq!(restored, with_values(new).as_bytes(), "{new}");
         }
     }
 
