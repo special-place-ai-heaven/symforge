@@ -762,7 +762,6 @@ fn restore_only_edited_line(current: &[u8], masks: &[MaskSpan], new: &[u8]) -> O
             .iter()
             .map(Range::len)
             .eq(new_runs.iter().map(Range::len))
-        || !holds_words_in_order(new_text, old_text)
     {
         return None;
     }
@@ -774,7 +773,19 @@ fn restore_only_edited_line(current: &[u8], masks: &[MaskSpan], new: &[u8]) -> O
     }
     let first = restorer.segments[*own.first()?].cols.start;
     let last = restorer.segments[*own.last()?].cols.end;
-    if old_text[first..last] != new_text[targets.first()?.start..targets.last()?.end] {
+    let (new_first, new_last) = (targets.first()?.start, targets.last()?.end);
+    if old_text[first..last] != new_text[new_first..new_last]
+        || !holds_words_in_order(&new_text[..new_first], &old_text[..first])
+        || !holds_words_in_order(&new_text[new_last..], &old_text[last..])
+    {
+        return None;
+    }
+    let old_key = key_before(old_text, first).map(|key| &old_text[key]);
+    let new_key = key_before(new_text, new_first).map(|key| &new_text[key]);
+    if own.len() > 1
+        && (old_key != new_key
+            || words(&old_text[..first]).last() != words(&new_text[..new_first]).last())
+    {
         return None;
     }
     let rival = restorer.segments.iter().any(|segment| {
@@ -1041,6 +1052,16 @@ mod tests {
                 "f(\"@1\", \"@2\") // b\n",
             ),
             ("A=@1; B=@2\n", "B=@2; B=@2\n"),
+            ("A=@1; B=@2\n", "A=env; B=@2; B=@2\n"),
+            ("f(\"@1\") g(\"@2\")\n", "f(x) g(\"@2\") g(\"@2\")\n"),
+            (
+                "fn a() { \"@1\" } // *************\n",
+                "/// ************* fn a() { \"@1\" }\n",
+            ),
+            (
+                "fn a() { \"@1\" }\nfn b(u) { \"@2\" }\n",
+                "fn b() { \"@2\" } // was fn a\nfn b(u) { \"@2\" }\n",
+            ),
             (
                 "fn a() { \"@1\" }\n\nfn b() { \"@2\" }\n",
                 "pub fn b() { \"@2\" }\n\npub fn a() { \"@1\" }\n",

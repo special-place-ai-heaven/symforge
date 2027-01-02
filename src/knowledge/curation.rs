@@ -1442,6 +1442,12 @@ impl KnowledgeCurationCoordinator {
                         return "Error: curation_cancelled; pending policy write requires recovery."
                             .to_string();
                     }
+                    #[cfg(test)]
+                    if let Some(bytes) = self.policy_bytes_before_permit.lock().take()
+                        && let Err(error) = fs::write(&policy_path, bytes)
+                    {
+                        return durable_state_error(&error);
+                    }
                     let acquisition = match expected_publication {
                         Some(expected) => authority.acquire_write_expected(expected),
                         None => authority.acquire_write_serialized(),
@@ -1462,6 +1468,26 @@ impl KnowledgeCurationCoordinator {
                         }
                         return "Error: curation_cancelled; pending policy write requires recovery."
                             .to_string();
+                    }
+                    let live_image = match read_policy_bytes_bound(repo_root, source_authority) {
+                        Ok(bytes) => bytes,
+                        Err(error) => return error,
+                    };
+                    if live_image != *pre_image && live_image != *post_image {
+                        if let Err(refusal) = write.finish_no_side_effect() {
+                            return format!(
+                                "Error: source_authority_refused; the conflicting policy recovery write could not return the source to Current ({refusal:?})."
+                            );
+                        }
+                        let output = "Error: indeterminate_conflict; policy bytes match neither the recorded pre-image nor post-image."
+                            .to_string();
+                        record.state = ReplayState::Indeterminate {
+                            output: output.clone(),
+                        };
+                        if let Err(error) = state_io.write_record(record_path, &record) {
+                            return error;
+                        }
+                        return output;
                     }
                     let lease = match write.begin_delegated_lease() {
                         Ok(lease) => lease,
@@ -4337,6 +4363,29 @@ mod tests {
     fn a_policy_changed_while_waiting_for_the_permit_is_not_overwritten() {
         let fixture = CrashFixture::new("policy-changed-during-wait");
         let coordinator = KnowledgeCurationCoordinator::default();
+        let third_state = b"version = 1\n# independent live change\n";
+        coordinator
+            .policy_bytes_before_permit
+            .lock()
+            .replace(third_state.to_vec());
+        let output = fixture.execute(&coordinator);
+        assert!(output.contains("indeterminate_conflict"), "{output}");
+        assert_eq!(
+            fs::read(fixture.dir.path().join(POLICY_FILE)).expect("live policy"),
+            third_state
+        );
+    }
+
+    #[test]
+    fn a_policy_changed_while_recovery_waits_for_the_permit_is_not_overwritten() {
+        let fixture = CrashFixture::new("policy-changed-during-recovery-wait");
+        let coordinator = KnowledgeCurationCoordinator::default();
+        coordinator.set_failpoint_for_tests(CurationWriteStage::AfterPendingIntentSync);
+        let interrupted = fixture.execute(&coordinator);
+        assert!(
+            interrupted.contains("injected_curation_crash"),
+            "{interrupted}"
+        );
         let third_state = b"version = 1\n# independent live change\n";
         coordinator
             .policy_bytes_before_permit
