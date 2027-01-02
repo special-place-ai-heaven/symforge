@@ -26,7 +26,13 @@ pub(crate) trait BatchIo {
     }
 
     fn matches(&mut self, image: &StagedImage, expected: Option<&[u8]>) -> Result<bool, String>;
-    fn write(&mut self, image: &StagedImage, bytes: &[u8]) -> Result<Self::Report, String>;
+    /// `before` holds the real bytes read when the batch was checked.
+    fn write(
+        &mut self,
+        image: &StagedImage,
+        before: Option<&[u8]>,
+        bytes: &[u8],
+    ) -> Result<Self::Report, String>;
     fn read_real(&mut self, image: &StagedImage) -> Result<Vec<u8>, String>;
     fn write_real(&mut self, image: &StagedImage, bytes: &[u8]) -> Result<(), String>;
 }
@@ -195,7 +201,11 @@ pub(crate) fn commit_staged_locked<I: BatchIo>(
             });
         }
         attempted.push(*index);
-        match io.write(&images[*index], &images[*index].replacement) {
+        match io.write(
+            &images[*index],
+            reals[*index].as_deref(),
+            &images[*index].replacement,
+        ) {
             Ok(report) => {
                 reports.push((*index, report));
                 if !matches!(
@@ -303,12 +313,18 @@ impl BatchIo for ProtocolBatchIo<'_> {
             .map_err(|_| "batch_preimage_unreadable".to_string())
     }
 
-    fn write(&mut self, image: &StagedImage, bytes: &[u8]) -> Result<Self::Report, String> {
+    fn write(
+        &mut self,
+        image: &StagedImage,
+        before: Option<&[u8]>,
+        bytes: &[u8],
+    ) -> Result<Self::Report, String> {
         super::atomic_write::atomic_write_file_expected(
             self.repo_root,
             self.project_state_dir,
             &image.absolute,
             Some(image.relative.as_path()),
+            before,
             bytes,
             None,
         )
@@ -320,10 +336,12 @@ impl BatchIo for ProtocolBatchIo<'_> {
     }
 
     fn write_real(&mut self, image: &StagedImage, bytes: &[u8]) -> Result<(), String> {
+        let before = self.read_real(image)?;
         super::atomic_write::atomic_write_real_bytes(
             self.repo_root,
             self.project_state_dir,
             &image.absolute,
+            Some(&before),
             bytes,
             None,
         )
@@ -414,7 +432,12 @@ impl BatchIo for EmbeddedBatchIo {
             }))
     }
 
-    fn write(&mut self, image: &StagedImage, bytes: &[u8]) -> Result<Self::Report, String> {
+    fn write(
+        &mut self,
+        image: &StagedImage,
+        _before: Option<&[u8]>,
+        bytes: &[u8],
+    ) -> Result<Self::Report, String> {
         let bytes = &*super::atomic_write::restore_masked_runs(
             &staged_root(image),
             &image.absolute,
@@ -483,7 +506,12 @@ mod tests {
             Ok(self.files.get(&image.absolute).map(Vec::as_slice) == expected)
         }
 
-        fn write(&mut self, image: &StagedImage, bytes: &[u8]) -> Result<Self::Report, String> {
+        fn write(
+            &mut self,
+            image: &StagedImage,
+            _before: Option<&[u8]>,
+            bytes: &[u8],
+        ) -> Result<Self::Report, String> {
             if image.absolute == self.fail_on && bytes == image.replacement {
                 if self.leave_third_image {
                     self.files
@@ -651,6 +679,80 @@ mod tests {
             std::fs::read_to_string(&absolute).unwrap(),
             format!("{key} = \"{value}\"\nx = 2\n")
         );
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn an_outside_edit_to_a_later_file_is_kept_and_fails_the_batch() {
+        struct EditsLaterFile<'a> {
+            inner: ProtocolBatchIo<'a>,
+            later: PathBuf,
+        }
+
+        impl BatchIo for EditsLaterFile<'_> {
+            type Report = ();
+
+            fn matches(
+                &mut self,
+                image: &StagedImage,
+                expected: Option<&[u8]>,
+            ) -> Result<bool, String> {
+                self.inner.matches(image, expected)
+            }
+
+            fn write(
+                &mut self,
+                image: &StagedImage,
+                before: Option<&[u8]>,
+                bytes: &[u8],
+            ) -> Result<(), String> {
+                self.inner.write(image, before, bytes)?;
+                std::fs::write(&self.later, b"outside edit").map_err(|error| error.to_string())
+            }
+
+            fn read_real(&mut self, image: &StagedImage) -> Result<Vec<u8>, String> {
+                self.inner.read_real(image)
+            }
+
+            fn write_real(&mut self, image: &StagedImage, bytes: &[u8]) -> Result<(), String> {
+                self.inner.write_real(image, bytes)
+            }
+        }
+
+        let root = tempfile::tempdir().expect("temporary root");
+        let staged = |name: &str| {
+            let absolute = root.path().join(name);
+            std::fs::write(&absolute, b"old").expect("write source");
+            StagedImage {
+                relative: PathBuf::from(name),
+                absolute,
+                original: Some(b"old".to_vec()),
+                replacement: b"new".to_vec(),
+                owner_only: false,
+            }
+        };
+        let images = [staged("a.txt"), staged("b.txt")];
+        let mut io = EditsLaterFile {
+            inner: ProtocolBatchIo {
+                repo_root: root.path(),
+                project_state_dir: None,
+            },
+            later: images[1].absolute.clone(),
+        };
+        let error = commit_staged(&images, &mut io, None).expect_err("the later file changed");
+        assert!(
+            matches!(
+                error,
+                BatchAbort::WriteFailed {
+                    index: 1,
+                    restored: 1,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read(&images[0].absolute).unwrap(), b"old");
+        assert_eq!(std::fs::read(&images[1].absolute).unwrap(), b"outside edit");
     }
 
     #[cfg(feature = "server")]

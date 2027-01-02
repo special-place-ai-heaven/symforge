@@ -20,6 +20,19 @@ fn authority_refused(
     std::io::Error::other(format!("source mutation authority refused: {refusal:?}"))
 }
 
+#[derive(Debug)]
+struct ChangedBeforeWrite;
+
+impl std::fmt::Display for ChangedBeforeWrite {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "the file changed on disk while this write waited for its turn; nothing was written",
+        )
+    }
+}
+
+impl std::error::Error for ChangedBeforeWrite {}
+
 fn mask_scope(repo_root: &Path, path: &Path, relative: Option<&Path>) -> Option<(PathBuf, String)> {
     let normalized = |relative: &Path| {
         let text = relative.to_string_lossy();
@@ -139,14 +152,26 @@ pub(crate) fn atomic_write_file(
     path: &Path,
     content: &[u8],
 ) -> std::io::Result<AtomicWriteReport> {
-    atomic_write_file_expected(repo_root, project_state_dir, path, None, content, None)
+    atomic_write_file_expected(
+        repo_root,
+        project_state_dir,
+        path,
+        None,
+        None,
+        content,
+        None,
+    )
 }
 
+/// `before` is the disk image the caller planned from. It is compared again
+/// once the write permit is held, because another program can change the file
+/// while this writer waits for it. `None` writes without that compare.
 pub(crate) fn atomic_write_file_expected(
     repo_root: &Path,
     project_state_dir: Option<&crate::domain::ProjectStateDir>,
     path: &Path,
     relative: Option<&Path>,
+    before: Option<&[u8]>,
     content: &[u8],
     expected_publication: Option<crate::lifecycle_identity::PublicationIdentity>,
 ) -> std::io::Result<AtomicWriteReport> {
@@ -155,6 +180,7 @@ pub(crate) fn atomic_write_file_expected(
         repo_root,
         project_state_dir,
         path,
+        before,
         content,
         expected_publication,
     )
@@ -164,6 +190,7 @@ pub(crate) fn atomic_write_real_bytes(
     repo_root: &Path,
     project_state_dir: Option<&crate::domain::ProjectStateDir>,
     path: &Path,
+    before: Option<&[u8]>,
     content: &[u8],
     expected_publication: Option<crate::lifecycle_identity::PublicationIdentity>,
 ) -> std::io::Result<AtomicWriteReport> {
@@ -214,30 +241,17 @@ pub(crate) fn atomic_write_real_bytes(
             // C4 root commit makes structural.
             let authority =
                 crate::live_index::index_lifecycle::activation::project_source_authority(repo_root);
-            let mut write = {
-                let mut attempts = 0u32;
-                loop {
-                    let acquisition = match expected_publication {
-                        Some(expected) => authority.acquire_write_expected(expected),
-                        None => authority.acquire_write(),
-                    };
-                    match acquisition {
-                        Ok(write) => break write,
-                        Err(
-                            refusal @ crate::live_index::index_lifecycle::authority::AuthorityRefusal::PhaseNotCurrent { .. },
-                        ) => {
-                            attempts += 1;
-                            if attempts >= 80 {
-                                // ~2s of sibling-writer patience, then the
-                                // refusal surfaces honestly.
-                                return Err(authority_refused(refusal));
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(25));
-                        }
-                        Err(refusal) => return Err(authority_refused(refusal)),
-                    }
-                }
-            };
+            let mut write = match expected_publication {
+                Some(expected) => authority.acquire_write_expected(expected),
+                None => authority.acquire_write_serialized(),
+            }
+            .map_err(authority_refused)?;
+            if let Some(before) = before
+                && !std::fs::read(path).is_ok_and(|now| now == before)
+            {
+                write.finish_no_side_effect().map_err(authority_refused)?;
+                return Err(std::io::Error::other(ChangedBeforeWrite));
+            }
             let receipt = write.write(relative, content).map_err(authority_refused)?;
             write.finish_committed(receipt).map_err(authority_refused)?;
         }
@@ -376,8 +390,8 @@ pub(crate) fn lock_project_writes(
 /// lock ([`lock_project_writes`]), so of two SymForge writers planned from the
 /// same bytes the second is rejected with no write (#1156).
 ///
-/// A program other than SymForge can still write between the re-read and the
-/// rename; neither lock covers it.
+/// A program other than SymForge can still write between the last compare,
+/// made once the write permit is held, and the rename; neither lock covers it.
 #[cfg(test)]
 pub(crate) fn guarded_atomic_write_file(
     repo_root: &Path,
@@ -440,15 +454,24 @@ pub(crate) fn guarded_atomic_write_file_expected(
         return Ok(GuardedWriteOutcome::Rejected);
     }
 
-    atomic_write_file_expected(
+    match atomic_write_file_expected(
         repo_root,
         project_state_dir,
         path,
         relative,
+        Some(&on_disk),
         new_content,
         expected_publication,
-    )
-    .map(GuardedWriteOutcome::Written)
+    ) {
+        Err(error)
+            if error
+                .get_ref()
+                .is_some_and(|inner| inner.is::<ChangedBeforeWrite>()) =>
+        {
+            Ok(GuardedWriteOutcome::Rejected)
+        }
+        written => written.map(GuardedWriteOutcome::Written),
+    }
 }
 
 pub(crate) fn format_tee_snapshot_suffix(report: &AtomicWriteReport) -> String {

@@ -71,6 +71,13 @@ subsequence over lines, after the common head and tail):
   new text keeps one and deletes the other with no kept line between them, the
   result cannot show which value stays, so the write is refused with both line
   numbers; changing other text on the line to keep first makes them differ;
+- when none of these ties a run, it is still restored if the whole edit changed
+  exactly one line with masked runs into exactly one new line with such runs at
+  the same place, every run is whole, the text between the runs is the same, the
+  new line keeps all words before the first run before it and all words after
+  the last run after it, in order, the key or name directly before several runs
+  is unchanged, and no other line with a
+  value of the same length fits the new line as well;
 - a run replaced by other text is written as given.
 
 The write is refused, with the path, the line, the column and an exact
