@@ -385,17 +385,18 @@ pub(crate) fn build_rename_plan(
 
 type Imports<'a> = Vec<(&'a ReferenceRecord, Range<usize>)>;
 
-/// Each indexed import of `file` that can bind a name, with the text of the
-/// statement it stands in.
-fn import_statements(file: &IndexedFile) -> Imports<'_> {
+/// Languages whose imports bind names, so that a file shows where a qualifier
+/// leads. Elsewhere an import only loads a file.
+fn imports_bind_names(language: &LanguageId) -> bool {
     use LanguageId::{CSharp, Go, Java, JavaScript, Kotlin, Php, Python, Rust, TypeScript};
-    // Elsewhere an import loads a file and binds no name.
-    if !matches!(
-        file.language,
+    matches!(
+        language,
         CSharp | Go | Java | JavaScript | Kotlin | Php | Python | Rust | TypeScript
-    ) {
-        return Vec::new();
-    }
+    )
+}
+
+/// Each indexed import of `file` with the text of the statement it stands in.
+fn import_statements(file: &IndexedFile) -> Imports<'_> {
     let content = &file.content;
     let line_start = |at: usize| {
         content[..at]
@@ -451,7 +452,8 @@ fn import_statements(file: &IndexedFile) -> Imports<'_> {
         .collect()
 }
 
-/// Whether `statement` binds `name`: the word, not merely a step of a path.
+/// Whether `statement` binds `name`: the word, not a step of a path, nor what
+/// is given another name.
 fn binds(statement: &[u8], name: &str) -> bool {
     let text = String::from_utf8_lossy(statement);
     let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
@@ -461,6 +463,7 @@ fn binds(statement: &[u8], name: &str) -> bool {
             !text[..at].ends_with(word)
                 && !after.starts_with(word)
                 && !after.starts_with(['.', ':', '/'])
+                && !after.trim_start().starts_with("as ")
         })
 }
 
@@ -509,6 +512,8 @@ fn qualifier(file: &IndexedFile, start: usize) -> Option<(String, bool)> {
 struct Project {
     /// Every file, directory, declared namespace and symbol name, but variables.
     names: HashSet<String>,
+    /// Every variable and constant.
+    values: HashSet<String>,
     /// Every trailing part of a file path without extension, with the file when
     /// only one has it, and of a directory path.
     paths: HashMap<String, Option<String>>,
@@ -520,6 +525,7 @@ struct Project {
 impl Project {
     fn new(live: &LiveIndex, file: &IndexedFile, sym: &SymbolRecord) -> Self {
         let mut names = HashSet::new();
+        let mut values = HashSet::new();
         let mut paths: HashMap<String, Option<String>> = HashMap::new();
         let mut declared = HashSet::new();
         for (path, file) in live.files.iter() {
@@ -527,12 +533,14 @@ impl Project {
                 .rsplit_once('.')
                 .map_or(path.as_str(), |(stem, _)| stem);
             names.extend(stem.split('/').map(str::to_string));
-            names.extend(
-                file.symbols
-                    .iter()
-                    .filter(|symbol| !is_value(symbol))
-                    .map(|symbol| symbol.name.clone()),
-            );
+            for symbol in &file.symbols {
+                let kind = if is_value(symbol) {
+                    &mut values
+                } else {
+                    &mut names
+                };
+                kind.insert(symbol.name.clone());
+            }
             let mut whole = stem;
             while !whole.is_empty() {
                 let of_file = whole.len() == stem.len();
@@ -564,14 +572,16 @@ impl Project {
                     names.extend(name.split('/').map(str::to_string));
                     declared.insert(name);
                 } else if path.ends_with("Cargo.toml")
-                    && let Some(name) = line.strip_prefix("name = ")
+                    && let Some((key, name)) = line.split_once('=')
+                    && key.trim() == "name"
                 {
-                    names.insert(name.trim_matches('"').replace('-', "_"));
+                    names.insert(name.trim().trim_matches('"').replace('-', "_"));
                 }
             }
         }
         Self {
             names,
+            values,
             paths,
             declared,
             target_is_member: sym.kind == SymbolKind::Method
@@ -633,11 +643,19 @@ impl Project {
         name: &str,
         start: usize,
     ) -> bool {
+        if !imports_bind_names(&file.language) {
+            return false;
+        }
         // `Some(own)` when imports in this file bind `word`.
         let bound = |word: &str| {
             let mut bindings = imports
                 .iter()
-                .filter(|(_, statement)| binds(&file.content[statement.clone()], word))
+                .filter(|(_, statement)| {
+                    let statement = &file.content[statement.clone()];
+                    // `using A.B;` opens a namespace and binds no name.
+                    binds(statement, word)
+                        && (file.language != LanguageId::CSharp || statement.contains(&b'='))
+                })
                 .peekable();
             bindings.peek()?;
             Some(bindings.any(|(reference, statement)| {
@@ -666,7 +684,17 @@ impl Project {
         };
         if matches!(
             root.as_str(),
-            "crate" | "self" | "super" | "this" | "$this" | "Self" | "cls" | "base" | "static"
+            "crate"
+                | "$crate"
+                | "self"
+                | "super"
+                | "this"
+                | "$this"
+                | "Self"
+                | "cls"
+                | "base"
+                | "parent"
+                | "static"
         ) {
             return false;
         }
@@ -704,8 +732,20 @@ impl Project {
         {
             return false;
         }
-        // A single capital is a type parameter; any value may hold a member.
-        let type_like = root.len() > 1 && root.starts_with(char::is_uppercase);
+        // A single capital is a type parameter; any value may hold a member, a
+        // property written like a type included.
+        let property = || {
+            text.match_indices(&root).any(|(at, _)| {
+                text[..at].ends_with(' ')
+                    && text[at + root.len()..]
+                        .trim_start()
+                        .starts_with(['{', '=', ';'])
+            })
+        };
+        let type_like = root.len() > 1
+            && root.starts_with(char::is_uppercase)
+            && !self.values.contains(&root)
+            && !property();
         by_path && root.len() > 1 || type_like || !by_path && !self.target_is_member
     }
 }
@@ -1582,6 +1622,150 @@ Util.^format(1)
                     r#"import { ^join } from "./util";
 const api = { ^join };
 api.^join("a");
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "dumps",
+            files: &[(
+                "main.py",
+                r#"from json import dumps as _dumps
+def ^dumps(x):
+    return _dumps(x)
+^dumps(1)
+"#,
+            )],
+            listed: &[],
+        },
+        Case {
+            name: "Error",
+            files: &[(
+                "src/main.rs",
+                r#"use std::io::{self, Error as IoError};
+pub enum ^Error { Io(IoError) }
+fn f() -> ^Error { todo!() }
+"#,
+            )],
+            listed: &[],
+        },
+        Case {
+            name: "Parse",
+            files: &[
+                (
+                    "Json.cs",
+                    r#"namespace App;
+public static class Json {
+    public static void ^Parse() {}
+}
+"#,
+                ),
+                (
+                    "Main.cs",
+                    r#"using Newtonsoft.Json;
+class M {
+    void F() { Json.^Parse(); }
+}
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "evict",
+            files: &[
+                (
+                    "Cache.java",
+                    r#"class Cache {
+    void ^evict() {}
+}
+"#,
+                ),
+                (
+                    "Main.java",
+                    r#"class Main {
+    static final Cache CACHE = new Cache();
+    void f() { CACHE.^evict(); }
+}
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "FindActive",
+            files: &[
+                (
+                    "Repo.cs",
+                    r#"public class Repo {
+    public void ^FindActive() {}
+}
+"#,
+                ),
+                (
+                    "Main.cs",
+                    r#"class M {
+    Repo Users { get; set; }
+    void F() { Users.^FindActive(); }
+}
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "Save",
+            files: &[
+                (
+                    "db/db.go",
+                    r#"package db
+type Store struct{}
+func (s *Store) ^Save() {}
+"#,
+                ),
+                (
+                    "main.go",
+                    r#"package main
+var DB = New()
+func f() { DB.^Save() }
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "read",
+            files: &[
+                (
+                    "src/util.rs",
+                    r#"pub fn ^read() {}
+"#,
+                ),
+                (
+                    "src/lib.rs",
+                    r#"mod util;
+macro_rules! go {
+    () => { $crate::util::^read() };
+}
+fn f() { crate::util::^read(); }
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "parse",
+            files: &[
+                (
+                    "util.dart",
+                    r#"void ^parse() {}
+"#,
+                ),
+                (
+                    "main.dart",
+                    r#"import 'util.dart' as u;
+void main() { u.^parse(); }
 "#,
                 ),
             ],
