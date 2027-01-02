@@ -577,6 +577,9 @@ pub(crate) trait UpdateOps {
     /// until then those copies are what a rollback restores. Returns summary
     /// lines.
     fn sweep_stale_staging(&mut self) -> Vec<String>;
+    /// The saved-index format of the installed binary; `None` if it does not
+    /// say.
+    fn index_format(&mut self) -> Option<u32>;
     /// Stop the recorded daemon right before the swap: its records are what the
     /// new binary replaces, and the ownership gate that protects the stop can
     /// still identify it while its binary is in place. Returns a summary line.
@@ -687,6 +690,16 @@ impl RealUpdateOps {
 }
 
 impl UpdateOps for RealUpdateOps {
+    fn index_format(&mut self) -> Option<u32> {
+        let output = crate::process_util::hidden_command(&self.live_binary)
+            .arg("index-format")
+            .stdin(Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())?;
+        String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+    }
+
     fn sweep_stale_staging(&mut self) -> Vec<String> {
         let aside = stale_staging_dir(&self.npm_prefix);
         let installation = [self.live_modules.clone(), aside.clone()];
@@ -1908,6 +1921,7 @@ fn update_steps(
     // pre-release) is never downgraded, and a wrapper a failed swap left behind
     // is still repaired.
     let wrapper = ops.wrapper_version();
+    let mut old_format = None;
     let behind = |version: &str| {
         latest
             .as_deref()
@@ -2008,6 +2022,7 @@ fn update_steps(
             // Only the daemon is stopped here; old stdio sessions are stopped once
             // the new binary is verified. A failed stop is not fatal: the restart below replaces
             // an older daemon it finds.
+            old_format = ops.index_format();
             summary.notes.push(match ops.stop_daemon() {
                 Ok(line) => line,
                 Err(error) => format!("skipped: stopping the daemon: {error:#}"),
@@ -2137,6 +2152,14 @@ fn update_steps(
     summary
         .notes
         .extend(ops.reconcile_durable(all_reregistered));
+    if let Some(old) = old_format
+        && ops.index_format().is_some_and(|new| new != old)
+    {
+        summary.notes.push(
+            "the index format changed: existing indexes will be rebuilt once on first use"
+                .to_string(),
+        );
+    }
     match launcher_problem {
         Some(error) => Err(error),
         None => Ok(()),
@@ -2331,6 +2354,8 @@ mod tests {
         reconciled_with: Option<bool>,
         shadow: Option<crate::path_shadow::ShadowReport>,
         mismatch: Option<PrefixMismatch>,
+        /// `index_format` answers before and after the swap.
+        index_formats: (Option<u32>, Option<u32>),
     }
 
     impl Default for FakeOps {
@@ -2365,6 +2390,7 @@ mod tests {
                 reconciled_with: None,
                 shadow: None,
                 mismatch: None,
+                index_formats: (None, None),
             }
         }
     }
@@ -2382,6 +2408,13 @@ mod tests {
     }
 
     impl UpdateOps for FakeOps {
+        fn index_format(&mut self) -> Option<u32> {
+            if self.happened("swap") {
+                self.index_formats.1
+            } else {
+                self.index_formats.0
+            }
+        }
         fn sweep_stale_staging(&mut self) -> Vec<String> {
             self.events.push("sweep".into());
             Vec::new()
@@ -2621,6 +2654,28 @@ mod tests {
         );
         assert_eq!(parse_symforge_version("no version here"), None);
         assert_eq!(parse_symforge_version(""), None);
+    }
+
+    #[test]
+    fn a_rebuild_notice_needs_two_differing_index_formats() {
+        for (index_formats, expected) in [
+            ((Some(14), Some(15)), true),
+            ((Some(15), Some(15)), false),
+            ((None, Some(15)), false),
+            ((Some(14), None), false),
+        ] {
+            let mut ops = FakeOps {
+                index_formats,
+                ..FakeOps::default()
+            };
+            let mut summary = UpdateSummary::default();
+            update_steps("linux", "x86_64", &mut ops, &mut summary).expect("update succeeds");
+            assert_eq!(
+                summary.render().contains("indexes will be rebuilt"),
+                expected,
+                "{index_formats:?}"
+            );
+        }
     }
 
     #[test]

@@ -98,6 +98,9 @@ pub enum Commands {
     },
     /// Run the shared local daemon that tracks project and session state
     Daemon,
+    /// Internal: print the saved-index format, read by `symforge update`
+    #[command(hide = true)]
+    IndexFormat,
     /// Serve the MCP surface over Streamable HTTP at `/mcp` (operator server)
     Serve(serve::ServeCliArgs),
     /// Guided operator setup wizard: scan harnesses, configure, start the dashboard

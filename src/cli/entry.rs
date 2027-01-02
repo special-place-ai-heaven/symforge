@@ -65,6 +65,10 @@ pub fn run_main(args: Vec<OsString>) -> anyhow::Result<MainExit> {
             }
         }
         Some(cli::Commands::Daemon) => run_daemon(),
+        Some(cli::Commands::IndexFormat) => {
+            println!("{}", crate::live_index::persist::SNAPSHOT_FORMAT_VERSION);
+            Ok(())
+        }
         Some(cli::Commands::Serve(args)) => return run_serve(args),
         Some(cli::Commands::Setup(args)) => cli::setup::run(args),
         Some(cli::Commands::Admin(args)) => cli::admin::run(args),
