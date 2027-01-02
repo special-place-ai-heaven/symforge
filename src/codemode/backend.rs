@@ -3625,6 +3625,11 @@ fn execute_value_on_generation(
                 )
                 .map_err(|error| CodeBackendError::invalid_args(format!("{error:?}")))?,
             );
+            notes.extend(left_out_note(
+                &generation.live,
+                &input,
+                &res.suppressed_files,
+            ));
             completeness.unparsed_files = res.unparsed_files;
             completeness.omitted_rows_inexact = res.unparsed_files != 0;
             completeness.incompatible_grammar_files = exec.incompatible_grammar_files;
@@ -5366,6 +5371,65 @@ fn within_integer_type<T: serde::de::DeserializeOwned>(
         (number < 0 || max < crate::index_lifecycle::guidance::argument_values::BEYOND_ANY_INDEX)
             .then_some(sentence),
     ))
+}
+
+/// Names matching files a default filter left out, and the arguments that add them.
+/// A class the caller excluded needs no note.
+fn left_out_note(
+    live: &LiveIndex,
+    input: &crate::protocol::tools::SearchTextInput,
+    files: &[String],
+) -> Option<String> {
+    const LISTED: usize = 3;
+    let mut left_out = Vec::new();
+    let mut arguments = BTreeSet::new();
+    for path in files {
+        let Some(class) = live.get_file(path).map(|file| file.classification) else {
+            continue;
+        };
+        let personal = crate::live_index::query::is_personal_tooling_path(path);
+        let hiding: Vec<_> = [
+            (
+                class.is_generated,
+                input.include_generated,
+                "include_generated=True",
+            ),
+            (
+                class.is_vendor || crate::live_index::query::is_vendor_path(path),
+                input.include_vendor,
+                "include_vendor=True",
+            ),
+            (
+                class.is_test && input.include_tests == Some(false),
+                input.include_tests,
+                "include_tests=True",
+            ),
+            (
+                personal,
+                input.include_personal_tooling,
+                "include_personal_tooling=True",
+            ),
+        ]
+        .into_iter()
+        .filter(|(applies, given, _)| *applies && *given != Some(true))
+        .collect();
+        if hiding.iter().all(|(_, given, _)| given.is_none()) {
+            left_out.push(path.as_str());
+            arguments.extend(hiding.into_iter().map(|(_, _, argument)| argument));
+        }
+    }
+    let more = match left_out.len().saturating_sub(LISTED) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    (!left_out.is_empty()).then(|| {
+        format!(
+            "{} matching file(s) left out: {}{more}. To include: {}.",
+            left_out.len(),
+            left_out[..left_out.len().min(LISTED)].join(", "),
+            arguments.into_iter().collect::<Vec<_>>().join(", "),
+        )
+    })
 }
 
 const SKIPPED_CLASSES_SERVED: &str = "Rows matched after including generated or vendored files.";

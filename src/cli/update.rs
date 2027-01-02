@@ -577,6 +577,9 @@ pub(crate) trait UpdateOps {
     /// until then those copies are what a rollback restores. Returns summary
     /// lines.
     fn sweep_stale_staging(&mut self) -> Vec<String>;
+    /// The saved-index format of the installed binary; `None` if it does not
+    /// say.
+    fn index_format(&mut self) -> Option<u32>;
     /// Stop the recorded daemon right before the swap: its records are what the
     /// new binary replaces, and the ownership gate that protects the stop can
     /// still identify it while its binary is in place. Returns a summary line.
@@ -687,8 +690,22 @@ impl RealUpdateOps {
 }
 
 impl UpdateOps for RealUpdateOps {
+    fn index_format(&mut self) -> Option<u32> {
+        let output = crate::process_util::hidden_command(&self.live_binary)
+            .arg("index-format")
+            .stdin(Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())?;
+        String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+    }
+
     fn sweep_stale_staging(&mut self) -> Vec<String> {
-        sweep_stale_dir(&stale_staging_dir(&self.npm_prefix))
+        let aside = stale_staging_dir(&self.npm_prefix);
+        let installation = [self.live_modules.clone(), aside.clone()];
+        sweep_stale_dir(&aside, |set_aside_at| {
+            processes_running_since(&installation, set_aside_at)
+        })
     }
 
     fn stop_daemon(&mut self) -> anyhow::Result<String> {
@@ -1384,25 +1401,65 @@ fn stale_staging_dir(npm_prefix: &std::path::Path) -> std::path::PathBuf {
     npm_prefix.join(".symforge-update-stale")
 }
 
-/// Best-effort delete of every staged leftover in `dir` (files a prior swap
-/// moved aside). Uses `remove_file` only: a file still held by a live old
-/// session errors and is reported as skipped (cleaned on a later run once that
-/// session exits). A nonexistent `dir` is a no-op.
-fn sweep_stale_dir(dir: &std::path::Path) -> Vec<String> {
+/// The file in the stale dir naming the leftovers a verified update could not
+/// delete. Only these are removed at startup: anything else there may still be
+/// what a rollback needs.
+const LEFTOVER_LIST: &str = "leftovers";
+
+/// When the file `name` was set aside, in unix seconds; `None` for a name
+/// SymForge does not give (`<file>.old-<pid>-<nanos>[-<count>]`, or `.new-`).
+fn set_aside_at(name: &str) -> Option<u64> {
+    if name.contains(['/', '\\']) {
+        return None;
+    }
+    let (_, suffix) = name
+        .rsplit_once(".old-")
+        .or_else(|| name.rsplit_once(".new-"))?;
+    let parts: Vec<u128> = suffix
+        .split('-')
+        .map(|part| part.parse().ok())
+        .collect::<Option<_>>()?;
+    match parts[..] {
+        [_, nanos] | [_, nanos, _] => u64::try_from(nanos / 1_000_000_000).ok(),
+        _ => None,
+    }
+}
+
+/// Delete the files earlier swaps set aside in `dir`. One that a process still
+/// runs cannot be deleted on Windows: it is listed for [`remove_listed_leftovers`]
+/// and reported with the processes `holders` names for the time it was set aside.
+fn sweep_stale_dir(dir: &Path, holders: impl Fn(u64) -> Vec<u32>) -> Vec<String> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(error) => return vec![format!("skipped: sweeping {}: {error}", dir.display())],
     };
     let mut removed = 0usize;
-    let mut kept = 0usize;
+    let mut kept = Vec::new();
+    let mut reason = String::new();
+    let mut newest = 0;
+    let mut lines = Vec::new();
     for entry in entries {
-        match entry.map(|entry| std::fs::remove_file(entry.path())) {
-            Ok(Ok(())) => removed += 1,
-            Ok(Err(_)) | Err(_) => kept += 1,
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                lines.push(format!("skipped: sweeping {}: {error}", dir.display()));
+                continue;
+            }
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(at) = set_aside_at(&name) else {
+            continue;
+        };
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => removed += 1,
+            Err(error) => {
+                newest = newest.max(at);
+                reason = format!("{name}: {error}");
+                kept.push(name);
+            }
         }
     }
-    let mut lines = Vec::new();
     if removed > 0 {
         lines.push(format!(
             "swept {removed} stale staged binar{} from {}",
@@ -1410,13 +1467,83 @@ fn sweep_stale_dir(dir: &std::path::Path) -> Vec<String> {
             dir.display()
         ));
     }
-    if kept > 0 {
-        lines.push(format!(
-            "skipped: {kept} leftover(s) in {} could not be removed (likely still running from an open session; a later update removes them)",
-            dir.display()
-        ));
+    let list = dir.join(LEFTOVER_LIST);
+    if kept.is_empty() {
+        // A list naming only deleted files is harmless if this fails.
+        let _ = std::fs::remove_file(list);
+        return lines;
     }
+    let pids: Vec<String> = holders(newest).iter().map(u32::to_string).collect();
+    let held_by = if pids.is_empty() {
+        "a process that could not be identified".to_string()
+    } else {
+        format!(
+            "process(es) {} (this update is {})",
+            pids.join(", "),
+            std::process::id()
+        )
+    };
+    let later = match std::fs::write(&list, kept.join("\n")) {
+        Ok(()) => "the next symforge start after that removes them".to_string(),
+        Err(error) => format!("a later update removes them (listing them failed: {error})"),
+    };
+    lines.push(format!(
+        "skipped: {} leftover(s) in {} could not be removed ({reason}), likely still run by {held_by}; {later}",
+        kept.len(),
+        dir.display()
+    ));
     lines
+}
+
+fn remove_listed_leftovers(dir: &Path) {
+    let Ok(list) = std::fs::read_to_string(dir.join(LEFTOVER_LIST)) else {
+        return;
+    };
+    for name in list.lines().filter(|name| set_aside_at(name).is_some()) {
+        // Still held: a later start tries again.
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+}
+
+/// Remove what an update left behind because a process still ran it, such as
+/// the updater itself.
+pub(crate) fn remove_update_leftovers() {
+    if let Some(prefix) = running_npm_prefix(std::env::consts::OS) {
+        remove_listed_leftovers(&stale_staging_dir(&prefix));
+    }
+}
+
+/// The symforge processes running a program under `installation` since before
+/// `set_aside_at`: the ones that can still hold a file set aside then.
+#[cfg(windows)]
+fn processes_running_since(installation: &[PathBuf], set_aside_at: u64) -> Vec<u32> {
+    let Ok(output) = crate::process_util::hidden_command("tasklist")
+        .args(["/FI", "IMAGENAME eq symforge.exe", "/FO", "CSV", "/NH"])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split("\",\"").nth(1)?.parse().ok())
+        .filter(|&pid| {
+            crate::daemon::process_started_at_unix_secs(pid)
+                .is_some_and(|started| started <= set_aside_at)
+                && crate::daemon::recorded_pid_executable_path(pid).is_some_and(|program| {
+                    let program = canonical_or_as_is(&program);
+                    installation
+                        .iter()
+                        .any(|dir| program.starts_with(canonical_or_as_is(dir)))
+                })
+        })
+        .collect()
+}
+
+/// Elsewhere a running program's file can be deleted, so nothing holds one.
+#[cfg(not(windows))]
+fn processes_running_since(_installation: &[PathBuf], _set_aside_at: u64) -> Vec<u32> {
+    Vec::new()
 }
 
 /// Rename every file under `staged` over its counterpart under `live`, creating
@@ -1796,6 +1923,7 @@ fn update_steps(
     // pre-release) is never downgraded, and a wrapper a failed swap left behind
     // is still repaired.
     let wrapper = ops.wrapper_version();
+    let mut old_format = None;
     let behind = |version: &str| {
         latest
             .as_deref()
@@ -1896,6 +2024,7 @@ fn update_steps(
             // Only the daemon is stopped here; old stdio sessions are stopped once
             // the new binary is verified. A failed stop is not fatal: the restart below replaces
             // an older daemon it finds.
+            old_format = ops.index_format();
             summary.notes.push(match ops.stop_daemon() {
                 Ok(line) => line,
                 Err(error) => format!("skipped: stopping the daemon: {error:#}"),
@@ -2025,6 +2154,14 @@ fn update_steps(
     summary
         .notes
         .extend(ops.reconcile_durable(all_reregistered));
+    if let Some(old) = old_format
+        && ops.index_format().is_some_and(|new| new != old)
+    {
+        summary.notes.push(
+            "the index format changed: existing indexes will be rebuilt once on first use"
+                .to_string(),
+        );
+    }
     match launcher_problem {
         Some(error) => Err(error),
         None => Ok(()),
@@ -2219,6 +2356,8 @@ mod tests {
         reconciled_with: Option<bool>,
         shadow: Option<crate::path_shadow::ShadowReport>,
         mismatch: Option<PrefixMismatch>,
+        /// `index_format` answers before and after the swap.
+        index_formats: (Option<u32>, Option<u32>),
     }
 
     impl Default for FakeOps {
@@ -2253,6 +2392,7 @@ mod tests {
                 reconciled_with: None,
                 shadow: None,
                 mismatch: None,
+                index_formats: (None, None),
             }
         }
     }
@@ -2270,6 +2410,13 @@ mod tests {
     }
 
     impl UpdateOps for FakeOps {
+        fn index_format(&mut self) -> Option<u32> {
+            if self.happened("swap") {
+                self.index_formats.1
+            } else {
+                self.index_formats.0
+            }
+        }
         fn sweep_stale_staging(&mut self) -> Vec<String> {
             self.events.push("sweep".into());
             Vec::new()
@@ -2509,6 +2656,28 @@ mod tests {
         );
         assert_eq!(parse_symforge_version("no version here"), None);
         assert_eq!(parse_symforge_version(""), None);
+    }
+
+    #[test]
+    fn a_rebuild_notice_needs_two_differing_index_formats() {
+        for (index_formats, expected) in [
+            ((Some(14), Some(15)), true),
+            ((Some(15), Some(15)), false),
+            ((None, Some(15)), false),
+            ((Some(14), None), false),
+        ] {
+            let mut ops = FakeOps {
+                index_formats,
+                ..FakeOps::default()
+            };
+            let mut summary = UpdateSummary::default();
+            update_steps("linux", "x86_64", &mut ops, &mut summary).expect("update succeeds");
+            assert_eq!(
+                summary.render().contains("indexes will be rebuilt"),
+                expected,
+                "{index_formats:?}"
+            );
+        }
     }
 
     #[test]
@@ -3717,24 +3886,42 @@ mod tests {
     }
 
     #[test]
-    fn sweep_stale_dir_removes_leftovers_skips_unremovable_and_tolerates_missing() {
+    fn sweep_removes_only_set_aside_files_and_a_later_start_removes_the_held_one() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        std::fs::write(dir.join("symforge.exe.old-1"), b"a").unwrap();
-        std::fs::write(dir.join("symforge.exe.old-2"), b"b").unwrap();
-        // A subdirectory stands in for a still-locked entry: remove_file refuses a
-        // directory on every platform.
-        std::fs::create_dir(dir.join("locked-like-subdir")).unwrap();
+        let write = |name: &str| std::fs::write(dir.join(name), b"x").unwrap();
+        write("symforge.exe.old-1-2");
+        write("package.json.new-1-2-0");
+        write("notes.txt");
+        write("symforge.exe.old-backup");
+        // A directory stands in for a running program: remove_file refuses both.
+        let held = dir.join("symforge.exe.old-7-5000000000-1");
+        std::fs::create_dir(&held).unwrap();
 
-        let lines = sweep_stale_dir(dir);
-        assert!(!dir.join("symforge.exe.old-1").exists());
-        assert!(!dir.join("symforge.exe.old-2").exists());
-        assert!(dir.join("locked-like-subdir").exists());
-        assert_eq!(lines.len(), 2, "{lines:?}");
+        let lines = sweep_stale_dir(dir, |set_aside_at| {
+            assert_eq!(set_aside_at, 5);
+            vec![4242]
+        });
+
+        assert!(!dir.join("symforge.exe.old-1-2").exists());
+        assert!(!dir.join("package.json.new-1-2-0").exists());
+        assert!(dir.join("notes.txt").exists());
+        assert!(dir.join("symforge.exe.old-backup").exists());
         assert!(lines[0].contains("swept 2"), "{lines:?}");
         assert!(lines[1].starts_with("skipped: 1 leftover"), "{lines:?}");
+        assert!(lines[1].contains("process(es) 4242"), "{lines:?}");
 
-        assert!(sweep_stale_dir(&dir.join("nope")).is_empty());
+        std::fs::remove_dir(&held).unwrap();
+        write("symforge.exe.old-7-5000000000-1");
+        write("symforge.exe.old-8-1-0");
+        remove_listed_leftovers(dir);
+        assert!(!held.exists());
+        assert!(
+            dir.join("symforge.exe.old-8-1-0").exists(),
+            "an unlisted file may still be needed for a rollback"
+        );
+
+        assert!(sweep_stale_dir(&dir.join("nope"), |_| Vec::new()).is_empty());
     }
 
     /// A benign long-lived system binary and its arguments.

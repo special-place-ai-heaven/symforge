@@ -260,7 +260,9 @@ pub(crate) fn execute_text_search_for_code_mode(
     refuse: &dyn Fn(&str) -> bool,
 ) -> Result<TextSearchExecution, String> {
     let refuse = |path: &str| {
-        (!input.include_vendor.unwrap_or(false) && crate::live_index::query::is_vendor_path(path))
+        (input.structural == Some(true)
+            && !input.include_vendor.unwrap_or(false)
+            && crate::live_index::query::is_vendor_path(path))
             || refuse(path)
     };
     execute_text_search_inner(generation, input, Some(&refuse), false, None)
@@ -273,7 +275,9 @@ pub(crate) fn execute_text_search_for_code_mode_with_file(
     file: &crate::live_index::IndexedFile,
 ) -> Result<TextSearchExecution, String> {
     let refuse = |path: &str| {
-        (!input.include_vendor.unwrap_or(false) && crate::live_index::query::is_vendor_path(path))
+        (input.structural == Some(true)
+            && !input.include_vendor.unwrap_or(false)
+            && crate::live_index::query::is_vendor_path(path))
             || refuse(path)
     };
     execute_text_search_inner(generation, input, Some(&refuse), false, Some(file))
