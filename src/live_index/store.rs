@@ -2618,6 +2618,8 @@ pub struct PreUpdateSymbol {
     pub byte_range: (u32, u32),
 }
 
+pub(crate) const CATCHING_UP: &str = "Index catching up: ";
+
 /// Central shared handle for the live in-memory index.
 ///
 /// Uses `ArcSwap` for lock-free concurrent reads. Readers load an `Arc<LiveIndex>` snapshot
@@ -2672,6 +2674,9 @@ pub struct SharedIndexHandle {
     physical_replacement_latched: std::sync::atomic::AtomicBool,
     /// Telemetry counter for fenced mutations rejected due to stale project generation.
     rejected_stale_mutations: AtomicU64,
+    /// Paths a watcher batch or sweep has seen change and not yet published,
+    /// each with the project generation it was seen under.
+    pending_changes: Mutex<HashMap<String, u64>>,
     /// SF-ADOPT-01: consecutive reconcile sweeps each `Unreadable` manifest
     /// path has survived, tagged with the project generation they were counted
     /// under. In memory only: after a restart a path re-settles.
@@ -3033,6 +3038,7 @@ impl SharedIndexHandle {
             admitted_physical_anchor: Mutex::new(admitted_physical_anchor),
             physical_replacement_latched: AtomicBool::new(false),
             rejected_stale_mutations: AtomicU64::new(0),
+            pending_changes: Mutex::new(HashMap::new()),
             unreadable_sweeps: Mutex::new((0, HashMap::new())),
             verified_by_content: Mutex::new((0, HashMap::new())),
             filesystem_clock: Mutex::new(FilesystemClock::default()),
@@ -4516,6 +4522,35 @@ impl SharedIndexHandle {
     /// Lock-free read of the published repo outline.
     pub fn published_repo_outline(&self) -> Arc<RepoOutlineView> {
         Arc::clone(&self.published_generation().outline)
+    }
+
+    pub(crate) fn mark_pending<'a>(
+        &self,
+        generation: u64,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) {
+        let mut pending = self.pending_changes.lock();
+        pending.extend(paths.into_iter().map(|path| (path.to_owned(), generation)));
+    }
+
+    pub(crate) fn settle_pending(&self, path: &str) {
+        self.pending_changes.lock().remove(path);
+    }
+
+    pub(crate) fn pending_paths(&self) -> Vec<String> {
+        let current = self.current_project_generation();
+        let mut pending = self.pending_changes.lock();
+        pending.retain(|_, generation| *generation == current);
+        pending.keys().cloned().collect()
+    }
+
+    pub(crate) fn pending_note(&self) -> Option<String> {
+        let count = self.pending_paths().len();
+        (count > 0).then(|| {
+            format!(
+                "{CATCHING_UP}{count} changed path(s) not yet published; answers may miss them."
+            )
+        })
     }
 
     pub fn current_project_generation(&self) -> u64 {

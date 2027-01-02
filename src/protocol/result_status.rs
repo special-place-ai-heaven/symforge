@@ -82,6 +82,9 @@ pub struct ProjectEvidence {
     pub stale_because: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets_warning: Option<String>,
+    /// Changed paths not yet published, as a `status` render counted them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_changes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freshness: Option<AnswerFreshness>,
 }
@@ -205,6 +208,16 @@ pub fn record_secrets_warning(publication_generation: u64, warning: Option<Strin
             && evidence.generation == publication_generation
         {
             evidence.secrets_warning = warning;
+        }
+    });
+}
+
+/// Put the count of unpublished paths a `status` render saw on the in-scope
+/// evidence, which is what `structuredContent` copies. Zero is left out.
+pub fn record_pending_changes(count: usize) {
+    let _ = PROJECT_EVIDENCE.try_with(|cell| {
+        if let Some(evidence) = cell.borrow_mut().project.as_mut() {
+            evidence.pending_changes = (count > 0).then_some(count);
         }
     });
 }
@@ -446,6 +459,7 @@ mod tests {
             index_symbols: 1,
             stale_because: None,
             secrets_warning: Some("original warning".to_string()),
+            pending_changes: None,
             freshness: None,
         };
         with_project_evidence_scope(Some(evidence.clone()), async move {
@@ -459,6 +473,12 @@ mod tests {
 
             record_secrets_warning(1, None);
             evidence.secrets_warning = None;
+            assert_eq!(current_project_evidence().as_ref(), Some(&evidence));
+
+            record_pending_changes(0);
+            assert_eq!(current_project_evidence().as_ref(), Some(&evidence));
+            record_pending_changes(3);
+            evidence.pending_changes = Some(3);
             assert_eq!(current_project_evidence().as_ref(), Some(&evidence));
         })
         .await;
@@ -479,6 +499,7 @@ mod tests {
             index_symbols: 1,
             stale_because: None,
             secrets_warning: None,
+            pending_changes: None,
             freshness: None,
         };
 
