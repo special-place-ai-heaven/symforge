@@ -895,6 +895,10 @@ fn reopened_snapshot_stays_current_after_deferred_knowledge_bridge_publishes() {
     // Control: a real content edit is not a bridge-only publication. After an
     // explicit refresh it advances the content generation and serves the new
     // source bytes through the same Host room.
+    // The disk poll stays parked, so the refresh is the only reload. Otherwise
+    // the poll can publish the edit first and the refresh then takes the source
+    // out of Current again, between the Health proof and the reads below.
+    let _parked = reopened.hold_observer_for_test();
     let new_source = b"pub fn after_reopen_edit() -> u32 { 99 }\r\n";
     fs::write(root.path().join("src/lib.rs"), new_source).unwrap();
     let HostResponse::Refresh(_) = reopened.dispatch(&HostRequest::Refresh, &control).unwrap()

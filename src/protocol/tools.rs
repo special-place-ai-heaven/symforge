@@ -1963,10 +1963,37 @@ fn knowledge_search_outcome(
         Err(_) => ReadOutcome::InvalidRequest,
         Ok(projection) => match &projection.retrieval {
             None => ReadOutcome::Unavailable { retryable: false },
-            Some(retrieval) if retrieval.absence.is_some() => ReadOutcome::Empty,
+            Some(retrieval) if retrieval.absence.is_some() => retrieval
+                .unread_retryable()
+                .map_or(ReadOutcome::Empty, |retryable| ReadOutcome::Unavailable {
+                    retryable,
+                }),
             Some(_) => ReadOutcome::Found,
         },
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_knowledge_search_of_a_project_still_verifying_is_unavailable_not_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("guide.md"), "# Guide\nRetained text.\n").unwrap();
+    let shared = crate::live_index::LiveIndex::load(dir.path()).unwrap();
+    let input: SearchKnowledgeInput =
+        serde_json::from_value(serde_json::json!({ "query": "orbital zebra lattice" })).unwrap();
+    let outcome = || {
+        knowledge_search_outcome(&super::knowledge_search::search_scoped_projection(
+            &shared.published_source_set(),
+            &input,
+        ))
+    };
+    assert_eq!(outcome(), ReadOutcome::Empty);
+    {
+        let mut live = shared.write();
+        live.load_source = crate::live_index::store::IndexLoadSource::SnapshotRestore;
+        live.snapshot_verify_state = crate::live_index::store::SnapshotVerifyState::Pending;
+    }
+    assert_eq!(outcome(), ReadOutcome::Unavailable { retryable: true });
 }
 
 /// Use the outcome recorded by the handler. A missing outcome is an internal failure.
@@ -5204,10 +5231,7 @@ impl SymForgeServer {
             worktree_misuse: Ok(self.worktree_misuse.current_window_count()),
             trailing,
         };
-        super::result_status::record_secrets_warning(
-            generation.publication_generation,
-            generation.live.secrets_headline(),
-        );
+        self.record_rendered_generation(&generation, generation.live.secrets_headline());
         format::render_health_report(&inputs, quarantine_window, &process)
     }
 
@@ -5619,7 +5643,7 @@ impl SymForgeServer {
         Some(crate::protocol::result_status::ProjectEvidence {
             project_id: root
                 .map(crate::daemon::project_key)
-                .unwrap_or_else(|| "unbound".to_string()),
+                .unwrap_or_else(|| super::repeat::UNBOUND_PROJECT_ID.to_string()),
             project_name: self.project_name.clone(),
             canonical_root: root.and_then(|root| {
                 let exact = dunce::simplified(root).to_str()?;
@@ -5642,8 +5666,24 @@ impl SymForgeServer {
                 &generation.live.manifest_entries,
             ),
             secrets_warning: None,
+            pending_changes: None,
             freshness: None,
         })
+    }
+
+    /// Name the publication a `status` or `health` body was rendered from, and
+    /// the secrets headline it led with, on the evidence of this call.
+    fn record_rendered_generation(
+        &self,
+        generation: &crate::live_index::PublishedGeneration,
+        secrets_warning: Option<String>,
+    ) {
+        if let Some(evidence) = self.local_project_evidence_for_generation(generation) {
+            super::result_status::record_rendered_evidence(super::result_status::ProjectEvidence {
+                secrets_warning,
+                ..evidence
+            });
+        }
     }
 
     /// Capture one local publication for a response and overwrite the ambient
@@ -6090,9 +6130,10 @@ impl SymForgeServer {
                     // A successful reload is a full baseline. Do not drive the
                     // predecessor's cooperative cancellation tail: same-root
                     // handoffs would adopt the new generation and falsely latch
-                    // WatcherUnavailable on the rebuilt index.
-                    previous_watcher.stop_token.store(true, Ordering::Release);
+                    // WatcherUnavailable on the rebuilt index. Abort first: a
+                    // running watcher that sees the stop is then already aborted.
                     previous_watcher.task.abort();
+                    previous_watcher.stop_token.store(true, Ordering::Release);
                 }
                 if reset_report.is_some() {
                     self.index.data_plane().mark_index_folder_reset();
@@ -9578,6 +9619,10 @@ impl SymForgeServer {
         {
             trailing_lines.push(super::code_mode_tools::index_recovery_hint(Some(self)));
         }
+        let pending = self.index.data_plane().pending_paths().len();
+        trailing_lines
+            .extend(crate::live_index::store::SharedIndexHandle::pending_note_for(pending));
+        super::result_status::record_pending_changes(pending);
         trailing_lines.push(Self::secret_dismissals_line(
             self.capture_repo_root().as_deref(),
         ));
@@ -9585,10 +9630,7 @@ impl SymForgeServer {
         // override (T033 / FR-009) and the durable-ledger line (US3/T029) in
         // the same order for every host.
         let headline = published.live.secrets_headline();
-        super::result_status::record_secrets_warning(
-            published.publication_generation,
-            headline.clone(),
-        );
+        self.record_rendered_generation(&published, headline.clone());
         let body = crate::stel::runtime::render_status_body(
             request,
             crate::stel::runtime::StatusObservation {
@@ -10470,6 +10512,7 @@ mod tests {
             index_symbols: 3,
             stale_because: None,
             secrets_warning: None,
+            pending_changes: None,
             freshness: None,
         };
         let requests = [
@@ -15663,6 +15706,71 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn secrets_warning_survives_a_publication_between_seed_and_render() {
+        let repo = TempDir::new().expect("temp repo");
+        let value = ["Qm7XkR2v", "Tz9WbN4p", "Ls8HdJ3c"].concat();
+        fs::write(
+            repo.path().join(".env"),
+            format!("{}={value}\n", ["DB_PASS", "WORD"].concat()),
+        )
+        .expect("secret file");
+        let index = crate::live_index::LiveIndex::load(repo.path()).expect("index");
+        let server = SymForgeServer::new(
+            index.clone(),
+            "late-publication".to_string(),
+            std::sync::Arc::new(parking_lot::Mutex::new(
+                crate::watcher::WatcherInfo::default(),
+            )),
+            Some(repo.path().to_path_buf()),
+            None,
+        );
+        let unloaded = SymForgeServer::new(
+            crate::live_index::LiveIndex::empty(),
+            "late-publication".to_string(),
+            std::sync::Arc::new(parking_lot::Mutex::new(
+                crate::watcher::WatcherInfo::default(),
+            )),
+            Some(repo.path().to_path_buf()),
+            None,
+        )
+        .local_project_evidence()
+        .expect("unloaded seed");
+        assert_eq!(unloaded.project_id, "unbound");
+        assert!(unloaded.canonical_root.is_none());
+        let bound = server.local_project_evidence().expect("bound seed");
+        for (surface, seed) in [
+            ("status", bound.clone()),
+            ("health", bound.clone()),
+            ("status", unloaded.clone()),
+            ("health", unloaded),
+        ] {
+            let seeded = seed.generation;
+            index.set_freshness_status(crate::domain::FreshnessStatus::Current);
+            let (body, evidence) =
+                super::super::result_status::with_project_evidence_scope(Some(seed), async {
+                    let body = if surface == "status" {
+                        server.render_stel_status_body(&crate::stel::StelStatusRequest::default())
+                    } else {
+                        server
+                            .health(Parameters(super::HealthInput::default()))
+                            .await
+                    };
+                    let evidence = super::super::result_status::current_project_evidence()
+                        .expect("evidence in scope");
+                    (body, evidence)
+                })
+                .await;
+            assert!(evidence.generation > seeded, "{surface}: {evidence:?}");
+            assert_eq!(evidence.project_id, bound.project_id, "{surface}");
+            assert_eq!(evidence.canonical_root, bound.canonical_root, "{surface}");
+            let warning = evidence
+                .secrets_warning
+                .unwrap_or_else(|| panic!("{surface}: no secrets_warning: {body}"));
+            assert!(body.contains(&warning), "{surface}: {body}");
+        }
+    }
+
     /// Health, compact health, and status carry the secret-dismissal COUNT and
     /// nothing else from the store: no paths, rule ids, digests, or notes.
     #[tokio::test]
@@ -17879,6 +17987,7 @@ mod tests {
             total_matches: 0,
             files: vec![],
             suppressed_by_noise: 0,
+            suppressed_files: Vec::new(),
             overflow_count: 0,
             excluded_knowledge_files: 0,
             withheld_policy_files: 0,

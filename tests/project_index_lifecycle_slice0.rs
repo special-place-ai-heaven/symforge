@@ -50,7 +50,7 @@ use symforge::live_index::store::SnapshotVerifyState;
 use symforge::protocol::format::claim_provenance::{
     OperationKind, OperationReceipt, PhysicalRootLease, SourceRefusalKind, acquire_claim_context,
 };
-use symforge::watcher::{WatcherInfo, run_watcher_with_stop};
+use symforge::watcher::{WatcherInfo, WatcherState, run_watcher_with_stop};
 use tempfile::TempDir;
 
 /// Scoped process-env mutation. Capacity limits are read from the environment.
@@ -631,7 +631,13 @@ fn observer_replacement_gap_is_latched_as_non_current() {
 /// therefore that the consumed-delivery fact survives an ordinary clean reload.
 #[test]
 fn old_observer_delivery_after_promotion_is_not_current() {
-    run_daemon_test(async {
+    // One runtime thread: the observer task cannot take the queued event while
+    // this thread writes the file and promotes, because neither step awaits.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build test runtime");
+    runtime.block_on(async {
         let project = TempDir::new().expect("project dir");
         write_project_files(project.path(), "queued", 6);
         let _interval = EnvVarGuard::set("SYMFORGE_RECONCILE_INTERVAL", "3600");
@@ -646,7 +652,14 @@ fn old_observer_delivery_after_promotion_is_not_current() {
             Arc::clone(&stop),
         ));
         // Let the observer register before anything is queued against it.
-        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        let registered_by = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while info.lock().state != WatcherState::Active {
+            assert!(
+                std::time::Instant::now() < registered_by,
+                "precondition: the observer never became active"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         let events_before = info.lock().events_processed;
 
         // Queue an event under the current observation epoch, then promote a

@@ -2620,7 +2620,10 @@ pub(crate) fn typed_output_outcome(
         QueryOutput::SymbolSearch(value) => empty_or_found(value.total_matches == 0),
         QueryOutput::FileSearch(value) => file_search_outcome(value),
         QueryOutput::SearchKnowledge(value) => {
-            if value.sources.is_empty() {
+            if value.sources.is_empty()
+                || (value.absence.is_some()
+                    && super::embed_knowledge_query::has_unread_source(&value.sources))
+            {
                 OutcomeClass::InternalFailure
             } else {
                 empty_or_found(value.absence.is_some())

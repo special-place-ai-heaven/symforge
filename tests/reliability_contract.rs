@@ -148,14 +148,14 @@ fn ready_server() -> (TempDir, StdioClient) {
     let mut client = StdioClient::spawn(&root);
     let started = Instant::now();
     loop {
-        let reply = client.call("search_symbols", json!({ "query": "target_fn" }));
-        if text_of(&reply).contains("target_fn") {
+        let reply = text_of(&client.call("search_symbols", json!({ "query": "target_fn" })));
+        let review = text_of(&client.call("review_knowledge", json!({ "mode": "summary" })));
+        if reply.contains("target_fn") && !review.contains("knowledge_bridge_loading") {
             break;
         }
         assert!(
             started.elapsed() < Duration::from_secs(60),
-            "index never served the fixture: {}",
-            text_of(&reply)
+            "index never served the fixture: {reply}\n{review}"
         );
         std::thread::sleep(Duration::from_millis(250));
     }

@@ -73,10 +73,11 @@ impl MaskedRunRefusal {
         };
         format!(
             "{relative_path}:{}:{}: the new text {what}{key} from line {} ({}). A run of '*' that \
-             masks a secret is written back as the real value when the whole run stays on its \
-             line, even if other text on that line or around it changes. Keep that run whole \
-             on its line, or replace the whole run with new text, for example an environment \
-             variable lookup.{literal} Nothing was written.",
+             masks a secret is written back as the real value when its line is the only line \
+             with such a run that the edit changes, every run on it stays whole, and the edit \
+             adds to the line without removing a word. Keep that run whole on its line, or \
+             replace the whole run with new text, for example an environment variable \
+             lookup.{literal} Nothing was written.",
             self.new_line, self.column, self.mask_line, self.shape
         )
     }
@@ -372,6 +373,16 @@ fn paired_targets(old: &[u8], new: &[u8], on_line: &[&Segment]) -> Vec<Option<Ra
         .iter()
         .map(|segment| anchored(old, new, &segment.cols))
         .collect()
+}
+
+fn words(line: &[u8]) -> impl Iterator<Item = &[u8]> {
+    line.split(|byte| byte.is_ascii() && !byte.is_ascii_alphanumeric() && *byte != b'_')
+        .filter(|word| !word.is_empty())
+}
+
+fn holds_words_in_order(line: &[u8], part: &[u8]) -> bool {
+    let mut line = words(line);
+    words(part).all(|word| line.any(|other| other == word))
 }
 
 fn line_anchor(prefix: &[u8]) -> Option<&[u8]> {
@@ -702,6 +713,105 @@ pub fn restore_masked_runs(
     masks: &[MaskSpan],
     new: &[u8],
 ) -> Result<Option<Vec<u8>>, MaskedRunRefusal> {
+    restore_tied_runs(current, masks, new).or_else(|refusal| {
+        restore_only_edited_line(current, masks, new)
+            .map(Some)
+            .ok_or(refusal)
+    })
+}
+
+/// Restores the runs when the edit changed exactly one line that holds masked
+/// values, only added to it, and no other line could be the source instead.
+fn restore_only_edited_line(current: &[u8], masks: &[MaskSpan], new: &[u8]) -> Option<Vec<u8>> {
+    let (mut restorer, ops) = restorer_for(current, masks, new);
+    let mut hunk = 0;
+    let mut deleted = Vec::new();
+    let mut inserted = Vec::new();
+    for op in &ops {
+        match *op {
+            Op::Equal(old, new) => {
+                hunk += 1;
+                restorer.restore_equal(old, new);
+            }
+            Op::Delete(old) => {
+                if restorer.on_line(old).next().is_some() {
+                    deleted.push((hunk, old));
+                }
+            }
+            Op::Insert(new) => {
+                let masked = star_runs(restorer.new_line(new), &[]).iter().any(|run| {
+                    run.len() >= LOOSE_RUN_MIN_BYTES
+                        || restorer
+                            .segments
+                            .iter()
+                            .any(|segment| segment.cols.len() == run.len())
+                });
+                if masked {
+                    inserted.push((hunk, new));
+                }
+            }
+        }
+    }
+    let (&[(old_hunk, old)], &[(new_hunk, new)]) = (deleted.as_slice(), inserted.as_slice()) else {
+        return None;
+    };
+    let (old_text, new_text) = (restorer.old_line(old), restorer.new_line(new));
+    let (old_runs, new_runs) = (star_runs(old_text, &[]), star_runs(new_text, &[]));
+    if old_hunk != new_hunk
+        || !old_runs
+            .iter()
+            .map(Range::len)
+            .eq(new_runs.iter().map(Range::len))
+    {
+        return None;
+    }
+    let own: Vec<usize> = restorer.on_line(old).collect();
+    let mut targets = Vec::with_capacity(own.len());
+    for at in &own {
+        let cols = &restorer.segments[*at].cols;
+        targets.push(new_runs[old_runs.iter().position(|run| run == cols)?].clone());
+    }
+    let first = restorer.segments[*own.first()?].cols.start;
+    let last = restorer.segments[*own.last()?].cols.end;
+    let (new_first, new_last) = (targets.first()?.start, targets.last()?.end);
+    if old_text[first..last] != new_text[new_first..new_last]
+        || !holds_words_in_order(&new_text[..new_first], &old_text[..first])
+        || !holds_words_in_order(&new_text[new_last..], &old_text[last..])
+    {
+        return None;
+    }
+    let old_key = key_before(old_text, first).map(|key| &old_text[key]);
+    let new_key = key_before(new_text, new_first).map(|key| &new_text[key]);
+    if own.len() > 1
+        && (old_key != new_key
+            || words(&old_text[..first]).last() != words(&new_text[..new_first]).last())
+    {
+        return None;
+    }
+    let rival = restorer.segments.iter().any(|segment| {
+        let text = restorer.old_line(segment.line);
+        segment.line != old
+            && own
+                .iter()
+                .any(|at| restorer.segments[*at].cols.len() == segment.cols.len())
+            && holds_words_in_order(new_text, text)
+            && (!holds_words_in_order(old_text, text) || holds_words_in_order(text, old_text))
+    });
+    if rival {
+        return None;
+    }
+    for (at, cols) in own.into_iter().zip(targets) {
+        restorer.fill(at, new, cols);
+    }
+    (restorer.open_segments().is_empty() && restorer.multiline_refusal().is_none())
+        .then_some(restorer.out)
+}
+
+fn restorer_for<'a>(
+    current: &'a [u8],
+    masks: &'a [MaskSpan],
+    new: &[u8],
+) -> (Restorer<'a>, Vec<Op>) {
     let served = apply_masks(current, masks);
     let old_lines = line_ranges(&served);
     let new_lines = line_ranges(new);
@@ -711,7 +821,7 @@ pub fn restore_masked_runs(
         let new_text: Vec<&[u8]> = new_lines.iter().map(|line| &new[line.clone()]).collect();
         diff_lines(&old, &new_text)
     };
-    let mut restorer = Restorer {
+    let restorer = Restorer {
         current,
         masks,
         restored: vec![None; segments.len()],
@@ -722,6 +832,15 @@ pub fn restore_masked_runs(
         out: new.to_vec(),
         filled: HashMap::new(),
     };
+    (restorer, ops)
+}
+
+fn restore_tied_runs(
+    current: &[u8],
+    masks: &[MaskSpan],
+    new: &[u8],
+) -> Result<Option<Vec<u8>>, MaskedRunRefusal> {
+    let (mut restorer, ops) = restorer_for(current, masks, new);
     let mut equal = Vec::new();
     let mut hunks = Vec::new();
     let mut hunk = (Vec::new(), Vec::new());
@@ -865,6 +984,100 @@ mod tests {
         let current = b"KEY_A=fixture-first\n";
         let new = b"# *************\n";
         assert!(restore_masked_runs(current, &masks(current), new).is_err());
+    }
+
+    fn with_values(text: &str) -> String {
+        [
+            "fixture-first",
+            "fixture-other",
+            "fixture-third",
+            "fixture-fifth",
+        ]
+        .iter()
+        .enumerate()
+        .fold(text.to_string(), |text, (at, value)| {
+            text.replace(&format!("@{}", at + 1), value)
+        })
+    }
+
+    fn restore_numbered(old: &str, new: &str) -> Result<Option<Vec<u8>>, MaskedRunRefusal> {
+        let current = with_values(old);
+        let spans = masks(current.as_bytes());
+        let edited = with_values(new);
+        let given = apply_masks(edited.as_bytes(), &masks(edited.as_bytes()));
+        restore_masked_runs(current.as_bytes(), &spans, &given)
+    }
+
+    #[test]
+    fn mask_restore_serves_the_only_edited_masked_line() {
+        for (old, new) in [
+            ("fn a() { \"@1\" }\n", "pub fn a() { \"@1\" }\n"),
+            ("fn a() { \"@1\" }\n", "#[inline]\npub fn a() { \"@1\" }\n"),
+            ("fn a() { \"@1\" }\n", "fn a() { \"@1\" } // b\n"),
+            ("fn a() { \"@1\" }\n", "pub fn a() { \"@1\" } // b\n"),
+            (
+                "char *a() { return \"@1\"; }\n",
+                "static char *a() { return \"@1\"; }\n",
+            ),
+            (
+                "fn a() { f(\"@1\", \"@2\") }\n",
+                "pub fn a() { f(\"@1\", \"@2\") } // b\n",
+            ),
+            (
+                "fn a() { \"@1\" }\nfn b() { \"@2\" }\n",
+                "pub fn a() { \"@1\" }\nfn b() { \"@2\" }\n",
+            ),
+        ] {
+            let restored = restore_numbered(old, new)
+                .expect("only one masked line changed")
+                .expect("the values were retained");
+            assert_eq!(restored, with_values(new).as_bytes(), "{new}");
+        }
+    }
+
+    #[test]
+    fn mask_restore_refuses_an_edited_line_without_one_certain_source() {
+        for (old, new) in [
+            (
+                "fn a() { \"@1\" }\nfn b() { \"@2\" }\n",
+                "fn b() { \"@2\" }\nfn b() { \"@2\" }\n",
+            ),
+            (
+                "fn a() { \"@1\" }\nfn b() { \"@2\" }\n",
+                "pub fn a() { b(\"@2\") }\nfn b() { \"@2\" }\n",
+            ),
+            ("{ \"@1\" }\n[ \"@2\" ]\n", "x { \"@2\" }\n[ \"@2\" ]\n"),
+            (
+                "f(\"@1\", \"@2\") // a\ng(\"@3\", \"@4\") // b\n",
+                "f(\"@1\", \"@2\") // b\n",
+            ),
+            ("A=@1; B=@2\n", "B=@2; B=@2\n"),
+            ("A=@1; B=@2\n", "A=env; B=@2; B=@2\n"),
+            ("f(\"@1\") g(\"@2\")\n", "f(x) g(\"@2\") g(\"@2\")\n"),
+            (
+                "fn a() { \"@1\" } // *************\n",
+                "/// ************* fn a() { \"@1\" }\n",
+            ),
+            (
+                "fn a() { \"@1\" }\nfn b(u) { \"@2\" }\n",
+                "fn b() { \"@2\" } // was fn a\nfn b(u) { \"@2\" }\n",
+            ),
+            (
+                "fn a() { \"@1\" }\n\nfn b() { \"@2\" }\n",
+                "pub fn b() { \"@2\" }\n\npub fn a() { \"@1\" }\n",
+            ),
+            (
+                "fn a() { \"@1\" }\n\nfn b() { \"@2\" }\n",
+                "pub fn b() { \"@2\" }\n\n",
+            ),
+            ("fn a() { \"@1\" }\n", "fn b() { \"@1\" }\n"),
+            ("fn a() { \"@1\" }\n", "pub fn a() { \"*@1\" }\n"),
+            ("fn a() { \"@1\" }\n", "pub fn a() { \"**********\" }\n"),
+            ("fn a() { \"@1\" }\n", "pub fn a() { f(\"@1\", \"@1\") }\n"),
+            ("fn a() { \"@1\" }\n", "pub fn a() { b }\n// \"@1\"\n"),
+        ] {
+            assert!(restore_numbered(old, new).is_err(), "{new}");
+        }
     }
 
     #[test]

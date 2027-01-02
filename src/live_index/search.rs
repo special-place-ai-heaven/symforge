@@ -1100,6 +1100,8 @@ pub struct TextSearchResult {
     pub files: Vec<TextFileMatches>,
     /// Matches that were found but suppressed by noise policy (e.g., inside test modules).
     pub suppressed_by_noise: usize,
+    /// Text search only: the whole files behind `suppressed_by_noise`, sorted.
+    pub suppressed_files: Vec<String>,
     pub overflow_count: usize,
     /// In-scope knowledge-only catalog files a code-scoped search did not scan.
     /// Zero when the search was not code-scoped or the scope holds no such files.
@@ -1634,16 +1636,15 @@ fn search_text_with_admission_inputs(
             &HashMap::new(),
             additional.file,
         );
-        result.suppressed_by_noise =
-            result
-                .suppressed_by_noise
-                .saturating_add(count_suppressed_text_matches(
-                    index,
-                    suppressed_candidate_paths,
-                    |line| regex.is_match(line),
-                    &HashMap::new(),
-                    additional.file,
-                ));
+        let (suppressed, suppressed_files) = suppressed_text_matches(
+            index,
+            suppressed_candidate_paths,
+            |line| regex.is_match(line),
+            &HashMap::new(),
+            additional.file,
+        );
+        result.suppressed_by_noise = result.suppressed_by_noise.saturating_add(suppressed);
+        result.suppressed_files = suppressed_files;
         return Ok(result);
     }
 
@@ -1807,16 +1808,15 @@ fn search_text_with_admission_inputs(
         &mask_key_hits,
         additional.file,
     );
-    result.suppressed_by_noise =
-        result
-            .suppressed_by_noise
-            .saturating_add(count_suppressed_text_matches(
-                index,
-                suppressed_candidate_paths.into_iter().collect(),
-                |line| line_matches(line),
-                &mask_key_hits,
-                additional.file,
-            ));
+    let (suppressed, suppressed_files) = suppressed_text_matches(
+        index,
+        suppressed_candidate_paths.into_iter().collect(),
+        |line| line_matches(line),
+        &mask_key_hits,
+        additional.file,
+    );
+    result.suppressed_by_noise = result.suppressed_by_noise.saturating_add(suppressed);
+    result.suppressed_files = suppressed_files;
     Ok(result)
 }
 
@@ -1924,21 +1924,19 @@ fn search_file<'a>(
         .or_else(|| additional_file.filter(|file| file.relative_path == path))
 }
 
-fn count_suppressed_text_matches<F>(
+/// The matching lines, counted to just past the display cap, and every file with one.
+fn suppressed_text_matches<F>(
     index: &LiveIndex,
     candidate_paths: Vec<String>,
     mut is_match: F,
     mask_key_hits: &HashMap<String, MaskKeyHits>,
     additional_file: Option<&crate::live_index::IndexedFile>,
-) -> usize
+) -> (usize, Vec<String>)
 where
     F: FnMut(&str) -> bool,
 {
-    if candidate_paths.is_empty() {
-        return 0;
-    }
-
     let mut suppressed = 0usize;
+    let mut files = Vec::new();
     for path in candidate_paths {
         let Some(file) = search_file(index, additional_file, &path) else {
             continue;
@@ -1946,19 +1944,25 @@ where
         let content_str = String::from_utf8_lossy(file.real_bytes());
 
         let mask_hits = mask_key_hits.get(&path);
+        let mut matched = false;
         for (line_idx, line) in content_str.lines().enumerate() {
             let line = line.trim_end_matches('\r');
             if mask_hits.is_some_and(|hits| hits.lines.contains(&(line_idx + 1))) || !is_match(line)
             {
                 continue;
             }
-            suppressed = suppressed.saturating_add(1);
+            matched = true;
+            suppressed = (suppressed + 1).min(SUPPRESSED_TEXT_MATCH_DISPLAY_CAP + 1);
             if suppressed > SUPPRESSED_TEXT_MATCH_DISPLAY_CAP {
-                return SUPPRESSED_TEXT_MATCH_DISPLAY_CAP + 1;
+                break;
             }
         }
+        if matched {
+            files.push(path);
+        }
     }
-    suppressed
+    files.sort_unstable();
+    (suppressed, files)
 }
 
 fn file_matches_text_base_scope(
@@ -1994,6 +1998,7 @@ fn file_hidden_by_search_policy(
     options: &TextSearchOptions,
 ) -> bool {
     !options.noise_policy.allows(&file.classification)
+        || (!options.noise_policy.include_vendor && crate::live_index::query::is_vendor_path(path))
         || (!options.include_personal_tooling
             && crate::live_index::query::is_personal_tooling_path(path))
 }
@@ -2279,6 +2284,7 @@ fn search_structural_impl(
             total_matches,
             files,
             suppressed_by_noise,
+            suppressed_files: Vec::new(),
             overflow_count,
             excluded_knowledge_files: 0,
             withheld_policy_files: 0,
@@ -2689,6 +2695,7 @@ where
         total_matches,
         files,
         suppressed_by_noise,
+        suppressed_files: Vec::new(),
         overflow_count: all_visible_matches.saturating_sub(total_matches),
         excluded_knowledge_files: count_in_scope_knowledge_only_files(
             index,
@@ -5229,6 +5236,7 @@ mod tests {
                 total_matches,
                 files,
                 suppressed_by_noise,
+                suppressed_files: Vec::new(),
                 overflow_count,
                 excluded_knowledge_files: 0,
                 withheld_policy_files: 0,

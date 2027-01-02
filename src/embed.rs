@@ -121,6 +121,8 @@ pub use crate::index_lifecycle::public_api::{
 /// Crate-internal door to the lifecycle modules the parity children consume,
 /// so this file stays the only embed file that names the boundary.
 pub(crate) mod lifecycle {
+    #[cfg(feature = "__test-internals")]
+    pub(crate) use crate::index_lifecycle::embedded::ObserverHoldForTest;
     pub(crate) use crate::index_lifecycle::{
         embed_edit_body, embed_federation, embed_host, embed_query, embed_session, guidance,
         public_api,

@@ -379,6 +379,7 @@ pub(crate) const MAX_REINDEX_PER_ANSWER: usize = 32;
 const CHANGED_DURING_ANSWER: &str = "changed again while this answer was prepared; retry";
 /// Cause for a file that differs while another writer owns publication.
 pub(crate) const NOT_REINDEXED_REFRESHING: &str = "the index is refreshing; retry";
+const ROOT_UNREACHABLE: &str = "the project root is missing or unreachable";
 const GENERATION_CHANGED: &str = "the project changed during the check; retry";
 
 /// The indexed files among `paths`, the row paths of the structured result
@@ -653,6 +654,13 @@ fn reindex_batch(
     paths: Vec<String>,
 ) -> (bool, Vec<(String, String)>) {
     use crate::live_index::single_file::prepare_snapshot_verify_admission;
+    if std::fs::metadata(disk.repo_root).is_err() {
+        let failed = paths
+            .into_iter()
+            .map(|path| (path, ROOT_UNREACHABLE.to_string()))
+            .collect();
+        return (false, failed);
+    }
     let shared = disk.shared;
     let observer = disk.authority.active_observer();
     let mut changed = false;
@@ -875,6 +883,42 @@ pub(crate) struct TargetedFreshen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batch_under_a_missing_root_is_refused_without_a_wait_per_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        for name in ["a.rs", "b.rs"] {
+            std::fs::write(root.join(name), "fn kept() {}\n").unwrap();
+        }
+        let root = dunce::canonicalize(&root).unwrap();
+        let shared = crate::live_index::LiveIndex::load(&root).unwrap();
+        let authority =
+            crate::live_index::index_lifecycle::activation::project_source_authority(&root);
+        let expected_gen = shared.current_project_generation();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let (changed, failed) = reindex_batch(
+            &AnswerDisk {
+                shared: &shared,
+                expected_gen,
+                repo_root: &root,
+                authority: &authority,
+                may_reindex: true,
+                scope: None,
+            },
+            expected_gen,
+            vec!["a.rs".to_string(), "b.rs".to_string()],
+        );
+
+        assert!(!changed);
+        assert_eq!(failed.len(), 2);
+        for (path, cause) in failed {
+            assert_eq!(cause, ROOT_UNREACHABLE);
+            assert!(shared.read().get_file(&path).is_some());
+        }
+    }
 
     /// FR-017 / FR-018: what counts as a lost observation. The embedded
     /// source serves only a publication for which this is false, so every

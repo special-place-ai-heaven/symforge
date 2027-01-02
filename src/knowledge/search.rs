@@ -389,7 +389,7 @@ fn render_source_line(
     )
 }
 
-fn lane_readiness_text(readiness: Option<KnowledgeLaneReadiness>) -> &'static str {
+pub(super) fn lane_readiness_text(readiness: Option<KnowledgeLaneReadiness>) -> &'static str {
     match readiness {
         Some(KnowledgeLaneReadiness::IndexScoutingOrVerifying) => {
             "index_scouting_or_verifying; retry after the current publication completes"

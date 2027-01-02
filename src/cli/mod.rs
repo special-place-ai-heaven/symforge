@@ -98,6 +98,9 @@ pub enum Commands {
     },
     /// Run the shared local daemon that tracks project and session state
     Daemon,
+    /// Internal: print the saved-index format, read by `symforge update`
+    #[command(hide = true)]
+    IndexFormat,
     /// Serve the MCP surface over Streamable HTTP at `/mcp` (operator server)
     Serve(serve::ServeCliArgs),
     /// Guided operator setup wizard: scan harnesses, configure, start the dashboard
@@ -333,6 +336,12 @@ mod tests {
             Some(Commands::Init { client, .. }) => assert_eq!(client, InitClient::KiloCode),
             _ => panic!("expected init command"),
         }
+    }
+
+    #[test]
+    fn the_index_format_command_the_updater_asks_for_parses() {
+        let cli = Cli::parse_from(["symforge", "index-format"]);
+        assert!(matches!(cli.command, Some(Commands::IndexFormat)));
     }
 
     #[test]

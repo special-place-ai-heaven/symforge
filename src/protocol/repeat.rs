@@ -82,7 +82,7 @@ pub const REPEAT_ELIGIBLE_TOOLS: [&str; 5] = [
 /// repository root (`local_project_evidence_for_generation` in
 /// `src/protocol/tools.rs`): full-shaped evidence with no project to be
 /// current about, so it is treated as unobserved.
-const UNBOUND_PROJECT_ID: &str = "unbound";
+pub(super) const UNBOUND_PROJECT_ID: &str = "unbound";
 
 pub fn is_repeat_eligible(tool: &str) -> bool {
     REPEAT_ELIGIBLE_TOOLS.contains(&tool)
@@ -682,6 +682,7 @@ mod tests {
             index_symbols: 4,
             stale_because: None,
             secrets_warning: None,
+            pending_changes: None,
             freshness: None,
         }
     }

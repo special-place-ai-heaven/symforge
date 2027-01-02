@@ -82,6 +82,9 @@ pub struct ProjectEvidence {
     pub stale_because: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets_warning: Option<String>,
+    /// Changed paths not yet published, as counted for this answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_changes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freshness: Option<AnswerFreshness>,
 }
@@ -196,15 +199,76 @@ pub(crate) fn current_project_evidence_set() -> Vec<ProjectEvidence> {
         .unwrap_or_default()
 }
 
-/// Put the secrets headline a `status` or `health` render led with on the
-/// in-scope evidence, so `structuredContent` and the daemon receipt carry it.
-/// No-op outside a dispatch scope or when no evidence is in scope.
-pub fn record_secrets_warning(publication_generation: u64, warning: Option<String>) {
+/// Move the in-scope evidence to the publication a `status` or `health` body
+/// was rendered from, which can be newer than the one the call was seeded with,
+/// so `structuredContent` and the daemon receipt carry the secrets headline the
+/// body led with. A call seeded before the index had a root names no project,
+/// so it takes the rendered one. No-op outside a dispatch scope or for another
+/// project.
+pub fn record_rendered_evidence(rendered: ProjectEvidence) {
     let _ = PROJECT_EVIDENCE.try_with(|cell| {
         if let Some(evidence) = cell.borrow_mut().project.as_mut()
-            && evidence.generation == publication_generation
+            && (evidence.project_id == rendered.project_id
+                || (evidence.project_id == super::repeat::UNBOUND_PROJECT_ID
+                    && evidence.canonical_root.is_none()))
         {
-            evidence.secrets_warning = warning;
+            *evidence = ProjectEvidence {
+                project_name: std::mem::take(&mut evidence.project_name),
+                canonical_root: evidence.canonical_root.take().or(rendered.canonical_root),
+                pending_changes: evidence.pending_changes,
+                ..rendered
+            };
+        }
+    });
+}
+
+/// Put the count of unpublished paths an answer saw on the in-scope
+/// evidence, which is what `structuredContent` copies. Zero is left out.
+pub fn record_pending_changes(count: usize) {
+    let _ = PROJECT_EVIDENCE.try_with(|cell| {
+        if let Some(evidence) = cell.borrow_mut().project.as_mut() {
+            evidence.pending_changes = (count > 0).then_some(count);
+        }
+    });
+}
+
+pub(crate) fn pending_changes_in(meta: Option<&MetaObject>) -> usize {
+    let Some(meta) = meta else { return 0 };
+    let count = |evidence: &serde_json::Value| evidence.get("pending_changes")?.as_u64();
+    let total: u64 = match meta
+        .0
+        .get(PROJECT_EVIDENCE_SET_META_KEY)
+        .and_then(serde_json::Value::as_array)
+    {
+        Some(set) => set.iter().filter_map(count).sum(),
+        None => meta
+            .0
+            .get(PROJECT_EVIDENCE_META_KEY)
+            .and_then(count)
+            .unwrap_or(0),
+    };
+    total as usize
+}
+
+pub(crate) fn set_pending_changes(meta: &mut Option<MetaObject>, count: usize) {
+    if let Some(evidence) = meta
+        .as_mut()
+        .and_then(|meta| meta.0.get_mut(PROJECT_EVIDENCE_META_KEY))
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        evidence.insert("pending_changes".to_owned(), count.into());
+    }
+}
+
+/// Stamp each in-scope evidence entry with its own project's unpublished count.
+pub(crate) fn record_pending_by_project(counts: &[(String, usize)]) {
+    let _ = PROJECT_EVIDENCE.try_with(|cell| {
+        let mut evidence = cell.borrow_mut();
+        let ResponseEvidence { project, projects } = &mut *evidence;
+        for entry in project.iter_mut().chain(projects) {
+            if let Some((_, count)) = counts.iter().find(|(id, _)| *id == entry.project_id) {
+                entry.pending_changes = (*count > 0).then_some(*count);
+            }
         }
     });
 }
@@ -433,7 +497,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn secrets_warning_requires_matching_publication_generation() {
+    async fn rendered_evidence_requires_the_same_project() {
         let evidence = ProjectEvidence {
             project_id: "repo".to_string(),
             project_name: "repo".to_string(),
@@ -446,20 +510,39 @@ mod tests {
             index_symbols: 1,
             stale_because: None,
             secrets_warning: Some("original warning".to_string()),
+            pending_changes: None,
             freshness: None,
         };
         with_project_evidence_scope(Some(evidence.clone()), async move {
-            record_secrets_warning(2, Some("other warning".to_string()));
+            record_rendered_evidence(ProjectEvidence {
+                project_id: "other".to_string(),
+                secrets_warning: Some("other warning".to_string()),
+                ..evidence.clone()
+            });
             assert_eq!(current_project_evidence().as_ref(), Some(&evidence));
 
-            let mut evidence = evidence;
-            record_secrets_warning(1, Some("current warning".to_string()));
-            evidence.secrets_warning = Some("current warning".to_string());
-            assert_eq!(current_project_evidence().as_ref(), Some(&evidence));
+            for (generation, warning) in [(2, Some("current warning")), (3, None)] {
+                let rendered = ProjectEvidence {
+                    generation,
+                    secrets_warning: warning.map(str::to_string),
+                    ..evidence.clone()
+                };
+                record_rendered_evidence(rendered.clone());
+                assert_eq!(current_project_evidence(), Some(rendered));
+            }
 
-            record_secrets_warning(1, None);
-            evidence.secrets_warning = None;
-            assert_eq!(current_project_evidence().as_ref(), Some(&evidence));
+            record_pending_changes(0);
+            assert_eq!(
+                current_project_evidence().and_then(|e| e.pending_changes),
+                None
+            );
+            record_pending_changes(3);
+            record_rendered_evidence(evidence.clone());
+            assert_eq!(
+                current_project_evidence().and_then(|e| e.pending_changes),
+                Some(3),
+                "the render keeps the count the call recorded"
+            );
         })
         .await;
     }
@@ -479,6 +562,7 @@ mod tests {
             index_symbols: 1,
             stale_because: None,
             secrets_warning: None,
+            pending_changes: None,
             freshness: None,
         };
 

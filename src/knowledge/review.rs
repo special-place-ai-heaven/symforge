@@ -14,7 +14,7 @@ use crate::live_index::knowledge_bridge::{
     BridgeEvidenceKind, BridgeResolution, CodeAnchor, KnowledgeAnchor, KnowledgeLinkResolution,
     KnowledgeRole,
 };
-use crate::live_index::store::PublishedIndexStatus;
+use crate::live_index::knowledge_retrieve::{KnowledgeLaneReadiness, lane_envelope};
 use crate::live_index::{PublishedGeneration, PublishedSourceSet};
 
 use super::review_contract::{KnowledgeSourceScope, ReviewKnowledgeInput, ReviewKnowledgeMode};
@@ -147,47 +147,11 @@ pub(crate) fn review_current(
     input: &ReviewKnowledgeInput,
 ) -> Result<ReviewKnowledgeOutput, String> {
     let normalized = normalize_input(input)?;
-    match generation.health.status {
-        PublishedIndexStatus::Loading => {
-            return Err(
-                "Readiness: index_scouting_or_verifying; retry after the current publication completes."
-                    .to_string(),
-            );
-        }
-        PublishedIndexStatus::Empty if generation.manifest.is_none() => {
-            return Err(
-                "Readiness: no_valid_source; run index_folder to rebuild from repository source."
-                    .to_string(),
-            );
-        }
-        // A failed snapshot verify leaves the restored bridge unproven.
-        _ if matches!(
-            generation.health.snapshot_verify_state,
-            crate::live_index::SnapshotVerifyState::Failed(_)
-        ) =>
-        {
-            return Err(
-                "Readiness: no_valid_source; run index_folder to rebuild from repository source."
-                    .to_string(),
-            );
-        }
-        _ => {}
-    }
-    if matches!(
-        generation.bridge.coverage,
-        crate::live_index::knowledge_bridge::DerivedCoverage::Loading
-    ) || matches!(
-        generation.authority.coverage,
-        crate::live_index::knowledge_bridge::DerivedCoverage::Loading
-    ) {
-        return Err(
-            "Readiness: knowledge_bridge_loading; retry after the knowledge bridge publication completes."
-                .to_string(),
-        );
-    }
-    let envelope = generation.source_response_envelope().ok_or_else(|| {
-        "Readiness: no_valid_source; source envelope is unavailable and no evidence was served."
-            .to_string()
+    let envelope = lane_envelope(generation).map_err(|readiness| {
+        format!(
+            "Readiness: {}.",
+            super::search::lane_readiness_text(Some(readiness))
+        )
     })?;
     if !source_envelope_is_safe(&envelope) {
         return Err(
@@ -389,6 +353,23 @@ pub(crate) fn review_scoped(
         review_hash: result_hash.clone(),
         result_hash,
     })
+}
+
+/// Whether some source in `scope` cannot be read yet, and if so whether a retry
+/// can help.
+pub(crate) fn unread_retryable(
+    source_set: &PublishedSourceSet,
+    scope: Option<KnowledgeSourceScope>,
+) -> Option<bool> {
+    let sources = match scope.unwrap_or(KnowledgeSourceScope::Current) {
+        KnowledgeSourceScope::Current => vec![source_set.current_generation()],
+        scope => super::source_scope::select_scoped_sources(source_set, scope),
+    };
+    sources
+        .iter()
+        .filter_map(|generation| lane_envelope(generation).err())
+        .map(KnowledgeLaneReadiness::retryable)
+        .reduce(|any, retryable| any | retryable)
 }
 
 pub(crate) fn curation_plan_current(

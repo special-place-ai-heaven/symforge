@@ -2685,6 +2685,40 @@ fn a_text_search_serves_documentation_and_templates_by_default() {
 }
 
 #[test]
+fn a_search_with_rows_names_the_matching_files_it_left_out() {
+    let (_dir, backend) = repo_backend(&[
+        ("docs/a.md", "needle_word\n"),
+        ("docs/b.generated.md", "needle_word\n"),
+        ("docs/c.generated.md", "other\n"),
+        ("vendor/x.rs", "fn needle_word() {}\n"),
+    ]);
+    for query in [
+        r#"query="needle_word""#,
+        r#"query="needle_w.rd", regex=True"#,
+        r#"query="needle_word", group_by="count""#,
+    ] {
+        let (value, notes) = served(
+            &backend,
+            &format!(r#"[row["path"] for row in search_text({query})]"#),
+        );
+        assert_eq!(value, json!(["docs/a.md"]), "{query}");
+        assert_eq!(
+            notes,
+            vec![
+                "call 1 search_text: 2 matching file(s) left out: docs/b.generated.md, \
+                 vendor/x.rs. To include: include_generated=True, include_vendor=True."
+            ],
+            "{query}"
+        );
+    }
+    let (_, notes) = served(
+        &backend,
+        r#"search_text(query="needle_word", include_generated=False, include_vendor=True)"#,
+    );
+    assert!(notes.is_empty(), "the caller chose this: {notes:?}");
+}
+
+#[test]
 fn a_literal_search_serves_tests_by_default_and_widens_to_vendor_on_miss() {
     let (_dir, backend) = repo_backend(&[
         ("src/lib.rs", "pub fn sample() {}\n"),

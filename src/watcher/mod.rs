@@ -432,6 +432,8 @@ where
         .cloned()
         .collect();
 
+    // Taken before the scout: only these can be settled by its absence.
+    let unsettled: HashSet<String> = shared.pending_paths().into_iter().collect();
     let previous_plan = shared.scout_plan();
     let previous_entries = previous_plan
         .as_ref()
@@ -489,6 +491,7 @@ where
                 if previous_entries.get(&relative_path) == Some(entry)
                     && !transient_paths.contains(&relative_path)
                     && !withheld.contains(&relative_path)
+                    && !unsettled.contains(&relative_path)
                 {
                     return None;
                 }
@@ -501,6 +504,16 @@ where
             .filter(|(path, _)| !fresh_paths.contains(path.as_str()))
             .map(|(path, entry)| (path.clone(), entry.clone()))
             .collect();
+
+        if previous_plan.is_some() {
+            shared.mark_pending(
+                fence_gen,
+                changed_entries
+                    .iter()
+                    .map(|(path, _, _)| path.as_str())
+                    .filter(|path| !transient_paths.contains(*path) && !withheld.contains(*path)),
+            );
+        }
 
         let mut repairs_applied = 0usize;
         let (mut admitted, mut already_current) = (0usize, 0usize);
@@ -516,6 +529,7 @@ where
                 && shared.read().reflects_scouted_entry(entry)
             {
                 already_current += 1;
+                shared.settle_pending(&relative_path);
                 continue;
             }
             admitted += 1;
@@ -527,6 +541,12 @@ where
                 language,
                 fence_gen,
             );
+            // Gone since the scout and never held: nothing is left to publish.
+            if matches!(outcome, ReindexResult::NotFound)
+                && !shared.read().files.contains_key(relative_path.as_str())
+            {
+                shared.settle_pending(&relative_path);
+            }
             if matches!(outcome, ReindexResult::Reindexed)
                 && authority
                     .observe_admission(observer, &relative_path)
@@ -613,6 +633,14 @@ where
                 fresh_plan.entries.push(expected_entry);
                 fresh_plan.coverage = crate::domain::CoverageStatus::Degraded;
                 retained_removal = true;
+            }
+        }
+
+        if complete {
+            for path in unsettled.iter().filter(|path| !fresh_paths.contains(*path)) {
+                if !shared.read().files.contains_key(path.as_str()) {
+                    shared.settle_pending(path);
+                }
             }
         }
 
@@ -868,11 +896,15 @@ where
     let previous_degraded_publication = watcher_info.lock().last_degraded_publication;
     // All retry attempts below are one sweep for the unreadable settle count.
     let _sweep = shared.begin_reconcile_sweep();
+    let outage_before = shared.root_outage();
     let mut repaired = 0usize;
     let mut deferred = false;
     let mut still_degraded = false;
     let mut delay = INITIAL_DEGRADED_DELAY;
     for attempt in 1..=MAX_DEGRADED_ATTEMPTS {
+        if root_is_unreachable(repo_root) {
+            return repaired;
+        }
         let outcome: ReconciliationAttempt = reconcile_once().into();
         repaired = repaired.saturating_add(outcome.repaired);
         deferred = outcome.deferred;
@@ -914,6 +946,14 @@ where
 
         sleep(delay);
         delay = delay.saturating_mul(2).min(MAX_DEGRADED_DELAY);
+    }
+
+    if let Some(outage) = outage_before
+        && !deferred
+        && !still_degraded
+        && !root_is_unreachable(repo_root)
+    {
+        shared.clear_root_outage(outage);
     }
 
     let now = SystemTime::now();
@@ -986,6 +1026,20 @@ static FORCE_WATCHER_SESSION_EXIT_AFTER_ACTIVE: Mutex<Option<PathBuf>> = Mutex::
 #[cfg(test)]
 pub(crate) static AFTER_FRESH_INSTANCE_SWEEP: Mutex<Option<Box<dyn FnOnce() + Send>>> =
     Mutex::new(None);
+
+/// Nothing below an unreachable root can be read, so a missing file there is
+/// no proof of a deletion.
+fn root_is_unreachable(repo_root: &Path) -> bool {
+    std::fs::metadata(repo_root).is_err()
+}
+
+/// [`root_is_unreachable`] for async callers: a dead network path can block.
+async fn root_is_unreachable_off_thread(repo_root: &Path) -> bool {
+    let root = repo_root.to_path_buf();
+    tokio::task::spawn_blocking(move || root_is_unreachable(&root))
+        .await
+        .unwrap_or(false)
+}
 
 /// Create a new debouncer watching `repo_root` recursively.
 ///
@@ -1136,6 +1190,13 @@ pub(crate) fn process_events(
         )
     });
 
+    shared.mark_pending(
+        expected_gen,
+        pending_paths
+            .iter()
+            .map(|(_, pending)| pending.relative_path.as_str()),
+    );
+
     for (definitely_missing, pending) in pending_paths {
         if should_stop() {
             break;
@@ -1154,6 +1215,9 @@ pub(crate) fn process_events(
                     &pending.absolute_path,
                     fence,
                 );
+                if !matches!(removal, crate::live_index::store::FencedRemoval::Rejected) {
+                    shared.settle_pending(&pending.relative_path);
+                }
                 if matches!(removal, crate::live_index::store::FencedRemoval::Removed(_))
                     && authority
                         .observe_removal(observer, &pending.relative_path)
@@ -1201,6 +1265,9 @@ pub(crate) fn process_events(
                         &pending.absolute_path,
                         fence,
                     );
+                    if !matches!(removal, crate::live_index::store::FencedRemoval::Rejected) {
+                        shared.settle_pending(&pending.relative_path);
+                    }
                     if matches!(removal, crate::live_index::store::FencedRemoval::Removed(_))
                         && authority
                             .observe_removal(observer, &pending.relative_path)
@@ -1300,6 +1367,9 @@ pub async fn run_watcher_with_stop(
     let mut consecutive_failures: u32 = 0;
     const MAX_FAILURES: u32 = 3;
     let mut cancelled = false;
+    const ROOT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+    let mut watched_before = false;
+    let mut paused = false;
 
     'watcher: loop {
         if stop_token.load(Ordering::Acquire) {
@@ -1307,10 +1377,39 @@ pub async fn run_watcher_with_stop(
             break;
         }
 
+        if watched_before && root_is_unreachable_off_thread(&repo_root).await {
+            if !paused {
+                paused = true;
+                warn!(
+                    root = %repo_root.display(),
+                    "watcher: the project root is missing or unreachable; pausing until it is back"
+                );
+                watcher_info.lock().state = WatcherState::Degraded;
+                shared.mark_root_unreachable_at_generation(effective_fence_generation(
+                    &shared,
+                    &repo_root,
+                    expected_gen,
+                ));
+            }
+            tokio::time::sleep(ROOT_CHECK_INTERVAL).await;
+            continue;
+        }
+        if paused {
+            paused = false;
+            info!(
+                root = %repo_root.display(),
+                "watcher: the project root is back; watching it again"
+            );
+            watcher_info.lock().state = WatcherState::Starting;
+        }
+
         // Read the current recommended debounce window (updated by the burst tracker).
         let debounce_ms = watcher_info.lock().debounce_window_ms;
         match start_watcher(&repo_root, debounce_ms) {
             Err(e) => {
+                if watched_before && root_is_unreachable_off_thread(&repo_root).await {
+                    continue;
+                }
                 consecutive_failures += 1;
                 warn!(
                     "watcher: start_watcher failed (attempt {}): {}",
@@ -1342,6 +1441,7 @@ pub async fn run_watcher_with_stop(
             }
             Ok(handle) => {
                 consecutive_failures = 0;
+                watched_before = true;
 
                 // V11 observation lane (T029): each watcher instance is one
                 // observer incarnation. Registration is a drain-before-
@@ -1422,6 +1522,7 @@ pub async fn run_watcher_with_stop(
                 // waiting sweep covers every overflow that arrives before it
                 // scouts.
                 let overflow_queued = Arc::new(AtomicBool::new(false));
+                let mut last_root_check = Instant::now();
 
                 loop {
                     if stop_token.load(Ordering::Acquire) {
@@ -1435,6 +1536,15 @@ pub async fn run_watcher_with_stop(
                             *forced = None;
                             break;
                         }
+                    }
+
+                    if last_root_check.elapsed() >= ROOT_CHECK_INTERVAL {
+                        if root_is_unreachable_off_thread(&repo_root).await {
+                            // A watch does not survive every unmount.
+                            drop(handle);
+                            continue 'watcher;
+                        }
+                        last_root_check = Instant::now();
                     }
 
                     if sweep_after_verify
@@ -1691,6 +1801,10 @@ pub async fn run_watcher_with_stop(
     }
 
     if cancelled {
+        // An owner that aborts before it raises the stop token reports the gap
+        // itself. If the abort landed while this task was running, the task
+        // ends at this await instead of latching a gap the owner's reload covers.
+        tokio::task::yield_now().await;
         {
             let mut info = watcher_info.lock();
             info.state = WatcherState::Off;
@@ -2206,6 +2320,213 @@ mod tests {
             ),
             "an unavailable watcher must not leave the index reporting Current"
         );
+    }
+
+    async fn rename_when_free(from: &Path, to: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Err(error) = std::fs::rename(from, to) {
+            assert!(Instant::now() < deadline, "rename the root: {error}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[test]
+    fn only_a_sweep_started_after_the_last_outage_clears_its_mark() {
+        let project = TempDir::new().unwrap();
+        create_test_source(project.path(), "src/a.rs", b"fn a() {}\n");
+        let shared = crate::live_index::store::LiveIndex::load(project.path()).unwrap();
+        let info = Arc::new(Mutex::new(WatcherInfo::default()));
+        let stop = AtomicBool::new(false);
+        let generation = shared.current_project_generation();
+        let sweep = |outage_during_it: bool| {
+            reconcile_for_cause_with(
+                project.path(),
+                &shared,
+                &info,
+                &stop,
+                generation,
+                ReconciliationCause::Periodic,
+                || {
+                    if outage_during_it {
+                        shared.mark_root_unreachable_at_generation(generation);
+                    }
+                    0usize
+                },
+                |_| {},
+            );
+            matches!(
+                shared.published_generation().freshness.as_ref(),
+                crate::domain::FreshnessStatus::Current
+            )
+        };
+        assert!(!sweep(true), "the sweep scouted before the outage");
+        assert!(!sweep(true), "a second outage began during this sweep");
+        assert!(sweep(false));
+    }
+
+    #[test]
+    fn a_marked_root_that_is_back_publishes_its_new_commit() {
+        let project = TempDir::new().unwrap();
+        create_test_source(project.path(), "src/a.rs", b"fn a() {}\n");
+        let repo = git2::Repository::init(project.path()).unwrap();
+        let shared = crate::live_index::store::LiveIndex::load(project.path()).unwrap();
+        shared.mark_root_unreachable_at_generation(shared.current_project_generation());
+
+        let tree = repo
+            .find_tree(repo.index().unwrap().write_tree().unwrap())
+            .unwrap();
+        let author = git2::Signature::now("Test", "test@example.invalid").unwrap();
+        let commit = repo
+            .commit(Some("HEAD"), &author, &author, "first", &tree, &[])
+            .unwrap();
+        shared.set_local_empty_reason(None);
+
+        assert!(shared.root_outage().is_some());
+        let published = shared.published_generation();
+        assert_eq!(
+            published.source_version.as_ref().unwrap().commit,
+            Some(commit.to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn unreachable_root_pauses_the_watcher_and_keeps_the_index_until_it_is_back() {
+        let fixture = TempDir::new().unwrap();
+        let root = fixture.path().join("project");
+        let aside = fixture.path().join("aside");
+        create_test_source(&root, "src/a.rs", b"fn a() {}\n");
+        create_test_source(&root, "src/b.rs", b"fn b() {}\n");
+        let root = dunce::canonicalize(&root).unwrap();
+        let shared = crate::live_index::store::LiveIndex::load(&root).unwrap();
+        let info = Arc::new(Mutex::new(WatcherInfo::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let watcher = tokio::spawn(run_watcher_with_stop(
+            root.clone(),
+            shared.clone(),
+            Arc::clone(&info),
+            Arc::clone(&stop),
+        ));
+        wait_until("active", || info.lock().state == WatcherState::Active).await;
+        let is_current = || {
+            matches!(
+                shared.published_generation().freshness.as_ref(),
+                crate::domain::FreshnessStatus::Current
+            )
+        };
+        assert!(is_current());
+
+        rename_when_free(&root, &aside).await;
+        wait_until("the pause is published", || !is_current()).await;
+        assert_eq!(info.lock().state, WatcherState::Degraded);
+        let paused = shared.published_generation();
+        assert!(matches!(
+            paused.freshness.as_ref(),
+            crate::domain::FreshnessStatus::Degraded { reason_codes, .. }
+                if *reason_codes == [crate::domain::FreshnessReason::ReconciliationPending]
+        ));
+        assert!(
+            paused.manifest.is_some(),
+            "the retained text keeps its source"
+        );
+        let before = shared.published_generation().content_generation;
+        for path in ["src/a.rs", "src/b.rs"] {
+            let removal = shared.remove_file_if_absent_at_publication_fence_with_receipt(
+                path,
+                &root.join(path),
+                shared.publication_fence(),
+            );
+            assert!(matches!(
+                removal,
+                crate::live_index::store::FencedRemoval::Rejected
+            ));
+            assert!(shared.read().get_file(path).is_some(), "{path} was dropped");
+        }
+        assert_eq!(
+            shared.published_generation().content_generation,
+            before,
+            "an unreachable root must not publish once per file"
+        );
+
+        create_test_source(&aside, "src/a.rs", b"fn a_changed_while_away() {}\n");
+        std::fs::remove_file(aside.join("src/b.rs")).unwrap();
+        rename_when_free(&aside, &root).await;
+        wait_until("swept after the return", || {
+            let live = shared.read();
+            live.get_file("src/b.rs").is_none()
+                && live.get_file("src/a.rs").is_some_and(|file| {
+                    file.symbols
+                        .iter()
+                        .any(|symbol| symbol.name == "a_changed_while_away")
+                })
+        })
+        .await;
+        wait_until("current again", || {
+            is_current() && info.lock().state == WatcherState::Active
+        })
+        .await;
+
+        create_test_source(&root, "src/c.rs", b"fn c() {}\n");
+        wait_until("the new watch reports a file", || {
+            shared.read().get_file("src/c.rs").is_some()
+        })
+        .await;
+
+        stop.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(5), watcher)
+            .await
+            .expect("the watcher stops")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn watcher_aborted_while_running_does_not_latch_its_own_gap() {
+        let project = TempDir::new().unwrap();
+        create_test_source(project.path(), "src/main.rs", b"fn main() {}\n");
+        let shared = crate::live_index::store::LiveIndex::load(project.path()).unwrap();
+        let stop_token = Arc::new(AtomicBool::new(false));
+        let abort = Arc::new(std::sync::OnceLock::<tokio::task::AbortHandle>::new());
+        let run = run_watcher_with_stop(
+            project.path().to_path_buf(),
+            shared.clone(),
+            Arc::new(Mutex::new(WatcherInfo::default())),
+            Arc::clone(&stop_token),
+        );
+        let abort_inside = Arc::clone(&abort);
+        let watcher = tokio::spawn(async move {
+            let mut run = std::pin::pin!(run);
+            let mut started = false;
+            std::future::poll_fn(|cx| {
+                // The daemon's order, abort then stop, inside one running poll.
+                if std::mem::replace(&mut started, true) {
+                    abort_inside.get().expect("abort handle").abort();
+                    stop_token.store(true, Ordering::Release);
+                }
+                run.as_mut().poll(cx)
+            })
+            .await;
+        });
+        assert!(abort.set(watcher.abort_handle()).is_ok());
+
+        let ended = tokio::time::timeout(Duration::from_secs(30), watcher)
+            .await
+            .expect("the aborted watcher must end");
+        assert!(
+            !matches!(
+                shared.freshness_status().as_ref(),
+                crate::domain::FreshnessStatus::Degraded { reason_codes, .. }
+                    if reason_codes.contains(&crate::domain::FreshnessReason::WatcherUnavailable)
+            ),
+            "an aborted watcher must leave the gap report to the owner that aborted it"
+        );
+        assert!(ended.is_err_and(|error| error.is_cancelled()));
     }
 
     #[tokio::test]
@@ -4781,6 +5102,100 @@ mod tests {
             index.get_file("src/weird\\name.rs").is_none(),
             "the deleted backslash file must leave the index"
         );
+    }
+
+    #[test]
+    fn a_burst_is_reported_as_catching_up_until_it_is_published() {
+        use crate::live_index::store::LiveIndex;
+
+        let dir = tempfile::TempDir::new().expect("root");
+        let changed = create_test_source(dir.path(), "src/lib.rs", b"pub fn seed() {}\n");
+        let shared = LiveIndex::load(dir.path()).expect("cold load");
+        std::fs::write(&changed, "pub fn seed_two() {}\n").expect("change");
+        let first = create_test_source(dir.path(), "src/one.rs", b"pub fn one() {}\n");
+        let second = create_test_source(dir.path(), "src/two.rs", b"pub fn two() {}\n");
+        let observer =
+            crate::live_index::index_lifecycle::activation::project_source_authority(dir.path())
+                .register_observer();
+        let events = [changed, first, second]
+            .into_iter()
+            .map(|path| DebouncedEvent {
+                event: notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+                    .add_path(path),
+                time: Instant::now(),
+            })
+            .collect();
+        let read_notes = std::cell::RefCell::new(Vec::new());
+        let should_stop = || {
+            if shared.pending_note().is_some() {
+                read_notes
+                    .borrow_mut()
+                    .push(shared.pending_note().expect("note"));
+            }
+            false
+        };
+
+        process_events(
+            events,
+            dir.path(),
+            &shared,
+            &mut HashMap::new(),
+            &Arc::new(Mutex::new(WatcherInfo::default())),
+            &should_stop,
+            shared.current_project_generation(),
+            observer,
+        );
+
+        let read_notes = read_notes.into_inner();
+        assert!(
+            read_notes
+                .first()
+                .is_some_and(|note| note.contains("catching up: 3 changed")),
+            "{read_notes:?}"
+        );
+        assert_eq!(shared.pending_note(), None);
+    }
+
+    #[test]
+    fn a_sweep_retries_a_pending_path_its_plan_already_records() {
+        use crate::live_index::store::LiveIndex;
+
+        let dir = tempfile::TempDir::new().expect("root");
+        create_test_source(dir.path(), "src/lib.rs", b"pub fn seed() {}\n");
+        let shared = LiveIndex::load(dir.path()).expect("cold load");
+        reconcile_stale_files(dir.path(), &shared);
+        shared.mark_pending(shared.current_project_generation(), ["src/lib.rs"]);
+
+        reconcile_stale_files(dir.path(), &shared);
+
+        assert_eq!(shared.pending_note(), None);
+    }
+
+    #[test]
+    fn a_file_deleted_between_scout_and_read_stops_being_pending() {
+        use crate::live_index::store::LiveIndex;
+
+        let dir = tempfile::TempDir::new().expect("root");
+        let root = dir.path();
+        create_test_source(root, "src/lib.rs", b"pub fn seed() {}\n");
+        let shared = LiveIndex::load(root).expect("cold load");
+        reconcile_stale_files(root, &shared);
+        let added = create_test_source(root, "src/new.rs", b"pub fn added() {}\n");
+        let observer =
+            crate::live_index::index_lifecycle::activation::project_source_authority(root)
+                .register_observer();
+
+        reconcile_stale_files_with_stop_and_hook(
+            root,
+            &shared,
+            || false,
+            shared.current_project_generation(),
+            observer,
+            || crate::discovery::scout_repository(root),
+            || std::fs::remove_file(&added).expect("delete"),
+        );
+
+        assert_eq!(shared.pending_note(), None);
     }
 
     #[test]
