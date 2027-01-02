@@ -1753,15 +1753,9 @@ impl SymForgeServer {
                                      for safe HOME fallback. Restore daemon routing and retry.",
                                     selector
                                 )),
-                                Some(if has_project_topology {
-                                    // NUL cannot occur in an OS path-derived project ID or
-                                    // name. Keep this non-empty so selector normalization can
-                                    // never reinterpret an unresolved explicit selector as
-                                    // omission.
-                                    "\0unresolved-project-selector".to_string()
-                                } else {
-                                    selector.to_string()
-                                }),
+                                // The daemon decides: this client misses a project whose
+                                // `index_folder` answer was lost.
+                                Some(selector.to_string()),
                                 false,
                             ),
                         }
@@ -1958,9 +1952,7 @@ impl SymForgeServer {
         let recovery_project = {
             let client = daemon_lock.read().await;
             let project_id = expected_daemon_project_id
-                .as_deref()
-                .filter(|id| !id.starts_with('\0'))
-                .map(str::to_owned)
+                .clone()
                 .unwrap_or_else(|| client.active_project_id());
             let project_name = client.project_name_for_id(&project_id);
             (project_id, project_name)
@@ -5057,40 +5049,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daemon_proxy_rejects_a_coherent_receipt_for_an_unresolved_selector() {
-        let (base_url, shutdown, requests, server_task) = spawn_project_echo_tool_server().await;
-        let active = tempfile::TempDir::new().expect("active sibling root");
-        let client = crate::daemon::DaemonSessionClient::new_for_test(
-            base_url,
-            "home-project-id".to_string(),
-            "session-id".to_string(),
-            "home-project".to_string(),
-        );
-        client.record_opened_root(active.path().to_path_buf());
-        client.record_active_root(active.path().to_path_buf());
-        let server = SymForgeServer::new_daemon_proxy(client);
-
-        crate::protocol::result_status::with_project_evidence_scope(None, async {
-            let body = server
-                .proxy_tool_call(
-                    "search_text",
-                    &serde_json::json!({
-                        "query": "thing",
-                        "project": "not-an-open-project",
-                    }),
-                )
-                .await
-                .expect("fake daemon response");
-            assert!(body.contains("selected-project=not-an-open-project"));
-            assert!(
-                crate::protocol::result_status::current_project_evidence().is_none(),
-                "a syntactically coherent receipt cannot authorize an unresolved selector"
+    async fn daemon_proxy_checks_the_receipt_of_a_selector_only_the_daemon_knows() {
+        for (answered_by, accepted) in [(None, true), (Some("another-project"), false)] {
+            let (base_url, shutdown, requests, server_task) =
+                spawn_project_echo_tool_server_with_evidence_project(answered_by).await;
+            let active = tempfile::TempDir::new().expect("active sibling root");
+            let client = crate::daemon::DaemonSessionClient::new_for_test(
+                base_url,
+                "home-project-id".to_string(),
+                "session-id".to_string(),
+                "home-project".to_string(),
             );
-        })
-        .await;
-        assert_eq!(requests.lock().len(), 1);
-        let _ = shutdown.send(());
-        server_task.await.expect("fake daemon server task");
+            client.record_opened_root(active.path().to_path_buf());
+            client.record_active_root(active.path().to_path_buf());
+            let server = SymForgeServer::new_daemon_proxy(client);
+
+            crate::protocol::result_status::with_project_evidence_scope(None, async {
+                let body = server
+                    .proxy_tool_call(
+                        "search_text",
+                        &serde_json::json!({
+                            "query": "thing",
+                            "project": "known-to-the-daemon",
+                        }),
+                    )
+                    .await
+                    .expect("fake daemon response");
+                assert!(body.contains("selected-project=known-to-the-daemon"));
+                assert_eq!(
+                    crate::protocol::result_status::current_project_evidence().is_some(),
+                    accepted,
+                    "only a receipt naming the requested project counts: {answered_by:?}"
+                );
+            })
+            .await;
+            assert_eq!(requests.lock().len(), 1);
+            let _ = shutdown.send(());
+            server_task.await.expect("fake daemon server task");
+        }
     }
 
     #[tokio::test]
