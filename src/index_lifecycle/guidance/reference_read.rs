@@ -740,7 +740,12 @@ pub(crate) fn find_references_completeness_label(
         ""
     };
     if omitted_refs == 0 && omitted_files == 0 {
-        return format!("full for current scope{recall_caveat}");
+        let unproven = if view.unproven_uses.is_empty() {
+            ""
+        } else {
+            "; same-name uses not tied to this definition apply (see below)"
+        };
+        return format!("full for current scope{recall_caveat}{unproven}");
     }
     let mut parts = vec!["truncated by result cap".to_string()];
     if omitted_refs > 0 {
@@ -882,6 +887,39 @@ fn no_references_line(view: &FindReferencesView, name: &str) -> String {
             tests_excluded_clause(dropped, "reference")
         ),
     }
+}
+
+pub(crate) fn unproven_use_lines<'a>(
+    index: &LiveIndex,
+    include_tests: Option<bool>,
+    mut uses: Vec<(&'a str, &'a ReferenceRecord)>,
+) -> Vec<(String, u32)> {
+    drop_test_file_references(index, include_tests, &mut uses, &mut Vec::new());
+    uses.iter()
+        .map(|(path, reference)| ((*path).to_owned(), reference.line_range.0 + 1))
+        .collect()
+}
+
+pub(crate) fn unproven_uses_note(view: &FindReferencesView, name: &str) -> Option<String> {
+    const SHOWN: usize = 5;
+    let uses = &view.unproven_uses;
+    if uses.is_empty() {
+        return None;
+    }
+    let sites = uses
+        .iter()
+        .take(SHOWN)
+        .map(|(path, line)| format!("{path}:{line}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = match uses.len().saturating_sub(SHOWN) {
+        0 => String::new(),
+        more => format!(", … (+{more} more)"),
+    };
+    Some(format!(
+        "\n\nNote: {} more use(s) of \"{name}\" could not be tied to this definition or ruled out (unknown receiver type, glob import or re-export): {sites}{more}. Call without `path` to list every use of the name.",
+        uses.len()
+    ))
 }
 
 pub(crate) fn text_search_fallback_note(

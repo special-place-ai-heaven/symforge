@@ -3714,6 +3714,7 @@ fn test_find_references_compact_view_never_renders_declaration_source_text() {
         }],
         target_indexed_file_parse_coverage_complete: true,
         test_references_excluded: None,
+        unproven_uses: Vec::new(),
     };
     let result = find_references_compact_view(&view, "target", &OutputLimits::default());
     assert!(

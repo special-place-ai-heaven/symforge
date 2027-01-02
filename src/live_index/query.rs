@@ -2012,6 +2012,8 @@ pub struct FindReferencesView {
     pub target_candidates: Vec<ReferenceTargetCandidateView>,
     pub target_indexed_file_parse_coverage_complete: bool,
     pub test_references_excluded: Option<usize>,
+    /// Same-name uses a `path`-scoped query could not tie to its symbol.
+    pub unproven_uses: Vec<(String, u32)>,
 }
 
 /// One entry in an implementations-mode `find_references` result.
@@ -3223,6 +3225,78 @@ impl LiveIndex {
         }
     }
 
+    /// Uses in other Rust files that share the selected function's name, are not in
+    /// `exact`, and are not shown by their own text to mean something else.
+    pub(crate) fn unproven_rust_uses<'a>(
+        &'a self,
+        path: &str,
+        name: &str,
+        symbol_kind: Option<&str>,
+        symbol_line: Option<u32>,
+        kind_filter: Option<ReferenceKind>,
+        exact: &[(&str, &ReferenceRecord)],
+    ) -> Vec<(&'a str, &'a ReferenceRecord)> {
+        let Some(file) = self
+            .get_file(path)
+            .filter(|file| file.language == LanguageId::Rust)
+        else {
+            return Vec::new();
+        };
+        let SymbolSelectorMatch::Selected(_, target) =
+            resolve_symbol_selector(file, name, symbol_kind, symbol_line)
+        else {
+            return Vec::new();
+        };
+        if !matches!(target.kind, SymbolKind::Function | SymbolKind::Method) {
+            return Vec::new();
+        }
+        let container = enclosing_container_type(file, target);
+        let exact: HashSet<_> = exact
+            .iter()
+            .map(|(path, reference)| (*path, reference.byte_range))
+            .collect();
+        let mut uses = self.find_references_for_name(name, kind_filter, false);
+        uses.retain(|(ref_path, reference)| {
+            if *ref_path == path
+                || exact.contains(&(*ref_path, reference.byte_range))
+                || !matches!(
+                    reference.kind,
+                    ReferenceKind::Call | ReferenceKind::ValueUse
+                )
+            {
+                return false;
+            }
+            let Some(ref_file) = self
+                .get_file(ref_path)
+                .filter(|file| file.language == LanguageId::Rust)
+            else {
+                return false;
+            };
+            if let Some((target_type, generic)) = &container {
+                return !matches!(
+                    classify_call_receiver(ref_file, reference, target_type, *generic),
+                    ReceiverCheck::Contradicted
+                );
+            }
+            let owner = reference
+                .qualified_name
+                .as_deref()
+                .and_then(|qualified| qualified.rsplit_once("::"))
+                .map(|(owner, _)| owner.rsplit("::").next().unwrap_or(owner));
+            match owner {
+                Some(owner) => !owner.starts_with(char::is_uppercase),
+                None => {
+                    !is_receiver_method_call(ref_file, reference)
+                        && !ref_file.symbols.iter().any(|symbol| {
+                            symbol.name == name && symbol.kind == SymbolKind::Function
+                        })
+                }
+            }
+        });
+        uses.sort_by_key(|(path, reference)| (*path, reference.byte_range));
+        uses
+    }
+
     pub(super) fn collect_exact_symbol_references<'a>(
         &'a self,
         path: &'a str,
@@ -3783,6 +3857,7 @@ impl LiveIndex {
             target_candidates: visible_target_candidates,
             target_indexed_file_parse_coverage_complete,
             test_references_excluded: None,
+            unproven_uses: Vec::new(),
         }
     }
 
@@ -8498,6 +8573,33 @@ impl Actor for MyActor {
             make_file_with_refs_and_content(path, LanguageId::Rust, source, references, symbols);
         file.alias_map = alias_map;
         file
+    }
+
+    #[test]
+    fn test_unproven_rust_uses_are_those_neither_tied_nor_refuted() {
+        let target =
+            "pub struct H;\nimpl H { pub fn offers(&self) -> bool { true } }\npub fn free() {}\n";
+        let user = "fn a(w: &W) -> bool { w.inner().offers() }\nfn b() { O::offers(&O); }\nfn c() { prelude::free(); }\nfn d(w: &W) { w.free(); O::free(); }\n";
+        let own = "fn free() {}\nfn e() { free(); }\n";
+        let index = make_index(
+            vec![
+                ("src/h.rs", make_parsed_rust_file("src/h.rs", target)),
+                ("src/user.rs", make_parsed_rust_file("src/user.rs", user)),
+                ("src/own.rs", make_parsed_rust_file("src/own.rs", own)),
+            ],
+            false,
+        );
+        for (name, line) in [("offers", 0), ("free", 2)] {
+            let exact = index
+                .find_exact_references_for_symbol("src/h.rs", name, None, None, None)
+                .unwrap();
+            let uses: Vec<_> = index
+                .unproven_rust_uses("src/h.rs", name, None, None, None, &exact)
+                .iter()
+                .map(|(path, reference)| (*path, reference.line_range.0))
+                .collect();
+            assert_eq!(uses, [("src/user.rs", line)], "{name}");
+        }
     }
 
     #[test]

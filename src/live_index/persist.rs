@@ -57,7 +57,8 @@ use crate::domain::ParseDiagnostic;
 // Format 13 reparses collection callback references absent from format 12.
 // Format 14 stores each file's real bytes beside the secret masks served for it.
 // Format 15 reparses Rust functions passed as values, absent from format 14.
-const CURRENT_VERSION: u32 = 15;
+// Format 16 reparses Rust functions used as values outside argument lists.
+const CURRENT_VERSION: u32 = 16;
 
 /// The on-disk snapshot format version this engine writes and restores
 /// (embed `engine_info` reporting; a mismatched snapshot fails soft to a
@@ -11734,7 +11735,7 @@ mod tests {
     #[test]
     fn test_persist_format_version_is_pinned() {
         assert_eq!(
-            CURRENT_VERSION, 15,
+            CURRENT_VERSION, 16,
             "persist format version changed — a format bump breaks every existing \
              user's .symforge/index.bin and requires orchestrator approval"
         );
@@ -12546,7 +12547,7 @@ mod tests {
 
     #[test]
     fn snapshot_format_and_secret_policy_include_masking_and_provider_context() {
-        assert_eq!(CURRENT_VERSION, 15);
+        assert_eq!(CURRENT_VERSION, 16);
         assert_eq!(crate::knowledge::SECRET_POLICY_VERSION, 14);
     }
 
