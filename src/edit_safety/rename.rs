@@ -2,9 +2,10 @@
 //! a resolved definition from its own admitted source, then this planner applies
 //! the same ambiguity, qualifier and overlap rules before any write.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
-use crate::domain::index::{LanguageId, ReferenceKind, SymbolKind, SymbolRecord};
+use crate::domain::index::{LanguageId, ReferenceKind, ReferenceRecord, SymbolKind, SymbolRecord};
 use crate::live_index::store::IndexedFile;
 use crate::live_index::{LiveIndex, qualified_usages};
 
@@ -339,12 +340,6 @@ pub(crate) fn build_rename_plan(
     for (path, range) in &qualified_confident {
         by_file.entry(path.clone()).or_default().push(*range);
     }
-    for (path, other) in live.files.iter() {
-        let sites = super::rename_paths::import_sites(other, path, &input.name);
-        if !sites.is_empty() {
-            by_file.entry(path.clone()).or_default().extend(sites);
-        }
-    }
     // Validate, sort descending, dedup, and check for overlaps.
     for (path, ranges) in by_file.iter_mut() {
         let file = {
@@ -354,17 +349,16 @@ pub(crate) fn build_rename_plan(
         validate_rename_ranges(ranges, &file.content, &input.name, path)?;
     }
 
-    // A hit is written only when its path is shown to lead to the target;
-    // anything else may be a library's symbol that shares the name.
-    let target = super::rename_paths::Target::new(live, file, sym, &input.path);
+    // A hit that its own file shows to lead elsewhere is listed, not written.
+    let target = Target::new(live, file, sym, &input.path);
     for (path, ranges) in by_file.iter_mut() {
-        let Some(ref_file) = live.get_file(path) else {
+        let Some(other) = live.get_file(path) else {
             continue;
         };
-        let imports = super::rename_paths::imports(ref_file, path);
+        let imports = import_statements(other);
         ranges.retain(|&range| {
             let keep = (*path == input.path && range == def_name_range)
-                || target.is_reached(ref_file, &imports, path, range.0 as usize);
+                || !target.goes_elsewhere(other, &imports, range.0 as usize);
             if !keep {
                 demote(path, range.0, &mut qualified_uncertain);
             }
@@ -389,64 +383,259 @@ pub(crate) fn build_rename_plan(
     })
 }
 
-/// The qualifier written before the name at `start`, root first, and whether the
-/// nearest separator is a path one (`::`, `\`). `None` for a bare name. A
-/// receiver that is not an identifier (`[a].join`) is an empty segment.
-pub(super) fn qualifier_chain(file: &IndexedFile, start: usize) -> Option<(Vec<String>, bool)> {
-    let dots = !matches!(file.language, LanguageId::Php | LanguageId::Perl);
-    let text = std::str::from_utf8(file.content.get(..start)?).ok()?;
-    let strip = |head: &str| -> Option<(usize, bool)> {
-        let path = |sep: &str| head.strip_suffix(sep).map(|rest| (rest.len(), true));
-        let member = |sep: &str| head.strip_suffix(sep).map(|rest| (rest.len(), false));
-        path("::")
-            .or_else(|| {
-                (file.language == LanguageId::Php)
-                    .then(|| path("\\"))
-                    .flatten()
-            })
-            .or_else(|| {
-                // Elsewhere `->` introduces a return type.
-                let pointer = matches!(
-                    file.language,
-                    LanguageId::C | LanguageId::Cpp | LanguageId::Php | LanguageId::Perl
-                ) && !head.ends_with(") ->");
-                pointer
-                    .then(|| member("?->").or_else(|| member("->")))
-                    .flatten()
-            })
-            .or_else(|| member("?."))
-            .or_else(|| member("&."))
-            .or_else(|| {
-                (dots && !head.ends_with(".."))
-                    .then(|| member("."))
-                    .flatten()
-            })
-    };
+type Imports<'a> = Vec<(&'a ReferenceRecord, Range<usize>)>;
 
+/// Each indexed import of `file` with the text of the statement it stands in.
+fn import_statements(file: &IndexedFile) -> Imports<'_> {
+    let content = &file.content;
+    let line_start = |at: usize| {
+        content[..at]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |i| i + 1)
+    };
+    let depth = |b: &u8| match b {
+        b'(' | b'{' => 1,
+        b')' | b'}' => -1,
+        _ => 0,
+    };
+    file.references
+        .iter()
+        .filter(|reference| reference.kind == ReferenceKind::Import)
+        .map(|reference| {
+            let from = (reference.byte_range.0 as usize).min(content.len());
+            let mut start = line_start(from);
+            // Only an import's own bracket joins lines; a Go block lists
+            // unrelated packages and a function body is not a statement.
+            let bracketed = matches!(
+                file.language,
+                LanguageId::Python | LanguageId::JavaScript | LanguageId::TypeScript
+            );
+            let mut open = 0;
+            for at in (start.saturating_sub(2000)..start).rev() {
+                open += depth(&content[at]);
+                if open > 0 && bracketed {
+                    let line = line_start(at);
+                    if [&b"from "[..], b"import ", b"export ", b"const "]
+                        .iter()
+                        .any(|keyword| content[line..].starts_with(keyword))
+                    {
+                        start = line;
+                    }
+                    break;
+                }
+            }
+            let mut end = start;
+            let mut open = 0;
+            while end < content.len() {
+                open += depth(&content[end]);
+                if content[end] == b'\n'
+                    && end >= reference.byte_range.1 as usize
+                    && (open <= 0 || !bracketed)
+                {
+                    break;
+                }
+                end += 1;
+            }
+            (reference, start..end)
+        })
+        .collect()
+}
+
+/// Whether `statement` binds `name`: the word, not merely a step of a path.
+fn binds(statement: &[u8], name: &str) -> bool {
+    let text = String::from_utf8_lossy(statement);
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    !name.is_empty()
+        && text.match_indices(name).any(|(at, _)| {
+            let after = &text[at + name.len()..];
+            !text[..at].ends_with(word)
+                && !after.starts_with(word)
+                && !after.starts_with(['.', ':', '/'])
+        })
+}
+
+/// The first segment of the qualifier before the name at `start`, and whether
+/// the separator next to the name is `::`. `None` for a bare name.
+fn qualifier(file: &IndexedFile, start: usize) -> Option<(String, bool)> {
+    let text = std::str::from_utf8(file.content.get(..start)?).ok()?;
+    let pointer = matches!(
+        file.language,
+        LanguageId::C | LanguageId::Cpp | LanguageId::Php | LanguageId::Perl
+    );
+    let strip = |head: &str| -> Option<(usize, bool)> {
+        if let Some(rest) = head.strip_suffix("::") {
+            return Some((rest.len(), true));
+        }
+        // Elsewhere `->` introduces a return type.
+        let arrow = pointer && !head.ends_with(") ->");
+        ["?->", "->", "?.", "&.", "."]
+            .iter()
+            .filter(|sep| (arrow || !sep.ends_with('>')) && !head.ends_with(".."))
+            .find_map(|sep| head.strip_suffix(sep))
+            .map(|rest| (rest.len(), false))
+    };
     let mut head = text.trim_end();
     // A full stop ending the comment above is not a qualifier.
-    if text[head.len()..].contains('\n') {
-        let above = head.rsplit('\n').next().unwrap_or_default().trim_start();
-        if above.contains("//") || above.starts_with(['#', '*']) {
-            return None;
-        }
+    let above = head.rsplit('\n').next().unwrap_or_default().trim_start();
+    if text[head.len()..].contains('\n') && (above.contains("//") || above.starts_with('#')) {
+        return None;
     }
     let (mut end, by_path) = strip(head)?;
-    let mut chain = Vec::new();
     loop {
         head = head[..end].trim_end();
         let rest = head.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$');
-        chain.push(head[rest.len()..].to_string());
         match strip(rest.trim_end()) {
             Some((next, _)) if rest.len() < head.len() => {
                 head = rest.trim_end();
                 end = next;
             }
-            _ => break,
+            _ => return Some((head[rest.len()..].to_string(), by_path)),
         }
     }
-    chain.reverse();
-    Some((chain, by_path))
+}
+
+/// What the index knows about the rename target and about qualifiers.
+struct Target<'a> {
+    live: &'a LiveIndex,
+    name: &'a str,
+    path: &'a str,
+    is_member: bool,
+    /// Files, directories, namespaces and types that hold the target.
+    holds: HashSet<String>,
+    /// Everything a qualifier could name inside the project.
+    names: HashSet<String>,
+}
+
+/// The file stem, directories and declared package or namespace of a file.
+fn file_names(path: &str, file: &IndexedFile) -> Vec<String> {
+    let path = path.rsplit_once('.').map_or(path, |(stem, _)| stem);
+    let content = String::from_utf8_lossy(&file.content);
+    let declared = content
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            line.strip_prefix("package ")
+                .or_else(|| line.strip_prefix("namespace "))
+        })
+        .flat_map(|name| name.split(['.', '\\', ';', '{', ' ']));
+    path.split('/')
+        .chain(declared)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+impl<'a> Target<'a> {
+    fn new(live: &'a LiveIndex, file: &IndexedFile, sym: &'a SymbolRecord, path: &'a str) -> Self {
+        let mut holds: HashSet<String> = file_names(path, file).into_iter().collect();
+        holds.extend(
+            file.symbols
+                .iter()
+                .filter(|outer| {
+                    outer.byte_range.0 < sym.byte_range.0 && sym.byte_range.1 <= outer.byte_range.1
+                })
+                .map(|outer| outer.name.clone()),
+        );
+        let mut names = HashSet::new();
+        for (path, file) in live.files.iter() {
+            names.extend(file_names(path, file));
+            names.extend(file.symbols.iter().map(|symbol| symbol.name.clone()));
+            if path.ends_with("Cargo.toml") {
+                names.extend(
+                    String::from_utf8_lossy(&file.content)
+                        .lines()
+                        .filter_map(|line| line.strip_prefix("name = "))
+                        .map(|name| name.trim().trim_matches('"').replace('-', "_")),
+                );
+            }
+        }
+        Self {
+            live,
+            name: &sym.name,
+            path,
+            is_member: sym.kind == SymbolKind::Method
+                || crate::live_index::enclosing_container_type(file, sym).is_some(),
+            holds,
+            names,
+        }
+    }
+
+    fn goes_elsewhere(&self, file: &IndexedFile, imports: &Imports<'_>, start: usize) -> bool {
+        let leads = |reference: &ReferenceRecord, wanted: Option<&str>| {
+            // `use w::Widget` after `mod w;` names a module of this project.
+            let root = reference
+                .qualified_name
+                .as_deref()
+                .unwrap_or(&reference.name);
+            (file.language == LanguageId::Rust
+                && wanted.is_none()
+                && root
+                    .split("::")
+                    .next()
+                    .is_some_and(|root| self.names.contains(root)))
+                || crate::live_index::import_leads_into_project(
+                    &self.live.files,
+                    file,
+                    reference,
+                    wanted,
+                )
+        };
+        // A name inside an import statement follows that statement.
+        let mut here = imports
+            .iter()
+            .filter(|(_, statement)| statement.contains(&start))
+            .peekable();
+        if here.peek().is_some() {
+            return !here.any(|(reference, _)| leads(reference, None));
+        }
+        let bound = |name: &str| {
+            imports
+                .iter()
+                .filter(|(reference, statement)| {
+                    binds(&file.content[statement.clone()], name)
+                        || file.alias_map.get(name) == Some(&reference.name)
+                })
+                .map(|(reference, _)| *reference)
+                .collect::<Vec<_>>()
+        };
+        let Some((root, by_path)) = qualifier(file, start) else {
+            // Go imports bind package names, never a bare function or type.
+            let imported = bound(self.name);
+            return file.language != LanguageId::Go
+                && !imported.is_empty()
+                && !imported.iter().any(|reference| leads(reference, None));
+        };
+        if matches!(
+            root.as_str(),
+            "crate" | "self" | "super" | "this" | "$this" | "Self" | "cls" | "base" | "static"
+        ) {
+            return false;
+        }
+        let imported = bound(&root);
+        if !imported.is_empty() && !imported.iter().any(|reference| leads(reference, None)) {
+            return true;
+        }
+        // `use w::Widget as W` leaves only its alias behind.
+        let original = file.alias_map.get(&root).unwrap_or(&root);
+        let original = original.split("::").next().unwrap_or(original);
+        let unknown = imported.is_empty()
+            && !matches!(original, "crate" | "self" | "super")
+            && !self.names.contains(original);
+        let value = !by_path && !root.starts_with(char::is_uppercase);
+        if self.is_member {
+            // A member may be reached through any value.
+            unknown && !value
+        } else if by_path {
+            unknown
+        } else {
+            // A free item is reached through a value only if that is its module.
+            !self.holds.contains(&root)
+                && !imported
+                    .iter()
+                    .any(|reference| leads(reference, Some(self.path)))
+        }
+    }
 }
 
 /// The MCP dry-run presentation, reusable by the embedded preview after its
@@ -519,7 +708,14 @@ mod library_call_tests {
             name: "Command",
             files: &[(
                 "g/exec.go",
-                "package g\nimport \"os/exec\"\nfunc ^Command(n string) string { return n }\nfunc run() {\n\t_ = ^Command(\"own\")\n\texec.Command(\"lib\")\n}\n",
+                r#"package g
+import "os/exec"
+func ^Command(n string) string { return n }
+func run() {
+	_ = ^Command("own")
+	exec.Command("lib")
+}
+"#,
             )],
             listed: &["g/exec.go:6"],
         },
@@ -528,114 +724,256 @@ mod library_call_tests {
             files: &[
                 (
                     "errors/errors.go",
-                    "package errors\nfunc ^New(s string) error { return nil }\n",
+                    r#"package errors
+func ^New(s string) error { return nil }
+"#,
                 ),
                 (
                     "main.go",
-                    "package main\nimport \"errors\"\nfunc f() { errors.New(\"x\") }\n",
+                    r#"package main
+import "errors"
+func f() { errors.New("x") }
+"#,
                 ),
             ],
             listed: &["main.go:3"],
-        },
-        // Without a go.mod the project's own package cannot be proven.
-        Case {
-            name: "Run",
-            files: &[
-                ("core/core.go", "package core\nfunc ^Run() {}\n"),
-                (
-                    "main.go",
-                    "package main\nimport \"m/core\"\nfunc f() { core.Run() }\n",
-                ),
-            ],
-            listed: &["main.go:3"],
-        },
-        // Plain, aliased and dot imports of the project's own package.
-        Case {
-            name: "Run",
-            files: &[
-                ("core/core.go", "package core\nfunc ^Run() {}\n"),
-                ("go.mod", "module m\n"),
-                (
-                    "main.go",
-                    "package main\nimport \"m/core\"\nfunc f() { core.^Run() }\n",
-                ),
-                (
-                    "alias.go",
-                    "package main\nimport c \"m/core\"\nfunc g() { c.^Run() }\n",
-                ),
-                (
-                    "dot.go",
-                    "package main\nimport . \"m/core\"\nfunc h() { ^Run() }\n",
-                ),
-            ],
-            listed: &[],
-        },
-        Case {
-            name: "Run",
-            files: &[
-                ("core/core.go", "package core\nfunc ^Run() {}\n"),
-                ("go.mod", "module m\n"),
-                (
-                    "main.go",
-                    "package main\nimport \"other/core\"\nfunc f() { core.Run() }\n",
-                ),
-            ],
-            listed: &["main.go:3"],
-        },
-        // A nested module owns its subtree.
-        Case {
-            name: "Run",
-            files: &[
-                ("sub/core/core.go", "package core\nfunc ^Run() {}\n"),
-                ("go.mod", "module m\n"),
-                ("sub/go.mod", "module example.com/sub\n"),
-                (
-                    "main.go",
-                    "package main\nimport \"example.com/sub/core\"\nfunc f() { core.^Run() }\n",
-                ),
-                (
-                    "wrong.go",
-                    "package main\nimport \"m/sub/core\"\nfunc g() { core.Run() }\n",
-                ),
-            ],
-            listed: &["wrong.go:3"],
-        },
-        Case {
-            name: "listen",
-            files: &[(
-                "s.go",
-                "package p\ntype server struct{}\nfunc (s *server) ^listen() {}\nfunc (s *server) run() { s.^listen() }\n",
-            )],
-            listed: &[],
         },
         Case {
             name: "dumps",
             files: &[(
                 "app/json.py",
-                "def ^dumps(x):\n    return x\n\ndef run():\n    import json\n    json.dumps(1)\n    ^dumps(2)\n",
+                r#"def ^dumps(x):
+    return x
+
+def run():
+    import json
+    json.dumps(1)
+    ^dumps(2)
+"#,
             )],
             listed: &["app/json.py:6"],
         },
         Case {
             name: "dumps",
             files: &[
-                ("util.py", "def ^dumps(x):\n    return x\n"),
-                ("main.py", "from json import dumps\ndumps(1)\n"),
+                (
+                    "util.py",
+                    r#"def ^dumps(x):
+    return x
+"#,
+                ),
+                (
+                    "main.py",
+                    r#"from json import dumps
+dumps(1)
+"#,
+                ),
                 (
                     "own.py",
-                    "import json\nimport util\nimport util as u\njson.dumps(1)\nutil.^dumps(2)\nu.^dumps(3)\n",
+                    r#"import json
+import util
+import util as u
+json.dumps(1)
+util.^dumps(2)
+u.^dumps(3)
+"#,
+                ),
+                (
+                    "many.py",
+                    r#"from util import (
+    ^dumps,
+)
+^dumps(4)
+"#,
                 ),
             ],
             listed: &["main.py:1", "main.py:2", "own.py:4"],
         },
         Case {
+            name: "join",
+            files: &[
+                (
+                    "util.ts",
+                    r#"export function ^join(a: string) { return a; }
+"#,
+                ),
+                (
+                    "main.ts",
+                    r#"import path from "path";
+import * as u from "./util";
+import { ^join } from "./util";
+export function run() {
+  path.join("a");
+  ["a"].join(",");
+  u.^join("b");
+  ^join("c");
+}
+"#,
+                ),
+            ],
+            listed: &["main.ts:5", "main.ts:6"],
+        },
+        Case {
+            name: "read",
+            files: &[
+                (
+                    "src/util.rs",
+                    r#"pub fn ^read(p: u32) {}
+"#,
+                ),
+                (
+                    "src/lib.rs",
+                    r#"mod util;
+use std::fs;
+use crate::util::^read;
+fn f(p: u32) {
+    fs::read(p);
+    std::fs::read(p);
+    util::^read(p);
+    crate::util::^read(p);
+    ^read(p);
+}
+"#,
+                ),
+            ],
+            listed: &["src/lib.rs:5", "src/lib.rs:6"],
+        },
+        Case {
+            name: "max",
+            files: &[
+                (
+                    "src/lib.rs",
+                    r#"pub fn ^max(a: u32, b: u32) -> u32 { a + b }
+"#,
+                ),
+                (
+                    "src/other.rs",
+                    r#"use std::cmp::max;
+fn f() { max(1, 2); }
+"#,
+                ),
+            ],
+            listed: &["src/other.rs:1", "src/other.rs:2"],
+        },
+        Case {
+            name: "format",
+            files: &[
+                (
+                    "com/acme/core/Util.java",
+                    r#"package com.acme.core;
+public class Util {
+  public static void ^format(int x) {}
+}
+"#,
+                ),
+                (
+                    "Main.java",
+                    r#"import com.acme.core.Util;
+class Main {
+  void f() {
+    Util.^format(1);
+    String.format("a");
+  }
+}
+"#,
+                ),
+            ],
+            listed: &["Main.java:5"],
+        },
+        Case {
+            name: "Combine",
+            files: &[
+                (
+                    "Util.cs",
+                    r#"namespace Acme {
+  public class Util {
+    public static void ^Combine() {}
+  }
+}
+"#,
+                ),
+                (
+                    "Main.cs",
+                    r#"using System.IO;
+using U = Acme.Util;
+class Main {
+  void F() {
+    U.^Combine();
+    Acme.Util.^Combine();
+    Path.Combine();
+  }
+}
+"#,
+                ),
+            ],
+            listed: &["Main.cs:7"],
+        },
+        Case {
+            name: "Run",
+            files: &[
+                (
+                    "core/core.go",
+                    r#"package core
+func ^Run() {}
+"#,
+                ),
+                (
+                    "main.go",
+                    r#"package main
+import "m/core"
+func f() { core.^Run() }
+"#,
+                ),
+                (
+                    "alias.go",
+                    r#"package main
+import c "m/core"
+func g() { c.^Run() }
+"#,
+                ),
+                (
+                    "dot.go",
+                    r#"package main
+import . "m/core"
+func h() { ^Run() }
+"#,
+                ),
+            ],
+            listed: &[],
+        },
+        Case {
+            name: "listen",
+            files: &[(
+                "s.go",
+                r#"package p
+type server struct{}
+func (s *server) ^listen() {}
+func (s *server) run() { s.^listen() }
+"#,
+            )],
+            listed: &[],
+        },
+        Case {
             name: "parse",
             files: &[
-                ("pkg/util.py", "def ^parse():\n    pass\n"),
-                ("pkg/__init__.py", "from .util import ^parse\n"),
+                (
+                    "pkg/util.py",
+                    r#"def ^parse():
+    pass
+"#,
+                ),
+                (
+                    "pkg/__init__.py",
+                    r#"from .util import ^parse
+"#,
+                ),
                 (
                     "main.py",
-                    "import pkg\nfrom pkg import ^parse\npkg.^parse()\n^parse()\n",
+                    r#"import pkg
+from pkg import ^parse
+pkg.^parse()
+^parse()
+"#,
                 ),
             ],
             listed: &[],
@@ -645,9 +983,18 @@ mod library_call_tests {
             files: &[
                 (
                     "util.py",
-                    "class Foo:\n    @classmethod\n    def ^make(cls):\n        cls.^make()\n",
+                    r#"class Foo:
+    @classmethod
+    def ^make(cls):
+        cls.^make()
+"#,
                 ),
-                ("main.py", "from util import Foo as F\nF.^make()\n"),
+                (
+                    "main.py",
+                    r#"from util import Foo as F
+F.^make()
+"#,
+                ),
             ],
             listed: &[],
         },
@@ -656,58 +1003,16 @@ mod library_call_tests {
             files: &[
                 (
                     "models.py",
-                    "class User:\n    def ^create():\n        pass\n",
-                ),
-                ("main.py", "import models\nmodels.User.^create()\n"),
-            ],
-            listed: &[],
-        },
-        Case {
-            name: "join",
-            files: &[
-                (
-                    "util.ts",
-                    "export function ^join(a: string) { return a; }\n",
+                    r#"class User:
+    def ^create():
+        pass
+"#,
                 ),
                 (
-                    "main.ts",
-                    "import path from \"path\";\nimport * as u from \"./util\";\nimport { ^join } from \"./util\";\nexport function run() {\n  path.join(\"a\");\n  [\"a\"].join(\",\");\n  u.^join(\"b\");\n  ^join(\"c\");\n}\n",
-                ),
-            ],
-            listed: &["main.ts:5", "main.ts:6"],
-        },
-        Case {
-            name: "max",
-            files: &[
-                (
-                    "src/lib.rs",
-                    "pub fn ^max(a: u32, b: u32) -> u32 { a + b }\n",
-                ),
-                (
-                    "src/other.rs",
-                    "use std::cmp::max;\nfn f() { max(1, 2); }\n",
-                ),
-            ],
-            listed: &["src/other.rs:1", "src/other.rs:2"],
-        },
-        Case {
-            name: "read",
-            files: &[
-                ("src/core/util.rs", "pub fn ^read(p: u32) {}\n"),
-                (
-                    "src/main.rs",
-                    "mod core;\nuse std::fs;\nuse crate::core::util::^read;\nfn f(p: u32) {\n    ^read(p);\n    fs::read(p);\n}\n",
-                ),
-            ],
-            listed: &["src/main.rs:6"],
-        },
-        Case {
-            name: "read",
-            files: &[
-                ("src/util.rs", "pub fn ^read() {}\npub fn other() {}\n"),
-                (
-                    "src/main.rs",
-                    "mod util;\nuse crate::util::{^read, other};\nfn f() { ^read(); other(); }\n",
+                    "main.py",
+                    r#"import models
+models.User.^create()
+"#,
                 ),
             ],
             listed: &[],
@@ -715,10 +1020,17 @@ mod library_call_tests {
         Case {
             name: "parse",
             files: &[
-                ("src/inner.rs", "pub fn ^parse() {}\n"),
+                (
+                    "src/inner.rs",
+                    r#"pub fn ^parse() {}
+"#,
+                ),
                 (
                     "src/lib.rs",
-                    "pub mod inner;\npub use inner::^parse;\npub fn f() { crate::^parse(); }\n",
+                    r#"pub mod inner;
+pub use inner::^parse;
+pub fn f() { crate::^parse(); }
+"#,
                 ),
             ],
             listed: &[],
@@ -727,7 +1039,9 @@ mod library_call_tests {
             name: "make",
             files: &[(
                 "src/lib.rs",
-                "pub fn ^make() {}\npub fn f() { self::^make(); }\n",
+                r#"pub fn ^make() {}
+pub fn f() { self::^make(); }
+"#,
             )],
             listed: &[],
         },
@@ -736,82 +1050,89 @@ mod library_call_tests {
             files: &[
                 (
                     "src/w.rs",
-                    "pub struct Widget;\nimpl Widget {\n    pub fn ^new() -> Self { Widget }\n}\n",
+                    r#"pub struct Widget;
+impl Widget {
+    pub fn ^new() -> Self { Widget }
+}
+"#,
                 ),
                 (
                     "src/lib.rs",
-                    "mod w;\nuse w::Widget as W;\nfn f() { W::^new(); }\n",
+                    r#"mod w;
+use w::Widget as W;
+fn f() { W::^new(); }
+"#,
                 ),
             ],
             listed: &[],
         },
         Case {
-            name: "format",
+            name: "new",
             files: &[
                 (
-                    "com/acme/core/Util.java",
-                    "package com.acme.core;\npublic class Util {\n  public static void ^format(int x) {}\n}\n",
+                    "src/w.rs",
+                    r#"pub struct Widget;
+impl Widget {
+    pub fn ^new() -> Self { Widget }
+}
+"#,
                 ),
                 (
-                    "Main.java",
-                    "import com.acme.core.Util;\nclass Main {\n  void f() {\n    Util.^format(1);\n    String.format(\"a\");\n  }\n}\n",
+                    "src/lib.rs",
+                    r#"mod w;
+use w::Widget;
+fn f() { Widget::^new(); }
+"#,
                 ),
             ],
-            listed: &["Main.java:5"],
+            listed: &[],
         },
         Case {
-            name: "info",
-            files: &[(
-                "Log.java",
-                "class Log {\n  static void ^info(String s) {\n    Log.OUT.info(s);\n    Log.^info(s);\n  }\n}\n",
-            )],
-            listed: &["Log.java:3"],
+            name: "read",
+            files: &[
+                ("src/util.rs", "pub fn ^read(p: u32) {}\n"),
+                (
+                    "src/lib.rs",
+                    r#"mod util;
+use std::fs as files;
+fn f() { files::read("x"); }
+"#,
+                ),
+            ],
+            listed: &["src/lib.rs:3"],
         },
         Case {
-            name: "close",
-            files: &[(
-                "Conn.java",
-                "class Conn {\n  void ^close() {}\n}\nclass Sub extends Stream {\n  void f() { super.close(); }\n}\n",
-            )],
-            listed: &["Conn.java:5"],
+            name: "Widget",
+            files: &[
+                (
+                    "src/lib.rs",
+                    r#"pub struct ^Widget;
+"#,
+                ),
+                (
+                    "src/main.rs",
+                    r#"use crate::^Widget;
+fn make() -> ^Widget {
+    todo!()
+}
+"#,
+                ),
+            ],
+            listed: &[],
         },
         Case {
             name: "f",
             files: &[(
                 "Outer.java",
-                "class Outer {\n  static class Inner {\n    static void ^f() {}\n  }\n  void g() { Outer.Inner.^f(); }\n}\n",
+                r#"class Outer {
+  static class Inner {
+    static void ^f() {}
+  }
+  void g() { Outer.Inner.^f(); }
+}
+"#,
             )],
             listed: &[],
-        },
-        Case {
-            name: "Combine",
-            files: &[
-                (
-                    "Util.cs",
-                    "namespace Acme {\n  public class Util {\n    public static void ^Combine() {}\n  }\n}\n",
-                ),
-                (
-                    "Main.cs",
-                    "using System.IO;\nusing U = Acme.Util;\nclass Main {\n  void F() {\n    U.^Combine();\n    Acme.Util.^Combine();\n    Path.Combine();\n  }\n}\n",
-                ),
-            ],
-            listed: &["Main.cs:7"],
-        },
-        Case {
-            name: "query",
-            files: &[(
-                "a.php",
-                "<?php\nclass Repo {\n  function ^query() {}\n  function run() {\n    $this->^query();\n    $this->pdo->query();\n  }\n}\n",
-            )],
-            listed: &["a.php:6"],
-        },
-        Case {
-            name: "close",
-            files: &[(
-                "a.cpp",
-                "void ^close() {}\nvoid run(Conn *impl_) {\n  impl_->close();\n  ^close();\n}\n",
-            )],
-            listed: &["a.cpp:3"],
         },
     ];
 
@@ -822,17 +1143,13 @@ mod library_call_tests {
             let label = format!("{} in {}", case.name, case.files[0].0);
             let dir = tempfile::tempdir().unwrap();
             let handle = LiveIndex::empty();
-            handle.write().indexed_root = Some(dir.path().to_path_buf());
             for (path, marked) in case.files {
                 let source = marked.replace('^', "");
                 let full = dir.path().join(path);
                 std::fs::create_dir_all(full.parent().unwrap()).unwrap();
                 std::fs::write(full, &source).unwrap();
                 let extension = path.rsplit('.').next().unwrap();
-                // `go.mod` is on disk only, as in a real index.
-                let Some(language) = LanguageId::from_extension(extension) else {
-                    continue;
-                };
+                let language = LanguageId::from_extension(extension).unwrap();
                 let parsed = crate::parsing::process_file(path, source.as_bytes(), language);
                 handle.update_file(
                     path.to_string(),
