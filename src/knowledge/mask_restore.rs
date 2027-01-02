@@ -400,15 +400,13 @@ fn holds_words_in_order(line: &[u8], part: &[u8]) -> bool {
     words(part).all(|word| line.any(|other| other == word))
 }
 
-fn crossed(moves: Option<&[(usize, Vec<usize>)]>, old: usize, new: usize) -> bool {
-    moves.is_none_or(|moves| {
-        moves.iter().any(|(from, to)| {
-            let mut before = to.iter().filter(|to| **to != new).map(|to| *to < new);
-            *from != old
-                && before
-                    .next()
-                    .is_some_and(|first| first != (*from < old) && before.all(|side| side == first))
-        })
+fn crossed(moves: &[(usize, Vec<usize>)], old: usize, new: usize) -> bool {
+    moves.iter().any(|(from, to)| {
+        let mut before = to.iter().filter(|to| **to != new).map(|to| *to < new);
+        *from != old
+            && before
+                .next()
+                .is_some_and(|first| first != (*from < old) && before.all(|side| side == first))
     })
 }
 
@@ -521,7 +519,7 @@ impl Restorer<'_> {
         new: usize,
         open: &[bool],
         pairs: &[(usize, usize)],
-        moves: Option<&[(usize, Vec<usize>)]>,
+        moves: &[(usize, Vec<usize>)],
     ) -> Result<(), MaskedRunRefusal> {
         let on_line: Vec<_> = self.on_line(old).collect();
         let refs: Vec<&Segment> = on_line.iter().map(|at| &self.segments[*at]).collect();
@@ -559,14 +557,14 @@ impl Restorer<'_> {
     }
 
     /// Deleted lines with the inserted lines that hold the same text, or else
-    /// the same words. `None` when the edit is too large to compare.
-    fn moved_lines(
-        &self,
-        deleted: &[usize],
-        inserted: &[usize],
-    ) -> Option<Vec<(usize, Vec<usize>)>> {
+    /// the same words with the longest common start. When the edit is too large
+    /// to compare, only the outermost changed lines, as if they had moved.
+    fn moved_lines(&self, deleted: &[usize], inserted: &[usize]) -> Vec<(usize, Vec<usize>)> {
         if deleted.len().saturating_mul(inserted.len()) > LCS_MAX_CELLS {
-            return None;
+            return vec![
+                (deleted[0], vec![inserted[inserted.len() - 1]]),
+                (deleted[deleted.len() - 1], vec![inserted[0]]),
+            ];
         }
         let matching = |fits: &dyn Fn(&[u8]) -> bool| -> Vec<usize> {
             inserted
@@ -584,28 +582,38 @@ impl Restorer<'_> {
                     holds_words_in_order(other, text)
                         || (words(other).next().is_some() && holds_words_in_order(text, other))
                 });
+                let shared = |new: usize| {
+                    words(text)
+                        .zip(words(self.new_line(new)))
+                        .take_while(|(a, b)| a == b)
+                        .count()
+                };
+                let best = news.iter().map(|new| shared(*new)).max();
+                news.retain(|new| Some(shared(*new)) == best);
             }
             (!news.is_empty()).then_some((*old, news))
         });
-        Some(moved.collect())
+        moved.collect()
     }
 
     /// A value kept on an unchanged line although another line moved across it
     /// and a line that looks the same holds a different value.
-    fn swapped_section(&self, moves: Option<&[(usize, Vec<usize>)]>) -> Option<MaskedRunRefusal> {
+    fn swapped_section(&self, moves: &[(usize, Vec<usize>)]) -> Option<MaskedRunRefusal> {
         self.segments
             .iter()
             .zip(&self.restored)
             .find_map(|(own, restored)| {
                 let (new, start) = (*restored)?;
+                if !crossed(moves, own.line, new) {
+                    return None;
+                }
                 let twin = self.segments.iter().find(|twin| {
                     twin.line != own.line
                         && twin.cols.len() == own.cols.len()
                         && self.real_value(twin) != self.real_value(own)
                         && words(self.old_line(twin.line)).eq(words(self.old_line(own.line)))
                 })?;
-                crossed(moves, own.line, new)
-                    .then(|| self.rival_refusal(new, start, own, twin.line))
+                Some(self.rival_refusal(new, start, own, twin.line))
             })
     }
 
@@ -620,7 +628,7 @@ impl Restorer<'_> {
         start: usize,
         open: &[bool],
         pairs: &[(usize, usize)],
-        moves: Option<&[(usize, Vec<usize>)]>,
+        moves: &[(usize, Vec<usize>)],
     ) -> Option<usize> {
         let own = &self.segments[segment];
         let (old_line, new_line) = (self.old_line(own.line), self.new_line(new));
@@ -1064,7 +1072,7 @@ fn restore_tied_runs(
         .flat_map(|(_, new)| new.iter().copied())
         .collect();
     let moves = restorer.moved_lines(&deleted, &inserted);
-    if let Some(refusal) = restorer.swapped_section(moves.as_deref()) {
+    if let Some(refusal) = restorer.swapped_section(&moves) {
         return Err(refusal);
     }
     restorer.restore_moved(&deleted, &inserted);
@@ -1074,7 +1082,7 @@ fn restore_tied_runs(
     }
     let open: Vec<bool> = restorer.restored.iter().map(Option::is_none).collect();
     for (old, new) in &pairs {
-        restorer.restore_paired(*old, *new, &open, &pairs, moves.as_deref())?;
+        restorer.restore_paired(*old, *new, &open, &pairs, &moves)?;
     }
     let equal_olds: Vec<usize> = equal.iter().map(|(old, _)| *old).collect();
     let kept: Vec<(usize, usize)> = equal.iter().chain(&pairs).copied().collect();
@@ -1110,7 +1118,15 @@ fn restore_tied_runs(
             if let Some((segment, false)) = leftover
                 && segment.cols.len() == run.len()
             {
-                return Err(restorer.refusal(new_line, &run, segment, false));
+                let rival = restorer.open_segments().into_iter().find(|rival| {
+                    rival.line != segment.line
+                        && rival.cols.len() == run.len()
+                        && restorer.real_value(rival) != restorer.real_value(segment)
+                });
+                return Err(match rival {
+                    Some(rival) => restorer.rival_refusal(new_line, run.start, segment, rival.line),
+                    None => restorer.refusal(new_line, &run, segment, false),
+                });
             }
             if let Some(left) = literal.get_mut(&run.len())
                 && *left > 0
@@ -1341,6 +1357,14 @@ mod tests {
                 "prod: # p\n  pw: @2\n\ndev: # d\n  pw: @1\n",
             ),
             (
+                "dev:\n  pw: @1\n\nprod:\n  pw: @2\n",
+                "prod: # moved above dev\n  pw: @2\n\ndev: # moved below prod\n  pw: @1\n",
+            ),
+            (
+                "env dev:\n  pw: @1\n\nenv prod:\n  pw: @2\n",
+                "env prod: # above dev\n  pw: @2\n\nenv dev: # below prod\n  pw: @1\n",
+            ),
+            (
                 "app:\n  pw: @1\n\napp dev:\n  pw: @2\n",
                 "app dev:\n  pw: @2\n\napp:\n  pw: @1\n",
             ),
@@ -1374,6 +1398,17 @@ mod tests {
             let refusal = restore_numbered(old, new).expect_err(new);
             assert!(refusal.rival_line.is_some(), "{new}: {refusal:?}");
         }
+    }
+
+    #[test]
+    fn mask_restore_serves_a_large_edit_on_one_side_of_the_masked_lines() {
+        let top = "dev:\n  pw: @1\n\nprod:\n  pw: @2\n";
+        let body: String = (0..2200).map(|at| format!("line {at}\n")).collect();
+        let new = format!("{top}first\n{body}last\n");
+        let restored = restore_numbered(&format!("{top}{body}"), &new)
+            .expect("nothing moved across the masked lines")
+            .expect("the values were retained");
+        assert_eq!(restored, with_values(&new).as_bytes());
     }
 
     #[test]
