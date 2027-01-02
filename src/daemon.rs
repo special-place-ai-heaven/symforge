@@ -1956,6 +1956,27 @@ impl DaemonState {
         Some(self.intern_base(slot.base()))
     }
 
+    /// The unpublished-path count of each open project `targets` selects.
+    fn pending_counts(
+        &self,
+        working_set: &Arc<RwLock<WorkingSet>>,
+        targets: &Targets,
+    ) -> Vec<(String, usize)> {
+        let ids: Vec<String> = working_set
+            .read()
+            .iter()
+            .filter(|entry| targets_selects(targets, &entry.project_id))
+            .map(|entry| entry.project_id.clone())
+            .collect();
+        let projects = self.projects.read();
+        ids.into_iter()
+            .filter_map(|id| {
+                let index = projects.get(&id)?.metadata.read().index.shared();
+                Some((id, index.pending_paths().len()))
+            })
+            .collect()
+    }
+
     /// B2/D12 freshness refresh: lazily re-intern + replace the working-set base
     /// for every TARGETED project whose interned snapshot has gone stale relative
     /// to the project's CURRENT published index, BEFORE a cross-project read.
@@ -9490,6 +9511,9 @@ async fn run_tool_call(
         ))
     };
 
+    let sampled = scalar_target_runtime.as_ref().unwrap_or(&runtime);
+    let sampled_id = sampled.project_id.clone();
+    let sampled_index = Arc::clone(sampled.index.data_plane());
     let tool_name_owned = tool_name.clone();
     let tool_name_for_panic = tool_name.clone();
     let reported_project_id = runtime.project_id.clone();
@@ -9516,6 +9540,16 @@ async fn run_tool_call(
                 if let Err(abandoned) = refuse_abandoned_call(&caller, &tool_name_owned) {
                     return (Err(abandoned), (None, Vec::new(), None));
                 }
+                let targets =
+                    resolve_cross_project_targets(&tool_name_owned, &params, &runtime.project_id);
+                // Each target's count, sampled before its generation is loaded.
+                let pending = if !crate::protocol::answers_from_index(&tool_name_owned) {
+                    Vec::new()
+                } else if let Some(targets) = &targets {
+                    state_for_refresh.pending_counts(&runtime.working_set, targets)
+                } else {
+                    vec![(sampled_id, sampled_index.pending_paths().len())]
+                };
                 // B2/D12: on the CROSS-PROJECT read path ONLY, lazily refresh each
                 // targeted working-set base if the project's published index has
                 // advanced since intern, BEFORE the search. The gate is shared with
@@ -9524,11 +9558,7 @@ async fn run_tool_call(
                 // never compare/re-intern and stay frecency-neutral (SC-4). Errors
                 // and invalid targeting are surfaced by `execute_tool_call` itself.
                 if tool_name_owned != "search_knowledge"
-                    && let Some(targets) = resolve_cross_project_targets(
-                        &tool_name_owned,
-                        &params,
-                        &runtime.project_id,
-                    )
+                    && let Some(targets) = targets
                 {
                     state_for_refresh.refresh_working_set_bases(&runtime.working_set, &targets);
                 }
@@ -9548,6 +9578,7 @@ async fn run_tool_call(
                                 ),
                             )
                             .await;
+                        crate::protocol::result_status::record_pending_by_project(&pending);
                         let evidence = crate::protocol::result_status::current_project_evidence();
                         let projects =
                             crate::protocol::result_status::current_project_evidence_set();
@@ -29489,11 +29520,132 @@ mod tests {
         .await;
     }
 
-    /// #874: in the stdio-plus-daemon topology the front end forwards `ask`
-    /// before its own gate, so the daemon-side check bound from
-    /// `CONNECTION_TOOLS_HEADER` is the only gate for `ask` routes. Raw requests
-    /// prove the daemon binds the header (with this process's env unset, an unbound
-    /// header would serve the route); the real adapter client proves it sends one.
+    /// A daemon session over project A, with B added to its working set. Both
+    /// watchers are stopped and the sweep is off, so nothing settles a mark.
+    async fn catching_up_fixture(
+        home: &Path,
+        a: &Path,
+        b: &Path,
+    ) -> (DaemonHandle, DaemonSessionClient, String, String) {
+        for root in [a, b] {
+            std::fs::write(root.join("lib.rs"), "pub fn ready() {}\n").expect("source");
+        }
+        let handle = spawn_test_daemon("127.0.0.1", home)
+            .await
+            .expect("spawn daemon");
+        let opened = authed_client(&handle)
+            .post(format!("http://127.0.0.1:{}/v1/sessions/open", handle.port))
+            .json(&OpenProjectRequest {
+                project_root: a.display().to_string(),
+                client_name: "catching-up".to_string(),
+                pid: Some(std::process::id()),
+            })
+            .send()
+            .await
+            .expect("open request")
+            .json::<OpenProjectResponse>()
+            .await
+            .expect("open body");
+        let client = DaemonSessionClient::new_for_test_at(
+            format!("http://127.0.0.1:{}", handle.port),
+            opened.project_id.clone(),
+            opened.session_id.clone(),
+            opened.project_name.clone(),
+            test_control_state(home),
+        )
+        .with_project_root(a.to_path_buf());
+        client
+            .call_tool_value(
+                "index_folder",
+                serde_json::json!({"path": b.display().to_string(), "add": true}),
+            )
+            .await
+            .expect("add B");
+        let mut other = String::new();
+        for (id, slot) in handle.state.projects.read().iter() {
+            let mut project = slot.metadata.write();
+            let project = &mut *project;
+            abort_watcher_task(&mut project.watcher_task, &project.stop_token);
+            if *id != opened.project_id {
+                other = id.clone();
+            }
+        }
+        assert!(!other.is_empty(), "B was not opened");
+        (handle, client, opened.project_id, other)
+    }
+
+    fn mark_never_settled(handle: &DaemonHandle, project_id: &str) {
+        let index = handle.state.projects.read()[project_id]
+            .metadata
+            .read()
+            .index
+            .shared();
+        index.mark_pending(index.current_project_generation(), ["never.rs"]);
+    }
+
+    #[tokio::test]
+    async fn test_daemon_answers_say_while_the_index_is_catching_up() {
+        let _env_lock = env_lock().await;
+        let daemon_home = TempDir::new().expect("daemon home");
+        let _home = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+        let _surface = EnvVarGuard::unset("SYMFORGE_SURFACE");
+        let _tools = EnvVarGuard::unset("SYMFORGE_TOOLS");
+        let _sweep = EnvVarGuard::set_str("SYMFORGE_RECONCILE_INTERVAL", "0");
+        let a = project_dir("symforge-catching-up-a");
+        let b = project_dir("symforge-catching-up-b");
+        let (handle, client, a_id, _) =
+            catching_up_fixture(daemon_home.path(), a.path(), b.path()).await;
+        mark_never_settled(&handle, &a_id);
+
+        crate::protocol::tests::assert_answers_say_catching_up(
+            crate::protocol::SymForgeServer::new_daemon_proxy(client),
+        )
+        .await;
+        let _ = handle.shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn test_daemon_catching_up_counts_the_target_project() {
+        let _env_lock = env_lock().await;
+        for only_a in [true, false] {
+            let daemon_home = TempDir::new().expect("daemon home");
+            let _home = EnvVarGuard::set("SYMFORGE_HOME", daemon_home.path());
+            let _surface = EnvVarGuard::unset("SYMFORGE_SURFACE");
+            let _tools = EnvVarGuard::unset("SYMFORGE_TOOLS");
+            let _sweep = EnvVarGuard::set_str("SYMFORGE_RECONCILE_INTERVAL", "0");
+            let a = project_dir("symforge-catching-up-a");
+            let b = project_dir("symforge-catching-up-b");
+            let (handle, client, a_id, b_id) =
+                catching_up_fixture(daemon_home.path(), a.path(), b.path()).await;
+            mark_never_settled(&handle, if only_a { &a_id } else { &b_id });
+
+            let answers = crate::protocol::tests::call_each(
+                crate::protocol::SymForgeServer::new_daemon_proxy(client),
+                &[
+                    (
+                        "search_text",
+                        serde_json::json!({"query": "ready", "project": b_id}),
+                    ),
+                    (
+                        "search_text",
+                        serde_json::json!({"query": "ready", "projects": [a_id, b_id]}),
+                    ),
+                ],
+            )
+            .await;
+            let notes: Vec<usize> = answers
+                .iter()
+                .map(|(text, _)| text.matches("Index catching up: 1 changed").count())
+                .collect();
+            assert_eq!(
+                notes,
+                [usize::from(!only_a), 1],
+                "only_a={only_a}: {answers:?}"
+            );
+            let _ = handle.shutdown_tx.send(());
+        }
+    }
+
     #[tokio::test]
     async fn test_daemon_ask_obeys_the_forwarded_tool_allow_list_header() {
         use crate::protocol::surface_probe::CONNECTION_TOOLS_HEADER;

@@ -82,7 +82,7 @@ pub struct ProjectEvidence {
     pub stale_because: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets_warning: Option<String>,
-    /// Changed paths not yet published, as a `status` render counted them.
+    /// Changed paths not yet published, as counted for this answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_changes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,12 +222,53 @@ pub fn record_rendered_evidence(rendered: ProjectEvidence) {
     });
 }
 
-/// Put the count of unpublished paths a `status` render saw on the in-scope
+/// Put the count of unpublished paths an answer saw on the in-scope
 /// evidence, which is what `structuredContent` copies. Zero is left out.
 pub fn record_pending_changes(count: usize) {
     let _ = PROJECT_EVIDENCE.try_with(|cell| {
         if let Some(evidence) = cell.borrow_mut().project.as_mut() {
             evidence.pending_changes = (count > 0).then_some(count);
+        }
+    });
+}
+
+pub(crate) fn pending_changes_in(meta: Option<&MetaObject>) -> usize {
+    let Some(meta) = meta else { return 0 };
+    let count = |evidence: &serde_json::Value| evidence.get("pending_changes")?.as_u64();
+    let total: u64 = match meta
+        .0
+        .get(PROJECT_EVIDENCE_SET_META_KEY)
+        .and_then(serde_json::Value::as_array)
+    {
+        Some(set) => set.iter().filter_map(count).sum(),
+        None => meta
+            .0
+            .get(PROJECT_EVIDENCE_META_KEY)
+            .and_then(count)
+            .unwrap_or(0),
+    };
+    total as usize
+}
+
+pub(crate) fn set_pending_changes(meta: &mut Option<MetaObject>, count: usize) {
+    if let Some(evidence) = meta
+        .as_mut()
+        .and_then(|meta| meta.0.get_mut(PROJECT_EVIDENCE_META_KEY))
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        evidence.insert("pending_changes".to_owned(), count.into());
+    }
+}
+
+/// Stamp each in-scope evidence entry with its own project's unpublished count.
+pub(crate) fn record_pending_by_project(counts: &[(String, usize)]) {
+    let _ = PROJECT_EVIDENCE.try_with(|cell| {
+        let mut evidence = cell.borrow_mut();
+        let ResponseEvidence { project, projects } = &mut *evidence;
+        for entry in project.iter_mut().chain(projects) {
+            if let Some((_, count)) = counts.iter().find(|(id, _)| *id == entry.project_id) {
+                entry.pending_changes = (*count > 0).then_some(*count);
+            }
         }
     });
 }

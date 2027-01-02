@@ -509,16 +509,28 @@ async fn drive_nested_tool_calls(
                                 .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
                                 .collect::<Vec<_>>()
                                 .join("\n");
+                            let pending =
+                                super::result_status::pending_changes_in(result.meta.as_ref());
+                            let notes: Vec<String> =
+                                crate::live_index::store::SharedIndexHandle::pending_note_for(
+                                    pending,
+                                )
+                                .into_iter()
+                                .collect();
                             if op == CodeToolOp::EditPlan
                                 && super::result_status::observed_outcome_class(
                                     result.meta.as_ref(),
                                 ) == Some(OutcomeClass::NotFound)
                             {
-                                Err(CodeBackendError::refusal("not_found", text))
+                                let mut error = CodeBackendError::refusal("not_found", text);
+                                error.notes = notes;
+                                Err(error)
                             } else if result.is_error == Some(true)
                                 || (op == CodeToolOp::IndexFolder && !text.starts_with("Indexed "))
                             {
-                                Err(CodeBackendError::refusal("tool_error", text))
+                                let mut error = CodeBackendError::refusal("tool_error", text);
+                                error.notes = notes;
+                                Err(error)
                             } else {
                                 if op.rebinds_project()
                                     && !rebinds_project
@@ -537,6 +549,7 @@ async fn drive_nested_tool_calls(
                                     invalidate_generation: op.invalidates_generation()
                                         || op.rebinds_project(),
                                     rebinds_project,
+                                    notes,
                                 })
                             }
                         }

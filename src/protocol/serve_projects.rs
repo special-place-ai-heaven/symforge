@@ -220,14 +220,24 @@ impl ServeProjects {
                 Err(refused) => return CallToolResponse::Complete(refused),
             };
         let mut working_set = WorkingSet::new();
+        let mut pending = 0;
         for repo in &self.repos {
             let root = repo.server.capture_repo_root().unwrap_or_default();
+            let count = if targeted.iter().any(|t| *t == repo.alias || t == "*") {
+                repo.server.index.data_plane().pending_paths().len()
+            } else {
+                0
+            };
+            pending += count;
             let generation = repo.server.index.data_plane().published_generation();
-            let base = IndexBase::from_publication(
+            let mut base = IndexBase::from_publication(
                 BaseKey::new(root, CommitId::Dirtyless),
                 &repo.alias,
                 &generation,
             );
+            if let Some(evidence) = base.evidence.as_mut() {
+                evidence.pending_changes = (count > 0).then_some(count);
+            }
             working_set.add(repo.alias.clone(), Arc::new(base));
         }
         let evidence = crate::daemon::cross_project_evidence(&targets, &working_set);
@@ -244,6 +254,11 @@ impl ServeProjects {
                 super::result_status::attach_project_evidence_set_meta(&mut result.meta, &evidence);
                 tool_contract::append_selection_note(&mut result, &selected_modes);
                 tool_contract::append_value_notes(&mut result, &value_notes);
+                if let Some(note) =
+                    crate::live_index::store::SharedIndexHandle::pending_note_for(pending)
+                {
+                    result.content.push(ContentBlock::text(note));
+                }
                 CallToolResponse::Complete(result)
             }
             Ok(Err(error)) => refusal(format!("Error: {error:#}")),
