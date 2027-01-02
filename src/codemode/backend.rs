@@ -1230,6 +1230,7 @@ fn checkout_pending_evidence(
         index_symbols: 0,
         stale_because: None,
         secrets_warning: None,
+        pending_changes: None,
         freshness: Some(AnswerFreshness {
             state: AnswerFreshnessState::Unconfirmed,
             scope: "publication".to_owned(),
@@ -1946,21 +1947,23 @@ impl LocalCodeBackend {
             .is_some_and(|refresh| refresh.fresh_load.swap(false, Ordering::AcqRel));
         let retry_kwargs = kwargs.clone();
         let stale = Cell::new(false);
-        let (generation, source_set) = backend.snapshot_pair()?;
-        let result = execute_op_on_generation_until(
-            op,
-            kwargs,
-            already_listed,
-            &generation,
-            &source_set,
-            backend.repo_root.as_deref(),
-            &backend.project_name,
-            &|path| backend.bump_commitment_frecency(path),
-            deadline,
-            backend.source_authority.as_deref(),
-            Some(&backend.index),
-            Some(&stale),
-        );
+        let result = read_noting_pending(&backend.index, || {
+            let (generation, source_set) = backend.snapshot_pair()?;
+            execute_op_on_generation_until(
+                op,
+                kwargs,
+                already_listed,
+                &generation,
+                &source_set,
+                backend.repo_root.as_deref(),
+                &backend.project_name,
+                &|path| backend.bump_commitment_frecency(path),
+                deadline,
+                backend.source_authority.as_deref(),
+                Some(&backend.index),
+                Some(&stale),
+            )
+        });
         if !stale.get() {
             return result;
         }
@@ -2000,23 +2003,25 @@ impl LocalCodeBackend {
             return Err(checkout_root_changed_refusal());
         }
         backend.invalidate_cached_generation();
-        let source_set = checkout.index.published_source_set();
-        let generation = source_set.current_generation();
         let retry_stale = Cell::new(false);
-        let retried = execute_op_on_generation_until(
-            op,
-            retry_kwargs,
-            already_listed,
-            &generation,
-            &source_set,
-            backend.repo_root.as_deref(),
-            &backend.project_name,
-            &|path| backend.bump_commitment_frecency(path),
-            deadline,
-            backend.source_authority.as_deref(),
-            Some(&checkout.index),
-            Some(&retry_stale),
-        )?;
+        let retried = read_noting_pending(&checkout.index, || {
+            let source_set = checkout.index.published_source_set();
+            let generation = source_set.current_generation();
+            execute_op_on_generation_until(
+                op,
+                retry_kwargs,
+                already_listed,
+                &generation,
+                &source_set,
+                backend.repo_root.as_deref(),
+                &backend.project_name,
+                &|path| backend.bump_commitment_frecency(path),
+                deadline,
+                backend.source_authority.as_deref(),
+                Some(&checkout.index),
+                Some(&retry_stale),
+            )
+        })?;
         if retry_stale.get() {
             refresh
                 .cache
@@ -2070,6 +2075,21 @@ impl CodeReadBackend for LocalCodeBackend {
         self.pinned_snapshot.lock().take();
         self.read_backends.lock().clear();
     }
+}
+
+/// Samples the catching-up note before `read` loads its generation, so an
+/// answer or refusal built on that generation keeps it.
+pub(crate) fn read_noting_pending(
+    shared: &SharedIndex,
+    read: impl FnOnce() -> Result<CodeReadResult, CodeBackendError>,
+) -> Result<CodeReadResult, CodeBackendError> {
+    let note = shared.pending_note();
+    let mut result = read();
+    match &mut result {
+        Ok(answer) => answer.notes.extend(note),
+        Err(error) => error.notes.extend(note),
+    }
+    result
 }
 
 /// Evaluates one `CodeReadOp` against an immutable [`PublishedGeneration`].
@@ -2177,7 +2197,6 @@ pub(crate) fn execute_op_on_generation_until(
             return Err(error);
         }
     };
-    notes.extend(index.and_then(|shared| shared.pending_note()));
     let paths = paths.into_inner();
     if let SourceReceipt::Project { project } = &mut receipt
         && !paths.is_empty()
@@ -6021,6 +6040,71 @@ mod refusal_predicate_tests {
                 .withheld
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_pending_new_file_asked_for_by_path_is_refused_with_the_note() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("lib.rs"), "fn ready() {}\n").unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        std::fs::write(repo.path().join("new.rs"), "fn added() {}\n").unwrap();
+        shared.mark_pending(shared.current_project_generation(), ["new.rs"]);
+        let backend = LocalCodeBackend::new(
+            Arc::clone(&shared),
+            Some(repo.path().to_path_buf()),
+            "repo",
+            None,
+        );
+
+        let error = backend
+            .execute_op_with_completeness(
+                CodeReadOp::FileContext,
+                serde_json::json!({"path": "new.rs"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                &BTreeSet::new(),
+            )
+            .err()
+            .expect("new.rs is not published");
+
+        assert!(
+            error
+                .notes
+                .iter()
+                .any(|note| note.contains("catching up: 1 changed")),
+            "{:?}",
+            error.notes
+        );
+    }
+
+    #[test]
+    fn a_path_that_settles_during_the_read_keeps_the_note() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("lib.rs"), "fn ready() {}\n").unwrap();
+        let shared = LiveIndex::load(repo.path()).unwrap();
+        shared.mark_pending(shared.current_project_generation(), ["lib.rs"]);
+
+        let answer = read_noting_pending(&shared, || {
+            shared.settle_pending("lib.rs");
+            execute_op_on_generation(
+                CodeReadOp::SearchSymbols,
+                serde_json::json!({"query": "ready"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                &BTreeSet::new(),
+                &shared.published_generation(),
+                &shared.published_source_set(),
+                Some(repo.path()),
+                "repo",
+                &|_| {},
+            )
+        })
+        .ok()
+        .expect("read");
+
+        assert!(answer.notes.iter().any(|note| note.contains("catching up")));
     }
 
     #[test]

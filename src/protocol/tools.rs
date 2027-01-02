@@ -5642,6 +5642,7 @@ impl SymForgeServer {
                 &generation.live.manifest_entries,
             ),
             secrets_warning: None,
+            pending_changes: None,
             freshness: None,
         })
     }
@@ -9566,6 +9567,7 @@ impl SymForgeServer {
             trailing_lines.push(super::code_mode_tools::index_recovery_hint(Some(self)));
         }
         trailing_lines.extend(self.index.data_plane().pending_note());
+        super::result_status::record_pending_changes(self.index.data_plane().pending_paths().len());
         trailing_lines.push(Self::secret_dismissals_line(
             self.capture_repo_root().as_deref(),
         ));
@@ -10458,6 +10460,7 @@ mod tests {
             index_symbols: 3,
             stale_because: None,
             secrets_warning: None,
+            pending_changes: None,
             freshness: None,
         };
         let requests = [

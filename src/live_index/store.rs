@@ -2618,6 +2618,8 @@ pub struct PreUpdateSymbol {
     pub byte_range: (u32, u32),
 }
 
+pub(crate) const CATCHING_UP: &str = "Index catching up: ";
+
 /// Central shared handle for the live in-memory index.
 ///
 /// Uses `ArcSwap` for lock-free concurrent reads. Readers load an `Arc<LiveIndex>` snapshot
@@ -4546,7 +4548,7 @@ impl SharedIndexHandle {
         let count = self.pending_paths().len();
         (count > 0).then(|| {
             format!(
-                "Index catching up: {count} changed path(s) not yet published; answers may miss them."
+                "{CATCHING_UP}{count} changed path(s) not yet published; answers may miss them."
             )
         })
     }

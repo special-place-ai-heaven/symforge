@@ -1,6 +1,7 @@
 //! Stateless pure-Rust `MontyRepl` execution driver with capability containment,
 //! resource enforcement, host-call counting, and lossless output spilling.
 
+use crate::live_index::store::CATCHING_UP;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -217,7 +218,14 @@ impl Trail {
     }
 
     fn note(&mut self, call: usize, op: CodeReadOp, text: String) {
-        if let Some(seen) = self.notes.iter_mut().find(|note| note.text == text) {
+        // The catching-up count moves between calls; it is still one note.
+        let catching_up = text.starts_with(CATCHING_UP);
+        if let Some(seen) = self
+            .notes
+            .iter_mut()
+            .find(|note| note.text == text || (catching_up && note.text.starts_with(CATCHING_UP)))
+        {
+            seen.text = text;
             seen.more += 1;
             if seen.op != op && !seen.others.contains(&op) {
                 seen.others.push(op);
@@ -1457,6 +1465,18 @@ fn suspension_limit_exception(max_steps: usize) -> MontyException {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catching_up_counts_share_one_note_line() {
+        let mut trail = Trail::new(Duration::ZERO);
+        for (call, count) in [(1, 5), (2, 2)] {
+            let text = format!("{CATCHING_UP}{count} changed path(s)");
+            trail.note(call, CodeReadOp::SearchText, text);
+        }
+
+        assert_eq!(trail.notes.len(), 1);
+        assert!(trail.notes[0].text.contains("2 changed"));
+    }
     use serde_json::json;
 
     fn outcome(kind: &str) -> ExecuteOutcome {

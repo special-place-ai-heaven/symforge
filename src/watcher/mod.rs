@@ -541,6 +541,12 @@ where
                 language,
                 fence_gen,
             );
+            // Gone since the scout and never held: nothing is left to publish.
+            if matches!(outcome, ReindexResult::NotFound)
+                && !shared.read().files.contains_key(relative_path.as_str())
+            {
+                shared.settle_pending(&relative_path);
+            }
             if matches!(outcome, ReindexResult::Reindexed)
                 && authority
                     .observe_admission(observer, &relative_path)
@@ -4842,26 +4848,9 @@ mod tests {
         let read_notes = std::cell::RefCell::new(Vec::new());
         let should_stop = || {
             if shared.pending_note().is_some() {
-                let read = crate::codemode::execute_op_on_generation_until(
-                    crate::codemode::CodeReadOp::SearchSymbols,
-                    serde_json::json!({"query": "two"})
-                        .as_object()
-                        .expect("kwargs")
-                        .clone(),
-                    &Default::default(),
-                    &shared.published_generation(),
-                    &shared.published_source_set(),
-                    Some(dir.path()),
-                    "project",
-                    &|_| {},
-                    None,
-                    None,
-                    Some(&shared),
-                    None,
-                );
                 read_notes
                     .borrow_mut()
-                    .push(read.ok().expect("read").notes.join("\n"));
+                    .push(shared.pending_note().expect("note"));
             }
             false
         };
@@ -4898,6 +4887,33 @@ mod tests {
         shared.mark_pending(shared.current_project_generation(), ["src/lib.rs"]);
 
         reconcile_stale_files(dir.path(), &shared);
+
+        assert_eq!(shared.pending_note(), None);
+    }
+
+    #[test]
+    fn a_file_deleted_between_scout_and_read_stops_being_pending() {
+        use crate::live_index::store::LiveIndex;
+
+        let dir = tempfile::TempDir::new().expect("root");
+        let root = dir.path();
+        create_test_source(root, "src/lib.rs", b"pub fn seed() {}\n");
+        let shared = LiveIndex::load(root).expect("cold load");
+        reconcile_stale_files(root, &shared);
+        let added = create_test_source(root, "src/new.rs", b"pub fn added() {}\n");
+        let observer =
+            crate::live_index::index_lifecycle::activation::project_source_authority(root)
+                .register_observer();
+
+        reconcile_stale_files_with_stop_and_hook(
+            root,
+            &shared,
+            || false,
+            shared.current_project_generation(),
+            observer,
+            || crate::discovery::scout_repository(root),
+            || std::fs::remove_file(&added).expect("delete"),
+        );
 
         assert_eq!(shared.pending_note(), None);
     }
