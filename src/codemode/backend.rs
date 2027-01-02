@@ -5374,7 +5374,11 @@ fn left_out_note(
                 input.include_generated,
                 "include_generated=True",
             ),
-            (class.is_vendor, input.include_vendor, "include_vendor=True"),
+            (
+                class.is_vendor || crate::live_index::query::is_vendor_path(path),
+                input.include_vendor,
+                "include_vendor=True",
+            ),
             (
                 class.is_test && input.include_tests == Some(false),
                 input.include_tests,

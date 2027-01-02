@@ -48,7 +48,7 @@ c2446598216f6c1fcb2191bd63cffb7a0baf053f19960da7712e7a7969d02d77  cli/update.rs
 
 1aaefff51da5761b6d7bba38ea59e2c2cfa78dc4beee11246042ba6ea600d604  cli/version.rs
 
-e664dffd2f290c5d452de7fc2ddd6686ded1659a00d873c81c106983c0f06d15  codemode/backend.rs
+26658caf7a5e2d586bfcaed64a196963d9e0d4d224a5e64c9a069009fc9b90e5  codemode/backend.rs
 
 91b79ec8c8c81a9c07607e1d5f32ac30319aa3d43115bb783a2d50224ca3b7c3  codemode/catalog.rs
 
@@ -286,7 +286,7 @@ f621982317ec105477f838b9c4a3072874a1c95464ad6c7ea3229e5b847d23db  index_lifecycl
 
 736ee57cac63c3caa1f0c5557c6fbe9eb7ba508ae7ba9115b343185b6794816b  index_lifecycle/guidance/routing.rs
 
-eaf7e1efc6ba027905e2f2b14a5da6b07271723094e5f8dd52303c7156b51f24  index_lifecycle/guidance/search.rs
+f2da77bc92cd09aa724dfa72469baf1dbad8ce8e141bb30b90aa2546eb087cc6  index_lifecycle/guidance/search.rs
 
 63e900785b73a956cc5f505546f684febaaf12686c2d774befa15237f257d283  index_lifecycle/guidance/search_contract.rs
 
@@ -424,7 +424,7 @@ fe062e58c7da2ce6def721e0ca804be49181b396bfa32d88cbd04d5720ffce60  live_index/kno
 
 31c8bdec782769fd3ac350aff34a56a62f015c05abcdda9da4ba40eca26622b1  live_index/mod.rs
 
-6f4df9c6026616a65ef6b44dce8b74237763c0771941962897e4005224366390  live_index/persist.rs
+04c10c2d2bf5a79b3776b23c7f8512c6ae2a6e9755a7586ea26f9c40d9002aa2  live_index/persist.rs
 
 e9bded0e817f58d773b483af7d58856c956096eb8f4ff71130bd3e47d7b3208f  live_index/qualified_usages.rs
 
@@ -432,7 +432,7 @@ e9bded0e817f58d773b483af7d58856c956096eb8f4ff71130bd3e47d7b3208f  live_index/qua
 
 b0e3a5239865a01c71bf69e363602049da021309b1b29632c65c7927075eebf4  live_index/rank_signals.rs
 
-cb064c128481d649cb0b7205cd00308eac323e9afa6bc9961d604c6d3091eb6f  live_index/search.rs
+71d0b31acb78039067c6d36d352e35ced4ae7544a1ed2d320ec9717fc92fc9d3  live_index/search.rs
 
 d3bfa8f6876d743dd4222f992e2f76a703183ca4c99e08ad5c7b7ec43970499b  live_index/single_file.rs
 

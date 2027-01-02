@@ -1998,6 +1998,7 @@ fn file_hidden_by_search_policy(
     options: &TextSearchOptions,
 ) -> bool {
     !options.noise_policy.allows(&file.classification)
+        || (!options.noise_policy.include_vendor && crate::live_index::query::is_vendor_path(path))
         || (!options.include_personal_tooling
             && crate::live_index::query::is_personal_tooling_path(path))
 }

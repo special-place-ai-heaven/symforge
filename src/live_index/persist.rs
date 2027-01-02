@@ -8976,7 +8976,7 @@ mod tests {
         write(".agent/edited.rs", "pub fn before() {}\n");
         git(&["add", "-f", ".agent"]);
         let (restored, snapshot_mtimes) = restored_with_offline_edits(root, 1, 0);
-        assert!(restored.read().get_file(".agent/kept.rs").is_some());
+        assert!(restored.read().files.contains_key(".agent/kept.rs"));
         write(".agent/edited.rs", "pub fn after_the_restart() {}\n");
         write(".agent/added.rs", "pub fn added() {}\n");
         git(&["add", "-f", ".agent"]);
