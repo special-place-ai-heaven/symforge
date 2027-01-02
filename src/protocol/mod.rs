@@ -3985,6 +3985,7 @@ mod tests {
             index_symbols: 13,
             stale_because: None,
             secrets_warning: None,
+            pending_changes: None,
             freshness: None,
         };
         let mut headers = HeaderMap::new();
@@ -4637,6 +4638,7 @@ mod tests {
             index_symbols: 13,
             stale_because: None,
             secrets_warning: None,
+            pending_changes: None,
             freshness: None,
         };
         let (base_url, server_task) =
@@ -4659,6 +4661,7 @@ mod tests {
             index_symbols: 8,
             stale_because: None,
             secrets_warning: None,
+            pending_changes: None,
             freshness: None,
         };
 
@@ -4714,6 +4717,7 @@ mod tests {
             index_symbols: 8,
             stale_because: None,
             secrets_warning: None,
+            pending_changes: None,
             freshness: None,
         };
 
@@ -4862,6 +4866,7 @@ mod tests {
             index_symbols: 8,
             stale_because: None,
             secrets_warning: None,
+            pending_changes: None,
             freshness: None,
         };
         let cases = [
@@ -5203,6 +5208,7 @@ mod tests {
             index_symbols: 1,
             stale_because: None,
             secrets_warning: None,
+            pending_changes: None,
             freshness: None,
         };
         let observed = || {
@@ -5619,6 +5625,7 @@ mod tests {
             index_symbols: 8,
             stale_because: None,
             secrets_warning: None,
+            pending_changes: None,
             freshness: None,
         };
         let request = crate::stel::StelRequest {
@@ -5911,6 +5918,7 @@ mod tests {
             index_symbols: 8,
             stale_because: None,
             secrets_warning: None,
+            pending_changes: None,
             freshness: None,
         };
         let request = crate::stel::StelRequest {

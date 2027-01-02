@@ -543,6 +543,37 @@ fn read_and_index_with_stable_read_receipt<L, R>(
     shared: &SharedIndex,
     language: L,
     expected_gen: u64,
+    stable_read: R,
+) -> ReindexReceipt
+where
+    L: Into<Option<LanguageId>>,
+    R: FnMut(&Path, &crate::domain::FileStamp) -> crate::live_index::store::StableReadOutcome,
+{
+    let receipt = attempt_read_and_index(
+        relative_path,
+        abs_path,
+        shared,
+        language,
+        expected_gen,
+        stable_read,
+    );
+    if receipt.published.is_some()
+        || matches!(
+            receipt.outcome,
+            ReindexOutcome::HashSkip | ReindexOutcome::Skipped | ReindexOutcome::Removed
+        )
+    {
+        shared.settle_pending(relative_path);
+    }
+    receipt
+}
+
+fn attempt_read_and_index<L, R>(
+    relative_path: &str,
+    abs_path: &Path,
+    shared: &SharedIndex,
+    language: L,
+    expected_gen: u64,
     mut stable_read: R,
 ) -> ReindexReceipt
 where
@@ -910,6 +941,7 @@ where
     warn!(
         "watcher: aborting {relative_path} after {MAX_PUBLICATION_ATTEMPTS} concurrent publications"
     );
+    shared.mark_pending(expected_gen, [relative_path]);
     ReindexReceipt::observed(ReindexOutcome::PublicationRejected, observed_at)
 }
 
@@ -2240,5 +2272,37 @@ mod tests {
             String::from_utf8_lossy(&plain.content).contains(plain_marker),
             "ordinary file must remain readable"
         );
+    }
+
+    #[test]
+    fn an_aborted_file_stays_pending_until_it_is_published() {
+        let dir = tempfile::TempDir::new().expect("root");
+        let path = dir.path().join("a.rs");
+        let other = dir.path().join("b.rs");
+        std::fs::write(&path, "pub fn a() {}\n").expect("seed");
+        let shared = LiveIndex::load(dir.path()).expect("cold load");
+        let generation = shared.current_project_generation();
+        std::fs::write(&path, "pub fn a_changed() {}\n").expect("change");
+        let mut rival = 0;
+
+        let receipt = read_and_index_with_stable_read_receipt(
+            "a.rs",
+            &path,
+            &shared,
+            None,
+            generation,
+            |abs: &Path, stamp: &crate::domain::FileStamp| {
+                rival += 1;
+                std::fs::write(&other, format!("pub fn rival_{rival}() {{}}\n")).expect("rival");
+                admit_and_index_single_path("b.rs", &other, &shared, generation);
+                crate::live_index::store::stable_read_file(abs, stamp)
+            },
+        );
+
+        assert_eq!(receipt.outcome, ReindexOutcome::PublicationRejected);
+        assert_eq!(shared.pending_paths(), ["a.rs"]);
+
+        admit_and_index_single_path("a.rs", &path, &shared, generation);
+        assert!(shared.pending_paths().is_empty());
     }
 }

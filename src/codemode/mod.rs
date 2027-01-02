@@ -26,6 +26,7 @@ pub use backend::{
 };
 pub(crate) use backend::{
     confirm_pinned_paths, execute_op_on_generation_until, is_exact_read, is_search_read,
+    read_noting_pending,
 };
 pub use catalog::{
     CODE_READ_OPS, CODE_TOOL_OPS, CodeReadOp, CodeToolOp, render_idioms, render_stubs,

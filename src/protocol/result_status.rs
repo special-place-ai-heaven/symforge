@@ -82,6 +82,9 @@ pub struct ProjectEvidence {
     pub stale_because: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets_warning: Option<String>,
+    /// Changed paths not yet published, as a `status` render counted them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_changes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freshness: Option<AnswerFreshness>,
 }
@@ -212,8 +215,19 @@ pub fn record_rendered_evidence(rendered: ProjectEvidence) {
             *evidence = ProjectEvidence {
                 project_name: std::mem::take(&mut evidence.project_name),
                 canonical_root: evidence.canonical_root.take().or(rendered.canonical_root),
+                pending_changes: evidence.pending_changes,
                 ..rendered
             };
+        }
+    });
+}
+
+/// Put the count of unpublished paths a `status` render saw on the in-scope
+/// evidence, which is what `structuredContent` copies. Zero is left out.
+pub fn record_pending_changes(count: usize) {
+    let _ = PROJECT_EVIDENCE.try_with(|cell| {
+        if let Some(evidence) = cell.borrow_mut().project.as_mut() {
+            evidence.pending_changes = (count > 0).then_some(count);
         }
     });
 }
@@ -455,6 +469,7 @@ mod tests {
             index_symbols: 1,
             stale_because: None,
             secrets_warning: Some("original warning".to_string()),
+            pending_changes: None,
             freshness: None,
         };
         with_project_evidence_scope(Some(evidence.clone()), async move {
@@ -474,6 +489,19 @@ mod tests {
                 record_rendered_evidence(rendered.clone());
                 assert_eq!(current_project_evidence(), Some(rendered));
             }
+
+            record_pending_changes(0);
+            assert_eq!(
+                current_project_evidence().and_then(|e| e.pending_changes),
+                None
+            );
+            record_pending_changes(3);
+            record_rendered_evidence(evidence.clone());
+            assert_eq!(
+                current_project_evidence().and_then(|e| e.pending_changes),
+                Some(3),
+                "the render keeps the count the call recorded"
+            );
         })
         .await;
     }
@@ -493,6 +521,7 @@ mod tests {
             index_symbols: 1,
             stale_because: None,
             secrets_warning: None,
+            pending_changes: None,
             freshness: None,
         };
 

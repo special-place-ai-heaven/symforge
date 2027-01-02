@@ -311,6 +311,7 @@ pub(super) fn render_routed(
                 total_matches: value.total_matches as usize,
                 overflow_count: value.overflow_count as usize,
                 suppressed_by_noise: value.suppressed_by_noise as usize,
+                suppressed_files: Vec::new(),
                 excluded_knowledge_files: value.excluded_knowledge_files as usize,
                 withheld_policy_files: value.withheld_policy_files as usize,
                 withheld_policy_paths: value.withheld_policy_paths.clone(),

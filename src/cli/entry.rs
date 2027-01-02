@@ -65,6 +65,10 @@ pub fn run_main(args: Vec<OsString>) -> anyhow::Result<MainExit> {
             }
         }
         Some(cli::Commands::Daemon) => run_daemon(),
+        Some(cli::Commands::IndexFormat) => {
+            println!("{}", crate::live_index::persist::SNAPSHOT_FORMAT_VERSION);
+            Ok(())
+        }
         Some(cli::Commands::Serve(args)) => return run_serve(args),
         Some(cli::Commands::Setup(args)) => cli::setup::run(args),
         Some(cli::Commands::Admin(args)) => cli::admin::run(args),
@@ -375,6 +379,7 @@ fn run_serve(args: cli::serve::ServeCliArgs) -> anyhow::Result<MainExit> {
 }
 
 fn run_mcp_server() -> anyhow::Result<()> {
+    std::thread::spawn(cli::update::remove_update_leftovers);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;

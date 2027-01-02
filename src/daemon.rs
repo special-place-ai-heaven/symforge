@@ -8817,6 +8817,7 @@ pub(crate) fn project_evidence_for_publication(
             &generation.live.manifest_entries,
         ),
         secrets_warning: None,
+        pending_changes: None,
         freshness: None,
     }
 }
@@ -9714,42 +9715,46 @@ async fn code_query_handler(
                         default_project.as_deref(),
                     )?;
                     runtime.token_stats.record_tool_call(op.as_str());
-                    let source_set = runtime.index.data_plane().published_source_set();
-                    let generation = source_set.current_generation();
-                    let project_name = runtime
-                        .canonical_root
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("project");
-                    let server = &runtime.server;
-                    let authority = (crate::codemode::is_exact_read(op)
-                        || crate::codemode::is_search_read(op))
-                    .then(|| {
-                        runtime
-                            .index
-                            .with_admitted_replay_source(|_, _, authority| Arc::clone(authority))
-                            .ok()
-                            .flatten()
+                    crate::codemode::read_noting_pending(runtime.index.data_plane(), || {
+                        let source_set = runtime.index.data_plane().published_source_set();
+                        let generation = source_set.current_generation();
+                        let project_name = runtime
+                            .canonical_root
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("project");
+                        let server = &runtime.server;
+                        let authority = (crate::codemode::is_exact_read(op)
+                            || crate::codemode::is_search_read(op))
+                        .then(|| {
+                            runtime
+                                .index
+                                .with_admitted_replay_source(|_, _, authority| {
+                                    Arc::clone(authority)
+                                })
+                                .ok()
+                                .flatten()
+                        })
+                        .flatten();
+                        crate::codemode::execute_op_on_generation_until(
+                            op,
+                            kwargs,
+                            &already_listed,
+                            &generation,
+                            &source_set,
+                            Some(&runtime.canonical_root),
+                            project_name,
+                            &|path| {
+                                if !op.descriptor().discovery_only {
+                                    server.bump_frecency(&[PathBuf::from(path)]);
+                                }
+                            },
+                            deadline,
+                            authority.as_deref(),
+                            Some(runtime.index.data_plane()),
+                            None,
+                        )
                     })
-                    .flatten();
-                    crate::codemode::execute_op_on_generation_until(
-                        op,
-                        kwargs,
-                        &already_listed,
-                        &generation,
-                        &source_set,
-                        Some(&runtime.canonical_root),
-                        project_name,
-                        &|path| {
-                            if !op.descriptor().discovery_only {
-                                server.bump_frecency(&[PathBuf::from(path)]);
-                            }
-                        },
-                        deadline,
-                        authority.as_deref(),
-                        Some(runtime.index.data_plane()),
-                        None,
-                    )
                 })
                 .await
                 .map_err(|join_err| anyhow::anyhow!("code-query task panicked: {join_err}"))
@@ -23313,6 +23318,7 @@ mod tests {
                 total_matches: 0,
                 files: vec![],
                 suppressed_by_noise: 0,
+                suppressed_files: Vec::new(),
                 overflow_count: 0,
                 excluded_knowledge_files: excluded,
                 withheld_policy_files: 0,
