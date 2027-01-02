@@ -63,6 +63,14 @@ fn source(value: KnowledgeRetrieveSource) -> SearchKnowledgeSource {
     }
 }
 
+/// The rule of `KnowledgeRetrieveResult::unread_retryable` on the wire form.
+pub(super) fn has_unread_source(sources: &[SearchKnowledgeSource]) -> bool {
+    sources
+        .iter()
+        .filter_map(|source| source.readiness.as_deref())
+        .any(|readiness| readiness != "evidence_withheld")
+}
+
 fn selected_project_is_bound(snapshot: &EmbeddedQuerySnapshot, selector: &str) -> bool {
     let Some(root) = snapshot.root.to_str() else {
         return false;
@@ -168,4 +176,51 @@ pub(super) fn project(
         degraded,
         truncated,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::embed::lifecycle::guidance::outcome::OutcomeClass;
+    use crate::live_index::store::{IndexLoadSource, SnapshotVerifyState};
+
+    #[test]
+    fn a_search_of_a_project_still_verifying_is_a_failure_not_an_empty_result() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("guide.md"), "# Guide\nRetained text.\n").unwrap();
+        let shared = crate::live_index::LiveIndex::load(dir.path()).unwrap();
+        let input: SearchKnowledgeRequest =
+            serde_json::from_value(serde_json::json!({ "query": "orbital zebra lattice" }))
+                .unwrap();
+        let outcome = || {
+            let projection = crate::knowledge::search::search_scoped_projection(
+                &shared.published_source_set(),
+                &input,
+            )
+            .unwrap();
+            let retrieval = projection.retrieval.unwrap();
+            super::super::embed_query::typed_output_outcome(&QueryOutput::SearchKnowledge(
+                SearchKnowledgeResult {
+                    rendered: projection.rendered,
+                    source_scope: projection.scope,
+                    sources: retrieval.sources.into_iter().map(source).collect(),
+                    absence: retrieval.absence.map(|value| value.as_str().to_string()),
+                    hit_count: 0,
+                    rendered_hit_count: 0,
+                    overflow: 0,
+                    withheld_count: 0,
+                    filtered: counts(retrieval.filtered),
+                    degraded: retrieval.degraded,
+                    truncated: false,
+                },
+            ))
+        };
+        assert_eq!(outcome(), Some(OutcomeClass::EmptyResult));
+        {
+            let mut live = shared.write();
+            live.load_source = IndexLoadSource::SnapshotRestore;
+            live.snapshot_verify_state = SnapshotVerifyState::Pending;
+        }
+        assert_eq!(outcome(), Some(OutcomeClass::InternalFailure));
+    }
 }

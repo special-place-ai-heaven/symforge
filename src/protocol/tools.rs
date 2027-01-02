@@ -1963,10 +1963,37 @@ fn knowledge_search_outcome(
         Err(_) => ReadOutcome::InvalidRequest,
         Ok(projection) => match &projection.retrieval {
             None => ReadOutcome::Unavailable { retryable: false },
-            Some(retrieval) if retrieval.absence.is_some() => ReadOutcome::Empty,
+            Some(retrieval) if retrieval.absence.is_some() => retrieval
+                .unread_retryable()
+                .map_or(ReadOutcome::Empty, |retryable| ReadOutcome::Unavailable {
+                    retryable,
+                }),
             Some(_) => ReadOutcome::Found,
         },
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_knowledge_search_of_a_project_still_verifying_is_unavailable_not_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("guide.md"), "# Guide\nRetained text.\n").unwrap();
+    let shared = crate::live_index::LiveIndex::load(dir.path()).unwrap();
+    let input: SearchKnowledgeInput =
+        serde_json::from_value(serde_json::json!({ "query": "orbital zebra lattice" })).unwrap();
+    let outcome = || {
+        knowledge_search_outcome(&super::knowledge_search::search_scoped_projection(
+            &shared.published_source_set(),
+            &input,
+        ))
+    };
+    assert_eq!(outcome(), ReadOutcome::Empty);
+    {
+        let mut live = shared.write();
+        live.load_source = crate::live_index::store::IndexLoadSource::SnapshotRestore;
+        live.snapshot_verify_state = crate::live_index::store::SnapshotVerifyState::Pending;
+    }
+    assert_eq!(outcome(), ReadOutcome::Unavailable { retryable: true });
 }
 
 /// Use the outcome recorded by the handler. A missing outcome is an internal failure.
